@@ -113,7 +113,7 @@
   }
   </script>
 </head>
-<body>
+<body class="showcase-home">
   <header class="site-header">
     <div class="container header-inner">
       <a class="brand-link" href="./" aria-label="Kiki Dive home">
@@ -169,70 +169,58 @@
       </div>
     </section>
 
-    <section id="playground" class="playground-section" aria-label="Interactive multi-screen playground">
+    <section id="playground" class="playground-section" aria-label="Interactive demo">
       <div class="container">
         <div class="playground-shell" data-lang="en">
-          <div class="pg-topbar">
-            <div class="pg-tabs" role="tablist" aria-label="Target screen surface">
-              <button type="button" class="pg-tab is-active" role="tab" aria-selected="true" data-pg-scene="desktop">
-                <span class="pg-tab-dot"></span>Desktop · 4K
-              </button>
-              <button type="button" class="pg-tab" role="tab" aria-selected="false" data-pg-scene="browser">
-                <span class="pg-tab-dot"></span>Browser · Ego
-              </button>
-              <button type="button" class="pg-tab" role="tab" aria-selected="false" data-pg-scene="phone">
-                <span class="pg-tab-dot"></span>Phone · Android
-              </button>
-              <button type="button" class="pg-tab" role="tab" aria-selected="false" data-pg-scene="remote">
-                <span class="pg-tab-dot"></span>Remote &amp; VM
-              </button>
-            </div>
-            <div class="pg-status-cluster">
-              <span class="pg-badge" data-pg-surface-badge>LocalDesktop · 3840×2160 · 200% DPI</span>
-              <span class="pg-badge is-live" data-pg-status-badge><span class="pg-live-dot"></span>AI Running</span>
-            </div>
+          <div class="pg-tabs" role="tablist" aria-label="Demo scenes">
+            <button type="button" class="pg-tab" role="tab" id="pg-mosaic" data-pg-scene="mosaic" aria-controls="pg-demo" aria-selected="true" aria-label="Multi-Screen Mosaic">
+              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h10v10H3zM17 4h4v16h-4zM3 18h10v2H3z"/></svg><span>Multi-Screen Mosaic</span><span class="pg-short">Mosaic</span>
+            </button>
+            <button type="button" class="pg-tab" role="tab" id="pg-desktop" data-pg-scene="desktop" aria-controls="pg-demo" aria-selected="false" aria-label="Desktop · 4K Studio">
+              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V6q0-2 2-2M12 18v3m-5 0h10"/></svg><span>Desktop · 4K Studio</span><span class="pg-short">Desktop</span>
+            </button>
+            <button type="button" class="pg-tab" role="tab" id="pg-browser" data-pg-scene="browser" aria-controls="pg-demo" aria-selected="false" aria-label="Browser · Logged-In">
+              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 3h16q2 0 2 2v14q0 2-2 2H4q-2 0-2-2V5q0-2 2-2M2 9h20M6 6h.1M9 6h.1"/></svg><span>Browser · Logged-In</span><span class="pg-short">Browser</span>
+            </button>
+            <button type="button" class="pg-tab" role="tab" id="pg-phone" data-pg-scene="phone" aria-controls="pg-demo" aria-selected="false" aria-label="Phone · Android ADB">
+              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M7 2h10q2 0 2 2v16q0 2-2 2H7q-2 0-2-2V4q0-2 2-2M10 18h4"/></svg><span>Phone · Android ADB</span><span class="pg-short">Phone</span>
+            </button>
+            <button type="button" class="pg-tab" role="tab" id="pg-remote" data-pg-scene="remote" aria-controls="pg-demo" aria-selected="false" aria-label="Remote &amp; VM · Safe Handoff">
+              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 15H4q-2 0-2-2V5q0-2 2-2h11q2 0 2 2v3M11 10h9q2 0 2 2v7q0 2-2 2h-9q-2 0-2-2v-7q0-2 2-2M12 14l2 2-2 2m4 0h3"/></svg><span>Remote &amp; VM · Safe Handoff</span><span class="pg-short">Remote</span>
+            </button>
           </div>
-
-          <div class="pg-stage">
-            <svg class="pg-scene-svg" viewBox="0 0 960 468" preserveAspectRatio="xMidYMid meet" aria-label="Simulated target screen"></svg>
-            <canvas class="pg-draw-canvas" aria-label="Human takeover drawing layer"></canvas>
-
-            <div class="pg-hud-layer" aria-hidden="true">
-              <svg class="pg-hud-svg" viewBox="0 0 960 468" preserveAspectRatio="xMidYMid meet" style="width:100%;height:100%;display:block;"></svg>
-              <div class="pg-keystroke-bubble" data-pg-keystroke>stroke · 42 pts</div>
-              <div class="pg-floating-card">
-                <div class="pg-fc-head">
-                  <span class="pg-fc-title">Kiki Dive · Live HUD</span>
-                  <span>Alt+T</span>
-                </div>
-                <div class="pg-fc-prompt" data-pg-prompt></div>
-                <div class="pg-fc-steps" data-pg-steps></div>
+          <div role="tabpanel" id="pg-demo" aria-labelledby="pg-mosaic">
+            <div class="pg-command">
+              <span class="pg-caption">Interactive demo</span>
+              <span data-pg-prompt></span>
+              <span data-pg-status-badge role="status"></span>
+            </div>
+            <div class="pg-stage">
+              <canvas class="pg-scene" role="img" aria-label="Simulated screens"></canvas>
+              <canvas class="pg-draw-canvas" aria-label="Draw during takeover"></canvas>
+              <canvas class="pg-hud-layer" aria-hidden="true"></canvas>
+              <span class="pg-vision-banner">WDA_EXCLUDEFROMCAPTURE · No HUD</span>
+              <span class="pg-scan"></span>
+            </div>
+            <div class="pg-dock">
+              <div class="pg-player">
+                <button type="button" data-pg-play aria-label="Pause playback">
+                  <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></svg><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4l13 8-13 8z"/></svg>
+                </button>
+                <button type="button" data-pg-replay aria-label="Restart and clear ink" title="Restart and clear ink"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 10a9 9 0 1 1 2 8M3 4v6h6"/></svg></button>
               </div>
-            </div>
-
-            <div class="pg-vision-banner">WDA_EXCLUDEFROMCAPTURE · Clean Vision Frame · 0 HUD pixels</div>
-            <div class="pg-human-banner">Human Control active — draw or click directly on the screen, then Hand Back (Alt+T)</div>
-          </div>
-
-          <div class="pg-dock">
-            <div class="pg-dock-group">
-              <div class="pg-segmented" role="group" aria-label="Observation view mode">
-                <button type="button" class="pg-seg-btn is-active" data-pg-vision="hud" aria-pressed="true">Human HUD</button>
-                <button type="button" class="pg-seg-btn" data-pg-vision="model" aria-pressed="false">Model Vision</button>
+              <ol data-pg-steps></ol>
+              <span data-pg-hint></span>
+              <div class="pg-segmented" role="group" aria-label="Observation mode">
+                <button type="button" data-pg-vision="hud" aria-pressed="true">Human HUD</button>
+                <button type="button" data-pg-vision="model" aria-pressed="false">Model Vision</button>
               </div>
-              <button type="button" class="pg-takeover-btn" data-pg-takeover>
-                <kbd>Alt+T</kbd>
-                <span data-pg-takeover-label>Take Over</span>
+              <button type="button" data-pg-takeover aria-keyshortcuts="Alt+T">
+                <kbd>Alt+T</kbd><span data-pg-takeover-label>Take Over</span>
               </button>
-              <button type="button" class="pg-clear-btn" data-pg-clear>Clear ink</button>
+              <button type="button" data-pg-clear hidden>Clear ink</button>
             </div>
-            <div class="pg-dock-hint" data-pg-dock-hint>Click any surface tab, toggle Model Vision, or press Alt+T to draw directly.</div>
           </div>
-        </div>
-
-        <div class="media-reel-slot">
-          <span><strong>Interactive Live Simulation</strong> — Try drawing in <code>Alt+T</code> Take Over or toggling <code>Model Vision</code> above.</span>
-          <span>Real 4K screen capture reels mount here with the <code>v0.6.0</code> release tag.</span>
         </div>
       </div>
     </section>
@@ -561,6 +549,6 @@
     </div>
   </footer>
 
-  <script src="playground.js"></script>
+  <script type="module" src="playground.js"></script>
 </body>
 </html>
