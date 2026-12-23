@@ -1,0 +1,52 @@
+[package]
+name = "xa11y-windows"
+version = "0.16.4"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/xa11y/xa11y"
+description = "Windows accessibility backend for xa11y (UI Automation)"
+
+[dependencies]
+xa11y-core = { path = "../xa11y-core", version = "=0.16.4", default-features = false }
+serde_json = "1"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rayon = "1"
+windows = { version = "0.101", features = [
+    "Win32_UI_Accessibility",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
+    "Win32_Security",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_Storage_Packaging_Appx",
+] }
+# Needed by the `#[implement]` macro, whose generated code references
+# `::windows_core::*` paths directly rather than going through the `windows`
+# re-export.
+windows-core = "0.101"
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+# tests/send_input_wire.rs installs WH_KEYBOARD_LL / WH_MOUSE_LL hooks to read
+# back what SendInput actually put on the wire. Integration tests link the
+# crate from outside, so they need their own handle on the `windows` bindings.
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Com_Marshal",
+    "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }

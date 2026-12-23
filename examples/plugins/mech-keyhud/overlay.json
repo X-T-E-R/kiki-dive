@@ -1,0 +1,11 @@
+{
+  "kind": "key-hints",
+  "maxVisible": 3,
+  "panelColor": "#ffffffe0",
+  "borderColor": "#18181b1a",
+  "textColor": "#3f3f46",
+  "keyColor": "#ffffff",
+  "keyTextColor": "#18181b",
+  "modifierColor": "#e4e4e7",
+  "modifierTextColor": "#3f3f46"
+}

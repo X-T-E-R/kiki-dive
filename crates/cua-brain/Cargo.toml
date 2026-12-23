@@ -1,0 +1,80 @@
+[package]
+name = "cua-brain"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "BYOK model routing, realtime sessions, browser tool assembly, and CPR Skydive client for Kiki Dive"
+license = "MIT OR Apache-2.0"
+
+[features]
+default = []
+zenpi = ["dep:zenpi-embedded"]
+skydive-client = [
+    "dep:bytes",
+    "dep:cosmic-text",
+    "dep:libloading",
+    "dep:openh264",
+    "dep:opus",
+    "dep:rusqlite",
+    "dep:tiny-skia",
+    "dep:unicode-segmentation",
+    "dep:webrtc",
+    "dep:webrtc-data",
+    "dep:webrtc-media",
+    "dep:webrtc-sctp",
+    "dep:webrtc-util",
+]
+
+[[bin]]
+name = "cua-skydive-rtc"
+path = "src/bin/cua_skydive_rtc.rs"
+required-features = ["skydive-client"]
+
+[dependencies]
+base64 = "0.23"
+bytes = { version = "1", optional = true }
+cosmic-text = { version = "0.19", optional = true }
+cua-contract = { path = "../cua-contract", features = ["delivery-schema"] }
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+libloading = { version = "0.8", optional = true }
+openh264 = { version = "0.9", optional = true }
+opus = { version = "0.3", optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "json", "stream", "socks"] }
+rusqlite = { version = "0.32", features = ["bundled"], optional = true }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"], optional = true }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "process", "io-std", "io-util", "net", "signal", "fs"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+toml = "1"
+tracing = "0.1"
+unicode-segmentation = { version = "1.14", optional = true }
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+webrtc = { version = "0.17.4", optional = true }
+webrtc-data = { version = "0.17.4", optional = true }
+webrtc-media = { version = "0.17.4", optional = true }
+webrtc-sctp = { version = "0.17.4", optional = true }
+webrtc-util = { version = "0.17.4", optional = true }
+zenpi-embedded = { path = "../zenpi-embedded", optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+] }
+
+[dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "test-util"] }
+
+[lints]
+workspace = true

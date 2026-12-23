@@ -1,0 +1,23 @@
+[package]
+name = "cua-driver-bindgen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Header and UniFFI binding generators for the Kiki Dive C ABI SDK"
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "cua-driver-bindgen"
+path = "src/main.rs"
+
+[[bin]]
+name = "cua-driver-abi-header"
+path = "src/abi_header.rs"
+
+[dependencies]
+cbindgen = "=0.29.4"
+uniffi = { version = "=0.32.2", features = ["cli"] }

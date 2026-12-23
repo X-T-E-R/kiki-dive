@@ -1,0 +1,35 @@
+name: Close Inactive Triage Items
+
+"on":
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+  pull-requests: write
+
+jobs:
+  stale:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Close inactive needs-info items
+        uses: actions/stale@v9
+        with:
+          days-before-issue-stale: 21
+          days-before-issue-close: 9
+          days-before-pr-stale: 21
+          days-before-pr-close: 9
+          only-issue-labels: "needs-info"
+          only-pr-labels: "needs-info"
+          exempt-issue-labels: "accepted,deferred"
+          exempt-pr-labels: "accepted,deferred"
+          stale-issue-label: "stale"
+          stale-pr-label: "stale"
+          remove-stale-when-updated: true
+          close-issue-reason: "not_planned"
+          stale-issue-message: "Just checking in: this issue has been waiting on requested reproduction or log details for 21 days. It will close in 9 days if there are no updates, and you can reopen it anytime once details are ready."
+          close-issue-message: "Closing after 30 days while waiting on requested details. Feel free to reopen anytime once you have updates."
+          stale-pr-message: "Just checking in: this PR has been waiting on verification updates, CI fixes, or rebase details for 21 days. It will close in 9 days if unchanged, and you can reopen it anytime."
+          close-pr-message: "Closing after 30 days while waiting on updates. Feel free to reopen anytime once updated."

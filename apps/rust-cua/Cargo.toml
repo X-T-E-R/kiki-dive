@@ -1,0 +1,58 @@
+[package]
+name = "rust-cua"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Kiki Dive CLI, resident daemon, and stdio MCP server (run/daemon/mcp/history/doctor/bench/skydive/console)"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "rust-cua"
+path = "src/main.rs"
+
+[[bin]]
+name = "kikidive"
+path = "src/bin/kikidive.rs"
+
+[features]
+default = ["voice-hub"]
+voice-hub = ["deskdive/voice-hub"]
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
+base64 = "0.23"
+clap = { version = "4", features = ["derive"] }
+cua-brain = { path = "../../crates/cua-brain", features = ["skydive-client", "zenpi"] }
+cua-browser = { path = "../../crates/cua-browser" }
+cua-contract = { path = "../../crates/cua-contract", features = ["delivery"] }
+cua-targets = { path = "../../crates/cua-targets" }
+deskdive = { path = "../..", default-features = false, features = ["byok", "audio", "recording", "tui", "i18n", "tray", "ego-service", "rmcp"] }
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "process", "io-std", "io-util", "net", "signal", "fs"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "smallvec", "tracing-log"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+deskdive = { path = "../..", default-features = false, features = ["winrt-tts"] }
+fast_image_resize = "6.2"
+windows-capture = "2.0"
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
+yuvutils-rs = "0.8"
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "test-util"] }
+tokio-tungstenite = "0.30"
+
+[lints]
+workspace = true

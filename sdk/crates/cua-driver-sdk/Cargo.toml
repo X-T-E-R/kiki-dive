@@ -1,0 +1,25 @@
+[package]
+name = "cua-driver-sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Versioned C ABI and UniFFI shell for the Kiki Dive IPC-only driver SDK"
+publish = false
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+cua-contract = { path = "../../../crates/cua-contract" }
+rmp-serde = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "net", "io-util", "macros"] }
+tracing = "0.1"
+uniffi = { version = "=0.32.2", features = ["tokio"] }
+uuid = { version = "1", features = ["v4"] }

@@ -1,0 +1,6 @@
+# Standalone transition workspace artifacts for crates/cua-kiki-bridge.
+# Once the crate joins the root workspace (deleting the `[workspace]`
+# table from crates/cua-kiki-bridge/Cargo.toml), builds use the root Cargo.lock
+# and target directory and these entries become inert.
+/target/
+/Cargo.lock

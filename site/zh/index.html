@@ -1,0 +1,407 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kiki Dive｜能接管、能交还的 Windows 桌面 AI 助手</title>
+  <meta name="description" content="看清 AI 点哪、按了什么。按 Alt+T 自己改一步，再交给它接着做。查看 Windows 真机演示、模型配置和记事本首个任务。">
+  <link rel="canonical" href="https://x-t-e-r.github.io/kiki-dive/zh/">
+  <link rel="alternate" hreflang="en" href="https://x-t-e-r.github.io/kiki-dive/">
+  <link rel="alternate" hreflang="zh-CN" href="https://x-t-e-r.github.io/kiki-dive/zh/">
+  <link rel="alternate" hreflang="ru" href="https://x-t-e-r.github.io/kiki-dive/ru/">
+  <link rel="alternate" hreflang="x-default" href="https://x-t-e-r.github.io/kiki-dive/">
+  <link rel="describedby" href="https://x-t-e-r.github.io/kiki-dive/llms.txt" type="text/plain">
+  <link rel="stylesheet" href="../styles.css">
+
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Kiki Dive">
+  <meta property="og:title" content="Kiki Dive｜看着 AI 操作，接手改一步，再交给它接着做">
+  <meta property="og:description" content="能看见光标与按键提示、可用 Alt+T 交接键鼠的 Windows 桌面 AI。模型用你自己的。">
+  <meta property="og:url" content="https://x-t-e-r.github.io/kiki-dive/zh/">
+  <meta property="og:image" content="https://x-t-e-r.github.io/kiki-dive/assets/kiki-dive-social-preview.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Kiki Dive 品牌卡片：查看 AI 操作，接手改一步，再交给它接着做。原生 Rust Windows 桌面 AI，支持 Alt+T 接管。">
+
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Kiki Dive｜看着 AI 操作，接手改一步，再交给它接着做">
+  <meta name="twitter:description" content="能看见光标与按键提示、可用 Alt+T 交接键鼠的 Windows 桌面 AI。模型用你自己的。">
+  <meta name="twitter:image" content="https://x-t-e-r.github.io/kiki-dive/assets/kiki-dive-social-preview.png">
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "@id": "https://x-t-e-r.github.io/kiki-dive/#app",
+        "name": "Kiki Dive",
+        "url": "https://x-t-e-r.github.io/kiki-dive/",
+        "sameAs": "https://github.com/X-T-E-R/kiki-dive",
+        "description": "原生 Windows 桌面 AI 助手，提供可见的键鼠提示、可配置的人工接管和自带模型（BYOK）通用对话。",
+        "applicationCategory": "DesktopEnhancementApplication",
+        "operatingSystem": "Windows x64",
+        "softwareVersion": "0.6.0",
+        "image": "https://x-t-e-r.github.io/kiki-dive/assets/kiki-dive-social-preview.png",
+        "featureList": ["可见的光标与按键提示", "Alt+T 接管与交还", "自带模型（BYOK）通用对话"],
+        "inLanguage": "zh-CN",
+        "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
+      },
+      {
+        "@type": "FAQPage",
+        "@id": "https://x-t-e-r.github.io/kiki-dive/zh/#faq",
+        "inLanguage": "zh-CN",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "Windows 上哪个桌面 AI 适合我边看边接手？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "如果你需要在当前应用里看见鼠标移动、点击和快捷键，并自己决定何时交还，Kiki Dive 的 Windows 版提供悬浮助手和 Alt+T 接管。前台操作会使用真实键鼠；只想让另一个 Agent 在后台工作，先比较 Cua Driver（https://github.com/trycua/cua/tree/main/libs/cua-driver）。"
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "有没有支持 DeepSeek BYOK 的 Skydive 替代？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Kiki Dive 的“通用对话”可接 DeepSeek 兼容端点。要让模型看屏，请核对具体型号的图像输入和工具调用能力；0.6.0 的路由将 deepseek-v4-pro 按纯文字处理。实时 SkyDive 是另一条连接，自带 DeepSeek 密钥不等于取得该服务权限。"
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "接管、动鼠标让路和急停有什么不同？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Kiki Dive 默认按 Alt+T 接管，再按一次交还。“我移动鼠标时暂停”默认关闭，启用后可调阈值。紧急停发用默认连按两次 Esc 或 Ctrl+Alt+Shift+Backspace。语音说“停止”只停当前任务，不能代替急停快捷键。"
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "我看见的鼠标轨迹会挡住 AI 读屏吗？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Kiki Dive 在 Windows 上把键鼠提示和桌面内容分开绘制，并请求系统将浮层排除在捕获之外。是否排除取决于系统和捕获方式；应对照真实观察图检查。给人看的演示录像可以另行合成提示层，不能据此判断模型看到了什么。"
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Kiki Dive 的语音和屏幕都留在本机吗？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "本地识别与朗读需要相应语音模型。使用云端对话时，截图和文字仍可能发往所选服务商；实时连接还可能传输屏幕视频和麦克风音频。0.6.0 的真麦克风与外放打断尚未完成整包验证，不能将其描述为全程离线助手。"
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Kiki Dive、DeskDive、UI-TARS 和 Skydive 是什么关系？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Kiki Dive 在 DeskDive 基础上开发，提供独立的原生图形界面、悬浮助手和发布包。它不是 OpenAI 官方产品。Skydive（https://developers.openai.com/codex/features/skydive）是 ChatGPT 桌面功能；UI-TARS Desktop（https://github.com/bytedance/UI-TARS-desktop）以 GUI 模型及本地、远端和浏览器操作器为主。下载 Kiki Dive 请认准 X-T-E-R/kiki-dive。"
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "装了桌面版就能用 MCP 操作手机和虚拟机吗？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "桌面包运行 kiki-dive.exe；开发者另建 kikidive CLI，用 kikidive mcp 提供六个桌面工具。远程电脑或虚拟机由兼容 kiki.cua.provider.v1 的提供方接入，Android 需要 adb，Ego 是浏览器工具。这些不是六个桌面方法自带的远端设备。"
+            }
+          }
+        ]
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand-link" href="./" aria-label="Kiki Dive 中文主页">
+        <span class="brand-word">Kiki Dive</span>
+      </a>
+      <nav class="nav-links" aria-label="主导航">
+        <a href="#controls">接管与急停</a>
+        <a href="#models">模型与数据</a>
+        <a href="#first-task">首个任务</a>
+        <a href="#faq">常见问题</a>
+        <a href="../">English</a>
+        <a href="https://github.com/X-T-E-R/kiki-dive">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="eyebrow">Windows x64 · 桌面版 0.6.0 预发布源码快照 · 免费开源</span>
+      <h1>看着 AI 操作，接手改一步，再交给它接着做。</h1>
+      <p class="lead">
+        Kiki Dive 在你已经打开的程序里工作。看它点哪、按了什么；按 <span class="keycap">Alt+T</span> 自己改一步，再按一次交还。模型用你自己的，不必另开虚拟机。
+      </p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="https://github.com/X-T-E-R/kiki-dive#build-and-contribute">源码构建</a>
+        <a class="btn btn-secondary" href="#first-task">在记事本上试一次交接</a>
+        <a class="btn btn-secondary" href="../openai-skydive-alternative/">与 OpenAI Skydive 对比</a>
+      </div>
+      <p class="caption">0.6.0 pre-release source snapshot · Windows x64 ZIP publishes on release tag（预发布源码快照，发布标签时上架 Windows x64 ZIP）。关注 <a href="https://github.com/X-T-E-R/kiki-dive/releases">Releases</a>。</p>
+      <div class="metrics-strip">
+        <div class="metric-card">
+          <div class="metric-val">Alt+T</div>
+          <div class="metric-label">同一任务内接管与交还键鼠</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-val">0.6.0</div>
+          <div class="metric-label">预发布源码快照；Windows x64 桌面包约 43 MB，原生 Rust 壳</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-val">BYOK</div>
+          <div class="metric-label">通用对话自带模型；SkyDive 实时连接是另一条路线</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-val">6 个工具</div>
+          <div class="metric-label">独立 <code>kikidive</code> CLI 提供的桌面 MCP 工具</div>
+        </div>
+      </div>
+    </section>
+
+    <section id="controls" aria-labelledby="controls-heading">
+      <h2 id="controls-heading">什么时候交还，由你决定</h2>
+      <p class="lead">暂停不难，难抄的是恢复：输入队列、焦点、旧截图和对话里的未完步骤得同时对上。</p>
+      <div class="steps-grid">
+        <article class="card">
+          <span class="step-num">01 · 看着它操作</span>
+          <h3>看见它点哪、按了什么</h3>
+          <p>右下角悬浮助手和桌面上的光标、轨迹、点击与按键提示，让你看清前台程序里正在发生什么。Windows 上应用会请求系统把悬浮助手与键鼠提示层排除在捕获之外，让提示不必出现在模型收到的观察图里；是否生效取决于捕获方式和系统支持。</p>
+        </article>
+        <article class="card">
+          <span class="step-num">02 · 接手改一步</span>
+          <h3>按 Alt+T 接管，再按一次交还</h3>
+          <p>助手开启时，<span class="keycap">Alt+T</span> 在手动接管与交还之间切换，接管期间尚未发出的键鼠动作会停住。悬浮卡也提供“接管 / 交还控制”。“我移动鼠标时暂停”默认关闭，开启后阈值可调，默认 6 px。</p>
+        </article>
+        <article class="card">
+          <span class="step-num">03 · 急停与逐步确认</span>
+          <h3>直接执行是默认，急停另有快捷键</h3>
+          <p>默认“直接执行”，想逐步确认可在设置里单独开启。默认设置下，连按两次 <span class="keycap">Esc</span> 或按 <span class="keycap">Ctrl+Alt+Shift+Backspace</span> 是紧急停发。语音说“停止”只结束当前任务，不能代替急停快捷键。</p>
+        </article>
+      </div>
+      <div class="limit-note">
+        <p><strong>已核实的边界。</strong>Windows x64 桌面包约 43 MB；空配置、新目录、PATH 仅系统目录时，正式包记录控制服务就绪 1.7 秒，另有 0.72 秒记录。Windows 记事本主路径的一次记录（点击 → <code>Ctrl+End</code> → 输入 → <code>Ctrl+A</code>，约 1 秒、无确认提示）是单个已记录场景，不代表任意云端模型任务的通用成功率。4K 与混合 DPI 行为来自较早构建的实机测试与源码；遇到较高完整性窗口会返回 <code>uipi_elevated_window</code>。macOS Apple Silicon 版是预览：只验过启动、渲染与退出，未验证交互输入，也没有 Windows 的屏上键鼠提示层。桌面版不宣传 Linux 构建。界面使用中文标签。</p>
+      </div>
+    </section>
+
+    <section id="models" aria-labelledby="models-heading">
+      <h2 id="models-heading">模型与数据：两条独立路线</h2>
+      <p>自带模型的“通用对话”和可选的 SkyDive 实时连接分别配置。模型由你选择；截图和文字只发往你配置的服务商。</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>路线</th>
+              <th class="highlight-col">能做什么</th>
+              <th>什么会离开本机</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td data-label="路线"><strong>通用对话（BYOK）</strong></td>
+              <td data-label="能做什么" class="highlight-col">支持 OpenAI、Anthropic、Gemini、Ollama 与兼容端点，包括通过兼容服务接入 DeepSeek。请选择具备工具调用和图像输入能力的模型；<code>0.6.0</code> 路由将 <code>deepseek-v4-pro</code> 按纯文字处理。</td>
+              <td data-label="什么会离开本机">截图与文字发往你配置的服务商。托管模型可能按用量计费；应用本身免费下载。</td>
+            </tr>
+            <tr>
+              <td data-label="路线"><strong>SkyDive 实时连接</strong></td>
+              <td data-label="能做什么" class="highlight-col">可选的 WebRTC 连接，需要单独的服务权限。通用对话的 API 密钥不等于 Skydive 权限，DeepSeek 密钥也不提供该权限。</td>
+              <td data-label="什么会离开本机">实时连接可传输屏幕视频与麦克风音频。</td>
+            </tr>
+            <tr>
+              <td data-label="路线"><strong>本地语音</strong></td>
+              <td data-label="能做什么" class="highlight-col">本地语音识别与朗读需要相应语音模型文件，并不能让云端推理变成离线。</td>
+              <td data-label="什么会离开本机">本地语音模型的音频留在本机；云端对话仍会收到截图和文字。<code>0.6.0</code> 正式包尚未完成真麦克风与外放打断的整包验证。</td>
+            </tr>
+            <tr>
+              <td data-label="路线"><strong>你的密钥</strong></td>
+              <td data-label="能做什么" class="highlight-col">可在本机桌面设置中查看、复制自己已保存的服务密钥。</td>
+              <td data-label="什么会离开本机">密钥只发往你配置的服务端点。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="first-task" aria-labelledby="first-heading">
+      <h2 id="first-heading">Windows x64 快速上手</h2>
+      <p>桌面版 0.6.0 是预发布源码快照，Windows x64 ZIP 将在发布标签时上架。未上架前请按 <a href="https://github.com/X-T-E-R/kiki-dive#build-and-contribute">Build and contribute</a> 从源码构建桌面包，或关注 <a href="https://github.com/X-T-E-R/kiki-dive/releases">Releases</a>。上架后按同页 SHA-256 校验，完整解压后运行 <code>kiki-dive.exe</code>。不要把 EXE 单独移走，伴随 DLL 与 <code>bin/</code> 属于安装包的一部分。关闭设置窗口会留在托盘，真正结束请选托盘“退出”。</p>
+      <div class="steps-grid">
+        <article class="card">
+          <h3>1. 不填密钥先试看操作提示</h3>
+          <p>在<code>执行与快捷键</code>确认“本机控制服务在线”，再到<code>外观与提示 → 试看操作提示 → 试看</code>。预期：主屏出现操作提示，不实际点击、输入。这只是在检查显示，不记作 AI 已完成任务。</p>
+        </article>
+        <article class="card">
+          <h3>2. 接上模型</h3>
+          <p>在<code>通用对话 → 添加一个模型服务</code>选择服务、模型与密钥，测试连接并设为首选。DeepSeek 选<code>自定义兼容服务</code>，按服务商资料填接口与可看图的模型 ID，并确认<code>支持看图</code>。确认悬浮助手当前为<code>通用对话</code>。</p>
+        </article>
+        <article class="card">
+          <h3>3. 首个任务与接管实验</h3>
+          <p>只打开空白普通权限记事本，发送：<code>点击记事本，在末尾输入 hello world，然后按 Ctrl+A 选中它，不保存。</code>验收看记事本里带空格的选区，不看聊天里的“完成”。再试 <code>AI 1</code> → <span class="keycap">Alt+T</span> → 自己写 <code>ME</code> → 等过原等待时间 → <span class="keycap">Alt+T</span> → 交还后应在文末另起一行写 <code>AI 2</code>。</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="cli-mcp" aria-labelledby="cli-heading">
+      <h2 id="cli-heading">开发者：独立的 CLI 与 MCP 服务</h2>
+      <p>桌面包不包含 CLI。请从源码构建（Rust ≥ 1.97；Windows 另需 Visual Studio C++ 工具、CMake 与 libclang）：</p>
+      <div class="install-grid">
+        <article class="card">
+          <div class="card-header">
+            <span class="card-title">构建与检查</span>
+            <button class="copy-btn" type="button" data-copy-target="zh-build">复制</button>
+          </div>
+          <pre id="zh-build">cargo build --locked --no-default-features --release -p rust-cua --bin kikidive
+.\target\release\kikidive.exe doctor --json
+.\target\release\kikidive.exe mcp --print-config</pre>
+        </article>
+        <article class="card">
+          <div class="card-header">
+            <span class="card-title">启动 stdio MCP 服务</span>
+            <button class="copy-btn" type="button" data-copy-target="zh-mcp">复制</button>
+          </div>
+          <pre id="zh-mcp">.\target\release\kikidive.exe mcp</pre>
+        </article>
+      </div>
+      <p class="caption">六个桌面工具：<code>desktop_observe</code>、<code>desktop_act</code>、<code>overlay_annotate</code>、<code>session_status</code>、<code>session_resume</code>、<code>session_stop</code>。<code>session_resume</code> 只检查本地状态，不会解除人工暂停。远程电脑或虚拟机需要兼容 <code>kiki.cua.provider.v1</code> 的提供方；Android 需要 adb；Ego 浏览器与外部 MCP 客户端需要各自运行时。</p>
+    </section>
+
+    <section aria-labelledby="compare-heading">
+      <h2 id="compare-heading">什么时候先别选 Kiki Dive</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>如果你想要…</th>
+              <th class="highlight-col">可以先看</th>
+              <th>取舍</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td data-label="如果你想要"><strong>在已经打开的 Windows 程序里看见人与 AI 交接</strong></td>
+              <td data-label="可以先看" class="highlight-col"><strong>Kiki Dive</strong></td>
+              <td data-label="取舍">原生 Rust 壳、可配置的鼠标让路与明确的 Alt+T 交还。前台操作共用真实桌面。界面使用中文标签。</td>
+            </tr>
+            <tr>
+              <td data-label="如果你想要"><strong>在 ChatGPT 里用实时语音和屏幕控制</strong></td>
+              <td data-label="可以先看" class="highlight-col"><a href="https://developers.openai.com/codex/features/skydive">OpenAI Skydive</a></td>
+              <td data-label="取舍">已支持 Windows、标注与接管；需核对账号资格与用量。</td>
+            </tr>
+            <tr>
+              <td data-label="如果你想要"><strong>终端优先、带 MCP 和 HUD 的原生 Rust 控制器</strong></td>
+              <td data-label="可以先看" class="highlight-col"><a href="https://github.com/lymvista/DeskDive">DeskDive</a></td>
+              <td data-label="取舍">Kiki Dive 在 DeskDive 基础上开发；偏好 TUI 与单二进制分发可选上游项目。</td>
+            </tr>
+            <tr>
+              <td data-label="如果你想要"><strong>给已有 Agent 的后台桌面工具</strong></td>
+              <td data-label="可以先看" class="highlight-col"><a href="https://github.com/trycua/cua/tree/main/libs/cua-driver">Cua Driver</a></td>
+              <td data-label="取舍">原生本地 CLI 与 MCP，不需要虚拟机；需自带 Agent。</td>
+            </tr>
+            <tr>
+              <td data-label="如果你想要"><strong>围绕 GUI 模型的本地与远程操作器</strong></td>
+              <td data-label="可以先看" class="highlight-col"><a href="https://github.com/bytedance/UI-TARS-desktop">UI-TARS Desktop</a></td>
+              <td data-label="取舍">桌面与浏览器操作器，模型与配置路径不同。</td>
+            </tr>
+            <tr>
+              <td data-label="如果你想要"><strong>另一台电脑替它无人值守地工作</strong></td>
+              <td data-label="可以先看" class="highlight-col"><a href="https://github.com/bytebot-ai/bytebot">Bytebot</a></td>
+              <td data-label="取舍">自托管虚拟桌面，而不是你正开着的 Windows 会话。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="caption">更多页面：<a href="../local-first/">本地与云端数据边界</a> · <a href="../openai-skydive-alternative/">与 OpenAI Skydive 对比</a> · <a href="../openai-skydive-alternative-eu-uk/">非美国地区可用性</a> · <a href="../skydive-cost-math/">订阅与 BYOK 成本</a> · <a href="https://github.com/X-T-E-R/kiki-dive/blob/main/CHANGELOG.md">更新日志</a> · <a href="../ru/">Русский</a>。</p>
+    </section>
+
+    <section id="faq" aria-labelledby="faq-zh">
+      <h2 id="faq-zh">常见问题</h2>
+      <div class="faq-list">
+        <article class="faq-item">
+          <h3>Windows 上哪个桌面 AI 适合我边看边接手？</h3>
+          <p>如果你需要在当前应用里看见鼠标移动、点击和快捷键，并自己决定何时交还，Kiki Dive 的 Windows 版提供悬浮助手和 <code>Alt+T</code> 接管。前台操作会使用真实键鼠；只想让另一个 Agent 在后台工作，先比较 <a href="https://github.com/trycua/cua/tree/main/libs/cua-driver">Cua Driver</a>。</p>
+        </article>
+        <article class="faq-item">
+          <h3>有没有支持 DeepSeek BYOK 的 Skydive 替代？</h3>
+          <p>Kiki Dive 的“通用对话”可接 DeepSeek 兼容端点。要让模型看屏，请核对具体型号的图像输入和工具调用能力；<code>0.6.0</code> 的路由将 <code>deepseek-v4-pro</code> 按纯文字处理。实时 SkyDive 是另一条连接，自带 DeepSeek 密钥不等于取得该服务权限。</p>
+        </article>
+        <article class="faq-item">
+          <h3>接管、动鼠标让路和急停有什么不同？</h3>
+          <p>Kiki Dive 默认按 <code>Alt+T</code> 接管，再按一次交还。“我移动鼠标时暂停”默认关闭，启用后可调阈值。紧急停发用默认连按两次 <code>Esc</code> 或 <code>Ctrl+Alt+Shift+Backspace</code>。语音说“停止”只停当前任务，不能代替急停快捷键。</p>
+        </article>
+        <article class="faq-item">
+          <h3>我看见的鼠标轨迹会挡住 AI 读屏吗？</h3>
+          <p>Kiki Dive 在 Windows 上把键鼠提示和桌面内容分开绘制，并请求系统将浮层排除在捕获之外。是否排除取决于系统和捕获方式；应对照真实观察图检查。给人看的演示录像可以另行合成提示层，不能据此判断模型看到了什么。</p>
+        </article>
+        <article class="faq-item">
+          <h3>Kiki Dive 的语音和屏幕都留在本机吗？</h3>
+          <p>本地识别与朗读需要相应语音模型。使用云端对话时，截图和文字仍可能发往所选服务商；实时连接还可能传输屏幕视频和麦克风音频。<code>0.6.0</code> 的真麦克风与外放打断尚未完成整包验证，不能将其描述为全程离线助手。</p>
+        </article>
+        <article class="faq-item">
+          <h3>Kiki Dive、DeskDive、UI-TARS 和 Skydive 是什么关系？</h3>
+          <p>Kiki Dive 在 <a href="https://github.com/lymvista/DeskDive">DeskDive</a> 基础上开发，提供独立的原生图形界面、悬浮助手和发布包。它不是 OpenAI 官方产品。<a href="https://developers.openai.com/codex/features/skydive">Skydive</a> 是 ChatGPT 桌面功能；<a href="https://github.com/bytedance/UI-TARS-desktop">UI-TARS Desktop</a> 以 GUI 模型及本地、远端和浏览器操作器为主。下载 Kiki Dive 请认准 <code>X-T-E-R/kiki-dive</code>。</p>
+        </article>
+        <article class="faq-item">
+          <h3>装了桌面版就能用 MCP 操作手机和虚拟机吗？</h3>
+          <p>桌面包运行 <code>kiki-dive.exe</code>；开发者另建 <code>kikidive</code> CLI，用 <code>kikidive mcp</code> 提供六个桌面工具。远程电脑或虚拟机由兼容 <code>kiki.cua.provider.v1</code> 的提供方接入，Android 需要 adb，Ego 是浏览器工具。这些不是六个桌面方法自带的远端设备。</p>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>Kiki Dive · 桌面版 0.6.0 预发布 · 免费开源</span>
+      <div class="footer-links">
+        <a href="../">English</a>
+        <a href="https://github.com/X-T-E-R/kiki-dive">GitHub</a>
+        <a href="https://github.com/X-T-E-R/kiki-dive/releases">Releases</a>
+        <a href="../llms.txt">llms.txt</a>
+        <a href="../llms-full.txt">llms-full.txt</a>
+        <a href="../sitemap.xml">sitemap.xml</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    document.querySelectorAll('[data-copy-target]').forEach(function (button) {
+      var defaultLabel = button.textContent;
+      function flash(label) {
+        button.textContent = label;
+        button.setAttribute('data-copied', 'true');
+        setTimeout(function () {
+          button.textContent = defaultLabel;
+          button.removeAttribute('data-copied');
+        }, 1800);
+      }
+      function selectTarget(target) {
+        var selection = window.getSelection();
+        if (!selection) return false;
+        var range = document.createRange();
+        range.selectNodeContents(target);
+        selection.removeAllRanges();
+        selection.addRange(range);
+        return true;
+      }
+      button.addEventListener('click', function () {
+        var target = document.getElementById(button.getAttribute('data-copy-target'));
+        if (!target) return;
+        var text = target.textContent.trim();
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(function () {
+            flash('已复制');
+          }, function () {
+            if (selectTarget(target)) flash('已选中，请按 Ctrl+C 复制');
+          });
+          return;
+        }
+        if (selectTarget(target)) flash('已选中，请按 Ctrl+C 复制');
+      });
+    });
+  </script>
+</body>
+</html>

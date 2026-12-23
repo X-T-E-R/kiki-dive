@@ -1,0 +1,90 @@
+# Embedded copy of weiyangzen/zenpi @ 4089754ff680e25547bb60c6efef5876fff92c45.
+# Upstream license: MIT + NO CLAUDE License (MITNC-1.0) — see LICENSE in this directory.
+# Local patch manifest (kept minimal for upstream alignment):
+#   1. Package renamed to `zenpi-embedded` (library/binary crate name `zenpi` preserved),
+#      workspace-compatible `unicode-segmentation`, removed ignored member `[profile.release]`/`[patch.crates-io]`.
+#   2. Windows Job Object process-tree supervision + CREATE_NO_WINDOW (`src/tools.rs`, `src/win_process.rs`).
+#   3. Windows WSAPoll readiness wait for non-blocking HTTP/SSE transport (`src/backend/transport.rs`).
+#   4. In-process Rust `Context` hook without breaking parallel ReadOnly batches (`src/core.rs`).
+#   5. Narrow `HostDelivery` permission class, default-deny (`src/tools.rs`, `src/approval.rs`, `src/core.rs`, etc.).
+#   6. `ToolInvocation` private `conclude_turn` ticket & full-batch stop voting (`src/core.rs`, `src/tools.rs`).
+#   7. `dag_spawn` hard isolation stripping `HostDelivery` & `send_user_message` (`src/dag.rs`, `src/tools.rs`, `src/headless.rs`).
+
+[package]
+name = "zenpi-embedded"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Embedded weiyangzen/zenpi agent runtime with Windows and HostDelivery patches"
+license-file = "LICENSE"
+repository = "https://github.com/weiyangzen/zenpi"
+readme = "README.md"
+keywords = ["agent", "tui", "headless", "jsonl", "rust"]
+
+[lib]
+name = "zenpi"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zenpi"
+path = "src/main.rs"
+
+[features]
+default = []
+dev-fixtures = []
+# Android/desktop remote host: TLS listener, pairing QR code and certificate
+# generation. Off by default; the core binary never builds it.
+remote = ["dep:rcgen", "dep:qrcode"]
+
+[dependencies]
+base64 = "0.23"
+crossterm = { version = "0.29", features = ["bracketed-paste"] }
+getrandom = "0.2"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"], optional = true }
+qrcode = { version = "0.14", default-features = false, optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+ring = "0.17"
+httpdate = "1.0"
+ignore = "0.4"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+toml = "0.9"
+unicode-width = "0.2"
+unicode-segmentation = "1.13"
+ureq = { version = "3.4", default-features = true, features = ["json"] }
+url = "2.5"
+yaml_serde = "0.10"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+quircs = "0.10"
+tempfile = "3.23"
+
+[[example]]
+name = "runtime_budget_probe"
+path = "tools/runtime_budget_probe.rs"
+
+# Also `include!`d by remote_security, so it cannot carry an inner `cfg`.
+[[test]]
+name = "remote_auth"
+path = "tests/remote_auth.rs"
+required-features = ["remote"]
+
+[[example]]
+name = "remote_qr_fixture"
+path = "tools/remote_qr_fixture.rs"
+required-features = ["remote"]

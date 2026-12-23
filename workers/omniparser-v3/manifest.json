@@ -1,0 +1,141 @@
+{
+  "schema_version": 1,
+  "pack_id": "omniparser-v3-torchscript-mit",
+  "protocol": "cua-perception/1",
+  "identity": {
+    "name": "omniparser-icon-detect-v3",
+    "version": "2026-09-23",
+    "source_url": "https://huggingface.co/microsoft/OmniParser-v2.0",
+    "source_revision": "f55d0750e5b94db2125ef0b45b0fa4a85ddc59b4",
+    "source_updated_at": "2026-09-23T16:04:13.000Z",
+    "license": "MIT",
+    "extension": {
+      "id": "omniparser-v3",
+      "version": "0.1.0"
+    }
+  },
+  "detector": {
+    "role": "icon-detect-v3",
+    "family": "OmniParser icon_detect_v3 (YOLOv9-E fine-tuned from MIT MultimediaTechLab/YOLO, self-contained TorchScript)",
+    "license": "MIT",
+    "filename": "icon_detect_v3-model.pt",
+    "source_path": "icon_detect_v3/model.pt",
+    "sha256": "11c6cbb77f22569fab22d86c76407a83ec81ab89dbfe28279854822d6e3fb00c",
+    "size": 281182680,
+    "url": "https://huggingface.co/microsoft/OmniParser-v2.0/resolve/f55d0750e5b94db2125ef0b45b0fa4a85ddc59b4/icon_detect_v3/model.pt",
+    "license_artifact": {
+      "filename": "icon_detect_v3-LICENSE",
+      "source_path": "icon_detect_v3/LICENSE",
+      "sha256": "646f8936b8ddcd14e13e578ff6857e368780b0d1a4f6066bee89211923a373e2",
+      "size": 1073,
+      "url": "https://huggingface.co/microsoft/OmniParser-v2.0/resolve/f55d0750e5b94db2125ef0b45b0fa4a85ddc59b4/icon_detect_v3/LICENSE"
+    },
+    "imgsz": 1280,
+    "strides": [
+      8,
+      16,
+      32
+    ],
+    "conf_threshold": 0.05,
+    "iou_threshold": 0.45,
+    "letterbox_anchor": "top_left",
+    "letterbox_fill": [
+      114,
+      114,
+      114
+    ],
+    "resize_filter": "bilinear",
+    "normalize": "float32_chw_div_255",
+    "class_mode": "single_class_interactable",
+    "output_order": "for stride i in strides: outputs[2*i] = cls_logits [1,1,G,G], outputs[2*i+1] = box_ltrb [1,4,G,G] where G = imgsz // stride_i",
+    "decode_formula": "score = sigmoid(cls_logits); cx = gx + 0.5; cy = gy + 0.5; box = [(cx - left) * stride, (cy - top) * stride, (cx + right) * stride, (cy + bottom) * stride]; keep score > conf_threshold; NMS with iou_threshold; unmap boxes / scale and clamp x to [0, orig_w], y to [0, orig_h]",
+    "runtime_engine": "pytorch_torchscript",
+    "runtime_requirements": [
+      "python>=3.10",
+      "torch (torch.jit.load(..., map_location='cpu').eval())",
+      "torchvision (torchvision.ops.nms)",
+      "numpy",
+      "Pillow"
+    ],
+    "not_required": [
+      "onnxruntime (TorchScript cannot be loaded by ort)",
+      "ultralytics"
+    ],
+    "authority": "Microsoft model card for microsoft/OmniParser-v2.0 at revision f55d0750e5b94db2125ef0b45b0fa4a85ddc59b4"
+  },
+  "icon_caption": {
+    "pack_id": "omniparser-icon-caption-mit",
+    "optional": true,
+    "default_enabled": false,
+    "license": "MIT",
+    "runtime_engine": "pytorch_transformers",
+    "runtime_requirements": [
+      "torch",
+      "transformers (Florence-2 custom code via trust_remote_code=True)",
+      "safetensors",
+      "Pillow"
+    ],
+    "prompt_token": "<CAPTION>",
+    "artifacts": [
+      {
+        "role": "icon-caption-weights",
+        "filename": "icon_caption-model.safetensors",
+        "source_path": "icon_caption/model.safetensors",
+        "model_filename": "model.safetensors",
+        "sha256": "01b934b0fe2d07b181e2d07752f16ae27c9d0ea88ddffe13a9a003aa9680f233",
+        "size": 1083916964,
+        "url": "https://huggingface.co/microsoft/OmniParser-v2.0/resolve/f55d0750e5b94db2125ef0b45b0fa4a85ddc59b4/icon_caption/model.safetensors",
+        "required": true
+      },
+      {
+        "role": "model-config",
+        "filename": "icon_caption-config.json",
+        "source_path": "icon_caption/config.json",
+        "model_filename": "config.json",
+        "sha256": "1c3c63bb16910b8fa7f3b74fb7ae4c8ffefbe7b008847e2e0b21be6aa807593b",
+        "size": 5748,
+        "url": "https://huggingface.co/microsoft/OmniParser-v2.0/resolve/f55d0750e5b94db2125ef0b45b0fa4a85ddc59b4/icon_caption/config.json",
+        "required": true
+      },
+      {
+        "role": "generation-config",
+        "filename": "icon_caption-generation_config.json",
+        "source_path": "icon_caption/generation_config.json",
+        "model_filename": "generation_config.json",
+        "sha256": "a2ef03e814a7ecbf6fcfe7479afd3e7385c6800202fcede1dc1bc01849375464",
+        "size": 292,
+        "url": "https://huggingface.co/microsoft/OmniParser-v2.0/resolve/f55d0750e5b94db2125ef0b45b0fa4a85ddc59b4/icon_caption/generation_config.json",
+        "required": true
+      },
+      {
+        "role": "license-text",
+        "filename": "icon_caption-LICENSE",
+        "source_path": "icon_caption/LICENSE",
+        "model_filename": "LICENSE",
+        "sha256": "d9a1b1e30d633d5732ea18e3cba9538d293ebc53e1a9e4e96ab739e0c5c4f1cb",
+        "size": 1140,
+        "url": "https://huggingface.co/microsoft/OmniParser-v2.0/resolve/f55d0750e5b94db2125ef0b45b0fa4a85ddc59b4/icon_caption/LICENSE",
+        "required": false
+      }
+    ]
+  },
+  "license_metadata": {
+    "detector": "MIT",
+    "icon_caption": "MIT",
+    "torch_runtime": "BSD-3-Clause",
+    "torchvision_runtime": "BSD-3-Clause",
+    "transformers_runtime": "Apache-2.0",
+    "model_card_url": "https://huggingface.co/microsoft/OmniParser-v2.0",
+    "notice": "Per Microsoft model card (revision f55d0750e5b94db2125ef0b45b0fa4a85ddc59b4): icon_detect_v3 and icon_caption are MIT licensed. Unlike icon_detect (YOLOv8/Ultralytics, AGPL-3.0-only), no AGPL obligation applies to this pack.",
+    "limitations": [
+      "Chinese OCR is not part of this pack; only the English PP-OCRv5 recognizer is pinned in pack ppocrv5-en-onnx-apache2.",
+      "icon_detect_v3 is single-class (interactable region); detection confidence alone does not prove an element is clickable."
+    ]
+  },
+  "protocol_constraints": {
+    "max_frame_bytes": 16777216,
+    "max_image_bytes": 8388608,
+    "max_image_dimension": 8192,
+    "max_image_pixels": 33554432
+  }
+}

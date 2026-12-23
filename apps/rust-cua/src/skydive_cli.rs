@@ -1,0 +1,3440 @@
+//! Production thin CLI shell for `rust-cua skydive`.
+//!
+//! - P2 (TBO), P3 (usage) and P4 (feedback) call the real CPR HTTP client with
+//!   redacted error handling.
+//! - `connect` delegates session receive/frame-pump/execution/recording to
+//!   `cua_brain::skydive::session::run_decoupled_session` over a dedicated
+//!   non-blocking E1 frame source and out-of-band E1 emergency stop port.
+//! - `replay` replays recorded redacted JSONL traces offline (zero network
+//!   requests, zero API key) through the real `CommandAccumulator` +
+//!   `SkydiveDispatcher` -> E1 `CoreAction::Batch` (or `--dry-run`).
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use cua_brain::catalog::CPR_SKYDIVE_KEY_ENV;
+use cua_brain::contracts::{E1ActionReceipt, E1ActionStatus};
+use cua_brain::key_ref::{EnvAndFileKeyStore, KeyRef, KeyRefStore, SecretValue};
+use cua_brain::local_guard::{LocalModePolicy, check_endpoint_str};
+use cua_brain::routing::BrainError;
+use cua_brain::skydive::cpr_http::{
+    CprClientConfig, CprError, CprHttpClient, FeedbackCause, FeedbackReceipt, FeedbackRequest,
+    PrimaryDotResponse, SkydiveMediaMode, WhamUsageResponse,
+};
+use cua_brain::skydive::dispatcher::{
+    AutoElapsedConfirmation, ConfirmationSink, DispatcherConfig, E1ControlSink,
+    FailClosedConfirmation, SkydiveDispatcher, SleepModel,
+};
+use cua_brain::skydive::recorder::{SessionMeta, SessionRecorder};
+use cua_brain::skydive::replay::{
+    TraceReplaySummary, inspect_trace_for_replay, replay_events_with_audit,
+};
+use cua_brain::skydive::session::{
+    CapturedVideoFrame, ConfirmHub, DEFAULT_MEDIA_FRESHNESS_MAX_AGE, DEFAULT_VIDEO_PATCH_BUDGET,
+    DecoupledSessionConfig, EmergencyStopPort, FrameSource, SessionFuture, SkydiveVideoConfig,
+    UserTextFollowUp, run_decoupled_session,
+};
+use cua_brain::skydive::transport::native_worker::{WORKER_BOOTSTRAP_ARG, run_stdio_worker_main};
+use cua_brain::skydive::transport::{
+    RtcTrackSelection, RtcTransportConfig, TransportError, TransportFuture, open_transport,
+};
+use cua_brain::catalog::{
+    DeliveryPort, DiveToolCatalog, ToolCapability, ToolChannel, ViewFilter,
+};
+use cua_contract::EffectiveDelivery;
+use cua_brain::skydive::{
+    ActionGuardSink, BootstrapRequest, CloseReason, DisplayPolicy, DisplayStrategy, FocusScope,
+    NegotiatedToolSet, SharedToolAuthorization, SkydiveClient, SkydiveError, SkydiveRtcTransport,
+    SkydiveStateStore, SkydiveToolExecutor, ToolRouter, TransportEvent, TransportStats,
+    VideoPixelFormat, resolve_active_display, resolve_authorized_displays,
+};
+use cua_brain::skydive::protocol::{DEFAULT_TOOL_RESULT_BYTES, build_session_closed_json};
+#[cfg(windows)]
+use cua_brain::skydive::AllowedWindowPolicy;
+use cua_contract::{
+    BatchReceipt, CaptureRequest, ClientIdentity, CoreAction, CoreIpcRequest, CoreIpcResponse,
+    Envelope, ExecutionEpoch, ExecutionMode, GrantOwner, InputDomain, LeaseToken, MonitorInfo,
+    Rect, StopReport,
+};
+use deskdive::cli::ExitStatusCode;
+use deskdive::config::{
+    AppConfig as DeskAppConfig, SkydiveAccessMethod, SkydiveCursorSpeed, SkydiveDisplayScope,
+    SkydiveDisplayStrategy, SkydiveDrawingProfile, SkydiveMediaMode as GatewayMediaMode,
+    SkydiveVideoQualityPolicy, SkydiveVideoSettings, default_config_dir,
+};
+use deskdive::overlay::{
+    HudOptions, NoopOverlay, Overlay, OverlayEvent, platform_overlay_with_options,
+};
+use futures::StreamExt;
+use serde::Serialize;
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+pub use crate::desktop_hud::{
+    HudActionGuard, HudConfirmationSink, HudOverlayRenderSink, OverlayRuntime,
+};
+use crate::brain_run::map_brain_error;
+use crate::e1_client::{E1Client, E1ClientError, E1SubmitOutcome};
+use crate::error::{CodedError, Error};
+#[cfg(windows)]
+use crate::native_capture::{FocusWindowActionGuard, Win32WindowFocusHost};
+use crate::native_capture::{HybridSkydiveFrameSource, decode_e1_observation};
+use crate::redact::{REDACTED, redact_text};
+use crate::replay::wall_clock_ms;
+use crate::skydive_audio::{
+    AudioUplinkHandle, SkydiveAudioUplinkConfig, SkydiveAudioUplinkRuntime, UplinkPcmInput,
+    spawn_skydive_audio_uplink,
+};
+use crate::tool_wiring::{
+    FrozenViewSkydiveExecutor, HostInvocationConfig, IpcDeliveryPort, all_tool_capabilities,
+    engine_permission, mount_configured_targets, register_delivery_tools_filtered,
+    register_display_tools, register_focus_tools,
+};
+
+/// Default CPR relay gateway base URL placeholder (override with your configured relay endpoint).
+pub const SKYDIVE_DEFAULT_ENDPOINT: &str = "https://relay.example.invalid";
+/// Official ChatGPT/Codex direct endpoint (used for local OAuth access method).
+pub const SKYDIVE_OFFICIAL_DIRECT_ENDPOINT: &str = "https://chatgpt.com";
+/// Optional environment override for the official local OAuth SkyDive endpoint.
+pub const SKYDIVE_DIRECT_ENDPOINT_ENV: &str = "RUSTCUA_SKYDIVE_DIRECT_ENDPOINT";
+/// Credential key reference for local OAuth access tokens.
+pub const SKYDIVE_OAUTH_TOKEN_ENV: &str = "SKYDIVE_OAUTH_TOKEN";
+/// Async readiness hook invoked after connect validation and before E1 use.
+pub(crate) type E1ReadyHook =
+    Arc<dyn Fn() -> SessionFuture<'static, Result<(), Error>> + Send + Sync>;
+/// Module providing the Skydive client implementation.
+pub const SKYDIVE_CLIENT_MODULE: &str = "cua_brain::skydive";
+/// E1 lease TTL requested for Skydive sessions.
+const E1_LEASE_TTL_MS: u64 = 60_000;
+/// Renew lease proactively before expiry at idle batch boundaries.
+const E1_LEASE_RENEW_AFTER: Duration = Duration::from_secs(45);
+
+fn coded(exit: ExitStatusCode, code: &'static str, detail: impl Into<String>) -> Error {
+    Box::new(CodedError::with_detail(
+        exit,
+        code,
+        redact_text(&detail.into()),
+        true,
+    ))
+}
+
+/// Build the private credential store for the Skydive key (with read-only legacy
+/// fallback to `~/.config/deskdive/env` when using the default `~/.kikidive` home).
+pub fn skydive_credential_store() -> Result<EnvAndFileKeyStore, Error> {
+    let root = default_config_dir().ok_or_else(|| {
+        coded(
+            ExitStatusCode::Config,
+            "config_unavailable",
+            "Home directory unavailable.",
+        )
+    })?;
+    Ok(EnvAndFileKeyStore::new(root.join("env"))
+        .with_read_fallback(deskdive::config::legacy_env_fallback_path(&root)))
+}
+
+/// Key reference for `CPR_SKYDIVE_CLIENT_KEY`.
+pub fn skydive_key_ref() -> Result<KeyRef, Error> {
+    KeyRef::new(CPR_SKYDIVE_KEY_ENV).map_err(|error| -> Error {
+        Box::new(CodedError::with_detail(
+            ExitStatusCode::Config,
+            "skydive_credential_invalid",
+            error.to_string(),
+            true,
+        ))
+    })
+}
+
+/// Whether a Skydive credential is currently resolvable.
+#[must_use]
+pub fn skydive_credential_present() -> bool {
+    let Ok(store) = skydive_credential_store() else {
+        return false;
+    };
+    let Ok(key_ref) = skydive_key_ref() else {
+        return false;
+    };
+    matches!(store.resolve(&key_ref), Ok((Some(_), _)))
+}
+
+/// Resolve the Skydive credential from the environment or private file for an
+/// arbitrary key reference name (defaults to `CPR_SKYDIVE_CLIENT_KEY`).
+pub fn skydive_credential_with_env(key_name: Option<&str>) -> Result<SecretValue, Error> {
+    let store = skydive_credential_store()?;
+    let key_name = key_name
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(CPR_SKYDIVE_KEY_ENV);
+    let key_ref = KeyRef::new(key_name).map_err(|error| -> Error {
+        Box::new(CodedError::with_detail(
+            ExitStatusCode::Config,
+            "skydive_credential_invalid",
+            redact_text(&error.to_string()),
+            true,
+        ))
+    })?;
+    let missing = || -> Error {
+        Box::new(CodedError::with_detail(
+            ExitStatusCode::Config,
+            "skydive_credential_missing",
+            format!(
+                "Set {key_name} or store it in the private credential file before using Skydive."
+            ),
+            true,
+        ))
+    };
+    match store.resolve(&key_ref) {
+        Ok((Some(value), _)) => Ok(value),
+        Ok((None, _)) | Err(BrainError::MissingCredential { .. }) => Err(missing()),
+        Err(error) => Err(Box::new(CodedError::with_detail(
+            ExitStatusCode::Config,
+            "skydive_credential_unavailable",
+            redact_text(&error.to_string()),
+            true,
+        ))),
+    }
+}
+
+/// Resolve the Skydive credential from the environment or private file.
+pub fn skydive_credential() -> Result<SecretValue, Error> {
+    skydive_credential_with_env(None)
+}
+
+/// Validate and normalize a Skydive gateway endpoint.
+pub fn validate_skydive_endpoint(raw: &str) -> Result<String, Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Box::new(CodedError::with_detail(
+            ExitStatusCode::Config,
+            "skydive_endpoint_not_configured",
+            "No SkyDive relay endpoint is configured. Pass --endpoint <URL> or set ui.skydive_gateway.base_url in deskdive.toml.",
+            true,
+        )));
+    }
+    let url = url::Url::parse(trimmed).map_err(|error| {
+        CodedError::with_detail(
+            ExitStatusCode::Config,
+            "invalid_endpoint",
+            format!("Invalid Skydive endpoint: {error}"),
+            true,
+        )
+    })?;
+    if url.host_str().is_some_and(|host| {
+        let lower = host.to_ascii_lowercase();
+        lower == "invalid" || lower.ends_with(".invalid")
+    }) {
+        return Err(Box::new(CodedError::with_detail(
+            ExitStatusCode::Config,
+            "skydive_endpoint_not_configured",
+            "No SkyDive relay endpoint is configured (placeholder .invalid host). Pass --endpoint <URL> or set ui.skydive_gateway.base_url in deskdive.toml.",
+            true,
+        )));
+    }
+    let loopback = url
+        .host_str()
+        .is_some_and(|host| matches!(host, "localhost" | "127.0.0.1" | "::1"));
+    if url.scheme() != "https" && !(loopback && url.scheme() == "http") {
+        return Err(Box::new(CodedError::with_detail(
+            ExitStatusCode::Config,
+            "invalid_endpoint",
+            "The Skydive endpoint must use https.",
+            true,
+        )));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(Box::new(CodedError::with_detail(
+            ExitStatusCode::Config,
+            "invalid_endpoint",
+            "The Skydive endpoint must not embed credentials.",
+            true,
+        )));
+    }
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
+/// Map a CPR error with redaction of the active credential secret.
+pub fn map_cpr_error_with_secret(error: CprError, secret: Option<&str>) -> Error {
+    let (exit, code) = match &error {
+        CprError::InvalidConfig(_) => (ExitStatusCode::Config, "invalid_skydive_config"),
+        CprError::InvalidCredential(_) => (ExitStatusCode::Config, "invalid_skydive_credential"),
+        CprError::InvalidOffer(_) | CprError::Encode { .. } => {
+            (ExitStatusCode::Config, "invalid_skydive_request")
+        }
+        CprError::Http { status, .. } if matches!(*status, 401 | 403) => {
+            (ExitStatusCode::Config, "skydive_unauthorized")
+        }
+        CprError::InvalidResponse { .. } => {
+            (ExitStatusCode::Unavailable, "skydive_invalid_response")
+        }
+        CprError::Timeout { .. } | CprError::Network { .. } => {
+            (ExitStatusCode::Unavailable, "skydive_unreachable")
+        }
+        CprError::PayloadTooLarge { .. }
+        | CprError::ResponseTooLarge { .. }
+        | CprError::Http { .. } => (ExitStatusCode::Unavailable, "skydive_request_failed"),
+    };
+    let mut detail = error.to_string();
+    if let Some(secret) = secret.map(str::trim).filter(|value| value.len() >= 4) {
+        detail = detail.replace(secret, REDACTED);
+    }
+    Box::new(CodedError::with_detail(
+        exit,
+        code,
+        redact_text(&detail),
+        true,
+    ))
+}
+
+/// Map a CPR error with default redaction.
+pub fn map_cpr_error(error: CprError) -> Error {
+    map_cpr_error_with_secret(error, None)
+}
+
+/// Map a high-level Skydive error to a redacted coded CLI error.
+pub fn map_skydive_error(error: SkydiveError, secret: Option<&str>) -> Error {
+    match error {
+        SkydiveError::Cpr(error) => map_cpr_error_with_secret(error, secret),
+        SkydiveError::MediaModeMismatch { expected, echoed } => Box::new(CodedError::with_detail(
+            ExitStatusCode::Config,
+            "skydive_media_mode_mismatch",
+            redact_text(&format!(
+                "Skydive P1 echoed media mode {echoed:?} but the request used {expected:?}; refusing to apply the answer."
+            )),
+            true,
+        )),
+        SkydiveError::SessionIdMismatch { .. } => Box::new(CodedError::with_detail(
+            ExitStatusCode::Unavailable,
+            "skydive_session_mismatch",
+            redact_text(&error.to_string()),
+            true,
+        )),
+        SkydiveError::Timeout(stage) => Box::new(CodedError::with_detail(
+            ExitStatusCode::Unavailable,
+            "skydive_connect_timeout",
+            format!("Skydive handshake timed out waiting for {stage}."),
+            true,
+        )),
+        SkydiveError::TransportClosed(_) | SkydiveError::Transport(_) => {
+            Box::new(CodedError::with_detail(
+                ExitStatusCode::Unavailable,
+                "skydive_connect_failed",
+                redact_text(&error.to_string()),
+                true,
+            ))
+        }
+        SkydiveError::Protocol(_) => Box::new(CodedError::with_detail(
+            ExitStatusCode::Unavailable,
+            "skydive_protocol_error",
+            redact_text(&error.to_string()),
+            true,
+        )),
+        SkydiveError::State(_) => Box::new(CodedError::with_detail(
+            ExitStatusCode::Unavailable,
+            "skydive_state_error",
+            redact_text(&error.to_string()),
+            true,
+        )),
+        SkydiveError::Recorder(_) => Box::new(CodedError::with_detail(
+            ExitStatusCode::Runtime,
+            "skydive_recorder_failed",
+            redact_text(&error.to_string()),
+            true,
+        )),
+    }
+}
+
+fn map_transport_error(error: TransportError, secret: Option<&str>) -> Error {
+    let mut detail = error.to_string();
+    if let Some(secret) = secret.map(str::trim).filter(|value| value.len() >= 4) {
+        detail = detail.replace(secret, REDACTED);
+    }
+    Box::new(CodedError::with_detail(
+        ExitStatusCode::Unavailable,
+        "skydive_transport_error",
+        redact_text(&detail),
+        true,
+    ))
+}
+
+/// Resolved SkyDive HTTP relay target pairing endpoint, credential reference,
+/// and `local_only` policy from a single configuration snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkydiveRelayTarget {
+    endpoint: String,
+    credential_key_env: Option<String>,
+    local_only: bool,
+}
+
+impl SkydiveRelayTarget {
+    /// Resolve the relay endpoint together with its paired credential reference
+    /// and the user's `local_only` setting.
+    ///
+    /// Explicit `--endpoint` overrides the saved gateway URL without inheriting
+    /// the saved gateway's custom `key_env` (preventing cross-gateway credential
+    /// leakage), while still honoring `app.local_only`.
+    pub fn resolve(app: &DeskAppConfig, explicit_endpoint: Option<&str>) -> Result<Self, Error> {
+        let (endpoint, credential_key_env) = if let Some(raw) = explicit_endpoint
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            (validate_skydive_endpoint(raw)?, None)
+        } else {
+            let gateway = &app.ui.skydive_gateway;
+            let endpoint = validate_skydive_endpoint(gateway.base_url.trim())?;
+            let key_env = gateway
+                .key_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned);
+            (endpoint, key_env)
+        };
+        Ok(Self {
+            endpoint,
+            credential_key_env,
+            local_only: app.local_only,
+        })
+    }
+
+    #[must_use]
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    #[must_use]
+    pub fn credential_key_env(&self) -> Option<&str> {
+        self.credential_key_env.as_deref()
+    }
+
+    #[must_use]
+    pub fn local_only(&self) -> bool {
+        self.local_only
+    }
+}
+
+fn http_client(target: &SkydiveRelayTarget) -> Result<(CprHttpClient, String), Error> {
+    if target.local_only {
+        check_endpoint_str(LocalModePolicy::LocalOnly, &target.endpoint)
+            .map_err(map_brain_error)?;
+    }
+    let credential = skydive_credential_with_env(target.credential_key_env.as_deref())?;
+    let secret = credential.expose().to_owned();
+    let config = CprClientConfig::new(secret.clone()).with_base_url(target.endpoint.clone());
+    let client = CprHttpClient::new(config)
+        .map_err(|error| map_cpr_error_with_secret(error, Some(&secret)))?;
+    Ok((client, secret))
+}
+
+/// Fetch the primary TBO selection (P2).
+pub async fn fetch_primary_dot(target: &SkydiveRelayTarget) -> Result<PrimaryDotResponse, Error> {
+    let (client, secret) = http_client(target)?;
+    client
+        .fetch_primary_dot()
+        .await
+        .map_err(|error| map_cpr_error_with_secret(error, Some(&secret)))
+}
+
+/// Fetch the account usage snapshot (P3).
+pub async fn fetch_wham_usage(target: &SkydiveRelayTarget) -> Result<WhamUsageResponse, Error> {
+    let (client, secret) = http_client(target)?;
+    client
+        .fetch_wham_usage()
+        .await
+        .map_err(|error| map_cpr_error_with_secret(error, Some(&secret)))
+}
+
+/// What is sent. People paste logs into a description, and logs may hold keys.
+fn feedback_request(
+    cause: FeedbackCause,
+    description: &str,
+    share_email: bool,
+    session_id: Option<&str>,
+) -> Result<FeedbackRequest, CprError> {
+    let session = match session_id {
+        Some(id) if !id.trim().is_empty() => json!({ "id": id }),
+        _ => json!({}),
+    };
+    FeedbackRequest::new(cause, redact_text(description), share_email, session)
+}
+
+/// Submit user feedback (P4).
+pub async fn submit_feedback(
+    target: &SkydiveRelayTarget,
+    cause: FeedbackCause,
+    description: &str,
+    share_email: bool,
+    session_id: Option<&str>,
+) -> Result<FeedbackReceipt, Error> {
+    let (client, secret) = http_client(target)?;
+    let request = feedback_request(cause, description, share_email, session_id)
+        .map_err(|error| map_cpr_error_with_secret(error, Some(&secret)))?;
+    client
+        .submit_feedback(&request)
+        .await
+        .map_err(|error| map_cpr_error_with_secret(error, Some(&secret)))
+}
+
+// ---------------------------------------------------------------------------
+// E1 execution sink + separate out-of-band EmergencyStopPort
+// ---------------------------------------------------------------------------
+
+enum E1Job {
+    Execute {
+        epoch: ExecutionEpoch,
+        source_frame_id: Option<u64>,
+        action: CoreAction,
+        reply: SyncSender<E1ActionReceipt>,
+    },
+    ExecuteBatch {
+        epoch: ExecutionEpoch,
+        source_frame_id: Option<u64>,
+        steps: Vec<CoreAction>,
+        reply: SyncSender<Result<BatchReceipt, E1ActionReceipt>>,
+    },
+    SetCursorMotion {
+        policy: deskdive::desktop::CursorMotionPolicy,
+        reply: SyncSender<Result<(), String>>,
+    },
+    ReleaseLease {
+        reply: SyncSender<Result<(), String>>,
+    },
+    Shutdown,
+}
+
+struct E1Worker {
+    tx: Sender<E1Job>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Drop for E1Worker {
+    fn drop(&mut self) {
+        let _ = self.tx.send(E1Job::Shutdown);
+        if let Ok(mut guard) = self.thread.lock()
+            && let Some(handle) = guard.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Cloneable handle for out-of-band emergency stop (separate IPC connection,
+/// never blocked behind in-flight submit work) and lease release.
+#[derive(Clone)]
+pub struct E1IpcControlHandle {
+    worker: Arc<E1Worker>,
+    stop_endpoint: PathBuf,
+}
+
+impl E1IpcControlHandle {
+    /// Immediately send `CoreIpcRequest::Stop` on a dedicated IPC client so
+    /// emergency stop never queues behind an in-flight batch or drag.
+    pub fn stop(&self) -> Result<StopReport, String> {
+        let client = E1Client::new(self.stop_endpoint.clone());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|err| format!("E1 stop runtime unavailable: {err}"))?;
+        runtime
+            .block_on(client.stop())
+            .map_err(|err| err.to_string())
+    }
+
+    /// Release the execution lease held by this sink.
+    pub fn release_lease(&self) -> Result<(), String> {
+        let (reply, receiver) = mpsc::sync_channel(1);
+        self.worker
+            .tx
+            .send(E1Job::ReleaseLease { reply })
+            .map_err(|_| "E1 control sink is closed".to_owned())?;
+        receiver
+            .recv()
+            .map_err(|_| "E1 control sink did not answer the release request".to_owned())?
+    }
+}
+
+struct E1EmergencyStopPort {
+    client: E1Client,
+}
+
+impl EmergencyStopPort for E1EmergencyStopPort {
+    fn emergency_stop(&self) -> SessionFuture<'_, Result<StopReport, String>> {
+        Box::pin(async move { self.client.stop().await.map_err(|err| err.to_string()) })
+    }
+}
+
+struct E1SinkState {
+    client: E1Client,
+    form_b_client: deskdive::daemon::LocalIpcClient,
+    cursor_motion_overridden: bool,
+    holder: ClientIdentity,
+    lease: Option<LeaseToken>,
+    lease_acquired_at: Option<Instant>,
+    counter: u64,
+    command_prefix: String,
+}
+
+impl E1SinkState {
+    fn new(endpoint: PathBuf) -> Self {
+        let client = E1Client::new(endpoint.clone());
+        let form_b_client = deskdive::daemon::LocalIpcClient::new(endpoint);
+        Self {
+            client,
+            form_b_client,
+            cursor_motion_overridden: false,
+            holder: ClientIdentity::new(
+                format!("rust-cua-skydive-{}", std::process::id()),
+                GrantOwner::Cli,
+                Some(std::process::id()),
+            ),
+            lease: None,
+            lease_acquired_at: None,
+            counter: 0,
+            command_prefix: format!(
+                "skydive-{}-{}",
+                std::process::id(),
+                Uuid::new_v4().simple()
+            ),
+        }
+    }
+
+    async fn status(&self) -> Result<cua_contract::ControlStatus, (String, String)> {
+        self.client.status().await.map_err(split_client_error)
+    }
+
+    async fn ensure_lease(&mut self) -> Result<(), (String, String)> {
+        let needs_renew = match (&self.lease, self.lease_acquired_at) {
+            (Some(_), Some(at)) if at.elapsed() < E1_LEASE_RENEW_AFTER => false,
+            _ => true,
+        };
+        if !needs_renew {
+            return Ok(());
+        }
+        if let Some(old) = self.lease.take() {
+            let _ = self.client.release_lease(&old).await;
+        }
+        match self
+            .client
+            .acquire_lease(
+                self.holder.clone(),
+                InputDomain::local_desktop(),
+                Some(E1_LEASE_TTL_MS),
+            )
+            .await
+        {
+            Ok(lease) => {
+                self.lease = Some(lease);
+                self.lease_acquired_at = Some(Instant::now());
+                Ok(())
+            }
+            Err(error) => Err(split_client_error(error)),
+        }
+    }
+
+    async fn execute(
+        &mut self,
+        epoch: ExecutionEpoch,
+        source_frame_id: Option<u64>,
+        action: CoreAction,
+    ) -> E1ActionReceipt {
+        if is_inplace_cleanup_or_wait(&action) {
+            // In-place cleanup (`KeyUp`, unpositioned `MouseUp`, `ReleaseAll`, `Stop`, `WaitMs`)
+            // carries no screen coordinates and must never fail on stale E1 observation revisions.
+            return self.submit_core_action(epoch, None, action).await;
+        }
+        let frame_id = source_frame_id.filter(|id| *id != 0);
+        if requires_source_frame(&action) && frame_id.is_none() {
+            return failed_receipt(
+                epoch,
+                "missing_source_frame",
+                "No verified source frame id accompanies this action; refusing to submit it to E1.",
+            );
+        }
+        self.submit_core_action(epoch, frame_id, action).await
+    }
+
+    async fn execute_batch(
+        &mut self,
+        epoch: ExecutionEpoch,
+        source_frame_id: Option<u64>,
+        steps: Vec<CoreAction>,
+    ) -> Result<BatchReceipt, E1ActionReceipt> {
+        if !steps.is_empty() && steps.iter().all(is_inplace_cleanup_or_wait) {
+            // Pure in-place release/cleanup steps omit observation_id via single-step E1 calls
+            // so stale E1 observation revisions can never reject release/stop/hangup/EOF cleanup.
+            let mut items = Vec::with_capacity(steps.len());
+            let mut last_held = cua_contract::HeldInputs::default();
+            for (index, step) in steps.into_iter().enumerate() {
+                let receipt = self.submit_core_action(epoch, None, step).await;
+                last_held.keys = receipt.held_modifiers.clone();
+                if receipt.status != E1ActionStatus::Succeeded {
+                    return Err(receipt);
+                }
+                items.push(cua_contract::StepReceipt {
+                    index,
+                    outcome: cua_contract::StepOutcome::Executed,
+                    receipt: None,
+                    code: receipt.code,
+                    detail: receipt.detail,
+                });
+            }
+            return Ok(BatchReceipt {
+                source_observation_id: 0,
+                items,
+                cleanup: cua_contract::BatchCleanup::default(),
+                held: last_held,
+            });
+        }
+        let Some(frame_id) = source_frame_id.filter(|id| *id != 0) else {
+            return Err(failed_receipt(
+                epoch,
+                "missing_source_frame",
+                "No verified source frame id accompanies this batch; refusing to submit it to E1.",
+            ));
+        };
+        let (lease, envelope) = match self.prepare_submit(epoch, Some(frame_id), true).await {
+            Ok(prepared) => prepared,
+            Err(receipt) => return Err(receipt),
+        };
+        self.client
+            .submit_batch(lease, envelope, steps)
+            .await
+            .map_err(|error| {
+                let (code, detail) = split_client_error(error);
+                if code == "lease_invalid" || code == "lease_expired" {
+                    self.lease = None;
+                    self.lease_acquired_at = None;
+                }
+                failed_receipt(epoch, &code, detail)
+            })
+    }
+
+    async fn prepare_submit(
+        &mut self,
+        epoch: ExecutionEpoch,
+        observation_id: Option<u64>,
+        require_batch: bool,
+    ) -> Result<(LeaseToken, Envelope), E1ActionReceipt> {
+        if let Err((code, detail)) = self.ensure_lease().await {
+            return Err(failed_receipt(epoch, &code, detail));
+        }
+        let Some(lease) = self.lease.clone() else {
+            return Err(failed_receipt(epoch, "e1_busy", "No E1 lease is held."));
+        };
+        let snap = match self.client.status_full().await {
+            Ok(snap) => snap,
+            Err(error) => {
+                let (code, detail) = split_client_error(error);
+                return Err(failed_receipt(epoch, &code, detail));
+            }
+        };
+        if require_batch && !snap.capabilities.desktop_batch {
+            return Err(failed_receipt(
+                epoch,
+                "unsupported_batch",
+                "Resident E1 daemon does not advertise desktop_batch capability; upgrade the resident daemon.",
+            ));
+        }
+        let status = snap.session;
+        self.counter = self.counter.wrapping_add(1);
+        let envelope = Envelope {
+            session_id: status.session_id.clone(),
+            generation_id: status.generation_id,
+            seq: status.next_seq,
+            command_id: format!("{}-{}", self.command_prefix, self.counter),
+            observation_id,
+            scene_revision: status.scene_revision,
+        };
+        Ok((lease, envelope))
+    }
+
+    async fn submit_core_action(
+        &mut self,
+        epoch: ExecutionEpoch,
+        observation_id: Option<u64>,
+        core_action: CoreAction,
+    ) -> E1ActionReceipt {
+        let require_batch = matches!(core_action, CoreAction::Batch { .. });
+        let (lease, envelope) =
+            match self.prepare_submit(epoch, observation_id, require_batch).await {
+                Ok(prepared) => prepared,
+                Err(receipt) => return receipt,
+            };
+        match self.client.submit(lease, envelope, core_action).await {
+            Ok(E1SubmitOutcome::Submitted(receipt)) => {
+                // Single-step E1 submits run `work.after`, which advances E1's
+                // active `observation_id` beyond `receipt.observation_id`.
+                // Read back the authoritative post-action `observation_id` so
+                // subsequent segments in the same Skydive batch never hit
+                // `Stale observation`.
+                let latest_obs_id = self
+                    .client
+                    .status()
+                    .await
+                    .ok()
+                    .and_then(|s| s.observation_id)
+                    .filter(|id| *id > receipt.observation_id)
+                    .unwrap_or(receipt.observation_id);
+                E1ActionReceipt {
+                    epoch,
+                    status: E1ActionStatus::Succeeded,
+                    code: None,
+                    detail: None,
+                    output: Some(json!({
+                        "observation_id": latest_obs_id,
+                        "queued_ms": receipt.queued_ms,
+                        "execution_ms": receipt.execution_ms,
+                    })),
+                    held_modifiers: Vec::new(),
+                }
+            }
+            Ok(E1SubmitOutcome::BatchSubmitted(receipt)) => collapse_batch_receipt(epoch, &receipt),
+            Ok(E1SubmitOutcome::Planned { .. }) => failed_receipt(
+                epoch,
+                "planned_not_executed",
+                "E1 planned the action without executing it (dry-run or guide mode).",
+            ),
+            Ok(E1SubmitOutcome::Accepted) => failed_receipt(
+                epoch,
+                "unexpected_response",
+                "E1 returned an unexpected submit response.",
+            ),
+            Err(error) => {
+                let (code, detail) = split_client_error(error);
+                if code == "lease_invalid" || code == "lease_expired" {
+                    self.lease = None;
+                    self.lease_acquired_at = None;
+                }
+                failed_receipt(epoch, &code, detail)
+            }
+        }
+    }
+
+    async fn set_cursor_motion(
+        &mut self,
+        policy: cua_contract::CursorMotionPolicy,
+    ) -> Result<(), String> {
+        // Never mutate daemon motion policy before holding a valid E1 lease (H04).
+        if !matches!(policy, cua_contract::CursorMotionPolicy::Pacing) {
+            self.ensure_lease()
+                .await
+                .map_err(|(code, detail)| format!("{code}: {detail}"))?;
+        }
+        self.form_b_client
+            .set_cursor_motion(policy)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.cursor_motion_overridden =
+            !matches!(policy, cua_contract::CursorMotionPolicy::Pacing);
+        Ok(())
+    }
+
+    async fn reset_cursor_motion(&mut self) {
+        if self.cursor_motion_overridden {
+            let _ = self
+                .form_b_client
+                .set_cursor_motion(cua_contract::CursorMotionPolicy::Pacing)
+                .await;
+            self.cursor_motion_overridden = false;
+        }
+    }
+
+    async fn release_lease(&mut self) -> Result<(), String> {
+        self.reset_cursor_motion().await;
+        self.lease_acquired_at = None;
+        let Some(lease) = self.lease.take() else {
+            return Ok(());
+        };
+        match self.client.release_lease(&lease).await {
+            // It went back when the user took over.
+            Err(error) if matches!(error.code_str(), "lease_invalid" | "lease_expired") => Ok(()),
+            released => released.map_err(|error| error.to_string()),
+        }
+    }
+}
+
+fn is_inplace_cleanup_or_wait(action: &CoreAction) -> bool {
+    matches!(
+        action,
+        CoreAction::KeyUp { .. }
+            | CoreAction::MouseUp { target: None, .. }
+            | CoreAction::ReleaseAll
+            | CoreAction::Stop
+            | CoreAction::WaitMs(_)
+    )
+}
+
+fn requires_source_frame(action: &CoreAction) -> bool {
+    match action {
+        CoreAction::Move { .. }
+        | CoreAction::Click { .. }
+        | CoreAction::Drag { .. }
+        | CoreAction::Scroll { .. }
+        | CoreAction::Key { .. }
+        | CoreAction::Text(_)
+        | CoreAction::Inspect { .. }
+        | CoreAction::Batch { .. } => true,
+        CoreAction::MouseDown { target, .. } | CoreAction::MouseUp { target, .. } => {
+            target.is_some()
+        }
+        CoreAction::KeyDown { .. }
+        | CoreAction::KeyUp { .. }
+        | CoreAction::ReleaseAll
+        | CoreAction::WaitMs(_)
+        | CoreAction::Stop => false,
+    }
+}
+
+fn split_client_error(error: E1ClientError) -> (String, String) {
+    let code = error.code_str().to_owned();
+    let detail = match error {
+        E1ClientError::Busy(owner) => {
+            format!("The desktop is controlled by another E1 client ({owner:?})")
+        }
+        E1ClientError::Ipc { message, .. } => message,
+        other => other.to_string(),
+    };
+    (code, detail)
+}
+
+fn collapse_batch_receipt(epoch: ExecutionEpoch, batch: &BatchReceipt) -> E1ActionReceipt {
+    let receipts = E1ActionReceipt::from_batch_receipt(epoch, batch);
+    let mut first_succeeded = None;
+    for mut receipt in receipts {
+        receipt.held_modifiers = batch.held.keys.clone();
+        if receipt.status != E1ActionStatus::Succeeded {
+            return receipt;
+        }
+        if first_succeeded.is_none() {
+            first_succeeded = Some(receipt);
+        }
+    }
+    first_succeeded.unwrap_or_else(|| {
+        failed_receipt(
+            epoch,
+            "unexpected_response",
+            "E1 returned an empty batch receipt.",
+        )
+    })
+}
+
+fn failed_receipt(epoch: ExecutionEpoch, code: &str, detail: impl Into<String>) -> E1ActionReceipt {
+    E1ActionReceipt {
+        epoch,
+        status: E1ActionStatus::Failed,
+        code: Some(code.to_owned()),
+        detail: Some(redact_text(&detail.into())),
+        output: None,
+        held_modifiers: Vec::new(),
+    }
+}
+
+/// Production E1 sink: acquires the E1 lease, submits each action/batch through
+/// the single core IPC surface, and exposes an out-of-band stop handle.
+pub struct E1IpcControlSink {
+    worker: Arc<E1Worker>,
+    stop_endpoint: PathBuf,
+}
+
+impl E1IpcControlSink {
+    /// Connect to the E1 core IPC endpoint and verify it answers status.
+    pub fn connect(endpoint: &Path) -> Result<Self, Error> {
+        let endpoint_owned = endpoint.to_path_buf();
+        let (tx, rx) = mpsc::channel::<E1Job>();
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let thread = std::thread::Builder::new()
+            .name("skydive-e1-sink".to_owned())
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(format!("E1 runtime unavailable: {error}")));
+                        return;
+                    }
+                };
+                let mut state = E1SinkState::new(endpoint_owned);
+                match runtime.block_on(state.status()) {
+                    Ok(_) => {
+                        if ready_tx.send(Ok(())).is_err() {
+                            return;
+                        }
+                    }
+                    Err((code, detail)) => {
+                        let _ = ready_tx.send(Err(format!("{code}: {detail}")));
+                        return;
+                    }
+                }
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        E1Job::Execute {
+                            epoch,
+                            source_frame_id,
+                            action,
+                            reply,
+                        } => {
+                            let receipt = runtime
+                                .block_on(state.execute(epoch, source_frame_id, action));
+                            let _ = reply.send(receipt);
+                        }
+                        E1Job::ExecuteBatch {
+                            epoch,
+                            source_frame_id,
+                            steps,
+                            reply,
+                        } => {
+                            let result = runtime
+                                .block_on(state.execute_batch(epoch, source_frame_id, steps));
+                            let _ = reply.send(result);
+                        }
+                        E1Job::SetCursorMotion { policy, reply } => {
+                            let result = runtime.block_on(state.set_cursor_motion(policy));
+                            let _ = reply.send(result);
+                        }
+                        E1Job::ReleaseLease { reply } => {
+                            let result = runtime.block_on(state.release_lease());
+                            let _ = reply.send(result);
+                        }
+                        E1Job::Shutdown => break,
+                    }
+                }
+                runtime.block_on(state.reset_cursor_motion());
+            })
+            .map_err(|error| {
+                coded(
+                    ExitStatusCode::Runtime,
+                    "e1_unreachable",
+                    format!("Could not start the E1 sink thread: {error}"),
+                )
+            })?;
+        let ready = ready_rx.recv().map_err(|_| {
+            coded(
+                ExitStatusCode::Unavailable,
+                "e1_unreachable",
+                "The E1 sink thread stopped before answering status.",
+            )
+        })?;
+        if let Err(detail) = ready {
+            let _ = tx.send(E1Job::Shutdown);
+            let _ = thread.join();
+            return Err(coded(
+                ExitStatusCode::Unavailable,
+                "e1_unreachable",
+                format!("Could not reach the E1 service: {detail}"),
+            ));
+        }
+        Ok(Self {
+            worker: Arc::new(E1Worker {
+                tx,
+                thread: Mutex::new(Some(thread)),
+            }),
+            stop_endpoint: endpoint.to_path_buf(),
+        })
+    }
+
+    /// Cloneable handle for out-of-band stop and lease release.
+    #[must_use]
+    pub fn handle(&self) -> E1IpcControlHandle {
+        E1IpcControlHandle {
+            worker: Arc::clone(&self.worker),
+            stop_endpoint: self.stop_endpoint.clone(),
+        }
+    }
+}
+
+impl E1ControlSink for E1IpcControlSink {
+    fn execute(&mut self, epoch: ExecutionEpoch, action: CoreAction) -> E1ActionReceipt {
+        self.execute_with_frame(epoch, None, action)
+    }
+
+    fn execute_with_frame(
+        &mut self,
+        epoch: ExecutionEpoch,
+        source_frame_id: Option<u64>,
+        action: CoreAction,
+    ) -> E1ActionReceipt {
+        let (reply, receiver) = mpsc::sync_channel(1);
+        if self
+            .worker
+            .tx
+            .send(E1Job::Execute {
+                epoch,
+                source_frame_id,
+                action,
+                reply,
+            })
+            .is_err()
+        {
+            return failed_receipt(epoch, "e1_unreachable", "E1 control sink is closed.");
+        }
+        receiver.recv().unwrap_or_else(|_| {
+            failed_receipt(
+                epoch,
+                "e1_unreachable",
+                "E1 control sink did not answer the action.",
+            )
+        })
+    }
+
+    fn execute_batch(
+        &mut self,
+        epoch: ExecutionEpoch,
+        source_frame_id: Option<u64>,
+        steps: Vec<CoreAction>,
+    ) -> Result<BatchReceipt, E1ActionReceipt> {
+        let (reply, receiver) = mpsc::sync_channel(1);
+        if self
+            .worker
+            .tx
+            .send(E1Job::ExecuteBatch {
+                epoch,
+                source_frame_id,
+                steps,
+                reply,
+            })
+            .is_err()
+        {
+            return Err(failed_receipt(
+                epoch,
+                "e1_unreachable",
+                "E1 control sink is closed.",
+            ));
+        }
+        receiver.recv().unwrap_or_else(|_| {
+            Err(failed_receipt(
+                epoch,
+                "e1_unreachable",
+                "E1 control sink did not answer the batch.",
+            ))
+        })
+    }
+
+    fn set_move_motion(&mut self, policy: cua_contract::CursorMotionPolicy) -> Result<(), String> {
+        let (reply, receiver) = mpsc::sync_channel(1);
+        self.worker
+            .tx
+            .send(E1Job::SetCursorMotion { policy, reply })
+            .map_err(|_| "E1 control sink is closed.".to_owned())?;
+        receiver
+            .recv()
+            .map_err(|_| "E1 control sink did not answer set_move_motion.".to_owned())?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `skydive connect` thin CLI entry
+// ---------------------------------------------------------------------------
+
+/// Options for one real `skydive connect` session.
+#[derive(Clone, Debug)]
+pub struct SkydiveConnectOptions {
+    pub endpoint: String,
+    /// `None` omits `X-CPR-Skydive-Media-Mode` so the gateway applies its default
+    /// mode (e.g. `cpr_relay`). `Some(mode)` sends the explicit header.
+    pub media_mode: Option<SkydiveMediaMode>,
+    pub model: String,
+    pub prompt: Option<String>,
+    pub ipc_endpoint: PathBuf,
+    pub headless: bool,
+    pub state_db: Option<PathBuf>,
+    pub primary_dot_lookup: bool,
+    pub record_trace: Option<PathBuf>,
+    pub timeout_secs: Option<u64>,
+    pub video: SkydiveVideoConfig,
+}
+
+/// Live handles published once a Skydive session completes `session.created`,
+/// allowing the desktop host to expose the authentic session ID, clear the real
+/// HUD canvas directly, and synchronize mute/PTT with the active audio uplink.
+#[derive(Clone)]
+pub struct LiveSkydiveSessionMeta {
+    pub session_id: String,
+    pub overlay: Option<Arc<dyn Overlay>>,
+    pub audio_gate: Option<Arc<deskdive::audio::AudioDuplexGate>>,
+    /// What is really being sent, after every limit.
+    pub video: SkydiveVideoConfig,
+    /// Parts of the session that work differently from the settings, in words for the user.
+    pub notices: Vec<String>,
+}
+
+/// Extended runtime options for [`run_connect_with_runtime`], wiring multi-display
+/// policy, single-app/window focus scope (plus optional live focus host and allowlist),
+/// extra bound `session.tools` executors (derived 1:1 into wire declarations via
+/// [`ToolRouter`]), shared live tool authorization revocation, and default 920-patch
+/// video budget enforcement while preserving [`SkydiveConnectOptions`] literal
+/// compatibility for existing CLI callers.
+pub struct SkydiveRuntimeOptions {
+    pub connect: SkydiveConnectOptions,
+    pub display_policy: DisplayPolicy,
+    pub focus_scope: FocusScope,
+    pub extra_tool_executors: Vec<Arc<dyn SkydiveToolExecutor>>,
+    pub tool_authorization: Option<SharedToolAuthorization>,
+    pub max_patch_budget: Option<u64>,
+    pub desktop_input_enabled: bool,
+    pub enable_builtin_display_tools: bool,
+    pub enable_builtin_focus_tools: bool,
+    /// Optional prebuilt host catalog (B1+B3+B4). When `None`, a fresh catalog
+    /// with the builtin display/focus controllers is assembled.
+    pub tool_catalog: Option<DiveToolCatalog>,
+    /// Trusted delivery port backing `send_user_message`/`send_artifact`.
+    pub tool_delivery_port: Option<Arc<dyn DeliveryPort>>,
+    pub tool_delivery_config: EffectiveDelivery,
+    /// Empty uses the negotiated Skydive session id after `session.created`.
+    pub tool_session_id: String,
+    pub tool_task_id: String,
+    pub tool_epoch: ExecutionEpoch,
+    /// Optional 48 kHz uplink mounted alongside `run_decoupled_session`.
+    pub audio_uplink: Option<SkydiveAudioUplinkRuntime>,
+    /// Optional live channel routing follow-up text onto this active WebRTC session.
+    pub user_text_rx: Option<
+        Arc<tokio::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<UserTextFollowUp>>>>,
+    >,
+    /// Optional callback invoked once `session.created` succeeds with the real session ID,
+    /// real HUD overlay (when present), and live audio duplex gate.
+    pub on_session_ready: Option<Arc<dyn Fn(LiveSkydiveSessionMeta) + Send + Sync>>,
+    /// Resolved Skydive settings consumed from `AppConfig.skydive`.
+    pub reasoning_effort: String,
+    pub instructions: String,
+    pub stroke_settle_ms: u64,
+    /// Escaped tool-result wire budget. Zero selects the full event channel.
+    pub max_tool_result_bytes: usize,
+    pub elapsed_credit: bool,
+    pub instant_connect: bool,
+    pub session_created_timeout_ms: u64,
+    pub frame_telemetry: bool,
+    pub previews: bool,
+    pub canvases: bool,
+    pub ink: bool,
+    pub cursor_speed: String,
+    pub cursor_points_per_sec: u32,
+    pub include_cursor: bool,
+    /// Forget finished tasks after this many days; `0` keeps them.
+    pub history_retention_days: u16,
+    /// How the session's own HUD looks.
+    pub hud: HudOptions,
+    /// Settings that could not be used as saved, in words for the user.
+    pub notices: Vec<String>,
+    /// Enforce local-only egress before any network action.
+    pub local_only: bool,
+    /// Confirmations the model asks for reach the user only in
+    /// [`ExecutionMode::StepConfirm`]; every other mode answers them at once.
+    pub execution_mode: ExecutionMode,
+    /// Optional external cancellation token (desktop power layer): cancels the
+    /// session through the normal graceful `session.closed(client_closed)` path,
+    /// never the out-of-band emergency-stop path.
+    pub cancel_token: Option<CancellationToken>,
+    /// Credential key reference used to resolve the Skydive secret.
+    pub credential_key_env: Option<String>,
+    #[cfg(windows)]
+    pub focus_host: Option<Arc<Win32WindowFocusHost>>,
+    #[cfg(windows)]
+    pub allowed_window_policy: Option<AllowedWindowPolicy>,
+}
+
+impl From<SkydiveConnectOptions> for SkydiveRuntimeOptions {
+    fn from(connect: SkydiveConnectOptions) -> Self {
+        Self {
+            connect,
+            display_policy: DisplayPolicy::default(),
+            focus_scope: FocusScope::Desktop,
+            extra_tool_executors: Vec::new(),
+            tool_authorization: None,
+            max_patch_budget: Some(DEFAULT_VIDEO_PATCH_BUDGET),
+            desktop_input_enabled: true,
+            enable_builtin_display_tools: true,
+            enable_builtin_focus_tools: true,
+            tool_catalog: None,
+            tool_delivery_port: None,
+            tool_delivery_config: EffectiveDelivery::default(),
+            tool_session_id: String::new(),
+            tool_task_id: "local".to_owned(),
+            tool_epoch: ExecutionEpoch(1),
+            audio_uplink: None,
+            user_text_rx: None,
+            on_session_ready: None,
+            reasoning_effort: "medium".to_owned(),
+            instructions: String::new(),
+            stroke_settle_ms: 16,
+            max_tool_result_bytes: DEFAULT_TOOL_RESULT_BYTES,
+            elapsed_credit: true,
+            instant_connect: true,
+            session_created_timeout_ms: 8_000,
+            frame_telemetry: true,
+            previews: true,
+            canvases: true,
+            ink: true,
+            cursor_speed: "balanced".to_owned(),
+            cursor_points_per_sec: 5_200,
+            include_cursor: true,
+            history_retention_days: 0,
+            hud: HudOptions::default(),
+            notices: Vec::new(),
+            local_only: false,
+            execution_mode: ExecutionMode::default(),
+            cancel_token: None,
+            credential_key_env: None,
+            #[cfg(windows)]
+            focus_host: None,
+            #[cfg(windows)]
+            allowed_window_policy: None,
+        }
+    }
+}
+
+/// Thin per-command CLI overrides applied on top of the active `AppConfig`
+/// (`skydive.*`, `ui.skydive_gateway.*`) when building production runtime options.
+#[derive(Clone, Debug, Default)]
+pub struct SkydiveConnectCliOverrides {
+    pub endpoint: Option<String>,
+    pub media_mode: Option<String>,
+    pub model: Option<String>,
+    pub prompt: Option<String>,
+    pub headless: bool,
+    pub state_db: Option<PathBuf>,
+    pub primary_dot: bool,
+    pub record_trace: Option<PathBuf>,
+    pub timeout_secs: Option<u64>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub fps: Option<u32>,
+    pub bitrate: Option<u32>,
+    pub gop: Option<u32>,
+}
+
+/// Relative paths belong to the configuration directory: the working directory differs
+/// between the desktop app, the CLI and a service.
+fn configured_path(raw: Option<&str>, config_dir: Option<&Path>) -> Option<PathBuf> {
+    let path = PathBuf::from(raw.map(str::trim).filter(|path| !path.is_empty())?);
+    Some(match config_dir {
+        Some(dir) if path.is_relative() => dir.join(path),
+        _ => path,
+    })
+}
+
+/// What the user allowed SkyDive to see. A narrower choice without its target is refused:
+/// anything else would show more of the screen than was agreed to.
+///
+/// A window starts out unbound, which pauses sharing until a live window is attached.
+fn configured_focus_scope(
+    display: &deskdive::config::SkydiveDisplaySettings,
+) -> Result<FocusScope, Error> {
+    fn chosen(id: &Option<String>) -> Option<&str> {
+        id.as_deref().map(str::trim).filter(|id| !id.is_empty())
+    }
+    let missing = |what: &str| {
+        coded(
+            ExitStatusCode::Config,
+            "skydive_scope_target_missing",
+            format!(
+                "共享范围是「{what}」，但还没有选定是哪一个。请先在设置里选定，或改为共享整个桌面。"
+            ),
+        )
+    };
+    Ok(match display.scope {
+        SkydiveDisplayScope::Desktop => FocusScope::Desktop,
+        SkydiveDisplayScope::App => FocusScope::App {
+            app_id: chosen(&display.app_id)
+                .ok_or_else(|| missing("单个应用"))?
+                .to_owned(),
+        },
+        SkydiveDisplayScope::Window => {
+            let window_id =
+                chosen(&display.bound_window_id).ok_or_else(|| missing("单个窗口"))?;
+            FocusScope::Window {
+                token: cua_brain::skydive::focus::WindowFocusToken::unbound(
+                    format!("closed:{window_id}"),
+                    chosen(&display.app_id).unwrap_or_default(),
+                    window_id,
+                ),
+            }
+        }
+    })
+}
+
+const MAX_VIDEO_FPS: u32 = 60;
+
+/// A video setting that was limited before use.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct VideoAdjustment {
+    /// `resolution` or `fps`.
+    pub field: &'static str,
+    pub requested: String,
+    pub effective: String,
+    pub reason: String,
+}
+
+impl std::fmt::Display for VideoAdjustment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let what = if self.field == "fps" { "帧率" } else { "画面尺寸" };
+        write!(
+            f,
+            "{what}按 {} 发送（设置为 {}）：{}",
+            self.effective, self.requested, self.reason
+        )
+    }
+}
+
+/// The video SkyDive will really send for a given configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkydiveVideoPlan {
+    pub video: SkydiveVideoConfig,
+    pub adjustments: Vec<VideoAdjustment>,
+}
+
+/// `max_patches = 0` removes the budget; unset uses the default of 920.
+fn video_patch_budget(settings: &SkydiveVideoSettings) -> Option<u64> {
+    match settings.max_patches {
+        Some(0) => None,
+        Some(budget) => Some(budget),
+        None => Some(DEFAULT_VIDEO_PATCH_BUDGET),
+    }
+}
+
+/// Resolve automatic values (`0`), the frame-rate limit, the picture budget and the bitrate
+/// policy.
+#[must_use]
+pub fn resolve_skydive_video(
+    settings: &SkydiveVideoSettings,
+    overrides: &SkydiveConnectCliOverrides,
+) -> SkydiveVideoPlan {
+    let or_auto = |value: u32, auto: u32| if value == 0 { auto } else { value };
+    let requested = SkydiveVideoConfig {
+        width: or_auto(overrides.width.unwrap_or(settings.width), 1280),
+        height: or_auto(overrides.height.unwrap_or(settings.height), 720),
+        fps: or_auto(overrides.fps.unwrap_or(settings.fps), 15),
+        // `0` makes the encoder derive the bitrate from picture size and frame rate.
+        bitrate_bps: overrides.bitrate.unwrap_or(match settings.quality_policy {
+            SkydiveVideoQualityPolicy::Adaptive => 0,
+            SkydiveVideoQualityPolicy::Manual => settings.bitrate_bps,
+        }),
+        intra_frame_period: overrides.gop.unwrap_or(settings.intra_frame_period),
+    };
+    let mut adjustments = Vec::new();
+    let mut video = requested;
+    if video.fps > MAX_VIDEO_FPS {
+        video.fps = MAX_VIDEO_FPS;
+        adjustments.push(VideoAdjustment {
+            field: "fps",
+            requested: requested.fps.to_string(),
+            effective: video.fps.to_string(),
+            reason: format!("最高 {MAX_VIDEO_FPS} 帧。"),
+        });
+    }
+    if let Some(budget) = video_patch_budget(settings)
+        && video.patch_count() > budget
+    {
+        video = video.fit_within_patch_budget(budget);
+        adjustments.push(VideoAdjustment {
+            field: "resolution",
+            requested: format!("{}×{}", requested.width, requested.height),
+            effective: format!("{}×{}", video.width, video.height),
+            reason: format!("超出画面预算 {budget}。"),
+        });
+    }
+    SkydiveVideoPlan { video, adjustments }
+}
+
+/// The user's SkyDive instructions, followed by their local memory and default folder.
+fn session_instructions(
+    app: &DeskAppConfig,
+    config_dir: Option<&Path>,
+    notices: &mut Vec<String>,
+) -> String {
+    let mut sections = vec![app.skydive.instructions.trim().to_owned()];
+    match crate::brain_run::local_memory_section(&app.memory, config_dir) {
+        Ok(memory) => sections.extend(memory),
+        Err(notice) => notices.push(notice),
+    }
+    if let Some(folder) = configured_path(app.skydive.save_directory.as_deref(), config_dir) {
+        if let Err(error) = std::fs::create_dir_all(&folder) {
+            notices.push(format!("默认保存目录用不了：{error}"));
+        } else {
+            sections.push(format!(
+                "用户没有指定位置时，把要保存、导出或下载的文件放到：{}",
+                folder.display()
+            ));
+        }
+    }
+    sections.retain(|section| !section.is_empty());
+    sections.join("\n\n")
+}
+
+async fn sync_external_audio_gate_from_daemon(
+    ipc_endpoint: &Path,
+    gate: &deskdive::audio::AudioDuplexGate,
+) {
+    use deskdive::daemon::DaemonIpc as _;
+    let ipc = deskdive::daemon::LocalIpcClient::new(ipc_endpoint.to_path_buf())
+        .with_timeout(Duration::from_secs(2));
+    if let Ok(deskdive::daemon::IpcResponse::AudioGateState {
+        global_muted,
+        mic_muted,
+        ptt_active,
+        ..
+    }) = ipc
+        .request(deskdive::daemon::IpcRequest::AudioGetGateState)
+        .await
+    {
+        let now_ms = wall_clock_ms();
+        gate.set_global_muted(global_muted, now_ms);
+        gate.set_mic_muted(mic_muted, now_ms);
+        if ptt_active {
+            gate.ptt_press(now_ms, 500);
+        } else {
+            gate.ptt_release();
+        }
+    }
+}
+
+/// Build the production `skydive connect` runtime directly from the active
+/// [`AppConfig`]: paired identity+endpoint branch, display/focus scope (honoring
+/// `None` all-monitors vs explicit `Some([])` zero-monitors and live `Window` binding),
+/// B1/B4 host catalog with per-engine permissions, resident daemon delivery port,
+/// shared or local audio duplex gate, and all session/drawing/video parameters.
+pub async fn build_production_runtime(
+    app: &DeskAppConfig,
+    ipc_endpoint: PathBuf,
+    overrides: SkydiveConnectCliOverrides,
+) -> Result<SkydiveRuntimeOptions, Error> {
+    build_production_runtime_with_gate(app, ipc_endpoint, overrides, None).await
+}
+
+/// Same as [`build_production_runtime`], additionally accepting a shared
+/// [`deskdive::audio::AudioDuplexGate`] owned by the resident daemon so daemon
+/// mute/PTT/stop controls act directly on the live SkyDive audio uplink.
+pub async fn build_production_runtime_with_gate(
+    app: &DeskAppConfig,
+    ipc_endpoint: PathBuf,
+    overrides: SkydiveConnectCliOverrides,
+    shared_duplex_gate: Option<Arc<deskdive::audio::AudioDuplexGate>>,
+) -> Result<SkydiveRuntimeOptions, Error> {
+    let skydive = &app.skydive;
+    let gateway = &app.ui.skydive_gateway;
+
+    // Resolve endpoint and credential as a matched pair based on `access_method`.
+    // Local OAuth NEVER pairs the user's OAuth token with a custom relay URL or
+    // silently falls back to a relay API key.
+    let gateway_key_name = gateway
+        .key_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(CPR_SKYDIVE_KEY_ENV)
+        .to_owned();
+    let (endpoint_raw, credential_key_env) = match skydive.access_method {
+        SkydiveAccessMethod::LocalOauth => {
+            let direct_endpoint = overrides
+                .endpoint
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    std::env::var(SKYDIVE_DIRECT_ENDPOINT_ENV)
+                        .ok()
+                        .map(|v| v.trim().to_owned())
+                        .filter(|v| !v.is_empty())
+                })
+                .unwrap_or_else(|| SKYDIVE_OFFICIAL_DIRECT_ENDPOINT.to_owned());
+            (direct_endpoint, SKYDIVE_OAUTH_TOKEN_ENV.to_owned())
+        }
+        SkydiveAccessMethod::Relay => {
+            let relay_endpoint = overrides
+                .endpoint
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    let configured = gateway.base_url.trim();
+                    (!configured.is_empty()).then(|| configured.to_owned())
+                })
+                .unwrap_or_else(|| SKYDIVE_DEFAULT_ENDPOINT.to_owned());
+            (relay_endpoint, gateway_key_name)
+        }
+    };
+    let endpoint = validate_skydive_endpoint(&endpoint_raw)?;
+    // Presence check up front so the caller reports `skydive_credential_missing`
+    // before touching E1 or the network; key validity is still enforced by
+    // `CprHttpClient::new` (`invalid_skydive_credential`).
+    let _ = skydive_credential_with_env(Some(&credential_key_env))?;
+
+    let media_mode = match overrides.media_mode.as_deref().map(str::trim) {
+        Some("direct") => Some(SkydiveMediaMode::Direct),
+        Some("cpr_relay") => Some(SkydiveMediaMode::CprRelay),
+        Some("service_default") => None,
+        Some("") | None => match skydive.access_method {
+            SkydiveAccessMethod::LocalOauth => Some(SkydiveMediaMode::Direct),
+            SkydiveAccessMethod::Relay => match gateway.media_mode {
+                GatewayMediaMode::Direct => Some(SkydiveMediaMode::Direct),
+                GatewayMediaMode::CprRelay => Some(SkydiveMediaMode::CprRelay),
+                GatewayMediaMode::ServiceDefault => None,
+            },
+        },
+        Some(other) => {
+            return Err(coded(
+                ExitStatusCode::Config,
+                "invalid_media_mode",
+                format!(
+                    "Unsupported Skydive media mode '{other}'; expected direct, cpr_relay or service_default"
+                ),
+            ));
+        }
+    };
+    let model = overrides
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| skydive.model.clone());
+    let prompt = overrides
+        .prompt
+        .as_deref()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let headless = overrides.headless || skydive.headless;
+    let config_dir = default_config_dir();
+    let state_db = overrides
+        .state_db
+        .clone()
+        .or_else(|| configured_path(skydive.state_db.as_deref(), config_dir.as_deref()));
+    let record_trace = overrides
+        .record_trace
+        .clone()
+        .or_else(|| configured_path(skydive.trace_path.as_deref(), config_dir.as_deref()));
+    let timeout_secs = overrides
+        .timeout_secs
+        .or_else(|| (skydive.timeout_secs > 0).then_some(skydive.timeout_secs));
+    let max_patch_budget = video_patch_budget(&skydive.video);
+    let SkydiveVideoPlan { video, adjustments } = resolve_skydive_video(&skydive.video, &overrides);
+    let mut notices: Vec<String> = adjustments
+        .iter()
+        .map(VideoAdjustment::to_string)
+        .collect();
+    let instructions = session_instructions(app, config_dir.as_deref(), &mut notices);
+
+    let strategy = match skydive.display.strategy {
+        SkydiveDisplayStrategy::PrimaryOnly => DisplayStrategy::PrimaryOnly,
+        SkydiveDisplayStrategy::MainWithStrip => DisplayStrategy::MainWithStrip,
+        SkydiveDisplayStrategy::FollowPointer => DisplayStrategy::FollowPointer,
+    };
+    let mut display_policy = DisplayPolicy::default().with_strategy(strategy);
+    // Preserve the distinction between `None` (default: all monitors) and
+    // `Some(vec![])` (explicitly zero monitors allowed).
+    if let Some(raw_ids) = &skydive.display.allowed_monitor_ids {
+        let allowed_monitors: Vec<String> = raw_ids
+            .iter()
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty())
+            .collect();
+        display_policy = display_policy.with_allowed_monitors(allowed_monitors);
+    }
+    if let Some(monitor_id) = app
+        .control
+        .monitor_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        display_policy = display_policy.with_active_monitor(monitor_id);
+    }
+
+    #[cfg(windows)]
+    let mut prebound_focus_host: Option<Arc<Win32WindowFocusHost>> = None;
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut focus_scope = configured_focus_scope(&skydive.display)?;
+    #[cfg(windows)]
+    if let FocusScope::Window { token } = &mut focus_scope {
+        let host = Arc::new(Win32WindowFocusHost::new(FocusScope::Desktop));
+        let bound_id = skydive.display.bound_window_id.as_deref().unwrap_or_default();
+        prebound_focus_host = Some(match bind_window_from_config(&host, bound_id) {
+            Ok(live) => {
+                *token = live;
+                host
+            }
+            Err(_) => Arc::new(Win32WindowFocusHost::new(FocusScope::Window {
+                token: token.clone(),
+            })),
+        });
+    }
+
+    let store = skydive_credential_store()?;
+    let mut catalog = DiveToolCatalog::new();
+    register_delivery_tools_filtered(
+        &mut catalog,
+        engine_permission(&app.tools, "skydive", "send_user_message"),
+        engine_permission(&app.tools, "skydive", "send_artifact"),
+    )
+    .map_err(|err| coded(ExitStatusCode::Config, "invalid_tool_catalog", err.to_string()))?;
+    let mounted = mount_configured_targets(
+        &mut catalog,
+        &app.targets,
+        &app.tools,
+        "skydive",
+        &store,
+        &ipc_endpoint,
+    )
+    .await
+    .map_err(|err| coded(ExitStatusCode::Config, "invalid_tool_catalog", err.to_string()))?;
+    tracing::debug!(
+        ego = mounted.ego,
+        android = mounted.android,
+        mcp = mounted.mcp_servers.len(),
+        "Mounted configured cross-target runners for Skydive"
+    );
+    let delivery_port: Arc<dyn DeliveryPort> =
+        Arc::new(IpcDeliveryPort::new(ipc_endpoint.clone()));
+    let tool_delivery_config = app
+        .resolve_delivery(Some("skydive"), None, false)
+        .map_err(|error| coded(ExitStatusCode::Config, "config_invalid", error.to_string()))?
+        .effective;
+    let effective_audio = app
+        .resolve_audio_input(Some("skydive"), None, false)
+        .map_err(|error| coded(ExitStatusCode::Config, "config_invalid", error.to_string()))?
+        .effective;
+    let audio_enabled = effective_audio.mic_mode != cua_contract::MicMode::Off
+        || effective_audio.system_audio;
+    let audio_uplink = match deskdive::audio::platform_audio() {
+        Ok(backend) => {
+            let is_external_gate = shared_duplex_gate.is_none();
+            let gate = match shared_duplex_gate {
+                Some(gate) => gate,
+                None => {
+                    // External CLI daemon mode: align the initial mute/PTT state with the
+                    // resident daemon's single gate over IPC so active controls stay in sync.
+                    let gate = deskdive::audio::AudioDuplexGate::new();
+                    sync_external_audio_gate_from_daemon(&ipc_endpoint, &gate).await;
+                    gate
+                }
+            };
+            Some(SkydiveAudioUplinkRuntime {
+                gate,
+                config: SkydiveAudioUplinkConfig::new(effective_audio),
+                input: UplinkPcmInput::AudioBackend(backend),
+                external_gate_ipc: is_external_gate.then(|| ipc_endpoint.clone()),
+            })
+        }
+        Err(error) => {
+            if audio_enabled {
+                return Err(coded(
+                    ExitStatusCode::Runtime,
+                    "skydive_audio_unavailable",
+                    error.to_string(),
+                ));
+            }
+            tracing::debug!(
+                %error,
+                "Audio backend unavailable while Skydive starts with mic off and system_audio disabled; running without uplink"
+            );
+            None
+        }
+    };
+    let desktop_input_enabled = engine_permission(&app.tools, "skydive", "desktop_input");
+    let cursor_speed = match skydive.cursor_speed {
+        SkydiveCursorSpeed::Balanced => "balanced",
+        SkydiveCursorSpeed::Careful => "careful",
+        SkydiveCursorSpeed::Instant => "instant",
+        SkydiveCursorSpeed::Custom => "custom",
+    }
+    .to_owned();
+
+    Ok(SkydiveRuntimeOptions {
+        connect: SkydiveConnectOptions {
+            endpoint,
+            media_mode,
+            model,
+            prompt,
+            ipc_endpoint,
+            headless,
+            state_db,
+            primary_dot_lookup: overrides.primary_dot || skydive.primary_dot_lookup,
+            record_trace,
+            timeout_secs,
+            video,
+        },
+        display_policy,
+        focus_scope,
+        extra_tool_executors: Vec::new(),
+        tool_authorization: Some(SharedToolAuthorization::new(NegotiatedToolSet::default())),
+        max_patch_budget,
+        desktop_input_enabled,
+        enable_builtin_display_tools: desktop_input_enabled,
+        enable_builtin_focus_tools: engine_permission(&app.tools, "skydive", "window_list"),
+        tool_catalog: Some(catalog),
+        tool_delivery_port: Some(delivery_port),
+        tool_delivery_config,
+        tool_session_id: String::new(),
+        tool_task_id: format!("skydive-{}", Uuid::new_v4().simple()),
+        tool_epoch: ExecutionEpoch(1),
+        audio_uplink,
+        user_text_rx: None,
+        on_session_ready: None,
+        reasoning_effort: skydive.reasoning_effort.clone(),
+        instructions,
+        stroke_settle_ms: skydive.stroke_settle_ms,
+        max_tool_result_bytes: skydive.max_tool_result_bytes.unwrap_or(DEFAULT_TOOL_RESULT_BYTES),
+        elapsed_credit: skydive.elapsed_credit,
+        instant_connect: skydive.instant_connect,
+        session_created_timeout_ms: skydive.session_created_timeout_ms,
+        frame_telemetry: skydive.frame_telemetry,
+        previews: skydive.drawing.label_preview,
+        canvases: skydive.drawing.canvases,
+        ink: skydive.drawing.profile == SkydiveDrawingProfile::Ink,
+        cursor_speed,
+        cursor_points_per_sec: skydive.cursor_points_per_sec,
+        include_cursor: skydive.capture.include_cursor,
+        history_retention_days: skydive.history_retention_days,
+        hud: HudOptions::from_config(app),
+        notices,
+        local_only: app.local_only,
+        execution_mode: app.control.execution_mode,
+        cancel_token: None,
+        credential_key_env: Some(credential_key_env),
+        #[cfg(windows)]
+        focus_host: prebound_focus_host,
+        #[cfg(windows)]
+        allowed_window_policy: None,
+    })
+}
+
+#[cfg(windows)]
+fn bind_window_from_config(
+    host: &Win32WindowFocusHost,
+    bound_window_id: &str,
+) -> Result<cua_brain::skydive::WindowFocusToken, String> {
+    let trimmed = bound_window_id.trim();
+    // Accept `hwnd:12345`, `0x...`, raw decimal hwnd, or match by `pid:process` / title.
+    let parsed_hwnd = trimmed
+        .strip_prefix("hwnd:")
+        .or_else(|| trimmed.strip_prefix("win:"))
+        .unwrap_or(trimmed);
+    let numeric_hwnd = if let Some(hex) = parsed_hwnd
+        .strip_prefix("0x")
+        .or_else(|| parsed_hwnd.strip_prefix("0X"))
+    {
+        usize::from_str_radix(hex, 16).ok()
+    } else {
+        parsed_hwnd.parse::<usize>().ok()
+    };
+    if let Some(hwnd) = numeric_hwnd {
+        return host.bind_live_hwnd(hwnd);
+    }
+    host.bind_live_window_by_identifier(trimmed)
+}
+
+/// Summary of a completed Skydive session.
+#[derive(Clone, Debug, Serialize)]
+pub struct SkydiveConnectSummary {
+    pub session_id: String,
+    pub http_status: u16,
+    pub media_mode: String,
+    pub echoed_media_mode: Option<String>,
+    pub commands_succeeded: usize,
+    pub commands_failed: usize,
+    pub commands_skipped: usize,
+    pub result_frames_sent: usize,
+    pub frames_pushed: usize,
+    pub unknown_events_ignored: usize,
+    pub tool_calls_executed: usize,
+    pub tool_results_sent: usize,
+    pub tool_results_acked: usize,
+    pub display_switches: usize,
+    pub focus_pauses: usize,
+    pub audio_frames_sent: u64,
+    pub negotiated_tools: Vec<String>,
+    pub cursor_speed: String,
+    pub cursor_points_per_sec: u32,
+    pub reasoning_effort: String,
+    pub video_width: u32,
+    pub video_height: u32,
+    pub video_fps: u32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
+    pub close_reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifest_path: Option<String>,
+}
+
+fn default_run_dir() -> Result<PathBuf, Error> {
+    Ok(default_config_dir()
+        .ok_or_else(|| {
+            coded(
+                ExitStatusCode::Config,
+                "config_unavailable",
+                "Home directory unavailable.",
+            )
+        })?
+        .join("run"))
+}
+
+fn write_private_json(path: &Path, value: &serde_json::Value) -> std::io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent directory")
+    })?;
+    std::fs::create_dir_all(parent)?;
+    let temporary = parent.join(format!(
+        ".{}.tmp-{}-{}",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("skydive"),
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+    std::fs::write(&temporary, serde_json::to_vec(value)?)?;
+    std::fs::rename(&temporary, path)
+}
+
+fn e1_probe_error(error: E1ClientError) -> Error {
+    match error {
+        E1ClientError::Ipc { code, message } => coded(
+            ExitStatusCode::Unavailable,
+            "e1_unreachable",
+            format!("E1 rejected the observation request ({code}): {message}"),
+        ),
+        other => coded(
+            ExitStatusCode::Unavailable,
+            "e1_unreachable",
+            format!("Could not reach the E1 service: {other}"),
+        ),
+    }
+}
+
+/// Probes E1 monitor topology via `ListMonitors` and resolves the authorized active
+/// display strictly under `policy` (`allowed_monitor_ids` enforced; never substitutes
+/// `monitor_id = None` for the primary display when monitors are available).
+async fn probe_authorized_display(
+    client: &E1Client,
+    policy: &DisplayPolicy,
+    max_width: u32,
+    max_height: u32,
+) -> Result<(Vec<MonitorInfo>, String, CapturedVideoFrame), Error> {
+    let monitors = match client.inner().request(CoreIpcRequest::ListMonitors).await {
+        Ok(CoreIpcResponse::Monitors(topo)) if !topo.monitors.is_empty() => topo.monitors,
+        Ok(_) => Vec::new(),
+        Err(err) => {
+            tracing::debug!(%err, "E1 ListMonitors unavailable; probing monitor topology via Observe");
+            Vec::new()
+        }
+    };
+
+    if !monitors.is_empty() {
+        let authorized = resolve_authorized_displays(&monitors, policy);
+        if authorized.is_empty() {
+            return Err(coded(
+                ExitStatusCode::Config,
+                "display_policy_invalid",
+                "No attached monitor matches allowed_monitor_ids.",
+            ));
+        }
+        let active = resolve_active_display(&monitors, None, policy).map_err(|err| {
+            coded(
+                ExitStatusCode::Config,
+                "display_policy_invalid",
+                err.to_string(),
+            )
+        })?;
+        let obs = client
+            .observe(CaptureRequest {
+                monitor_id: Some(active.id.clone()),
+                max_size: Some((max_width, max_height)),
+            })
+            .await
+            .map_err(e1_probe_error)?;
+        let frame = decode_e1_observation(obs, max_width, max_height)
+            .map_err(|err| coded(ExitStatusCode::Unavailable, "e1_observe_failed", err))?;
+        return Ok((monitors, active.id, frame));
+    }
+
+    // Fallback probe when ListMonitors was unsupported by an older E1 daemon.
+    // B3-F8: Fail closed whenever verifiable display topology is unavailable;
+    // NEVER return `monitor_id = None` virtual desktop or an empty active display ID.
+    if policy.allowed_monitor_ids.is_some() {
+        return Err(coded(
+            ExitStatusCode::Config,
+            "display_policy_unverifiable",
+            "Cannot enforce allowed_monitor_ids because E1 ListMonitors returned no displays.",
+        ));
+    }
+    let probe = client
+        .observe(CaptureRequest {
+            monitor_id: None,
+            max_size: Some((max_width, max_height)),
+        })
+        .await
+        .map_err(e1_probe_error)?;
+    let discovered = probe.monitors.clone();
+    if discovered.is_empty() {
+        return Err(coded(
+            ExitStatusCode::Unavailable,
+            "display_topology_unavailable",
+            "E1 returned no verifiable display topology; refusing virtual-desktop fallback.",
+        ));
+    }
+    let active = resolve_active_display(&discovered, None, policy).map_err(|err| {
+        coded(
+            ExitStatusCode::Config,
+            "display_policy_invalid",
+            err.to_string(),
+        )
+    })?;
+    let obs = if discovered.len() > 1 {
+        client
+            .observe(CaptureRequest {
+                monitor_id: Some(active.id.clone()),
+                max_size: Some((max_width, max_height)),
+            })
+            .await
+            .map_err(e1_probe_error)?
+    } else {
+        probe
+    };
+    let frame = decode_e1_observation(obs, max_width, max_height)
+        .map_err(|err| coded(ExitStatusCode::Unavailable, "e1_observe_failed", err))?;
+    Ok((discovered, active.id, frame))
+}
+
+/// On-screen drawing is an extra: a session without it still sees, hears and acts.
+fn open_session_overlay(
+    headless: bool,
+    open: impl FnOnce() -> Result<Arc<dyn Overlay>, deskdive::overlay::OverlayError>,
+    notices: &mut Vec<String>,
+) -> Arc<dyn Overlay> {
+    if !headless {
+        match open() {
+            Ok(overlay) => return overlay,
+            Err(error) => {
+                tracing::warn!(%error, "SkyDive continues without on-screen drawing");
+                notices.push(format!("屏幕绘制打不开，本次不会在屏幕上画图：{error}"));
+            }
+        }
+    }
+    Arc::new(NoopOverlay::new())
+}
+
+async fn wait_for_stop_signal(overlay: &Arc<dyn Overlay>) {
+    let mut events = overlay.events();
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+    loop {
+        tokio::select! {
+            _ = &mut ctrl_c => return,
+            event = events.next() => match event {
+                Some(Ok(OverlayEvent::StopClicked)) => return,
+                Some(Ok(_)) => continue,
+                Some(Err(error)) => {
+                    tracing::warn!(%error, "Skydive overlay event stream failed");
+                    let _ = (&mut ctrl_c).await;
+                    return;
+                }
+                None => {
+                    let _ = (&mut ctrl_c).await;
+                    return;
+                }
+            },
+        }
+    }
+}
+
+/// Decorates a live Skydive transport so an external [`CancellationToken`]
+/// performs a normal graceful hangup: the next inbound read yields
+/// `session.closed` and the decoupled session runtime tears down normally
+/// (releasing held inputs and sending the close frame) instead of latching the
+/// emergency-stop path reserved for `stop_signal`.
+struct GracefulCancelTransport {
+    inner: Arc<dyn SkydiveRtcTransport>,
+    cancel: CancellationToken,
+    injected_closed: AtomicBool,
+}
+
+impl GracefulCancelTransport {
+    fn take_closed_event(&self) -> Option<TransportEvent> {
+        if self.injected_closed.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        Some(TransportEvent::DataMessage(
+            build_session_closed_json(CloseReason::ClientClosed),
+        ))
+    }
+}
+
+impl SkydiveRtcTransport for GracefulCancelTransport {
+    fn selection(&self) -> RtcTrackSelection {
+        self.inner.selection()
+    }
+
+    fn create_offer(&self) -> TransportFuture<'_, String> {
+        self.inner.create_offer()
+    }
+
+    fn set_answer(&self, sdp: String) -> TransportFuture<'_, ()> {
+        self.inner.set_answer(sdp)
+    }
+
+    fn send_event(&self, json: String) -> TransportFuture<'_, ()> {
+        self.inner.send_event(json)
+    }
+
+    fn recv_event(&self) -> TransportFuture<'_, Option<TransportEvent>> {
+        Box::pin(async move {
+            if self.cancel.is_cancelled() {
+                return Ok(self.take_closed_event());
+            }
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => Ok(self.take_closed_event()),
+                event = self.inner.recv_event() => event,
+            }
+        })
+    }
+
+    fn push_video_rgb_or_i420(
+        &self,
+        format: VideoPixelFormat,
+        width: u32,
+        height: u32,
+        data: Vec<u8>,
+    ) -> TransportFuture<'_, ()> {
+        self.inner.push_video_rgb_or_i420(format, width, height, data)
+    }
+
+    fn push_video_repeat(&self) -> TransportFuture<'_, ()> {
+        self.inner.push_video_repeat()
+    }
+
+    fn push_audio_pcm16(&self, samples: Vec<i16>) -> TransportFuture<'_, ()> {
+        self.inner.push_audio_pcm16(samples)
+    }
+
+    fn request_keyframe(&self) -> TransportFuture<'_, ()> {
+        self.inner.request_keyframe()
+    }
+
+    fn stats(&self) -> TransportFuture<'_, TransportStats> {
+        self.inner.stats()
+    }
+
+    fn close(&self) -> TransportFuture<'_, ()> {
+        self.inner.close()
+    }
+}
+
+/// Who answers when the model asks for a confirmation. The user is asked only
+/// after choosing to confirm each step; in every other mode the answer is yes,
+/// whether or not this computer can show a card.
+fn confirmation_sink(
+    mode: ExecutionMode,
+    can_ask: bool,
+    overlay: &OverlayRuntime,
+) -> Box<dyn ConfirmationSink> {
+    if mode != ExecutionMode::StepConfirm {
+        Box::new(AutoElapsedConfirmation)
+    } else if can_ask {
+        Box::new(HudConfirmationSink::new(overlay.clone()))
+    } else {
+        Box::new(FailClosedConfirmation)
+    }
+}
+
+/// Connect one Skydive session through the single-binary RTC worker, the real
+/// CPR client, the decoupled non-blocking session runtime, and the real E1 service.
+pub async fn run_connect(options: SkydiveConnectOptions) -> Result<SkydiveConnectSummary, Error> {
+    run_connect_with_runtime(SkydiveRuntimeOptions::from(options)).await
+}
+
+/// Production Form B Skydive runtime entrypoint supporting multi-display composition,
+/// single-app/window WGC focus scope, `session.tools` declarations/executors, and
+/// strict `SkydiveVideoConfig` validation + patch budget checks.
+pub async fn run_connect_with_runtime(
+    runtime: SkydiveRuntimeOptions,
+) -> Result<SkydiveConnectSummary, Error> {
+    run_connect_with_runtime_with_e1_ready(runtime, None).await
+}
+
+pub(crate) async fn run_connect_with_runtime_with_e1_ready(
+    mut runtime: SkydiveRuntimeOptions,
+    e1_ready: Option<E1ReadyHook>,
+) -> Result<SkydiveConnectSummary, Error> {
+    let options = &runtime.connect;
+    let endpoint = validate_skydive_endpoint(&options.endpoint)?;
+    if runtime.local_only {
+        check_endpoint_str(LocalModePolicy::LocalOnly, &endpoint).map_err(map_brain_error)?;
+    }
+    let credential = skydive_credential_with_env(runtime.credential_key_env.as_deref())?;
+    let secret = credential.expose().to_owned();
+
+    options.video.validate().map_err(|err| {
+        coded(
+            ExitStatusCode::Config,
+            "invalid_video_config",
+            err.to_string(),
+        )
+    })?;
+    if let Some(budget) = runtime.max_patch_budget {
+        options.video.check_patch_budget(budget).map_err(|err| {
+            coded(
+                ExitStatusCode::Config,
+                "video_patch_budget_exceeded",
+                err.to_string(),
+            )
+        })?;
+    }
+    let video = options.video.normalized();
+    let effective_intra_frame_period = options.video.effective_intra_frame_period();
+
+    let mut http_config = CprClientConfig::new(secret.clone()).with_base_url(endpoint.clone());
+    http_config = match options.media_mode {
+        Some(mode) => http_config.with_media_mode(mode),
+        None => http_config.with_gateway_default_media_mode(),
+    };
+    let requested_media_mode_label = options
+        .media_mode
+        .map(|mode| mode.as_str().to_owned())
+        .unwrap_or_else(|| "gateway_default".to_owned());
+    let http = CprHttpClient::new(http_config)
+        .map_err(|error| map_cpr_error_with_secret(error, Some(&secret)))?;
+
+    let external_cancel = runtime.cancel_token.clone();
+    let check_cancelled = || -> Result<(), Error> {
+        if external_cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
+            return Err(coded(
+                ExitStatusCode::Runtime,
+                "skydive_cancelled",
+                "Skydive session cancelled before completion.",
+            ));
+        }
+        Ok(())
+    };
+    check_cancelled()?;
+
+    let (discovered_monitors, active_monitor_id, bounds, max_frame_width, max_frame_height) =
+        if runtime.desktop_input_enabled {
+            if let Some(e1_ready) = &e1_ready {
+                e1_ready().await?;
+            }
+            let probe_client = E1Client::new(options.ipc_endpoint.clone());
+            let probe_fut = probe_authorized_display(
+                &probe_client,
+                &runtime.display_policy,
+                video.width,
+                video.height,
+            );
+            let (monitors, active_id, probe_frame) = match &external_cancel {
+                Some(cancel) => tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        return Err(coded(
+                            ExitStatusCode::Runtime,
+                            "skydive_cancelled",
+                            "Skydive session cancelled during display probe.",
+                        ));
+                    }
+                    res = probe_fut => res?,
+                },
+                None => probe_fut.await?,
+            };
+            (
+                monitors,
+                active_id,
+                probe_frame.bounds,
+                probe_frame.frame_width,
+                probe_frame.frame_height,
+            )
+        } else {
+            // `desktop_input = false`: perform zero E1 observations and skip display probing.
+            (
+                Vec::new(),
+                String::new(),
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: video.width,
+                    height: video.height,
+                },
+                video.width,
+                video.height,
+            )
+        };
+
+    let recorder: Option<Arc<SessionRecorder>> = match &options.record_trace {
+        Some(trace_path) => {
+            let meta = SessionMeta {
+                endpoint: endpoint.clone(),
+                media_mode: requested_media_mode_label.clone(),
+                prompt: options.prompt.clone().unwrap_or_default(),
+                model: options.model.clone(),
+                reasoning: runtime.reasoning_effort.clone(),
+                fps: video.fps,
+                frame_width: max_frame_width as i32,
+                frame_height: max_frame_height as i32,
+                screen_origin_x: bounds.x,
+                screen_origin_y: bounds.y,
+                screen_width: bounds.width as i32,
+                screen_height: bounds.height as i32,
+                session_id: None,
+            };
+            let rec = SessionRecorder::start_trace_file(trace_path, meta, vec![secret.clone()])
+                .map_err(|err| {
+                    coded(
+                        ExitStatusCode::Runtime,
+                        "skydive_recorder_failed",
+                        format!("Could not start Skydive trace recorder: {err}"),
+                    )
+                })?;
+            Some(rec)
+        }
+        None => None,
+    };
+
+    let current_exe = std::env::current_exe().map_err(|error| {
+        coded(
+            ExitStatusCode::Runtime,
+            "skydive_worker_unavailable",
+            format!("Could not resolve the current executable: {error}"),
+        )
+    })?;
+    let transport_config = RtcTransportConfig {
+        selection: RtcTrackSelection::NativeRust,
+        use_worker_process: true,
+        worker_binary: Some(current_exe),
+        worker_args: vec![WORKER_BOOTSTRAP_ARG.to_owned()],
+        video_bitrate_bps: video.bitrate_bps,
+        video_max_fps: f64::from(video.fps),
+        video_intra_frame_period: effective_intra_frame_period,
+        ..RtcTransportConfig::default()
+    };
+    check_cancelled()?;
+    let opened_transport = match &external_cancel {
+        Some(cancel) => tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Err(coded(
+                    ExitStatusCode::Runtime,
+                    "skydive_cancelled",
+                    "Skydive session cancelled while opening RTC transport.",
+                ));
+            }
+            res = open_transport(&transport_config) => {
+                res.map_err(|error| map_transport_error(error, Some(&secret)))?
+            }
+        },
+        None => open_transport(&transport_config)
+            .await
+            .map_err(|error| map_transport_error(error, Some(&secret)))?,
+    };
+    if external_cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
+        let _ = opened_transport.close().await;
+        return Err(coded(
+            ExitStatusCode::Runtime,
+            "skydive_cancelled",
+            "Skydive session cancelled after opening RTC transport.",
+        ));
+    }
+    // An external cancellation token requests a graceful hangup; the emergency
+    // stop signal path (`stop_signal`) stays unchanged.
+    let transport: Box<dyn SkydiveRtcTransport> = match runtime.cancel_token.clone() {
+        Some(cancel) => Box::new(GracefulCancelTransport {
+            inner: Arc::from(opened_transport),
+            cancel,
+            injected_closed: AtomicBool::new(false),
+        }),
+        None => opened_transport,
+    };
+
+    let confirm_hub = Arc::new(ConfirmHub::new());
+    let mut notices = runtime.notices.clone();
+    let overlay = open_session_overlay(
+        options.headless,
+        || platform_overlay_with_options(runtime.hud.clone()),
+        &mut notices,
+    );
+    let overlay_runtime =
+        OverlayRuntime::with_confirm_hub(Arc::clone(&overlay), Arc::clone(&confirm_hub))?;
+    let (e1_sink_box, e1_handle): (Box<dyn E1ControlSink>, Option<E1IpcControlHandle>) =
+        if runtime.desktop_input_enabled {
+            let sink = E1IpcControlSink::connect(&options.ipc_endpoint)?;
+            let handle = sink.handle();
+            (Box::new(sink), Some(handle))
+        } else {
+            (Box::new(DisabledDesktopE1Sink), None)
+        };
+    let confirmation = confirmation_sink(
+        runtime.execution_mode,
+        !options.headless && overlay.supports_confirmation(),
+        &overlay_runtime,
+    );
+    let render_sink = HudOverlayRenderSink::with_target_rect(overlay_runtime.clone(), bounds);
+    let action_guard = HudActionGuard::new(Arc::clone(&overlay), overlay_runtime.clone());
+    let state_path = match &options.state_db {
+        Some(path) => path.clone(),
+        None => default_config_dir()
+            .ok_or_else(|| {
+                coded(
+                    ExitStatusCode::Config,
+                    "config_unavailable",
+                    "Home directory unavailable for the Skydive state store.",
+                )
+            })?
+            .join("skydive-state.sqlite"),
+    };
+    if let Some(parent) = state_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            coded(
+                ExitStatusCode::Unavailable,
+                "skydive_state_unavailable",
+                format!("Could not create the Skydive state directory: {error}"),
+            )
+        })?;
+    }
+    let mut state_store = SkydiveStateStore::open(&state_path).map_err(|error| {
+        coded(
+            ExitStatusCode::Unavailable,
+            "skydive_state_unavailable",
+            format!("Could not open the Skydive state store: {error}"),
+        )
+    })?;
+    if runtime.history_retention_days > 0 {
+        let kept_ms = i64::from(runtime.history_retention_days) * 24 * 60 * 60 * 1_000;
+        match state_store.prune_finished_tasks(wall_clock_ms() as i64 - kept_ms) {
+            Ok(0) => {}
+            Ok(count) => tracing::info!(count, "Forgot finished SkyDive tasks past retention"),
+            Err(error) => tracing::warn!(%error, "Could not clean up old SkyDive tasks"),
+        }
+    }
+    // Construct the shared Windows focus host BEFORE wiring dispatcher so the
+    // pre-input occlusion/foreground guard (`B3-F1`) and frame source share one owner.
+    #[cfg(windows)]
+    let focus_host = {
+        let host = runtime
+            .focus_host
+            .clone()
+            .unwrap_or_else(|| Arc::new(Win32WindowFocusHost::new(runtime.focus_scope.clone())));
+        if let Some(ref policy) = runtime.allowed_window_policy {
+            host.set_allowed_policy(policy.clone());
+        }
+        host
+    };
+    #[cfg(windows)]
+    let dispatcher_action_guard: Box<dyn ActionGuardSink> = Box::new(FocusWindowActionGuard::new(
+        Arc::clone(&focus_host),
+        Some(Box::new(action_guard)),
+    ));
+    #[cfg(not(windows))]
+    let dispatcher_action_guard: Box<dyn ActionGuardSink> = Box::new(action_guard);
+
+    let mut dispatcher = SkydiveDispatcher::new(
+        DispatcherConfig::new(max_frame_width, max_frame_height, bounds)
+            .with_stroke_settle_ms(runtime.stroke_settle_ms)
+            .with_elapsed_credit(runtime.elapsed_credit)
+            .with_cursor_speed(&runtime.cursor_speed, runtime.cursor_points_per_sec),
+        e1_sink_box,
+        confirmation,
+    )
+    .with_overlay_sink(Box::new(render_sink))
+    .with_action_guard(dispatcher_action_guard)
+    .with_state_store(Arc::new(Mutex::new(state_store)));
+    dispatcher.set_require_verified_source_frame(true);
+
+    // Construct the shared frame source + display controller BEFORE handshake so
+    // `ToolRouter` derives wire `session.tools` 1:1 from live bound executors (`B3-S1`).
+    let hybrid_source = HybridSkydiveFrameSource::with_display_policy(
+        E1Client::new(options.ipc_endpoint.clone()),
+        runtime.display_policy.clone(),
+        discovered_monitors,
+        active_monitor_id,
+        bounds,
+        video.frame_interval(),
+    )
+    .with_max_patch_budget(runtime.max_patch_budget)
+    .with_include_cursor(runtime.include_cursor);
+    #[cfg(windows)]
+    let hybrid_source = hybrid_source.with_win32_focus(Arc::clone(&focus_host));
+    let hybrid_source = Arc::new(hybrid_source);
+
+    let mut tool_router = ToolRouter::new();
+    let mut catalog = match runtime.tool_catalog.take() {
+        Some(catalog) => catalog,
+        None => DiveToolCatalog::with_builtin_delivery().map_err(|err| {
+            coded(ExitStatusCode::Config, "invalid_tool_catalog", err.to_string())
+        })?,
+    };
+    if runtime.enable_builtin_display_tools {
+        let display_ctrl: Arc<dyn cua_brain::skydive::DisplayController> =
+            Arc::clone(&hybrid_source) as Arc<dyn cua_brain::skydive::DisplayController>;
+        register_display_tools(&mut catalog, display_ctrl).map_err(|err| {
+            coded(ExitStatusCode::Config, "invalid_tool_catalog", err.to_string())
+        })?;
+    }
+    #[cfg(windows)]
+    if runtime.enable_builtin_focus_tools {
+        let focus_ctrl: Arc<dyn cua_brain::skydive::FocusController> =
+            Arc::clone(&focus_host) as Arc<dyn cua_brain::skydive::FocusController>;
+        register_focus_tools(&mut catalog, focus_ctrl).map_err(|err| {
+            coded(ExitStatusCode::Config, "invalid_tool_catalog", err.to_string())
+        })?;
+    }
+    let catalog: Arc<DiveToolCatalog> = Arc::new(catalog);
+    let mut granted_capabilities = all_tool_capabilities();
+    if runtime.tool_delivery_port.is_none() {
+        granted_capabilities.remove(&ToolCapability::HostDelivery);
+    }
+    let view = Arc::new(catalog.freeze_view(&ViewFilter {
+        channel: ToolChannel::Skydive,
+        device_capabilities: granted_capabilities.clone(),
+        user_grants: granted_capabilities.clone(),
+        is_root_session: true,
+    }));
+    let stop_signal = CancellationToken::new();
+    let mut invocation = HostInvocationConfig::new(
+        runtime.tool_session_id.clone(),
+        runtime.tool_task_id.clone(),
+        runtime.tool_epoch,
+    )
+    .with_granted_capabilities(granted_capabilities)
+    .with_delivery_config(runtime.tool_delivery_config.clone())
+    .with_cancellation(stop_signal.child_token());
+    if let Some(port) = runtime.tool_delivery_port.clone() {
+        invocation = invocation.with_delivery_port(port);
+    }
+    let skydive_executor = Arc::new(
+        FrozenViewSkydiveExecutor::new(
+            view,
+            runtime.tool_authorization.clone(),
+            invocation,
+        )
+        .with_cancellation(stop_signal.child_token()),
+    );
+    let mut trimmed_summary: Vec<String> = skydive_executor
+        .hidden_tools()
+        .iter()
+        .map(|(name, reason)| format!("{name} ({reason})"))
+        .collect();
+    tool_router
+        .register_executor(Arc::clone(&skydive_executor) as Arc<dyn SkydiveToolExecutor>)
+        .map_err(|err| coded(ExitStatusCode::Config, "invalid_tool_router", err))?;
+    for extra in runtime.extra_tool_executors.clone() {
+        tool_router
+            .register_executor(extra)
+            .map_err(|err| coded(ExitStatusCode::Config, "invalid_tool_router", err))?;
+    }
+    let router_trimmed =
+        tool_router.apply_wire_budget(cua_brain::skydive::MAX_SKYDIVE_SESSION_TOOLS);
+    let wire_tools = tool_router.wire_tools();
+    let wire_tool_names = tool_router.tool_names();
+    for name in router_trimmed {
+        trimmed_summary.push(format!(
+            "{name} (exceeded Skydive session.tools wire limit ({}))",
+            cua_brain::skydive::MAX_SKYDIVE_SESSION_TOOLS
+        ));
+    }
+    tracing::info!(
+        projected_count = wire_tool_names.len(),
+        projected_tools = ?wire_tool_names,
+        trimmed_count = trimmed_summary.len(),
+        trimmed_tools = ?trimmed_summary,
+        "skydive_session_tools_projected"
+    );
+    let tool_executor: Option<Arc<dyn SkydiveToolExecutor>> =
+        (!wire_tools.is_empty()).then(|| Arc::new(tool_router) as Arc<dyn SkydiveToolExecutor>);
+
+    let mut client = SkydiveClient::new(http, transport, dispatcher)
+        .with_max_tool_result_bytes(runtime.max_tool_result_bytes);
+    if let Some(ref exec) = tool_executor {
+        client = client.with_tool_executor(Arc::clone(exec));
+    }
+    let mut request = BootstrapRequest::new(options.model.clone())
+        .with_primary_dot_lookup(options.primary_dot_lookup)
+        .with_tools(wire_tools)
+        .with_reasoning_effort(runtime.reasoning_effort.clone())
+        .with_elapsed_credit(runtime.elapsed_credit)
+        .with_instant_connect(runtime.instant_connect)
+        .with_session_created_timeout(Duration::from_millis(runtime.session_created_timeout_ms))
+        .with_previews(runtime.previews)
+        .with_canvases(runtime.canvases)
+        .with_ink(runtime.ink);
+    request.frame_telemetry = runtime.frame_telemetry;
+    if !runtime.instructions.trim().is_empty() {
+        request = request.with_context(runtime.instructions.clone());
+    }
+    if let Some(prompt) = &options.prompt {
+        request = request.with_message(prompt.clone());
+    }
+    if external_cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
+        if let Some(ref handle) = e1_handle {
+            let _ = handle.release_lease();
+        }
+        return Err(coded(
+            ExitStatusCode::Runtime,
+            "skydive_cancelled",
+            "Skydive session cancelled before handshake.",
+        ));
+    }
+    let connect_result = match &external_cancel {
+        Some(cancel) => tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                if let Some(ref rec) = recorder {
+                    let _ = rec.finalize(json!({ "connected": false, "cancelled": true }));
+                }
+                if let Some(ref handle) = e1_handle {
+                    let _ = handle.release_lease();
+                }
+                return Err(coded(
+                    ExitStatusCode::Runtime,
+                    "skydive_cancelled",
+                    "Skydive session cancelled during handshake.",
+                ));
+            }
+            res = client.connect_with_recorder(&request, recorder.as_deref()) => res,
+        },
+        None => client
+            .connect_with_recorder(&request, recorder.as_deref())
+            .await,
+    };
+    let outcome = match connect_result {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            if let Some(ref rec) = recorder
+                && let Err(rec_err) =
+                    rec.finalize(json!({ "connected": false, "error": error.to_string() }))
+            {
+                tracing::warn!(%rec_err, "Skydive recorder finalize failed after connect error");
+            }
+            if let Some(ref handle) = e1_handle {
+                let _ = handle.release_lease();
+            }
+            return Err(map_skydive_error(error, Some(&secret)));
+        }
+    };
+
+    let effective_media_mode = outcome
+        .echoed_media_mode
+        .clone()
+        .unwrap_or_else(|| requested_media_mode_label.clone());
+    let session_file = default_run_dir()?.join("skydive-session.json");
+    let _ = write_private_json(
+        &session_file,
+        &json!({
+            "session_id": outcome.session_id,
+            "endpoint": endpoint,
+            "media_mode": effective_media_mode,
+            "started_at_ms": wall_clock_ms(),
+        }),
+    );
+    let session_guard = SessionFileGuard {
+        path: session_file.clone(),
+    };
+
+    let (http, transport_arc, dispatcher) = client.into_session_parts();
+    let frame_source: Arc<dyn FrameSource> = hybrid_source;
+    let emergency_stop: Arc<dyn EmergencyStopPort> = Arc::new(E1EmergencyStopPort {
+        client: E1Client::new(options.ipc_endpoint.clone()),
+    });
+    let stop_trigger = stop_signal.clone();
+    let listener_overlay = Arc::clone(&overlay);
+    let stop_listener = tokio::spawn(async move {
+        wait_for_stop_signal(&listener_overlay).await;
+        stop_trigger.cancel();
+    });
+
+    if let Some(ref auth) = runtime.tool_authorization {
+        auth.bind_negotiated(outcome.negotiated_tools.clone());
+    }
+    skydive_executor.set_session_id(outcome.session_id.clone());
+    if let Some(ref on_ready) = runtime.on_session_ready {
+        let live_overlay = overlay
+            .supports_skydive_canvas()
+            .then(|| Arc::clone(&overlay));
+        let live_gate = runtime
+            .audio_uplink
+            .as_ref()
+            .map(|a| Arc::clone(&a.gate));
+        on_ready(LiveSkydiveSessionMeta {
+            session_id: outcome.session_id.clone(),
+            overlay: live_overlay,
+            audio_gate: live_gate,
+            video,
+            notices: notices.clone(),
+        });
+    }
+    let audio_child = stop_signal.child_token();
+    let audio_handle: Option<AudioUplinkHandle> = if let Some(audio) = runtime.audio_uplink.clone() {
+        let ext_ipc_for_resync = audio.external_gate_ipc.clone();
+        let ext_gate_for_resync = Arc::clone(&audio.gate);
+        if let Some(ref ext_ipc) = ext_ipc_for_resync {
+            // Pre-sync mute state before capture starts.
+            sync_external_audio_gate_from_daemon(ext_ipc, &ext_gate_for_resync).await;
+        }
+        match spawn_skydive_audio_uplink(
+            Arc::clone(&transport_arc),
+            audio.gate,
+            audio.config,
+            audio.input,
+            audio_child,
+        ) {
+            Ok(handle) => {
+                if let Some(ref ext_ipc) = ext_ipc_for_resync {
+                    // Re-sync after `set_authorizations` so both `global_muted` and `ptt_active`
+                    // reflect the daemon's live gate state once session/mic auth is active (GAP-04).
+                    sync_external_audio_gate_from_daemon(ext_ipc, &ext_gate_for_resync).await;
+                }
+                Some(handle)
+            }
+            Err(error) => {
+                stop_listener.abort();
+                drop(session_guard);
+                if let Some(ref handle) = e1_handle {
+                    let _ = handle.release_lease();
+                }
+                return Err(coded(
+                    ExitStatusCode::Config,
+                    "skydive_audio_uplink_failed",
+                    error.to_string(),
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    let session_config = DecoupledSessionConfig {
+        frame_interval: video.frame_interval(),
+        max_video_width: video.width,
+        max_video_height: video.height,
+        timeout: options.timeout_secs.map(Duration::from_secs),
+        media_freshness_max_age: Some(DEFAULT_MEDIA_FRESHNESS_MAX_AGE),
+        negotiated_tools: Some(outcome.negotiated_tools.clone()),
+        diagnostic_secret: Some(http.config().api_key.clone()),
+        tool_authorization: runtime.tool_authorization.clone(),
+        tool_executor,
+        max_tool_result_bytes: runtime.max_tool_result_bytes,
+        max_patch_budget: runtime.max_patch_budget,
+        desktop_capture_enabled: runtime.desktop_input_enabled,
+        user_text_rx: runtime.user_text_rx.clone(),
+        ..DecoupledSessionConfig::default()
+    };
+
+    let session_res = run_decoupled_session(
+        transport_arc,
+        dispatcher,
+        frame_source,
+        emergency_stop,
+        confirm_hub,
+        recorder.clone(),
+        stop_signal,
+        session_config,
+    )
+    .await;
+
+    let audio_frames_sent = if let Some(handle) = audio_handle {
+        let frames = handle.audio_frames_sent();
+        handle.shutdown().await;
+        frames
+    } else {
+        0
+    };
+    stop_listener.abort();
+    drop(session_guard);
+    let release = match e1_handle {
+        Some(ref handle) => handle.release_lease(),
+        None => Ok(()),
+    };
+
+    let session_outcome = match session_res {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            if let Err(release_error) = release {
+                tracing::warn!(%release_error, "Skydive E1 lease release failed after session error");
+            }
+            return Err(map_skydive_error(error, Some(&secret)));
+        }
+    };
+
+    if session_outcome.stop_cleanup_confirmed == Some(false) {
+        let detail = session_outcome
+            .stop_cleanup_error
+            .unwrap_or_else(|| "E1 stop did not confirm input cleanup.".to_owned());
+        return Err(coded(
+            ExitStatusCode::Unavailable,
+            "e1_stop_unconfirmed",
+            format!("E1 emergency stop was not confirmed: {detail}"),
+        ));
+    }
+
+    if let Err(error) = release {
+        return Err(coded(
+            ExitStatusCode::Unavailable,
+            "e1_lease_release_failed",
+            format!("Could not release the E1 execution lease: {error}"),
+        ));
+    }
+
+    let trace_path = recorder
+        .as_ref()
+        .map(|rec| rec.trace_path().display().to_string());
+    let manifest_path = recorder
+        .as_ref()
+        .map(|rec| rec.manifest_path().display().to_string());
+
+    Ok(SkydiveConnectSummary {
+        session_id: outcome.session_id,
+        http_status: outcome.http_status,
+        media_mode: requested_media_mode_label,
+        echoed_media_mode: outcome.echoed_media_mode,
+        commands_succeeded: session_outcome.commands_succeeded,
+        commands_failed: session_outcome.commands_failed,
+        commands_skipped: session_outcome.commands_skipped,
+        result_frames_sent: session_outcome.result_frames_sent,
+        frames_pushed: session_outcome.frames_pushed,
+        unknown_events_ignored: session_outcome.unknown_events_ignored,
+        tool_calls_executed: session_outcome.tool_calls_executed,
+        tool_results_sent: session_outcome.tool_results_sent,
+        tool_results_acked: session_outcome.tool_results_acked,
+        display_switches: session_outcome.display_switches,
+        focus_pauses: session_outcome.focus_pauses,
+        audio_frames_sent,
+        negotiated_tools: outcome.negotiated_tools.active,
+        cursor_speed: runtime.cursor_speed.clone(),
+        cursor_points_per_sec: runtime.cursor_points_per_sec,
+        reasoning_effort: runtime.reasoning_effort.clone(),
+        video_width: video.width,
+        video_height: video.height,
+        video_fps: video.fps,
+        notices,
+        close_reason: session_outcome.close_reason,
+        trace_path,
+        manifest_path,
+    })
+}
+
+struct SessionFileGuard {
+    path: PathBuf,
+}
+
+impl Drop for SessionFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `skydive replay` offline zero-cost trace replay CLI
+// ---------------------------------------------------------------------------
+
+/// Options for offline zero-network `rust-cua skydive replay <trace.jsonl>`.
+#[derive(Clone, Debug)]
+pub struct SkydiveReplayOptions {
+    pub trace_path: PathBuf,
+    pub ipc_endpoint: PathBuf,
+    pub dry_run: bool,
+    pub headless: bool,
+    pub no_sleep: bool,
+    pub frame_width: Option<u32>,
+    pub frame_height: Option<u32>,
+}
+
+struct DisabledDesktopE1Sink;
+
+impl E1ControlSink for DisabledDesktopE1Sink {
+    fn execute(&mut self, epoch: ExecutionEpoch, _action: CoreAction) -> E1ActionReceipt {
+        E1ActionReceipt {
+            epoch,
+            status: E1ActionStatus::Failed,
+            code: Some("desktop_input_disabled".to_owned()),
+            detail: Some(
+                "Desktop input is explicitly disabled for SkyDive in tools.engine_permissions."
+                    .to_owned(),
+            ),
+            output: None,
+            held_modifiers: Vec::new(),
+        }
+    }
+}
+
+struct DryRunE1Sink;
+
+impl E1ControlSink for DryRunE1Sink {
+    fn execute(&mut self, epoch: ExecutionEpoch, _action: CoreAction) -> E1ActionReceipt {
+        E1ActionReceipt {
+            epoch,
+            status: E1ActionStatus::Succeeded,
+            code: None,
+            detail: None,
+            output: None,
+            held_modifiers: Vec::new(),
+        }
+    }
+}
+
+/// Replays a recorded redacted Skydive JSONL trace completely offline (zero
+/// network requests, zero API key). In non-dry-run mode, executes every ready
+/// command batch through the real local E1 daemon (`CoreAction::Batch`).
+pub async fn run_replay(options: SkydiveReplayOptions) -> Result<TraceReplaySummary, Error> {
+    let (audit, events) = inspect_trace_for_replay(&options.trace_path).map_err(|err| {
+        coded(
+            ExitStatusCode::Config,
+            "skydive_replay_load_failed",
+            format!("Could not load Skydive trace: {err}"),
+        )
+    })?;
+    let lines_total = audit.lines_total;
+
+    // B3-F4: Traces with multi-display strip switches or focus-scope pauses/bindings
+    // cannot safely execute against a live E1 desktop without verifiable live layout proof.
+    if !options.dry_run
+        && let Some(reason) = audit.physical_replay_refusal_reason()
+    {
+        return Err(coded(
+            ExitStatusCode::Config,
+            "skydive_replay_scope_unverified",
+            reason,
+        ));
+    }
+
+    let sleep_model = if options.dry_run || options.no_sleep {
+        SleepModel::Virtual
+    } else {
+        SleepModel::Real
+    };
+    let honor_t_ms = !options.dry_run && !options.no_sleep;
+
+    if options.dry_run {
+        let frame_w = options.frame_width.unwrap_or(1280).max(1);
+        let frame_h = options.frame_height.unwrap_or(720).max(1);
+        let bounds = Rect {
+            x: 0,
+            y: 0,
+            width: frame_w,
+            height: frame_h,
+        };
+        let mut dispatcher = SkydiveDispatcher::new(
+            DispatcherConfig::new(frame_w, frame_h, bounds).with_sleep_model(sleep_model),
+            Box::new(DryRunE1Sink),
+            Box::new(AutoElapsedConfirmation),
+        );
+        let mut summary = replay_events_with_audit(
+            &events,
+            &mut dispatcher,
+            Some(1),
+            false,
+            &audit.local_switch_command_ids,
+            |_| None,
+        )
+        .map_err(|err| coded(ExitStatusCode::Runtime, "skydive_replay_failed", err))?;
+        summary.lines_total = lines_total;
+        summary.inbound_events_loaded = events.len();
+        return Ok(summary);
+    }
+
+    // Real local E1 daemon execution (zero network, zero API key).
+    let req_w = options.frame_width.unwrap_or(1280);
+    let req_h = options.frame_height.unwrap_or(720);
+    let ipc = E1Client::new(options.ipc_endpoint.clone());
+    let (_monitors, primary_monitor_id, initial_frame) =
+        probe_authorized_display(&ipc, &DisplayPolicy::default(), req_w, req_h).await?;
+    let primary_monitor_id = (!primary_monitor_id.is_empty()).then_some(primary_monitor_id);
+
+    let overlay: Arc<dyn Overlay> = if options.headless {
+        Arc::new(NoopOverlay::new())
+    } else {
+        platform_overlay_with_options(HudOptions::default()).map_err(|error| {
+            coded(
+                ExitStatusCode::Unavailable,
+                "overlay_unavailable",
+                format!("Could not open the HUD for Skydive replay: {error}"),
+            )
+        })?
+    };
+
+    let frame_w = options.frame_width.unwrap_or(initial_frame.frame_width);
+    let frame_h = options.frame_height.unwrap_or(initial_frame.frame_height);
+    let e1_sink = E1IpcControlSink::connect(&options.ipc_endpoint)?;
+    let e1_handle = e1_sink.handle();
+
+    let stroke_settle_ms = if options.no_sleep { 0 } else { 16 };
+    let mut dispatcher = if options.headless {
+        SkydiveDispatcher::new(
+            DispatcherConfig::new(frame_w, frame_h, initial_frame.bounds)
+                .with_sleep_model(sleep_model)
+                .with_stroke_settle_ms(stroke_settle_ms),
+            Box::new(e1_sink),
+            Box::new(AutoElapsedConfirmation),
+        )
+    } else {
+        let overlay_runtime = OverlayRuntime::new(Arc::clone(&overlay))?;
+        SkydiveDispatcher::new(
+            DispatcherConfig::new(frame_w, frame_h, initial_frame.bounds)
+                .with_sleep_model(sleep_model)
+                .with_stroke_settle_ms(stroke_settle_ms),
+            Box::new(e1_sink),
+            Box::new(AutoElapsedConfirmation),
+        )
+        .with_overlay_sink(Box::new(HudOverlayRenderSink::with_target_rect(
+            overlay_runtime.clone(),
+            initial_frame.bounds,
+        )))
+        .with_action_guard(Box::new(HudActionGuard::new(
+            Arc::clone(&overlay),
+            overlay_runtime,
+        )))
+    };
+    dispatcher.set_require_verified_source_frame(true);
+
+    // Out-of-band Ctrl+C (and HUD stop when non-headless) emergency stop during offline replay.
+    let stop_flag = dispatcher.interrupt_flag();
+    let stop_ipc = E1Client::new(options.ipc_endpoint.clone());
+    let stop_overlay = Arc::clone(&overlay);
+    let stop_listener = tokio::spawn(async move {
+        wait_for_stop_signal(&stop_overlay).await;
+        stop_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = stop_ipc.stop().await;
+    });
+
+    let rt_handle = tokio::runtime::Handle::current();
+    let refresh_ipc = E1Client::new(options.ipc_endpoint.clone());
+    let refresh_monitor_id = primary_monitor_id;
+    let initial_obs_id = initial_frame.observation_id;
+    let local_switch_ids = audit.local_switch_command_ids;
+    let replay_res = tokio::task::spawn_blocking(move || {
+        replay_events_with_audit(
+            &events,
+            &mut dispatcher,
+            Some(initial_obs_id),
+            honor_t_ms,
+            &local_switch_ids,
+            |disp| {
+                let obs = rt_handle
+                    .block_on(refresh_ipc.observe(CaptureRequest {
+                        monitor_id: refresh_monitor_id.clone(),
+                        max_size: Some((frame_w, frame_h)),
+                    }))
+                    .ok()?;
+                let decoded = decode_e1_observation(obs, frame_w, frame_h).ok()?;
+                disp.update_frame_geometry(
+                    decoded.frame_width,
+                    decoded.frame_height,
+                    decoded.bounds,
+                );
+                Some(decoded.observation_id)
+            },
+        )
+    })
+    .await;
+
+    stop_listener.abort();
+
+    let release = e1_handle.release_lease();
+    let mut summary = match replay_res {
+        Ok(Ok(summary)) => summary,
+        Ok(Err(err)) => {
+            if let Err(rel_err) = release {
+                tracing::warn!(%rel_err, "E1 lease release failed after replay error");
+            }
+            return Err(coded(ExitStatusCode::Runtime, "skydive_replay_failed", err));
+        }
+        Err(join_err) => {
+            let _ = release;
+            return Err(coded(
+                ExitStatusCode::Runtime,
+                "skydive_replay_failed",
+                format!("Replay worker task failed: {join_err}"),
+            ));
+        }
+    };
+    if let Err(err) = release {
+        return Err(coded(
+            ExitStatusCode::Unavailable,
+            "e1_lease_release_failed",
+            format!("Could not release E1 execution lease after replay: {err}"),
+        ));
+    }
+    summary.lines_total = lines_total;
+    Ok(summary)
+}
+
+/// Single-binary worker bootstrap check: true when argv[1] is the worker flag.
+#[must_use]
+pub fn is_worker_bootstrap_arg(arg: &str) -> bool {
+    arg == WORKER_BOOTSTRAP_ARG
+}
+
+/// Run the credential-free stdio RTC worker entry used by this binary.
+pub async fn run_worker_main(args: &[String]) -> Result<(), TransportError> {
+    run_stdio_worker_main(args).await
+}
+
+#[cfg(test)]
+mod r2_audio_gate_sync_tests {
+    use super::*;
+    use deskdive::audio::AudioDuplexGate;
+    use deskdive::control::{ControlConfig, ControlHandle, ControlRuntime};
+    use deskdive::daemon::{DaemonServer, spawn_ipc_server};
+    use deskdive::delivery::{DeliveryStore, RuntimeEventHub, UserMessageDeliveryService};
+    use deskdive::desktop::{DesktopBackend, FakeDesktop};
+    use deskdive::telemetry::JsonlLedger;
+    use deskdive::models::tts::TtsSynthesisRequest;
+
+    #[tokio::test]
+    async fn r2_sync_external_audio_gate_from_daemon_updates_mute_and_ptt_release() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pipe = if cfg!(windows) {
+            PathBuf::from(format!(
+                r"\\.\pipe\deskdive-r2-gate-sync-{}",
+                Uuid::new_v4().simple()
+            ))
+        } else {
+            tmp.path().join("daemon.sock")
+        };
+
+        let app = DeskAppConfig::default();
+        let env_store = deskdive::config::EnvFileStore::new(tmp.path());
+        let models = deskdive::models::routing::build_models_for_app(&app, &env_store).unwrap();
+        let desktop: Arc<dyn DesktopBackend> = Arc::new(FakeDesktop::new());
+        let overlay: Arc<dyn deskdive::overlay::Overlay> = Arc::new(NoopOverlay::new());
+        let control = ControlHandle::start_with_runtime(
+            ControlConfig::from(&app),
+            Arc::clone(&desktop),
+            Arc::clone(&overlay),
+            None,
+            models,
+            ControlRuntime::default(),
+        )
+        .await
+        .expect("control");
+        let config_path = tmp.path().join("deskdive.toml");
+        std::fs::write(&config_path, "").unwrap();
+        let ledger = Arc::new(JsonlLedger::new(tmp.path().join("ledger")).unwrap());
+
+        let daemon_gate = AudioDuplexGate::new();
+        daemon_gate.set_authorizations(true, true, false);
+        daemon_gate.set_global_muted(true, 100);
+        let delivery = UserMessageDeliveryService::new(
+            DeliveryStore::open_in_memory().expect("store"),
+            RuntimeEventHub::default(),
+            None,
+            Arc::clone(&daemon_gate),
+            None,
+            None,
+            cua_contract::EffectiveDelivery::default(),
+            TtsSynthesisRequest::default(),
+        );
+        let server = DaemonServer::new_with_options(
+            control,
+            overlay,
+            config_path,
+            &app,
+            ledger,
+            None,
+            None,
+            None,
+            Some(desktop),
+        )
+        .expect("daemon server")
+        .with_delivery(delivery);
+        let ipc_handle = spawn_ipc_server(pipe.clone(), server).expect("spawn ipc");
+
+        let local_gate = AudioDuplexGate::new();
+        local_gate.set_authorizations(true, true, false);
+        local_gate.set_global_muted(false, 10);
+        assert!(local_gate.ptt_press(20, 500));
+        assert!(!local_gate.is_global_muted());
+        assert!(local_gate.is_ptt_held());
+
+        // Re-sync right before audio uplink starts: must pick up daemon's mute=true and ptt=false.
+        sync_external_audio_gate_from_daemon(&pipe, &local_gate).await;
+        assert!(local_gate.is_global_muted());
+        assert!(!local_gate.is_ptt_held());
+
+        // Flip daemon gate to unmuted + ptt_active=true and re-sync again.
+        daemon_gate.set_global_muted(false, 200);
+        daemon_gate.ptt_press(210, 500);
+        sync_external_audio_gate_from_daemon(&pipe, &local_gate).await;
+        assert!(!local_gate.is_global_muted());
+        assert!(!local_gate.is_mic_muted());
+        assert!(local_gate.is_ptt_held());
+
+        // R2-A04: External daemon mic mute MUST remain strictly independent from global mute
+        // so SystemLoopback stays `Allow` rather than `Drop(GlobalMuted)`.
+        daemon_gate.set_mic_muted(true, 250);
+        local_gate.set_authorizations(true, true, true);
+        sync_external_audio_gate_from_daemon(&pipe, &local_gate).await;
+        assert!(!local_gate.is_global_muted(), "mic mute must never set external global_muted");
+        assert!(local_gate.is_mic_muted(), "mic mute must propagate independently");
+        let sys_decision = local_gate.admit_uplink_frame(
+            deskdive::audio::UplinkAudioSource::SystemLoopback,
+            local_gate.tx_generation(),
+            260,
+            280,
+            280,
+        );
+        assert_eq!(
+            sys_decision,
+            deskdive::audio::UplinkFrameDecision::Allow,
+            "external mic mute must never block authorized SystemLoopback frames"
+        );
+        let mic_decision = local_gate.admit_uplink_frame(
+            deskdive::audio::UplinkAudioSource::Microphone,
+            local_gate.tx_generation(),
+            260,
+            280,
+            280,
+        );
+        assert_eq!(
+            mic_decision,
+            deskdive::audio::UplinkFrameDecision::Drop(
+                deskdive::audio::FrameDropReason::GlobalMuted
+            ),
+            "mic frame must still be dropped while mic_muted=true"
+        );
+
+        ipc_handle.abort();
+    }
+}
+
+#[cfg(test)]
+mod session_settings_tests {
+    use super::*;
+
+    #[test]
+    fn feedback_goes_out_without_the_keys_in_it() {
+        let key = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789";
+        let told = format!("Connecting fails. The log says: Authorization: Bearer {key}");
+        let request = feedback_request(FeedbackCause::ThumbsDown, &told, false, Some("sess_1")).expect("feedback");
+        assert!(!request.description.contains(key), "{}", request.description);
+        assert!(request.description.starts_with("Connecting fails."), "{}", request.description);
+        assert_eq!(request.skydive_session, json!({ "id": "sess_1" }));
+    }
+
+    #[test]
+    fn a_requested_confirmation_reaches_the_user_only_when_each_step_is_confirmed() {
+        use cua_brain::skydive::dispatcher::{ConfirmationDecision, ConfirmationRequest};
+
+        let overlay = OverlayRuntime::new(Arc::new(NoopOverlay::new())).expect("overlay");
+        let answer = |mode| {
+            confirmation_sink(mode, false, &overlay).confirm(ConfirmationRequest {
+                command_id: "cmd_delete".into(),
+                inbound_order: (1, 0),
+                check_id: None,
+                title: "Delete the file?".into(),
+                message: "This cannot be undone.".into(),
+                ms: None,
+            })
+        };
+        assert_eq!(DeskAppConfig::default().control.execution_mode, ExecutionMode::Standard);
+        assert_eq!(
+            answer(DeskAppConfig::default().control.execution_mode),
+            ConfirmationDecision::Confirmed(json!({ "review": "elapsed" }))
+        );
+        assert!(matches!(
+            answer(ExecutionMode::StepConfirm),
+            ConfirmationDecision::Unavailable(_)
+        ));
+    }
+
+    #[test]
+    fn a_narrower_scope_without_its_target_is_refused() {
+        let mut display = DeskAppConfig::default().skydive.display;
+        display.scope = SkydiveDisplayScope::Desktop;
+        assert_eq!(configured_focus_scope(&display).unwrap(), FocusScope::Desktop);
+        for scope in [SkydiveDisplayScope::App, SkydiveDisplayScope::Window] {
+            display.scope = scope;
+            display.app_id = Some("  ".into());
+            display.bound_window_id = None;
+            let error = configured_focus_scope(&display).unwrap_err();
+            let error = error.downcast_ref::<CodedError>().expect("coded");
+            assert_eq!(error.code, "skydive_scope_target_missing");
+        }
+        // Naming only the app does not say which of its windows.
+        display.app_id = Some("notepad.exe".into());
+        assert!(configured_focus_scope(&display).is_err());
+        display.scope = SkydiveDisplayScope::App;
+        assert_eq!(
+            configured_focus_scope(&display).unwrap(),
+            FocusScope::App {
+                app_id: "notepad.exe".into()
+            }
+        );
+    }
+
+    #[test]
+    fn limited_video_reports_requested_and_effective_values() {
+        let settings = SkydiveVideoSettings {
+            width: 2560,
+            height: 1440,
+            fps: 240,
+            bitrate_bps: 5_000_000,
+            quality_policy: SkydiveVideoQualityPolicy::Adaptive,
+            max_patches: None,
+            ..DeskAppConfig::default().skydive.video
+        };
+        let plan = resolve_skydive_video(&settings, &Default::default());
+        assert_eq!(plan.video.fps, 60);
+        assert_eq!(plan.video.bitrate_bps, 0, "adaptive leaves the bitrate to the encoder");
+        assert!(plan.video.patch_count() <= DEFAULT_VIDEO_PATCH_BUDGET);
+        let fields: Vec<&str> = plan.adjustments.iter().map(|a| a.field).collect();
+        assert_eq!(fields, ["fps", "resolution"]);
+        assert_eq!(plan.adjustments[0].requested, "240");
+        assert_eq!(plan.adjustments[1].requested, "2560×1440");
+        assert_eq!(
+            plan.adjustments[1].effective,
+            format!("{}×{}", plan.video.width, plan.video.height)
+        );
+
+        let as_asked = SkydiveVideoSettings {
+            fps: 30,
+            max_patches: Some(0),
+            quality_policy: SkydiveVideoQualityPolicy::Manual,
+            ..settings
+        };
+        let plan = resolve_skydive_video(&as_asked, &Default::default());
+        assert!(plan.adjustments.is_empty(), "{:?}", plan.adjustments);
+        assert_eq!((plan.video.width, plan.video.bitrate_bps), (2560, 5_000_000));
+    }
+
+    #[test]
+    fn relative_paths_belong_to_the_configuration_directory() {
+        let dir = Path::new("config-home");
+        assert_eq!(
+            configured_path(Some(" traces/last.jsonl "), Some(dir)),
+            Some(dir.join("traces/last.jsonl"))
+        );
+        assert_eq!(configured_path(Some("  "), Some(dir)), None);
+    }
+
+    #[test]
+    fn instructions_carry_the_default_folder_and_local_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = DeskAppConfig::default();
+        app.skydive.instructions = "说中文。".into();
+        app.skydive.save_directory = Some("outbox".into());
+        app.memory.enabled = false;
+        let mut notices = Vec::new();
+        let text = session_instructions(&app, Some(dir.path()), &mut notices);
+        assert!(text.starts_with("说中文。"));
+        assert!(text.contains(&dir.path().join("outbox").display().to_string()), "{text}");
+        assert!(dir.path().join("outbox").is_dir());
+        assert!(notices.is_empty(), "{notices:?}");
+
+        app.skydive.save_directory = None;
+        assert_eq!(session_instructions(&app, Some(dir.path()), &mut notices), "说中文。");
+    }
+
+    #[test]
+    fn a_session_goes_on_without_on_screen_drawing() {
+        let mut notices = Vec::new();
+        let overlay = open_session_overlay(
+            false,
+            || Err(deskdive::overlay::OverlayError::Unavailable("no display".into())),
+            &mut notices,
+        );
+        assert!(!overlay.is_visible_surface());
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("no display"), "{notices:?}");
+    }
+}
+
+#[cfg(test)]
+mod graceful_cancel_tests {
+    use super::*;
+
+    struct PendingTransport {
+        closed: AtomicBool,
+    }
+
+    impl SkydiveRtcTransport for PendingTransport {
+        fn selection(&self) -> RtcTrackSelection {
+            RtcTrackSelection::NativeRust
+        }
+
+        fn create_offer(&self) -> TransportFuture<'_, String> {
+            Box::pin(async { Ok("offer".to_owned()) })
+        }
+
+        fn set_answer(&self, _sdp: String) -> TransportFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn send_event(&self, _json: String) -> TransportFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn recv_event(&self) -> TransportFuture<'_, Option<TransportEvent>> {
+            Box::pin(std::future::pending())
+        }
+
+        fn push_video_rgb_or_i420(
+            &self,
+            _format: VideoPixelFormat,
+            _width: u32,
+            _height: u32,
+            _data: Vec<u8>,
+        ) -> TransportFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn push_audio_pcm16(&self, _samples: Vec<i16>) -> TransportFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn request_keyframe(&self) -> TransportFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn stats(&self) -> TransportFuture<'_, TransportStats> {
+            Box::pin(async { Ok(TransportStats::default()) })
+        }
+
+        fn close(&self) -> TransportFuture<'_, ()> {
+            self.closed.store(true, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_token_injects_single_client_closed_event_then_eof() {
+        let inner = Arc::new(PendingTransport {
+            closed: AtomicBool::new(false),
+        });
+        let inner_probe = Arc::clone(&inner);
+        let cancel = CancellationToken::new();
+        let wrapped = GracefulCancelTransport {
+            inner,
+            cancel: cancel.clone(),
+            injected_closed: AtomicBool::new(false),
+        };
+        let trigger = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            cancel.cancel();
+        });
+        let event = wrapped
+            .recv_event()
+            .await
+            .expect("recv succeeds")
+            .expect("cancel yields a synthetic event");
+        trigger.await.expect("cancel task");
+        match event {
+            TransportEvent::DataMessage(raw) => {
+                let value: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON");
+                assert_eq!(value["type"], "session.closed");
+                assert_eq!(value["reason"], "client_closed");
+                assert!(value["event_id"].as_str().is_some_and(|id| !id.is_empty()));
+            }
+            other => panic!("expected synthetic session.closed, got {other:?}"),
+        }
+        assert!(
+            wrapped
+                .recv_event()
+                .await
+                .expect("second recv succeeds")
+                .is_none(),
+            "only one synthetic session.closed event is injected"
+        );
+        wrapped.close().await.expect("close delegates");
+        assert!(inner_probe.closed.load(Ordering::SeqCst));
+    }
+}

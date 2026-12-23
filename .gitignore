@@ -1,0 +1,26 @@
+# Rust build artifacts
+/target/
+/dist/
+**/*.rs.bk
+
+# Local scratch and superseded directories
+/.tmp/
+/evidence/
+/apps/rust-cua-desktop/
+
+# Environment and credentials
+.env
+*.env
+.env.*
+*.key
+*.pem
+
+# Python environments and caches
+.venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+
+# OS metadata
+.DS_Store
+Thumbs.db

@@ -1,0 +1,50 @@
+[package]
+name = "cua-targets"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Cross-target adapters (Ego browser, Android ADB, rmcp external MCP client, remote/isolated seats) and canonical DiveToolCatalog export boundary"
+license = "MIT OR Apache-2.0"
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = "0.23"
+cua-brain = { path = "../cua-brain", default-features = false }
+cua-browser = { path = "../cua-browser" }
+cua-contract = { path = "../cua-contract" }
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+http = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "json"] }
+rmcp = { version = "3.16", default-features = false, features = ["client", "transport-async-rw", "transport-streamable-http-client-reqwest", "reqwest"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "process", "io-util", "net", "fs"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1"
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
+
+[[test]]
+name = "mcp_stdio_loopback"
+path = "tests/mcp_stdio_loopback.rs"
+harness = false

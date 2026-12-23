@@ -1,0 +1,56 @@
+[workspace]
+
+[package]
+name = "cua-perception"
+version = "0.2.3"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT"
+publish = false
+description = "Offline visual perception worker with manifest-verified ONNX Runtime inference"
+
+[[bin]]
+name = "cua-perception"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+libloading = "0.8"
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "load-dynamic"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+thiserror = "2"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+invalid_reference_casting = "warn"
+unused_unsafe = "warn"
+missing_unsafe_on_extern = "warn"
+unsafe_attr_outside_unsafe = "warn"
+ambiguous_negative_literals = "warn"
+redundant_imports = "warn"
+unused_lifetimes = "warn"
+noop_method_call = "warn"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+unnecessary_safety_comment = "warn"
+missing_safety_doc = "warn"
+transmute_ptr_to_ptr = "warn"
+as_ptr_cast_mut = "warn"
+cast_ptr_alignment = "warn"
+ptr_cast_constness = "warn"
+unwrap_used = "warn"
+panic = "warn"
+get_unwrap = "warn"
+unused_result_ok = "warn"
+mem_forget = "warn"
+rc_mutex = "warn"
+large_futures = "warn"
+clone_on_ref_ptr = "warn"
+collapsible_if = "allow"
+duration_suboptimal_units = "allow"
+manual_is_multiple_of = "allow"

@@ -1,0 +1,55 @@
+[package]
+name = "kiki-desktop-core"
+version = "0.6.0"
+edition = "2024"
+rust-version = "1.97"
+description = "UI-toolkit-free backend of the Kiki Dive desktop app: state, commands and events"
+license = "MIT OR Apache-2.0"
+
+[features]
+default = ["voice-hub"]
+voice-hub = ["deskdive/voice-hub", "rust-cua/voice-hub"]
+
+[dependencies]
+base64 = "0.23"
+bzip2 = "0.5"
+cua-brain = { path = "../cua-brain", features = ["skydive-client", "zenpi"] }
+cua-contract = { path = "../cua-contract", features = ["delivery"] }
+cua-hud-overlay = { path = "../cua-hud-overlay" }
+cua-targets = { path = "../cua-targets" }
+deskdive = { path = "../.." }
+dirs = "6"
+flate2 = "1"
+futures = "0.3"
+hf-hub = { git = "https://github.com/cjpais/hf-hub", rev = "fc273554a88ce5f5372c84386a9adf535ba71a1c", default-features = false, features = ["tokio"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "json", "stream", "multipart"] }
+rust-cua = { path = "../../apps/rust-cua" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = "0.4"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "fs", "net"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+toml = "1"
+toml_edit = "0.25"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "tracing-log"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+deskdive = { path = "../..", features = ["winrt-tts"] }
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints]
+workspace = true

@@ -1,0 +1,47 @@
+name: Platform Field Report (Windows / macOS / Wayland)
+description: Share real-machine DPI, multi-monitor, audio/Bluetooth, and takeover test results
+title: "[Field Report]: "
+labels: ["platform"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Kiki Dive's Windows desktop app (`0.6.0`) is the primary target, and the `kikidive` CLI and daemon are primary-tested on Linux X11. Real hardware field reports on Windows, macOS, and Wayland compositors help verify scaling, audio, and safety takeover across devices. Please strip private text, usernames, and credentials before submitting.
+  - type: input
+    id: env
+    attributes:
+      label: OS build, compositor/window manager, and Kiki Dive version
+      placeholder: "Windows 11 24H2 (x64) / Kiki Dive 0.6.0"
+    validations:
+      required: true
+  - type: input
+    id: monitors
+    attributes:
+      label: Monitor layout and display scaling
+      placeholder: "2 monitors: 2560x1440 @ 125% (primary), 1920x1080 @ 100%"
+    validations:
+      required: true
+  - type: input
+    id: audio_hw
+    attributes:
+      label: Microphone / headset / GPU hardware (if voice or CUDA tested)
+      placeholder: "Bluetooth HFP headset (WASAPI), RTX 4070"
+  - type: textarea
+    id: checks
+    attributes:
+      label: Checklist of behaviors observed
+      description: Note what worked, what failed, and whether target windows ran elevated/sandboxed.
+      value: |
+        - [ ] `kikidive doctor --json` passed display/audio checks
+        - [ ] Overlay Pill appears without stealing focus and hides from captures
+        - [ ] Pointer click / drag / keyboard input lands accurately on all monitors
+        - [ ] With `auto_yield` on, moving the physical mouse or pressing a key pauses automation (`Paused`)
+        - [ ] Double-Escape or HUD `Stop` stops cleanly and releases held modifiers
+        - [ ] By default every action runs without asking; with `step_confirm` it waits for a physical click on `Confirm action?`
+        - [ ] Two voice turns on headset/mic complete without drop or playback hang
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Additional notes or sanitized logs

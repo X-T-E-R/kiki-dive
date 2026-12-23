@@ -1,0 +1,3 @@
+# Adapted from upstream trycua/cua (cua-driver-sdk/uniffi.toml, MIT).
+[bindings.python]
+cdylib_name = "cua_driver_sdk"

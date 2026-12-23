@@ -1,0 +1,239 @@
+[workspace]
+members = [
+    "crates/cua-contract",
+    "crates/cua-a11y",
+    "crates/cua-a11y/xa11y-core",
+    "crates/cua-a11y/xa11y-windows",
+    "crates/cua-a11y/xa11y-macos",
+    "crates/cua-a11y/xa11y-linux",
+    "crates/cua-kiki-bridge",
+    "crates/cua-vision",
+    "crates/cua-browser",
+    "crates/cua-brain",
+    "crates/cua-targets",
+    "crates/kiki-desktop-core",
+    "crates/zenpi-embedded",
+    "crates/cua-hud-overlay",
+    "apps/kiki-dive",
+    "apps/rust-cua",
+    "tools/cua-testkit",
+]
+# The root package is a member on its own. Listing "." here would make every nested
+# path an explicit member and defeat `exclude` for vendor/nsh, a workspace of its own.
+exclude = ["workers/cua-perception", "vendor/crossterm", "vendor/nsh"]
+resolver = "2"
+
+[workspace.lints.rust]
+# Safer unsafe
+unsafe_op_in_unsafe_fn = "warn"
+invalid_reference_casting = "warn"
+unused_unsafe = "warn"
+missing_unsafe_on_extern = "warn"
+unsafe_attr_outside_unsafe = "warn"
+# Correctness & Hygiene
+ambiguous_negative_literals = "warn"
+redundant_imports = "warn"
+unused_lifetimes = "warn"
+noop_method_call = "warn"
+
+[workspace.lints.clippy]
+# Safer unsafe
+undocumented_unsafe_blocks = "warn"
+unnecessary_safety_comment = "warn"
+missing_safety_doc = "warn"
+transmute_ptr_to_ptr = "warn"
+as_ptr_cast_mut = "warn"
+cast_ptr_alignment = "warn"
+ptr_cast_constness = "warn"
+# Correctness & zero-panic lints in production (tests relaxed via clippy.toml)
+unwrap_used = "warn"
+panic = "warn"
+get_unwrap = "warn"
+unused_result_ok = "warn"
+mem_forget = "warn"
+rc_mutex = "warn"
+large_futures = "warn"
+clone_on_ref_ptr = "warn"
+# Explicitly suppress noisy style lints on systems code
+collapsible_if = "allow"
+duration_suboptimal_units = "allow"
+manual_is_multiple_of = "allow"
+
+[package]
+name = "deskdive"
+version = "0.4.1"
+edition = "2024"
+rust-version = "1.89"
+description = "Kiki Dive core desktop control runtime, overlay HUD, and MCP server"
+repository = "https://github.com/X-T-E-R/kiki-dive"
+homepage = "https://x-t-e-r.github.io/kiki-dive/"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "deskdive"
+path = "src/main.rs"
+required-features = ["byok", "audio", "recording", "tui", "i18n"]
+
+[features]
+default = ["byok", "audio", "recording", "tui", "i18n", "tray", "ego-service", "rmcp"]
+voice-hub = [
+    "byok",
+    "audio",
+    "dep:piper-phonemize-sys",
+    "dep:sha2",
+    "dep:sherpa-onnx",
+    "dep:tempfile",
+    "reqwest?/multipart",
+    "windows-sys/Win32_System_JobObjects",
+]
+ego-service = ["dep:cua-browser"]
+vision = ["dep:cua-vision"]
+byok = [
+    "cua-contract/delivery",
+    "dep:clap",
+    "dep:cosmic-text",
+    "dep:csv",
+    "dep:cua-brain",
+    "dep:cua-hud-overlay",
+    "dep:hound",
+    "dep:reqwest",
+    "dep:rmcp",
+    "dep:rusqlite",
+    "dep:rustls",
+    "dep:tiny-skia",
+    "dep:tokio-tungstenite",
+    "dep:toml",
+    "dep:toml_edit",
+    "dep:unicode-segmentation",
+    "dep:unicode-width",
+]
+audio = ["dep:cpal"]
+winrt-tts = ["dep:windows"]
+recording = []
+tui = ["dep:ratatui", "dep:crossterm"]
+i18n = ["dep:sys-locale"]
+tray = ["dep:zbus", "zbus?/service"]
+rmcp = ["dep:rmcp", "byok"]
+wayland = [
+    "dep:bitflags",
+    "dep:reis",
+    "dep:wayland-backend",
+    "dep:wayland-client",
+    "dep:wayland-protocols",
+    "dep:wayland-scanner",
+    "dep:zbus",
+]
+
+[dependencies]
+base64 = "0.23"
+clap = { version = "4", features = ["derive"], optional = true }
+cosmic-text = { version = "0.19", optional = true }
+crossterm = { version = "0.29", default-features = false, features = ["events", "windows"], optional = true }
+csv = { version = "1", optional = true }
+cua-a11y = { path = "crates/cua-a11y" }
+cua-brain = { path = "crates/cua-brain", default-features = false, optional = true }
+cua-browser = { path = "crates/cua-browser", optional = true }
+cua-contract = { path = "crates/cua-contract" }
+cua-hud-overlay = { path = "crates/cua-hud-overlay", optional = true }
+cua-vision = { path = "crates/cua-vision", optional = true }
+fast_image_resize = { version = "6.2", features = ["only_u8x4", "rayon"] }
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+hound = { version = "3.5", optional = true }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+jpeg-encoder = { version = "0.7", features = ["simd"] }
+piper-phonemize-sys = { version = "1.6.1", default-features = false, features = ["shared"], optional = true }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "json", "stream", "socks"], optional = true }
+rmcp = { version = "3.5.1", optional = true, features = ["transport-io"] }
+rmp-serde = "1"
+rusqlite = { version = "0.32", features = ["bundled"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"
+serde_json = "1"
+sha2 = { version = "0.10", optional = true }
+sherpa-onnx = { version = "=2.0.4", default-features = false, features = ["shared"], optional = true }
+sys-locale = { version = "0.3.2", optional = true }
+tempfile = { version = "3", optional = true }
+thiserror = "2"
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"], optional = true }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "process", "io-std", "io-util", "net", "signal", "fs"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots"], optional = true }
+tokio-util = { version = "0.7", features = ["rt"] }
+toml = { version = "1", optional = true }
+toml_edit = { version = "0.25", optional = true }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "smallvec", "tracing-log"] }
+unicode-segmentation = { version = "1.14", optional = true }
+unicode-width = { version = "0.2.3", optional = true }
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+bitflags = { version = "2", optional = true }
+reis = { version = "0.7.1", optional = true, features = ["tokio"] }
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+wayland-backend = { version = "0.3", optional = true }
+wayland-client = { version = "0.31", optional = true }
+wayland-protocols = { version = "0.32", optional = true, features = ["client", "unstable"] }
+wayland-scanner = { version = "0.31", optional = true }
+x11rb = { version = "0.14", default-features = false, features = ["randr", "render", "shape", "xfixes", "xinput", "xtest", "xkb", "composite", "shm", "image"] }
+zbus = { version = "6.6", optional = true, default-features = false, features = ["tokio"] }
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+cpal = { version = "0.18.2", optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.101", optional = true, features = ["Foundation", "Media_Core", "Media_SpeechSynthesis", "Storage_Streams"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-graphics = "0.25"
+foreign-types = "0.5"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "macros", "net", "time", "test-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+
+[build-dependencies]
+cc = "1.14"
+
+[profile.dev.package."*"]
+# Speed up debug image encoding and capture
+opt-level = 2
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = "s"
+strip = "symbols"
+panic = "unwind"
+
+[profile.release.package.image]
+opt-level = 3
+
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.fdeflate]
+opt-level = 3
+
+[profile.release.package.fast_image_resize]
+opt-level = 3
+
+[profile.release.package.jpeg-encoder]
+opt-level = 3
+
+[profile.release.package.tiny-skia]
+opt-level = 3
+
+[patch.crates-io]
+# crossterm 0.29.0 plus `event::reset_event_reader`, which the embedded agent runtime
+# calls on Unix. Without it the desktop app does not compile on macOS.
+crossterm = { path = "vendor/crossterm" }
+webrtc-sctp = { path = "apps/rust-cua/vendor/webrtc-sctp" }

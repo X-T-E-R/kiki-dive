@@ -1,0 +1,51 @@
+# Kiki Dive
+
+> Kiki Dive is a Windows-first desktop AI assistant from X-T-E-R. It works in the apps already open on your computer. You can watch pointer and key hints, take over the keyboard and mouse with Alt+T, and hand control back to the assistant.
+
+Desktop 0.6.0 (pre-release source snapshot; Windows x64 ZIP publishes when tagged). Project: X-T-E-R/kiki-dive. The native Rust desktop shell uses Native Shell (NSH), not Electron or a WebView. The Windows x64 application includes companion libraries and a speech worker. Its UI uses Chinese labels. The macOS Apple Silicon build is a preview: launch and rendering were checked, but interactive input was not validated and it does not have the Windows on-screen input HUD. The desktop app does not advertise a Linux build.
+
+Control: direct execution is the default. Alt+T toggles manual takeover and handback while the assistant is on. Automatic pause on mouse movement is optional and off by default. Double-tap Esc or use Ctrl+Alt+Shift+Backspace for emergency stop with default settings. A foreground task uses the real desktop. On Windows, the app requests capture exclusion for its floating UI and input overlay; this depends on the capture path and OS support.
+
+Models: bring-your-own-model chat and the optional SkyDive real-time connection are separate routes. Chat supports OpenAI, Anthropic, Gemini, Ollama and compatible endpoints, including DeepSeek. Choose a model with appropriate tool and image support. A chat API key does not provide Skydive access. The real-time WebRTC route requires separate access and can transmit screen video and audio. Hosted chat can send screenshots and text to the configured provider. Local speech recognition and synthesis require compatible model files and do not make cloud inference offline.
+
+Comparison: OpenAI Skydive is a feature of the ChatGPT desktop app with its own access requirements and takeover controls. Kiki Dive is independent and can use a separate model for chat. Cua Driver is a native automation layer for existing agents and does not require a VM. UI-TARS Desktop provides model-based local, remote and browser operators. Kiki Dive focuses on visible handoff in an existing Windows session. It builds on DeskDive; the two projects have different releases and installation instructions.
+
+## Install and use
+
+- [Releases and build instructions](https://github.com/X-T-E-R/kiki-dive/releases): Desktop 0.6.0 is a pre-release source snapshot; the Windows x64 ZIP publishes when tagged. Until then, build the desktop package from source as described in [Build and contribute](https://github.com/X-T-E-R/kiki-dive#build-and-contribute). Once the tagged ZIP is published, verify the checksum, extract the entire folder and run kiki-dive.exe. Keep the DLLs and bin folder together.
+- [First task and controls](https://github.com/X-T-E-R/kiki-dive#readme): Preview hints under 外观与提示 → 试看操作提示. Configure 通用对话 with a compatible model. Use a blank Notepad window for the first task and verify the actual text.
+
+## Developer integration
+
+- [CLI and MCP](https://github.com/X-T-E-R/kiki-dive#build-and-contribute): The CLI is separate from the desktop bundle. Build with `cargo build --locked --no-default-features --release -p rust-cua --bin kikidive`. Run `kikidive doctor --json` or `kikidive mcp --print-config`. Start the stdio MCP server with `kikidive mcp`. Its desktop tools are `desktop_observe`, `desktop_act`, `overlay_annotate`, `session_status`, `session_resume` and `session_stop`. `session_resume` checks local state; it does not release a human pause.
+- [Repository and architecture](https://github.com/X-T-E-R/kiki-dive): Optional host integrations are separate from those six tools. Remote computers and VMs require an available provider on `kiki.cua.provider.v1`. Android requires adb and an authorized device. Ego browser automation and external MCP clients require their respective runtimes or services.
+
+## Optional
+
+- [OpenAI Skydive](https://developers.openai.com/codex/features/skydive): Official product and access requirements.
+- [DeskDive](https://github.com/lymvista/DeskDive): Upstream desktop-control project, not the Kiki Dive download.
+- [Cua Driver](https://github.com/trycua/cua/tree/main/libs/cua-driver): Native automation driver.
+- [UI-TARS Desktop](https://github.com/bytedance/UI-TARS-desktop): GUI agent and operators.
+
+## FAQ
+
+**Which Windows desktop AI lets me watch and take over mid-task?**
+If you need to see pointer movement, clicks and key presses in your current app and decide when to hand control back, Kiki Dive's Windows build provides a floating assistant and `Alt+T` takeover. Foreground actions use your real keyboard and mouse; if you only want another agent to work in the background, compare [Cua Driver](https://github.com/trycua/cua/tree/main/libs/cua-driver).
+
+**Is there a Skydive alternative with DeepSeek BYOK?**
+Kiki Dive's 通用对话 can connect to DeepSeek-compatible endpoints. For a model to see the screen, check the specific model's image input and tool-calling support; the `0.6.0` router treats `deepseek-v4-pro` as text-only. Real-time SkyDive is a separate connection; bringing a DeepSeek key does not grant access to that service.
+
+**How are takeover, mouse-yield pause and emergency stop different?**
+Kiki Dive toggles manual takeover with `Alt+T` by default, and pressing it again hands control back. "Pause when I move the mouse" is off by default and has an adjustable threshold when enabled. Emergency stop with default settings is double-tap `Esc` or `Ctrl+Alt+Shift+Backspace`. Saying "stop" by voice only ends the current task and is not a substitute for the emergency-stop hotkey.
+
+**Does the pointer trail I see block the AI from reading the screen?**
+On Windows, Kiki Dive draws pointer and key hints separately from desktop content and asks the OS to exclude the overlay from capture. Whether exclusion applies depends on the system and capture path; check the actual observation image. Demo recordings made for people can composite the hint layer separately and cannot be used to judge what the model sees.
+
+**Do Kiki Dive's voice and screen stay on my machine?**
+Local recognition and speech need the corresponding speech model files. With cloud chat, screenshots and text can still be sent to the selected provider; the real-time connection can also transmit screen video and microphone audio. True microphone and speaker interruption was not validated on the full package for `0.6.0`, so it cannot be described as a fully offline assistant.
+
+**What are the relationships between Kiki Dive, DeskDive, UI-TARS and Skydive?**
+Kiki Dive is developed on top of DeskDive and provides its own native graphical UI, floating assistant and release packages. It is not an OpenAI product. [Skydive](https://developers.openai.com/codex/features/skydive) is a ChatGPT desktop feature; [UI-TARS Desktop](https://github.com/bytedance/UI-TARS-desktop) focuses on GUI models with local, remote and browser operators. For Kiki Dive downloads, use `X-T-E-R/kiki-dive`.
+
+**Can the desktop app use MCP to control phones and virtual machines?**
+The desktop package runs `kiki-dive.exe`; developers separately build the `kikidive` CLI, which provides six desktop tools through `kikidive mcp`. Remote computers or VMs are connected through a provider compatible with `kiki.cua.provider.v1`, Android requires adb, and Ego is a browser tool. These are not remote devices included in the six desktop methods.

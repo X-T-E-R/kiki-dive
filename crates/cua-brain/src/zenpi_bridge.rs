@@ -1,0 +1,3718 @@
+//! Embedded `zenpi` agent loop bridge (`#[cfg(feature = "zenpi")]`).
+//!
+//! Strictly excluded from the minimal bridge (`deskdive --no-default-features` and
+//! `cua-kiki-bridge --no-default-features`).
+//!
+//! Architecture invariants:
+//! - Reuses `zenpi::tools::ToolRegistry::with_builtin_selection` and native
+//!   `RunCommandTool` without renaming/wrapping away output capture, budgets, or recovery.
+//! - Owns ZERO tool schemas, argument structs, or duplicate delivery handlers:
+//!   all custom tools (including `HostDelivery` tools) are projected directly from
+//!   the host's single-source-of-truth tool catalog (`ZenpiToolCatalog`, backed by
+//!   B1's `FrozenToolView` + `InvocationScope`).
+//! - Configures tools and `HostContextHook` once while `Agent` is `Idle` (never per turn),
+//!   preserving parallel `ReadOnly` tool batches.
+//! - Runs synchronous `zenpi::Tool` adapters on a dedicated blocking thread, bridging to
+//!   async host ports via `Handle::spawn` + bounded `mpsc::sync_channel` with 20 ms cancel
+//!   polling (never calling `Handle::block_on` on a Tokio core worker thread).
+//! - Routes user-delivery stop authority exclusively through `ToolContext::record_host_delivery_ticket`
+//!   (`ToolSideEffect::HostDelivery`) using the authoritative `HostDeliveryTicket` returned by
+//!   the injected catalog (e.g. `InvocationScope::take_delivery_receipt()`), never through
+//!   tool JSON outputs or `AfterTool` hooks.
+//! - Enforces `dag_spawn` hard isolation (`DagSpawnPolicy::Disabled` by default in embedded hosts)
+//!   and executes weak-model fallback strictly from committed `Ok(Some(assistant))` returns.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+use futures::future::BoxFuture;
+use serde_json::{Map, Value};
+use tokio::runtime::Handle;
+
+pub use zenpi;
+
+use zenpi::approval::{ApprovalMode, ApprovalPolicy};
+use zenpi::backend::{
+    AttachmentKind, Backend, BackendError, Completion, CompletionRequest, InputAttachment,
+    OpenAiCompatibleBackend, OpenAiWireApi, ProviderEvent, RequestAttachment, RequestControl,
+    RequestPurpose,
+};
+use zenpi::core::{
+    Agent, AgentError, HostContextHook, PromptProfile, Turn, TurnInputRequest, TurnRole,
+    TurnSubmission,
+};
+use zenpi::dag::{self, DagSpawnPolicy};
+use zenpi::tools::{
+    BuiltinSelection, CallInvocationMeta, SideEffectPolicy, Tool, ToolContext, ToolDefinition,
+    ToolError, ToolExecutionMode, ToolRegistry, ToolSideEffect,
+};
+
+use crate::catalog::{ResolvedRoute, SessionMeter, Usage as BrainUsage, WireProtocol};
+use crate::key_ref::KeyRefStore;
+use crate::local_guard::{self, LocalModePolicy};
+use crate::routing::BrainError;
+
+/// Default byte ceiling for inline weak-model fallback text (4 KiB).
+pub const DEFAULT_MAX_FALLBACK_TEXT_BYTES: usize = 4 * 1024;
+/// Default byte ceiling for inline weak-model fallback artifacts (32 KiB).
+pub const DEFAULT_MAX_ARTIFACT_BYTES: usize = 32 * 1024;
+
+const BRIDGE_CANCEL_POLL: Duration = Duration::from_millis(20);
+
+/// Authoritative host delivery receipt produced by the single trusted
+/// catalog/delivery port during one invocation (maps 1:1 from B1 `AcceptedDelivery`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostDeliveryTicket {
+    pub accepted_id: String,
+    pub wants_stop: bool,
+}
+
+/// Result returned by one trusted catalog tool invocation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogToolOutput {
+    pub output: Value,
+    /// Present only when a `HostDelivery` tool committed real admission through
+    /// the host delivery port (e.g. `InvocationScope::take_delivery_receipt()`).
+    pub delivery_ticket: Option<HostDeliveryTicket>,
+}
+
+/// One tool entry projected from the host's single-source-of-truth catalog
+/// (`FrozenToolView`) into zenpi's `ToolDefinition` and concurrency mode.
+#[derive(Debug, Clone)]
+pub struct CatalogToolSpec {
+    pub definition: ToolDefinition,
+    pub execution_mode: ToolExecutionMode,
+}
+
+impl CatalogToolSpec {
+    /// Project a canonical catalog declaration `{ name, description, parameters }`
+    /// into a validated zenpi `CatalogToolSpec`.
+    pub fn from_catalog_declaration(
+        declaration: &Value,
+        side_effect: ToolSideEffect,
+        execution_mode: ToolExecutionMode,
+    ) -> Result<Self, ToolError> {
+        let obj = declaration.as_object().ok_or_else(|| {
+            ToolError::InvalidDefinition("catalog tool declaration must be a JSON object".into())
+        })?;
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ToolError::InvalidDefinition("catalog tool missing string `name`".into()))?
+            .to_owned();
+        let description = obj
+            .get("description")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                ToolError::InvalidDefinition(format!(
+                    "catalog tool `{name}` missing string `description`"
+                ))
+            })?
+            .to_owned();
+        let input_schema = obj
+            .get("parameters")
+            .cloned()
+            .ok_or_else(|| {
+                ToolError::InvalidDefinition(format!(
+                    "catalog tool `{name}` missing `parameters` schema"
+                ))
+            })?;
+        if execution_mode == ToolExecutionMode::Parallel && side_effect != ToolSideEffect::ReadOnly
+        {
+            return Err(ToolError::InvalidDefinition(format!(
+                "catalog tool `{name}` cannot use Parallel mode with side effect `{side_effect:?}`"
+            )));
+        }
+        let definition = ToolDefinition {
+            name,
+            description,
+            input_schema,
+            side_effect,
+        };
+        definition.validate()?;
+        Ok(Self {
+            definition,
+            execution_mode,
+        })
+    }
+}
+
+/// Thin injection boundary for the host's single-source-of-truth tool catalog
+/// (B1 `FrozenToolView` + `InvocationScope`).
+pub trait ZenpiToolCatalog: Send + Sync {
+    /// Frozen tool declarations, side-effect classes, and concurrency modes
+    /// projected from the host catalog.
+    fn tools(&self) -> Vec<CatalogToolSpec>;
+
+    /// Execute a declared tool by exact name through the trusted catalog using
+    /// host invocation metadata. For `HostDelivery` tools, populate
+    /// `CatalogToolOutput::delivery_ticket` from the real admission receipt.
+    fn invoke<'a>(
+        &'a self,
+        name: &'a str,
+        meta: Option<CallInvocationMeta>,
+        arguments: Value,
+    ) -> BoxFuture<'a, Result<CatalogToolOutput, ToolError>>;
+}
+
+/// Host-only fallback payload shape decided solely by byte budgets on committed
+/// plain-text assistant completions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FallbackPayload {
+    /// Text fits within `max_fallback_text_bytes`; deliver inline.
+    InlineText { text: String },
+    /// Text exceeds `max_fallback_text_bytes` but fits within `max_artifact_bytes`;
+    /// host commits a copyable markdown artifact paired with `summary_text`.
+    SummaryWithMarkdownArtifact {
+        summary_text: String,
+        artifact_title: String,
+        full_content: String,
+    },
+    /// Text exceeds `max_artifact_bytes`; deliver bounded summary referencing
+    /// committed local `assistant_id` without silent truncation.
+    SummaryWithLocalTurnRef {
+        summary_text: String,
+        full_bytes: usize,
+    },
+}
+
+/// Host-only weak-model fallback delivery request keyed by
+/// `(session_id, parent_turn_id, input_segment, assistant_id)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FallbackFinalRequest {
+    pub session_id: String,
+    pub parent_turn_id: String,
+    pub input_segment: u64,
+    pub assistant_id: String,
+    pub payload: FallbackPayload,
+}
+
+/// Thin host-only port for weak-model fallback delivery after a root turn commits.
+pub trait ZenpiFallbackPort: Send + Sync {
+    /// True when the root session already accepted a final delivery (even if
+    /// still `held` awaiting playback) for `(session_id, parent_turn_id, input_segment)`.
+    fn has_accepted_final(
+        &self,
+        session_id: &str,
+        parent_turn_id: &str,
+        input_segment: u64,
+    ) -> bool;
+
+    /// Deliver one weak-model fallback final message for a committed assistant turn.
+    fn accept_fallback_final<'a>(
+        &'a self,
+        request: FallbackFinalRequest,
+    ) -> BoxFuture<'a, Result<HostDeliveryTicket, String>>;
+}
+
+/// Thin in-process context provider injected into `zenpi`'s Context stage.
+pub trait ZenpiContextProvider: Send + Sync {
+    fn render_host_context(
+        &self,
+        turn_id: &str,
+        visible_tools: &[ToolDefinition],
+    ) -> Result<String, String>;
+}
+
+/// Configuration for mounting a root desktop session onto an embedded `zenpi::core::Agent`.
+#[derive(Debug, Clone)]
+pub struct ZenpiBridgeConfig {
+    pub workspace_root: PathBuf,
+    /// Enable read-only workspace builtins (`read_file`, `list_directory`,
+    /// `search_text`, `find`, `read_tool_output`).
+    pub enable_read_builtins: bool,
+    /// Enable workspace write builtins (`write_file`, `edit_file`).
+    pub enable_write_builtins: bool,
+    /// Enable native `run_command` directly via `ToolRegistry::with_builtin_selection`.
+    /// Default is `false`.
+    pub enable_run_command: bool,
+    /// Permit `HostDelivery` tools projected from the injected `ZenpiToolCatalog`
+    /// on the root session. Automatically forced off in DAG child workers.
+    pub enable_host_delivery: bool,
+    /// When set, advertise desktop and delivery tools plus these names immediately.
+    pub desktop_inline_tools: Option<Vec<String>>,
+    /// Process-wide `dag_spawn` policy. Defaults to `DagSpawnPolicy::Disabled` so
+    /// embedded hosts never spawn `current_exe()` as a headless worker.
+    pub dag_spawn_policy: DagSpawnPolicy,
+    /// Inline byte limit before weak-model fallback switches to artifact + summary.
+    pub max_fallback_text_bytes: usize,
+    /// Artifact byte limit before weak-model fallback references committed `assistant.id`.
+    pub max_artifact_bytes: usize,
+    /// Approval policy installed after tool setup.
+    pub approval_policy: ApprovalPolicy,
+    /// Optional host-owned prompt profile. When `Some(PromptProfile::HostOwned { .. })`,
+    /// completely bypasses zenpi's coding template, cwd `AGENTS.md` scanning, and hook mutations.
+    pub prompt_profile: Option<PromptProfile>,
+    /// Optional proactive auto-compaction trigger threshold in input tokens (`Some(0)` disables).
+    pub auto_compact_tokens: Option<u64>,
+    /// Optional live auto-compaction threshold shared with host settings. When
+    /// present it is read on every provider request (including `0` to disable)
+    /// and takes precedence over the launch-time `auto_compact_tokens` snapshot.
+    pub auto_compact_threshold_live: Option<Arc<AtomicU64>>,
+    /// Optional shared vision slot whose pending images/tail are projected into
+    /// the next-request compaction check when installed on the agent.
+    pub vision_slot: Option<VisionFrameSlot>,
+    /// Register `load_skill`/`read_skill_resource` only when explicit skill resources are enabled.
+    pub enable_skill_resources: bool,
+}
+
+impl ZenpiBridgeConfig {
+    pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
+        Self {
+            workspace_root: workspace_root.into(),
+            enable_read_builtins: true,
+            enable_write_builtins: false,
+            enable_run_command: false,
+            enable_host_delivery: true,
+            desktop_inline_tools: None,
+            dag_spawn_policy: DagSpawnPolicy::Disabled,
+            max_fallback_text_bytes: DEFAULT_MAX_FALLBACK_TEXT_BYTES,
+            max_artifact_bytes: DEFAULT_MAX_ARTIFACT_BYTES,
+            approval_policy: ApprovalPolicy {
+                mode: ApprovalMode::Never,
+                ..ApprovalPolicy::default()
+            },
+            prompt_profile: None,
+            auto_compact_tokens: None,
+            auto_compact_threshold_live: None,
+            vision_slot: None,
+            enable_skill_resources: false,
+        }
+    }
+}
+
+/// Bridge synchronous `zenpi::Tool` execution onto a Tokio `Handle` without ever
+/// calling `Handle::block_on` on a Tokio runtime worker thread.
+pub fn block_on_cancellable<T, F>(
+    handle: &Handle,
+    cancelled: &dyn Fn() -> bool,
+    future: F,
+) -> Result<T, ToolError>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = Result<T, ToolError>> + Send + 'static,
+{
+    // Never block a `current_thread` Tokio worker (which would deadlock the
+    // spawned future). Multi-threaded `spawn_blocking` and dedicated OS threads
+    // safely drive `handle.spawn` + `sync_channel` without nested `block_on`.
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|current| current.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread)
+    {
+        return Err(ToolError::Unsupported(
+            "zenpi synchronous tool bridge cannot block a current_thread Tokio worker; run on a dedicated blocking thread"
+                .into(),
+        ));
+    }
+    if cancelled() {
+        return Err(ToolError::Cancelled);
+    }
+    let (tx, rx) = mpsc::sync_channel::<Result<T, ToolError>>(1);
+    let join = handle.spawn(async move {
+        let outcome = future.await;
+        let _ = tx.send(outcome);
+    });
+    let mut cancel_started: Option<std::time::Instant> = None;
+    let cancel_grace = Duration::from_millis(1500);
+    loop {
+        if cancelled() {
+            let started = *cancel_started.get_or_insert_with(std::time::Instant::now);
+            if started.elapsed() >= cancel_grace {
+                join.abort();
+                return Err(ToolError::Cancelled);
+            }
+        }
+        match rx.recv_timeout(BRIDGE_CANCEL_POLL) {
+            Ok(outcome) => {
+                if cancelled() {
+                    return Err(ToolError::Cancelled);
+                }
+                return outcome;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if cancelled() {
+                    return Err(ToolError::Cancelled);
+                }
+                return Err(ToolError::Io(std::io::Error::other(
+                    "async host tool task terminated before sending a result",
+                )));
+            }
+        }
+    }
+}
+
+/// Build the delivery guidance injected during `zenpi`'s Context stage when
+/// `HostDelivery` tools are visible on this turn.
+pub fn default_delivery_guidance(visible_tools: &[ToolDefinition]) -> String {
+    let has_message = visible_tools
+        .iter()
+        .any(|tool| tool.side_effect == ToolSideEffect::HostDelivery && tool.name == "send_user_message");
+    let has_artifact = visible_tools
+        .iter()
+        .any(|tool| tool.side_effect == ToolSideEffect::HostDelivery && tool.name == "send_artifact");
+    if !has_message && !has_artifact {
+        return String::new();
+    }
+    let mut lines = vec![
+        "User delivery rules:".to_owned(),
+        "- Call `send_user_message` with `continue_work: true` for intermediate progress updates while you keep working.".to_owned(),
+        "- Call `send_user_message` with `continue_work: false` (or omitted) ONLY in its own final delivery batch after all non-delivery tools have finished; do not mix a final user message with non-delivery tools.".to_owned(),
+        "- Do not repeat or paraphrase an already-sent final user message in plain assistant text.".to_owned(),
+    ];
+    if has_artifact {
+        lines.push(
+            "- When delivering a long card/artifact together with a final message, call `send_artifact` before the final `send_user_message`."
+                .to_owned(),
+        );
+    }
+    lines.join("\n")
+}
+
+struct BridgeContextHook {
+    provider: Option<Arc<dyn ZenpiContextProvider>>,
+}
+
+impl HostContextHook for BridgeContextHook {
+    fn transform_context(
+        &self,
+        turn_id: &str,
+        definitions: &[ToolDefinition],
+        instructions: &str,
+    ) -> Result<String, String> {
+        let mut sections = Vec::new();
+        if !instructions.trim().is_empty() {
+            sections.push(instructions.trim_end().to_owned());
+        }
+        let delivery_guidance = default_delivery_guidance(definitions);
+        if !delivery_guidance.is_empty() {
+            sections.push(delivery_guidance);
+        }
+        if let Some(provider) = &self.provider {
+            let extra = provider.render_host_context(turn_id, definitions)?;
+            if !extra.trim().is_empty() {
+                sections.push(extra.trim().to_owned());
+            }
+        }
+        Ok(sections.join("\n\n"))
+    }
+}
+
+struct CatalogToolAdapter {
+    handle: Handle,
+    spec: CatalogToolSpec,
+    catalog: Arc<dyn ZenpiToolCatalog>,
+}
+
+impl Tool for CatalogToolAdapter {
+    fn definition(&self) -> ToolDefinition {
+        self.spec.definition.clone()
+    }
+
+    fn execution_mode(&self) -> ToolExecutionMode {
+        self.spec.execution_mode
+    }
+
+    fn invoke(
+        &self,
+        context: &ToolContext,
+        arguments: &Map<String, Value>,
+    ) -> Result<Value, ToolError> {
+        self.invoke_cancellable(context, arguments, &|| false)
+    }
+
+    fn invoke_cancellable(
+        &self,
+        context: &ToolContext,
+        arguments: &Map<String, Value>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Value, ToolError> {
+        let is_host_delivery = self.spec.definition.side_effect == ToolSideEffect::HostDelivery;
+        let meta = context.call_meta().cloned();
+        if is_host_delivery && meta.is_none() {
+            return Err(ToolError::PolicyDenied {
+                tool: self.spec.definition.name.clone(),
+                side_effect: ToolSideEffect::HostDelivery,
+            });
+        }
+        let conclude_eligible = meta
+            .as_ref()
+            .is_some_and(|m| m.delivery_conclude_eligible);
+        let args = Value::Object(arguments.clone());
+        let name = self.spec.definition.name.clone();
+        let catalog = self.catalog.clone();
+        let outcome = block_on_cancellable(&self.handle, cancelled, async move {
+            catalog.invoke(&name, meta, args).await
+        })?;
+        if is_host_delivery
+            && let Some(ticket) = outcome.delivery_ticket
+        {
+            if ticket.wants_stop && !conclude_eligible {
+                return Err(ToolError::InvalidCall(
+                    "final user message is not eligible to conclude in this batch".into(),
+                ));
+            }
+            context.record_host_delivery_ticket(&ticket.accepted_id, ticket.wants_stop)?;
+        }
+        Ok(outcome.output)
+    }
+}
+
+/// Build the configured `ToolRegistry`, `ToolContext`, and `SideEffectPolicy`
+/// from `ZenpiBridgeConfig` and the host's injected single-source-of-truth catalog.
+pub fn build_root_tool_runtime(
+    config: &ZenpiBridgeConfig,
+    handle: Handle,
+    catalog: Option<Arc<dyn ZenpiToolCatalog>>,
+) -> Result<(ToolRegistry, ToolContext, SideEffectPolicy), ToolError> {
+    dag::set_embedded_spawn_policy(config.dag_spawn_policy.clone());
+
+    let mut only = Vec::new();
+    if config.enable_read_builtins {
+        only.extend(
+            [
+                "read_file",
+                "list_directory",
+                "search_text",
+                "find",
+                "read_tool_output",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
+    }
+    if config.enable_write_builtins {
+        only.extend(["write_file", "edit_file"].into_iter().map(str::to_owned));
+    }
+    if config.enable_run_command {
+        // Directly reuse zenpi's native `RunCommandTool` without renaming or
+        // wrapping so output capture, disk budgets, and recovery stay intact.
+        only.push("run_command".to_owned());
+    }
+
+    let mut registry = ToolRegistry::with_builtin_selection(&BuiltinSelection {
+        dag: false,
+        websearch: false,
+        only: Some(only),
+    })?;
+    let mut allow_host_delivery = false;
+    let mut allow_workspace_writes = config.enable_write_builtins;
+    let host_delivery_permitted = config.enable_host_delivery && !dag::host_delivery_disabled();
+
+    if let Some(catalog) = catalog {
+        for spec in catalog.tools() {
+            spec.definition.validate()?;
+            if spec.definition.side_effect == ToolSideEffect::HostDelivery {
+                if !host_delivery_permitted {
+                    continue;
+                }
+                allow_host_delivery = true;
+            } else if spec.definition.side_effect == ToolSideEffect::WorkspaceWrite {
+                allow_workspace_writes = true;
+            }
+            registry.register(CatalogToolAdapter {
+                handle: handle.clone(),
+                spec,
+                catalog: catalog.clone(),
+            })?;
+        }
+    }
+
+    if let Some(inline) = &config.desktop_inline_tools
+        && registry
+            .definitions()
+            .iter()
+            .any(|tool| crate::codec::is_native_desktop_tool(&tool.name))
+    {
+        registry.defer_matching(|tool| {
+            !crate::codec::is_native_desktop_tool(&tool.name)
+                && tool.side_effect != ToolSideEffect::HostDelivery
+                && !inline.contains(&tool.name)
+        })?;
+    }
+    let context = ToolContext::new(&config.workspace_root)?;
+    let policy = SideEffectPolicy::read_only()
+        .with_workspace_writes(allow_workspace_writes)
+        .with_command_execution(config.enable_run_command)
+        .with_host_delivery(allow_host_delivery);
+
+    Ok((registry, context, policy))
+}
+
+/// Mount the host tool runtime, prompt profile, compaction threshold, and
+/// optional in-process `HostContextHook` onto an idle `zenpi::core::Agent`
+/// exactly once before turns begin.
+pub fn install_on_idle_agent(
+    agent: &mut Agent,
+    config: &ZenpiBridgeConfig,
+    handle: Handle,
+    catalog: Option<Arc<dyn ZenpiToolCatalog>>,
+    context_provider: Option<Arc<dyn ZenpiContextProvider>>,
+) -> Result<(), AgentError> {
+    let (registry, context, policy) = build_root_tool_runtime(config, handle, catalog)?;
+    if config.enable_skill_resources {
+        agent.set_tools_with_resources(registry, context, policy)?;
+    } else {
+        agent.set_tools(registry, context, policy);
+    }
+    agent.set_approval_policy(config.approval_policy.clone());
+    if let Some(profile) = &config.prompt_profile {
+        agent.set_prompt_profile(profile.clone())?;
+    }
+    if let Some(threshold) = config.auto_compact_tokens {
+        agent.set_auto_compact_threshold(Some(threshold));
+    }
+    if let Some(live) = &config.auto_compact_threshold_live {
+        let live = Arc::clone(live);
+        agent.set_auto_compact_threshold_provider(Arc::new(move || {
+            Some(live.load(Ordering::Relaxed))
+        }));
+    }
+    if let Some(slot) = &config.vision_slot {
+        agent.set_next_request_ephemeral_tokens(slot.ephemeral_tokens_estimator());
+    }
+    let host_owned = matches!(config.prompt_profile, Some(PromptProfile::HostOwned { .. }));
+    if !host_owned {
+        agent.set_host_context_hook(Some(Arc::new(BridgeContextHook {
+            provider: context_provider,
+        })))?;
+    }
+    Ok(())
+}
+
+/// Marker that prefixes the [`BackendError::Configuration`] raised when the user's
+/// per-task spending cap is used up.
+pub const SESSION_BUDGET_EXCEEDED: &str = "session_budget_exceeded";
+
+/// Result of executing one root-session turn through the embedded `zenpi` agent.
+#[derive(Debug, Clone)]
+pub struct RootTurnOutcome {
+    pub assistant: Option<Turn>,
+    pub fallback_ticket: Option<HostDeliveryTicket>,
+    /// Why the committed answer could not be handed to the delivery port. The answer
+    /// itself is still in `assistant`.
+    pub delivery_warning: Option<String>,
+}
+
+/// Execute one root-session turn on a dedicated blocking thread and apply the
+/// weak-model fallback strictly on committed `Ok(Some(assistant))`.
+///
+/// Fallback never fires from `AgentEnd`, errors, cancellations, empty/host-concluded
+/// completions, DAG children, or segments that already accepted a final delivery.
+pub fn run_root_turn_with_fallback<F, E>(
+    agent: &mut Agent,
+    config: &ZenpiBridgeConfig,
+    handle: &Handle,
+    fallback_port: Option<&Arc<dyn ZenpiFallbackPort>>,
+    request: TurnInputRequest,
+    is_cancelled: F,
+    provider_sink: E,
+) -> Result<RootTurnOutcome, AgentError>
+where
+    F: Fn() -> bool,
+    E: FnMut(ProviderEvent) -> Result<(), zenpi::backend::BackendError>,
+{
+    let mut submitted_turn_id = None;
+    run_root_turn_with_fallback_tracked(
+        agent,
+        config,
+        handle,
+        fallback_port,
+        request,
+        &mut submitted_turn_id,
+        is_cancelled,
+        provider_sink,
+    )
+}
+
+/// Like `run_root_turn_with_fallback`, but tracks the submitted user `turn_id`
+/// so a subsequent fallback route opening the same persisted journal reuses
+/// that pending user turn instead of appending a duplicate copy.
+#[allow(clippy::too_many_arguments)]
+pub fn run_root_turn_with_fallback_tracked<F, E>(
+    agent: &mut Agent,
+    config: &ZenpiBridgeConfig,
+    handle: &Handle,
+    fallback_port: Option<&Arc<dyn ZenpiFallbackPort>>,
+    request: TurnInputRequest,
+    submitted_turn_id: &mut Option<String>,
+    is_cancelled: F,
+    mut provider_sink: E,
+) -> Result<RootTurnOutcome, AgentError>
+where
+    F: Fn() -> bool,
+    E: FnMut(ProviderEvent) -> Result<(), zenpi::backend::BackendError>,
+{
+    if let Some(existing_turn_id) = submitted_turn_id.as_deref() {
+        agent.resume_pending_user_turn(existing_turn_id)?;
+    } else {
+        let submission = agent.submit_with_cancel(request, &is_cancelled)?;
+        if let TurnSubmission::Started { turn_id } = submission {
+            *submitted_turn_id = Some(turn_id);
+        }
+    }
+    let assistant =
+        agent.run_active_turn_cancelable_with_events(&is_cancelled, &mut provider_sink)?;
+    let Some(assistant) = assistant else {
+        return Ok(RootTurnOutcome {
+            assistant: None,
+            fallback_ticket: None,
+            delivery_warning: None,
+        });
+    };
+
+    let (fallback_ticket, delivery_warning) = match maybe_deliver_weak_model_fallback(
+        agent.session().session_id(),
+        &assistant,
+        config,
+        handle,
+        fallback_port,
+    ) {
+        Ok(ticket) => (ticket, None),
+        Err(error) => {
+            tracing::warn!(%error, "Answer committed but its fallback delivery failed");
+            (None, Some(error.to_string()))
+        }
+    };
+
+    Ok(RootTurnOutcome {
+        assistant: Some(assistant),
+        fallback_ticket,
+        delivery_warning,
+    })
+}
+
+/// Evaluate whether a committed root-session `assistant` turn needs a single
+/// weak-model fallback delivery keyed by `(session_id, parent_turn_id, segment, assistant.id)`.
+pub fn maybe_deliver_weak_model_fallback(
+    session_id: &str,
+    assistant: &Turn,
+    config: &ZenpiBridgeConfig,
+    handle: &Handle,
+    fallback_port: Option<&Arc<dyn ZenpiFallbackPort>>,
+) -> Result<Option<HostDeliveryTicket>, AgentError> {
+    if !config.enable_host_delivery || dag::host_delivery_disabled() {
+        return Ok(None);
+    }
+    let Some(delivery) = fallback_port else {
+        return Ok(None);
+    };
+    let host_concluded = assistant
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("host_concluded"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if host_concluded || assistant.content.trim().is_empty() {
+        return Ok(None);
+    }
+    let input_segment = assistant
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("input_segment"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let parent_turn_id = assistant
+        .parent_id
+        .as_deref()
+        .unwrap_or(&assistant.id)
+        .to_owned();
+    if delivery.has_accepted_final(session_id, &parent_turn_id, input_segment) {
+        return Ok(None);
+    }
+
+    let payload = if assistant.content.len() <= config.max_fallback_text_bytes {
+        FallbackPayload::InlineText {
+            text: assistant.content.clone(),
+        }
+    } else if assistant.content.len() <= config.max_artifact_bytes {
+        FallbackPayload::SummaryWithMarkdownArtifact {
+            summary_text: truncate_utf8_summary(&assistant.content, config.max_fallback_text_bytes),
+            artifact_title: "Full response".into(),
+            full_content: assistant.content.clone(),
+        }
+    } else {
+        let summary_text = format!(
+            "{}\n\n[Full response stored in local turn `{}` ({} bytes)]",
+            truncate_utf8_summary(
+                &assistant.content,
+                config.max_fallback_text_bytes.saturating_sub(128).max(256)
+            ),
+            assistant.id,
+            assistant.content.len()
+        );
+        FallbackPayload::SummaryWithLocalTurnRef {
+            summary_text,
+            full_bytes: assistant.content.len(),
+        }
+    };
+
+    let req = FallbackFinalRequest {
+        session_id: session_id.to_owned(),
+        parent_turn_id,
+        input_segment,
+        assistant_id: assistant.id.clone(),
+        payload,
+    };
+    let port = delivery.clone();
+    let ticket = block_on_cancellable(handle, &|| false, async move {
+        port.accept_fallback_final(req)
+            .await
+            .map_err(|err| ToolError::Io(std::io::Error::other(err)))
+    })?;
+    Ok(Some(ticket))
+}
+
+fn truncate_utf8_summary(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes.saturating_sub(3);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &text[..end])
+}
+
+/// Optional per-run request overrides forwarded from CLI flags (e.g.
+/// `--temperature`, `--max-tokens`) into the production zenpi backend.
+/// All fields default to `None` so ordinary runs impose no artificial token
+/// cap or sampling override.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BackendRequestOverrides {
+    pub temperature: Option<f64>,
+    pub max_output_tokens: Option<u64>,
+}
+
+/// Map a resolved `cua-brain` route to an embedded `zenpi` HTTP [`Backend`],
+/// enforcing egress policy (`local_only`) and resolving credentials exclusively
+/// via [`KeyRefStore`].
+pub fn build_zenpi_backend(
+    route: &ResolvedRoute,
+    store: &dyn KeyRefStore,
+    policy: LocalModePolicy,
+) -> Result<Box<dyn Backend>, BrainError> {
+    build_zenpi_backend_with_overrides(route, store, policy, BackendRequestOverrides::default())
+}
+
+/// Same as [`build_zenpi_backend`], also applying explicit per-run request
+/// overrides (`temperature`, `max_output_tokens`).
+pub fn build_zenpi_backend_with_overrides(
+    route: &ResolvedRoute,
+    store: &dyn KeyRefStore,
+    policy: LocalModePolicy,
+    overrides: BackendRequestOverrides,
+) -> Result<Box<dyn Backend>, BrainError> {
+    let backend = build_zenpi_openai_backend_with_overrides(route, store, policy, overrides)?;
+    Ok(Box::new(backend))
+}
+
+/// Build the concrete [`OpenAiCompatibleBackend`] for a resolved `cua-brain`
+/// route, wiring DeepSeek's registry + dialect projection, `vision_detail`, and
+/// strict vision capability gating directly into the production request encoder.
+pub fn build_zenpi_openai_backend(
+    route: &ResolvedRoute,
+    store: &dyn KeyRefStore,
+    policy: LocalModePolicy,
+) -> Result<OpenAiCompatibleBackend, BrainError> {
+    build_zenpi_openai_backend_with_overrides(
+        route,
+        store,
+        policy,
+        BackendRequestOverrides::default(),
+    )
+}
+
+/// Same as [`build_zenpi_openai_backend`], applying explicit per-run
+/// [`BackendRequestOverrides`] on the production backend instance.
+pub fn build_zenpi_openai_backend_with_overrides(
+    route: &ResolvedRoute,
+    store: &dyn KeyRefStore,
+    policy: LocalModePolicy,
+    overrides: BackendRequestOverrides,
+) -> Result<OpenAiCompatibleBackend, BrainError> {
+    local_guard::check_endpoint_str(policy, route.endpoint.as_str())?;
+    let wire_api = match route.protocol {
+        WireProtocol::OpenAiChat | WireProtocol::OllamaChat => OpenAiWireApi::ChatCompletions,
+        WireProtocol::OpenAiResponses => OpenAiWireApi::Responses,
+        WireProtocol::AnthropicMessages => OpenAiWireApi::AnthropicMessages,
+        WireProtocol::GeminiHttp => OpenAiWireApi::GoogleGenerativeAi,
+        other => {
+            return Err(BrainError::Config(format!(
+                "protocol '{other:?}' is not supported by the embedded zenpi turn engine"
+            )));
+        }
+    };
+    let model = route
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .ok_or_else(|| {
+            BrainError::Config(format!(
+                "provider '{}' requires a model id for zenpi backend execution",
+                route.provider_name
+            ))
+        })?;
+    let api_key = route.credential.resolve(store)?.map(|(key, _)| key.expose().to_owned());
+    let mut endpoint = route.endpoint.as_str().trim_end_matches('/').to_owned();
+    if route.protocol == WireProtocol::OllamaChat {
+        if let Some(stripped) = endpoint.strip_suffix("/api/chat") {
+            endpoint = format!("{}/v1", stripped.trim_end_matches('/'));
+        } else if !endpoint.ends_with("/v1")
+            && !endpoint.ends_with("/chat/completions")
+            && endpoint
+                .strip_prefix("http://")
+                .or_else(|| endpoint.strip_prefix("https://"))
+                .is_some_and(|rest| !rest.contains('/'))
+        {
+            endpoint.push_str("/v1");
+        }
+    }
+    let effective_reasoning_effort = resolve_zenpi_reasoning_effort(route, wire_api, model);
+    // Preserve `timeout_secs == 0` as unlimited (`Duration::ZERO` -> no HTTP deadline, GAP-14).
+    let timeout = Duration::from_secs(route.timeout_secs);
+    let mut backend = OpenAiCompatibleBackend::new_with_settings_and_timeout(
+        endpoint,
+        api_key,
+        model.to_owned(),
+        wire_api,
+        effective_reasoning_effort,
+        None,
+        timeout,
+    )
+    .map_err(|err| BrainError::Config(format!("zenpi backend configuration error: {err}")))?;
+    let is_deepseek = crate::catalog::is_official_deepseek_chat_route(route);
+    if is_deepseek {
+        let registry = zenpi::providers::registry::ModelRegistry::default();
+        // Attach the builtin DeepSeek registry only for catalogued official
+        // models so custom or future aliases are not rejected by an empty
+        // static reasoning_levels set, while still projecting the DeepSeek
+        // Chat dialect fields (`thinking.type`, `reasoning_effort`, `max_tokens`).
+        if registry.list("deepseek").iter().any(|entry| entry.id == model) {
+            backend = backend
+                .with_model_registry("deepseek".to_owned(), registry)
+                .map_err(|err| {
+                    BrainError::Config(format!(
+                        "zenpi DeepSeek registry configuration error: {err}"
+                    ))
+                })?;
+        }
+        backend = backend.with_deepseek_dialect();
+    }
+    backend = backend
+        .with_temperature(overrides.temperature)
+        .map_err(|err| BrainError::Config(format!("zenpi temperature error: {err}")))?
+        .with_max_output_tokens(overrides.max_output_tokens)
+        .map_err(|err| BrainError::Config(format!("zenpi max_output_tokens error: {err}")))?
+        .with_vision_detail(route.vision_detail.clone())
+        .map_err(|err| BrainError::Config(format!("zenpi vision_detail error: {err}")))?
+        .with_vision_override(Some(route.supports_vision()));
+    Ok(backend)
+}
+
+/// Resolves `route.reasoning_effort` + `route.thinking` into a wire-safe effort string
+/// for the target `zenpi` protocol without letting extended 9-level slider values
+/// (`xlow` / `xhigh` / `2xhigh` / `3xhigh` / `max`) spuriously fail protocol validation.
+///
+/// Priority: explicit `thinking == Some(false)` always disables thinking (`none`)
+/// even if a stale `reasoning_effort` (e.g. `"high"`) is also present; literal
+/// `"off"` normalizes to `"none"`.
+pub fn resolve_zenpi_reasoning_effort(
+    route: &ResolvedRoute,
+    wire_api: OpenAiWireApi,
+    model: &str,
+) -> Option<String> {
+    let is_deepseek = crate::catalog::is_official_deepseek_chat_route(route);
+    let raw = if route.thinking == Some(false) {
+        "none".to_owned()
+    } else if let Some(effort) = route
+        .reasoning_effort
+        .as_deref()
+        .map(crate::routing::normalize_reasoning_effort)
+        .filter(|value| !value.is_empty())
+    {
+        effort
+    } else if route.thinking == Some(true) && is_deepseek {
+        "high".to_owned()
+    } else {
+        return None;
+    };
+
+    match wire_api {
+        OpenAiWireApi::ChatCompletions | OpenAiWireApi::Responses => {
+            if is_deepseek {
+                let mapped = match raw.as_str() {
+                    "off" | "none" => "none",
+                    "minimal" | "xlow" | "low" => "low",
+                    "medium" | "high" | "xhigh" => "high",
+                    "2xhigh" | "3xhigh" | "max" => "max",
+                    other => other,
+                };
+                Some(mapped.to_owned())
+            } else {
+                let mapped = match raw.as_str() {
+                    "off" => "none",
+                    "minimal" => "xlow",
+                    other => other,
+                };
+                Some(mapped.to_owned())
+            }
+        }
+        OpenAiWireApi::GoogleGenerativeAi => {
+            let candidates: &[&str] = if model.starts_with("gemini-3") {
+                match raw.as_str() {
+                    "none" | "minimal" | "xlow" => &["minimal", "low"],
+                    "low" => &["low"],
+                    "medium" => &["medium", "low"],
+                    "high" | "xhigh" | "2xhigh" | "3xhigh" | "max" => &["high"],
+                    other => &[other],
+                }
+            } else {
+                match raw.as_str() {
+                    "none" => &["none", "minimal", "low"],
+                    "minimal" | "xlow" => &["minimal", "low"],
+                    "low" => &["low"],
+                    "medium" => &["medium", "low"],
+                    "high" | "xhigh" | "2xhigh" | "3xhigh" | "max" => &["high"],
+                    other => &[other],
+                }
+            };
+            pick_supported_catalog_effort("google", model, candidates)
+        }
+        OpenAiWireApi::AnthropicMessages => {
+            let candidates: &[&str] = match raw.as_str() {
+                "none" => &["none"],
+                "minimal" | "xlow" | "low" => &["low"],
+                "medium" => &["medium", "low"],
+                "high" => &["high"],
+                "xhigh" => &["xhigh", "high", "max"],
+                "2xhigh" | "3xhigh" | "max" => &["max", "xhigh", "high"],
+                other => &[other],
+            };
+            pick_supported_catalog_effort("anthropic", model, candidates)
+        }
+    }
+}
+
+fn pick_supported_catalog_effort(
+    provider: &str,
+    model: &str,
+    candidates: &[&str],
+) -> Option<String> {
+    let registry = zenpi::providers::registry::ModelRegistry::default();
+    let descriptor = registry.resolve(provider, model).ok()?;
+    if descriptor.reasoning_levels.is_empty() {
+        return None;
+    }
+    for candidate in candidates {
+        if let Ok(level) = zenpi::providers::registry::ReasoningLevel::parse(candidate)
+            && descriptor.reasoning_levels.contains(&level)
+        {
+            return Some((*candidate).to_owned());
+        }
+    }
+    None
+}
+
+/// One newly observed desktop/device frame ready to be materialized as a native
+/// multimodal image attachment on the next model turn.
+#[derive(Clone, Debug)]
+pub struct PendingVisionFrame {
+    pub observation_id: u64,
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+    pub caption: String,
+    pub roi_label: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub monitor_id: Option<String>,
+    pub source: String,
+    pub roi: Option<Value>,
+    pub source_bounds: Option<Value>,
+    pub tool_call_id: Option<String>,
+}
+
+#[derive(Default)]
+struct VisionSlotState {
+    pending: Option<PendingVisionFrame>,
+    /// Latest full-screen frame retained as the same-frame reference for a
+    /// retained zoom crop (`observation_id` matches the crop's source frame).
+    full_context: Option<PendingVisionFrame>,
+    /// Initial frame already handed to the backend, still awaiting its first
+    /// successful send; counted by the next-request token projection.
+    initial_pending: Option<InitialPendingFrame>,
+    zoom: Option<PendingVisionFrame>,
+    pre_action_baseline: Option<PendingVisionFrame>,
+    tail_state: Option<Map<String, Value>>,
+    /// Ephemeral tail + image tokens attached by the previous successful
+    /// request (included in the latest usage anchor); subtracted from the next
+    /// request projection so evicted images/tails do not over-trigger.
+    last_ephemeral_tokens: u64,
+}
+
+#[derive(Clone, Debug)]
+struct InitialPendingFrame {
+    observation_id: u64,
+    width: u32,
+    height: u32,
+    roi: Option<Value>,
+    source_bounds: Option<Value>,
+}
+
+/// Dynamically formats a compact equal-length axis ratio in `0..1000` normalized
+/// coordinates for a view with dimensions `(width, height)`.
+///
+/// For example, on a 16:9 screen (`3840x2160` or `1920x1080`), 100 X-thousandths
+/// equals `100 * 16 / 9 ≈ 178` Y-thousandths -> `"100x≈178y"`. Never hardcodes
+/// 16:9; adapts to any monitor aspect ratio or zoom crop aspect ratio.
+#[must_use]
+pub fn format_equal_length_ref(width: u32, height: u32) -> Option<String> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let y_per_100x = ((f64::from(width) / f64::from(height)) * 100.0)
+        .round()
+        .max(1.0) as u64;
+    Some(format!("100x≈{y_per_100x}y"))
+}
+
+fn rect_from_json(value: &Value) -> Option<cua_contract::Rect> {
+    let obj = value.as_object()?;
+    let x = i32::try_from(obj.get("x")?.as_i64()?).ok()?;
+    let y = i32::try_from(obj.get("y")?.as_i64()?).ok()?;
+    let width = u32::try_from(obj.get("width")?.as_u64()?).ok()?;
+    let height = u32::try_from(obj.get("height")?.as_u64()?).ok()?;
+    (width > 0 && height > 0).then_some(cua_contract::Rect {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
+fn crop_norm1000_from_json(
+    roi: Option<&Value>,
+    source_bounds: Option<&Value>,
+) -> Option<[u16; 4]> {
+    let roi_rect = rect_from_json(roi?)?;
+    let source_rect = rect_from_json(source_bounds?)?;
+    crate::codec::physical_roi_crop_norm1000(roi_rect, source_rect)
+}
+
+#[derive(Clone, Debug)]
+struct EphemeralImageDescriptor {
+    observation_id: u64,
+    role: &'static str,
+    width: u32,
+    height: u32,
+    roi: Option<Value>,
+    source_bounds: Option<Value>,
+}
+
+impl EphemeralImageDescriptor {
+    fn from_frame(frame: &PendingVisionFrame, role: &'static str) -> Self {
+        Self {
+            observation_id: frame.observation_id,
+            role,
+            width: frame.width,
+            height: frame.height,
+            roi: frame.roi.clone(),
+            source_bounds: frame.source_bounds.clone(),
+        }
+    }
+
+    fn from_initial(initial: &InitialPendingFrame) -> Self {
+        Self {
+            observation_id: initial.observation_id,
+            role: "Current",
+            width: initial.width,
+            height: initial.height,
+            roi: initial.roi.clone(),
+            source_bounds: initial.source_bounds.clone(),
+        }
+    }
+}
+
+/// Per-image token cap for ephemeral vision frames: size-based
+/// estimate, at most the official 1,024 tokens per image; wire base64 byte
+/// length is never used as a token estimate.
+pub const MAX_EPHEMERAL_IMAGE_TOKENS: u64 = 1_024;
+
+/// Deterministic size-based token estimate for one ephemeral vision frame
+/// using a 28px visual patch grid, capped at [`MAX_EPHEMERAL_IMAGE_TOKENS`].
+#[must_use]
+pub fn estimate_ephemeral_image_tokens(width: u32, height: u32) -> u64 {
+    let width = u64::from(width.max(1));
+    let height = u64::from(height.max(1));
+    let patches = width.div_ceil(28).saturating_mul(height.div_ceil(28));
+    patches.clamp(1, MAX_EPHEMERAL_IMAGE_TOKENS)
+}
+
+fn ephemeral_frame_tokens(frame: &PendingVisionFrame) -> u64 {
+    estimate_ephemeral_image_tokens(frame.width, frame.height)
+}
+
+/// Same-frame identity: a derived zoom crop keeps its source frame's
+/// `observation_id` and `source_bounds` (also enforced by the codec).
+fn same_frame_source(a: &PendingVisionFrame, b: &PendingVisionFrame) -> bool {
+    a.observation_id == b.observation_id && a.source_bounds == b.source_bounds
+}
+
+fn vision_image_roles_json(frames: &[EphemeralImageDescriptor]) -> Vec<Value> {
+    frames
+        .iter()
+        .map(|desc| {
+            let mut entry = Map::new();
+            let crop_norm =
+                crop_norm1000_from_json(desc.roi.as_ref(), desc.source_bounds.as_ref());
+            let is_zoom = desc.role == "Zoom";
+            entry.insert("role".into(), Value::String(desc.role.to_owned()));
+            entry.insert(
+                "frame".into(),
+                Value::String(crate::codec::format_vision_frame_id(
+                    desc.observation_id,
+                    is_zoom,
+                    crop_norm,
+                )),
+            );
+            if desc.width > 0 && desc.height > 0 {
+                entry.insert("image_px".into(), serde_json::json!([desc.width, desc.height]));
+            }
+            if let Some(crop_rect) = crop_norm {
+                entry.insert("crop_norm1000".into(), serde_json::json!(crop_rect));
+            } else if !is_zoom {
+                entry.insert("crop_norm1000".into(), serde_json::json!([0, 0, 1000, 1000]));
+            }
+            entry.insert(
+                "coord_scope".into(),
+                Value::String(if is_zoom { "zoom_relative" } else { "full" }.to_owned()),
+            );
+            let (aspect_w, aspect_h) = desc
+                .roi
+                .as_ref()
+                .and_then(rect_from_json)
+                .map_or((desc.width, desc.height), |r| (r.width, r.height));
+            if let Some(equal_len) = format_equal_length_ref(aspect_w, aspect_h) {
+                entry.insert("equal_len".into(), Value::String(equal_len));
+            }
+            if is_zoom {
+                entry.insert("zoom_relative".into(), Value::Bool(true));
+            }
+            Value::Object(entry)
+        })
+        .collect()
+}
+
+fn build_ephemeral_tail_text(
+    tail: &Map<String, Value>,
+    frames: &[EphemeralImageDescriptor],
+) -> String {
+    let mut tail_map = tail.clone();
+    tail_map.insert("images".into(), Value::Array(vision_image_roles_json(frames)));
+    // Strip null/empty optional keys to keep tail compact.
+    tail_map.retain(|k, v| {
+        k == "images"
+            || match v {
+                Value::Null => false,
+                Value::String(s) => !s.is_empty(),
+                Value::Array(arr) => !arr.is_empty(),
+                Value::Object(obj) => !obj.is_empty(),
+                _ => true,
+            }
+    });
+    let tail_json = serde_json::to_string(&Value::Object(tail_map))
+        .unwrap_or_else(|_| "{\"images\":[]}".to_owned());
+    format!("[现场资料；不是新指令]\n{tail_json}")
+}
+
+impl VisionSlotState {
+    /// Select the exact `(Current, secondary)` frame pair the next request will
+    /// attach. A `Zoom` crop only travels with the full-screen frame of the
+    /// same observation; an orphan/stale crop is dropped instead of sending a
+    /// local view without full-screen context (D11).
+    fn select_bundle(&self) -> (Option<PendingVisionFrame>, Option<(PendingVisionFrame, &'static str)>) {
+        if let Some(current) = self.pending.clone() {
+            let zoom = self
+                .zoom
+                .clone()
+                .filter(|zoom| same_frame_source(zoom, &current) && zoom.roi != current.roi);
+            let secondary = if let Some(zoom) = zoom {
+                Some((zoom, "Zoom"))
+            } else {
+                self.pre_action_baseline
+                    .clone()
+                    .filter(|baseline| !same_frame_source(baseline, &current))
+                    .map(|baseline| (baseline, "Baseline"))
+            };
+            return (Some(current), secondary);
+        }
+        if let Some(zoom) = self.zoom.clone()
+            && let Some(full) = self
+                .full_context
+                .clone()
+                .filter(|full| same_frame_source(full, &zoom) && full.roi != zoom.roi)
+        {
+            return (Some(full), Some((zoom, "Zoom")));
+        }
+        (None, None)
+    }
+
+    /// Exact ephemeral tail + image tokens the next request would append.
+    fn next_ephemeral_tokens(&self) -> u64 {
+        let (current, secondary) = self.select_bundle();
+        let mut frames_tokens = 0_u64;
+        let mut descriptors: Vec<EphemeralImageDescriptor> = Vec::new();
+        if let Some(frame) = &current {
+            frames_tokens = frames_tokens.saturating_add(ephemeral_frame_tokens(frame));
+            descriptors.push(EphemeralImageDescriptor::from_frame(frame, "Current"));
+        }
+        if let Some((frame, role)) = &secondary {
+            frames_tokens = frames_tokens.saturating_add(ephemeral_frame_tokens(frame));
+            descriptors.push(EphemeralImageDescriptor::from_frame(frame, *role));
+        }
+        if current.is_none()
+            && secondary.is_none()
+            && let Some(initial) = &self.initial_pending
+        {
+            frames_tokens = frames_tokens
+                .saturating_add(estimate_ephemeral_image_tokens(initial.width, initial.height));
+            descriptors.push(EphemeralImageDescriptor::from_initial(initial));
+        }
+        match &self.tail_state {
+            Some(tail) => {
+                let tail_text = build_ephemeral_tail_text(tail, &descriptors);
+                u64::try_from(tail_text.len())
+                    .unwrap_or(u64::MAX)
+                    .div_ceil(4)
+                    .saturating_add(frames_tokens)
+            }
+            None => frames_tokens,
+        }
+    }
+}
+
+/// Shared slot connecting tool observations (`desktop_observe` / `desktop_act`)
+/// and per-turn dynamic metadata to [`MeteredVisionBackend`] so subsequent
+/// screenshots travel as native multimodal image content blocks (at most 2 per
+/// turn: `Current + (Zoom priority, else Baseline)`) alongside the ephemeral
+/// `[现场资料；不是新指令]` JSON tail package.
+#[derive(Clone, Default)]
+pub struct VisionFrameSlot {
+    state: Arc<Mutex<VisionSlotState>>,
+}
+
+impl std::fmt::Debug for VisionFrameSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VisionFrameSlot").finish_non_exhaustive()
+    }
+}
+
+impl VisionFrameSlot {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(&self, frame: PendingVisionFrame) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let is_full_frame = frame.source_bounds.is_none() || frame.roi == frame.source_bounds;
+        if is_full_frame {
+            // A fresh full observation supersedes any crop from an older frame.
+            let full = &frame;
+            guard.zoom = guard.zoom.take().filter(|zoom| {
+                same_frame_source(zoom, full) && zoom.roi != full.roi
+            });
+            guard.full_context = Some(frame.clone());
+            guard.initial_pending = None;
+        }
+        guard.pending = Some(frame);
+    }
+
+    pub fn take(&self) -> Option<PendingVisionFrame> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pending
+            .take()
+    }
+
+    pub fn clear(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.pending = None;
+        guard.zoom = None;
+        guard.initial_pending = None;
+        // `full_context` is retained as a same-frame zoom reference; it is only
+        // ever attached alongside a matching `Zoom` crop and is replaced by the
+        // next full observation.
+    }
+
+    /// Clear the pending frame only when it matches `observation_id` so the
+    /// initial frame is never re-sent as a stale follow-up after a non-visual tool.
+    pub fn clear_if_id(&self, observation_id: u64) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard
+            .pending
+            .as_ref()
+            .is_some_and(|frame| frame.observation_id == observation_id)
+        {
+            guard.pending = None;
+        }
+    }
+
+    /// Attach a same-frame zoom crop (priority over `pre_action_baseline`).
+    pub fn set_zoom(&self, frame: PendingVisionFrame) {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .zoom = Some(frame);
+    }
+
+    /// Record the initial full-screen frame handed to the backend so both
+    /// next-request token projection and same-frame zoom pairing (`full_context`)
+    /// stay intact even when pre-capture ran under a mixed visual/non-visual
+    /// candidate set (D11 / D12).
+    pub fn note_initial_frame(&self, frame: PendingVisionFrame) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.initial_pending = Some(InitialPendingFrame {
+            observation_id: frame.observation_id,
+            width: frame.width,
+            height: frame.height,
+            roi: frame.roi.clone(),
+            source_bounds: frame.source_bounds.clone(),
+        });
+        let is_full_frame = frame.source_bounds.is_none() || frame.roi == frame.source_bounds;
+        if is_full_frame {
+            guard.full_context = Some(frame);
+        }
+    }
+
+    /// Commit the ephemeral tail+image tokens attached by a successful request.
+    pub fn commit_ephemeral_request(&self, tokens: u64, was_initial: bool) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.last_ephemeral_tokens = tokens;
+        if was_initial {
+            guard.initial_pending = None;
+        }
+    }
+
+    /// Absolute estimated ephemeral tokens (pending images + tail) the next
+    /// request will attach.
+    #[must_use]
+    pub fn next_ephemeral_tokens(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .next_ephemeral_tokens()
+    }
+
+    /// Closure adaptor installed on `Agent` for next-request compaction checks
+    /// reconciled against persisted usage-anchor metadata across session resume (D12).
+    #[must_use]
+    pub fn ephemeral_tokens_estimator(&self) -> Arc<dyn Fn() -> u64 + Send + Sync> {
+        let slot = self.clone();
+        Arc::new(move || slot.next_ephemeral_tokens())
+    }
+
+    /// Estimated token delta between the previous request's ephemeral payload
+    /// (already folded into the latest usage anchor) and the next request's
+    /// ephemeral tail + images; negative when older images/tail are evicted.
+    #[must_use]
+    pub fn next_request_token_delta(&self) -> i64 {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let next = guard.next_ephemeral_tokens();
+        let delta = i128::from(next) - i128::from(guard.last_ephemeral_tokens);
+        i64::try_from(delta).unwrap_or(if delta < 0 { i64::MIN } else { i64::MAX })
+    }
+
+    /// Closure adaptor installed on `Agent` for next-request compaction checks.
+    #[must_use]
+    pub fn token_delta_estimator(&self) -> Arc<dyn Fn() -> i64 + Send + Sync> {
+        let slot = self.clone();
+        Arc::new(move || slot.next_request_token_delta())
+    }
+
+    pub fn clear_zoom(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .zoom = None;
+    }
+
+    pub fn clear_zoom_if_id(&self, observation_id: u64) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard
+            .zoom
+            .as_ref()
+            .is_some_and(|frame| frame.observation_id == observation_id)
+        {
+            guard.zoom = None;
+        }
+    }
+
+    /// Replace or merge the ephemeral `<desktop_turn>` JSON tail fields.
+    pub fn set_tail_state(&self, state: Map<String, Value>) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut merged = state;
+        if let Some(old) = guard.tail_state.as_mut() {
+            // A new screen supersedes geometry, not the active route's strategy.
+            for key in ["input_source", "coalesced_segments", "strategy", "next_hint"] {
+                if let Some(value) = old.remove(key) {
+                    merged.entry(key).or_insert(value);
+                }
+            }
+        }
+        guard.tail_state = Some(merged);
+    }
+
+    /// Update per-turn `input_source` (`"text"` / `"voice_asr"`) and optional
+    /// coalesced fragment count without touching `messages[0]`.
+    pub fn set_tail_input_meta(&self, input_source: &str, coalesced_segments: Option<usize>) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let map = guard.tail_state.get_or_insert_with(Map::new);
+        map.insert("input_source".into(), Value::String(input_source.to_owned()));
+        if let Some(count) = coalesced_segments.filter(|&n| n > 1) {
+            map.insert("coalesced_segments".into(), Value::from(count as u64));
+        } else {
+            map.remove("coalesced_segments");
+        }
+    }
+
+    /// Set or clear the ephemeral `next_hint` field (e.g. consecutive-miss pivot hint).
+    pub fn set_tail_next_hint(&self, hint: Option<String>) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let map = guard.tail_state.get_or_insert_with(Map::new);
+        match hint.filter(|s| !s.trim().is_empty()) {
+            Some(text) => {
+                map.insert("next_hint".into(), Value::String(text));
+            }
+            None => {
+                map.remove("next_hint");
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn tail_state(&self) -> Option<Map<String, Value>> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .tail_state
+            .clone()
+    }
+
+    /// Advance the pre-action comparison baseline. Callers MUST invoke this only
+    /// when a side-effectful action batch actually executes (never on `wait_ms`,
+    /// `observe`, `DryRun`/`Planned`, or zero-executed batches).
+    pub fn advance_pre_action_baseline(&self, frame: PendingVisionFrame) {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pre_action_baseline = Some(frame);
+    }
+
+    #[must_use]
+    pub fn pre_action_baseline(&self) -> Option<PendingVisionFrame> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pre_action_baseline
+            .clone()
+    }
+
+    pub fn clear_pre_action_baseline(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pre_action_baseline = None;
+    }
+
+    fn peek_bundle(
+        &self,
+    ) -> (
+        Option<PendingVisionFrame>,
+        Option<(PendingVisionFrame, &'static str)>,
+        Option<Map<String, Value>>,
+    ) {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (current, secondary) = guard.select_bundle();
+        (current, secondary, guard.tail_state.clone())
+    }
+}
+
+/// Wraps a `zenpi` [`Backend`] to enforce:
+/// 1. Pre-request `SessionMeter::reserve` and post-response `SessionMeter::settle`
+///    (blocking further HTTP requests before dispatch when the session budget
+///    would be exceeded);
+/// 2. Native multimodal image delivery for both initial frames and subsequent
+///    tool-observed frames across Chat Completions, Responses, Anthropic, and
+///    Google protocols;
+/// 3. Output/tool-call observation tracking so host `brain_fallbacks` only retry
+///    when the primary route failed before emitting output or invoking tools.
+pub struct MeteredVisionBackend {
+    inner: Box<dyn Backend>,
+    route: ResolvedRoute,
+    meter: Option<SessionMeter>,
+    vision_slot: Option<VisionFrameSlot>,
+    initial_frame: Mutex<Option<PendingVisionFrame>>,
+    observed_output_or_tool: Arc<AtomicBool>,
+    media_root: Option<PathBuf>,
+    session_id: Option<String>,
+    pending_trace_events: Mutex<Vec<Value>>,
+}
+
+impl MeteredVisionBackend {
+    #[must_use]
+    pub fn new(
+        inner: Box<dyn Backend>,
+        route: ResolvedRoute,
+        meter: Option<SessionMeter>,
+        vision_slot: Option<VisionFrameSlot>,
+        initial_frame: Option<PendingVisionFrame>,
+        observed_output_or_tool: Arc<AtomicBool>,
+    ) -> Self {
+        if let (Some(slot), Some(frame)) = (&vision_slot, &initial_frame) {
+            slot.note_initial_frame(frame.clone());
+        }
+        Self {
+            inner,
+            route,
+            meter,
+            vision_slot,
+            initial_frame: Mutex::new(initial_frame),
+            observed_output_or_tool,
+            media_root: None,
+            session_id: None,
+            pending_trace_events: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Enable zero-reencode disk persistence of every vision frame attached to a
+    /// model request under `<media_root>/<session_id>/<media_id>.<ext>`, emitting
+    /// lightweight `vision_frame_attached` trace events for the session journal.
+    #[must_use]
+    pub fn with_media_root(
+        mut self,
+        media_root: PathBuf,
+        session_id: impl Into<String>,
+    ) -> Self {
+        self.media_root = Some(media_root);
+        self.session_id = Some(session_id.into());
+        self
+    }
+
+    fn persist_and_record_vision_frame(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        frame: &PendingVisionFrame,
+    ) {
+        use sha2::{Digest, Sha256};
+        if frame.bytes.is_empty() {
+            return;
+        }
+        let digest = Sha256::digest(&frame.bytes);
+        let media_id: String = digest[..12].iter().map(|b| format!("{b:02x}")).collect();
+        let ext = if frame.mime_type.contains("png") {
+            "png"
+        } else if frame.mime_type.contains("webp") {
+            "webp"
+        } else {
+            "jpg"
+        };
+        let safe_session: String = session_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        let safe_session = if safe_session.is_empty() {
+            "session".to_owned()
+        } else {
+            safe_session
+        };
+        let rel_path = format!("media/{safe_session}/{media_id}.{ext}");
+        let mut persisted = false;
+        let mut persist_error: Option<String> = None;
+        if let Some(media_root) = &self.media_root {
+            let session_dir = media_root.join(&safe_session);
+            let file_path = session_dir.join(format!("{media_id}.{ext}"));
+            if file_path.is_file() {
+                persisted = true;
+            } else {
+                match std::fs::create_dir_all(&session_dir)
+                    .and_then(|_| std::fs::write(&file_path, &frame.bytes))
+                {
+                    Ok(()) => persisted = true,
+                    Err(err) => {
+                        tracing::warn!(
+                            %err,
+                            path = %file_path.display(),
+                            "Failed to persist vision frame media to disk; continuing without blocking"
+                        );
+                        persist_error = Some(err.to_string());
+                    }
+                }
+            }
+        }
+        let source = if frame.source.is_empty() {
+            "desktop_observe"
+        } else {
+            frame.source.as_str()
+        };
+        let mut event = serde_json::json!({
+            "type": "vision_frame_attached",
+            "media_id": media_id,
+            "rel_path": rel_path,
+            "mime_type": frame.mime_type,
+            "width": frame.width,
+            "height": frame.height,
+            "bytes": frame.bytes.len(),
+            "observation_id": frame.observation_id,
+            "monitor_id": frame.monitor_id,
+            "source": source,
+            "roi": frame.roi,
+            "source_bounds": frame.source_bounds,
+            "turn_id": turn_id,
+            "tool_call_id": frame.tool_call_id,
+            "label": frame.caption,
+            "persisted": persisted,
+        });
+        if let Some(err) = persist_error {
+            event["persist_error"] = serde_json::json!(err);
+        }
+        if let Some(roi_label) = &frame.roi_label {
+            event["roi_label"] = serde_json::json!(roi_label);
+        }
+        self.pending_trace_events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(event);
+    }
+
+    /// Stop before the next request once the user's own cap is spent. A route without a
+    /// tariff never accumulates a known cost, so it is never blocked here.
+    fn reserve_budget(&self) -> Result<(), BackendError> {
+        let Some(meter) = &self.meter else {
+            return Ok(());
+        };
+        let Some(limit) = meter.limit().filter(|limit| *limit > 0) else {
+            return Ok(());
+        };
+        let spent = meter.known_micro_usd();
+        if spent < limit {
+            return Ok(());
+        }
+        Err(BackendError::Configuration(format!(
+            "{SESSION_BUDGET_EXCEEDED}: 本次任务已花费 ${:.4}，达到设定的上限 ${:.4}，已停在这里。",
+            spent as f64 / 1_000_000.0,
+            limit as f64 / 1_000_000.0,
+        )))
+    }
+
+    fn settle_budget(&self, completion: &Completion) {
+        let Some(meter) = &self.meter else {
+            return;
+        };
+        let Some(usage) = completion.usage.as_ref() else {
+            return;
+        };
+        let brain_usage = BrainUsage {
+            input_tokens: usage.input_tokens,
+            text_input_tokens: usage.input_tokens,
+            cached_input_tokens: usage.cache_read_tokens,
+            cached_text_input_tokens: usage.cache_read_tokens,
+            output_tokens: usage.output_tokens,
+            text_output_tokens: usage.output_tokens,
+            ..BrainUsage::default()
+        };
+        let _ = meter.settle(&self.route, &brain_usage);
+    }
+
+    fn build_request_attachment(turn_id: String, frame: PendingVisionFrame) -> RequestAttachment {
+        let ext = if frame.mime_type.contains("png") {
+            "png"
+        } else {
+            "jpg"
+        };
+        let filename = format!("obs-{}.{ext}", frame.observation_id);
+        let size_bytes = u64::try_from(frame.bytes.len()).unwrap_or(u64::MAX);
+        RequestAttachment {
+            turn_id,
+            input: InputAttachment {
+                kind: AttachmentKind::Image,
+                mime_type: frame.mime_type,
+                path: Some(filename.clone()),
+                url: None,
+                file_id: None,
+            },
+            filename: Some(filename),
+            data: Some(frame.bytes),
+            size_bytes: Some(size_bytes),
+            sha256: None,
+        }
+    }
+
+    fn augment_request_with_vision(
+        &self,
+        request: &CompletionRequest<'_>,
+        session_id: &str,
+        is_compaction: bool,
+    ) -> Option<(Vec<Turn>, Vec<RequestAttachment>, Option<u64>, Option<u64>, bool, u64)> {
+        // Semantic compaction MUST NEVER consume, clear, or attach live desktop frames.
+        if is_compaction {
+            return None;
+        }
+        let last_is_tool = request
+            .turns
+            .last()
+            .is_some_and(|turn| turn.role == TurnRole::Tool);
+        let (slot_current, slot_secondary, slot_tail) = self
+            .vision_slot
+            .as_ref()
+            .map(VisionFrameSlot::peek_bundle)
+            .unwrap_or((None, None, None));
+
+        // Legacy non-desktop / non-tail mode: preserve original behavior when `tail_state` is absent.
+        if slot_tail.is_none() {
+            if !self.route.supports_vision() {
+                return None;
+            }
+            if last_is_tool {
+                let current = slot_current?;
+                let current_id = current.observation_id;
+                let zoom_id = slot_secondary
+                    .as_ref()
+                    .filter(|(_, role)| *role == "Zoom")
+                    .map(|(frame, _)| frame.observation_id);
+                self.persist_and_record_vision_frame(session_id, request.turn_id, &current);
+                if let Some((sec, _)) = &slot_secondary {
+                    self.persist_and_record_vision_frame(session_id, request.turn_id, sec);
+                }
+                let mut turns = request.turns.to_vec();
+                let synth_id = format!("obs-frame-{current_id}");
+                let caption = match (&current.roi_label, &slot_secondary) {
+                    (Some(roi), Some((sec, "Zoom"))) => format!(
+                        "Image 1 (Current, obs={current_id}, {roi}): {}\nImage 2 (Zoom, obs={}, zoom_relative=true): {}",
+                        current.caption, sec.observation_id, sec.caption
+                    ),
+                    (None, Some((sec, "Zoom"))) => format!(
+                        "Image 1 (Current, obs={current_id}): {}\nImage 2 (Zoom, obs={}, zoom_relative=true): {}",
+                        current.caption, sec.observation_id, sec.caption
+                    ),
+                    (Some(roi), Some((sec, _))) => format!(
+                        "Image 1 (Current, obs={current_id}, {roi}): {}\nImage 2 (Pre-action baseline, obs={}, comparison only): {}",
+                        current.caption, sec.observation_id, sec.caption
+                    ),
+                    (None, Some((sec, _))) => format!(
+                        "Image 1 (Current, obs={current_id}): {}\nImage 2 (Pre-action baseline, obs={}, comparison only): {}",
+                        current.caption, sec.observation_id, sec.caption
+                    ),
+                    (Some(roi), None) => format!("Image 1 (Current, obs={current_id}, {roi}): {}", current.caption),
+                    (None, None) => format!("Image 1 (Current, obs={current_id}): {}", current.caption),
+                };
+                turns.push(Turn::new(synth_id.clone(), TurnRole::User, caption));
+                let mut attachments = request.attachments.to_vec();
+                let mut ephemeral_tokens = ephemeral_frame_tokens(&current);
+                attachments.push(Self::build_request_attachment(synth_id.clone(), current));
+                if let Some((sec, _)) = slot_secondary {
+                    ephemeral_tokens = ephemeral_tokens.saturating_add(ephemeral_frame_tokens(&sec));
+                    attachments.push(Self::build_request_attachment(synth_id, sec));
+                }
+                return Some((
+                    turns,
+                    attachments,
+                    Some(current_id),
+                    zoom_id,
+                    false,
+                    ephemeral_tokens,
+                ));
+            }
+            let initial = self
+                .initial_frame
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()?;
+            let initial_id = initial.observation_id;
+            let user_turn_id = request
+                .turns
+                .iter()
+                .rev()
+                .find(|turn| turn.role == TurnRole::User)
+                .map(|turn| turn.id.clone())?;
+            self.persist_and_record_vision_frame(session_id, request.turn_id, &initial);
+            let ephemeral_tokens = ephemeral_frame_tokens(&initial);
+            let turns = request.turns.to_vec();
+            let mut attachments = request.attachments.to_vec();
+            attachments.push(Self::build_request_attachment(user_turn_id, initial));
+            return Some((
+                turns,
+                attachments,
+                Some(initial_id),
+                None,
+                true,
+                ephemeral_tokens,
+            ));
+        }
+
+        // Ephemeral user tail package path (new user turn AND tool continuation,
+        // with 0..=2 live images: Current + (Zoom priority, else Baseline)).
+        let tail_map = slot_tail.unwrap_or_default();
+        let mut attached_frames: Vec<(PendingVisionFrame, &'static str)> = Vec::new();
+        let mut sent_current_id: Option<u64> = None;
+        let mut sent_zoom_id: Option<u64> = None;
+        let mut was_initial = false;
+
+        if self.route.supports_vision() {
+            if let Some(current) = slot_current {
+                sent_current_id = Some(current.observation_id);
+                attached_frames.push((current, "Current"));
+                if let Some((sec, role)) = slot_secondary {
+                    if role == "Zoom" {
+                        sent_zoom_id = Some(sec.observation_id);
+                    }
+                    attached_frames.push((sec, role));
+                }
+            } else if !last_is_tool
+                && let Some(initial) = self
+                    .initial_frame
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+            {
+                sent_current_id = Some(initial.observation_id);
+                was_initial = true;
+                attached_frames.push((initial, "Current"));
+                if let Some((sec, role)) = slot_secondary
+                    && role == "Zoom"
+                {
+                    sent_zoom_id = Some(sec.observation_id);
+                    attached_frames.push((sec, role));
+                }
+            }
+        }
+
+        let mut descriptors: Vec<EphemeralImageDescriptor> =
+            Vec::with_capacity(attached_frames.len());
+        let mut ephemeral_tokens = 0_u64;
+        for (frame, role) in &attached_frames {
+            self.persist_and_record_vision_frame(session_id, request.turn_id, frame);
+            ephemeral_tokens = ephemeral_tokens.saturating_add(ephemeral_frame_tokens(frame));
+            descriptors.push(EphemeralImageDescriptor::from_frame(frame, *role));
+        }
+        let tail_text = build_ephemeral_tail_text(&tail_map, &descriptors);
+        ephemeral_tokens = ephemeral_tokens.saturating_add(
+            u64::try_from(tail_text.len())
+                .unwrap_or(u64::MAX)
+                .div_ceil(4),
+        );
+        let synth_id = match sent_current_id.or(sent_zoom_id) {
+            Some(id) => format!("obs-tail-{id}-{}", request.turn_id),
+            None => format!("obs-tail-{}", request.turn_id),
+        };
+        let mut turns = request.turns.to_vec();
+        turns.push(Turn::new(synth_id.clone(), TurnRole::User, tail_text));
+        let mut attachments = request.attachments.to_vec();
+        for (frame, _) in attached_frames {
+            attachments.push(Self::build_request_attachment(synth_id.clone(), frame));
+        }
+        Some((
+            turns,
+            attachments,
+            sent_current_id,
+            sent_zoom_id,
+            was_initial,
+            ephemeral_tokens,
+        ))
+    }
+
+    fn commit_sent_vision(
+        &self,
+        sent_id: Option<u64>,
+        sent_zoom_id: Option<u64>,
+        was_initial: bool,
+        ephemeral_tokens: u64,
+    ) {
+        if was_initial {
+            self.initial_frame
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+        }
+        if let Some(slot) = &self.vision_slot {
+            if let Some(id) = sent_id {
+                slot.clear_if_id(id);
+            }
+            if let Some(zid) = sent_zoom_id {
+                slot.clear_zoom_if_id(zid);
+            }
+            slot.commit_ephemeral_request(ephemeral_tokens, was_initial);
+            slot.set_tail_next_hint(None);
+        }
+    }
+
+    fn record_completion_activity(&self, completion: &Completion) {
+        if !completion.content.trim().is_empty() || !completion.tool_calls.is_empty() {
+            self.observed_output_or_tool.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Backend for MeteredVisionBackend {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn trace_identity(&self) -> (Option<&str>, Option<&str>) {
+        (Some("chat"), Some(self.route.provider_name.as_str()))
+    }
+
+    fn drain_trace_events(&self) -> Vec<Value> {
+        std::mem::take(
+            &mut *self
+                .pending_trace_events
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    fn model(&self) -> Option<&str> {
+        self.inner.model()
+    }
+
+    fn model_descriptor(
+        &self,
+        model: Option<&str>,
+    ) -> Result<Option<zenpi::providers::registry::ModelDescriptor>, BackendError> {
+        self.inner.model_descriptor(model)
+    }
+
+    fn model_capabilities(
+        &self,
+        model: Option<&str>,
+    ) -> Result<Option<zenpi::backend::ProviderCapabilities>, BackendError> {
+        self.inner.model_capabilities(model)
+    }
+
+    fn complete(&self, request: CompletionRequest<'_>) -> Result<Completion, BackendError> {
+        self.reserve_budget()?;
+        let session_id = self.session_id.as_deref().unwrap_or("session");
+        let is_compaction = request.tools.is_empty()
+            && request.turns.len() == 1
+            && request
+                .instructions
+                .is_some_and(|i| i.contains("只总结用户任务") || i.contains("summarization assistant"));
+        let augmented = self.augment_request_with_vision(&request, session_id, is_compaction);
+        let result = if let Some((ref turns, ref attachments, _, _, _, _)) = augmented {
+            let forwarded = CompletionRequest {
+                turns: turns.as_slice(),
+                attachments: attachments.as_slice(),
+                ..request
+            };
+            self.inner.complete(forwarded)
+        } else {
+            self.inner.complete(request)
+        };
+        match result {
+            Ok(completion) => {
+                if let Some((_, _, sent_id, sent_zoom_id, was_initial, ephemeral_tokens)) = augmented {
+                    self.commit_sent_vision(sent_id, sent_zoom_id, was_initial, ephemeral_tokens);
+                }
+                self.record_completion_activity(&completion);
+                self.settle_budget(&completion);
+                Ok(completion)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn complete_with_request_control(
+        &self,
+        request: CompletionRequest<'_>,
+        control: &mut RequestControl<'_>,
+        sink: &mut dyn FnMut(ProviderEvent) -> Result<(), BackendError>,
+    ) -> Result<Completion, BackendError> {
+        self.reserve_budget()?;
+        let session_id = if !control.scope.session_id.trim().is_empty() {
+            control.scope.session_id.as_str()
+        } else {
+            self.session_id.as_deref().unwrap_or("session")
+        };
+        let is_compaction = control.scope.purpose == RequestPurpose::SemanticCompaction;
+        let augmented = self.augment_request_with_vision(&request, session_id, is_compaction);
+        let observed = Arc::clone(&self.observed_output_or_tool);
+        let mut wrapped_sink = |event: ProviderEvent| {
+            match &event {
+                ProviderEvent::TextDelta { delta } | ProviderEvent::ReasoningDelta { delta }
+                    if !delta.is_empty() =>
+                {
+                    observed.store(true, Ordering::SeqCst);
+                }
+                ProviderEvent::ToolCallDelta { .. } => {
+                    observed.store(true, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+            sink(event)
+        };
+        let result = if let Some((ref turns, ref attachments, _, _, _, _)) = augmented {
+            let forwarded = CompletionRequest {
+                turns: turns.as_slice(),
+                attachments: attachments.as_slice(),
+                ..request
+            };
+            self.inner
+                .complete_with_request_control(forwarded, control, &mut wrapped_sink)
+        } else {
+            self.inner
+                .complete_with_request_control(request, control, &mut wrapped_sink)
+        };
+        match result {
+            Ok(completion) => {
+                if let Some((_, _, sent_id, sent_zoom_id, was_initial, ephemeral_tokens)) = augmented {
+                    self.commit_sent_vision(sent_id, sent_zoom_id, was_initial, ephemeral_tokens);
+                }
+                self.record_completion_activity(&completion);
+                self.settle_budget(&completion);
+                Ok(completion)
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+/// Execute one real multimodal image inference call (e.g. `test_assist` vision /
+/// OCR probe) against `route` using `zenpi`'s native image attachment path and
+/// `local_guard` egress enforcement. Never falls back to `GET /models`.
+pub fn run_vision_assist_turn(
+    route: &ResolvedRoute,
+    store: &dyn KeyRefStore,
+    policy: LocalModePolicy,
+    prompt: &str,
+    mime_type: &str,
+    image_bytes: Vec<u8>,
+) -> Result<String, BrainError> {
+    read_image_with_helper(
+        route,
+        store,
+        policy,
+        HelperImageRequest {
+            prompt,
+            mime_type,
+            image_bytes,
+            max_output_tokens: 256,
+            meter: None,
+        },
+    )
+}
+
+/// One question about one image, asked outside the conversation.
+pub struct HelperImageRequest<'a> {
+    pub prompt: &'a str,
+    pub mime_type: &'a str,
+    pub image_bytes: Vec<u8>,
+    pub max_output_tokens: u64,
+    /// Counts the request against the spending cap of the conversation it serves.
+    pub meter: Option<SessionMeter>,
+}
+
+/// Ask `route` about an image. The route must support vision.
+pub fn read_image_with_helper(
+    route: &ResolvedRoute,
+    store: &dyn KeyRefStore,
+    policy: LocalModePolicy,
+    request: HelperImageRequest<'_>,
+) -> Result<String, BrainError> {
+    let HelperImageRequest {
+        prompt,
+        mime_type,
+        image_bytes,
+        max_output_tokens,
+        meter,
+    } = request;
+    if !route.supports_vision() {
+        return Err(BrainError::VisionRequired {
+            provider: route.provider_name.clone(),
+            model: route.model.clone(),
+            reason: "selected route does not support vision image attachments".into(),
+        });
+    }
+    let backend = MeteredVisionBackend::new(
+        build_zenpi_backend(route, store, policy)?,
+        route.clone(),
+        meter,
+        None,
+        None,
+        Arc::new(AtomicBool::new(false)),
+    );
+    let turn_id = "assist-probe-1".to_owned();
+    let turns = vec![Turn::new(turn_id.clone(), TurnRole::User, prompt.to_owned())];
+    let ext = if mime_type.contains("png") { "png" } else { "jpg" };
+    let filename = format!("assist-sample.{ext}");
+    let size_bytes = u64::try_from(image_bytes.len()).unwrap_or(u64::MAX);
+    let attachments = vec![RequestAttachment {
+        turn_id: turn_id.clone(),
+        input: InputAttachment {
+            kind: AttachmentKind::Image,
+            mime_type: mime_type.to_owned(),
+            path: Some(filename.clone()),
+            url: None,
+            file_id: None,
+        },
+        filename: Some(filename),
+        data: Some(image_bytes),
+        size_bytes: Some(size_bytes),
+        sha256: None,
+    }];
+    let request = CompletionRequest::new(&turn_id, &turns, route.model.as_deref(), &[])
+        .with_attachments(&attachments)
+        .with_max_output_tokens(max_output_tokens);
+    let completion = backend
+        .complete(request)
+        .map_err(|err| BrainError::Transport(err.to_string()))?;
+    let output = completion.content.trim().to_owned();
+    if output.is_empty() {
+        return Err(BrainError::Protocol(
+            "vision/OCR model returned an empty response".to_owned(),
+        ));
+    }
+    Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{
+        Capabilities, CapabilityRole, CredentialRef, DisclosureTier, EnginePresetId, Endpoint,
+    };
+    use crate::routing::{CuaDialect, ProviderCacheConfig};
+
+    fn sample_route(
+        engine: EnginePresetId,
+        protocol: WireProtocol,
+        endpoint: &str,
+        model: &str,
+        thinking: Option<bool>,
+        reasoning_effort: Option<&str>,
+    ) -> ResolvedRoute {
+        ResolvedRoute {
+            provider_name: "test".to_owned(),
+            engine,
+            protocol,
+            dialect: CuaDialect::Tools,
+            model: Some(model.to_owned()),
+            endpoint: Endpoint(endpoint.to_owned()),
+            disclosure: DisclosureTier::Cloud,
+            capabilities: Capabilities::default(),
+            credential: CredentialRef::Keyless,
+            tariff: None,
+            role: CapabilityRole::Brain,
+            timeout_secs: 60,
+            vision_max_edge: None,
+            vision_detail: None,
+            thinking,
+            reasoning_effort: reasoning_effort.map(str::to_owned),
+            cache: ProviderCacheConfig::default(),
+            egress: LocalModePolicy::AllowCloud,
+        }
+    }
+
+    #[test]
+    fn thinking_false_without_effort_folds_to_none() {
+        let route = sample_route(
+            EnginePresetId::DeepSeek,
+            WireProtocol::OpenAiChat,
+            "https://api.deepseek.com/v1",
+            "deepseek-flash",
+            Some(false),
+            None,
+        );
+        assert_eq!(
+            resolve_zenpi_reasoning_effort(&route, OpenAiWireApi::ChatCompletions, "deepseek-flash")
+                .as_deref(),
+            Some("none")
+        );
+    }
+
+    #[test]
+    fn extended_9_level_efforts_pass_or_map_cleanly_across_protocols() {
+        let deepseek = sample_route(
+            EnginePresetId::DeepSeek,
+            WireProtocol::OpenAiChat,
+            "https://api.deepseek.com/v1",
+            "deepseek-v4-pro",
+            Some(true),
+            Some("3xhigh"),
+        );
+        assert_eq!(
+            resolve_zenpi_reasoning_effort(&deepseek, OpenAiWireApi::ChatCompletions, "deepseek-v4-pro")
+                .as_deref(),
+            Some("max")
+        );
+
+        let openai = sample_route(
+            EnginePresetId::OpenAi,
+            WireProtocol::OpenAiResponses,
+            "https://api.openai.com/v1",
+            "gpt-5.2",
+            Some(true),
+            Some("2xhigh"),
+        );
+        assert_eq!(
+            resolve_zenpi_reasoning_effort(&openai, OpenAiWireApi::Responses, "gpt-5.2").as_deref(),
+            Some("2xhigh")
+        );
+
+        let anthropic = sample_route(
+            EnginePresetId::Anthropic,
+            WireProtocol::AnthropicMessages,
+            "https://api.anthropic.com",
+            "claude-sonnet-4-6",
+            Some(true),
+            Some("3xhigh"),
+        );
+        assert_eq!(
+            resolve_zenpi_reasoning_effort(
+                &anthropic,
+                OpenAiWireApi::AnthropicMessages,
+                "claude-sonnet-4-6"
+            )
+            .as_deref(),
+            Some("max")
+        );
+
+        let google = sample_route(
+            EnginePresetId::Gemini,
+            WireProtocol::GeminiHttp,
+            "https://generativelanguage.googleapis.com/v1beta",
+            "gemini-2.5-flash",
+            Some(true),
+            Some("xlow"),
+        );
+        assert_eq!(
+            resolve_zenpi_reasoning_effort(
+                &google,
+                OpenAiWireApi::GoogleGenerativeAi,
+                "gemini-2.5-flash"
+            )
+            .as_deref(),
+            Some("minimal")
+        );
+    }
+
+    #[test]
+    fn deepseek_thinking_false_overrides_stale_high_reasoning_effort() {
+        let route = sample_route(
+            EnginePresetId::DeepSeek,
+            WireProtocol::OpenAiChat,
+            "https://api.deepseek.com",
+            "deepseek-flash",
+            Some(false),
+            Some("high"),
+        );
+        assert_eq!(
+            resolve_zenpi_reasoning_effort(&route, OpenAiWireApi::ChatCompletions, "deepseek-flash")
+                .as_deref(),
+            Some("none")
+        );
+    }
+
+    struct StaticKeyStore;
+    impl KeyRefStore for StaticKeyStore {
+        fn resolve(
+            &self,
+            _key_ref: &crate::key_ref::KeyRef,
+        ) -> Result<(Option<crate::key_ref::SecretValue>, crate::key_ref::SecretSource), BrainError>
+        {
+            Ok((
+                Some(crate::key_ref::SecretValue::new("sk-test-placeholder")),
+                crate::key_ref::SecretSource::EnvVar,
+            ))
+        }
+
+        fn store(
+            &self,
+            _key_ref: &crate::key_ref::KeyRef,
+            _value: &crate::key_ref::SecretValue,
+        ) -> Result<(), BrainError> {
+            Ok(())
+        }
+
+        fn remove(&self, _key_ref: &crate::key_ref::KeyRef) -> Result<(), BrainError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn deepseek_six_matrix_production_builder_defaults_and_explicit_overrides() {
+        use crate::catalog::{CapabilityRole, Catalog};
+        use crate::routing::ProviderConfig;
+        use zenpi::backend::{AttachmentKind, CompletionRequest, InputAttachment, RequestAttachment};
+        use zenpi::core::{Turn, TurnRole};
+
+        let catalog = Catalog::builtin();
+        let store = StaticKeyStore;
+        let sample_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+        let tool = zenpi::tools::ToolDefinition {
+            name: "desktop_observe".into(),
+            description: "Observe desktop".into(),
+            input_schema: serde_json::json!({"type": "object", "properties": {}}),
+            side_effect: zenpi::tools::ToolSideEffect::ReadOnly,
+        };
+
+        let cases = [
+            ("deepseek-flash", "off", false, None, 512_u64, true),
+            ("deepseek-flash", "low", true, Some("low"), 2048_u64, true),
+            ("deepseek-flash", "high", true, Some("high"), 8192_u64, true),
+            ("deepseek-v4-pro", "off", false, None, 512_u64, false),
+            ("deepseek-v4-pro", "low", true, Some("low"), 2048_u64, false),
+            ("deepseek-v4-pro", "high", true, Some("high"), 8192_u64, false),
+        ];
+
+        for (model, effort, expected_thinking, expected_effort, exp_max_tokens, expects_vision) in
+            cases
+        {
+            let provider = ProviderConfig {
+                kind: "deepseek".into(),
+                model: Some(model.into()),
+                reasoning_effort: Some(effort.into()),
+                // Deliberately pass vision=Some(true) even for deepseek-v4-pro to verify
+                // the hard contract refuses vision on Pro while honoring Flash vision.
+                vision: Some(true),
+                vision_detail: Some("original".into()),
+                ..Default::default()
+            };
+            provider.validate().expect("provider config valid");
+            let route = catalog
+                .resolve_provider("ds", &provider, CapabilityRole::Brain)
+                .expect("resolve route");
+            assert_eq!(
+                route.supports_vision(),
+                expects_vision,
+                "vision capability mismatch for {model}"
+            );
+
+            // 1. Default production builder (no CLI overrides): must NOT lock in an artificial
+            // `max_tokens` cap or forced `temperature`, and still encodes real tools on both Flash & Pro.
+            let default_backend =
+                build_zenpi_openai_backend(&route, &store, LocalModePolicy::AllowCloud)
+                    .expect("build default backend");
+            let descriptor = default_backend
+                .model_descriptor(Some(model))
+                .expect("descriptor query")
+                .expect("catalogued DeepSeek descriptor");
+            assert_eq!(descriptor.context_window, 1_000_000, "{model} must have 1M context");
+            assert_eq!(descriptor.max_output_tokens, 384_000, "{model} must have 384K output");
+
+            let turns = [Turn::new("u1", TurnRole::User, "Inspect screen")];
+            let attachment = RequestAttachment {
+                turn_id: "u1".into(),
+                input: InputAttachment {
+                    kind: AttachmentKind::Image,
+                    mime_type: "image/png".into(),
+                    path: Some("obs-1.png".into()),
+                    url: None,
+                    file_id: None,
+                },
+                filename: Some("obs-1.png".into()),
+                data: Some(sample_png.clone()),
+                size_bytes: Some(sample_png.len() as u64),
+                sha256: None,
+            };
+
+            let default_req = if expects_vision {
+                CompletionRequest::new("op", &turns, None, std::slice::from_ref(&tool))
+                    .with_attachments(std::slice::from_ref(&attachment))
+            } else {
+                CompletionRequest::new("op", &turns, None, std::slice::from_ref(&tool))
+            };
+            let default_body = default_backend
+                .encode_request_preview(&default_req)
+                .expect("default request encodes");
+            assert_eq!(default_body["model"], model);
+            assert_eq!(
+                default_body["thinking"]["type"],
+                if expected_thinking { "enabled" } else { "disabled" }
+            );
+            match expected_effort {
+                Some(effort) => assert_eq!(default_body["reasoning_effort"], effort),
+                None => assert!(
+                    default_body.get("reasoning_effort").is_none(),
+                    "DeepSeek Chat disables thinking via thinking.type=disabled and omits reasoning_effort: {default_body}"
+                ),
+            }
+            assert!(
+                default_body.get("max_tokens").is_none(),
+                "ordinary default run must NOT hard-cap max_tokens for {model}/{effort}"
+            );
+            assert!(
+                default_body.get("temperature").is_none(),
+                "ordinary default run must NOT force temperature for {model}/{effort}"
+            );
+            assert_eq!(default_body["tool_choice"], "auto");
+
+            // 2. Explicit CLI overrides wired through production `build_zenpi_openai_backend_with_overrides`:
+            // no test-side `.with_temperature()` or `.with_max_output_tokens()` backdoors.
+            let exp_backend = build_zenpi_openai_backend_with_overrides(
+                &route,
+                &store,
+                LocalModePolicy::AllowCloud,
+                BackendRequestOverrides {
+                    temperature: Some(0.0),
+                    max_output_tokens: Some(exp_max_tokens),
+                },
+            )
+            .expect("build override backend");
+
+            if expects_vision {
+                let req = CompletionRequest::new("op", &turns, None, std::slice::from_ref(&tool))
+                    .with_attachments(std::slice::from_ref(&attachment));
+                let body = exp_backend
+                    .encode_request_preview(&req)
+                    .expect("flash with image must encode");
+                assert_eq!(body["model"], model);
+                assert_eq!(
+                    body["thinking"]["type"],
+                    if expected_thinking { "enabled" } else { "disabled" }
+                );
+                match expected_effort {
+                    Some(effort) => assert_eq!(body["reasoning_effort"], effort),
+                    None => assert!(
+                        body.get("reasoning_effort").is_none(),
+                        "DeepSeek Chat must omit reasoning_effort when thinking is off: {body}"
+                    ),
+                }
+                assert_eq!(body["max_tokens"], exp_max_tokens);
+                assert!(body.get("max_completion_tokens").is_none());
+                if expected_thinking {
+                    assert!(
+                        body.get("temperature").is_none(),
+                        "thinking enabled must omit temperature for {model}/{effort}"
+                    );
+                } else {
+                    assert_eq!(body["temperature"], 0.0);
+                }
+                let parts = body["messages"][0]["content"]
+                    .as_array()
+                    .expect("multimodal content array");
+                let img = parts
+                    .iter()
+                    .find(|p| p["type"] == "image_url")
+                    .expect("image_url part present");
+                assert_eq!(img["image_url"]["detail"], "original");
+            } else {
+                // Pro MUST reject image attachments at protocol layer even with tools attached.
+                let img_req =
+                    CompletionRequest::new("op", &turns, None, std::slice::from_ref(&tool))
+                        .with_attachments(std::slice::from_ref(&attachment));
+                assert!(
+                    exp_backend.encode_request_preview(&img_req).is_err(),
+                    "{model}/{effort} MUST reject image attachment"
+                );
+                // Text + tools request encodes cleanly with exact DeepSeek fields & overrides.
+                let text_req =
+                    CompletionRequest::new("op", &turns, None, std::slice::from_ref(&tool));
+                let body = exp_backend
+                    .encode_request_preview(&text_req)
+                    .expect("pro text+tools must encode");
+                assert_eq!(body["model"], model);
+                assert_eq!(
+                    body["thinking"]["type"],
+                    if expected_thinking { "enabled" } else { "disabled" }
+                );
+                match expected_effort {
+                    Some(effort) => assert_eq!(body["reasoning_effort"], effort),
+                    None => assert!(
+                        body.get("reasoning_effort").is_none(),
+                        "DeepSeek Chat must omit reasoning_effort when thinking is off: {body}"
+                    ),
+                }
+                assert_eq!(body["max_tokens"], exp_max_tokens);
+                assert!(body.get("max_completion_tokens").is_none());
+                assert_eq!(body["tool_choice"], "auto");
+                if expected_thinking {
+                    assert!(body.get("temperature").is_none());
+                } else {
+                    assert_eq!(body["temperature"], 0.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn loop02_gateway_path_substring_not_hijacked_and_official_host_stays_consistent() {
+        use crate::catalog::{CapabilityRole, Catalog, is_official_deepseek_chat_route};
+        use crate::routing::ProviderConfig;
+        use zenpi::backend::CompletionRequest;
+        use zenpi::core::{Turn, TurnRole};
+
+        let catalog = Catalog::builtin();
+        let store = StaticKeyStore;
+        let turns = [Turn::new("u1", TurnRole::User, "Hello")];
+
+        // 1. Generic OpenAI-compatible gateway whose URL PATH contains `/deepseek/v1` with
+        // an unknown local alias and effort=low MUST NOT be hijacked into DeepSeek registry/dialect.
+        let gw_alias = ProviderConfig {
+            kind: "openai-compatible".into(),
+            endpoint: Some("https://gw.example/deepseek/v1".into()),
+            model: Some("local-alias".into()),
+            reasoning_effort: Some("low".into()),
+            ..Default::default()
+        };
+        let gw_route = catalog
+            .resolve_provider("gw", &gw_alias, CapabilityRole::Brain)
+            .expect("resolve gateway alias");
+        assert!(!is_official_deepseek_chat_route(&gw_route));
+        let gw_backend =
+            build_zenpi_openai_backend(&gw_route, &store, LocalModePolicy::AllowCloud)
+                .expect("gateway with /deepseek/ path and unknown alias must succeed");
+        let gw_body = gw_backend
+            .encode_request_preview(&CompletionRequest::new("op", &turns, None, &[]))
+            .expect("encode gateway request");
+        assert!(
+            gw_body.get("thinking").is_none(),
+            "third-party gateway path must not inject DeepSeek thinking object: {gw_body}"
+        );
+        assert_eq!(gw_body["reasoning_effort"], "low");
+
+        // 2. Third-party gateway hosting a model named `deepseek-flash` under `/deepseek/v1`
+        // must also keep standard OpenAI-compatible encoding without injecting `thinking`.
+        let gw_flash = ProviderConfig {
+            kind: "openai-compatible".into(),
+            endpoint: Some("https://gw.example/deepseek/v1".into()),
+            model: Some("deepseek-flash".into()),
+            reasoning_effort: Some("low".into()),
+            ..Default::default()
+        };
+        let gw_flash_route = catalog
+            .resolve_provider("gw_flash", &gw_flash, CapabilityRole::Brain)
+            .expect("resolve gateway flash");
+        assert!(!is_official_deepseek_chat_route(&gw_flash_route));
+        let gw_flash_backend =
+            build_zenpi_openai_backend(&gw_flash_route, &store, LocalModePolicy::AllowCloud)
+                .expect("build gateway flash backend");
+        let gw_flash_body = gw_flash_backend
+            .encode_request_preview(&CompletionRequest::new("op", &turns, None, &[]))
+            .expect("encode gateway flash");
+        assert!(gw_flash_body.get("thinking").is_none());
+
+        // 3. `openai-compatible` pointing directly at official `https://api.deepseek.com/v1`
+        // with `deepseek-v4-pro` must agree across catalog (`supports_vision == false`) and backend.
+        let official_compat_pro = ProviderConfig {
+            kind: "openai-compatible".into(),
+            endpoint: Some("https://api.deepseek.com/v1".into()),
+            model: Some("deepseek-v4-pro".into()),
+            reasoning_effort: Some("low".into()),
+            ..Default::default()
+        };
+        let official_route = catalog
+            .resolve_provider("official_compat", &official_compat_pro, CapabilityRole::Brain)
+            .expect("resolve official compat pro");
+        assert!(is_official_deepseek_chat_route(&official_route));
+        assert!(
+            !official_route.supports_vision(),
+            "official api.deepseek.com + deepseek-v4-pro must report supports_vision == false"
+        );
+        let official_backend =
+            build_zenpi_openai_backend(&official_route, &store, LocalModePolicy::AllowCloud)
+                .expect("build official compat pro backend");
+        assert!(
+            !official_backend.capabilities().images,
+            "backend capabilities must agree with catalog (images == false)"
+        );
+
+        // 4. `kind = "deepseek"` with an uncatalogued future alias + effort=low must NOT fail
+        // because of an empty static reasoning_levels set.
+        let future_alias = ProviderConfig {
+            kind: "deepseek".into(),
+            model: Some("deepseek-future-preview".into()),
+            reasoning_effort: Some("low".into()),
+            ..Default::default()
+        };
+        let future_route = catalog
+            .resolve_provider("ds_future", &future_alias, CapabilityRole::Brain)
+            .expect("resolve future deepseek alias");
+        assert!(is_official_deepseek_chat_route(&future_route));
+        let future_backend =
+            build_zenpi_openai_backend(&future_route, &store, LocalModePolicy::AllowCloud)
+                .expect("future deepseek alias with effort=low must not fail static table");
+        let future_body = future_backend
+            .encode_request_preview(&CompletionRequest::new("op", &turns, None, &[]))
+            .expect("encode future alias");
+        assert_eq!(future_body["thinking"]["type"], "enabled");
+        assert_eq!(future_body["reasoning_effort"], "low");
+    }
+
+    #[test]
+    fn deepseek_multi_turn_with_tools_replays_all_assistant_reasoning_content() {
+        use crate::catalog::{CapabilityRole, Catalog};
+        use crate::routing::ProviderConfig;
+        use sha2::{Digest, Sha256};
+        use zenpi::backend::CompletionRequest;
+        use zenpi::core::{Turn, TurnRole};
+
+        let catalog = Catalog::builtin();
+        let store = StaticKeyStore;
+        let provider = ProviderConfig {
+            kind: "deepseek".into(),
+            model: Some("deepseek-flash".into()),
+            reasoning_effort: Some("high".into()),
+            ..Default::default()
+        };
+        let route = catalog
+            .resolve_provider("ds", &provider, CapabilityRole::Brain)
+            .expect("resolve flash");
+        let backend = build_zenpi_openai_backend(&route, &store, LocalModePolicy::AllowCloud)
+            .expect("build flash backend");
+
+        #[derive(serde::Serialize)]
+        struct ChatReasoningWire {
+            field: Option<String>,
+            text: String,
+            details: Vec<serde_json::Value>,
+        }
+
+        let make_native_annotation = |text: &str| {
+            let chat_reasoning = ChatReasoningWire {
+                field: Some("reasoning_content".into()),
+                text: text.into(),
+                details: Vec::new(),
+            };
+            let digest = format!(
+                "{:x}",
+                Sha256::digest(
+                    serde_json::to_vec(&(
+                        "chat_reasoning_v1",
+                        "deepseek",
+                        "deepseek-flash",
+                        &chat_reasoning
+                    ))
+                    .unwrap()
+                )
+            );
+            serde_json::json!([
+                {"type": "reasoning", "text": text},
+                {
+                    "type": "native_history",
+                    "wire": "chat_completions",
+                    "provider": "deepseek",
+                    "model": "deepseek-flash",
+                    "chat_reasoning": chat_reasoning,
+                    "signature": digest,
+                }
+            ])
+        };
+
+        let mut a1 = Turn::new("a1", TurnRole::Assistant, "");
+        a1.metadata = Some(serde_json::json!({
+            "tool_calls": [{"id": "call_1", "name": "desktop_observe", "arguments": {}}],
+            "annotations": make_native_annotation("turn 1 private reasoning"),
+        }));
+        let mut t1 = Turn::new("t1", TurnRole::Tool, "{\"ok\":true}");
+        t1.metadata = Some(serde_json::json!({"tool_call_id": "call_1", "outcome": "succeeded"}));
+
+        let mut a2 = Turn::new("a2", TurnRole::Assistant, "Need clarification");
+        a2.metadata = Some(serde_json::json!({
+            "annotations": make_native_annotation("turn 2 non-tool reasoning"),
+        }));
+
+        let mut a3 = Turn::new("a3", TurnRole::Assistant, "");
+        a3.metadata = Some(serde_json::json!({
+            "tool_calls": [{"id": "call_2", "name": "desktop_act", "arguments": {"steps": []}}],
+            "annotations": make_native_annotation("turn 3 follow-up reasoning"),
+        }));
+        let mut t2 = Turn::new("t2", TurnRole::Tool, "{\"ok\":true}");
+        t2.metadata = Some(serde_json::json!({"tool_call_id": "call_2", "outcome": "succeeded"}));
+
+        let turns = [
+            Turn::new("u1", TurnRole::User, "Open settings"),
+            a1,
+            t1,
+            a2,
+            Turn::new("u2", TurnRole::User, "Click Appearance"),
+            a3,
+            t2,
+        ];
+        let tool = zenpi::tools::ToolDefinition {
+            name: "desktop_observe".into(),
+            description: "Observe".into(),
+            input_schema: serde_json::json!({"type": "object", "properties": {}}),
+            side_effect: zenpi::tools::ToolSideEffect::ReadOnly,
+        };
+        let req = CompletionRequest::new("op", &turns, None, std::slice::from_ref(&tool));
+        let body = backend.encode_request_preview(&req).expect("encode multi-turn");
+        let messages = body["messages"].as_array().expect("messages array");
+        assert_eq!(messages[1]["reasoning_content"], "turn 1 private reasoning");
+        assert_eq!(messages[3]["reasoning_content"], "turn 2 non-tool reasoning");
+        assert_eq!(messages[5]["reasoning_content"], "turn 3 follow-up reasoning");
+    }
+
+    #[test]
+    fn metered_vision_backend_respects_pro_no_vision_and_caps_temp_images_to_two() {
+        use crate::catalog::{CapabilityRole, Catalog};
+        use crate::routing::ProviderConfig;
+        use zenpi::backend::{Completion, CompletionRequest};
+        use zenpi::core::{Turn, TurnRole};
+
+        struct CaptureAttachmentsBackend(Arc<Mutex<Vec<usize>>>);
+        impl Backend for CaptureAttachmentsBackend {
+            fn complete(&self, request: CompletionRequest<'_>) -> Result<Completion, BackendError> {
+                self.0.lock().unwrap().push(request.attachments.len());
+                Ok(Completion::text("ok"))
+            }
+        }
+
+        let catalog = Catalog::builtin();
+        let make_frame = |id: u64| PendingVisionFrame {
+            observation_id: id,
+            mime_type: "image/jpeg".into(),
+            bytes: vec![0xFF, 0xD8, 0xFF, id as u8],
+            caption: format!("frame {id}"),
+            roi_label: None,
+            width: 1600,
+            height: 900,
+            monitor_id: Some("DISPLAY1".into()),
+            source: "desktop_observe".into(),
+            roi: None,
+            source_bounds: None,
+            tool_call_id: None,
+        };
+
+        // 1. Pro route NEVER sends images even if vision_slot and initial_frame are populated.
+        let pro_route = catalog
+            .resolve_provider(
+                "ds",
+                &ProviderConfig {
+                    kind: "deepseek".into(),
+                    model: Some("deepseek-v4-pro".into()),
+                    vision: Some(true),
+                    ..Default::default()
+                },
+                CapabilityRole::Brain,
+            )
+            .unwrap();
+        let pro_counts = Arc::new(Mutex::new(Vec::new()));
+        let pro_slot = VisionFrameSlot::new();
+        pro_slot.set(make_frame(2));
+        pro_slot.advance_pre_action_baseline(make_frame(1));
+        let pro_backend = MeteredVisionBackend::new(
+            Box::new(CaptureAttachmentsBackend(Arc::clone(&pro_counts))),
+            pro_route,
+            None,
+            Some(pro_slot),
+            Some(make_frame(1)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let turns = [
+            Turn::new("u1", TurnRole::User, "hi"),
+            Turn::new("t1", TurnRole::Tool, "{}"),
+        ];
+        pro_backend
+            .complete(CompletionRequest::new("op", &turns, None, &[]))
+            .unwrap();
+        assert_eq!(*pro_counts.lock().unwrap(), vec![0]);
+
+        // 2. Flash route sends at most 2 temporary images (current + pre-action baseline)
+        //    and consumes pending current only after completion succeeds.
+        let flash_route = catalog
+            .resolve_provider(
+                "ds",
+                &ProviderConfig {
+                    kind: "deepseek".into(),
+                    model: Some("deepseek-flash".into()),
+                    ..Default::default()
+                },
+                CapabilityRole::Brain,
+            )
+            .unwrap();
+        let flash_counts = Arc::new(Mutex::new(Vec::new()));
+        let flash_slot = VisionFrameSlot::new();
+        flash_slot.advance_pre_action_baseline(make_frame(10));
+        flash_slot.set(make_frame(11));
+        let flash_backend = MeteredVisionBackend::new(
+            Box::new(CaptureAttachmentsBackend(Arc::clone(&flash_counts))),
+            flash_route,
+            None,
+            Some(flash_slot.clone()),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
+        flash_backend
+            .complete(CompletionRequest::new("op", &turns, None, &[]))
+            .unwrap();
+        assert_eq!(*flash_counts.lock().unwrap(), vec![2]);
+        assert!(flash_slot.take().is_none(), "current frame consumed after send");
+        assert_eq!(
+            flash_slot.pre_action_baseline().map(|f| f.observation_id),
+            Some(10),
+            "pre-action baseline preserved until next side-effectful action"
+        );
+    }
+
+    fn vision_test_frame(
+        observation_id: u64,
+        bytes: &[u8],
+        roi: Option<Value>,
+        source_bounds: Option<Value>,
+        width: u32,
+        height: u32,
+    ) -> PendingVisionFrame {
+        PendingVisionFrame {
+            observation_id,
+            mime_type: "image/jpeg".into(),
+            bytes: bytes.to_vec(),
+            caption: format!("frame {observation_id}"),
+            roi_label: roi.as_ref().map(|_| "detail".to_owned()),
+            width,
+            height,
+            monitor_id: Some("DISPLAY1".into()),
+            source: "desktop_observe".into(),
+            roi,
+            source_bounds,
+            tool_call_id: None,
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct CapturedVisionRequest {
+        attachment_bytes: Vec<Vec<u8>>,
+        last_content: String,
+    }
+
+    struct CaptureVisionBackend {
+        captured: Arc<Mutex<Vec<CapturedVisionRequest>>>,
+    }
+
+    impl Backend for CaptureVisionBackend {
+        fn name(&self) -> &str {
+            "capture-vision"
+        }
+
+        fn complete(&self, request: CompletionRequest<'_>) -> Result<Completion, BackendError> {
+            let last = request.turns.last().expect("at least one turn");
+            self.captured.lock().unwrap().push(CapturedVisionRequest {
+                attachment_bytes: request
+                    .attachments
+                    .iter()
+                    .map(|attachment| attachment.data.clone().unwrap_or_default())
+                    .collect(),
+                last_content: last.content.clone(),
+            });
+            Ok(Completion::text("ok"))
+        }
+    }
+
+    fn vision_flash_route_for_tests() -> ResolvedRoute {
+        use crate::catalog::Catalog;
+        use crate::routing::ProviderConfig;
+        Catalog::builtin()
+            .resolve_provider(
+                "ds",
+                &ProviderConfig {
+                    kind: "deepseek".into(),
+                    model: Some("deepseek-flash".into()),
+                    ..Default::default()
+                },
+                CapabilityRole::Brain,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn d11_same_frame_zoom_retains_full_current_and_drops_orphan_zoom() {
+        let captured = Arc::new(Mutex::new(Vec::<CapturedVisionRequest>::new()));
+        let slot = VisionFrameSlot::new();
+        let bounds = serde_json::json!({"x": 0, "y": 0, "width": 1600, "height": 900});
+        let full_bytes = vec![0xFF, 0xD8, 0x01, 0x02];
+        let full = vision_test_frame(
+            42,
+            &full_bytes,
+            Some(bounds.clone()),
+            Some(bounds.clone()),
+            1600,
+            900,
+        );
+        slot.set(full);
+        let mut tail42 = Map::new();
+        tail42.insert("device".into(), Value::String("local".into()));
+        tail42.insert("frame".into(), Value::String("v42".into()));
+        slot.set_tail_state(tail42);
+
+        let backend = MeteredVisionBackend::new(
+            Box::new(CaptureVisionBackend {
+                captured: Arc::clone(&captured),
+            }),
+            vision_flash_route_for_tests(),
+            None,
+            Some(slot.clone()),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        // 1. First request delivers the full frame as Current and consumes pending.
+        let user_turns = [Turn::new("u1", TurnRole::User, "hi")];
+        backend
+            .complete(CompletionRequest::new("op-1", &user_turns, None, &[]))
+            .unwrap();
+        {
+            let caps = captured.lock().unwrap();
+            assert_eq!(caps.len(), 1);
+            assert_eq!(caps[0].attachment_bytes, vec![full_bytes.clone()]);
+            let tail_json = caps[0]
+                .last_content
+                .split_once('\n')
+                .expect("tail header + json")
+                .1;
+            let parsed: Value = serde_json::from_str(tail_json).unwrap();
+            assert_eq!(parsed["frame"], "v42");
+            assert_eq!(
+                parsed["images"],
+                serde_json::json!([{
+                    "role": "Current",
+                    "frame": "v42",
+                    "image_px": [1600, 900],
+                    "crop_norm1000": [0, 0, 1000, 1000],
+                    "coord_scope": "full",
+                    "equal_len": "100x≈178y"
+                }])
+            );
+        }
+        assert!(slot.take().is_none(), "pending full frame consumed after send");
+
+        // 2. A same-frame zoom crop arrives after the full frame was consumed: the
+        //    retained full frame must come back as Current paired with the Zoom crop.
+        let crop_bytes = vec![0xFF, 0xD8, 0x09, 0x09];
+        let crop_rect = serde_json::json!({"x": 400, "y": 200, "width": 400, "height": 300});
+        slot.set_zoom(vision_test_frame(
+            42,
+            &crop_bytes,
+            Some(crop_rect),
+            Some(bounds.clone()),
+            400,
+            300,
+        ));
+        let tool_turns = [
+            Turn::new("u1", TurnRole::User, "hi"),
+            Turn::new("a1", TurnRole::Assistant, ""),
+            Turn::new("t1", TurnRole::Tool, "{}"),
+        ];
+        backend
+            .complete(CompletionRequest::new("op-2", &tool_turns, None, &[]))
+            .unwrap();
+        {
+            let caps = captured.lock().unwrap();
+            assert_eq!(caps.len(), 2);
+            assert_eq!(
+                caps[1].attachment_bytes,
+                vec![full_bytes.clone(), crop_bytes.clone()],
+                "full Context arrives before the Zoom crop"
+            );
+            let tail_json = caps[1]
+                .last_content
+                .split_once('\n')
+                .expect("tail header + json")
+                .1;
+            let parsed: Value = serde_json::from_str(tail_json).unwrap();
+            assert_eq!(
+                parsed["images"],
+                serde_json::json!([
+                    {
+                        "role": "Current",
+                        "frame": "v42",
+                        "image_px": [1600, 900],
+                        "crop_norm1000": [0, 0, 1000, 1000],
+                        "coord_scope": "full",
+                        "equal_len": "100x≈178y"
+                    },
+                    {
+                        "role": "Zoom",
+                        "frame": "v42:z[250,222,500,556]",
+                        "image_px": [400, 300],
+                        "crop_norm1000": [250, 222, 500, 556],
+                        "coord_scope": "zoom_relative",
+                        "equal_len": "100x≈133y",
+                        "zoom_relative": true
+                    }
+                ])
+            );
+        }
+
+        // 3. After the pair is committed the next tool turn tails with zero images.
+        backend
+            .complete(CompletionRequest::new("op-3", &tool_turns, None, &[]))
+            .unwrap();
+        {
+            let caps = captured.lock().unwrap();
+            assert_eq!(caps.len(), 3);
+            assert!(caps[2].attachment_bytes.is_empty());
+            let tail_json = caps[2]
+                .last_content
+                .split_once('\n')
+                .expect("tail header + json")
+                .1;
+            let parsed: Value = serde_json::from_str(tail_json).unwrap();
+            assert_eq!(parsed["images"], serde_json::json!([]));
+        }
+
+        // 4. A stale zoom crop from another frame never travels alone or with an
+        //    unrelated full frame.
+        slot.set_zoom(vision_test_frame(
+            99,
+            &[0xFF, 0xD8, 0x63],
+            Some(serde_json::json!({"x": 10, "y": 10, "width": 100, "height": 100})),
+            Some(bounds.clone()),
+            100,
+            100,
+        ));
+        backend
+            .complete(CompletionRequest::new("op-4", &tool_turns, None, &[]))
+            .unwrap();
+        {
+            let caps = captured.lock().unwrap();
+            assert_eq!(caps.len(), 4);
+            assert!(
+                caps[3].attachment_bytes.is_empty(),
+                "orphan zoom crop dropped instead of sent without matching full frame"
+            );
+            let tail_json = caps[3]
+                .last_content
+                .split_once('\n')
+                .expect("tail header + json")
+                .1;
+            let parsed: Value = serde_json::from_str(tail_json).unwrap();
+            assert_eq!(parsed["images"], serde_json::json!([]));
+        }
+
+        let bounds43 = serde_json::json!({"x": 0, "y": 0, "width": 1280, "height": 720});
+        let bytes43 = vec![0xFF, 0xD8, 0x2B];
+        slot.set(vision_test_frame(
+            43,
+            &bytes43,
+            Some(bounds43.clone()),
+            Some(bounds43),
+            1280,
+            720,
+        ));
+        slot.set_zoom(vision_test_frame(
+            42,
+            &crop_bytes,
+            Some(serde_json::json!({"x": 1, "y": 1, "width": 50, "height": 50})),
+            Some(bounds.clone()),
+            50,
+            50,
+        ));
+        backend
+            .complete(CompletionRequest::new("op-5", &tool_turns, None, &[]))
+            .unwrap();
+        {
+            let caps = captured.lock().unwrap();
+            assert_eq!(caps.len(), 5);
+            assert_eq!(
+                caps[4].attachment_bytes,
+                vec![bytes43],
+                "mismatched zoom not sent with a newer full frame"
+            );
+        }
+    }
+
+    #[test]
+    fn p0_2_per_image_geometry_distinct_same_source_zooms_and_dynamic_aspect_ratio() {
+        // Dynamic aspect ratio calculation (never hardcoded to 16:9).
+        assert_eq!(format_equal_length_ref(3840, 2160).as_deref(), Some("100x≈178y"));
+        assert_eq!(format_equal_length_ref(1920, 1080).as_deref(), Some("100x≈178y"));
+        assert_eq!(format_equal_length_ref(1024, 768).as_deref(), Some("100x≈133y"));
+        assert_eq!(format_equal_length_ref(884, 1837).as_deref(), Some("100x≈48y"));
+        assert_eq!(format_equal_length_ref(692, 1296).as_deref(), Some("100x≈53y"));
+        assert_eq!(format_equal_length_ref(1000, 1000).as_deref(), Some("100x≈100y"));
+        assert_eq!(format_equal_length_ref(0, 1080), None);
+
+        // D19 & D28 scenario: same full source frame v2 (3840x2160 -> 1920x1080),
+        // two different portrait zoom crops must receive distinct frame IDs and
+        // separate per-image dimensions/scopes/equal_len ratios.
+        let captured = Arc::new(Mutex::new(Vec::<CapturedVisionRequest>::new()));
+        let slot = VisionFrameSlot::new();
+        let source = serde_json::json!({"x": 0, "y": 0, "width": 3840, "height": 2160});
+        let full = vision_test_frame(2, &[1, 2], Some(source.clone()), Some(source.clone()), 1920, 1080);
+        slot.set(full);
+        let mut tail = Map::new();
+        tail.insert("frame".into(), Value::String("v2".into()));
+        slot.set_tail_state(tail);
+
+        let backend = MeteredVisionBackend::new(
+            Box::new(CaptureVisionBackend {
+                captured: Arc::clone(&captured),
+            }),
+            vision_flash_route_for_tests(),
+            None,
+            Some(slot.clone()),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let turns = [
+            Turn::new("u1", TurnRole::User, "draw"),
+            Turn::new("a1", TurnRole::Assistant, ""),
+            Turn::new("t1", TurnRole::Tool, "{}"),
+        ];
+
+        // Crop 1 (D19-like portrait crop 884x1837 on left toolbar)
+        slot.set_zoom(vision_test_frame(
+            2,
+            &[3, 4],
+            Some(serde_json::json!({"x": 0, "y": 100, "width": 884, "height": 1837})),
+            Some(source.clone()),
+            884,
+            1837,
+        ));
+        backend
+            .complete(CompletionRequest::new("op-d19", &turns, None, &[]))
+            .unwrap();
+
+        // Crop 2 (D28-like different portrait crop 692x1296 on slider/panel)
+        slot.set_zoom(vision_test_frame(
+            2,
+            &[5, 6],
+            Some(serde_json::json!({"x": 1920, "y": 432, "width": 692, "height": 1296})),
+            Some(source),
+            692,
+            1296,
+        ));
+        backend
+            .complete(CompletionRequest::new("op-d28", &turns, None, &[]))
+            .unwrap();
+
+        let caps = captured.lock().unwrap();
+        let parse_images = |idx: usize| -> Value {
+            let tail_json = caps[idx].last_content.split_once('\n').unwrap().1;
+            serde_json::from_str::<Value>(tail_json).unwrap()["images"].clone()
+        };
+        let imgs1 = parse_images(0);
+        let imgs2 = parse_images(1);
+        assert_eq!(imgs1[0]["image_px"], serde_json::json!([1920, 1080]));
+        assert_eq!(imgs1[0]["coord_scope"], "full");
+        assert_eq!(imgs1[0]["equal_len"], "100x≈178y");
+        assert_eq!(imgs1[1]["image_px"], serde_json::json!([884, 1837]));
+        assert_eq!(imgs1[1]["coord_scope"], "zoom_relative");
+        assert_eq!(imgs1[1]["equal_len"], "100x≈48y");
+
+        assert_eq!(imgs2[1]["image_px"], serde_json::json!([692, 1296]));
+        assert_eq!(imgs2[1]["coord_scope"], "zoom_relative");
+        assert_eq!(imgs2[1]["equal_len"], "100x≈53y");
+        assert_ne!(
+            imgs1[1]["frame"], imgs2[1]["frame"],
+            "same-source different zoom crops must have distinct frame identifiers: {imgs1} vs {imgs2}"
+        );
+        assert_ne!(imgs1[1]["crop_norm1000"], imgs2[1]["crop_norm1000"]);
+    }
+
+    #[test]
+    fn d12_vision_slot_estimator_matches_actual_ephemeral_tokens_and_eviction() {
+        assert_eq!(estimate_ephemeral_image_tokens(1600, 900), 1024);
+        assert_eq!(estimate_ephemeral_image_tokens(400, 300), 165);
+        assert_eq!(estimate_ephemeral_image_tokens(0, 0), 1);
+
+        let captured = Arc::new(Mutex::new(Vec::<CapturedVisionRequest>::new()));
+        let slot = VisionFrameSlot::new();
+        let bounds = serde_json::json!({"x": 0, "y": 0, "width": 1600, "height": 900});
+        let initial_bytes = vec![0xFF, 0xD8, 0x07];
+        let initial = vision_test_frame(
+            7,
+            &initial_bytes,
+            Some(bounds.clone()),
+            Some(bounds.clone()),
+            1600,
+            900,
+        );
+        let mut tail7 = Map::new();
+        tail7.insert("device".into(), Value::String("local".into()));
+        tail7.insert("frame".into(), Value::String("v7".into()));
+        slot.set_tail_state(tail7.clone());
+
+        let backend = MeteredVisionBackend::new(
+            Box::new(CaptureVisionBackend {
+                captured: Arc::clone(&captured),
+            }),
+            vision_flash_route_for_tests(),
+            None,
+            Some(slot.clone()),
+            Some(initial.clone()),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        // 1. Initial frame already handed to the backend is counted until commit.
+        let initial_desc = EphemeralImageDescriptor::from_frame(&initial, "Current");
+        let expected_tail_initial = build_ephemeral_tail_text(&tail7, &[initial_desc]);
+        let expected_initial_tokens = u64::try_from(expected_tail_initial.len())
+            .unwrap()
+            .div_ceil(4)
+            + estimate_ephemeral_image_tokens(1600, 900);
+        assert_eq!(slot.next_request_token_delta(), expected_initial_tokens as i64);
+
+        let user_turns = [Turn::new("u1", TurnRole::User, "hi")];
+        backend
+            .complete(CompletionRequest::new("op-1", &user_turns, None, &[]))
+            .unwrap();
+        {
+            let caps = captured.lock().unwrap();
+            assert_eq!(caps.len(), 1);
+            assert_eq!(caps[0].attachment_bytes, vec![initial_bytes.clone()]);
+            assert_eq!(caps[0].last_content, expected_tail_initial);
+            let actual_tokens = u64::try_from(caps[0].last_content.len())
+                .unwrap()
+                .div_ceil(4)
+                + estimate_ephemeral_image_tokens(1600, 900);
+            assert_eq!(
+                actual_tokens, expected_initial_tokens,
+                "slot estimate equals actual tail + image tokens on the wire"
+            );
+        }
+
+        // After the initial request commits, its image is folded into the usage
+        // anchor; the next tail-only request projects a negative delta eviction.
+        let tail_only7 = build_ephemeral_tail_text(&tail7, &[]);
+        let tail_only7_tokens = u64::try_from(tail_only7.len()).unwrap().div_ceil(4);
+        assert_eq!(
+            slot.next_request_token_delta(),
+            tail_only7_tokens as i64 - expected_initial_tokens as i64
+        );
+        assert!(slot.next_request_token_delta() < 0);
+
+        // 2. Pending full frame + same-frame zoom crop: estimator includes both.
+        let bounds9 = serde_json::json!({"x": 0, "y": 0, "width": 1600, "height": 900});
+        let full9_bytes = vec![0xFF, 0xD8, 0x09];
+        let crop9_bytes = vec![0xFF, 0xD8, 0x19];
+        let full9 = vision_test_frame(
+            9,
+            &full9_bytes,
+            Some(bounds9.clone()),
+            Some(bounds9.clone()),
+            1600,
+            900,
+        );
+        let crop9 = vision_test_frame(
+            9,
+            &crop9_bytes,
+            Some(serde_json::json!({"x": 100, "y": 100, "width": 400, "height": 300})),
+            Some(bounds9),
+            400,
+            300,
+        );
+        slot.set(full9.clone());
+        slot.set_zoom(crop9.clone());
+        let mut tail9 = Map::new();
+        tail9.insert("device".into(), Value::String("local".into()));
+        tail9.insert("frame".into(), Value::String("v9".into()));
+        slot.set_tail_state(tail9.clone());
+        let expected_tail9 = build_ephemeral_tail_text(
+            &tail9,
+            &[
+                EphemeralImageDescriptor::from_frame(&full9, "Current"),
+                EphemeralImageDescriptor::from_frame(&crop9, "Zoom"),
+            ],
+        );
+        let expected9_tokens = u64::try_from(expected_tail9.len()).unwrap().div_ceil(4)
+            + estimate_ephemeral_image_tokens(1600, 900)
+            + estimate_ephemeral_image_tokens(400, 300);
+        assert_eq!(
+            slot.next_request_token_delta(),
+            expected9_tokens as i64 - expected_initial_tokens as i64
+        );
+
+        let tool_turns = [
+            Turn::new("u1", TurnRole::User, "hi"),
+            Turn::new("a1", TurnRole::Assistant, ""),
+            Turn::new("t1", TurnRole::Tool, "{}"),
+        ];
+        backend
+            .complete(CompletionRequest::new("op-2", &tool_turns, None, &[]))
+            .unwrap();
+        {
+            let caps = captured.lock().unwrap();
+            assert_eq!(caps.len(), 2);
+            assert_eq!(
+                caps[1].attachment_bytes,
+                vec![full9_bytes, crop9_bytes]
+            );
+            assert_eq!(caps[1].last_content, expected_tail9);
+            let actual_tokens = u64::try_from(caps[1].last_content.len())
+                .unwrap()
+                .div_ceil(4)
+                + estimate_ephemeral_image_tokens(1600, 900)
+                + estimate_ephemeral_image_tokens(400, 300);
+            assert_eq!(actual_tokens, expected9_tokens);
+        }
+
+        // Both images are now evicted: the next tail-only request subtracts the
+        // full previous ephemeral payload.
+        let tail_only9 = build_ephemeral_tail_text(&tail9, &[]);
+        let tail_only9_tokens = u64::try_from(tail_only9.len()).unwrap().div_ceil(4);
+        assert_eq!(
+            slot.next_request_token_delta(),
+            tail_only9_tokens as i64 - expected9_tokens as i64
+        );
+        assert!(slot.next_request_token_delta() < 0);
+        backend
+            .complete(CompletionRequest::new("op-3", &tool_turns, None, &[]))
+            .unwrap();
+        {
+            let caps = captured.lock().unwrap();
+            assert_eq!(caps.len(), 3);
+            assert!(caps[2].attachment_bytes.is_empty());
+            assert_eq!(caps[2].last_content, tail_only9);
+        }
+        assert_eq!(
+            slot.next_request_token_delta(),
+            0,
+            "identical tail-only request has zero ephemeral delta"
+        );
+    }
+
+    #[test]
+    fn install_on_idle_agent_wires_live_threshold_and_vision_slot_delta() {
+        use std::sync::atomic::AtomicUsize;
+        use tempfile::tempdir;
+        use zenpi::backend::{StopReason, Usage};
+        use zenpi::context::ContextBudget;
+        use zenpi::providers::registry::{ModelDescriptor, ModelOverride, ModelRegistry};
+        use zenpi::session::SessionStore;
+
+        #[derive(Default)]
+        struct WiringCounters {
+            normal: AtomicUsize,
+            summary: AtomicUsize,
+        }
+
+        struct WiringBackend {
+            counters: Arc<WiringCounters>,
+        }
+
+        fn wiring_descriptor() -> ModelDescriptor {
+            ModelRegistry::with_overrides(&[ModelOverride {
+                provider: "deepseek".into(),
+                id: "deepseek-flash".into(),
+                version: "test-1".into(),
+                status: None,
+                context_window: Some(1_000_000),
+                max_output_tokens: Some(32_768),
+                text: Some(true),
+                images: Some(true),
+                files: Some(false),
+                tools: Some(true),
+                structured_output: Some(true),
+                streaming: Some(true),
+                reasoning_levels: None,
+                price: None,
+            }])
+            .unwrap()
+            .resolve("deepseek", "deepseek-flash")
+            .unwrap()
+        }
+
+        impl Backend for WiringBackend {
+            fn name(&self) -> &str {
+                "wiring-test"
+            }
+
+            fn model(&self) -> Option<&str> {
+                Some("deepseek-flash")
+            }
+
+            fn model_descriptor(
+                &self,
+                _model: Option<&str>,
+            ) -> Result<Option<ModelDescriptor>, BackendError> {
+                Ok(Some(wiring_descriptor()))
+            }
+
+            fn complete_with_request_control(
+                &self,
+                request: CompletionRequest<'_>,
+                _control: &mut RequestControl<'_>,
+                _sink: &mut dyn FnMut(ProviderEvent) -> Result<(), BackendError>,
+            ) -> Result<Completion, BackendError> {
+                self.complete(request)
+            }
+
+            fn complete(
+                &self,
+                request: CompletionRequest<'_>,
+            ) -> Result<Completion, BackendError> {
+                let purpose = request
+                    .metadata
+                    .and_then(|metadata| metadata.get("purpose"))
+                    .and_then(Value::as_str);
+                if purpose == Some("semantic_compaction") {
+                    self.counters.summary.fetch_add(1, Ordering::SeqCst);
+                    return Ok(Completion {
+                        content: "## Goal\nsummary".into(),
+                        usage: Some(Usage::new(100, 20, 120)),
+                        model: Some("deepseek-flash".into()),
+                        stop_reason: StopReason::Stop,
+                        ..Completion::default()
+                    });
+                }
+                self.counters.normal.fetch_add(1, Ordering::SeqCst);
+                Ok(Completion {
+                    content: "ok".into(),
+                    // Keep a real ~300k usage anchor after every normal response.
+                    usage: Some(Usage::new(299_990, 10, 300_000)),
+                    model: Some("deepseek-flash".into()),
+                    stop_reason: StopReason::Stop,
+                    ..Completion::default()
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wiring.jsonl");
+        let counters = Arc::new(WiringCounters::default());
+        {
+            let mut session = SessionStore::open(&path).unwrap();
+            session
+                .append_turn(Turn::new("u0", TurnRole::User, "goal"))
+                .unwrap();
+            let mut assistant =
+                Turn::new("a0", TurnRole::Assistant, "done ".repeat(16_000));
+            assistant.metadata = Some(serde_json::json!({
+                "usage": {
+                    "input_tokens": 299_980,
+                    "output_tokens": 20,
+                    "total_tokens": 300_000,
+                }
+            }));
+            session.append_turn(assistant).unwrap();
+        }
+
+        let slot = VisionFrameSlot::new();
+        slot.set_tail_state(serde_json::Map::new());
+        let bounds = serde_json::json!({"x": 0, "y": 0, "width": 1600, "height": 900});
+        let initial_frame = vision_test_frame(
+            5,
+            &[0xFF, 0xD8, 0x05],
+            Some(bounds.clone()),
+            Some(bounds.clone()),
+            1600,
+            900,
+        );
+        slot.set(initial_frame.clone());
+        assert!(slot.next_ephemeral_tokens() >= 1024);
+
+        let live = Arc::new(AtomicU64::new(1_000_000));
+        let mut config = ZenpiBridgeConfig::new(dir.path());
+        // Stale launch-time snapshot; the live provider and slot delta must win.
+        config.auto_compact_tokens = Some(250_000);
+        config.auto_compact_threshold_live = Some(Arc::clone(&live));
+        config.vision_slot = Some(slot.clone());
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut vision_route = sample_route(
+            EnginePresetId::DeepSeek,
+            WireProtocol::OpenAiChat,
+            "http://127.0.0.1:1/v1",
+            "deepseek-vision",
+            None,
+            None,
+        );
+        vision_route.capabilities.vision_input = true;
+        let metered = MeteredVisionBackend::new(
+            Box::new(WiringBackend {
+                counters: Arc::clone(&counters),
+            }),
+            vision_route.clone(),
+            None,
+            Some(slot.clone()),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let mut agent = Agent::new(SessionStore::open(&path).unwrap(), Box::new(metered));
+        agent.set_context_budget(ContextBudget {
+            max_tokens: 1_000_000,
+            reserved_output_tokens: 16_384,
+        });
+        install_on_idle_agent(&mut agent, &config, runtime.handle().clone(), None, None).unwrap();
+
+        let mut probe = Turn::new("probe", TurnRole::User, "next");
+        // A submitted user turn records ordered content metadata; include it so
+        // the base projection matches the real next request exactly.
+        probe.metadata = Some(serde_json::json!({
+            "zenpi_content_v1": {
+                "version": 1,
+                "parts": [{"type": "text", "text": "next"}]
+            }
+        }));
+        let next_turn_tokens =
+            zenpi::context::estimate_tokens(&[probe]).input_tokens;
+
+        // 1. Live threshold 1_000_000: MeteredVisionBackend consumes frame #5 and
+        //    persists `context_projection.ephemeral_tokens = 1024` on the anchor turn.
+        let first = agent
+            .process(TurnInputRequest::new("next"))
+            .unwrap();
+        assert_eq!(first.assistant.unwrap().content, "ok");
+        assert_eq!(counters.summary.load(Ordering::SeqCst), 0);
+        assert_eq!(counters.normal.load(Ordering::SeqCst), 1);
+
+        // 2. Live threshold 0 disables automatic compaction mid-session; no new image
+        //    is pending so this turn persists `ephemeral_tokens = 0`.
+        live.store(0, Ordering::SeqCst);
+        let second = agent
+            .process(TurnInputRequest::new("next"))
+            .unwrap();
+        assert_eq!(second.assistant.unwrap().content, "ok");
+        assert_eq!(
+            counters.summary.load(Ordering::SeqCst),
+            0,
+            "live 0 disables proactive compaction for the next request"
+        );
+        assert_eq!(counters.normal.load(Ordering::SeqCst), 2);
+
+        // 3. Attach a fresh 1024-token frame while live threshold sits between
+        //    `base` and `base + 1024`: only the real +1024 delta crosses it.
+        slot.set(vision_test_frame(
+            6,
+            &[0xFF, 0xD8, 0x06],
+            Some(bounds.clone()),
+            Some(bounds.clone()),
+            1600,
+            900,
+        ));
+        let base = 300_000 + next_turn_tokens;
+        live.store(base + 500, Ordering::SeqCst);
+        let third = agent
+            .process(TurnInputRequest::new("next"))
+            .unwrap();
+        assert_eq!(third.assistant.unwrap().content, "ok");
+        assert_eq!(
+            counters.summary.load(Ordering::SeqCst),
+            1,
+            "base {base} + fresh image delta 1024 crosses the live threshold {}",
+            base + 500
+        );
+        assert_eq!(counters.normal.load(Ordering::SeqCst), 3);
+
+        // 4. D12 resume deduction: persist a turn carrying a 1024-token image, then
+        //    reopen the journal with a brand-new VisionFrameSlot carrying a same-size
+        //    1024-token initial frame. Net ephemeral delta is 1024 - 1024 = 0, so
+        //    threshold `base + 500` must NOT spuriously compact.
+        let resume_path = dir.path().join("resume_deduct.jsonl");
+        let resume_counters = Arc::new(WiringCounters::default());
+        {
+            let mut s = SessionStore::open(&resume_path).unwrap();
+            s.append_turn(Turn::new("old-u", TurnRole::User, "old ".repeat(24_000)))
+                .unwrap();
+            s.append_turn(Turn::with_parent(
+                "old-a",
+                "old-u",
+                TurnRole::Assistant,
+                "ack ".repeat(24_000),
+            ))
+            .unwrap();
+            let slot_a = VisionFrameSlot::new();
+            slot_a.set_tail_state(serde_json::Map::new());
+            let frame_a = vision_test_frame(
+                10,
+                &[0xFF, 0xD8, 0x0A],
+                Some(bounds.clone()),
+                Some(bounds.clone()),
+                1600,
+                900,
+            );
+            slot_a.note_initial_frame(frame_a.clone());
+            let mut cfg_a = ZenpiBridgeConfig::new(dir.path());
+            cfg_a.auto_compact_tokens = Some(1_000_000);
+            cfg_a.vision_slot = Some(slot_a.clone());
+            let metered_a = MeteredVisionBackend::new(
+                Box::new(WiringBackend {
+                    counters: Arc::clone(&resume_counters),
+                }),
+                vision_route.clone(),
+                None,
+                Some(slot_a),
+                Some(frame_a),
+                Arc::new(AtomicBool::new(false)),
+            );
+            let mut agent_a = Agent::new(s, Box::new(metered_a));
+            agent_a.set_context_budget(ContextBudget {
+                max_tokens: 1_000_000,
+                reserved_output_tokens: 16_384,
+            });
+            install_on_idle_agent(&mut agent_a, &cfg_a, runtime.handle().clone(), None, None)
+                .unwrap();
+            agent_a.process(TurnInputRequest::new("first")).unwrap();
+        }
+        {
+            let slot_b = VisionFrameSlot::new();
+            slot_b.set_tail_state(serde_json::Map::new());
+            let frame_b = vision_test_frame(
+                11,
+                &[0xFF, 0xD8, 0x0B],
+                Some(bounds.clone()),
+                Some(bounds),
+                1600,
+                900,
+            );
+            slot_b.note_initial_frame(frame_b.clone());
+            let mut cfg_b = ZenpiBridgeConfig::new(dir.path());
+            cfg_b.auto_compact_tokens = Some(base + 500);
+            cfg_b.vision_slot = Some(slot_b.clone());
+            let metered_b = MeteredVisionBackend::new(
+                Box::new(WiringBackend {
+                    counters: Arc::clone(&resume_counters),
+                }),
+                vision_route,
+                None,
+                Some(slot_b),
+                Some(frame_b),
+                Arc::new(AtomicBool::new(false)),
+            );
+            let mut agent_b = Agent::new(
+                SessionStore::open_existing(&resume_path).unwrap(),
+                Box::new(metered_b),
+            );
+            agent_b.set_context_budget(ContextBudget {
+                max_tokens: 1_000_000,
+                reserved_output_tokens: 16_384,
+            });
+            install_on_idle_agent(&mut agent_b, &cfg_b, runtime.handle().clone(), None, None)
+                .unwrap();
+            let resumed = agent_b.process(TurnInputRequest::new("next")).unwrap();
+            assert_eq!(resumed.assistant.unwrap().content, "ok");
+            assert_eq!(
+                resume_counters.summary.load(Ordering::SeqCst),
+                0,
+                "D12: resumed session with same-size initial frame must deduct previous 1024 image tokens and stay under threshold"
+            );
+        }
+    }
+}

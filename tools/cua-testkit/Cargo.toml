@@ -1,0 +1,42 @@
+[package]
+name = "cua-testkit"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "Independent Win32 receiver fixtures and E2E contract helpers for Kiki Dive"
+
+[dependencies]
+# Core protocol types and accessibility facade.
+cua-contract = { path = "../../crates/cua-contract" }
+cua-a11y = { path = "../../crates/cua-a11y" }
+# Core crate under test with minimal desktop feature set (no model/audio/recording/TUI/i18n dependencies).
+deskdive = { path = "../..", default-features = false }
+# Typed CLI parsing.
+clap = { version = "4", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+tokio-util = "0.7"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-core = "0.101"
+
+[lints]
+workspace = true

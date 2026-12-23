@@ -1,0 +1,989 @@
+//! Shared resident daemon launcher used by both `rust-cua daemon run` and the
+//! daemon the desktop app (`kiki-dive`) runs in its own process.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use deskdive::{
+    audio,
+    config::{AppConfig, CredentialsStore, EnvFileStore, default_config_dir},
+    control::{self, ControlHandle, ControlRuntime, DesktopClaim, ExecutionMode},
+    daemon::{DaemonServer, watch::Watcher},
+    desktop,
+    models::{BrainPlan, Catalog, DecisionPlan, ModelBundle, ModelError, RoutePlan, SessionMeter},
+    overlay::{self, HudOptions, Overlay},
+    recording,
+    telemetry::JsonlLedger,
+};
+
+use crate::error::Error;
+
+pub fn sanitized_id(value: &str) -> String {
+    let mut out: String = value
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "-_.:".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if out.is_empty() || !out.as_bytes()[0].is_ascii_alphanumeric() {
+        out.insert(0, 'x');
+    }
+    out.truncate(96);
+    out
+}
+
+pub fn fs_ensure_private_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+pub fn desktop_claim_for(app: &AppConfig, config_dir: &Path) -> Result<Option<DesktopClaim>, Error> {
+    if app.control.execution_mode >= ExecutionMode::DryRun {
+        return Ok(None);
+    }
+    let legacy_runtime = config_dir.join("run");
+    Ok(Some(DesktopClaim::try_acquire_domain_with_legacy(
+        &deskdive::control::InputDomain::local_desktop(),
+        Some(legacy_runtime.as_path()),
+    )?))
+}
+
+/// Configure resident host roles: optional cloud routes that lack credentials
+/// fall back to built-in/disabled roles so the local daemon always boots cleanly.
+pub fn configure_host_roles(
+    app: &mut AppConfig,
+    store: &dyn CredentialsStore,
+    mcp: bool,
+) -> Result<(), ModelError> {
+    if mcp {
+        app.routing.speech = "disabled".into();
+        app.routing.brain = "disabled".into();
+    }
+    let mut routing = app.routing.clone();
+    for (role, route, fallback) in [
+        ("brain", &mut routing.brain, "disabled"),
+        ("speech", &mut routing.speech, "disabled"),
+        ("decide", &mut routing.decide, "local"),
+        ("motor", &mut routing.motor, "direct"),
+        ("verify", &mut routing.verify, "os"),
+    ] {
+        let Some(provider) = app.active_provider(role, route)? else {
+            continue;
+        };
+        match store.resolve(&provider) {
+            Ok(_) => continue,
+            Err(ModelError::MissingEnv { .. }) => {
+                tracing::warn!(
+                    role,
+                    fallback,
+                    "Missing credential, using built-in route for this session"
+                );
+                *route = fallback.into();
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    app.routing = routing;
+    let is_builtin_kind = |route: &deskdive::config::RoleRoute, expected: &str| {
+        let name = route.provider();
+        name == expected
+            || app
+                .providers
+                .get(name)
+                .is_some_and(|p| p.kind == expected && p.protocol.is_none())
+    };
+    if is_builtin_kind(&app.routing.brain, "disabled")
+        && is_builtin_kind(&app.routing.speech, "passthrough")
+    {
+        app.routing.speech = "disabled".into();
+    }
+    Ok(())
+}
+
+fn bind_runtime(
+    app: &AppConfig,
+    store: &dyn CredentialsStore,
+    ledger: Arc<JsonlLedger>,
+    #[cfg(feature = "voice-hub")] voice_runtime: Option<&Arc<deskdive::models::voice::VoiceRuntime>>,
+) -> Result<(ModelBundle, ControlRuntime, DecisionPlan), ModelError> {
+    let plan = RoutePlan::resolve(app, &Catalog::builtin())?;
+    let meter = SessionMeter::new(app.control.max_session_micro_usd);
+    let usage_ledger: Arc<JsonlLedger> = Arc::clone(&ledger);
+    let usage_sink: Arc<dyn deskdive::telemetry::TelemetrySink> = usage_ledger;
+    meter.set_usage_sink(deskdive::telemetry::usage::auxiliary_usage_sink(usage_sink));
+    let mut models = plan.bind(app, store, Some(meter.clone()))?;
+    #[cfg(feature = "voice-hub")]
+    if matches!(plan.speech, deskdive::models::SpeechPlan::VoiceHub)
+        && let Some(rt) = voice_runtime
+    {
+        models.speech = rt.speech_adapter(cua_contract::voice_hub::VoiceScope::All);
+    }
+    models.speech =
+        deskdive::models::speech::with_eot(models.speech, app.control.speech_eot.as_ref())?;
+    let (provider, model, tariff) = match &plan.brain {
+        BrainPlan::Remote(route) => (
+            route.engine.as_str(),
+            route.model.as_deref().unwrap_or("unknown"),
+            route.tariff,
+        ),
+        BrainPlan::Disabled => ("disabled", "unknown", None),
+    };
+    let runtime = ControlRuntime {
+        pricing: Some(Arc::new(move |usage| {
+            tariff.map(|rate| rate.quote_micro_usd(&usage))
+        })),
+        session_meter: Some(meter),
+        telemetry: Some((ledger, sanitized_id(provider), sanitized_id(model))),
+        ..Default::default()
+    };
+    Ok((models, runtime, plan.decide))
+}
+
+/// Construct the production [`Overlay`] backend for the resident daemon.
+///
+/// - `overlay_override`: test/explicit override wins.
+/// - `headless == true`: `NoopOverlay` (no GUI windows).
+/// - `embedded == true && !headless`: mounts the unified `deskdive::overlay::NativeOverlay`
+///   in `feedback_only = true` mode (single click-through `WDA_EXCLUDEFROMCAPTURE` canvas
+///   HWND backed by `HudOverlayEngine`, no pill or panel beside the app's own capsule).
+/// - `!embedded && !headless`: mounts the unified `deskdive::overlay::NativeOverlay` with
+///   both the standalone pill/panel and `HudOverlayEngine` sharing one worker thread and
+///   one canvas HWND (no duplicate HUD window or double rendering).
+///
+/// If native overlay construction fails on a headless or constrained desktop session,
+/// logs a warning and degrades honestly to [`overlay::NoopOverlay`] instead of aborting
+/// resident daemon startup (H03).
+pub fn build_daemon_overlay(
+    app: &AppConfig,
+    hud: HudOptions,
+    config_path: Option<PathBuf>,
+    headless: bool,
+    embedded: bool,
+    overlay_override: Option<Arc<dyn Overlay>>,
+) -> Result<Arc<dyn Overlay>, Error> {
+    build_daemon_overlay_with_hub(
+        app,
+        hud,
+        config_path,
+        headless,
+        embedded,
+        overlay_override,
+        None,
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DaemonOverlayMode {
+    HeadlessNoop,
+    EmbeddedFeedbackOnly,
+    StandaloneUnified,
+}
+
+fn select_daemon_overlay_mode(headless: bool, embedded: bool) -> DaemonOverlayMode {
+    if headless {
+        DaemonOverlayMode::HeadlessNoop
+    } else if embedded {
+        DaemonOverlayMode::EmbeddedFeedbackOnly
+    } else {
+        DaemonOverlayMode::StandaloneUnified
+    }
+}
+
+/// Same as [`build_daemon_overlay`], additionally binding the shared resident
+/// [`deskdive::delivery::RuntimeEventHub`] so HUD events publish even without
+/// microphone, TTS, or delivery SQLite storage.
+pub fn build_daemon_overlay_with_hub(
+    app: &AppConfig,
+    hud: HudOptions,
+    _config_path: Option<PathBuf>,
+    headless: bool,
+    embedded: bool,
+    overlay_override: Option<Arc<dyn Overlay>>,
+    event_hub: Option<deskdive::delivery::RuntimeEventHub>,
+) -> Result<Arc<dyn Overlay>, Error> {
+    Ok(open_daemon_overlay(app, hud, headless, embedded, overlay_override, event_hub).0)
+}
+
+/// The overlay and, when one was wanted, whether it came up.
+fn open_daemon_overlay(
+    app: &AppConfig,
+    mut hud: HudOptions,
+    headless: bool,
+    embedded: bool,
+    overlay_override: Option<Arc<dyn Overlay>>,
+    event_hub: Option<deskdive::delivery::RuntimeEventHub>,
+) -> (Arc<dyn Overlay>, Option<Result<(), String>>) {
+    if let Some(overlay) = overlay_override {
+        return (overlay, Some(Ok(())));
+    }
+    let mode = select_daemon_overlay_mode(headless, embedded);
+    if mode == DaemonOverlayMode::HeadlessNoop {
+        return (Arc::new(overlay::NoopOverlay::new()), None);
+    }
+    hud.feedback_only = mode == DaemonOverlayMode::EmbeddedFeedbackOnly;
+    hud.initial_feedback = Some(app.ui.feedback.clone());
+    let (overlay, outcome) =
+        overlay_or_reason(overlay::platform_overlay_with_options_and_hub(hud, event_hub));
+    (overlay, Some(outcome))
+}
+
+/// The overlay, or a stand-in that draws nothing together with why.
+fn overlay_or_reason(
+    opened: Result<Arc<dyn Overlay>, overlay::OverlayError>,
+) -> (Arc<dyn Overlay>, Result<(), String>) {
+    match opened {
+        Ok(native) => (native, Ok(())),
+        Err(error) => {
+            tracing::warn!(%error, "On-screen feedback is unavailable; the service continues without it");
+            (
+                Arc::new(overlay::NoopOverlay::new()),
+                Err(crate::redact::redact_text(&error.to_string())),
+            )
+        }
+    }
+}
+
+const BROWSER_LOOKUP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn mount_browser(server: DaemonServer, ego: cua_browser::EgoRunner) -> DaemonServer {
+    tracing::info!(cli = %ego.cli_path().display(), "Mounted Ego browser runtime on Form B daemon");
+    server.with_browser(Arc::new(control::EgoBrowserAdapter::new(ego)))
+}
+
+/// Mount the browser executor once the user has installed it.
+async fn mount_browser_when_found(
+    server: DaemonServer,
+    lookup_interval: std::time::Duration,
+    find: impl Fn() -> Option<cua_browser::EgoRunner> + Clone + Send + 'static,
+) {
+    let cancel = server.cancellation_token();
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(lookup_interval) => {}
+        }
+        if let Ok(Some(ego)) = tokio::task::spawn_blocking(find.clone()).await {
+            mount_browser(server, ego);
+            return;
+        }
+    }
+}
+
+/// Start the single writable desktop owner that hosts the E1 + delivery IPC service.
+///
+/// Shared by both `rust-cua daemon run` and the desktop app's in-process daemon. When
+/// `embedded` is true, native tray creation is skipped because the app has its own tray icon.
+pub async fn launch_resident_daemon(
+    app: AppConfig,
+    hud: HudOptions,
+    config_dir: Option<PathBuf>,
+    config_path: PathBuf,
+    headless: bool,
+    embedded: bool,
+) -> Result<DaemonServer, Error> {
+    launch_resident_daemon_with_backends(
+        app,
+        hud,
+        config_dir,
+        config_path,
+        headless,
+        embedded,
+        Backends::default(),
+    )
+    .await
+}
+
+/// What stands in for this machine's own devices, so that tests can run the real
+/// wiring without a sound, a window or a hand on somebody's mouse.
+#[derive(Default)]
+pub struct Backends {
+    pub audio: Option<Arc<dyn audio::AudioBackend>>,
+    pub overlay: Option<Arc<dyn Overlay>>,
+    /// The machine's own desktop needs a lit display and belongs to one process at a
+    /// time. With another one it is neither opened nor claimed.
+    pub desktop: Option<Arc<dyn desktop::DesktopBackend>>,
+}
+
+/// [`launch_resident_daemon`] with some of the devices replaced.
+pub async fn launch_resident_daemon_with_backends(
+    app: AppConfig,
+    hud: HudOptions,
+    config_dir: Option<PathBuf>,
+    config_path: PathBuf,
+    headless: bool,
+    embedded: bool,
+    backends: Backends,
+) -> Result<DaemonServer, Error> {
+    let Backends {
+        audio: audio_override,
+        overlay: overlay_override,
+        desktop: desktop_override,
+    } = backends;
+    let boot_start = std::time::Instant::now();
+    let root = match config_dir {
+        Some(dir) => dir,
+        None => default_config_dir().ok_or("Home directory unavailable")?,
+    };
+    let initial_power_on = !embedded;
+    let (power_tx, _power_rx) = tokio::sync::watch::channel(initial_power_on);
+    let (watcher_tx, watcher_rx) = tokio::sync::watch::channel(initial_power_on);
+    let has_audio_override = audio_override.is_some();
+    let hud_for_init = hud.clone();
+    let root_for_init = root.clone();
+    // Create the single resident `RuntimeEventHub` up front before overlay,
+    // controller, and delivery assembly so native HUD feedback works even when
+    // microphone, TTS, or delivery SQLite are unavailable.
+    let event_hub = deskdive::delivery::RuntimeEventHub::default();
+    let event_hub_for_init = event_hub.clone();
+    let (
+        app,
+        claim,
+        desktop,
+        ledger,
+        overlay_backend,
+        hud_outcome,
+        models,
+        mut runtime,
+        decision,
+        effective_delivery,
+        effective_audio_input,
+        audio_tap,
+        duplex_gate,
+        audio_device,
+        delivery_store_res,
+        tts_pair,
+        ego_runner,
+        voice_runtime,
+    ) = tokio::task::spawn_blocking(move || -> Result<_, Error> {
+        let _ = fs_ensure_private_dir(&root_for_init);
+        let t_claim = std::time::Instant::now();
+        let claim = match desktop_override {
+            Some(_) => None,
+            None => desktop_claim_for(&app, &root_for_init)?,
+        };
+        let claim_ms = t_claim.elapsed().as_millis();
+
+        let t_env = std::time::Instant::now();
+        let store = EnvFileStore::for_config_dir(&root_for_init);
+        let env_snapshot = store.load_snapshot()?;
+        let mut app = app;
+        configure_host_roles(&mut app, &env_snapshot, false)?;
+        let env_and_roles_ms = t_env.elapsed().as_millis();
+
+        #[cfg(target_os = "linux")]
+        if let Some(gap_ms) = app.control.x11_repeat_key_gap_ms {
+            deskdive::desktop::X11Desktop::set_repeat_key_gap_ms(gap_ms);
+        }
+        let desktop = match desktop_override {
+            Some(desktop) => desktop,
+            None => desktop::platform_desktop()?,
+        };
+        let ledger = Arc::new(JsonlLedger::new(root_for_init.join("telemetry"))?);
+        let (overlay_backend, hud_outcome) = open_daemon_overlay(
+            &app,
+            hud_for_init,
+            headless,
+            embedded,
+            overlay_override,
+            Some(event_hub_for_init),
+        );
+        #[cfg(feature = "voice-hub")]
+        let voice_runtime = {
+            let host_kind = if embedded {
+                cua_contract::voice_hub::VoiceHostKind::Embedded
+            } else {
+                cua_contract::voice_hub::VoiceHostKind::External
+            };
+            let runtime = deskdive::models::voice::VoiceRuntime::new_with_power(
+                root_for_init.clone(),
+                &app.voice,
+                host_kind,
+                initial_power_on,
+            );
+            runtime.set_wake_required(app.control.wake_enabled);
+            runtime
+        };
+        #[cfg(not(feature = "voice-hub"))]
+        let voice_runtime = ();
+        let t_bind = std::time::Instant::now();
+        #[cfg(feature = "voice-hub")]
+        let (models, runtime, decision) =
+            bind_runtime(&app, &env_snapshot, Arc::clone(&ledger), Some(&voice_runtime))?;
+        #[cfg(not(feature = "voice-hub"))]
+        let (models, runtime, decision) = bind_runtime(&app, &env_snapshot, Arc::clone(&ledger))?;
+        let bind_ms = t_bind.elapsed().as_millis();
+
+        let mut effective_delivery = app
+            .resolve_delivery(None, None, false)
+            .map(|r| r.effective)
+            .unwrap_or_default();
+        let effective_audio_input = app
+            .resolve_audio_input(None, None, false)
+            .map(|r| r.effective)
+            .unwrap_or_default();
+        let audio_tap = audio::AudioTap::new();
+        // Single shared duplex gate wired into ControlRuntime, UserMessageDeliveryService,
+        // and in-process SkyDive uplinks.
+        let duplex_gate = audio::AudioDuplexGate::new();
+        duplex_gate.apply_config(&effective_audio_input, false);
+        if initial_power_on {
+            #[cfg(feature = "voice-hub")]
+            duplex_gate.set_mic_route_speech_text(
+                voice_runtime.is_speech_text_routed(cua_contract::voice_hub::VoiceScope::All),
+            );
+            duplex_gate.set_authorizations(
+                true,
+                effective_audio_input.mic_mode != cua_contract::MicMode::Off
+                    || models.capabilities.speech_input,
+                effective_audio_input.system_audio,
+            );
+        } else {
+            duplex_gate.set_authorizations(false, false, false);
+        }
+        let needs_audio_device = models.capabilities.speech_input
+            || models.capabilities.brain_audio_output
+            || effective_delivery.tts.backend != cua_contract::TtsBackendKind::Disabled
+            || effective_audio_input.mic_mode != cua_contract::MicMode::Off;
+        let t_audio = std::time::Instant::now();
+        let audio_device = if let Some(device) = audio_override {
+            Some(device)
+        } else if needs_audio_device {
+            match audio::platform_audio_with_tap(Some(Arc::clone(&audio_tap))) {
+                Ok(device) => {
+                    let explicit_out = effective_delivery.tts.output_device.trim();
+                    if !explicit_out.is_empty() && explicit_out != "default" {
+                        if let Err(err) = device.set_output_device(Some(explicit_out.to_owned())) {
+                            tracing::warn!(
+                                output_device = explicit_out,
+                                "Configured TTS output device unavailable; degrading delivery to text_only: {err}"
+                            );
+                            effective_delivery.mode = cua_contract::DeliveryMode::TextOnly;
+                            effective_delivery.mode_downgrade_reason =
+                                Some("output_device_unavailable".to_owned());
+                        }
+                    }
+                    let explicit_in = effective_audio_input.mic_device.trim();
+                    if !explicit_in.is_empty() && explicit_in != "default" {
+                        if let Err(err) = device.set_input_device(Some(explicit_in.to_owned())) {
+                            tracing::warn!(
+                                input_device = explicit_in,
+                                "Configured input audio device unavailable; capture stays locked until reselected: {err}"
+                            );
+                        }
+                    }
+                    Some(device)
+                }
+                Err(error) => {
+                    tracing::warn!("Daemon audio unavailable: {error}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let audio_ms = t_audio.elapsed().as_millis();
+
+        let t_delivery = std::time::Instant::now();
+        let delivery_run_dir = root_for_init.join("run");
+        let _ = fs_ensure_private_dir(&delivery_run_dir);
+        let delivery_db_path = delivery_run_dir.join("delivery.sqlite3");
+        let delivery_store_res = deskdive::delivery::DeliveryStore::open(&delivery_db_path);
+        let tts_pair = if delivery_store_res.is_ok() {
+            #[cfg(feature = "voice-hub")]
+            let pair = deskdive::models::tts::build_tts_backend_with_voice_runtime(
+                &app,
+                &store,
+                &effective_delivery,
+                Some(&voice_runtime),
+                cua_contract::voice_hub::VoiceScope::All,
+            );
+            #[cfg(not(feature = "voice-hub"))]
+            let pair = deskdive::models::tts::build_tts_backend(&app, &store, &effective_delivery);
+            Some(pair)
+        } else {
+            None
+        };
+        let delivery_open_ms = t_delivery.elapsed().as_millis();
+        let ego_runner = cua_browser::EgoRunner::discover();
+        tracing::info!(
+            claim_ms,
+            env_and_roles_ms,
+            bind_ms,
+            audio_ms,
+            delivery_open_ms,
+            "resident_daemon_blocking_init_done"
+        );
+        Ok((
+            app,
+            claim,
+            desktop,
+            ledger,
+            overlay_backend,
+            hud_outcome,
+            models,
+            runtime,
+            decision,
+            effective_delivery,
+            effective_audio_input,
+            audio_tap,
+            duplex_gate,
+            audio_device,
+            delivery_store_res,
+            tts_pair,
+            ego_runner,
+            voice_runtime,
+        ))
+    })
+    .await
+    .map_err(|err| format!("resident daemon init task panicked: {err}"))??;
+
+    let recording_controller = recording::RecordingController::new(
+        app.recording.clone(),
+        app.control.monitor_id.clone(),
+        Some(Arc::clone(&audio_tap)),
+    );
+    let delivery_meter = runtime.session_meter.clone();
+    let delivery_budget = runtime
+        .session_meter
+        .as_ref()
+        .map(|meter| meter.budget_guard());
+    let build_watcher = {
+        let meter = runtime.session_meter.clone();
+        let decider = Arc::clone(&models.decider);
+        let desktop = Arc::clone(&desktop);
+        let overlay = Arc::clone(&overlay_backend);
+        move |app: &AppConfig| -> Result<Option<Watcher>, String> {
+            let Some(meter) = meter.clone().filter(|_| app.watch.enabled) else {
+                return Ok(None);
+            };
+            Ok(Some(
+                Watcher::new(
+                    app,
+                    decision.clone(),
+                    meter,
+                    Arc::clone(&decider),
+                    Arc::clone(&desktop),
+                    Arc::clone(&overlay),
+                )
+                .with_power_gate(watcher_rx.clone()),
+            ))
+        }
+    };
+    let watcher = build_watcher(&app)?;
+    runtime.duplex_gate = Some(Arc::clone(&duplex_gate));
+    runtime.event_hub = Some(event_hub.clone());
+    #[cfg(feature = "voice-hub")]
+    {
+        runtime.voice_runtime = Some(Arc::clone(&voice_runtime));
+    }
+    let mut control_config = control::ControlConfig::from(&app);
+    control_config.start_powered_on = initial_power_on;
+    let control_handle = ControlHandle::start_with_runtime(
+        control_config,
+        Arc::clone(&desktop),
+        Arc::clone(&overlay_backend),
+        audio_device.clone(),
+        models.clone(),
+        runtime,
+    )
+    .await?;
+    let mut server = DaemonServer::new_with_options(
+        control_handle,
+        overlay_backend,
+        config_path,
+        &app,
+        ledger,
+        Some(&hud),
+        (!headless && !embedded).then(deskdive::tray::platform_tray),
+        claim,
+        Some(desktop),
+    )?
+    .with_power_channel(power_tx)
+    .with_watcher_power_channel(watcher_tx);
+    server = server.with_recording(recording_controller);
+    #[cfg(not(feature = "voice-hub"))]
+    let _ = voice_runtime;
+    #[cfg(feature = "voice-hub")]
+    {
+        let idle_rt = Arc::clone(&voice_runtime);
+        let idle_cancel = server.cancellation_token();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = idle_cancel.cancelled() => {
+                        idle_rt.set_power_state(false, u64::MAX);
+                        break;
+                    }
+                    _ = interval.tick() => {
+                        let _ = idle_rt.sweep_idle_unloads(std::time::Instant::now());
+                    }
+                }
+            }
+        });
+        server = server.with_voice_runtime(voice_runtime);
+    }
+    if let Some(watcher) = watcher {
+        server = server.with_watcher(watcher);
+    }
+    server = server.with_watcher_factory(build_watcher);
+    if let Some(outcome) = hud_outcome {
+        server = server.with_hud_outcome(outcome);
+    }
+    if let Some(audio_device) = audio_device.clone() {
+        server = server.with_voice_device(audio_device);
+    }
+    match (delivery_store_res, tts_pair) {
+        (Ok(delivery_store), Some((synthesizer, tts_req))) => {
+            let delivery = deskdive::delivery::UserMessageDeliveryService::new(
+                delivery_store,
+                event_hub,
+                audio_device,
+                duplex_gate,
+                Some(synthesizer),
+                None,
+                effective_delivery,
+                tts_req,
+            );
+            if !has_audio_override {
+                let lazy_tap = Arc::clone(&audio_tap);
+                delivery.set_audio_factory(Arc::new(move || {
+                    audio::platform_audio_with_tap(Some(Arc::clone(&lazy_tap)))
+                        .map_err(|err| err.to_string())
+                }));
+            }
+            if delivery_meter.is_some() {
+                delivery.bind_session_meter(delivery_meter);
+            } else {
+                delivery.bind_session_budget(delivery_budget);
+            }
+            delivery.set_duplex_timings(
+                effective_audio_input.duplex.gate_timeout_ms,
+                effective_audio_input.duplex.echo_tail_ms,
+            );
+            if let Err(err) = delivery.recover_after_restart().await {
+                tracing::warn!("Delivery restart recovery warning: {err}");
+            }
+            let tick_service = Arc::clone(&delivery);
+            let tick_cancel = server.cancellation_token();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_millis(25));
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = tick_cancel.cancelled() => break,
+                        _ = interval.tick() => {
+                            tick_service.tick().await;
+                        }
+                    }
+                }
+            });
+            server = server.with_delivery(delivery);
+        }
+        (Err(error), _) => {
+            tracing::warn!("Form B delivery store unavailable: {error}");
+        }
+        (Ok(_), None) => {}
+    }
+    if let Some(ego) = ego_runner {
+        server = mount_browser(server, ego);
+    } else {
+        tracing::info!("ego-browser CLI not found; ego_v1 stays off until it is installed");
+        tokio::spawn(mount_browser_when_found(
+            server.clone(),
+            BROWSER_LOOKUP_INTERVAL,
+            cua_browser::EgoRunner::discover,
+        ));
+    }
+    tracing::info!(
+        elapsed_ms = boot_start.elapsed().as_millis(),
+        embedded,
+        "resident_daemon_launch_ready"
+    );
+    Ok(server)
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    fn an_overlay_that_cannot_open_leaves_a_reason() {
+        let (overlay, outcome) = overlay_or_reason(Err(overlay::OverlayError::Unavailable(
+            "no display".into(),
+        )));
+        assert!(!overlay.is_visible_surface());
+        assert!(outcome.unwrap_err().contains("no display"));
+
+        let (_, wanted) = open_daemon_overlay(
+            &AppConfig::default(),
+            HudOptions::default(),
+            true,
+            false,
+            None,
+            None,
+        );
+        assert_eq!(wanted, None, "headless never asked for on-screen feedback");
+    }
+
+    async fn idle_server(dir: &Path) -> DaemonServer {
+        let app = AppConfig::default();
+        let models =
+            deskdive::models::routing::build_models_for_app(&app, &EnvFileStore::new(dir)).unwrap();
+        let desktop: Arc<dyn desktop::DesktopBackend> =
+            Arc::new(desktop::FakeDesktop::with_monitors(vec![desktop::MonitorInfo {
+                id: "primary".into(),
+                bounds: desktop::Rect { x: 0, y: 0, width: 64, height: 64 },
+                scale_factor: 1.0,
+                primary: true,
+                work_area: None,
+            }])
+            .unwrap());
+        let overlay: Arc<dyn Overlay> = Arc::new(overlay::NoopOverlay::new());
+        let control = ControlHandle::start_with_runtime(
+            control::ControlConfig::from(&app),
+            Arc::clone(&desktop),
+            Arc::clone(&overlay),
+            None,
+            models,
+            ControlRuntime::default(),
+        )
+        .await
+        .unwrap();
+        DaemonServer::new_with_options(
+            control,
+            overlay,
+            dir.join("deskdive.toml"),
+            &app,
+            Arc::new(JsonlLedger::new(dir.to_path_buf()).unwrap()),
+            None,
+            None,
+            None,
+            Some(desktop),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_browser_installed_later_is_mounted_without_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = idle_server(dir.path()).await;
+        assert!(!server.capabilities().ego_v1);
+        let lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let find = {
+            let lookups = Arc::clone(&lookups);
+            move || {
+                (lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0)
+                    .then(|| cua_browser::EgoRunner::new("ego-browser".into()))
+            }
+        };
+        mount_browser_when_found(server.clone(), std::time::Duration::from_millis(1), find).await;
+        assert!(server.capabilities().ego_v1);
+        assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 2);
+        server.cancellation_token().cancel();
+    }
+
+    #[tokio::test]
+    async fn the_service_tells_clients_why_nothing_is_drawn() {
+        use deskdive::daemon::{IpcRequest, IpcResponse};
+        let dir = tempfile::tempdir().unwrap();
+        let server = idle_server(dir.path())
+            .await
+            .with_hud_outcome(Err("no display".into()));
+        assert_eq!(
+            server.request(IpcRequest::GetHudStatus).await,
+            IpcResponse::HudStatus {
+                available: false,
+                reason: Some("no display".into()),
+            }
+        );
+        server.cancellation_token().cancel();
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::*;
+    use cua_contract::{
+        CursorSemantic, MouseButton, NormPoint, OverlaySessionState, PointerButtonPhase,
+        RuntimeEvent, RuntimeEventPayload,
+    };
+    use deskdive::overlay::CaptureStrategy;
+
+    #[test]
+    fn daemon_overlay_mode_selects_unified_feedback_only_and_headless_stays_noop() {
+        assert_eq!(
+            select_daemon_overlay_mode(true, true),
+            DaemonOverlayMode::HeadlessNoop
+        );
+        assert_eq!(
+            select_daemon_overlay_mode(true, false),
+            DaemonOverlayMode::HeadlessNoop
+        );
+        assert_eq!(
+            select_daemon_overlay_mode(false, true),
+            DaemonOverlayMode::EmbeddedFeedbackOnly
+        );
+        assert_eq!(
+            select_daemon_overlay_mode(false, false),
+            DaemonOverlayMode::StandaloneUnified
+        );
+
+        // Headless mode creates zero Win32 windows and returns NoopOverlay.
+        let app = AppConfig::default();
+        let hub = deskdive::delivery::RuntimeEventHub::default();
+        let headless_overlay = build_daemon_overlay_with_hub(
+            &app,
+            HudOptions::default(),
+            None,
+            true,
+            true,
+            None,
+            Some(hub),
+        )
+        .expect("headless overlay");
+        assert!(headless_overlay.hud_diagnostics().is_none());
+
+        // Explicit overlay_override always short-circuits without spawning Win32 windows.
+        let custom: Arc<dyn Overlay> = Arc::new(overlay::NoopOverlay::new());
+        let overridden = build_daemon_overlay_with_hub(
+            &app,
+            HudOptions::default(),
+            None,
+            false,
+            true,
+            Some(Arc::clone(&custom)),
+            None,
+        )
+        .expect("override overlay");
+        assert!(overridden.hud_diagnostics().is_none());
+    }
+
+    #[test]
+    #[ignore = "live desktop gui e2e"]
+    fn embedded_daemon_mounts_live_native_hud_not_noop_while_headless_stays_noop() {
+        let app = AppConfig::default();
+
+        // Headless mode MUST stay NoopOverlay (negative control).
+        let headless_overlay = build_daemon_overlay(
+            &app,
+            HudOptions::default(),
+            None,
+            true,
+            true,
+            None,
+        )
+        .expect("headless overlay");
+        assert!(headless_overlay.hud_diagnostics().is_none());
+
+        // Embedded desktop daemon (embedded=true, headless=false) MUST mount unified NativeOverlay!
+        let embedded_overlay = build_daemon_overlay(
+            &app,
+            HudOptions::default(),
+            None,
+            false,
+            true,
+            None,
+        )
+        .expect("embedded native HUD overlay");
+        let diag = embedded_overlay
+            .hud_diagnostics()
+            .expect("embedded NativeOverlay must expose capture diagnostics");
+        assert_eq!(
+            diag.1,
+            CaptureStrategy::Native,
+            "embedded NativeOverlay must verify WDA_EXCLUDEFROMCAPTURE readback"
+        );
+        assert!(
+            embedded_overlay.hud_window_bounds().is_none(),
+            "feedback_only embedded overlay must not allocate a pill/panel window"
+        );
+
+        // Symmetric positive: push real BYOK pointer/click/key events straight into the mounted overlay.
+        embedded_overlay.runtime_event(RuntimeEvent {
+            seq: 1,
+            ts_ms: 100,
+            session_id: "embedded-test".into(),
+            monitor_id: None,
+            payload: RuntimeEventPayload::SessionState {
+                state: OverlaySessionState::Working,
+                reason: None,
+            },
+        });
+        embedded_overlay.runtime_event(RuntimeEvent {
+            seq: 2,
+            ts_ms: 110,
+            session_id: "embedded-test".into(),
+            monitor_id: None,
+            payload: RuntimeEventPayload::PointerMove {
+                point: NormPoint { x: 0.45, y: 0.48 },
+                vx: 300.0,
+                vy: 120.0,
+                semantic: CursorSemantic::Pointer,
+            },
+        });
+        embedded_overlay.runtime_event(RuntimeEvent {
+            seq: 3,
+            ts_ms: 120,
+            session_id: "embedded-test".into(),
+            monitor_id: None,
+            payload: RuntimeEventPayload::PointerButton {
+                point: NormPoint { x: 0.45, y: 0.48 },
+                button: MouseButton::Left,
+                phase: PointerButtonPhase::Click,
+                count: 1,
+            },
+        });
+        embedded_overlay.runtime_event(RuntimeEvent {
+            seq: 4,
+            ts_ms: 130,
+            session_id: "embedded-test".into(),
+            monitor_id: None,
+            payload: RuntimeEventPayload::Hotkey {
+                chord: vec!["Ctrl".into(), "N".into()],
+                repeat: 1,
+                anchor_norm: None,
+                hold_ms: None,
+                app_name: None,
+            },
+        });
+
+        // Deterministic teardown on drop.
+        drop(embedded_overlay);
+    }
+}
+
+#[cfg(test)]
+mod host_role_tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_key_never_starts_asking_before_each_step() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = EnvFileStore::for_config_dir(dir.path());
+        let mut app = AppConfig::from_toml_str(
+            "version = 1\n[routing]\ndecide = 'judge'\n[providers.judge]\nkind = 'openai'\nmodel = 'gpt-4o-mini'\napi_key_env = 'RUSTCUA_ABSENT_DECIDE_KEY'\n",
+        )
+        .expect("config");
+        configure_host_roles(&mut app, &store, false).expect("roles");
+        assert_eq!(app.routing.decide.provider(), "local");
+        assert_eq!(app.control.execution_mode, ExecutionMode::Standard);
+    }
+}

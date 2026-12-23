@@ -1,0 +1,46 @@
+{
+  "schemaVersion": 1,
+  "id": "community.mech-keyhud",
+  "name": "机械键帽按键气泡",
+  "version": "2.0.0",
+  "description": "官方示例插件：用机械键帽样式显示按键与文本输入，替代内置提示。",
+  "author": "Kiki Dive",
+  "tier": "style-pack",
+  "slots": ["runtime-overlay", "settings-section"],
+  "entry": {
+    "runtime-overlay": "overlay.json"
+  },
+  "subscribe": ["key.down", "key.up", "hotkey", "text"],
+  "replacesNativeFeedback": ["keystrokes", "text_input"],
+  "defaultPlacement": {
+    "anchor": "bottom-left",
+    "offsetX": 24,
+    "offsetY": 24,
+    "width": 380,
+    "height": 196
+  },
+  "settingsSchema": [
+    {
+      "key": "holdMs",
+      "type": "slider",
+      "label": "停留时长 (ms)",
+      "min": 1000,
+      "max": 6000,
+      "step": 250,
+      "default": 2500
+    },
+    {
+      "key": "animation",
+      "type": "select",
+      "label": "入退场动效",
+      "options": ["fade", "float", "zoom", "slide"],
+      "default": "float"
+    },
+    {
+      "key": "modifierContrast",
+      "type": "boolean",
+      "label": "修饰键与主键分色",
+      "default": true
+    }
+  ]
+}

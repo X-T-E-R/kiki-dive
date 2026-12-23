@@ -1,0 +1,5 @@
+[env]
+# audiopus_sys 0.2.2 bundles an Opus whose CMakeLists.txt asks for a policy
+# version CMake 4 no longer accepts. Without this the desktop, voice and
+# SkyDive builds stop in its build script.
+CMAKE_POLICY_VERSION_MINIMUM = "3.5"

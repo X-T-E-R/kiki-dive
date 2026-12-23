@@ -1,0 +1,407 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kiki Dive — Windows Desktop AI with Keyboard &amp; Mouse Takeover</title>
+  <meta name="description" content="Watch an AI work in your Windows apps, take over with Alt+T and hand the task back. See the native HUD in action, choose your model and try it in Notepad.">
+  <link rel="canonical" href="https://x-t-e-r.github.io/kiki-dive/">
+  <link rel="alternate" hreflang="en" href="https://x-t-e-r.github.io/kiki-dive/">
+  <link rel="alternate" hreflang="zh-CN" href="https://x-t-e-r.github.io/kiki-dive/zh/">
+  <link rel="alternate" hreflang="ru" href="https://x-t-e-r.github.io/kiki-dive/ru/">
+  <link rel="alternate" hreflang="x-default" href="https://x-t-e-r.github.io/kiki-dive/">
+  <link rel="describedby" href="https://x-t-e-r.github.io/kiki-dive/llms.txt" type="text/plain">
+  <link rel="stylesheet" href="assets/fonts/fonts.css">
+  <link rel="stylesheet" href="styles.css">
+
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Kiki Dive">
+  <meta property="og:title" content="Kiki Dive — Take over for a step. Hand it back.">
+  <meta property="og:description" content="A Windows desktop AI with a visible pointer, key hints and an Alt+T handoff. Bring your own model.">
+  <meta property="og:url" content="https://x-t-e-r.github.io/kiki-dive/">
+  <meta property="og:image" content="https://x-t-e-r.github.io/kiki-dive/assets/kiki-dive-social-preview.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Kiki Dive brand card: Watch it work. Take over for a step. Hand it back. Native Rust Windows desktop AI with Alt+T takeover.">
+
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Kiki Dive — Take over for a step. Hand it back.">
+  <meta name="twitter:description" content="A Windows desktop AI with a visible pointer, key hints and an Alt+T handoff. Bring your own model.">
+  <meta name="twitter:image" content="https://x-t-e-r.github.io/kiki-dive/assets/kiki-dive-social-preview.png">
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "@id": "https://x-t-e-r.github.io/kiki-dive/#app",
+        "name": "Kiki Dive",
+        "url": "https://x-t-e-r.github.io/kiki-dive/",
+        "sameAs": "https://github.com/X-T-E-R/kiki-dive",
+        "description": "A native Windows desktop AI assistant with visible input hints, configurable human takeover and bring-your-own-model chat.",
+        "applicationCategory": "DesktopEnhancementApplication",
+        "operatingSystem": "Windows x64",
+        "softwareVersion": "0.6.0",
+        "image": "https://x-t-e-r.github.io/kiki-dive/assets/kiki-dive-social-preview.png",
+        "featureList": ["Visible pointer and key hints", "Alt+T takeover and handback", "Bring-your-own-model chat"],
+        "inLanguage": "zh-CN",
+        "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
+      },
+      {
+        "@type": "FAQPage",
+        "@id": "https://x-t-e-r.github.io/kiki-dive/#faq",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "Which Windows desktop AI lets me watch and take over mid-task?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "If you need to see pointer movement, clicks and key presses in your current app and decide when to hand control back, Kiki Dive's Windows build provides a floating assistant and Alt+T takeover. Foreground actions use your real keyboard and mouse; if you only want another agent to work in the background, compare Cua Driver."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Is there a Skydive alternative with DeepSeek BYOK?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Kiki Dive's 通用对话 can connect to DeepSeek-compatible endpoints. For a model to see the screen, check the specific model's image input and tool-calling support; the 0.6.0 router treats deepseek-v4-pro as text-only. Real-time SkyDive is a separate connection; bringing a DeepSeek key does not grant access to that service."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "How are takeover, mouse-yield pause and emergency stop different?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Kiki Dive toggles manual takeover with Alt+T by default, and pressing it again hands control back. \"Pause when I move the mouse\" is off by default and has an adjustable threshold when enabled. Emergency stop with default settings is double-tap Esc or Ctrl+Alt+Shift+Backspace. Saying \"stop\" by voice only ends the current task and is not a substitute for the emergency-stop hotkey."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Does the pointer trail I see block the AI from reading the screen?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "On Windows, Kiki Dive draws pointer and key hints separately from desktop content and asks the OS to exclude the overlay from capture. Whether exclusion applies depends on the system and capture path; check the actual observation image. Demo recordings made for people can composite the hint layer separately and cannot be used to judge what the model sees."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Do Kiki Dive's voice and screen stay on my machine?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Local recognition and speech need the corresponding speech model files. With cloud chat, screenshots and text can still be sent to the selected provider; the real-time connection can also transmit screen video and microphone audio. True microphone and speaker interruption was not validated on the full package for 0.6.0, so it cannot be described as a fully offline assistant."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "What are the relationships between Kiki Dive, DeskDive, UI-TARS and Skydive?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Kiki Dive is developed on top of DeskDive and provides its own native graphical UI, floating assistant and release packages. It is not an OpenAI product. Skydive is a ChatGPT desktop feature; UI-TARS Desktop focuses on GUI models with local, remote and browser operators. For Kiki Dive downloads, use X-T-E-R/kiki-dive."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Can the desktop app use MCP to control phones and virtual machines?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "The desktop package runs kiki-dive.exe; developers separately build the kikidive CLI, which provides six desktop tools through kikidive mcp. Remote computers or VMs are connected through a provider compatible with kiki.cua.provider.v1, Android requires adb, and Ego is a browser tool. These are not remote devices included in the six desktop methods."
+            }
+          }
+        ]
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand-link" href="./" aria-label="Kiki Dive home">
+        <span class="brand-word">Kiki Dive</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#controls">Takeover &amp; stop</a>
+        <a href="#models">Models &amp; data</a>
+        <a href="#first-task">First task</a>
+        <a href="#faq">FAQ</a>
+        <a href="zh/">简体中文</a>
+        <a href="https://github.com/X-T-E-R/kiki-dive">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="eyebrow">Windows x64 · Desktop 0.6.0 pre-release source snapshot · Free and open source</span>
+      <h1>Watch it work. Take over for a step. Hand it back.</h1>
+      <p class="lead">
+        Kiki Dive works in the apps already open on your PC. Follow the pointer and key presses, press <span class="keycap">Alt+T</span> to make a change yourself, then press it again to hand control back. Bring a compatible model. No VM required.
+      </p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="https://github.com/X-T-E-R/kiki-dive#build-and-contribute">Build from source</a>
+        <a class="btn btn-secondary" href="#first-task">Try it in Notepad</a>
+        <a class="btn btn-secondary" href="openai-skydive-alternative/">Compare with OpenAI Skydive</a>
+      </div>
+      <p class="caption">0.6.0 pre-release source snapshot · Windows x64 ZIP publishes on release tag. Watch <a href="https://github.com/X-T-E-R/kiki-dive/releases">Releases</a>.</p>
+      <div class="metrics-strip">
+        <div class="metric-card">
+          <div class="metric-val">Alt+T</div>
+          <div class="metric-label">Manual takeover and handback in the same task</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-val">0.6.0</div>
+          <div class="metric-label">Pre-release source snapshot; Windows x64 desktop package about 43 MB, native Rust shell</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-val">BYOK</div>
+          <div class="metric-label">Chat with your own model; SkyDive real-time is a separate route</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-val">6 tools</div>
+          <div class="metric-label">Desktop MCP tools through the separate <code>kikidive</code> CLI</div>
+        </div>
+      </div>
+    </section>
+
+    <section id="controls" aria-labelledby="controls-heading">
+      <h2 id="controls-heading">You decide when to take over and when to hand back</h2>
+      <p class="lead">Pause is easy. The hard part is resuming: input queue, focus, older observations and the unfinished step have to line up again.</p>
+      <div class="steps-grid">
+        <article class="card">
+          <span class="step-num">01 · Watch</span>
+          <h3>See where it clicks and what it types</h3>
+          <p>The floating assistant and the on-screen pointer and key hints show what is happening in the foreground app. On Windows the app requests capture exclusion for its floating UI and input overlay, so the hints can stay out of the model's observation image depending on the capture path and OS support.</p>
+        </article>
+        <article class="card">
+          <span class="step-num">02 · Take over</span>
+          <h3>Press Alt+T, edit a step, press again</h3>
+          <p>While the assistant is on, <span class="keycap">Alt+T</span> toggles manual takeover and handback. Key and mouse actions not yet sent are held during takeover. The floating card offers the same takeover and handback controls. Optional "pause when I move the mouse" is off by default; when enabled it has an adjustable threshold, default 6 px.</p>
+        </article>
+        <article class="card">
+          <span class="step-num">03 · Stop</span>
+          <h3>Step-by-step approval or emergency stop</h3>
+          <p>Direct execution is the default; step-by-step confirmation can be enabled separately. With default settings, emergency stop is double-tap <span class="keycap">Esc</span> or <span class="keycap">Ctrl+Alt+Shift+Backspace</span>. Saying "stop" by voice ends only the current task and does not replace the emergency-stop hotkey.</p>
+        </article>
+      </div>
+      <div class="limit-note">
+        <p><strong>What is verified, and what is not yet.</strong> The Windows x64 desktop package is about 43 MB; on a clean configuration with a new directory and a system-only PATH, the control service was recorded ready in 1.7 s (another run at 0.72 s). The recorded Windows Notepad main path — click, <code>Ctrl+End</code>, type, <code>Ctrl+A</code>, about 1 s with no prompt — is one recorded scenario, not a general success rate. Mixed-DPI and 4K behaviour was validated on earlier builds and in source; elevation limits still surface as <code>uipi_elevated_window</code>. The macOS Apple Silicon build is a preview: launch and rendering were checked, interactive input was not validated, and it has no Windows input HUD. No Linux desktop build is advertised. The desktop UI uses Chinese labels.</p>
+      </div>
+    </section>
+
+    <section id="models" aria-labelledby="models-heading">
+      <h2 id="models-heading">Models and data: two separate routes</h2>
+      <p>Chat and real-time SkyDive are configured separately. A model choice is yours; screenshots and text go only to the provider you configure.</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Route</th>
+              <th class="highlight-col">What it does</th>
+              <th>What leaves your computer</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td data-label="Route"><strong>通用对话 (BYOK chat)</strong></td>
+              <td data-label="What it does" class="highlight-col">Connect OpenAI, Anthropic, Gemini, Ollama or a compatible endpoint, including DeepSeek through a compatible provider. Pick a model with tool-calling and image-input support; in <code>0.6.0</code> the router treats <code>deepseek-v4-pro</code> as text-only.</td>
+              <td data-label="What leaves your computer">Screenshots and text go to the provider you configure. Hosted models may charge for usage; the app itself is free to download.</td>
+            </tr>
+            <tr>
+              <td data-label="Route"><strong>SkyDive real-time</strong></td>
+              <td data-label="What it does" class="highlight-col">Optional WebRTC connection with its own access requirements. A chat API key does not provide Skydive access, and DeepSeek keys do not either.</td>
+              <td data-label="What leaves your computer">Can transmit screen video and microphone audio over the real-time connection.</td>
+            </tr>
+            <tr>
+              <td data-label="Route"><strong>Local speech</strong></td>
+              <td data-label="What it does" class="highlight-col">Local speech recognition and synthesis need compatible model files. They do not make cloud inference offline.</td>
+              <td data-label="What leaves your computer">Audio stays local for local speech models; cloud chat still receives screenshots and text. True microphone and speaker interruption was not validated on the final 0.6.0 package.</td>
+            </tr>
+            <tr>
+              <td data-label="Route"><strong>Your keys</strong></td>
+              <td data-label="What it does" class="highlight-col">Saved service keys can be viewed and copied from the desktop settings on your own machine.</td>
+              <td data-label="What leaves your computer">Keys are sent only to the service endpoint you configured.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="first-task" aria-labelledby="first-heading">
+      <h2 id="first-heading">Quick Start on Windows x64</h2>
+      <p>Desktop 0.6.0 is a pre-release source snapshot; the Windows x64 ZIP publishes on the release tag. Until then, build the desktop package from source as described in <a href="https://github.com/X-T-E-R/kiki-dive#build-and-contribute">Build and contribute</a>, or watch <a href="https://github.com/X-T-E-R/kiki-dive/releases">Releases</a> for the tagged ZIP. When it is published, verify the checksum, extract the whole folder and run <code>kiki-dive.exe</code>. Keep the DLLs and <code>bin/</code> folder together; do not move the EXE alone. Closing the settings window leaves Kiki Dive in the tray — quit from the tray menu.</p>
+      <div class="steps-grid">
+        <article class="card">
+          <h3>1. Preview input hints without a key</h3>
+          <p>Under <code>执行与快捷键</code>, check that the local control service is online. Then open <code>外观与提示 → 试看操作提示 → 试看</code>. Expected: pointer and key hints appear on the main screen without clicking or typing. This checks display only; it is not a finished AI task.</p>
+        </article>
+        <article class="card">
+          <h3>2. Connect a model</h3>
+          <p>In <code>通用对话 → 添加一个模型服务</code>, choose the service, model and key, test the connection, and make it primary. For DeepSeek choose <code>自定义兼容服务</code>, enter the endpoint and a vision-capable model ID, and enable <code>支持看图</code>. Confirm the floating assistant is on <code>通用对话</code>.</p>
+        </article>
+        <article class="card">
+          <h3>3. Run the first task and hand back</h3>
+          <p>Open a blank standard Notepad and send: <code>点击记事本，在末尾输入 hello world，然后按 Ctrl+A 选中它，不保存。</code> Check the selected text with its space in Notepad, not the chat. Then try <code>AI 1</code> → <span class="keycap">Alt+T</span> → type <code>ME</code> → wait → <span class="keycap">Alt+T</span> → expect <code>AI 2</code> on a new line.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="cli-mcp" aria-labelledby="cli-heading">
+      <h2 id="cli-heading">Developers: separate CLI and MCP server</h2>
+      <p>The desktop package does not contain the CLI. Build it from source (Rust ≥ 1.97; on Windows also Visual Studio C++ tools, CMake and libclang):</p>
+      <div class="install-grid">
+        <article class="card">
+          <div class="card-header">
+            <span class="card-title">Build and inspect</span>
+            <button class="copy-btn" type="button" data-copy-target="cmd-build">Copy</button>
+          </div>
+          <pre id="cmd-build">cargo build --locked --no-default-features --release -p rust-cua --bin kikidive
+.\target\release\kikidive.exe doctor --json
+.\target\release\kikidive.exe mcp --print-config</pre>
+        </article>
+        <article class="card">
+          <div class="card-header">
+            <span class="card-title">Start the stdio MCP server</span>
+            <button class="copy-btn" type="button" data-copy-target="cmd-mcp">Copy</button>
+          </div>
+          <pre id="cmd-mcp">.\target\release\kikidive.exe mcp</pre>
+        </article>
+      </div>
+      <p class="caption">Tools: <code>desktop_observe</code>, <code>desktop_act</code>, <code>overlay_annotate</code>, <code>session_status</code>, <code>session_resume</code>, <code>session_stop</code>. <code>session_resume</code> checks local state and does not release a human pause. Remote computers and VMs require a provider on <code>kiki.cua.provider.v1</code>; Android requires adb; Ego browser automation and external MCP clients need their own runtimes.</p>
+    </section>
+
+    <section aria-labelledby="compare-heading">
+      <h2 id="compare-heading">When not to choose Kiki Dive</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>If you want…</th>
+              <th class="highlight-col">Start with</th>
+              <th>The trade-off</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td data-label="If you want"><strong>A visible handoff in the Windows app you already have open</strong></td>
+              <td data-label="Start with" class="highlight-col"><strong>Kiki Dive</strong></td>
+              <td data-label="The trade-off">Native Rust shell, configurable mouse yield and an explicit Alt+T handoff. Foreground actions share your actual desktop. The UI uses Chinese labels.</td>
+            </tr>
+            <tr>
+              <td data-label="If you want"><strong>Real-time voice and screen control inside ChatGPT</strong></td>
+              <td data-label="Start with" class="highlight-col"><a href="https://developers.openai.com/codex/features/skydive">OpenAI Skydive</a></td>
+              <td data-label="The trade-off">It already supports Windows, annotations and takeover. Check account eligibility and usage.</td>
+            </tr>
+            <tr>
+              <td data-label="If you want"><strong>A terminal-first native Rust controller with MCP and a HUD</strong></td>
+              <td data-label="Start with" class="highlight-col"><a href="https://github.com/lymvista/DeskDive">DeskDive</a></td>
+              <td data-label="The trade-off">Kiki Dive builds on DeskDive. Choose the upstream project for its TUI and single-binary distribution.</td>
+            </tr>
+            <tr>
+              <td data-label="If you want"><strong>Background tools for an agent you already run</strong></td>
+              <td data-label="Start with" class="highlight-col"><a href="https://github.com/trycua/cua/tree/main/libs/cua-driver">Cua Driver</a></td>
+              <td data-label="The trade-off">Native local CLI and MCP, no VM required. Bring the agent.</td>
+            </tr>
+            <tr>
+              <td data-label="If you want"><strong>Local and remote operators built around a GUI model</strong></td>
+              <td data-label="Start with" class="highlight-col"><a href="https://github.com/bytedance/UI-TARS-desktop">UI-TARS Desktop</a></td>
+              <td data-label="The trade-off">Desktop and browser operators with a different model and setup path.</td>
+            </tr>
+            <tr>
+              <td data-label="If you want"><strong>A separate computer for unattended work</strong></td>
+              <td data-label="Start with" class="highlight-col"><a href="https://github.com/bytebot-ai/bytebot">Bytebot</a></td>
+              <td data-label="The trade-off">A self-hosted virtual desktop rather than your open Windows session.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="caption">More pages: <a href="local-first/">local vs cloud data</a> · <a href="openai-skydive-alternative-eu-uk/">availability outside the US</a> · <a href="skydive-cost-math/">subscription vs BYOK cost math</a> · <a href="https://github.com/X-T-E-R/kiki-dive/blob/main/CHANGELOG.md">changelog</a> · <a href="ru/">Русский</a>.</p>
+    </section>
+
+    <section id="faq" aria-labelledby="faq-heading">
+      <h2 id="faq-heading">FAQ</h2>
+      <div class="faq-list">
+        <article class="faq-item">
+          <h3>Which Windows desktop AI lets me watch and take over mid-task?</h3>
+          <p>If you need to see pointer movement, clicks and key presses in your current app and decide when to hand control back, Kiki Dive's Windows build provides a floating assistant and <code>Alt+T</code> takeover. Foreground actions use your real keyboard and mouse; if you only want another agent to work in the background, compare <a href="https://github.com/trycua/cua/tree/main/libs/cua-driver">Cua Driver</a>.</p>
+        </article>
+        <article class="faq-item">
+          <h3>Is there a Skydive alternative with DeepSeek BYOK?</h3>
+          <p>Kiki Dive's <code>通用对话</code> can connect to DeepSeek-compatible endpoints. For a model to see the screen, check the specific model's image input and tool-calling support; the <code>0.6.0</code> router treats <code>deepseek-v4-pro</code> as text-only. Real-time SkyDive is a separate connection; bringing a DeepSeek key does not grant access to that service.</p>
+        </article>
+        <article class="faq-item">
+          <h3>How are takeover, mouse-yield pause and emergency stop different?</h3>
+          <p>Kiki Dive toggles manual takeover with <code>Alt+T</code> by default, and pressing it again hands control back. "Pause when I move the mouse" is off by default and has an adjustable threshold when enabled. Emergency stop with default settings is double-tap <code>Esc</code> or <code>Ctrl+Alt+Shift+Backspace</code>. Saying "stop" by voice only ends the current task and is not a substitute for the emergency-stop hotkey.</p>
+        </article>
+        <article class="faq-item">
+          <h3>Does the pointer trail I see block the AI from reading the screen?</h3>
+          <p>On Windows, Kiki Dive draws pointer and key hints separately from desktop content and asks the OS to exclude the overlay from capture. Whether exclusion applies depends on the system and capture path; check the actual observation image. Demo recordings made for people can composite the hint layer separately and cannot be used to judge what the model sees.</p>
+        </article>
+        <article class="faq-item">
+          <h3>Do Kiki Dive's voice and screen stay on my machine?</h3>
+          <p>Local recognition and speech need the corresponding speech model files. With cloud chat, screenshots and text can still be sent to the selected provider; the real-time connection can also transmit screen video and microphone audio. True microphone and speaker interruption was not validated on the full package for <code>0.6.0</code>, so it cannot be described as a fully offline assistant.</p>
+        </article>
+        <article class="faq-item">
+          <h3>What are the relationships between Kiki Dive, DeskDive, UI-TARS and Skydive?</h3>
+          <p>Kiki Dive is developed on top of <a href="https://github.com/lymvista/DeskDive">DeskDive</a> and provides its own native graphical UI, floating assistant and release packages. It is not an OpenAI product. <a href="https://developers.openai.com/codex/features/skydive">Skydive</a> is a ChatGPT desktop feature; <a href="https://github.com/bytedance/UI-TARS-desktop">UI-TARS Desktop</a> focuses on GUI models with local, remote and browser operators. For Kiki Dive downloads, use <code>X-T-E-R/kiki-dive</code>.</p>
+        </article>
+        <article class="faq-item">
+          <h3>Can the desktop app use MCP to control phones and virtual machines?</h3>
+          <p>The desktop package runs <code>kiki-dive.exe</code>; developers separately build the <code>kikidive</code> CLI, which provides six desktop tools through <code>kikidive mcp</code>. Remote computers or VMs are connected through a provider compatible with <code>kiki.cua.provider.v1</code>, Android requires adb, and Ego is a browser tool. These are not remote devices included in the six desktop methods.</p>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>Kiki Dive · Desktop 0.6.0 pre-release · Free and open source</span>
+      <div class="footer-links">
+        <a href="https://github.com/X-T-E-R/kiki-dive">GitHub</a>
+        <a href="https://github.com/X-T-E-R/kiki-dive/releases">Releases</a>
+        <a href="zh/">简体中文</a>
+        <a href="llms.txt">llms.txt</a>
+        <a href="llms-full.txt">llms-full.txt</a>
+        <a href="sitemap.xml">sitemap.xml</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    document.querySelectorAll('[data-copy-target]').forEach(function (button) {
+      var defaultLabel = button.textContent;
+      function flash(label) {
+        button.textContent = label;
+        button.setAttribute('data-copied', 'true');
+        setTimeout(function () {
+          button.textContent = defaultLabel;
+          button.removeAttribute('data-copied');
+        }, 1800);
+      }
+      function selectTarget(target) {
+        var selection = window.getSelection();
+        if (!selection) return false;
+        var range = document.createRange();
+        range.selectNodeContents(target);
+        selection.removeAllRanges();
+        selection.addRange(range);
+        return true;
+      }
+      button.addEventListener('click', function () {
+        var target = document.getElementById(button.getAttribute('data-copy-target'));
+        if (!target) return;
+        var text = target.textContent.trim();
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(function () {
+            flash('Copied');
+          }, function () {
+            if (selectTarget(target)) flash('Selected — press Ctrl+C');
+          });
+          return;
+        }
+        if (selectTarget(target)) flash('Selected — press Ctrl+C');
+      });
+    });
+  </script>
+</body>
+</html>

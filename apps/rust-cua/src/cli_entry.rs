@@ -1,0 +1,2392 @@
+//! Full single binary for RustCUA.
+//!
+//! Ported from upstream DeskDive `src/main.rs`, `doctor.rs`, `headless.rs` and
+//! `interactive.rs`. Every client command reaches the single E1 service on the
+//! local IPC endpoint. Local launch and attach share one route: either attach
+//! to the resident service or start it first. No client command creates a
+//! second writable desktop owner.
+
+use std::collections::VecDeque;
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use cua_brain::catalog::CPR_SKYDIVE_KEY_ENV;
+use cua_brain::skydive::FeedbackCause;
+use deskdive::daemon::CoreLocalIpcClient;
+use deskdive::{
+    bench,
+    cli::{ExitStatusCode, ipc_output, print_result_localized},
+    config::{
+        AppConfig, EnvFileStore, HudAnchor, HudStyle, RoleRoute, SkinId,
+        default_config_dir, load_app_config_announced,
+    },
+    control::{self, SessionState},
+    daemon::{
+        DaemonIpc, DaemonServer, IpcRequest, IpcResponse, LocalIpcClient, ShutdownSignal,
+        default_ipc_endpoint,
+    },
+    desktop,
+    host::{Host, IpcHost, IPC_PROTOCOL_VERSION},
+    i18n::Locale,
+    mcp,
+    models::{ModelError, routing::RoutingConfig},
+    overlay::{self, HudOptions, Overlay},
+    telemetry::{HistoryRecord, JsonlLedger, UsageSummary, delivered_prefix_for},
+};
+use crate::brain_run::{self, BrainConfig, check_route_policy, map_brain_error};
+use crate::cua_cli::{self, ActArgs, ObserveArgs, TargetsAction, WindowsAction};
+use crate::error::{CodedError, Error, interrupted};
+use crate::redact::redact_text;
+use crate::replay::{
+    E1ClientRoute, ReplayCancel, ReplayError, ReplayOutcome, ReplayPendingState, ReplayRequest,
+    handle_replay_history_with_cancel, route_to_e1_service, save_replay_guard,
+};
+use crate::skydive_cli::{
+    self, SKYDIVE_CLIENT_MODULE, SKYDIVE_DEFAULT_ENDPOINT, SkydiveConnectCliOverrides,
+    SkydiveReplayOptions,
+};
+use serde_json::json;
+use uuid::Uuid;
+
+/// Default loopback port for the opt-in local console.
+const CONSOLE_DEFAULT_PORT: u16 = 38_080;
+
+fn parse_locale(value: &str) -> Result<Locale, &'static str> {
+    Locale::from_tag(value).ok_or("unsupported locale")
+}
+
+fn parse_enum<T: serde::de::DeserializeOwned>(value: &str) -> Result<T, String> {
+    serde_json::from_value(value.into()).map_err(|error| error.to_string())
+}
+
+fn hud_scale(value: &str) -> Result<f32, &'static str> {
+    value
+        .parse::<f32>()
+        .ok()
+        .filter(|scale| (0.5..=3.0).contains(scale))
+        .ok_or("expected a finite HUD scale from 0.5 to 3.0")
+}
+
+fn parse_media_mode(value: &str) -> Result<String, &'static str> {
+    match value {
+        "direct" | "cpr_relay" => Ok(value.to_owned()),
+        _ => Err("expected direct or cpr_relay"),
+    }
+}
+
+fn parse_feedback_cause(value: &str) -> Result<FeedbackCause, &'static str> {
+    match value {
+        "thumbs_up" => Ok(FeedbackCause::ThumbsUp),
+        "thumbs_down" => Ok(FeedbackCause::ThumbsDown),
+        _ => Err("expected thumbs_up or thumbs_down"),
+    }
+}
+
+#[derive(Clone, Parser)]
+#[command(
+    name = "rust-cua",
+    version,
+    color = clap::ColorChoice::Never,
+    about = "Control your desktop and browser from one local service.",
+    after_help = "EXAMPLES\n  kikidive run --prompt \"Summarize the active window\"\n  kikidive mcp --print-config\n  kikidive history list\n  kikidive doctor"
+)]
+pub struct Cli {
+    /// Emit one machine-readable JSON result.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// Load model routes and profiles from a TOML file.
+    #[arg(long, global = true, value_name = "TOML")]
+    pub config: Option<PathBuf>,
+
+    /// Override the local E1 IPC endpoint (defaults to the per-user service pipe).
+    #[arg(long, global = true, value_name = "ENDPOINT", hide = true)]
+    pub ipc_endpoint: Option<PathBuf>,
+
+    /// Interface language.
+    #[arg(long, global = true, value_parser = parse_locale)]
+    pub locale: Option<Locale>,
+
+    /// Placement anchor for the HUD pill.
+    #[arg(long, global = true, value_parser = parse_enum::<HudAnchor>)]
+    pub hud_anchor: Option<HudAnchor>,
+
+    /// Visual style of the HUD pill.
+    #[arg(long, global = true, value_parser = parse_enum::<HudStyle>)]
+    pub hud_style: Option<HudStyle>,
+
+    /// Skinning preset for the HUD.
+    #[arg(long, global = true)]
+    pub skin: Option<SkinId>,
+
+    /// Distance in pixels from the top of the display to the HUD pill.
+    #[arg(long, global = true, value_name = "PX", default_value_t = overlay::DEFAULT_TOP_OFFSET)]
+    pub hud_top_offset: u32,
+
+    /// Override automatic HUD scaling (0.5 to 3.0).
+    #[arg(long, global = true, value_name = "FACTOR", value_parser = hud_scale)]
+    pub hud_scale: Option<f32>,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Clone, Subcommand)]
+pub enum Command {
+    /// Run a task through the resident service.
+    Run(RunArgs),
+    /// Host or control the single local service.
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonAction,
+    },
+    /// Serve desktop tools over standard input and output.
+    Mcp(McpArgs),
+    /// List, replay, export or delete recorded sessions.
+    History {
+        #[command(subcommand)]
+        action: HistoryAction,
+    },
+    /// Check desktop, audio, workers and model settings.
+    Doctor(DoctorArgs),
+    /// Measure capture and the selected models.
+    Bench(BenchArgs),
+    /// Open a Skydive CPR session through the local service.
+    Skydive {
+        #[command(subcommand)]
+        action: SkydiveAction,
+    },
+    /// Open the local web console on loopback.
+    Console(ConsoleArgs),
+    /// List, select, or toggle Human Takeover across local displays and remote CUA targets.
+    Targets {
+        #[command(subcommand)]
+        action: TargetsAction,
+    },
+    /// Capture a PNG screenshot (with optional high-DPI zoom, grid/som overlay, and a11y).
+    Observe(ObserveArgs),
+    /// Execute 1..16 deterministic mouse, keyboard, wait, or clipboard actions.
+    Act(ActArgs),
+    /// List, focus, restore, or pin visible local desktop windows.
+    Windows {
+        #[command(subcommand)]
+        action: WindowsAction,
+    },
+}
+
+#[derive(Clone, clap::Args)]
+pub struct RunArgs {
+    /// Start with this command.
+    #[arg(long, value_name = "TEXT")]
+    pub prompt: Option<String>,
+    /// Do not open HUD surfaces for the read-only replay evidence.
+    #[arg(long)]
+    pub headless: bool,
+    /// Override single-run reasoning effort (off|none|xlow|low|medium|high|xhigh|2xhigh|3xhigh|max) without modifying deskdive.toml.
+    #[arg(long, value_name = "VALUE")]
+    pub reasoning_effort: Option<String>,
+    /// Override single-run brain provider id without modifying deskdive.toml.
+    #[arg(long, value_name = "ID")]
+    pub provider: Option<String>,
+    /// Override single-run brain model name without modifying deskdive.toml.
+    #[arg(long, value_name = "NAME")]
+    pub model: Option<String>,
+    /// Override single-run sampling temperature (0.0..=2.0; omitted by default and stripped when thinking is enabled).
+    #[arg(long, value_name = "FLOAT")]
+    pub temperature: Option<f64>,
+    /// Override single-run output token limit (`max_tokens` on DeepSeek Chat; omitted by default).
+    #[arg(long = "max-tokens", value_name = "TOKENS")]
+    pub max_tokens: Option<u64>,
+}
+
+#[derive(Clone, Subcommand)]
+pub enum DaemonAction {
+    /// Run the service in the foreground.
+    Run {
+        /// Hide the on-screen HUD.
+        #[arg(long)]
+        headless: bool,
+    },
+    /// Start the service in the background.
+    Start,
+    /// Ask the running service to shut down.
+    Stop,
+    /// Show whether the service is running.
+    Status,
+    /// Show recent service log lines.
+    Logs,
+}
+
+#[derive(Clone, clap::Args)]
+pub struct McpArgs {
+    /// Print a local stdio server configuration and exit.
+    #[arg(long)]
+    pub print_config: bool,
+}
+
+#[derive(Clone, clap::Args)]
+pub struct DoctorArgs {
+    /// Request an authenticated realtime handshake instead of the public probe.
+    #[arg(long)]
+    pub auth: bool,
+    /// Check inactive providers, audio tools and local GPU workers too.
+    #[arg(long)]
+    pub all_routes: bool,
+}
+
+#[derive(Clone, clap::Args)]
+pub struct BenchArgs {
+    /// Directory for the benchmark reports.
+    #[arg(long, value_name = "DIR")]
+    pub output: PathBuf,
+    /// Include OS-GUI-20. This moves the pointer and draws on the desktop.
+    #[arg(long)]
+    pub gui: bool,
+}
+
+#[derive(Clone, Subcommand)]
+pub enum HistoryAction {
+    /// List recorded sessions.
+    List {
+        #[arg(long, default_value_t = 1)]
+        days: usize,
+    },
+    /// Replay a recorded session read-only.
+    Replay {
+        /// Session identifier. Defaults to the most recent spatial trace.
+        #[arg(long)]
+        session_id: Option<Uuid>,
+        /// Replay the record with this exact timestamp (milliseconds).
+        #[arg(long)]
+        timestamp_ms: Option<u64>,
+        /// Frame the replayed trace came from.
+        #[arg(long)]
+        frame_id: Option<u64>,
+    },
+    /// Export recorded history as JSON.
+    Export {
+        #[arg(long, default_value_t = 7)]
+        days: usize,
+        /// Write JSON to this file instead of standard output.
+        #[arg(long, value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
+    /// Delete recorded history for one session.
+    Delete {
+        #[arg(long)]
+        session_id: Uuid,
+        /// Delete only the record with this exact timestamp (milliseconds).
+        #[arg(long)]
+        timestamp_ms: Option<u64>,
+        /// Confirm deletion.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Clone, Subcommand)]
+pub enum SkydiveAction {
+    /// Show the Skydive client and local service status.
+    Status,
+    /// Query the CPR account usage snapshot (or the local model usage ledger).
+    Usage {
+        /// CPR gateway base URL (defaults to ui.skydive_gateway.base_url in config).
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Read the local model usage ledger instead of the CPR usage endpoint.
+        #[arg(long)]
+        local_ledger: bool,
+        /// Number of days when reading the local model usage ledger.
+        #[arg(long, default_value_t = 1)]
+        days: usize,
+    },
+    /// Resolve the primary TBO selection.
+    Tbo {
+        /// CPR gateway base URL (defaults to ui.skydive_gateway.base_url in config).
+        #[arg(long)]
+        endpoint: Option<String>,
+    },
+    /// Submit feedback through the CPR feedback endpoint.
+    Feedback {
+        /// CPR gateway base URL (defaults to ui.skydive_gateway.base_url in config).
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Feedback cause.
+        #[arg(long, value_parser = parse_feedback_cause)]
+        cause: FeedbackCause,
+        /// Feedback description text.
+        #[arg(long, value_name = "TEXT")]
+        description: String,
+        /// Optional Skydive session identifier to attach.
+        #[arg(long, value_name = "ID")]
+        session_id: Option<String>,
+        /// Share the account email with the feedback.
+        #[arg(long)]
+        share_email: bool,
+    },
+    /// Open a CPR Skydive session through the local service.
+    Connect {
+        /// CPR gateway base URL (defaults to config / built-in gateway).
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Optional WebRTC media path override (`direct` or `cpr_relay`).
+        /// Omit to use the gateway's default media mode without sending a custom header.
+        #[arg(long, value_parser = parse_media_mode)]
+        media_mode: Option<String>,
+        /// Skydive model id (defaults to the configured model).
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional prompt sent with the bootstrap request.
+        #[arg(long, value_name = "TEXT")]
+        prompt: Option<String>,
+        /// Do not open HUD surfaces (fail-closed confirmation, no drawing).
+        #[arg(long)]
+        headless: bool,
+        /// Path for the SQLite Skydive state store.
+        #[arg(long, value_name = "SQLITE")]
+        state_db: Option<PathBuf>,
+        /// Enable the primary TBO dot lookup during bootstrap.
+        #[arg(long)]
+        primary_dot: bool,
+        /// Record redacted session trace JSONL (+ sibling manifest.json) to this path.
+        #[arg(long, value_name = "JSONL")]
+        record_trace: Option<PathBuf>,
+        /// Optional session timeout in seconds.
+        #[arg(long, value_name = "SECS")]
+        timeout_secs: Option<u64>,
+        /// Maximum encoded video frame width in pixels (even, defaults to config).
+        #[arg(long)]
+        width: Option<u32>,
+        /// Maximum encoded video frame height in pixels (even, defaults to config).
+        #[arg(long)]
+        height: Option<u32>,
+        /// Target video streaming FPS (1..=30, defaults to config).
+        #[arg(long)]
+        fps: Option<u32>,
+        /// Target H.264 video bitrate in bits per second (defaults to config).
+        #[arg(long)]
+        bitrate: Option<u32>,
+        /// H.264 GOP intra-frame period in frames (defaults to config).
+        #[arg(long)]
+        gop: Option<u32>,
+    },
+    /// Replay a recorded redacted Skydive JSONL trace offline (zero network/API calls).
+    Replay {
+        /// Path to the recorded JSONL trace file.
+        #[arg(value_name = "TRACE_JSONL")]
+        trace: PathBuf,
+        /// Parse and plan commands without touching the local E1 daemon or desktop.
+        #[arg(long)]
+        dry_run: bool,
+        /// Run without opening HUD surfaces.
+        #[arg(long)]
+        headless: bool,
+        /// Skip real wait/sleep delays during replay.
+        #[arg(long)]
+        no_sleep: bool,
+        /// Override source video frame width (defaults to live capture width or 1280).
+        #[arg(long)]
+        frame_width: Option<u32>,
+        /// Override source video frame height (defaults to live capture height or 720).
+        #[arg(long)]
+        frame_height: Option<u32>,
+    },
+}
+
+#[derive(Clone, clap::Args)]
+pub struct ConsoleArgs {
+    /// Loopback port for the local console.
+    #[arg(long, default_value_t = CONSOLE_DEFAULT_PORT)]
+    pub port: u16,
+}
+
+impl Cli {
+    fn hud_options(&self, config: &AppConfig) -> HudOptions {
+        let ui = &config.ui;
+        HudOptions {
+            top_offset: self.hud_top_offset,
+            scale: self.hud_scale.or(ui.hud_scale),
+            anchor: self.hud_anchor.unwrap_or(ui.hud_anchor),
+            style: self.hud_style.unwrap_or(ui.hud_style),
+            skin: self.skin.clone().unwrap_or_else(|| ui.skin.clone()),
+            locale: self
+                .locale
+                .or_else(|| ui.locale.as_deref().and_then(Locale::from_tag))
+                .unwrap_or_else(Locale::detect_system),
+            monitor_id: config.control.monitor_id.clone(),
+            feedback_only: false,
+            initial_feedback: Some(ui.feedback.clone()),
+        }
+    }
+}
+
+/// Session controls and older v2 daemons only acknowledge acceptance.
+fn ipc_endpoint(cli: &Cli) -> PathBuf {
+    cli.ipc_endpoint
+        .clone()
+        .or_else(|| std::env::var_os("RUSTCUA_IPC_ENDPOINT").map(PathBuf::from))
+        .unwrap_or_else(default_ipc_endpoint)
+}
+
+fn default_toml_path() -> Result<PathBuf, Error> {
+    Ok(default_config_dir()
+        .ok_or("Home directory unavailable")?
+        .join("deskdive.toml"))
+}
+
+/// Full configuration used by the service, tasks, diagnostics and benchmarks.
+fn app_config(cli: &Cli) -> Result<AppConfig, Error> {
+    let mut config = if let Some(file) = &cli.config {
+        load_app_config_announced(file)?.config
+    } else if let Some((readable, _)) =
+        default_config_dir().and_then(|dir| deskdive::config::resolve_readable_config_toml(&dir))
+    {
+        load_app_config_announced(&readable)?.config
+    } else {
+        deskdive::config::legacy::normalize_v03(&RoutingConfig::interactive(false))?
+    };
+    if matches!(&cli.command, Command::Bench(_)) {
+        config.routing.speech = RoleRoute::Named("disabled".into());
+    }
+    Ok(config)
+}
+
+/// Configuration plus resolved path for management and service commands.
+fn management_app_config(cli: &Cli) -> Result<(PathBuf, AppConfig), Error> {
+    if let Some(file) = &cli.config {
+        let absolute = std::path::absolute(file)?;
+        let app = load_app_config_announced(&absolute)?.config;
+        return Ok((absolute, app));
+    }
+    let path = default_toml_path()?;
+    let app = if path.exists() {
+        load_app_config_announced(&path)?.config
+    } else {
+        app_config(cli)?
+    };
+    Ok((path, app))
+}
+
+fn resolve_skydive_relay_target(
+    cli: &Cli,
+    explicit: Option<&str>,
+) -> Result<skydive_cli::SkydiveRelayTarget, Error> {
+    let app = app_config(cli)?;
+    skydive_cli::SkydiveRelayTarget::resolve(&app, explicit)
+}
+
+fn output_locale(cli: &Cli) -> Locale {
+    if cli.json {
+        return Locale::En;
+    }
+    cli.locale.unwrap_or_else(|| {
+        management_app_config(cli)
+            .map(|(_, app)| cli.hud_options(&app).locale)
+            .unwrap_or_else(|_| Locale::detect_system())
+    })
+}
+
+fn run_dir() -> io::Result<PathBuf> {
+    Ok(default_config_dir()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "run directory"))?
+        .join("run"))
+}
+
+/// Start the one writable desktop owner that hosts the E1 service.
+///
+/// Only `rust-cua daemon run` reaches this function. Client commands attach to
+/// the service instead of constructing their own desktop owner.
+async fn launch_resident(
+    app: AppConfig,
+    hud: HudOptions,
+    config_path: PathBuf,
+    headless: bool,
+) -> Result<DaemonServer, Error> {
+    crate::resident_daemon::launch_resident_daemon(
+        app,
+        hud,
+        None,
+        config_path,
+        headless,
+        false,
+    )
+    .await
+}
+
+fn read_daemon_logs() -> io::Result<Vec<String>> {
+    let log_path = run_dir()?.join("daemon.log");
+    let file = match std::fs::File::open(log_path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut lines = VecDeque::with_capacity(200);
+    for line in io::BufReader::new(file).lines() {
+        let line = line?;
+        if lines.len() == 200 {
+            lines.pop_front();
+        }
+        lines.push_back(line);
+    }
+    Ok(lines.into_iter().collect())
+}
+
+fn open_private_log(path: &Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+struct LocalDaemonProcess {
+    config: Option<PathBuf>,
+    ipc_endpoint: PathBuf,
+    locale: Option<Locale>,
+    hud_anchor: Option<HudAnchor>,
+    hud_style: Option<HudStyle>,
+    skin: Option<SkinId>,
+    hud_top_offset: u32,
+    hud_scale: Option<f32>,
+    headless: bool,
+}
+
+impl LocalDaemonProcess {
+    fn from_cli(cli: &Cli, headless: bool) -> Self {
+        Self {
+            config: cli.config.clone(),
+            ipc_endpoint: ipc_endpoint(cli),
+            locale: cli.locale,
+            hud_anchor: cli.hud_anchor,
+            hud_style: cli.hud_style,
+            skin: cli.skin.clone(),
+            hud_top_offset: cli.hud_top_offset,
+            hud_scale: cli.hud_scale,
+            headless,
+        }
+    }
+
+    fn start(&self) -> io::Result<u32> {
+        let exe = std::env::current_exe()?;
+        let dir = run_dir()?;
+        crate::resident_daemon::fs_ensure_private_dir(&dir)?;
+        let log_path = dir.join("daemon.log");
+        let log_out = open_private_log(&log_path)?;
+        let log_err = log_out.try_clone()?;
+        let log_start = log_out.metadata()?.len();
+        let mut command = std::process::Command::new(exe);
+        if let Some(config) = &self.config {
+            command.args(["--config"]).arg(config);
+        }
+        command.arg("--ipc-endpoint").arg(&self.ipc_endpoint);
+        if let Some(locale) = self.locale {
+            command.args(["--locale", locale.tag()]);
+        }
+        if let Some(anchor) = self.hud_anchor
+            && let Ok(value) = serde_json::to_value(anchor)
+            && let Some(text) = value.as_str()
+        {
+            command.args(["--hud-anchor", text]);
+        }
+        if let Some(style) = self.hud_style
+            && let Ok(value) = serde_json::to_value(style)
+            && let Some(text) = value.as_str()
+        {
+            command.args(["--hud-style", text]);
+        }
+        if let Some(skin) = &self.skin {
+            command.args(["--skin", skin.as_str()]);
+        }
+        if self.hud_top_offset != overlay::DEFAULT_TOP_OFFSET {
+            command.args(["--hud-top-offset", &self.hud_top_offset.to_string()]);
+        }
+        if let Some(scale) = self.hud_scale {
+            command.args(["--hud-scale", &scale.to_string()]);
+        }
+        command.args(["daemon", "run"]);
+        if self.headless {
+            command.arg("--headless");
+        }
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(log_out)
+            .stderr(log_err);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetStdHandle(n_std_handle: u32) -> *mut core::ffi::c_void;
+                fn SetHandleInformation(
+                    object: *mut core::ffi::c_void,
+                    mask: u32,
+                    flags: u32,
+                ) -> i32;
+            }
+            const HANDLE_FLAG_INHERIT: u32 = 1;
+            const INVALID_HANDLE_VALUE: *mut core::ffi::c_void =
+                -1isize as *mut core::ffi::c_void;
+            // Inheriting the launcher's pipe writers keeps the UI waiting for EOF.
+            for stream in [-10i32, -11, -12] {
+                // SAFETY: GetStdHandle only reads the process standard handle table.
+                let handle = unsafe { GetStdHandle(stream as u32) };
+                if !handle.is_null()
+                    && handle != INVALID_HANDLE_VALUE
+                    // SAFETY: handle came from GetStdHandle. Clearing the inherit
+                    // flag keeps a spawned service from holding the caller's pipes.
+                    && unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            command.creation_flags(0x0800_0000 | 0x0000_0200);
+        }
+        let mut child = command.spawn()?;
+        let pid = child.id();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let probe_endpoint = self.ipc_endpoint.clone();
+        let probe = std::thread::spawn(move || -> io::Result<()> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let client = LocalIpcClient::new(probe_endpoint);
+            while std::time::Instant::now() < deadline {
+                if let Some(status) = child.try_wait()? {
+                    return Err(deskdive::cli::early_exit(status, &log_path, log_start));
+                }
+                if let Ok(IpcResponse::Status(status)) =
+                    runtime.block_on(client.request(IpcRequest::Status))
+                    && status.instance.as_ref().is_some_and(|meta| {
+                        meta.pid == pid && meta.protocol_version == IPC_PROTOCOL_VERSION
+                    })
+                {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            child.kill()?;
+            child.wait()?;
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "daemon did not become ready",
+            ))
+        });
+        probe
+            .join()
+            .map_err(|_| io::Error::other("probe panicked"))??;
+        Ok(pid)
+    }
+}
+
+/// Attach to the resident E1 service, starting it first when it is absent.
+///
+/// Both local launch and attach share this function. There is deliberately no
+/// branch that constructs a separate writable desktop owner.
+async fn ensure_e1_service(cli: &Cli, headless: bool) -> Result<IpcHost, Error> {
+    let endpoint = ipc_endpoint(cli);
+    let existing = IpcHost::attach(Arc::new(LocalIpcClient::new(endpoint.clone()))).await?;
+    if let Some(host) = existing {
+        match route_to_e1_service(true) {
+            E1ClientRoute::AttachToResident => return Ok(host),
+            E1ClientRoute::StartResidentThenAttach => {}
+        }
+    }
+    match route_to_e1_service(false) {
+        E1ClientRoute::StartResidentThenAttach => {
+            let process = LocalDaemonProcess::from_cli(cli, headless);
+            process.start()?;
+        }
+        E1ClientRoute::AttachToResident => {
+            return Err("The local service did not answer the status probe".into());
+        }
+    }
+    let host = IpcHost::attach(Arc::new(LocalIpcClient::new(endpoint))).await?;
+    host.ok_or_else(|| {
+        "The local service started but did not answer. Check `rust-cua daemon logs`.".into()
+    })
+}
+
+/// Ensure the local E1 service is reachable, starting it only when requested
+/// by an execution path that actually needs E1.
+async fn ensure_e1_ready(cli: &Cli, headless: bool) -> Result<(), Error> {
+    let endpoint = ipc_endpoint(cli);
+    if crate::e1_client::E1Client::new(endpoint.clone())
+        .status_full()
+        .await
+        .is_ok()
+    {
+        return Ok(());
+    }
+    ensure_e1_service(cli, headless).await?;
+    crate::e1_client::E1Client::new(endpoint)
+        .status_full()
+        .await?;
+    Ok(())
+}
+
+fn e1_ready_hook(cli: &Cli, headless: bool) -> skydive_cli::E1ReadyHook {
+    let cli = cli.clone();
+    Arc::new(move || {
+        let cli = cli.clone();
+        Box::pin(async move { ensure_e1_ready(&cli, headless).await })
+    })
+}
+
+async fn resident_status(endpoint: &Path) -> Result<deskdive::daemon::DaemonStatus, Error> {
+    match LocalIpcClient::new(endpoint.to_path_buf())
+        .request(IpcRequest::Status)
+        .await
+    {
+        Ok(IpcResponse::Status(status)) => Ok(status),
+        Ok(IpcResponse::Error { code, message }) => Err(Box::new(CodedError::with_detail(
+            ExitStatusCode::Unavailable,
+            "service_unavailable",
+            format!("{code}: {message}"),
+            true,
+        ))),
+        Ok(_) => Err(Box::new(CodedError::with_detail(
+            ExitStatusCode::Unavailable,
+            "service_unavailable",
+            "The local service returned an unexpected status response.",
+            true,
+        ))),
+        Err(error) => Err(Box::new(CodedError::with_detail(
+            ExitStatusCode::Unavailable,
+            "service_unavailable",
+            format!("Could not read the resident service status: {error}"),
+            true,
+        ))),
+    }
+}
+
+fn check_execution_mode_policy(
+    resident_mode: deskdive::control::ExecutionMode,
+    requested_mode: deskdive::control::ExecutionMode,
+) -> Result<(), Error> {
+    if resident_mode != requested_mode {
+        return Err(Box::new(CodedError::with_detail(
+            ExitStatusCode::Blocked,
+            "execution_mode_conflict",
+            format!(
+                "The running rust-cua service is in execution_mode='{resident_mode:?}', which conflicts with requested execution_mode='{requested_mode:?}'. Start a matching daemon or align your config."
+            ),
+            true,
+        )));
+    }
+    Ok(())
+}
+
+fn print_mcp_config(cli: &Cli) -> Result<(), Error> {
+    let mut command = vec![
+        std::env::current_exe()?.canonicalize()?,
+        PathBuf::from("mcp"),
+    ];
+    if let Some(file) = &cli.config {
+        command.extend([
+            PathBuf::from("--config"),
+            std::path::absolute(file)?,
+        ]);
+    }
+    let config = json!({"mcp":{"servers":{"rust-cua":{
+        "type":"local", "command":serde_json::to_value(command)?
+    }}}});
+    let mut stdout = io::stdout().lock();
+    serde_json::to_writer_pretty(&mut stdout, &config)?;
+    writeln!(stdout)?;
+    Ok(())
+}
+
+fn open_ledger() -> Result<JsonlLedger, Error> {
+    let root = default_config_dir().ok_or("Home directory unavailable")?;
+    Ok(JsonlLedger::new(root.join("telemetry"))?)
+}
+
+fn pending_state_name(state: ReplayPendingState) -> &'static str {
+    match state {
+        ReplayPendingState::None => "none",
+        ReplayPendingState::AwaitingConfirmation => "awaiting_confirmation",
+        ReplayPendingState::InFlightUnknown => "in_flight_unknown",
+        ReplayPendingState::Interrupted => "interrupted",
+    }
+}
+
+fn print_replay_outcome(json_output: bool, outcome: &ReplayOutcome) -> Result<(), Error> {
+    if json_output {
+        let mut out = io::stdout().lock();
+        serde_json::to_writer(&mut out, outcome)?;
+        writeln!(out)?;
+        return Ok(());
+    }
+    let metadata = outcome.plan.metadata();
+    println!("session_id                          {}", metadata.session_id);
+    println!(
+        "frame_id                            {}",
+        metadata
+            .frame_id
+            .map_or_else(|| "-".to_owned(), |id| id.to_string())
+    );
+    println!("delivered_prefix                    {}", metadata.delivered_prefix);
+    println!(
+        "pending_state                       {}",
+        pending_state_name(metadata.pending_state)
+    );
+    println!("steps                               {}", metadata.step_count());
+    println!(
+        "write_authority_granted             {}",
+        outcome.plan.write_authority_granted()
+    );
+    println!(
+        "requires_fresh_observation_to_continue {}",
+        outcome.plan.requires_fresh_observation_to_continue()
+    );
+    println!("input_writes                        {}", outcome.input_writes);
+    println!("completed                           {}", outcome.completed);
+    println!("elapsed_ms                          {}", outcome.elapsed_ms);
+    println!(
+        "replay_source_frame_id              {}",
+        outcome
+            .guard
+            .replay_source_frame_id()
+            .map_or_else(|| "-".to_owned(), |id| id.to_string())
+    );
+    Ok(())
+}
+
+async fn probe_session_state(cli: &Cli) -> Result<SessionState, Error> {
+    let ipc = LocalIpcClient::new(ipc_endpoint(cli));
+    match ipc.request(IpcRequest::Status).await {
+        Ok(IpcResponse::Status(status)) => Ok(status.session.state),
+        Ok(IpcResponse::Error { code, message }) => Err(Box::new(CodedError::with_detail(
+            ExitStatusCode::Unavailable,
+            "service_unavailable",
+            format!("{code}: {message}"),
+            true,
+        ))),
+        Ok(_) => Err(Box::new(CodedError::with_detail(
+            ExitStatusCode::Unavailable,
+            "service_unavailable",
+            "The local service returned an unexpected status response.",
+            true,
+        ))),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Ok(SessionState::Ready)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn run_history_replay(cli: &Cli, args: HistoryReplayArgs) -> Result<(), Error> {
+    let ledger = open_ledger()?;
+    let session_id = match args.session_id {
+        Some(id) => id,
+        None => ledger
+            .latest_history_session(7)?
+            .ok_or(ReplayError::HistoryNotFound)?,
+    };
+    let state = probe_session_state(cli).await?;
+    let (_, app) = management_app_config(cli)?;
+    let overlay_backend: Arc<dyn Overlay> =
+        overlay::platform_overlay_with_options(cli.hud_options(&app))?;
+    let request = ReplayRequest::new(session_id)
+        .at_timestamp(args.timestamp_ms)
+        .from_frame(args.frame_id);
+    let cancel = ReplayCancel::new();
+    let work = handle_replay_history_with_cancel(
+        &ledger,
+        &overlay_backend,
+        state,
+        request,
+        Some(&cancel),
+    );
+    tokio::pin!(work);
+    let outcome = tokio::select! {
+        result = &mut work => result?,
+        signal = tokio::signal::ctrl_c() => {
+            signal?;
+            overlay_backend.cancel_visual_replay();
+            cancel.cancel();
+            match tokio::time::timeout(std::time::Duration::from_secs(5), &mut work).await {
+                Ok(result) => result?,
+                Err(_) => return Err(interrupted()),
+            }
+        }
+    };
+    let dir = run_dir()?;
+    save_replay_guard(&dir, &outcome.guard).map_err(|error| -> Error {
+        Box::new(CodedError::with_detail(
+            ExitStatusCode::Runtime,
+            "runtime",
+            format!("Could not persist the replay guard: {error}"),
+            true,
+        ))
+    })?;
+    print_replay_outcome(cli.json, &outcome)
+}
+
+struct HistoryReplayArgs {
+    session_id: Option<Uuid>,
+    timestamp_ms: Option<u64>,
+    frame_id: Option<u64>,
+}
+
+fn run_history_list(cli: &Cli, days: usize) -> Result<(), Error> {
+    let ledger = open_ledger()?;
+    let records = ledger.history_records(days)?;
+    if cli.json {
+        let rows: Vec<serde_json::Value> = records
+            .iter()
+            .map(|record| {
+                json!({
+                    "timestamp_ms": record.timestamp_ms,
+                    "session_id": record.session_id,
+                    "generation_id": record.generation_id,
+                    "turn_id": record.turn_id,
+                    "state": record.state,
+                    "elapsed_ms": record.elapsed_ms,
+                    "steps": record.steps.steps().len(),
+                    "delivered_prefix": delivered_prefix_for(record.steps.steps()),
+                })
+            })
+            .collect();
+        print_result_localized(&json!({"days": days, "sessions": rows}), true, Locale::En)?;
+    } else if records.is_empty() {
+        println!("No recorded sessions in the last {days} day(s).");
+    } else {
+        for record in &records {
+            let state = serde_json::to_value(record.state)?
+                .as_str()
+                .unwrap_or("unknown")
+                .to_owned();
+            println!(
+                "{}  {}  {}  {} step(s)  {} ms",
+                record.timestamp_ms,
+                record.session_id,
+                state,
+                record.steps.steps().len(),
+                record.elapsed_ms
+            );
+        }
+    }
+    Ok(())
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing parent directory"))?;
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid file name"))?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let temporary = parent.join(format!(".{name}.tmp-{}-{stamp}", std::process::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temporary)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&temporary, path)?;
+    Ok(())
+}
+
+fn run_history_export(cli: &Cli, days: usize, output: Option<&Path>) -> Result<(), Error> {
+    let ledger = open_ledger()?;
+    let records = ledger.history_records(days)?;
+    let mut bytes = serde_json::to_vec_pretty(&records)?;
+    bytes.push(b'\n');
+    match output {
+        Some(path) => {
+            write_private_file(path, &bytes)?;
+            print_result_localized(
+                &json!({"exported": records.len(), "path": path}),
+                cli.json,
+                Locale::En,
+            )?;
+        }
+        None => {
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(&bytes)?;
+            stdout.flush()?;
+        }
+    }
+    Ok(())
+}
+
+fn delete_history_records(
+    ledger: &JsonlLedger,
+    session_id: Uuid,
+    timestamp_ms: Option<u64>,
+) -> Result<usize, Error> {
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(ledger.base_dir())? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(day) = name
+            .strip_prefix("history-")
+            .and_then(|rest| rest.strip_suffix(".jsonl"))
+        else {
+            continue;
+        };
+        if day.len() != 10 {
+            continue;
+        }
+        let file_type = entry.file_type()?;
+        if file_type.is_file() && !file_type.is_symlink() {
+            paths.push(entry.path());
+        }
+    }
+    paths.sort();
+    let mut removed = 0usize;
+    for path in paths {
+        let content = std::fs::read_to_string(&path)?;
+        let mut kept = String::new();
+        let mut file_removed = 0usize;
+        for line in content.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let matches = serde_json::from_str::<HistoryRecord>(line).is_ok_and(|record| {
+                record.session_id == session_id
+                    && timestamp_ms.is_none_or(|timestamp| timestamp == record.timestamp_ms)
+            });
+            if matches {
+                file_removed += 1;
+            } else {
+                kept.push_str(line);
+                kept.push('\n');
+            }
+        }
+        if file_removed == 0 {
+            continue;
+        }
+        removed += file_removed;
+        if kept.is_empty() {
+            std::fs::remove_file(&path)?;
+        } else {
+            write_private_file(&path, kept.as_bytes())?;
+        }
+    }
+    Ok(removed)
+}
+
+fn run_history_delete(
+    cli: &Cli,
+    session_id: Uuid,
+    timestamp_ms: Option<u64>,
+    confirmed: bool,
+) -> Result<(), Error> {
+    if !confirmed {
+        return Err(Box::new(CodedError::with_detail(
+            ExitStatusCode::Usage,
+            "usage",
+            "Pass --yes to delete recorded history.",
+            true,
+        )));
+    }
+    let ledger = open_ledger()?;
+    let removed = delete_history_records(&ledger, session_id, timestamp_ms)?;
+    print_result_localized(
+        &json!({"deleted": removed, "session_id": session_id}),
+        cli.json,
+        output_locale(cli),
+    )?;
+    Ok(())
+}
+
+fn service_status_json(status: crate::e1_client::E1StatusSnapshot) -> serde_json::Value {
+    let crate::e1_client::E1StatusSnapshot {
+        session,
+        instance,
+        route,
+        ..
+    } = status;
+    let active_route = route.and_then(|route| {
+        let provider = route.provider?;
+        Some(match route.model {
+            Some(model) => format!("{provider}/{model}"),
+            None => provider,
+        })
+    });
+    json!({
+        "reachable": true,
+        "state": session.state,
+        "instance": instance,
+        "active_route": active_route,
+    })
+}
+
+async fn run_skydive(cli: &Cli, action: SkydiveAction) -> Result<(), Error> {
+    match action {
+        SkydiveAction::Status => {
+            let service = match crate::e1_client::E1Client::new(ipc_endpoint(cli))
+                .status_full()
+                .await
+            {
+                Ok(status) => service_status_json(status),
+                Err(_) => json!({"reachable": false}),
+            };
+            let reachable = service
+                .get("reachable")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let credential_present = skydive_cli::skydive_credential_present();
+            let value = json!({
+                "client_module": SKYDIVE_CLIENT_MODULE,
+                "client_available": true,
+                "worker_bootstrap_arg": cua_brain::skydive::transport::native_worker::WORKER_BOOTSTRAP_ARG,
+                "credential_env": CPR_SKYDIVE_KEY_ENV,
+                "credential_present": credential_present,
+                "media_modes": ["direct", "cpr_relay"],
+                "default_endpoint": SKYDIVE_DEFAULT_ENDPOINT,
+                "service": service,
+            });
+            if cli.json {
+                print_result_localized(&value, true, Locale::En)?;
+            } else {
+                println!("client_module      {SKYDIVE_CLIENT_MODULE}");
+                println!("client_available   true");
+                println!("credential_env     {CPR_SKYDIVE_KEY_ENV}");
+                println!(
+                    "credential_present {}",
+                    if credential_present { "yes" } else { "no" }
+                );
+                println!("media_modes        direct, cpr_relay");
+                println!("default_endpoint   {SKYDIVE_DEFAULT_ENDPOINT}");
+                println!(
+                    "service            {}",
+                    if reachable { "reachable" } else { "not running" }
+                );
+            }
+            Ok(())
+        }
+        SkydiveAction::Usage {
+            endpoint,
+            local_ledger,
+            days,
+        } => {
+            if local_ledger {
+                let ledger = open_ledger()?;
+                let summary: UsageSummary = ledger.usage_summary(days)?;
+                let value = json!({"days": days, "usage": summary});
+                print_result_localized(&value, cli.json, output_locale(cli))?;
+                return Ok(());
+            }
+            let target = resolve_skydive_relay_target(cli, endpoint.as_deref())?;
+            let usage = skydive_cli::fetch_wham_usage(&target).await?;
+            let endpoint = target.endpoint();
+            if cli.json {
+                print_result_localized(&json!({"endpoint": endpoint, "usage": usage}), true, Locale::En)?;
+            } else {
+                println!("source             cpr_usage");
+                println!("endpoint           {endpoint}");
+                if let Some(account_id) = &usage.account_id {
+                    println!("account_id         {account_id}");
+                }
+                if let Some(reached) = usage.rate_limit_reached {
+                    println!("rate_limit_reached {reached}");
+                }
+                if let Some(reset_at) = usage.reset_at {
+                    println!("reset_at           {reset_at}");
+                }
+            }
+            Ok(())
+        }
+        SkydiveAction::Tbo { endpoint } => {
+            let target = resolve_skydive_relay_target(cli, endpoint.as_deref())?;
+            let primary = skydive_cli::fetch_primary_dot(&target).await?;
+            if cli.json {
+                print_result_localized(&json!({"primary_dot": primary}), true, Locale::En)?;
+            } else if primary.available {
+                println!("Primary TBO selection available");
+                if let Some(aeon_id) = &primary.aeon_id {
+                    println!("aeon_id            {aeon_id}");
+                }
+                if let Some(thread_id) = &primary.thread_id {
+                    println!("thread_id          {thread_id}");
+                }
+                if let Some(generation) = primary.generation {
+                    println!("generation         {generation}");
+                }
+                if let Some(selected_at) = primary.selected_at {
+                    println!("selected_at        {selected_at}");
+                }
+            } else {
+                println!("Primary TBO selection not available");
+            }
+            Ok(())
+        }
+        SkydiveAction::Feedback {
+            endpoint,
+            cause,
+            description,
+            session_id,
+            share_email,
+        } => {
+            let target = resolve_skydive_relay_target(cli, endpoint.as_deref())?;
+            let receipt = skydive_cli::submit_feedback(
+                &target,
+                cause,
+                &description,
+                share_email,
+                session_id.as_deref(),
+            )
+            .await?;
+            if cli.json {
+                print_result_localized(
+                    &json!({"submitted": receipt.submitted, "status": receipt.status}),
+                    true,
+                    Locale::En,
+                )?;
+            } else {
+                println!("submitted      {}", receipt.submitted);
+                if let Some(status) = &receipt.status {
+                    println!("status         {status}");
+                }
+            }
+            Ok(())
+        }
+        SkydiveAction::Connect {
+            endpoint,
+            media_mode,
+            model,
+            prompt,
+            headless,
+            state_db,
+            primary_dot,
+            record_trace,
+            timeout_secs,
+            width,
+            height,
+            fps,
+            bitrate,
+            gop,
+        } => {
+            let (_, app) = management_app_config(cli)?;
+            let runtime = skydive_cli::build_production_runtime(
+                &app,
+                ipc_endpoint(cli),
+                SkydiveConnectCliOverrides {
+                    endpoint,
+                    media_mode,
+                    model,
+                    prompt,
+                    headless,
+                    state_db,
+                    primary_dot,
+                    record_trace,
+                    timeout_secs,
+                    width,
+                    height,
+                    fps,
+                    bitrate,
+                    gop,
+                },
+            )
+            .await?;
+            // E1 is consumed by the display probe, frame source and control sink.
+            let e1_ready = e1_ready_hook(cli, runtime.connect.headless);
+            let summary = skydive_cli::run_connect_with_runtime_with_e1_ready(
+                runtime,
+                Some(e1_ready),
+            )
+            .await?;
+            match serde_json::to_value(&summary) {
+                Ok(value) if cli.json => print_result_localized(&value, true, Locale::En)?,
+                _ => {
+                    println!("session_id           {}", summary.session_id);
+                    println!("http_status          {}", summary.http_status);
+                    println!("media_mode           {}", summary.media_mode);
+                    println!("echoed_media_mode    {}", summary.echoed_media_mode.as_deref().unwrap_or("-"));
+                    println!("commands_succeeded   {}", summary.commands_succeeded);
+                    println!("commands_failed      {}", summary.commands_failed);
+                    println!("commands_skipped     {}", summary.commands_skipped);
+                    println!("frames_pushed        {}", summary.frames_pushed);
+                    println!(
+                        "video                {}x{} @ {} fps",
+                        summary.video_width, summary.video_height, summary.video_fps
+                    );
+                    println!("close_reason         {}", summary.close_reason);
+                    for notice in &summary.notices {
+                        println!("notice               {notice}");
+                    }
+                    if let Some(trace_path) = &summary.trace_path {
+                        println!("trace_path           {trace_path}");
+                    }
+                    if let Some(manifest_path) = &summary.manifest_path {
+                        println!("manifest_path        {manifest_path}");
+                    }
+                }
+            }
+            Ok(())
+        }
+        SkydiveAction::Replay {
+            trace,
+            dry_run,
+            headless,
+            no_sleep,
+            frame_width,
+            frame_height,
+        } => {
+            let summary = skydive_cli::run_replay(SkydiveReplayOptions {
+                trace_path: trace,
+                ipc_endpoint: ipc_endpoint(cli),
+                dry_run,
+                headless,
+                no_sleep,
+                frame_width,
+                frame_height,
+            })
+            .await?;
+            match serde_json::to_value(&summary) {
+                Ok(value) if cli.json => print_result_localized(&value, true, Locale::En)?,
+                _ => {
+                    println!("lines_total              {}", summary.lines_total);
+                    println!("inbound_events_loaded    {}", summary.inbound_events_loaded);
+                    println!("inbound_events_replayed  {}", summary.inbound_events_replayed);
+                    println!("command_batches          {}", summary.command_batches);
+                    println!("commands_succeeded       {}", summary.commands_succeeded);
+                    println!("commands_failed          {}", summary.commands_failed);
+                    println!("commands_skipped         {}", summary.commands_skipped);
+                    println!("commands_interrupted     {}", summary.commands_interrupted);
+                    println!("unknown_events_ignored   {}", summary.unknown_events_ignored);
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn run_console(cli: &Cli, port: u16) -> Result<(), Error> {
+    // The opt-in loopback console module (`rust_cua::console`) owns all HTTP
+    // handling and Host/Origin validation. Only this explicit subcommand may
+    // start it; no daemon or client path opens a console listener.
+    use cua_contract::{
+        CoreIpcRequest, CoreIpcResponse, OverlaySessionState, RuntimeEventPayload,
+    };
+    use crate::console::{
+        ConsoleConfig, ConsoleState, ConsoleStatus, RuntimeEventHub, start_console_if_enabled,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let endpoint = ipc_endpoint(cli);
+    let external_token = std::env::var("RUSTCUA_CONSOLE_TOKEN")
+        .ok()
+        .filter(|value| !value.is_empty());
+    let generated = external_token.is_none();
+    let token = external_token.unwrap_or_else(|| format!("rc-{}", Uuid::new_v4().simple()));
+    let config = ConsoleConfig::enabled_on_loopback(port, token.clone());
+    let status_slot = Arc::new(std::sync::Mutex::new(ConsoleStatus::new("starting")));
+    let runtime_hub = RuntimeEventHub::default();
+    let readonly_sessions = crate::console::ReadOnlySessionAuth::new();
+    let stop = Arc::new(AtomicBool::new(false));
+    let status_source = Arc::clone(&status_slot);
+    let stop_trigger = Arc::clone(&stop);
+    let stop_endpoint = endpoint.clone();
+    let stop_hub = runtime_hub.clone();
+    let stop_sessions = readonly_sessions.clone();
+    let status_sessions = readonly_sessions.clone();
+    let relay_sessions = readonly_sessions.clone();
+    let state = ConsoleState::with_runtime_events_and_auth(
+        move || {
+            status_source
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        },
+        move || -> crate::console::ConsoleStopFuture {
+            let endpoint = stop_endpoint.clone();
+            let stop_trigger = Arc::clone(&stop_trigger);
+            let stop_hub = stop_hub.clone();
+            let stop_sessions = stop_sessions.clone();
+            Box::pin(async move {
+                let client = CoreLocalIpcClient::new(endpoint);
+                match client.request(CoreIpcRequest::Stop).await {
+                    Ok(CoreIpcResponse::Stopped(report)) => {
+                        if report.cleanup_confirmed && report.cleanup_error.is_none() {
+                            stop_trigger.store(true, Ordering::SeqCst);
+                            stop_sessions.revoke_all();
+                            let _ = stop_hub.publish(
+                                "local-console",
+                                None,
+                                RuntimeEventPayload::SessionState {
+                                    state: OverlaySessionState::Stopped,
+                                    reason: Some("急停已确认并松开键鼠".to_owned()),
+                                },
+                            );
+                            Ok(())
+                        } else {
+                            Err(report.cleanup_error.unwrap_or_else(|| {
+                                "E1 stop did not confirm input cleanup.".to_owned()
+                            }))
+                        }
+                    }
+                    Ok(CoreIpcResponse::Error { code, message }) => {
+                        Err(format!("E1 stop rejected ({code}): {message}"))
+                    }
+                    Ok(_) => Err("E1 returned an unexpected stop response.".to_owned()),
+                    Err(error) => Err(format!("Could not reach E1: {error}")),
+                }
+            })
+        },
+        runtime_hub.clone(),
+        readonly_sessions,
+    );
+    let handle = start_console_if_enabled(config, state)
+        .await
+        .map_err(|error| -> Error {
+            Box::new(CodedError::with_detail(
+                ExitStatusCode::Unavailable,
+                "console_unavailable",
+                error.to_string(),
+                true,
+            ))
+        })?
+        .ok_or_else(|| -> Error {
+            Box::new(CodedError::with_detail(
+                ExitStatusCode::Runtime,
+                "console_unavailable",
+                "The console was not enabled.",
+                true,
+            ))
+        })?;
+    let bound = handle.local_addr();
+    let runtime_ws_url = handle.runtime_ws_url();
+    let mut announcement = json!({
+        "enabled": true,
+        "url": format!("http://{bound}"),
+        "runtime_ws_url": runtime_ws_url,
+        "port": bound.port(),
+        "token_source": if generated { "generated" } else { "env" },
+    });
+    if generated {
+        announcement["token"] = json!(token);
+    }
+    if cli.json {
+        print_result_localized(&announcement, true, Locale::En)?;
+    } else {
+        println!("Console listening on http://{bound}");
+        println!("Runtime events WS on {runtime_ws_url}");
+        if bound.port() != port {
+            println!("Requested port {port} was busy; bound to {}", bound.port());
+        }
+        if generated {
+            println!("Authorization: Bearer {token}");
+        } else {
+            println!("Authorization: Bearer <from RUSTCUA_CONSOLE_TOKEN>");
+        }
+    }
+    // The console only projects whitelisted status fields from the single service.
+    let update_slot = Arc::clone(&status_slot);
+    let status_endpoint = endpoint.clone();
+    let status_hub = runtime_hub.clone();
+    let status_task = tokio::spawn(async move {
+        let session_file = default_config_dir().map(|dir| dir.join("run").join("skydive-session.json"));
+        let mut last_published_state: Option<String> = None;
+        loop {
+            let ipc = LocalIpcClient::new(status_endpoint.clone());
+            let skydive_connected = session_file.as_deref().is_some_and(std::path::Path::exists);
+            let next = match ipc.request(IpcRequest::Status).await {
+                Ok(IpcResponse::Status(status)) => ConsoleStatus {
+                    state: serde_json::to_value(status.session.state)
+                        .ok()
+                        .and_then(|value| value.as_str().map(str::to_owned))
+                        .unwrap_or_else(|| "unknown".into()),
+                    active_jobs: status.active_jobs,
+                    permission_pending: status.permission_pending,
+                    recording: status.recording.is_active(),
+                    skydive_connected,
+                },
+                _ => ConsoleStatus::new("offline"),
+            };
+            if last_published_state.as_deref() != Some(next.state.as_str()) {
+                let overlay_state = match next.state.as_str() {
+                    "working" | "running" | "executing" => OverlaySessionState::Working,
+                    "confirming" | "awaiting_confirmation" => OverlaySessionState::Confirming,
+                    "paused" | "takeover" => OverlaySessionState::Takeover,
+                    "stopped" | "terminated" => OverlaySessionState::Stopped,
+                    _ => OverlaySessionState::Idle,
+                };
+                if overlay_state == OverlaySessionState::Stopped {
+                    // External Core Stop / double-Esc / voice E-stop edge:
+                    // revoke all readonly WS sessions immediately (empty window + 4001 Close + 401 reconnect).
+                    status_sessions.revoke_all();
+                }
+                let _ = status_hub.publish(
+                    "local-console",
+                    None,
+                    RuntimeEventPayload::SessionState {
+                        state: overlay_state,
+                        reason: Some(format!("status={}", next.state)),
+                    },
+                );
+                last_published_state = Some(next.state.clone());
+            }
+            *update_slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    });
+    // Forward daemon single-writer `user.message` events into the console's
+    // single-writer hub WITHOUT re-numbering `event.seq`, and immediately revoke
+    // all readonly WS sessions upon observing a daemon `SessionState::Stopped` edge.
+    let relay_endpoint = endpoint.clone();
+    let relay_hub = runtime_hub.clone();
+    let relay_task = tokio::spawn(async move {
+        let ipc = LocalIpcClient::new(relay_endpoint);
+        let mut connected_once = false;
+        loop {
+            match ipc
+                .subscribe_delivery_events(
+                    String::new(),
+                    vec![
+                        cua_contract::RuntimeEventTopic::UserMessage,
+                        cua_contract::RuntimeEventTopic::SessionState,
+                    ],
+                )
+                .await
+            {
+                Ok(mut rx) => {
+                    if connected_once {
+                        relay_hub.begin_remote_epoch();
+                    }
+                    connected_once = true;
+                    while let Some(event) = rx.recv().await {
+                        match &event.payload {
+                            RuntimeEventPayload::SessionState {
+                                state: OverlaySessionState::Stopped,
+                                reason,
+                            } => {
+                                relay_sessions.revoke_all();
+                                let _ = relay_hub.publish(
+                                    "local-console",
+                                    None,
+                                    RuntimeEventPayload::SessionState {
+                                        state: OverlaySessionState::Stopped,
+                                        reason: reason.clone(),
+                                    },
+                                );
+                            }
+                            RuntimeEventPayload::UserMessage(_) => {
+                                let _ = relay_hub.forward_daemon_event(event);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    });
+    let wait_for_stop = async {
+        while !stop.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    tokio::select! {
+        signal = tokio::signal::ctrl_c() => {
+            signal?;
+        }
+        () = wait_for_stop => {}
+    }
+    relay_task.abort();
+    status_task.abort();
+    handle.shutdown().await;
+    Ok(())
+}
+
+fn print_prompt_result(cli: &Cli, outcome: &brain_run::BrainRunOutcome) -> Result<(), Error> {
+    let result = &outcome.result;
+    if cli.json {
+        let payload = brain_run::serialize_run_json(result, &outcome.telemetry)?;
+        print_result_localized(&payload, true, Locale::En)?;
+    } else {
+        println!("task_id              {}", result.task_id);
+        println!("session_id           {}", result.session_id);
+        println!("route                {}", result.route);
+        println!("local_only           {}", result.local_only);
+        println!("completed            {}", result.completed);
+        println!("hit_round_limit      {}", result.hit_round_limit);
+        println!("actions_planned      {}", result.actions_planned);
+        println!("actions_executed     {}", result.actions_executed);
+        println!("cost_micro_usd       {}", result.cost_micro_usd);
+        println!("summary              {}", result.summary);
+    }
+    Ok(())
+}
+
+/// Apply single-run CLI overrides (`--provider`, `--model`, `--reasoning-effort`)
+/// to an in-memory copy of `AppConfig` without touching `deskdive.toml` on disk.
+pub(crate) fn apply_run_overrides(
+    app: &deskdive::config::AppConfig,
+    args: &RunArgs,
+) -> Result<deskdive::config::AppConfig, Error> {
+    let mut overridden = app.clone();
+    if let Some(provider_id) = args
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if !overridden.providers.contains_key(provider_id) {
+            return Err(Box::new(CodedError::with_detail(
+                ExitStatusCode::Config,
+                "provider_not_found",
+                format!("Provider '{provider_id}' is not defined in deskdive.toml."),
+                true,
+            )));
+        }
+        overridden.routing.brain = cua_brain::routing::RoleRoute::Named(provider_id.to_owned());
+    }
+    let target_provider_id = overridden.routing.brain.provider().to_owned();
+    if let Some(model_name) = args
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if let Some(provider_cfg) = overridden.providers.get_mut(&target_provider_id) {
+            provider_cfg.model = Some(model_name.to_owned());
+        } else {
+            return Err(Box::new(CodedError::with_detail(
+                ExitStatusCode::Config,
+                "provider_not_found",
+                format!(
+                    "Cannot apply --model '{model_name}': active brain provider '{target_provider_id}' is not defined."
+                ),
+                true,
+            )));
+        }
+        if matches!(
+            overridden.routing.brain,
+            cua_brain::routing::RoleRoute::WithModel { .. }
+        ) {
+            overridden.routing.brain = cua_brain::routing::RoleRoute::WithModel {
+                provider: target_provider_id.clone(),
+                model: model_name.to_owned(),
+            };
+        }
+    }
+    if let Some(raw_effort) = args
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let normalized = cua_brain::routing::normalize_reasoning_effort(raw_effort);
+        if !matches!(
+            normalized.as_str(),
+            "none" | "minimal" | "xlow" | "low" | "medium" | "high" | "xhigh" | "2xhigh" | "3xhigh" | "max"
+        ) {
+            return Err(Box::new(CodedError::with_detail(
+                ExitStatusCode::Config,
+                "invalid_reasoning_effort",
+                format!(
+                    "Unsupported --reasoning-effort '{raw_effort}'; expected one of off|none|xlow|low|medium|high|xhigh|2xhigh|3xhigh|max."
+                ),
+                true,
+            )));
+        }
+        if let Some(provider_cfg) = overridden.providers.get_mut(&target_provider_id) {
+            provider_cfg.reasoning_effort = Some(normalized.clone());
+            provider_cfg.thinking = Some(normalized != "none");
+        } else {
+            return Err(Box::new(CodedError::with_detail(
+                ExitStatusCode::Config,
+                "provider_not_found",
+                format!(
+                    "Cannot apply --reasoning-effort '{raw_effort}': active brain provider '{target_provider_id}' is not defined."
+                ),
+                true,
+            )));
+        }
+    }
+    Ok(overridden)
+}
+
+fn has_explicit_route_override(args: &RunArgs) -> bool {
+    let non_empty = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|text| !text.is_empty())
+    };
+    non_empty(&args.provider) || non_empty(&args.model) || non_empty(&args.reasoning_effort)
+}
+
+pub(crate) fn extract_run_request_overrides(
+    args: &RunArgs,
+) -> Result<cua_brain::zenpi_bridge::BackendRequestOverrides, Error> {
+    if let Some(temp) = args.temperature
+        && (!temp.is_finite() || !(0.0..=2.0).contains(&temp))
+    {
+        return Err(Box::new(CodedError::with_detail(
+            ExitStatusCode::Config,
+            "invalid_temperature",
+            format!("Unsupported --temperature '{temp}'; expected a finite number within 0.0..=2.0."),
+            true,
+        )));
+    }
+    if args.max_tokens == Some(0) {
+        return Err(Box::new(CodedError::with_detail(
+            ExitStatusCode::Config,
+            "invalid_max_tokens",
+            "Unsupported --max-tokens '0'; expected at least 1 token when set.",
+            true,
+        )));
+    }
+    Ok(cua_brain::zenpi_bridge::BackendRequestOverrides {
+        temperature: args.temperature,
+        max_output_tokens: args.max_tokens,
+    })
+}
+
+async fn run_command(cli: &Cli, args: RunArgs) -> Result<(), Error> {
+    let (_, deskdive_app) = management_app_config(cli)?;
+    let deskdive_app = apply_run_overrides(&deskdive_app, &args)?;
+    let request_overrides = extract_run_request_overrides(&args)?;
+    let brain_config = BrainConfig::from_app(&deskdive_app)?.with_request_overrides(request_overrides);
+    let expected_route = brain_config.expected_route();
+    let local_only = brain_config.local_only() || deskdive_app.local_only;
+    let endpoint = ipc_endpoint(cli);
+    let host = ensure_e1_service(cli, args.headless).await?;
+    let resident = resident_status(&endpoint).await?;
+    // Explicit single-run CLI overrides (`--provider`/`--model`/`--reasoning-effort`)
+    // execute on the client-side brain route without modifying the resident daemon's
+    // config; skip the resident-vs-client route label mismatch gate for explicit
+    // overrides while keeping `local_only`, execution-mode, and lease checks intact.
+    if !has_explicit_route_override(&args) {
+        check_route_policy(
+            resident.active_route.as_deref(),
+            expected_route.as_deref(),
+            local_only,
+        )?;
+    }
+    check_execution_mode_policy(resident.settings.mode, deskdive_app.control.execution_mode)?;
+    if let Some(route) = brain_config.route() {
+        let policy = if local_only {
+            cua_brain::local_guard::LocalModePolicy::LocalOnly
+        } else {
+            route.egress
+        };
+        cua_brain::local_guard::check_endpoint_str(policy, route.endpoint.as_str())
+            .map_err(map_brain_error)?;
+    }
+    let run_directory = run_dir()?;
+    let core_client = CoreLocalIpcClient::new(endpoint.clone());
+    if let Some(fresh) = brain_run::enforce_replay_guard(&core_client, &run_directory).await? {
+        tracing::info!(
+            observation_id = fresh.observation_id,
+            "Replay continuation guard cleared by a fresh E1 observation"
+        );
+    }
+    tracing::info!("Attached to the resident rust-cua service");
+    if brain_config.route().is_none() {
+        if cli.json && args.prompt.is_some() {
+            return Err(Box::new(CodedError::with_detail(
+                ExitStatusCode::Config,
+                "model_route_unconfigured",
+                "No model route is configured in deskdive.toml for `run --prompt`; configure a provider/profile or run `kikidive doctor --json`.",
+                true,
+            )));
+        }
+        let work = crate::interactive::attached(&host, args.prompt);
+        return tokio::select! {
+            result = work => result,
+            signal = tokio::signal::ctrl_c() => {
+                signal?;
+                Err(interrupted())
+            }
+        };
+    }
+    let ledger = open_ledger()?;
+    // Every prompt entry point (--prompt and interactive stdin) executes
+    // through the client-selected cua-brain route; the resident model is never
+    // asked to run the task.
+    if let Some(prompt) = args.prompt {
+        let outcome = brain_run::execute_prompt_with_telemetry(
+            &prompt,
+            &brain_config,
+            &endpoint,
+            &ledger,
+            &run_directory,
+            None,
+            brain_run::ChatSessionHooks::default(),
+        )
+        .await?;
+        print_prompt_result(cli, &outcome)?;
+        if outcome.result.hit_round_limit {
+            return Err(Box::new(CodedError::with_detail(
+                ExitStatusCode::Blocked,
+                "round_limit_reached",
+                outcome.result.summary,
+                false,
+            )));
+        }
+        return Ok(());
+    }
+    let mut lines = crate::interactive::console()?;
+    loop {
+        let line = match lines.recv().await {
+            Some(line) => line?,
+            None => return Ok(()),
+        };
+        match line.trim() {
+            "" => continue,
+            "/quit" => return Ok(()),
+            text if text.eq_ignore_ascii_case("quit") => return Ok(()),
+            "/stop" => host.stop().await?,
+            "/pause" => host.pause().await?,
+            "/resume" => host.resume().await?,
+            "/reconnect" => {
+                return Err("Reconnect the monitor at the resident desktop service".into());
+            }
+            _ => {
+                let outcome = brain_run::execute_prompt_with_telemetry(
+                    &line,
+                    &brain_config,
+                    &endpoint,
+                    &ledger,
+                    &run_directory,
+                    None,
+                    brain_run::ChatSessionHooks::default(),
+                )
+                .await?;
+                print_prompt_result(cli, &outcome)?;
+            }
+        }
+    }
+}
+
+async fn execute(cli: Cli) -> Result<(), Error> {
+    match cli.command.clone() {
+        Command::Doctor(args) => {
+            let app = app_config(&cli)?;
+            let hud = cli.hud_options(&app);
+            return crate::doctor::run(&app, args.all_routes, args.auth, cli.json, hud).await;
+        }
+        Command::Console(args) => return run_console(&cli, args.port).await,
+        Command::Targets { action } => {
+            return cua_cli::run_targets(action, &ipc_endpoint(&cli), cli.json).await;
+        }
+        Command::Observe(args) => {
+            return cua_cli::run_observe(args, &ipc_endpoint(&cli), cli.json).await;
+        }
+        Command::Act(args) => {
+            let endpoint = ipc_endpoint(&cli);
+            return cua_cli::run_act(args, &endpoint, cli.json, || async {
+                if crate::e1_client::E1Client::new(endpoint.clone())
+                    .status_full()
+                    .await
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+                let _ = ensure_e1_service(&cli, true).await?;
+                Ok(())
+            })
+            .await;
+        }
+        Command::Windows { action } => {
+            return cua_cli::run_windows(action, cli.json).await;
+        }
+        Command::History { action } => {
+            match action {
+                HistoryAction::List { days } => run_history_list(&cli, days),
+                HistoryAction::Replay {
+                    session_id,
+                    timestamp_ms,
+                    frame_id,
+                } => {
+                    run_history_replay(
+                        &cli,
+                        HistoryReplayArgs {
+                            session_id,
+                            timestamp_ms,
+                            frame_id,
+                        },
+                    )
+                    .await
+                }
+                HistoryAction::Export { days, output } => {
+                    run_history_export(&cli, days, output.as_deref())
+                }
+                HistoryAction::Delete {
+                    session_id,
+                    timestamp_ms,
+                    yes,
+                } => run_history_delete(&cli, session_id, timestamp_ms, yes),
+            }
+        }
+        Command::Skydive { action } => return run_skydive(&cli, action).await,
+        Command::Daemon { action } => {
+            let locale = output_locale(&cli);
+            match action {
+                DaemonAction::Run { headless } => {
+                    let (config_path, app) = management_app_config(&cli)?;
+                    let hud = cli.hud_options(&app);
+                    let server = launch_resident(app, hud, config_path, headless).await?;
+                    match deskdive::daemon::run_server_until_signal(
+                        ipc_endpoint(&cli),
+                        server,
+                    )
+                    .await?
+                    {
+                        Some(ShutdownSignal::SigInt) => Err(Box::new(CodedError::status(
+                            ExitStatusCode::SigInt,
+                            false,
+                        ))),
+                        Some(ShutdownSignal::SigTerm) => Err(Box::new(CodedError::status(
+                            ExitStatusCode::SigTerm,
+                            false,
+                        ))),
+                        None => {
+                            print_result_localized(
+                                &json!({"state": "stopped"}),
+                                cli.json,
+                                locale,
+                            )?;
+                            Ok(())
+                        }
+                    }
+                }
+                DaemonAction::Start => {
+                    let process = LocalDaemonProcess::from_cli(&cli, false);
+                    let pid = process.start().map_err(|error| {
+                        CodedError::with_detail(
+                            ExitStatusCode::Runtime,
+                            "runtime",
+                            format!("Could not start the local service: {error}"),
+                            true,
+                        )
+                    })?;
+                    print_result_localized(&json!({"pid": pid}), cli.json, locale)?;
+                    Ok(())
+                }
+                DaemonAction::Stop => {
+                    let ipc = LocalIpcClient::new(ipc_endpoint(&cli));
+                    let value = ipc_output(ipc.request(IpcRequest::Shutdown).await)
+                        .map_err(|code| Box::new(CodedError::status(code, true)) as Error)?;
+                    print_result_localized(&value, cli.json, locale)?;
+                    Ok(())
+                }
+                DaemonAction::Status => {
+                    let ipc = LocalIpcClient::new(ipc_endpoint(&cli));
+                    let value = ipc_output(ipc.request(IpcRequest::Status).await)
+                        .map_err(|code| Box::new(CodedError::status(code, true)) as Error)?;
+                    print_result_localized(&value, cli.json, locale)?;
+                    Ok(())
+                }
+                DaemonAction::Logs => {
+                    let logs = read_daemon_logs().map_err(|_| {
+                        Box::new(CodedError::status(ExitStatusCode::Runtime, true)) as Error
+                    })?;
+                    print_result_localized(&json!({"logs": logs}), cli.json, locale)?;
+                    Ok(())
+                }
+            }
+        }
+        Command::Bench(args) => {
+            let (_, app) = management_app_config(&cli)?;
+            let root = default_config_dir().ok_or("Home directory unavailable")?;
+            let store = EnvFileStore::new(root.join("env"));
+            let desktop_backend = desktop::platform_desktop()?;
+            let models = deskdive::models::routing::build_models_for_app(&app, &store)?;
+            let capture = control::ControlConfig::from(&app).capture;
+            let attached = if args.gui {
+                Some(ensure_e1_service(&cli, false).await?)
+            } else {
+                None
+            };
+            let session = match &attached {
+                Some(host) => bench::BenchSession::Attached(host, capture),
+                None => bench::BenchSession::Observe(capture),
+            };
+            bench::run_benchmarks(&args.output, &*desktop_backend, &models, Some(session)).await?;
+            if cli.json {
+                let mut report = std::fs::File::open(args.output.join(bench::SUMMARY_JSON))?;
+                let mut stdout = io::stdout().lock();
+                io::copy(&mut report, &mut stdout)?;
+                writeln!(stdout)?;
+            } else {
+                print_result_localized(
+                    &json!({"path": args.output}),
+                    false,
+                    cli.hud_options(&app).locale,
+                )?;
+            }
+            Ok(())
+        }
+        Command::Run(args) => run_command(&cli, args).await,
+        Command::Mcp(args) => {
+            if args.print_config {
+                return print_mcp_config(&cli);
+            }
+            let _ = management_app_config(&cli)?;
+            let host = ensure_e1_service(&cli, false).await?;
+            tracing::info!("MCP ready over the resident rust-cua service");
+            let work = async {
+                mcp::serve_stdio_over_ipc(&host)
+                    .await
+                    .map_err(|error| -> Error { Box::new(error) })
+            };
+            tokio::select! {
+                result = work => result,
+                signal = tokio::signal::ctrl_c() => {
+                    signal?;
+                    Err(interrupted())
+                }
+            }
+        }
+    }
+}
+
+fn dispatch(cli: Cli) -> Result<(), Error> {
+    if let Some(config_dir) = default_config_dir() {
+        crate::redact::sync_redacted_secrets_from_dir(&config_dir);
+    }
+    tracing_subscriber::fmt()
+        .with_writer(|| crate::redact::RedactingWriter(std::io::stderr()))
+        .with_ansi(false)
+        .without_time()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .init();
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(execute(cli));
+    runtime.shutdown_background();
+    result
+}
+
+fn classify(error: &Error) -> ExitStatusCode {
+    if let Some(coded) = error.downcast_ref::<CodedError>() {
+        return coded.exit;
+    }
+    if let Some(replay) = error.downcast_ref::<ReplayError>() {
+        return match replay {
+            ReplayError::HistoryNotFound => ExitStatusCode::Unavailable,
+            ReplayError::SessionBusy { .. } | ReplayError::FreshObservationRequired { .. } => {
+                ExitStatusCode::Blocked
+            }
+            ReplayError::InvalidTrace(_) => ExitStatusCode::Config,
+            ReplayError::OverlayUnavailable(_)
+            | ReplayError::Ledger(_)
+            | ReplayError::Evidence(_) => ExitStatusCode::Unavailable,
+        };
+    }
+    match error.downcast_ref::<ModelError>() {
+        Some(ModelError::Config(_) | ModelError::MissingEnv { .. }) => ExitStatusCode::Config,
+        Some(ModelError::Unavailable(_) | ModelError::ConfigFile { .. }) => ExitStatusCode::Unavailable,
+        _ if matches!(
+            error.downcast_ref::<control::ClaimError>(),
+            Some(control::ClaimError::Busy(_))
+        ) || matches!(
+            error.downcast_ref::<deskdive::host::HostError>(),
+            Some(deskdive::host::HostError::Blocked(_) | deskdive::host::HostError::Busy(_))
+        ) || error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == io::ErrorKind::ResourceBusy) =>
+        {
+            ExitStatusCode::Blocked
+        }
+        _ if error.is::<deskdive::host::HostError>() => ExitStatusCode::Unavailable,
+        _ => ExitStatusCode::Runtime,
+    }
+}
+
+pub fn run_main(bin_name: &'static str) -> ExitCode {
+    if let Some(first) = std::env::args().nth(1)
+        && skydive_cli::is_worker_bootstrap_arg(&first)
+    {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        return match tokio::runtime::Runtime::new() {
+            Ok(runtime) => {
+                let result = runtime.block_on(skydive_cli::run_worker_main(&args));
+                runtime.shutdown_background();
+                match result {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(error) => {
+                        eprintln!("{bin_name}: {}", redact_text(&error.to_string()));
+                        ExitStatusCode::Runtime.into()
+                    }
+                }
+            }
+            Err(_) => ExitStatusCode::Runtime.into(),
+        };
+    }
+    let raw_args: Vec<String> = std::env::args().collect();
+    let json_requested = raw_args
+        .iter()
+        .skip(1)
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| arg == "--json");
+    let matches = match Cli::command()
+        .name(bin_name)
+        .bin_name(bin_name)
+        .try_get_matches_from(&raw_args)
+    {
+        Ok(matches) => matches,
+        Err(err) => {
+            if err.exit_code() == 0 {
+                err.exit();
+            }
+            if json_requested {
+                let detail = redact_text(&err.render().to_string());
+                println!(
+                    "{}",
+                    json!({"ok": false, "error": "usage", "detail": detail.trim()})
+                );
+            }
+            let _ = err.print();
+            return ExitCode::from(err.exit_code() as u8);
+        }
+    };
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(err) => {
+            if json_requested {
+                let detail = redact_text(&err.render().to_string());
+                println!(
+                    "{}",
+                    json!({"ok": false, "error": "usage", "detail": detail.trim()})
+                );
+            }
+            let _ = err.print();
+            return ExitCode::from(err.exit_code() as u8);
+        }
+    };
+    let json_output = cli.json;
+    match dispatch(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            let exit = classify(&error);
+            let announce = error
+                .downcast_ref::<CodedError>()
+                .is_none_or(|coded| coded.announce);
+            let code = error
+                .downcast_ref::<CodedError>()
+                .map_or(exit.name(), |coded| coded.code);
+            if announce {
+                let detail = redact_text(&error.to_string());
+                if json_output {
+                    println!(
+                        "{}",
+                        json!({"ok": false, "error": code, "detail": detail})
+                    );
+                }
+                eprintln!("{bin_name}: {detail}");
+            }
+            exit.into()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_broken_setting_does_not_keep_a_command_from_running() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("deskdive.toml");
+        std::fs::write(
+            &path,
+            "version = 1\n[control]\npacing = \"warp\"\nmodel_timeout_secs = 20\n",
+        )
+        .expect("write");
+        let file = path.to_str().expect("a UTF-8 path");
+        let cli = Cli::parse_from(["kikidive", "--config", file, "doctor"]);
+        for app in [
+            app_config(&cli).expect("diagnostics load"),
+            management_app_config(&cli).expect("the service loads").1,
+        ] {
+            assert_eq!(app.control.model_timeout_secs, Some(20));
+            assert_eq!(app.control.pacing, Default::default());
+        }
+
+        std::fs::write(&path, "version = [").expect("write");
+        assert!(app_config(&cli).is_err() && management_app_config(&cli).is_err());
+    }
+
+    #[test]
+    fn local_daemon_process_preserves_headless_flag_for_run_cold_start() {
+        let cli = Cli::parse_from(["kikidive", "--json", "run", "--prompt", "hi", "--headless"]);
+        let Command::Run(run_args) = &cli.command else {
+            panic!("expected Run command");
+        };
+        assert!(run_args.headless);
+        assert!(LocalDaemonProcess::from_cli(&cli, run_args.headless).headless);
+
+        let cli_gui = Cli::parse_from(["kikidive", "--json", "run", "--prompt", "hi"]);
+        let Command::Run(gui_args) = &cli_gui.command else {
+            panic!("expected Run command");
+        };
+        assert!(!gui_args.headless);
+        assert!(!LocalDaemonProcess::from_cli(&cli_gui, gui_args.headless).headless);
+    }
+
+    #[test]
+    fn cli_run_parses_reasoning_effort_provider_model_and_overrides_without_mutating_disk() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let toml_path = tmp.path().join("deskdive.toml");
+        let original_toml = r#"
+version = 1
+
+[providers.ds_flash]
+kind = "deepseek"
+model = "deepseek-flash"
+reasoning_effort = "high"
+
+[providers.ds_pro]
+kind = "deepseek"
+model = "deepseek-v4-pro"
+reasoning_effort = "low"
+
+[routing]
+brain = "ds_flash"
+"#;
+        std::fs::write(&toml_path, original_toml).expect("write toml");
+        let app = deskdive::config::AppConfig::from_file(&toml_path).expect("load toml");
+
+        for (effort_arg, expected_effort, expected_thinking) in [
+            ("off", "none", Some(false)),
+            ("low", "low", Some(true)),
+            ("high", "high", Some(true)),
+        ] {
+            let cli = Cli::try_parse_from([
+                "kikidive",
+                "--json",
+                "run",
+                "--prompt",
+                "check screen",
+                "--reasoning-effort",
+                effort_arg,
+                "--provider",
+                "ds_pro",
+                "--model",
+                "deepseek-flash",
+            ])
+            .expect("parse run args");
+            let Command::Run(run_args) = &cli.command else {
+                panic!("expected Run command");
+            };
+            assert_eq!(run_args.reasoning_effort.as_deref(), Some(effort_arg));
+            assert_eq!(run_args.provider.as_deref(), Some("ds_pro"));
+            assert_eq!(run_args.model.as_deref(), Some("deepseek-flash"));
+
+            let overridden = apply_run_overrides(&app, run_args).expect("apply overrides");
+            let brain = BrainConfig::from_app(&overridden).expect("resolve brain config");
+            let route = brain.route().expect("brain route");
+            assert_eq!(route.provider_name, "ds_pro");
+            assert_eq!(route.model.as_deref(), Some("deepseek-flash"));
+            assert_eq!(route.reasoning_effort.as_deref(), Some(expected_effort));
+            assert_eq!(route.thinking, expected_thinking);
+            assert!(route.supports_vision(), "deepseek-flash must support vision");
+        }
+
+        // Disk config must remain untouched.
+        let on_disk = std::fs::read_to_string(&toml_path).expect("read toml");
+        assert_eq!(on_disk, original_toml);
+    }
+
+    #[test]
+    fn cli_run_json_serializes_telemetry_fields_without_secrets_or_reasoning_text() {
+        let task_id = Uuid::new_v4();
+        let session_id = Uuid::new_v4();
+        let result = brain_run::BrainRunResult {
+            task_id,
+            session_id,
+            route: "ds_flash/deepseek-flash".into(),
+            provider: "ds_flash".into(),
+            model: "deepseek-flash".into(),
+            local_only: false,
+            completed: true,
+            hit_round_limit: false,
+            summary: "Done".into(),
+            actions_planned: 2,
+            actions_executed: 2,
+            cost_micro_usd: 0,
+            usage: json!({
+                "input_tokens": 1200,
+                "cached_input_tokens": 800,
+                "output_tokens": 150,
+                "reasoning_tokens": 60,
+                "total_tokens": 1350,
+            }),
+            evidence: crate::replay::B1TaskEvidence {
+                schema_version: crate::replay::B1_EVIDENCE_SCHEMA_VERSION,
+                task_id,
+                session_id,
+                timestamp_ms: 1000,
+                model_route: crate::replay::B1ModelRoute {
+                    role: "brain".into(),
+                    provider: "ds_flash".into(),
+                    model: "deepseek-flash".into(),
+                },
+                cost_micro_usd: 0,
+                action_receipt: None,
+                replay: None,
+            },
+            replay_completed: false,
+            replay_elapsed_ms: 0,
+            stopped: false,
+            warnings: Vec::new(),
+        };
+        let telemetry = brain_run::BrainRunTelemetry {
+            provider: "ds_flash".into(),
+            model: "deepseek-flash".into(),
+            reasoning_effort: Some("low".into()),
+            thinking_enabled: true,
+            prompt_tokens: 1200,
+            completion_tokens: 150,
+            reasoning_tokens: 60,
+            cached_tokens: 800,
+            elapsed_ms: 1450,
+            first_action_ms: Some(420),
+            turns: 2,
+            steps_executed: 2,
+        };
+        let serialized = brain_run::serialize_run_json(&result, &telemetry).expect("serialize");
+        let t = serialized.get("telemetry").expect("telemetry object");
+        assert_eq!(t["provider"], "ds_flash");
+        assert_eq!(t["model"], "deepseek-flash");
+        assert_eq!(t["reasoning_effort"], "low");
+        assert_eq!(t["thinking_enabled"], true);
+        assert_eq!(t["prompt_tokens"], 1200);
+        assert_eq!(t["completion_tokens"], 150);
+        assert_eq!(t["reasoning_tokens"], 60);
+        assert_eq!(t["cached_tokens"], 800);
+        assert_eq!(t["elapsed_ms"], 1450);
+        assert_eq!(t["first_action_ms"], 420);
+        assert_eq!(t["turns"], 2);
+        assert_eq!(t["steps_executed"], 2);
+        assert!(t.get("reasoning_content").is_none());
+        assert!(t.get("api_key").is_none());
+    }
+}

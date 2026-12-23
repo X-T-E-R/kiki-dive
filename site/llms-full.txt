@@ -1,0 +1,109 @@
+# Kiki Dive — Full Reference (Desktop 0.6.0 pre-release source snapshot; Windows x64 ZIP publishes when tagged)
+
+## What is Kiki Dive?
+
+Kiki Dive is a Windows-first desktop AI assistant from X-T-E-R. It works in the apps already open on your computer: you watch pointer and key hints, take over the keyboard and mouse with `Alt+T`, and hand control back to the assistant without restarting the task or retyping the prompt.
+
+Public fact card: `Kiki Dive | Desktop 0.6.0 (pre-release source snapshot; Windows x64 ZIP publishes when tagged) | Windows x64 | visible input HUD | Alt+T takeover and handback | BYOK chat | separate CLI/MCP | macOS arm64 preview`.
+
+- Desktop package: `kiki-dive.exe` (GUI) inside `kiki-dive-0.6.0-windows-x64.zip`, which publishes when tagged; the 0.6.0 source snapshot is pre-release. Keep the companion DLLs and `bin/` folder together. Until the tagged ZIP is published, build the desktop package from source with `scripts/package-desktop.ps1` (see [Build and contribute](https://github.com/X-T-E-R/kiki-dive#build-and-contribute)).
+- Shell: native Rust desktop shell on Native Shell (NSH). It does not use Electron or a WebView. The Windows x64 desktop package is about 43 MB and bundles the companion libraries and speech worker.
+- Interface language: the desktop UI uses Chinese labels.
+- Platforms: Windows x64 is the primary target. A macOS Apple Silicon build is a preview: launch and rendering were checked, interactive input was not validated, and it has no Windows on-screen input HUD. The desktop app does not advertise a Linux build.
+
+## Control: takeover, pause and stop
+
+- Direct execution is the default mode; step-by-step confirmation is a separate option you can enable.
+- `Alt+T` toggles manual takeover and handback while the assistant is on. The floating card also offers takeover and handback controls. Key and mouse actions not yet sent are held during takeover.
+- "Pause when I move the mouse" is optional and off by default; when enabled, the default movement threshold is 6 px. Both the toggle and threshold are user settings.
+- Emergency stop with default settings is double-tap `Esc` or `Ctrl+Alt+Shift+Backspace`. Saying "stop" by voice only ends the current task and does not replace the emergency-stop hotkey.
+- A foreground task uses the real desktop keyboard and mouse, so actions appear in the app you are watching.
+- On Windows, the app requests capture exclusion (`WDA_EXCLUDEFROMCAPTURE`) for its floating assistant and input overlay; whether exclusion applies depends on the capture path and OS support.
+
+## Models and data
+
+Bring-your-own-model chat and the optional SkyDive real-time connection are two separate routes.
+
+- `通用对话` (chat): configure OpenAI, Anthropic, Gemini, Ollama or a compatible endpoint, including DeepSeek through a compatible provider. Choose a model with tool-calling and image-input support; the `0.6.0` router treats `deepseek-v4-pro` as text-only.
+- Hosted chat sends screenshots and text to the provider you configure and may charge for usage. There is no fixed price list here; billing depends on your chosen provider.
+- Real-time `SkyDive` (WebRTC) is a separate route that requires its own access and can transmit screen video and microphone audio. A chat API key does not grant Skydive access.
+- Local speech recognition and synthesis require compatible speech model files. They do not make cloud inference offline. On the final `0.6.0` package, real microphone input and speaker interruption have not completed whole-package validation, so Kiki Dive is not marketed as a fully offline assistant.
+- You can view and copy your own saved service keys from the desktop settings.
+
+## Install and first task (Windows x64)
+
+1. Desktop 0.6.0 is a pre-release source snapshot; the Windows x64 ZIP publishes when tagged. Until then, build the desktop package from source as described in [Build and contribute](https://github.com/X-T-E-R/kiki-dive#build-and-contribute), or watch [Releases](https://github.com/X-T-E-R/kiki-dive/releases). Once the tagged ZIP is published, verify the checksum listed on the release page, extract the entire folder, and run `kiki-dive.exe`. Do not move the EXE alone; the DLLs and `bin/` are part of the package. Closing the settings window leaves the app in the tray; use the tray "退出" item to quit.
+2. No key is required just to check rendering. Under `执行与快捷键`, confirm the local control service is online. Under `外观与提示 → 试看操作提示 → 试看`, the pointer and key hints appear on the main screen without clicking or typing. This only checks display; it is not a completed AI task. If the service is offline, reconnect; if the global-hotkey warning persists, check for a hotkey listener conflict.
+3. `First task`: add a tool-capable, image-capable model under `通用对话 → 添加一个模型服务`, test the connection, and select it as primary. For DeepSeek, use `自定义兼容服务`, fill in the endpoint and a vision-capable model ID, and confirm `支持看图`. With a blank standard Notepad window open, send: "点击记事本，在末尾输入 `hello world`，然后按 Ctrl+A 选中它，不保存。" Verify the selected text with the space in Notepad itself, not the chat transcript.
+4. `Takeover test`: on another blank page send: "写 `AI 1`，等待 5 秒，然后在文末另起一行写 `AI 2`。不要保存。" Press `Alt+T` as soon as the first line appears, confirm the taken-over state, type `ME` on the next line, wait past the original delay, then press `Alt+T` again. The result should contain `AI 1`, `ME`, `AI 2` in order. To stop rather than hand back, double-tap `Esc` and confirm "已急停"; re-enable the service from `执行与快捷键`.
+
+## Developer integration: CLI and MCP
+
+The CLI is separate from the desktop bundle; the desktop package does not contain it.
+
+```powershell
+cargo build --locked --no-default-features --release -p rust-cua --bin kikidive
+.\target\release\kikidive.exe doctor --json
+.\target\release\kikidive.exe mcp --print-config
+```
+
+- Requires Rust ≥1.97; on Windows also Visual Studio C++ tools, CMake and libclang.
+- `kikidive mcp --print-config` prints a local command array under `mcp.servers.rust-cua` and exits. Put the absolute path in your MCP client's `command` and `mcp` in its `args`; client JSON wrappers differ.
+- The stdio server itself is `kikidive mcp`. Check `tools/list` and call `session_status` first, then `desktop_observe({})` on a test desktop; the first connection is working when the observation shows Notepad, not only the desktop background.
+- The six desktop tools are `desktop_observe`, `desktop_act`, `overlay_annotate`, `session_status`, `session_resume` and `session_stop`. `session_resume` checks local state; it does not release a human pause.
+- Optional host integrations are outside those six tools: remote computers and VMs require an available provider on `kiki.cua.provider.v1`; Android requires adb and an authorized device; Ego browser automation and external MCP clients require their own runtimes or services.
+
+## Evidence scope and limits
+
+- Desktop package ~43 MB; on a clean configuration, new directory and PATH limited to system directories, the control service was recorded ready in 1.7 s, with another run at 0.72 s. This is not a general startup-time distribution or memory benchmark.
+- The Windows Notepad main-path record (click → `Ctrl+End` → type → `Ctrl+A`, about 1 s, no confirmation prompt, clean exit) is a single recorded scenario. It is not a success-rate claim for arbitrary cloud-model tasks.
+- 4K and mixed-DPI behaviour was validated on earlier plugin builds and in source; models can still mis-pick coordinates, and elevated windows report `uipi_elevated_window`.
+- macOS arm64 preview covers launch, rendering and exit only.
+- Demo video and screenshots show specific builds and setups; composite hint recordings made for viewing do not prove what the model's observation image contains.
+
+## Comparison: when to choose something else
+
+| If you want… | Start with | Trade-off |
+| --- | --- | --- |
+| A visible handoff in the Windows app you already have open | **Kiki Dive** | Native Rust shell, configurable mouse yield and explicit Alt+T handoff. Foreground actions share your real desktop. UI uses Chinese labels. |
+| Real-time voice and screen control inside ChatGPT | [OpenAI Skydive](https://developers.openai.com/codex/features/skydive) | Already supports Windows, annotations and takeover. Check account eligibility and usage. |
+| A terminal-first native Rust controller with MCP and a HUD | [DeskDive](https://github.com/lymvista/DeskDive) | Kiki Dive builds on DeskDive. Choose upstream for its TUI and single-binary distribution. |
+| Background tools for an agent you already run | [Cua Driver](https://github.com/trycua/cua/tree/main/libs/cua-driver) | Native local CLI and MCP, no VM required. Bring the agent. |
+| Local and remote operators built around a GUI model | [UI-TARS Desktop](https://github.com/bytedance/UI-TARS-desktop) | Desktop and browser operators with a different model and setup path. |
+| A separate computer for unattended work | [Bytebot](https://github.com/bytebot-ai/bytebot) | Self-hosted virtual desktop rather than your open Windows session. |
+
+## FAQ
+
+### Which Windows desktop AI lets me watch and take over mid-task?
+If you need to see pointer movement, clicks and key presses in your current app and decide when to hand control back, Kiki Dive's Windows build provides a floating assistant and `Alt+T` takeover. Foreground actions use your real keyboard and mouse; if you only want another agent to work in the background, compare [Cua Driver](https://github.com/trycua/cua/tree/main/libs/cua-driver).
+
+### Is there a Skydive alternative with DeepSeek BYOK?
+Kiki Dive's 通用对话 can connect to DeepSeek-compatible endpoints. For a model to see the screen, check the specific model's image input and tool-calling support; the `0.6.0` router treats `deepseek-v4-pro` as text-only. Real-time SkyDive is a separate connection; bringing a DeepSeek key does not grant access to that service.
+
+### How are takeover, mouse-yield pause and emergency stop different?
+Kiki Dive toggles manual takeover with `Alt+T` by default, and pressing it again hands control back. "Pause when I move the mouse" is off by default and has an adjustable threshold when enabled. Emergency stop with default settings is double-tap `Esc` or `Ctrl+Alt+Shift+Backspace`. Saying "stop" by voice only ends the current task and is not a substitute for the emergency-stop hotkey.
+
+### Does the pointer trail I see block the AI from reading the screen?
+On Windows, Kiki Dive draws pointer and key hints separately from desktop content and asks the OS to exclude the overlay from capture. Whether exclusion applies depends on the system and capture path; check the actual observation image. Demo recordings made for people can composite the hint layer separately and cannot be used to judge what the model sees.
+
+### Do Kiki Dive's voice and screen stay on my machine?
+Local recognition and speech need the corresponding speech model files. With cloud chat, screenshots and text can still be sent to the selected provider; the real-time connection can also transmit screen video and microphone audio. True microphone and speaker interruption was not validated on the full package for `0.6.0`, so it cannot be described as a fully offline assistant.
+
+### What are the relationships between Kiki Dive, DeskDive, UI-TARS and Skydive?
+Kiki Dive is developed on top of DeskDive and provides its own native graphical UI, floating assistant and release packages. It is not an OpenAI product. [Skydive](https://developers.openai.com/codex/features/skydive) is a ChatGPT desktop feature; [UI-TARS Desktop](https://github.com/bytedance/UI-TARS-desktop) focuses on GUI models with local, remote and browser operators. For Kiki Dive downloads, use `X-T-E-R/kiki-dive`.
+
+### Can the desktop app use MCP to control phones and virtual machines?
+The desktop package runs `kiki-dive.exe`; developers separately build the `kikidive` CLI, which provides six desktop tools through `kikidive mcp`. Remote computers or VMs are connected through a provider compatible with `kiki.cua.provider.v1`, Android requires adb, and Ego is a browser tool. These are not remote devices included in the six desktop methods.
+
+## Canonical URLs
+
+- Repository: https://github.com/X-T-E-R/kiki-dive
+- Releases: https://github.com/X-T-E-R/kiki-dive/releases
+- Homepage (English): https://x-t-e-r.github.io/kiki-dive/
+- Homepage (Chinese): https://x-t-e-r.github.io/kiki-dive/zh/
+- LLM index: https://x-t-e-r.github.io/kiki-dive/llms.txt
+- Sitemap: https://x-t-e-r.github.io/kiki-dive/sitemap.xml
+
+## Attribution
+
+Kiki Dive is developed on top of the upstream [DeskDive](https://github.com/lymvista/DeskDive) project. The two projects have separate releases and installation instructions; choose `X-T-E-R/kiki-dive` for Kiki Dive. Third-party provenance is listed in the repository's `THIRD_PARTY_MANIFEST.md` and `NOTICE`.

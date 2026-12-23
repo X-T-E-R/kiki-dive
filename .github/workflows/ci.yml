@@ -1,0 +1,81 @@
+name: CI
+
+"on":
+  pull_request:
+    branches: [main, integration]
+  push:
+    branches: [main, integration]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  core:
+    name: CI / Core
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check -p cua-kiki-bridge --no-default-features --locked
+      - run: cargo test -p cua-contract --locked
+      - run: cargo test -p cua-kiki-bridge --no-default-features --locked
+      - name: No desktop UI below the desktop app
+        run: |
+          for package in cua-kiki-bridge deskdive kiki-desktop-core; do
+            if cargo tree --locked -p "$package" -e normal --prefix none | grep -E '^(nsh|kiki-dive)'; then
+              echo "$package depends on the UI" >&2
+              exit 1
+            fi
+          done
+
+  linux:
+    name: CI / Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install test dependencies
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth alsa-utils
+      - run: cargo check --locked --all-targets
+      - run: xvfb-run -a cargo test --locked --lib
+
+  macos:
+    name: CI / macOS
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked --all-targets
+      - run: cargo test --locked --lib
+      - name: Desktop app
+        run: cargo test --locked -p kiki-desktop-core -p kiki-dive
+
+  windows:
+    name: CI / Windows
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked --all-targets
+      - run: cargo test --locked --lib
+      - name: Desktop app
+        run: cargo test --locked -p kiki-desktop-core -p kiki-dive

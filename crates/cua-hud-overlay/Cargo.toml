@@ -1,0 +1,32 @@
+[package]
+name = "cua-hud-overlay"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Pure Rust adaptive native runtime feedback HUD (tiny-skia + cosmic-text, zero WebView)"
+license = "MIT OR Apache-2.0"
+
+[lints]
+workspace = true
+
+[dependencies]
+cosmic-text = "0.19"
+cua-contract = { path = "../cua-contract" }
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+tracing = "0.1"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,23 @@
+Kiki Dive is dual-licensed under either of:
+
+- MIT License (see LICENSE-MIT or https://opensource.org/licenses/MIT)
+- Apache License, Version 2.0 (see LICENSE-APACHE or https://www.apache.org/licenses/LICENSE-2.0)
+
+at your option, except where individual components, vendored crates, or model
+packs specify their own license terms.
+
+Component-specific licenses (included in THIRD_PARTY_LICENSES/)
+---------------------------------------------------------------
+- `zenpi-embedded` (embedded agent runtime): licensed under
+  `MIT + NO CLAUDE License (MITNC-1.0)`; see
+  `THIRD_PARTY_LICENSES/zenpi-embedded-MITNC-1.0.txt`.
+- `Native Shell (nsh)` (desktop UI framework): Apache License, Version 2.0; see
+  `THIRD_PARTY_LICENSES/nsh-Apache-2.0.txt`.
+- `crossterm` (vendored terminal crate): MIT License; see
+  `THIRD_PARTY_LICENSES/crossterm-MIT.txt`.
+- `xa11y`, `voice-transcribe`, `cua-perception`: MIT License.
+- `Lucide` (desktop SVG icons): ISC License, with portions under MIT; see
+  `THIRD_PARTY_LICENSES/lucide-ISC.txt`.
+
+See `NOTICE` and `THIRD_PARTY_LICENSES/` for full attribution and bundled
+third-party license texts.

@@ -1,0 +1,26 @@
+[package]
+name = "cua-contract"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Pure protocol types and contracts shared across Kiki Dive crates"
+license = "MIT OR Apache-2.0"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+delivery = []
+delivery-schema = ["delivery", "dep:schemars"]
+
+[dependencies]
+schemars = { version = "1", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+rmp-serde = "1"

@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kiki Dive vs OpenAI Skydive: Which Windows Desktop AI Fits You | Kiki Dive</title>
+  <meta name="description" content="Factual comparison of Kiki Dive and OpenAI Skydive as of December 23, 2026: platform, takeover controls, model choice, data flow and when to choose another tool.">
+  <link rel="canonical" href="https://x-t-e-r.github.io/kiki-dive/openai-skydive-alternative/">
+  <link rel="describedby" href="https://x-t-e-r.github.io/kiki-dive/llms.txt" type="text/plain">
+  <link rel="stylesheet" href="../styles.css">
+
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="Kiki Dive">
+  <meta property="og:title" content="Kiki Dive vs OpenAI Skydive (December 2026)">
+  <meta property="og:description" content="A Windows desktop AI with a visible Alt+T handoff and BYOK chat, compared with OpenAI Skydive.">
+  <meta property="og:url" content="https://x-t-e-r.github.io/kiki-dive/openai-skydive-alternative/">
+  <meta property="og:image" content="https://x-t-e-r.github.io/kiki-dive/assets/kiki-dive-social-preview.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Kiki Dive brand card: Watch it work. Take over for a step. Hand it back. Native Rust Windows desktop AI with Alt+T takeover.">
+
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Kiki Dive vs OpenAI Skydive (December 2026)">
+  <meta name="twitter:description" content="A Windows desktop AI with a visible Alt+T handoff and BYOK chat, compared with OpenAI Skydive.">
+  <meta name="twitter:image" content="https://x-t-e-r.github.io/kiki-dive/assets/kiki-dive-social-preview.png">
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "Article",
+        "headline": "Kiki Dive vs OpenAI Skydive",
+        "datePublished": "2026-12-15",
+        "dateModified": "2026-12-23",
+        "inLanguage": "en",
+        "mainEntityOfPage": "https://x-t-e-r.github.io/kiki-dive/openai-skydive-alternative/",
+        "about": { "@id": "https://x-t-e-r.github.io/kiki-dive/#app" },
+        "author": { "@type": "Organization", "name": "X-T-E-R" },
+        "image": "https://x-t-e-r.github.io/kiki-dive/assets/kiki-dive-social-preview.png",
+        "description": "Comparison of Kiki Dive and OpenAI Skydive covering platform, takeover controls, model choice and data flow."
+      },
+      {
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "How does Kiki Dive differ from OpenAI Skydive?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "OpenAI Skydive is a feature of the ChatGPT desktop app with its own access requirements and takeover controls. Kiki Dive is an independent Windows desktop app with a native Rust shell, visible pointer and key hints, an Alt+T takeover and handback, and bring-your-own-model chat."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Can Kiki Dive use DeepSeek or a local model?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Kiki Dive's 通用对话 supports OpenAI, Anthropic, Gemini, Ollama and compatible endpoints, including DeepSeek through a compatible provider. Choose a model with tool-calling and image-input support; the 0.6.0 router treats deepseek-v4-pro as text-only."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Does a DeepSeek key also give access to real-time SkyDive?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "No. Real-time SkyDive is a separate WebRTC route with its own access requirements. A chat API key does not provide Skydive access."
+            }
+          }
+        ]
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand-link" href="../" aria-label="Kiki Dive Home">
+        <span class="brand-word">Kiki Dive</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../">Overview</a>
+        <a href="https://github.com/X-T-E-R/kiki-dive/blob/main/CHANGELOG.md">Changelog</a>
+        <a href="./" aria-current="page">vs OpenAI Skydive</a>
+        <a href="../local-first/">Local-First</a>
+        <a href="../zh/">简体中文</a>
+        <a href="https://github.com/X-T-E-R/kiki-dive">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="eyebrow">Comparison · As of December 23, 2026</span>
+      <h1>Kiki Dive vs OpenAI Skydive</h1>
+      <p class="lead">
+        Both act on Windows while you watch. OpenAI Skydive lives inside the ChatGPT desktop app; Kiki Dive is an independent Windows desktop app built around a visible handoff.
+      </p>
+    </section>
+
+    <section aria-labelledby="matrix-heading">
+      <h2 id="matrix-heading">Side-by-side comparison</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Dimension</th>
+              <th class="highlight-col">Kiki Dive (Desktop 0.6.0)</th>
+              <th>OpenAI Skydive</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td data-label="Dimension"><strong>What it is</strong></td>
+              <td data-label="Kiki Dive (Desktop 0.6.0)" class="highlight-col">Independent Windows desktop app on a native Rust shell (NSH, no Electron or WebView), built on the open-source DeskDive project.</td>
+              <td data-label="OpenAI Skydive">A feature of the ChatGPT desktop app, with its own access requirements and usage limits.</td>
+            </tr>
+            <tr>
+              <td data-label="Dimension"><strong>Models</strong></td>
+              <td data-label="Kiki Dive (Desktop 0.6.0)" class="highlight-col">Bring-your-own-model chat: OpenAI, Anthropic, Gemini, Ollama and compatible endpoints, including DeepSeek through a compatible provider. Need tool-calling and image-input support; <code>deepseek-v4-pro</code> is routed as text-only in 0.6.0. Optional SkyDive real-time is a separate route.</td>
+              <td data-label="OpenAI Skydive">Model choice and access are managed by OpenAI inside ChatGPT.</td>
+            </tr>
+            <tr>
+              <td data-label="Dimension"><strong>Platforms</strong></td>
+              <td data-label="Kiki Dive (Desktop 0.6.0)" class="highlight-col">Windows x64 primary target. macOS Apple Silicon is a preview (launch and rendering checked; no input HUD, interactive input not validated). No Linux desktop build advertised.</td>
+              <td data-label="OpenAI Skydive">ChatGPT desktop app on Windows and macOS.</td>
+            </tr>
+            <tr>
+              <td data-label="Dimension"><strong>Takeover</strong></td>
+              <td data-label="Kiki Dive (Desktop 0.6.0)" class="highlight-col">Alt+T toggles manual takeover and handback while the assistant is on; the floating card mirrors it. Optional pause on mouse movement is off by default (6 px threshold when enabled). Emergency stop: double-tap Esc or Ctrl+Alt+Shift+Backspace. Direct execution is default; step-by-step confirmation is optional.</td>
+              <td data-label="OpenAI Skydive">Takeover controls are built into ChatGPT; moving the mouse or typing elsewhere lets you take back control and continue afterward.</td>
+            </tr>
+            <tr>
+              <td data-label="Dimension"><strong>Data flow</strong></td>
+              <td data-label="Kiki Dive (Desktop 0.6.0)" class="highlight-col">Hosted chat receives screenshots and text from the provider you choose. Local Ollama endpoints keep requests on your machine or LAN. SkyDive real-time can transmit screen video and audio.</td>
+              <td data-label="OpenAI Skydive">Real-time screen video and microphone audio are sent to OpenAI.</td>
+            </tr>
+            <tr>
+              <td data-label="Dimension"><strong>Developer surface</strong></td>
+              <td data-label="Kiki Dive (Desktop 0.6.0)" class="highlight-col">Separate <code>kikidive</code> CLI with a stdio MCP server exposing six desktop tools. The desktop package does not contain the CLI.</td>
+              <td data-label="OpenAI Skydive">Consumer desktop app.</td>
+            </tr>
+            <tr>
+              <td data-label="Dimension"><strong>Interface language</strong></td>
+              <td data-label="Kiki Dive (Desktop 0.6.0)" class="highlight-col">Chinese labels in the desktop UI.</td>
+              <td data-label="OpenAI Skydive">ChatGPT app localization.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="caption">OpenAI Skydive details reflect its official documentation and public descriptions as of December 23, 2026. Check <a href="https://developers.openai.com/codex/features/skydive">OpenAI's official page</a> for current availability and usage terms.</p>
+    </section>
+
+    <section aria-labelledby="choose-heading">
+      <h2 id="choose-heading">When not to choose Kiki Dive</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>If you want…</th>
+              <th class="highlight-col">Start with</th>
+              <th>Trade-off</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td data-label="If you want"><strong>A visible handoff in the Windows app you already have open</strong></td>
+              <td data-label="Start with" class="highlight-col"><strong>Kiki Dive</strong></td>
+              <td data-label="Trade-off">Native Rust shell, configurable mouse yield and explicit Alt+T handoff. Foreground actions share your real desktop. UI uses Chinese labels.</td>
+            </tr>
+            <tr>
+              <td data-label="If you want"><strong>Real-time voice and screen control inside ChatGPT</strong></td>
+              <td data-label="Start with" class="highlight-col"><a href="https://developers.openai.com/codex/features/skydive">OpenAI Skydive</a></td>
+              <td data-label="Trade-off">Already supports Windows, annotations and takeover. Check account eligibility and usage.</td>
+            </tr>
+            <tr>
+              <td data-label="If you want"><strong>A terminal-first native Rust controller with MCP and a HUD</strong></td>
+              <td data-label="Start with" class="highlight-col"><a href="https://github.com/lymvista/DeskDive">DeskDive</a></td>
+              <td data-label="Trade-off">Kiki Dive builds on DeskDive. Choose upstream for its TUI and single-binary distribution.</td>
+            </tr>
+            <tr>
+              <td data-label="If you want"><strong>Background tools for an agent you already run</strong></td>
+              <td data-label="Start with" class="highlight-col"><a href="https://github.com/trycua/cua/tree/main/libs/cua-driver">Cua Driver</a></td>
+              <td data-label="Trade-off">Native local CLI and MCP, no VM required. Bring the agent.</td>
+            </tr>
+            <tr>
+              <td data-label="If you want"><strong>Local and remote operators built around a GUI model</strong></td>
+              <td data-label="Start with" class="highlight-col"><a href="https://github.com/bytedance/UI-TARS-desktop">UI-TARS Desktop</a></td>
+              <td data-label="Trade-off">Desktop and browser operators with a different model and setup path.</td>
+            </tr>
+            <tr>
+              <td data-label="If you want"><strong>A separate computer for unattended work</strong></td>
+              <td data-label="Start with" class="highlight-col"><a href="https://github.com/bytebot-ai/bytebot">Bytebot</a></td>
+              <td data-label="Trade-off">Self-hosted virtual desktop rather than your open Windows session.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section aria-labelledby="faq-compare">
+      <h2 id="faq-compare">Comparison FAQ</h2>
+      <div class="faq-list">
+        <article class="faq-item">
+          <h3>How does Kiki Dive differ from OpenAI Skydive?</h3>
+          <p>OpenAI Skydive is a feature of the ChatGPT desktop app with its own access requirements and takeover controls. Kiki Dive is an independent Windows desktop app with a native Rust shell, visible pointer and key hints, an <code>Alt+T</code> takeover and handback, and bring-your-own-model chat.</p>
+        </article>
+        <article class="faq-item">
+          <h3>Can Kiki Dive use DeepSeek or a local model?</h3>
+          <p>Kiki Dive's <code>通用对话</code> supports OpenAI, Anthropic, Gemini, Ollama and compatible endpoints, including DeepSeek through a compatible provider. Choose a model with tool-calling and image-input support; the <code>0.6.0</code> router treats <code>deepseek-v4-pro</code> as text-only.</p>
+        </article>
+        <article class="faq-item">
+          <h3>Does a DeepSeek key also give access to real-time SkyDive?</h3>
+          <p>No. Real-time SkyDive is a separate WebRTC route with its own access requirements. A chat API key does not provide Skydive access.</p>
+        </article>
+      </div>
+    </section>
+
+    <section aria-labelledby="credits-heading">
+      <h2 id="credits-heading">Attribution</h2>
+      <p>Kiki Dive is developed on top of the open-source <a href="https://github.com/lymvista/DeskDive">DeskDive</a> project; the two projects have separate releases and installation instructions. Download Kiki Dive from <a href="https://github.com/X-T-E-R/kiki-dive/releases">X-T-E-R/kiki-dive Releases</a>. Third-party provenance is listed in the repository's <code>THIRD_PARTY_MANIFEST.md</code> and <code>NOTICE</code>.</p>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>Kiki Dive · Desktop 0.6.0</span>
+      <div class="footer-links">
+        <a href="../">Overview</a>
+        <a href="https://github.com/X-T-E-R/kiki-dive/blob/main/CHANGELOG.md">Changelog</a>
+        <a href="https://github.com/X-T-E-R/kiki-dive">GitHub</a>
+        <a href="../llms.txt">llms.txt</a>
+        <a href="../llms-full.txt">llms-full.txt</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

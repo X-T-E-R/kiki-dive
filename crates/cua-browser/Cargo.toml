@@ -1,0 +1,22 @@
+[package]
+name = "cua-browser"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Thin Ego Lite CLI launcher for Kiki Dive (ego.v1)"
+license = "MIT OR Apache-2.0"
+
+[lints]
+workspace = true
+
+[dependencies]
+cua-contract = { path = "../cua-contract" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1"
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
