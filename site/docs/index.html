@@ -1,0 +1,460 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Documentation — Kiki Dive | Multi-Screen CUA, Live HUD, CLI &amp; MCP Reference</title>
+  <meta name="description" content="Complete Kiki Dive documentation: Quick Start, 6 unified screen targets (Desktop, Ego Browser, Android ADB, Remote VM, External MCP), WDA_EXCLUDEFROMCAPTURE HUD, Alt+T handoff, BYOK models, 12 CLI subcommands, and 6 stdio MCP tools.">
+  <link rel="canonical" href="https://x-t-e-r.github.io/kiki-dive/docs/">
+  <link rel="alternate" hreflang="en" href="https://x-t-e-r.github.io/kiki-dive/docs/">
+  <link rel="alternate" hreflang="zh-CN" href="https://x-t-e-r.github.io/kiki-dive/zh/docs/">
+  <link rel="alternate" hreflang="x-default" href="https://x-t-e-r.github.io/kiki-dive/docs/">
+  <link rel="describedby" href="https://x-t-e-r.github.io/kiki-dive/llms.txt" type="text/plain">
+  <link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/fonts/fonts.css">
+  <link rel="stylesheet" href="../styles.css">
+  <link rel="stylesheet" href="../docs.css">
+
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Kiki Dive">
+  <meta property="og:title" content="Kiki Dive Documentation — Control Anything With a Screen">
+  <meta property="og:description" content="Interactive docs for Kiki Dive: Quick Start, 6 target surfaces, live HUD &amp; Alt+T handoff, BYOK &amp; SkyDive routing, 12 CLI commands, and 6 MCP tools.">
+  <meta property="og:url" content="https://x-t-e-r.github.io/kiki-dive/docs/">
+  <meta property="og:image" content="https://x-t-e-r.github.io/kiki-dive/assets/kiki-dive-social-preview.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Kiki Dive Documentation — Control Anything With a Screen.">
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "Kiki Dive Documentation",
+    "dateModified": "2026-12-24",
+    "inLanguage": "en",
+    "mainEntityOfPage": "https://x-t-e-r.github.io/kiki-dive/docs/",
+    "about": { "@id": "https://x-t-e-r.github.io/kiki-dive/#app" },
+    "author": { "@type": "Organization", "name": "X-T-E-R" },
+    "description": "Complete engineering documentation for Kiki Dive: targets, HUD handoff, BYOK models, SkyDive realtime, 12 CLI subcommands, 6 stdio MCP tools, and deskdive.toml configuration."
+  }
+  </script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner" style="max-width: 1320px;">
+      <div style="display:flex;align-items:center;gap:12px;">
+        <button type="button" id="docs-mobile-trigger" class="docs-mobile-trigger" aria-controls="docs-sidebar" aria-expanded="false">Menu</button>
+        <a class="brand-link" href="../" aria-label="Kiki Dive home">
+          <svg class="brand-mark" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+            <rect x="2" y="2" width="60" height="60" rx="15" fill="#F2EFE9" stroke="#C7BFB1" stroke-width="2.5"/>
+            <path d="M11 11H36V22H22V36H11V11Z" fill="#141311"/>
+            <path d="M53 53H28V42H42V28H53V53Z" fill="#141311"/>
+            <rect x="24" y="24" width="16" height="16" fill="#D94626"/>
+          </svg>
+          <span>Kiki Dive</span>
+          <span class="brand-tag">Docs</span>
+        </a>
+      </div>
+      <nav class="nav-links" aria-label="Primary">
+        <a class="nav-hide-mobile" href="../">Home</a>
+        <a class="nav-hide-mobile" href="./" aria-current="page">Docs</a>
+        <a class="nav-hide-mobile" href="../openai-skydive-alternative/">vs Skydive</a>
+        <span class="nav-divider" aria-hidden="true"></span>
+        <a href="../zh/docs/">中文</a>
+        <a class="nav-cta" href="https://github.com/X-T-E-R/kiki-dive">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <div id="docs-backdrop" class="docs-backdrop"></div>
+
+  <div class="docs-layout">
+    <aside id="docs-sidebar" class="docs-sidebar" aria-label="Documentation navigation">
+      <button type="button" id="docs-drawer-close" class="docs-drawer-close">Close &times;</button>
+      <div class="docs-search-wrap">
+        <input id="docs-search" class="docs-search" type="search" placeholder="Filter docs… (e.g. mcp, adb, stroke)" aria-label="Filter documentation sections">
+        <span class="docs-search-kbd" aria-hidden="true">/</span>
+      </div>
+      <div id="docs-search-empty" class="docs-search-empty">No matching chapter. Try <code>mcp</code>, <code>Alt+T</code>, <code>adb</code>, or <code>toml</code>.</div>
+
+      <div class="docs-nav-group">
+        <div class="docs-nav-group-title">Getting Started</div>
+        <ul class="docs-nav-list">
+          <li><a href="#overview" data-keywords="skydive architecture cua targetkind">01 · Overview &amp; Beyond Skydive</a></li>
+          <li><a href="#quick-start" data-keywords="install build cargo package zip prompts">02 · Quick Start</a></li>
+        </ul>
+      </div>
+
+      <div class="docs-nav-group">
+        <div class="docs-nav-group-title">Core Capabilities</div>
+        <ul class="docs-nav-list">
+          <li><a href="#targets" data-keywords="desktop 4k stroke ego browser android adb remote vm uu provider.v1 external mcp">03 · Targets: Control Anything</a></li>
+          <li><a href="#hud-handoff" data-keywords="hud dart trail wda_excludefromcapture alt+t takeover auto_yield esc hotkey">04 · Live HUD &amp; Handoff</a></li>
+          <li><a href="#models" data-keywords="byok deepseek openai anthropic gemini ollama skydive webrtc voice sherpa piper">05 · Models, SkyDive &amp; Voice</a></li>
+        </ul>
+      </div>
+
+      <div class="docs-nav-group">
+        <div class="docs-nav-group-title">Reference</div>
+        <ul class="docs-nav-list">
+          <li><a href="#cli-mcp" data-keywords="kikidive run daemon mcp history doctor bench skydive console targets observe act windows desktop_observe desktop_act">06 · CLI &amp; MCP Reference</a></li>
+          <li><a href="#config" data-keywords="deskdive.toml env unlimited 0 platform matrix license">07 · Configuration &amp; Matrix</a></li>
+        </ul>
+      </div>
+    </aside>
+
+    <main class="docs-content">
+      <div class="docs-hero">
+        <div class="eyebrow-pill"><span class="eyebrow-dot"></span><span>Kiki Dive 0.6.0 · Technical Documentation</span></div>
+        <h1>Control Anything With a Screen.</h1>
+        <p>Everything you need to run Kiki Dive on Windows, attach any vision model or SkyDive realtime route, orchestrate six screen surfaces, and wire <code>kikidive mcp</code> into Claude Code, Cursor, or your own agent.</p>
+      </div>
+
+      <!-- 01. OVERVIEW -->
+      <section id="overview" class="docs-section">
+        <span class="docs-chapter-num">CHAPTER 01</span>
+        <h2>Overview &amp; Beyond Skydive</h2>
+        <p><strong>Kiki Dive</strong> is a next-generation open-source Computer Use Agent (CUA) built as an open, multi-screen evolution beyond OpenAI Skydive. Instead of locking GUI automation inside a closed chat client on a single PC, Kiki Dive separates the floating desktop shell, the single resident control service, the cross-target adapter bus, and the standalone CLI/MCP binary.</p>
+        <ul>
+          <li><strong>No Electron, no WebView2:</strong> The desktop shell (<code>apps/kiki-dive</code>) runs directly on Native Shell (<code>vendor/nsh</code>) with a compact floating assistant card and click-through HUD overlays.</li>
+          <li><strong>Single writable owner:</strong> Every CLI command, MCP call, and desktop action funnels through one resident local IPC service so parallel callers never fight over your pointer.</li>
+          <li><strong>Six canonical targets (<code>crates/cua-targets/src/lib.rs</code>):</strong> <code>LocalDesktop</code>, <code>EgoBrowser</code>, <code>AndroidPhone</code>, <code>RemoteDesktop</code>, <code>IsolatedSeat</code>, and <code>ExternalMcp</code>.</li>
+          <li><strong>Model freedom + bidirectional MCP:</strong> Bring DeepSeek, OpenAI, Anthropic, Gemini, Ollama, or any OpenAI-compatible endpoint — plus an independent SkyDive realtime WebRTC route — while exposing <code>kikidive mcp</code> to external agents.</li>
+        </ul>
+      </section>
+
+      <!-- 02. QUICK START -->
+      <section id="quick-start" class="docs-section">
+        <span class="docs-chapter-num">CHAPTER 02</span>
+        <h2>Quick Start</h2>
+        <p>Desktop <code>0.6.0</code> is currently a pre-release source snapshot; the Windows x64 ZIP publishes on the release tag. Build from source with the Rust <code>&gt;= 1.97</code> toolchain (on Windows: Visual Studio C++ Build Tools, CMake, and libclang).</p>
+
+        <h3>1. Package &amp; launch Windows x64 Desktop</h3>
+        <div class="docs-code-block">
+          <div class="docs-code-head">
+            <span>PowerShell · Windows x64 Desktop Bundle</span>
+            <button type="button" class="copy-btn">Copy</button>
+          </div>
+          <pre><code># Build and package dist\kiki-dive-0.6.0-windows-x64.zip (~43 MB, includes speech runtime)
+.\scripts\package-desktop.ps1
+
+# Extract the entire ZIP (keep companion DLLs and bin/ beside kiki-dive.exe) and run:
+.\kiki-dive.exe</code></pre>
+        </div>
+        <p>Before adding any API key, verify your live HUD immediately inside Settings: open <strong>外观与提示 → 试看操作提示 → 试看</strong> to preview the dart cursor, trail, click ripples, and keystroke bubbles on screen.</p>
+
+        <h3>2. Build &amp; connect standalone <code>kikidive</code> CLI / MCP in 30 seconds</h3>
+        <div class="docs-code-block">
+          <div class="docs-code-head">
+            <span>PowerShell / Bash · Zero-DLL Single Binary</span>
+            <button type="button" class="copy-btn">Copy</button>
+          </div>
+          <pre><code># Build standalone single-file CLI + stdio MCP server (no voice DLLs required)
+cargo build --locked --no-default-features --release -p rust-cua --bin kikidive
+
+# Run environment diagnostics and print ready-to-paste MCP server config
+./target/release/kikidive doctor --json
+./target/release/kikidive mcp --print-config</code></pre>
+        </div>
+
+        <h3>3. Fun first prompts worth trying</h3>
+        <div class="prompt-examples">
+          <div class="prompt-card">
+            <span class="prompt-card-tag">DESKTOP · CONTINUOUS STROKE</span>
+            <p>"Open Paint or Photoshop, switch to the ink brush, and sketch a minimalist rabbit in one continuous <code>stroke</code>. Pause when I press <code>Alt+T</code> so I can add a hat, then finish shading."</p>
+          </div>
+          <div class="prompt-card">
+            <span class="prompt-card-tag">EGO BROWSER · SIGNED-IN TAB</span>
+            <p>"In my already logged-in vendor dashboard tab, filter Q4 Pending invoices, verify the total column, and click Export CSV."</p>
+          </div>
+          <div class="prompt-card">
+            <span class="prompt-card-tag">ANDROID PHONE · ADB</span>
+            <p>"Capture my connected Android screen, scroll down to Developer Options, and toggle Stay Awake."</p>
+          </div>
+          <div class="prompt-card">
+            <span class="prompt-card-tag">CLAUDE CODE / CURSOR · MCP</span>
+            <p>"Use <code>desktop_observe</code> to inspect my running app window, click the failing modal trigger via <code>desktop_act</code>, and verify the new screenshot."</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- 03. TARGETS -->
+      <section id="targets" class="docs-section">
+        <span class="docs-chapter-num">CHAPTER 03</span>
+        <h2>Targets: Control Anything</h2>
+        <p>All execution surfaces map to the six <code>TargetKind</code> variants in <code>crates/cua-targets/src/lib.rs:75-82</code>:</p>
+
+        <div class="docs-table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>TargetKind</th>
+                <th>Surface</th>
+                <th>Transport &amp; Core Capabilities</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>LocalDesktop</code></td>
+                <td>Windows x64 (4K multi-monitor) / macOS preview</td>
+                <td>Direct Win32 mixed-DPI coordinate mapping, continuous point-sequence <code>stroke</code> drawing, live HUD requesting <code>WDA_EXCLUDEFROMCAPTURE</code>, UIPI elevated-window detection.</td>
+              </tr>
+              <tr>
+                <td><code>EgoBrowser</code></td>
+                <td>Logged-in Ego Chromium</td>
+                <td><code>ego_status</code> &amp; <code>ego_run</code> reusing your real signed-in browser context — no QR re-logins or brittle headless scripts.</td>
+              </tr>
+              <tr>
+                <td><code>AndroidPhone</code></td>
+                <td>Physical Android over official <code>adb</code></td>
+                <td><code>phone_devices</code>, <code>phone_screenshot</code> (verified PNG readback), <code>phone_tap</code>, <code>phone_swipe</code>, <code>phone_text</code>, <code>phone_keyevent</code>.</td>
+              </tr>
+              <tr>
+                <td><code>RemoteDesktop</code></td>
+                <td>Remote PCs, NetEase UU Remote, Proxmox/VNC VMs</td>
+                <td>Discovered via the shared <code>kiki.cua.provider.v1</code> lease bus (<code>remote_targets</code>, <code>remote_observe</code>, <code>remote_action</code>, <code>remote_takeover</code>).</td>
+              </tr>
+              <tr>
+                <td><code>IsolatedSeat</code></td>
+                <td>Isolated / hidden desktop seat</td>
+                <td>Strict guarded seat handle with the same zero-local-fallback refusal guarantees as remote targets.</td>
+              </tr>
+              <tr>
+                <td><code>ExternalMcp</code></td>
+                <td>Any external MCP server</td>
+                <td>Built on <code>rmcp</code> over supervised stdio pipes or Streamable HTTP/SSE with reference-only secret config (<code>KeyRef</code>) and optional tool allowlists.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="docs-callout">
+          <strong>Zero silent fallback on remote targets:</strong> Active input is allowed <em>only</em> in <code>TargetDeviceState::OnlineControllable</code>. If a remote machine or VM transitions to <code>HumanTakeover</code>, <code>Offline</code>, <code>Unauthorized</code>, <code>OnlineObserved</code>, <code>ConnectedPendingAuth</code>, or <code>ViewOnly</code>, Kiki Dive returns a structured <code>TargetError</code> and never redirects clicks to your local primary desktop.
+        </div>
+      </section>
+
+      <!-- 04. LIVE HUD & HANDOFF -->
+      <section id="hud-handoff" class="docs-section">
+        <span class="docs-chapter-num">CHAPTER 04</span>
+        <h2>Live HUD &amp; Handoff</h2>
+        <p>Kiki Dive is engineered around transparent collaboration: you see every click, stroke, and keystroke on screen while the model sees only clean application frames.</p>
+        <ul>
+          <li><strong>Spring-driven dart cursor &amp; trail:</strong> Critically damped cursor kinematics with velocity heading tilt, comet tail, click press-compression ripples, and floating keystroke bubbles.</li>
+          <li><strong>Capture exclusion (<code>WDA_EXCLUDEFROMCAPTURE</code>):</strong> On Windows, both the floating assistant pill and the click-through input overlay request exclusion from desktop capture so vision models never hallucinate on their own cursor trails (subject to OS support and capture path).</li>
+          <li><strong>Same-turn <code>Alt+T</code> takeover &amp; handback:</strong> Pressing <code>Alt+T</code> (or clicking the floating assistant button) immediately pauses queued input and invalidates stale actionable observations. Edit the window yourself, then press <code>Alt+T</code> again to re-observe the updated screen and continue the same turn.</li>
+          <li><strong>Independent safety controls:</strong> Direct execution is on by default. Optional mouse-move yield (<code>auto_yield</code>, default off, configurable <code>deadband_px</code>) and step-by-step confirmation (<code>step_confirm</code>) are configured independently from the hardware emergency stop.</li>
+        </ul>
+
+        <h3>Hotkey Cheat Sheet</h3>
+        <div class="docs-table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Shortcut</th>
+                <th>Action</th>
+                <th>Behavior &amp; Recovery</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><kbd>Alt+T</kbd></td>
+                <td>Manual Takeover / Handback</td>
+                <td>Toggles human control on/off within the active turn; re-observes screen upon handback.</td>
+              </tr>
+              <tr>
+                <td><kbd>Esc</kbd> &times;2</td>
+                <td>Hardware Emergency Stop</td>
+                <td>Immediately halts all automation and releases held keys/mouse buttons. Re-enable in <strong>执行与快捷键 → 恢复</strong>.</td>
+              </tr>
+              <tr>
+                <td><kbd>Ctrl+Alt+Shift+Backspace</kbd></td>
+                <td>Alternate Emergency Stop</td>
+                <td>Dedicated chord for full-screen apps that consume single <code>Esc</code> presses.</td>
+              </tr>
+              <tr>
+                <td>Mouse move (<code>auto_yield</code>)</td>
+                <td>Optional Auto-Pause</td>
+                <td>Off by default; enable in Settings with custom pixel threshold (default <code>6 px</code> when enabled).</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 05. MODELS, SKYDIVE & VOICE -->
+      <section id="models" class="docs-section">
+        <span class="docs-chapter-num">CHAPTER 05</span>
+        <h2>Models, SkyDive &amp; Voice</h2>
+        <p>Kiki Dive cleanly decouples BYOK chat models, optional SkyDive realtime streaming, and local speech processing:</p>
+        <ul>
+          <li><strong>BYOK General Chat (<code>通用对话</code>):</strong> Connect OpenAI, Anthropic, Gemini, Ollama, DeepSeek, or any custom OpenAI-compatible HTTP endpoint. Pick a model supporting both <strong>image input</strong> and <strong>tool calling</strong> (note: the <code>0.6.0</code> router treats <code>deepseek-v4-pro</code> as text-only).</li>
+          <li><strong>Explicit model IDs:</strong> Generic and local kinds (<code>openai</code>, <code>openai-compatible</code>, <code>anthropic</code>, <code>gemini-http</code>, <code>ollama</code>) require an explicit <code>model = "..."</code> field so Kiki Dive never silently falls back to stale hardcoded IDs.</li>
+          <li><strong>SkyDive Realtime Route (Optional):</strong> Independent WebRTC video/audio route configured separately from General Chat. <strong>A BYOK chat API key does not grant OpenAI Skydive access</strong>; realtime streaming requires its own gateway authorization.</li>
+          <li><strong>Local Speech Runtime:</strong> The Windows x64 desktop ZIP ships with <code>bin/voice-transcribe.exe</code> and <code>sherpa-onnx</code> / <code>piper</code> companion libraries; download ASR/TTS model weights on demand. Local speech keeps audio synthesis/transcription local while cloud chat endpoints continue receiving task screenshots and prompts.</li>
+        </ul>
+      </section>
+
+      <!-- 06. CLI & MCP REFERENCE -->
+      <section id="cli-mcp" class="docs-section">
+        <span class="docs-chapter-num">CHAPTER 06</span>
+        <h2>CLI &amp; MCP Reference</h2>
+        <p>Verified directly against <code>apps/rust-cua/src/cli_entry.rs</code> and <code>src/mcp/tools.rs</code>. Global flags accepted by every subcommand: <code>--json</code>, <code>--config &lt;TOML&gt;</code>, <code>--locale</code>, <code>--hud-anchor</code>, <code>--hud-style</code>, <code>--hud-scale</code>, <code>--hud-top-offset</code>, <code>--skin</code>.</p>
+
+        <h3>All 12 <code>kikidive</code> CLI Subcommands</h3>
+        <div class="docs-table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Subcommand</th>
+                <th>Key Arguments / Actions</th>
+                <th>Purpose</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>run</code></td><td><code>--prompt TEXT</code>, <code>--headless</code>, <code>--provider</code>, <code>--model</code>, <code>--reasoning-effort</code>, <code>--temperature</code>, <code>--max-tokens</code></td><td>Run an autonomous task through the resident service with optional single-run overrides.</td></tr>
+              <tr><td><code>daemon</code></td><td><code>run [--headless]</code> | <code>start</code> | <code>stop</code> | <code>status</code> | <code>logs</code></td><td>Host or control the single local E1 service.</td></tr>
+              <tr><td><code>mcp</code></td><td><code>[--print-config]</code></td><td>Serve the 6 desktop tools over stdio JSON-RPC, or print a ready client config snippet.</td></tr>
+              <tr><td><code>history</code></td><td><code>list [--days N]</code> | <code>replay</code> | <code>export</code> | <code>delete --yes</code></td><td>Inspect, replay read-only, export JSON, or delete recorded session traces.</td></tr>
+              <tr><td><code>doctor</code></td><td><code>[--auth]</code> <code>[--all-routes]</code></td><td>Check desktop capture, audio tools, workers, and configured model routes.</td></tr>
+              <tr><td><code>bench</code></td><td><code>--output DIR</code> <code>[--gui]</code></td><td>Measure capture latency and selected models (<code>--gui</code> runs OS-GUI-20).</td></tr>
+              <tr><td><code>skydive</code></td><td><code>status</code> | <code>usage</code> | <code>tbo</code> | <code>feedback</code> | <code>connect</code> | <code>replay</code></td><td>Inspect, connect, or offline-replay redacted SkyDive CPR sessions.</td></tr>
+              <tr><td><code>console</code></td><td><code>[--port 38080]</code></td><td>Start the opt-in local loopback web console.</td></tr>
+              <tr><td><code>targets</code></td><td><code>list</code> | <code>select &lt;TARGET_ID&gt;</code> | <code>takeover &lt;on|off|status&gt;</code></td><td>Discover local displays and <code>kiki.cua.provider.v1</code> remote targets and manage Human Takeover.</td></tr>
+              <tr><td><code>observe</code></td><td><code>[--target ID]</code> <code>[--zoom X,Y,W,H]</code> <code>[--overlay none|grid|som]</code> <code>[--max-width PX]</code> <code>[--out PNG]</code></td><td>Capture a PNG screenshot with optional normalized <code>[0..1000]</code> high-DPI zoom crop and overlay.</td></tr>
+              <tr><td><code>act</code></td><td><code>[--target ID]</code> <code>[--actions JSON|@FILE]</code> <code>[--click X,Y]</code> <code>[--type TEXT]</code> <code>[--key COMBO]</code> <code>[--observe-after]</code></td><td>Execute 1..16 deterministic mouse, keyboard, wait, or clipboard actions.</td></tr>
+              <tr><td><code>windows</code></td><td><code>list</code> | <code>focus</code> | <code>restore</code></td><td>Enumerate, focus, restore, or pin visible local desktop windows.</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>6 Stdio MCP Tools (<code>kikidive mcp</code>)</h3>
+        <div class="docs-table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Tool Name</th>
+                <th>Key Parameters</th>
+                <th>Behavior</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>desktop_observe</code></td><td><code>monitor_id</code>, <code>max_size</code>, <code>roi</code>, <code>since_observation_id</code></td><td>Capture a HUD-free JPEG frame; omit unchanged frames using <code>since_observation_id</code>.</td></tr>
+              <tr><td><code>desktop_act</code></td><td><code>envelope</code>, <code>action</code> or <code>update</code></td><td>Submit one action (<code>click</code>, <code>move</code>, <code>drag</code>, <code>scroll</code>, <code>text</code>, <code>key</code>, <code>wait</code>, shapes) or semantic update against the observed envelope.</td></tr>
+              <tr><td><code>overlay_annotate</code></td><td><code>shapes</code> (required), <code>envelope</code>, <code>base_revision</code></td><td>Draw <code>circle</code>, <code>box</code>, <code>arrow</code>, or <code>label</code> on screen; pass <code>shapes: []</code> to clear.</td></tr>
+              <tr><td><code>session_status</code></td><td><code>{}</code></td><td>Read current session state, generation ID, and revision counters.</td></tr>
+              <tr><td><code>session_resume</code></td><td><code>{}</code></td><td><strong>Read-only check</strong> of whether local control has resumed; cannot clear a human pause, stop, or pending review.</td></tr>
+              <tr><td><code>session_stop</code></td><td><code>{}</code></td><td>Immediately stop automation, release held input, and flush audio.</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>Claude Code / Cursor MCP Configuration</h3>
+        <div class="docs-code-block">
+          <div class="docs-code-head">
+            <span>JSON · Paste into your MCP client config</span>
+            <button type="button" class="copy-btn">Copy</button>
+          </div>
+          <pre><code>{
+  "mcpServers": {
+    "kiki-dive": {
+      "command": "C:/path/to/kikidive.exe",
+      "args": ["mcp"]
+    }
+  }
+}</code></pre>
+        </div>
+      </section>
+
+      <!-- 07. CONFIGURATION & MATRIX -->
+      <section id="config" class="docs-section">
+        <span class="docs-chapter-num">CHAPTER 07</span>
+        <h2>Configuration &amp; Matrix</h2>
+        <p>Settings live in <code>~/.kikidive/deskdive.toml</code> (with automatic read-only fallback to <code>~/.config/deskdive/</code>). API keys stay strictly in environment variables or owner-only <code>~/.kikidive/env</code> — never written into <code>deskdive.toml</code> or redacted diagnostic exports. Local loopback endpoints (<code>127.0.0.1</code> / <code>localhost</code>) skip API keys by default.</p>
+
+        <div class="docs-code-block">
+          <div class="docs-code-head">
+            <span>TOML · ~/.kikidive/deskdive.toml (v1)</span>
+            <button type="button" class="copy-btn">Copy</button>
+          </div>
+          <pre><code>version = 1
+
+[providers.main]
+kind = "openai-compatible"
+endpoint = "https://api.deepseek.com"
+api_key_env = "DEEPSEEK_API_KEY"
+model = "your-vision-tool-model-id"
+
+[routing]
+speech = "disabled"
+brain  = { provider = "main" }
+decide = "local"
+motor  = "direct"
+verify = "os"
+
+[control]
+execution_mode = "standard"   # standard | step_confirm | dry_run | guide
+pacing = "standard"           # quick | standard | calm
+model_timeout_secs = 60
+
+[skydive]
+max_tool_result_bytes = 0     # 0 = channel limit (no artificial truncation)
+
+[ui]
+locale = "en"
+hud_scale = 1.0</code></pre>
+        </div>
+
+        <p><strong>Zero means unlimited:</strong> Throughout Kiki Dive's config and CLI, passing <code>0</code> cleanly disables artificial caps where supported — for example, <code>kikidive observe --max-width 0</code> disables PNG downscaling, and <code>max_tool_result_bytes = 0</code> uses the full channel capacity.</p>
+
+        <h3>Platform Support Matrix (<code>0.6.0</code>)</h3>
+        <div class="docs-table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Platform / Component</th>
+                <th>Status</th>
+                <th>Verified Scope</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><strong>Windows x64 Desktop</strong></td><td><span class="tag-yes">Primary</span></td><td>Native Shell floating UI (Chinese UI labels), 4K mixed-DPI input, live HUD with <code>WDA_EXCLUDEFROMCAPTURE</code> request, <code>stroke</code>, <code>Alt+T</code> handoff, double-<code>Esc</code> stop, companion speech runtime.</td></tr>
+              <tr><td><strong>macOS Apple Silicon</strong></td><td><span class="tag-muted">Preview</span></td><td>Ad-hoc signed <code>.app</code> (~36 MB); launch, rendering, and exit verified; no Windows-style on-screen HUD yet.</td></tr>
+              <tr><td><strong>Ego Browser / Android / Remote VM / External MCP</strong></td><td><span class="tag-yes">Integrated</span></td><td>Connected via <code>cua-targets</code> adapters and <code>kiki.cua.provider.v1</code>; separate from the 6 local desktop MCP methods.</td></tr>
+              <tr><td><strong><code>kikidive</code> CLI &amp; MCP</strong></td><td><span class="tag-yes">Standalone</span></td><td>Single-file <code>--no-default-features</code> binary; 12 subcommands + 6 stdio MCP tools.</td></tr>
+              <tr><td><strong>Licensing &amp; Upstream</strong></td><td><span class="tag-yes">Open Source</span></td><td>Core dual-licensed <code>MIT OR Apache-2.0</code>; <code>crates/zenpi-embedded</code> is <code>MITNC-1.0</code>; <code>vendor/nsh</code> is <code>Apache-2.0</code>. Built upon <a href="https://github.com/lymvista/DeskDive">lymvista/DeskDive</a>.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <aside class="docs-toc" aria-label="On this page">
+      <div class="docs-toc-title">On this page</div>
+      <ul class="docs-toc-list">
+        <li><a href="#overview">01 · Overview &amp; Beyond Skydive</a></li>
+        <li><a href="#quick-start">02 · Quick Start</a></li>
+        <li><a href="#targets">03 · Targets: Control Anything</a></li>
+        <li><a href="#hud-handoff">04 · Live HUD &amp; Handoff</a></li>
+        <li><a href="#models">05 · Models, SkyDive &amp; Voice</a></li>
+        <li><a href="#cli-mcp">06 · CLI &amp; MCP Reference</a></li>
+        <li><a href="#config">07 · Configuration &amp; Matrix</a></li>
+      </ul>
+    </aside>
+  </div>
+
+  <footer class="site-footer">
+    <div class="container footer-inner" style="max-width: 1320px;">
+      <div><strong>Kiki Dive</strong> · Documentation · <code>MIT OR Apache-2.0</code> Core</div>
+      <div class="footer-links">
+        <a href="../">Home</a>
+        <a href="../zh/docs/">中文文档</a>
+        <a href="../openai-skydive-alternative/">vs Skydive</a>
+        <a href="../llms.txt">llms.txt</a>
+        <a href="https://github.com/X-T-E-R/kiki-dive">GitHub</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../docs.js"></script>
+</body>
+</html>

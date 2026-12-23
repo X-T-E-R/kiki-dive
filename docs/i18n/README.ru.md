@@ -1,9 +1,9 @@
-# Kiki Dive
+# Kiki Dive — Управляйте любым экраном
 
 <div align="center">
 
-**Настольный ИИ-помощник для Windows, у которого можно перехватить управление.**
-**Смотрите за работой. Возьмите управление на один шаг. Верните его.**
+**Открытый CUA нового поколения и открытая альтернатива OpenAI Skydive.**  
+**Рабочий стол 4K, браузер с вашими сессиями, Android по ADB, удалённые ВМ и MCP в одном движке.**
 
 <p>
   <a href="../../README.md">English</a> |
@@ -16,68 +16,49 @@
 </p>
 
 <p>
-  <a href="https://github.com/X-T-E-R/kiki-dive/releases"><img alt="Pre-release 0.6.0" src="https://img.shields.io/badge/pre--release-0.6.0-D94E28?style=flat-square"></a>
-  <a href="../../LICENSE-MIT"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-111214?style=flat-square"></a>
-  <img alt="Platforms" src="https://img.shields.io/badge/platform-Windows%20x64-555555?style=flat-square">
+  <a href="https://x-t-e-r.github.io/kiki-dive/docs/"><img alt="Docs" src="https://img.shields.io/badge/Docs-Interactive_Site-111214?style=flat-square"></a>
+  <a href="https://github.com/X-T-E-R/kiki-dive/releases"><img alt="Desktop 0.6.0" src="https://img.shields.io/badge/Desktop-0.6.0-D94626?style=flat-square"></a>
+  <a href="../../LICENSE"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-111214?style=flat-square"></a>
 </p>
 
 </div>
 
-Kiki Dive работает в приложениях, которые уже открыты на вашем ПК. Следите за указателем и нажатиями клавиш, нажмите `Alt+T`, чтобы внести свою правку, и нажмите снова, чтобы вернуть управление. Модель подключаете свою. Виртуальная машина не нужна.
-
-Подписи интерфейса на китайском. По умолчанию действия выполняются сразу. Аварийная остановка — двойное нажатие `Esc`. Облачная модель может получать содержимое экрана, за использование может взиматься плата.
+**Beyond OpenAI Skydive** — OpenAI Skydive привязан к закрытому клиенту ChatGPT на одном ПК. **Kiki Dive** полностью открыт, поддерживает любые модели (DeepSeek, OpenAI, Anthropic, Gemini, Ollama) наряду с независимым realtime-маршрутом SkyDive и управляет рабочим столом 4K, браузером Ego с активными сессиями, смартфонами Android по ADB, удалёнными ПК/ВМ и внешними MCP-серверами (без Electron, без WebView2 и без обязательной ВМ).
 
 ---
 
-## Статус версии и сборка (0.6.0)
+## Шесть единых поверхностей (`crates/cua-targets`)
 
-Этот снимок кода — **предварительная публикация (source snapshot) 0.6.0**: сейчас доступен путь сборки из исходников. Архив `kiki-dive-0.6.0-windows-x64.zip` будет опубликован в [GitHub Releases](https://github.com/X-T-E-R/kiki-dive/releases) после выпуска версии; до этого соберите пакет локально командой `.\scripts\package-desktop.ps1`, а при будущей загрузке сверяйте SHA-256 с `SHA256SUMS` на той же странице.
-
-1. Когда ZIP появится, распакуйте папку целиком и запустите `kiki-dive.exe`. Не отделяйте EXE от прилагаемых DLL и папки `bin/`.
-2. Закрытие окна настроек оставляет приложение в трее; для полного выхода используйте **Выход** в трее.
-
----
-
-## Первая задача и перехват управления
-
-- **Сначала без ключа**: в разделе **Выполнение и горячие клавиши** проверьте, что локальная служба управления в сети, а затем в разделе **Внешний вид и подсказки → Просмотр подсказок** посмотрите HUD без клика и ввода.
-- **Первая задача**: в разделе **Обычный чат** добавьте сервис модели (OpenAI, Anthropic, Gemini, Ollama или совместимый endpoint, включая DeepSeek), выберите модель с поддержкой инструментов и изображений и проверьте подключение. Откройте пустой Блокнот и отправьте: «нажми в Блокноте, введи `hello world` в конец и нажми Ctrl+A, не сохраняй». Проверяйте реальное выделение в Блокноте, а не ответ в чате.
-- **Перехват и возврат**: попросите «напиши `AI 1`, подожди 5 секунд и напиши `AI 2` с новой строки». Как только появится первая строка, нажмите `Alt+T`, сами введите `ME` и после окончания ожидания снова нажмите `Alt+T`. Должно получиться по порядку: `AI 1`, `ME`, `AI 2`.
-- **Аварийная остановка**: по умолчанию — двойное нажатие `Esc` или `Ctrl+Alt+Shift+Backspace`. Голосовое «стоп» завершает только текущую задачу. Автоматическая пауза при движении мыши необязательна и по умолчанию выключена.
+- **Рабочий стол 4K (`LocalDesktop`)**: Работает в уже открытых программах Windows. Непрерывный примитив рисования `stroke`, живой HUD с запросом `WDA_EXCLUDEFROMCAPTURE` для чистых кадров модели, перехват и возврат в том же ходе по `Alt+T` и аппаратная аварийная остановка (`Esc` ×2 или `Ctrl+Alt+Shift+Backspace`).
+- **Браузер с вашими сессиями (`EgoBrowser`)**: Прямое подключение к авторизованному Ego Chromium без повторных входов.
+- **Смартфоны Android (`AndroidPhone`)**: Прямое управление через официальный `adb` (проверенные PNG-скриншоты, касания, свайпы, текст, клавиши).
+- **Удалённые ПК, UU Remote и ВМ (`RemoteDesktop` / `IsolatedSeat`)**: Общая шина `kiki.cua.provider.v1` со структурированным отказом при `HumanTakeover` или обрыве связи и нулём случайных кликов по локальному ПК.
+- **Двусторонний MCP (`ExternalMcp` + `kikidive mcp`)**: Подключает внешние MCP-серверы и предоставляет отдельный однофайловый `kikidive mcp` с 6 инструментами рабочего стола для Claude Code и Cursor.
 
 ---
 
-## CLI и MCP (для разработчиков)
+## Быстрый старт и CLI / MCP
 
-CLI `kikidive` — отдельный бинарник, он не входит в настольный ZIP. Требуется Rust 1.97 или новее.
+> См. **[интерактивный сайт](https://x-t-e-r.github.io/kiki-dive/ru/)** и **[полную документацию](https://x-t-e-r.github.io/kiki-dive/docs/)**.
 
-```sh
+```powershell
+# Сборка настольного пакета Windows x64 (предварительный снимок исходников 0.6.0)
+.\scripts\package-desktop.ps1
+
+# Сборка отдельного однофайлового CLI и stdio MCP-сервера (Rust >= 1.97 / cargo)
 cargo build --locked --no-default-features --release -p rust-cua --bin kikidive
-./target/release/kikidive doctor --json
-./target/release/kikidive mcp --print-config
+.\target\release\kikidive.exe doctor --json
+.\target\release\kikidive.exe mcp --print-config
 ```
 
-stdio-сервер — `kikidive mcp`; он предоставляет шесть настольных инструментов: `desktop_observe`, `desktop_act`, `overlay_annotate`, `session_status`, `session_resume` и `session_stop`. Конфигурация хранится в `~/.kikidive/deskdive.toml` и `~/.kikidive/env` (старый каталог `~/.config/deskdive/` по-прежнему читается для совместимости). Подробнее см. [docs/configuration.md](../configuration.md) и [docs/cli-and-tui.md](../cli-and-tui.md).
+- **12 подкоманд CLI**: `run`, `daemon`, `mcp`, `history`, `doctor`, `bench`, `skydive`, `console`, `targets`, `observe`, `act`, `windows`.
+- **6 stdio MCP-инструментов**: `desktop_observe`, `desktop_act`, `overlay_annotate`, `session_status`, `session_resume` (только чтение), `session_stop`.
+- **Конфигурация**: `~/.kikidive/deskdive.toml` и `~/.kikidive/env` (ключ BYOK-чата не даёт доступа к сервису OpenAI Skydive realtime).
 
 ---
 
-## Модели и данные
+## Платформы, лицензия и благодарности
 
-- **Чат** поддерживает OpenAI, Anthropic, Gemini, Ollama и совместимые endpoint, включая DeepSeek; выбирайте модель с поддержкой инструментов и изображений.
-- **Realtime-подключение SkyDive** — отдельный маршрут со своим доступом; ключ чата не даёт доступа к SkyDive.
-- Облачная модель может получать снимки экрана и текст. Локальным распознаванию и синтезу речи нужны файлы моделей, и это не делает облачный вывод офлайн.
-- Настольная версия (`0.6.0`) ориентирована на Windows x64. Сборка для Apple Silicon macOS — предварительная: запуск и отрисовка проверены, интерактивный ввод нет, а HUD для Windows отсутствует. Настольная сборка для Linux не заявлена; CLI и демон собираются для Windows, macOS и Linux.
-
----
-
-## Документация и сообщество
-
-- **Руководства**: [Архитектура](../architecture.md) · [Конфигурация](../configuration.md) · [CLI и MCP](../cli-and-tui.md) · [Бенчмарки и ограничения](../benchmarks.md) · [macOS](../macos.md) · [Wayland и X11](../wayland.md)
-- **Проект**: [Репозиторий](https://github.com/X-T-E-R/kiki-dive) · [Сайт](https://x-t-e-r.github.io/kiki-dive/) · [Discussions](https://github.com/X-T-E-R/kiki-dive/discussions) · [CONTRIBUTING.md](../../CONTRIBUTING.md) · [GOVERNANCE.md](../../GOVERNANCE.md) · [CODE_OF_CONDUCT.md](../../CODE_OF_CONDUCT.md) · [SECURITY.md](../../SECURITY.md)
-- **Лицензия**: `MIT OR Apache-2.0` (см. [NOTICE](../../NOTICE)).
-
----
-
-## Благодарности
-
-Kiki Dive построен на основе [DeskDive](https://github.com/lymvista/DeskDive) и других upstream-проектов; уведомления третьих сторон см. в [NOTICE](../../NOTICE).
+- **Платформы (0.6.0)**: Windows x64 — основная (подписи UI на китайском; локальный голосовой рантайм `voice-transcribe` / `sherpa-onnx` / `piper` в комплекте, модели загружаются по требованию). macOS Apple Silicon — предварительная сборка `.app` (без экранного HUD). Linux поддерживается в ядре/CLI (X11/Wayland).
+- **Лицензия**: Ядро `MIT OR Apache-2.0`; `crates/zenpi-embedded` `MITNC-1.0`; `vendor/nsh` `Apache-2.0` ([NOTICE](../../NOTICE)).
+- **Благодарности**: Построено на базе [lymvista/DeskDive](https://github.com/lymvista/DeskDive) и [longbridge/nsh](https://github.com/longbridge/nsh).

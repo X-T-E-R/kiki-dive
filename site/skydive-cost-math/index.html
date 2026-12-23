@@ -3,40 +3,42 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Desktop AI Cost Math: Subscription vs BYOK vs Local Models | Kiki Dive</title>
-  <meta name="description" content="What a Windows desktop AI actually costs: a free app, your own model provider billed per usage, local Ollama with no API fee, or a separate SkyDive real-time account.">
+  <title>Computer-Use Cost Math: Subscription vs BYOK vs Local Models | Kiki Dive</title>
+  <meta name="description" content="Kiki Dive is free and open source — your model route sets the cost. Compare hosted BYOK vision models, zero-API-fee local Ollama, and independent realtime routes.">
   <link rel="canonical" href="https://x-t-e-r.github.io/kiki-dive/skydive-cost-math/">
   <link rel="describedby" href="https://x-t-e-r.github.io/kiki-dive/llms.txt" type="text/plain">
+  <link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/fonts/fonts.css">
   <link rel="stylesheet" href="../styles.css">
 
   <meta property="og:type" content="article">
   <meta property="og:site_name" content="Kiki Dive">
-  <meta property="og:title" content="Desktop AI Cost Math: Subscription vs BYOK vs Local Models | Kiki Dive">
-  <meta property="og:description" content="A free Windows app plus the model route you choose. No invented per-hour price list.">
+  <meta property="og:title" content="Computer-Use Cost Math: Subscription vs BYOK vs Local Models | Kiki Dive">
+  <meta property="og:description" content="Free open-source CUA engine plus the model route you choose. No markup, no vendor lock-in.">
   <meta property="og:url" content="https://x-t-e-r.github.io/kiki-dive/skydive-cost-math/">
   <meta property="og:image" content="https://x-t-e-r.github.io/kiki-dive/assets/kiki-dive-social-preview.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Kiki Dive brand card: Watch it work. Take over for a step. Hand it back. Native Rust Windows desktop AI with Alt+T takeover.">
+  <meta property="og:image:alt" content="Kiki Dive — Control Anything With a Screen. Computer-use cost math.">
 
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Desktop AI Cost Math: Subscription vs BYOK vs Local Models | Kiki Dive">
-  <meta name="twitter:description" content="A free Windows app plus the model route you choose. No invented per-hour price list.">
+  <meta name="twitter:title" content="Computer-Use Cost Math | Kiki Dive">
+  <meta name="twitter:description" content="Free open-source CUA engine plus the model route you choose.">
   <meta name="twitter:image" content="https://x-t-e-r.github.io/kiki-dive/assets/kiki-dive-social-preview.png">
 
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
     "@type": "Article",
-    "headline": "Desktop AI Cost Math: Subscription vs BYOK vs Local Models",
+    "headline": "Computer-Use Cost Math: Subscription vs BYOK vs Local Models",
     "datePublished": "2026-12-16",
-    "dateModified": "2026-12-23",
+    "dateModified": "2026-12-24",
     "inLanguage": "en",
     "mainEntityOfPage": "https://x-t-e-r.github.io/kiki-dive/skydive-cost-math/",
     "about": { "@id": "https://x-t-e-r.github.io/kiki-dive/#app" },
     "author": { "@type": "Organization", "name": "X-T-E-R" },
     "image": "https://x-t-e-r.github.io/kiki-dive/assets/kiki-dive-social-preview.png",
-    "description": "What a Windows desktop AI costs: free app, BYOK provider billing, local models, or a separate real-time account."
+    "description": "What running a multi-screen computer-use agent actually costs across BYOK APIs, local Ollama, and realtime routes."
   }
   </script>
 </head>
@@ -44,113 +46,104 @@
   <header class="site-header">
     <div class="container header-inner">
       <a class="brand-link" href="../" aria-label="Kiki Dive Home">
-        <span class="brand-word">Kiki Dive</span>
+        <svg class="brand-mark" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <rect x="2" y="2" width="60" height="60" rx="15" fill="#F2EFE9" stroke="#C7BFB1" stroke-width="2.5"/>
+          <path d="M11 11H36V22H22V36H11V11Z" fill="#141311"/>
+          <path d="M53 53H28V42H42V28H53V53Z" fill="#141311"/>
+          <rect x="24" y="24" width="16" height="16" fill="#D94626"/>
+        </svg>
+        <span>Kiki Dive</span>
       </a>
       <nav class="nav-links" aria-label="Primary">
-        <a href="../">Overview</a>
-        <a href="https://github.com/X-T-E-R/kiki-dive/blob/main/CHANGELOG.md">Changelog</a>
-        <a href="../openai-skydive-alternative/">vs OpenAI Skydive</a>
+        <a href="../">Home</a>
+        <a href="../docs/">Docs</a>
+        <a href="../openai-skydive-alternative/">vs Skydive</a>
+        <a href="../local-first/">Data Boundaries</a>
         <a href="./" aria-current="page">Cost Math</a>
-        <a href="../local-first/">Local-First</a>
-        <a href="../zh/">简体中文</a>
-        <a href="https://github.com/X-T-E-R/kiki-dive">GitHub</a>
+        <a href="../zh/">中文</a>
+        <a class="nav-cta" href="https://github.com/X-T-E-R/kiki-dive">GitHub</a>
       </nav>
     </div>
   </header>
 
-  <main class="container">
+  <main>
     <section class="hero">
-      <span class="eyebrow">Costs &amp; Billing · Desktop 0.6.0</span>
-      <h1>What a desktop AI costs: the app is free, the model route sets the bill.</h1>
-      <p class="lead">
-        There is no single per-hour figure here, because the bill depends on the model route you choose and how many screenshots and tokens you send. Kiki Dive charges nothing for the app itself; what you pay is set by your model provider — or by local hardware if you run a model yourself.
-      </p>
-      <div class="cta-row">
-        <a class="btn btn-primary" href="#cost-drivers">See the cost drivers</a>
-        <a class="btn btn-secondary" href="../openai-skydive-alternative/">Kiki Dive vs OpenAI Skydive</a>
-      </div>
-    </section>
-
-    <section id="cost-drivers" aria-labelledby="drivers-heading">
-      <h2 id="drivers-heading">Three routes, three billing models</h2>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Route</th>
-              <th class="highlight-col">What you pay</th>
-              <th>What drives the bill</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td data-label="Route"><strong>Kiki Dive + hosted BYOK chat</strong></td>
-              <td data-label="What you pay" class="highlight-col">The app is free to download (open source, MIT OR Apache-2.0 for the desktop crate). You pay your chat provider directly for usage.</td>
-              <td data-label="What drives the bill">Prompt and output tokens, including image input from screenshots. A model with strong image input may cost more per task; weak image input can cost more in retries.</td>
-            </tr>
-            <tr>
-              <td data-label="Route"><strong>Kiki Dive + local Ollama or LAN endpoint</strong></td>
-              <td data-label="What you pay" class="highlight-col">No hosted API fee. You pay for hardware and electricity.</td>
-              <td data-label="What drives the bill">Model size and VRAM, quantization, and whether the model supports image input and tool calling. A text-only local model cannot read screenshots.</td>
-            </tr>
-            <tr>
-              <td data-label="Route"><strong>Kiki Dive + SkyDive real-time</strong></td>
-              <td data-label="What you pay" class="highlight-col">A separate access requirement. A chat key does not grant Skydive access.</td>
-              <td data-label="What drives the bill">Live screen video and microphone audio streaming, which is continuous rather than per-task. Check the service's own quota terms.</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <section aria-labelledby="reduce-heading">
-      <h2 id="reduce-heading">How to keep costs predictable</h2>
-      <div class="steps-grid">
-        <article class="card">
-          <span class="step-num">01</span>
-          <h3>Match the model to the job</h3>
-          <p>Use an image-capable model with tool calling for screen tasks. Confirm <code>支持看图</code> when adding a compatible service; the <code>0.6.0</code> router treats <code>deepseek-v4-pro</code> as text-only, so pairing it with screenshots will not work as expected.</p>
-        </article>
-        <article class="card">
-          <span class="step-num">02</span>
-          <h3>Send fewer, shorter tasks</h3>
-          <p>Each screenshot is billed as image input by hosted providers. Keep tasks scoped, hand over with <span class="keycap">Alt+T</span> when the next step is human work, and hand back instead of retrying the whole prompt from scratch.</p>
-        </article>
-        <article class="card">
-          <span class="step-num">03</span>
-          <h3>Use local models where they fit</h3>
-          <p>Ollama or a LAN endpoint removes per-call fees for tasks its model can handle. Keep a hosted vision model configured for tasks that need stronger screen reading.</p>
-        </article>
-      </div>
-      <div class="limit-note">
-        <p><strong>No fabricated price list.</strong> Prices, quotas and regional availability for OpenAI Skydive, ChatGPT plans and other providers change; check each provider's official page. The only fixed statement here is that Kiki Dive Desktop 0.6.0 is free to download, and that hosted models may charge for usage.</p>
-      </div>
-    </section>
-
-    <section aria-labelledby="repo-cta">
-      <article class="card">
-        <h2 id="repo-cta" style="margin-top: 0;">Try it with the model you already pay for</h2>
-        <p>Desktop 0.6.0 is a pre-release source snapshot; the Windows x64 ZIP publishes on the release tag. Build the desktop package from source, connect your own model in <code>通用对话</code>, and run the Notepad handoff check before deciding on any provider plan.</p>
-        <div class="cta-row" style="margin-bottom: 0;">
-          <a class="btn btn-primary" href="https://github.com/X-T-E-R/kiki-dive#build-and-contribute">Build from source</a>
-          <a class="btn btn-secondary" href="https://github.com/X-T-E-R/kiki-dive/releases">Releases</a>
-          <a class="btn btn-secondary" href="https://github.com/X-T-E-R/kiki-dive">View on GitHub</a>
+      <div class="container">
+        <div class="hero-centered">
+          <div class="eyebrow-pill"><span class="eyebrow-dot"></span><span>Costs &amp; Routing · Desktop 0.6.0</span></div>
+          <h1>The engine is free. Your model route sets the bill.</h1>
+          <p class="lead">
+            Instead of paying a mandatory subscription markup, Kiki Dive lets you route every task through hosted BYOK APIs, zero-fee local Ollama models, or an independent realtime gateway — and use <code>Alt+T</code> handoff so you don't waste vision tokens retrying steps a human can fix in two seconds.
+          </p>
+          <div class="cta-row">
+            <a class="btn btn-primary" href="../docs/#models">Model Routing Docs</a>
+            <a class="btn btn-secondary" href="../openai-skydive-alternative/">Kiki Dive vs Skydive</a>
+          </div>
         </div>
-        <p class="caption">0.6.0 pre-release source snapshot · Windows x64 ZIP publishes on release tag.</p>
-      </article>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container">
+        <div class="compare-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Route</th>
+                <th class="col-kiki">What You Pay</th>
+                <th>What Drives Usage</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Kiki Dive + Hosted BYOK Chat</strong></td>
+                <td class="col-kiki">App is $0 (open source, core <code>MIT OR Apache-2.0</code>). Pay DeepSeek, OpenAI, Anthropic, or Gemini directly at raw API rates.</td>
+                <td>Image input tokens per observation plus tool-call tokens. Stronger vision models finish in fewer retries.</td>
+              </tr>
+              <tr>
+                <td><strong>Kiki Dive + Local Ollama / LAN</strong></td>
+                <td class="col-kiki">$0 API fees — only your local GPU and electricity.</td>
+                <td>VRAM capacity and vision + tool-calling capability of the local checkpoint you pick.</td>
+              </tr>
+              <tr>
+                <td><strong>Kiki Dive + SkyDive Realtime</strong></td>
+                <td class="col-kiki">Separate gateway access (a BYOK chat key does not grant OpenAI Skydive access).</td>
+                <td>Continuous WebRTC video and audio streaming quota set by your realtime provider.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="steps-row" style="margin-top: 28px;">
+          <div class="step-tile">
+            <span class="step-idx">01 · ROLE ROUTING</span>
+            <h3>Use one model or split roles</h3>
+            <p>Built-in deterministic defaults for <code>decide = "local"</code>, <code>motor = "direct"</code>, and <code>verify = "os"</code> mean zero extra GPU or model calls unless you opt in.</p>
+          </div>
+          <div class="step-tile">
+            <span class="step-idx">02 · SAME-TURN HANDOFF</span>
+            <h3>Step in with Alt+T</h3>
+            <p>When a captcha, brush detail, or modal slows the model down, press <code>Alt+T</code>, fix it in 2 seconds, and hand back — no full-prompt restart.</p>
+          </div>
+          <div class="step-tile">
+            <span class="step-idx">03 · NO FAKE PRICE SHEET</span>
+            <h3>Raw provider rates</h3>
+            <p>Model API prices shift monthly; Kiki Dive adds zero proxy fee on top of your own API keys or local Ollama hardware.</p>
+          </div>
+        </div>
+      </div>
     </section>
   </main>
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>Kiki Dive · Desktop 0.6.0</span>
+      <div><strong>Kiki Dive</strong> · Desktop 0.6.0</div>
       <div class="footer-links">
-        <a href="../">Overview</a>
-        <a href="https://github.com/X-T-E-R/kiki-dive/blob/main/CHANGELOG.md">Changelog</a>
-        <a href="../openai-skydive-alternative/">vs OpenAI Skydive</a>
+        <a href="../">Home</a>
+        <a href="../docs/">Docs</a>
+        <a href="../openai-skydive-alternative/">vs Skydive</a>
+        <a href="../local-first/">Data Boundaries</a>
         <a href="https://github.com/X-T-E-R/kiki-dive">GitHub</a>
-        <a href="../llms.txt">llms.txt</a>
-        <a href="../llms-full.txt">llms-full.txt</a>
       </div>
     </div>
   </footer>

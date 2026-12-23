@@ -1,9 +1,9 @@
-# Kiki Dive
+# Kiki Dive — 画面があるものすべてを操作する
 
 <div align="center">
 
-**Windows で操作を引き継げるデスクトップ AI アシスタント。**
-**見守り、途中で一手だけ自分で直し、また返す。**
+**次世代オープンソース CUA ・ オープンソース版 OpenAI Skydive 進化体。**  
+**デスクトップ・ログイン済みブラウザ・Android 実機・リモート VM・MCP をひとつのエンジンで。**
 
 <p>
   <a href="../../README.md">English</a> |
@@ -16,68 +16,49 @@
 </p>
 
 <p>
-  <a href="https://github.com/X-T-E-R/kiki-dive/releases"><img alt="Pre-release 0.6.0" src="https://img.shields.io/badge/pre--release-0.6.0-D94E28?style=flat-square"></a>
-  <a href="../../LICENSE-MIT"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-111214?style=flat-square"></a>
-  <img alt="Platforms" src="https://img.shields.io/badge/platform-Windows%20x64-555555?style=flat-square">
+  <a href="https://x-t-e-r.github.io/kiki-dive/docs/"><img alt="Docs" src="https://img.shields.io/badge/Docs-Interactive_Site-111214?style=flat-square"></a>
+  <a href="https://github.com/X-T-E-R/kiki-dive/releases"><img alt="Desktop 0.6.0" src="https://img.shields.io/badge/Desktop-0.6.0-D94626?style=flat-square"></a>
+  <a href="../../LICENSE"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-111214?style=flat-square"></a>
 </p>
 
 </div>
 
-Kiki Dive は、PC ですでに開いているアプリの中で動きます。ポインターとキー操作を確認し、`Alt+T` で自分が一手変更し、もう一度押すと制御を返します。モデルはご自身で用意します。VM は不要です。
-
-デスクトップ UI のラベルは中国語です。既定では直接実行します。緊急停止は `Esc` の 2 回押しです。ホスト型モデルは画面内容を受け取ることがあり、利用料がかかる場合があります。
+**Beyond OpenAI Skydive** — OpenAI Skydive が ChatGPT デスクトップ単体と単一ベンダーのモデルに閉ざされているのに対し、**Kiki Dive** は DeepSeek・OpenAI・Anthropic・Gemini・Ollama などの BYOK モデルと独立した SkyDive リアルタイム経路に対応し、Windows 4K デスクトップ、ログイン済み Ego ブラウザ、ADB 経由の Android 実機、リモートデスクトップ / VM、外部 MCP までひとつのエンジンで扱えます（Electron / WebView2 / VM サンドボックス不要）。
 
 ---
 
-## リリース状況とビルド（0.6.0）
+## 6 つの統合ターゲット（`crates/cua-targets`）
 
-本スナップショットは **0.6.0 のプレリリース（source snapshot）**であり、現時点で利用できる経路はソースコードからのビルドです。`kiki-dive-0.6.0-windows-x64.zip` は正式リリース後に [GitHub Releases](https://github.com/X-T-E-R/kiki-dive/releases) で公開されます。それまでは `.\scripts\package-desktop.ps1` でローカルにパッケージを生成し、将来ダウンロードする際は同じページの `SHA256SUMS` で SHA-256 を確認してください。
-
-1. ZIP が公開されたら、フォルダごと展開して `kiki-dive.exe` を実行します。同梱の DLL と `bin/` は分離せずに一緒に置いてください。
-2. 設定ウィンドウを閉じてもトレイに常駐します。終了はトレイの「終了」から行います。
-
----
-
-## 最初のタスクと引き継ぎ
-
-- **キー不要の確認**: 「実行とショートカット」でローカル制御サービスがオンラインであることを確認し、「外観とヒント → 操作ヒントの試写」でクリックや入力なしに HUD を確認できます。
-- **最初のタスク**: 「汎用チャット」でモデルサービス（OpenAI、Anthropic、Gemini、Ollama、または DeepSeek を含む互換エンドポイント）を追加し、ツールと画像に対応したモデルを選んで接続をテストします。空のメモ帳を開き、「メモ帳をクリックし、末尾に `hello world` と入力して Ctrl+A を押す。保存はしない」と送信します。チャットの返答ではなく、メモ帳の実際の選択範囲を確認してください。
-- **引き継ぎと返却**: 「`AI 1` と書き、5 秒待ってから改行して `AI 2` と書く」と指示します。1 行目が出たらすぐ `Alt+T` を押し、自分で `ME` と入力し、待ち時間が過ぎてからもう一度 `Alt+T` を押します。結果は `AI 1`、`ME`、`AI 2` の順になるはずです。
-- **緊急停止**: 既定では `Esc` の 2 回押し、または `Ctrl+Alt+Shift+Backspace`。音声で「停止」と言うと現在のタスクだけが終わります。マウス移動時の自動一時停止は任意で、既定では無効です。
+- **4K デスクトップ（`LocalDesktop`）**: すでに開いている Windows アプリをそのまま操作。連続点列 `stroke` 描画、`WDA_EXCLUDEFROMCAPTURE` を要求するライブ HUD（ダーツカーソル・軌跡・キー入力バブル）、`Alt+T` による同一ターン引き継ぎ・返却、`Esc` 2 回押し / `Ctrl+Alt+Shift+Backspace` による緊急停止に対応。
+- **ログイン済みブラウザ（`EgoBrowser`）**: 既存の Ego Chromium セッションに直接接続し、再ログインなしで操作。
+- **Android 実機（`AndroidPhone`）**: 公式 `adb` による画面取得・タップ・スワイプ・入力・キー操作。
+- **リモート PC / UU Remote / VM（`RemoteDesktop` / `IsolatedSeat`）**: `kiki.cua.provider.v1` バスで制御。`HumanTakeover` や切断時は構造化拒否を返し、ローカル PC に誤クリックしません。
+- **双方向 MCP（`ExternalMcp` + `kikidive mcp`）**: 外部 MCP サーバーをマウントできるほか、独立した単一ファイル CLI `kikidive mcp` で Claude Code / Cursor に 6 つのデスクトップツールを提供できます。
 
 ---
 
-## CLI と MCP（開発者向け）
+## クイックスタート・CLI / MCP
 
-`kikidive` CLI は別バイナリで、デスクトップ版 ZIP には含まれません。Rust 1.97 以上が必要です。
+> 詳しいガイドとインタラクティブ演練場は **[公式サイト](https://x-t-e-r.github.io/kiki-dive/)** および **[ドキュメント](https://x-t-e-r.github.io/kiki-dive/docs/)** をご覧ください。
 
-```sh
+```powershell
+# Windows x64 デスクトップ版をソースからパッケージ化（0.6.0 プレリリーススナップショット）
+.\scripts\package-desktop.ps1
+
+# 単一ファイル CLI & stdio MCP サーバーをビルド（Rust >= 1.97 / cargo）
 cargo build --locked --no-default-features --release -p rust-cua --bin kikidive
-./target/release/kikidive doctor --json
-./target/release/kikidive mcp --print-config
+.\target\release\kikidive.exe doctor --json
+.\target\release\kikidive.exe mcp --print-config
 ```
 
-stdio サーバーは `kikidive mcp` で、6 つのデスクトップツール（`desktop_observe`、`desktop_act`、`overlay_annotate`、`session_status`、`session_resume`、`session_stop`）を提供します。設定は `~/.kikidive/deskdive.toml` と `~/.kikidive/env` にあり、旧 `~/.config/deskdive/` も互換のため読み込まれます。詳細は [docs/configuration.md](../configuration.md) と [docs/cli-and-tui.md](../cli-and-tui.md) を参照してください。
+- **12 CLI サブコマンド**: `run`, `daemon`, `mcp`, `history`, `doctor`, `bench`, `skydive`, `console`, `targets`, `observe`, `act`, `windows`
+- **6 stdio MCP ツール**: `desktop_observe`, `desktop_act`, `overlay_annotate`, `session_status`, `session_resume`（読み取り専用確認）, `session_stop`
+- **設定**: `~/.kikidive/deskdive.toml` と `~/.kikidive/env`（BYOK チャットキーでは OpenAI Skydive リアルタイム権限は付与されません）。
 
 ---
 
-## モデルとデータ
+## プラットフォーム・ライセンス・クレジット
 
-- **チャット**は OpenAI、Anthropic、Gemini、Ollama、および DeepSeek などの互換エンドポイントに対応します。ツールと画像に対応するモデルを選んでください。
-- **SkyDive リアルタイム接続**は別ルートで独自のアクセスが必要です。チャット用 API キーでは SkyDive を使えません。
-- ホスト型モデルにはスクリーンショットとテキストが送信される場合があります。ローカル音声認識・合成にはモデルファイルが必要で、クラウド推論がオフラインになるわけではありません。
-- このデスクトップ版（`0.6.0`）は Windows x64 向けです。macOS Apple Silicon ビルドはプレビューで、起動と描画は確認済みですが対話入力は未検証で、Windows の画面 HUD はありません。Linux 向けのデスクトップビルドは提供していません。CLI とデーモンは Windows、macOS、Linux でビルドできます。
-
----
-
-## ドキュメントとコミュニティ
-
-- **ガイド**: [アーキテクチャ](../architecture.md) · [設定](../configuration.md) · [CLI・MCP](../cli-and-tui.md) · [ベンチマークと限界](../benchmarks.md) · [macOS](../macos.md) · [Wayland / X11](../wayland.md)
-- **プロジェクト**: [リポジトリ](https://github.com/X-T-E-R/kiki-dive) · [公式サイト](https://x-t-e-r.github.io/kiki-dive/) · [Discussions](https://github.com/X-T-E-R/kiki-dive/discussions) · [CONTRIBUTING.md](../../CONTRIBUTING.md) · [GOVERNANCE.md](../../GOVERNANCE.md) · [CODE_OF_CONDUCT.md](../../CODE_OF_CONDUCT.md) · [SECURITY.md](../../SECURITY.md)
-- **ライセンス**: `MIT OR Apache-2.0`（[NOTICE](../../NOTICE) を参照）。
-
----
-
-## クレジット
-
-Kiki Dive は [DeskDive](https://github.com/lymvista/DeskDive) およびその他のアップストリームプロジェクトに基づいて開発されています。第三者への帰属表示は [NOTICE](../../NOTICE) を参照してください。
+- **プラットフォーム（0.6.0）**: Windows x64 が主力（デスクトップ UI ラベルは中国語、`voice-transcribe` / `sherpa-onnx` / `piper` 音声ランタイム同梱、音声モデルは必要時取得）。macOS Apple Silicon はプレビュー `.app`（起動・描画確認済み、画面 HUD 未搭載）。Linux はコア / CLI で X11・Wayland 対応。
+- **ライセンス**: コアは `MIT OR Apache-2.0`、`crates/zenpi-embedded` は `MITNC-1.0`、`vendor/nsh` は `Apache-2.0`（[NOTICE](../../NOTICE)）。
+- **クレジット**: [lymvista/DeskDive](https://github.com/lymvista/DeskDive) および [longbridge/nsh](https://github.com/longbridge/nsh) を基盤としています。

@@ -3,29 +3,31 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Kiki Dive — настольный ИИ для Windows с перехватом клавиатуры и мыши</title>
-  <meta name="description" content="Смотрите, как ИИ работает в ваших приложениях Windows, нажмите Alt+T, чтобы вмешаться, и верните управление. Свой выбор модели и первый тест в Блокноте.">
+  <title>Kiki Dive — Управляйте любым экраном | Открытая альтернатива OpenAI Skydive</title>
+  <meta name="description" content="Открытая альтернатива OpenAI Skydive нового поколения: рабочий стол Windows 4K, браузер с вашими сессиями, Android через ADB, удалённые ВМ и MCP в одном движке. Своя модель и перехват по Alt+T.">
   <link rel="canonical" href="https://x-t-e-r.github.io/kiki-dive/ru/">
   <link rel="alternate" hreflang="en" href="https://x-t-e-r.github.io/kiki-dive/">
   <link rel="alternate" hreflang="zh-CN" href="https://x-t-e-r.github.io/kiki-dive/zh/">
   <link rel="alternate" hreflang="ru" href="https://x-t-e-r.github.io/kiki-dive/ru/">
   <link rel="alternate" hreflang="x-default" href="https://x-t-e-r.github.io/kiki-dive/">
   <link rel="describedby" href="https://x-t-e-r.github.io/kiki-dive/llms.txt" type="text/plain">
+  <link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/fonts/fonts.css">
   <link rel="stylesheet" href="../styles.css">
 
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Kiki Dive">
-  <meta property="og:title" content="Kiki Dive — вмешайтесь на один шаг. Верните управление.">
-  <meta property="og:description" content="Настольный ИИ для Windows с видимым указателем, подсказками клавиш и перехватом по Alt+T. Модель — своя.">
+  <meta property="og:title" content="Kiki Dive — Управляйте любым экраном">
+  <meta property="og:description" content="Открытая альтернатива OpenAI Skydive: рабочий стол, браузер, Android, удалённые машины и MCP.">
   <meta property="og:url" content="https://x-t-e-r.github.io/kiki-dive/ru/">
   <meta property="og:image" content="https://x-t-e-r.github.io/kiki-dive/assets/kiki-dive-social-preview.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Карточка бренда Kiki Dive: «Смотрите, как ИИ работает. Вмешайтесь на один шаг. Верните управление». Нативный настольный ИИ на Rust для Windows с перехватом по Alt+T.">
+  <meta property="og:image:alt" content="Kiki Dive — Управляйте любым экраном. Открытая альтернатива OpenAI Skydive для рабочего стола, браузера, Android, удалённых машин и MCP.">
 
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Kiki Dive — вмешайтесь на один шаг. Верните управление.">
-  <meta name="twitter:description" content="Настольный ИИ для Windows с видимым указателем, подсказками клавиш и перехватом по Alt+T. Модель — своя.">
+  <meta name="twitter:title" content="Kiki Dive — Управляйте любым экраном">
+  <meta name="twitter:description" content="Открытая альтернатива OpenAI Skydive: рабочий стол, браузер, Android, удалённые машины и MCP.">
   <meta name="twitter:image" content="https://x-t-e-r.github.io/kiki-dive/assets/kiki-dive-social-preview.png">
 
   <script type="application/ld+json">
@@ -34,14 +36,14 @@
     "@type": "SoftwareApplication",
     "@id": "https://x-t-e-r.github.io/kiki-dive/#app",
     "name": "Kiki Dive",
-    "url": "https://x-t-e-r.github.io/kiki-dive/",
+    "url": "https://x-t-e-r.github.io/kiki-dive/ru/",
     "sameAs": "https://github.com/X-T-E-R/kiki-dive",
-    "description": "Нативный настольный ИИ-помощник для Windows с видимыми подсказками ввода, настраиваемым перехватом управления и чатом со своей моделью (BYOK).",
+    "description": "Открытый агент нового поколения и альтернатива OpenAI Skydive для управления рабочим столом, браузером, Android, удалёнными ВМ и инструментами MCP.",
     "applicationCategory": "DesktopEnhancementApplication",
-    "operatingSystem": "Windows x64",
+    "operatingSystem": "Windows x64, macOS Apple Silicon (preview)",
     "softwareVersion": "0.6.0",
     "image": "https://x-t-e-r.github.io/kiki-dive/assets/kiki-dive-social-preview.png",
-    "inLanguage": "zh-CN",
+    "inLanguage": "ru",
     "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
   }
   </script>
@@ -50,238 +52,138 @@
   <header class="site-header">
     <div class="container header-inner">
       <a class="brand-link" href="./" aria-label="Kiki Dive на русском">
-        <span class="brand-word">Kiki Dive</span>
+        <svg class="brand-mark" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <rect x="2" y="2" width="60" height="60" rx="15" fill="#F2EFE9" stroke="#C7BFB1" stroke-width="2.5"/>
+          <path d="M11 11H36V22H22V36H11V11Z" fill="#141311"/>
+          <path d="M53 53H28V42H42V28H53V53Z" fill="#141311"/>
+          <rect x="24" y="24" width="16" height="16" fill="#D94626"/>
+        </svg>
+        <span>Kiki Dive</span>
+        <span class="brand-tag">0.6.0</span>
       </a>
       <nav class="nav-links" aria-label="Основная навигация">
-        <a href="../">English</a>
-        <a href="../zh/">简体中文</a>
-        <a href="../openai-skydive-alternative/">vs OpenAI Skydive</a>
-        <a href="../local-first/">Локальный запуск</a>
-        <a href="./" aria-current="page">Русский</a>
-        <a href="https://github.com/X-T-E-R/kiki-dive">GitHub</a>
+        <a href="../">EN</a>
+        <a href="../zh/">中文</a>
+        <a href="../docs/">Docs</a>
+        <a href="../openai-skydive-alternative/">vs Skydive</a>
+        <a class="nav-cta" href="https://github.com/X-T-E-R/kiki-dive">GitHub</a>
       </nav>
     </div>
   </header>
 
-  <main class="container">
+  <main>
     <section class="hero">
-      <span class="eyebrow">Windows x64 · Desktop 0.6.0 pre-release source snapshot · Бесплатно</span>
-      <h1>Смотрите, как ИИ работает. Вмешайтесь на один шаг. Верните управление.</h1>
-      <p class="lead">
-        Kiki Dive работает в уже открытых приложениях Windows. Следите за указателем и нажатиями клавиш, нажмите <span class="keycap">Alt+T</span>, чтобы сделать правку самостоятельно, и нажмите ещё раз, чтобы вернуть управление. Модель — своя. Виртуальная машина не нужна.
-      </p>
-      <div class="cta-row">
-        <a class="btn btn-primary" href="https://github.com/X-T-E-R/kiki-dive#build-and-contribute">Собрать из исходников</a>
-        <a class="btn btn-secondary" href="#first-task">Первый тест в Блокноте</a>
-        <a class="btn btn-secondary" href="../openai-skydive-alternative/">Сравнение с OpenAI Skydive</a>
-      </div>
-      <p class="caption">0.6.0 pre-release source snapshot · Windows x64 ZIP publishes on release tag (предварительный снимок исходников; ZIP для Windows x64 появится с релизным тегом). Следите за <a href="https://github.com/X-T-E-R/kiki-dive/releases">Releases</a>.</p>
-      <div class="metrics-strip">
-        <div class="metric-card">
-          <div class="metric-val">Alt+T</div>
-          <div class="metric-label">Ручной перехват и возврат управления в той же задаче</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-val">0.6.0</div>
-          <div class="metric-label">Предварительный снимок исходников; пакет для Windows x64 около 43 МБ, нативная оболочка Rust</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-val">BYOK</div>
-          <div class="metric-label">Чат со своей моделью; SkyDive в реальном времени — отдельный маршрут</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-val">6 инструментов</div>
-          <div class="metric-label">Настольные MCP-инструменты через отдельный CLI <code>kikidive</code></div>
-        </div>
-      </div>
-    </section>
-
-    <section id="controls" aria-labelledby="controls-heading">
-      <h2 id="controls-heading">Когда вернуть управление, решаете вы</h2>
-      <div class="steps-grid">
-        <article class="card">
-          <span class="step-num">01 · Наблюдайте</span>
-          <h3>Видно, куда он нажимает и что печатает</h3>
-          <p>Плавающий помощник и подсказки указателя и клавиш показывают происходящее в активном приложении. В Windows приложение запрашивает исключение плавающего интерфейса и подсказок из захвата — это зависит от способа захвата и поддержки ОС.</p>
-        </article>
-        <article class="card">
-          <span class="step-num">02 · Перехватите</span>
-          <h3>Нажмите Alt+T, сделайте шаг, нажмите снова</h3>
-          <p>Пока помощник включён, <span class="keycap">Alt+T</span> переключает ручной перехват и возврат управления. Неотправленные действия ввода на время перехвата удерживаются. Плавающая карточка дублирует эти функции. Опция «пауза при движении мыши» по умолчанию выключена, порог настраивается (по умолчанию 6 px).</p>
-        </article>
-        <article class="card">
-          <span class="step-num">03 · Остановите</span>
-          <h3>Пошаговое подтверждение или аварийная остановка</h3>
-          <p>Прямое выполнение включено по умолчанию; пошаговое подтверждение включается отдельно. Аварийная остановка по умолчанию — двойное нажатие <span class="keycap">Esc</span> или <span class="keycap">Ctrl+Alt+Shift+Backspace</span>. Голосовое «стоп» лишь завершает текущую задачу и не заменяет горячую клавишу остановки.</p>
-        </article>
-      </div>
-      <div class="limit-note">
-        <p><strong>Что проверено, а что нет.</strong> Настольный пакет для Windows x64 занимает около 43 МБ; на чистой конфигурации, в новом каталоге и с PATH только из системных каталогов, готовность службы управления зафиксирована за 1.7 с (другой прогон — 0.72 с). Записанный сценарий в Блокноте (клик → <code>Ctrl+End</code> → ввод → <code>Ctrl+A</code>, около 1 с, без подтверждения) — единичный случай, а не общая статистика успеха. Поведение на 4K и при смешанном DPI проверялось на более ранних сборках и в исходном коде; окна с повышенными правами возвращают <code>uipi_elevated_window</code>. Сборка для macOS Apple Silicon — предварительная: проверены запуск и отрисовка, интерактивный ввод не проверялся, экранных подсказок ввода нет. Сборка для Linux не заявлена. Интерфейс использует китайские подписи.</p>
-      </div>
-    </section>
-
-    <section id="models" aria-labelledby="models-heading">
-      <h2 id="models-heading">Модели и данные: два независимых маршрута</h2>
-      <p>Чат «通用对话» со своей моделью и опциональное соединение SkyDive в реальном времени настраиваются отдельно. Скриншоты и текст отправляются только выбранному вами провайдеру.</p>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Маршрут</th>
-              <th class="highlight-col">Что делает</th>
-              <th>Что покидает компьютер</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td data-label="Маршрут"><strong>通用对话 (BYOK)</strong></td>
-              <td data-label="Что делает" class="highlight-col">Поддерживает OpenAI, Anthropic, Gemini, Ollama и совместимые эндпоинты, включая DeepSeek через совместимого провайдера. Нужна модель с вызовом инструментов и вводом изображений; в <code>0.6.0</code> маршрутизатор обрабатывает <code>deepseek-v4-pro</code> как текстовую модель.</td>
-              <td data-label="Что покидает компьютер">Скриншоты и текст уходят настроенному провайдеру. Облачные модели могут тарифицироваться; само приложение бесплатно.</td>
-            </tr>
-            <tr>
-              <td data-label="Маршрут"><strong>SkyDive в реальном времени</strong></td>
-              <td data-label="Что делает" class="highlight-col">Опциональное WebRTC-соединение со своими правами доступа. Ключ API для чата не даёт доступа к Skydive.</td>
-              <td data-label="Что покидает компьютер">Может передавать видео экрана и звук микрофона.</td>
-            </tr>
-            <tr>
-              <td data-label="Маршрут"><strong>Локальная речь</strong></td>
-              <td data-label="Что делает" class="highlight-col">Локальное распознавание и синтез требуют совместимых речевых моделей и не делают облачный вывод офлайн.</td>
-              <td data-label="Что покидает компьютер">Аудио локальных моделей остаётся на устройстве; облачный чат по-прежнему получает скриншоты и текст. Истинный микрофон и прерывание динамика на финальной сборке 0.6.0 не проверялись.</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <section id="first-task" aria-labelledby="first-heading">
-      <h2 id="first-heading">Быстрый старт в Windows x64</h2>
-      <p>Desktop 0.6.0 — предварительный снимок исходников; ZIP для Windows x64 публикуется с релизным тегом. Пока он не опубликован, соберите настольный пакет из исходников по инструкции <a href="https://github.com/X-T-E-R/kiki-dive#build-and-contribute">Build and contribute</a> или следите за <a href="https://github.com/X-T-E-R/kiki-dive/releases">Releases</a>. После публикации сверьте контрольную сумму, распакуйте весь каталог и запустите <code>kiki-dive.exe</code>. Не переносите EXE отдельно: DLL и каталог <code>bin/</code> — часть пакета. Закрытое окно настроек оставляет приложение в трее; для выхода используйте пункт «退出» в трее.</p>
-      <div class="steps-grid">
-        <article class="card">
-          <h3>1. Посмотрите подсказки без ключа</h3>
-          <p>В разделе <code>执行与快捷键</code> убедитесь, что локальная служба управления онлайн. Затем <code>外观与提示 → 试看操作提示 → 试看</code>: подсказки указателя и клавиш появятся на основном экране без реальных кликов и ввода. Это проверка отображения, а не выполненная задача ИИ.</p>
-        </article>
-        <article class="card">
-          <h3>2. Подключите модель</h3>
-          <p>В <code>通用对话 → 添加一个模型服务</code> выберите сервис, модель и ключ, проверьте соединение и сделайте модель основной. Для DeepSeek выберите <code>自定义兼容服务</code>, укажите endpoint и модель с поддержкой изображений, включите <code>支持看图</code>.</p>
-        </article>
-        <article class="card">
-          <h3>3. Первая задача и перехват</h3>
-          <p>Откройте пустой обычный Блокнот и отправьте: <code>点击记事本，在末尾输入 hello world，然后按 Ctrl+A 选中它，不保存。</code> Проверяйте выделенный текст с пробелом в Блокноте, а не в чате. Затем: <code>AI 1</code> → <span class="keycap">Alt+T</span> → введите <code>ME</code> → подождите → <span class="keycap">Alt+T</span> → ожидается <code>AI 2</code> с новой строки.</p>
-        </article>
-      </div>
-    </section>
-
-    <section id="cli-mcp" aria-labelledby="cli-heading">
-      <h2 id="cli-heading">Разработчикам: отдельные CLI и MCP-сервер</h2>
-      <p>CLI не входит в настольный пакет. Соберите из исходников (Rust ≥ 1.97; в Windows также Visual Studio C++ tools, CMake и libclang):</p>
-      <div class="install-grid">
-        <article class="card">
-          <div class="card-header">
-            <span class="card-title">Сборка и проверка</span>
-            <button class="copy-btn" type="button" data-copy-target="ru-build">Скопировать</button>
+      <div class="container">
+        <div class="hero-centered">
+          <div class="eyebrow-pill">
+            <span class="eyebrow-dot" aria-hidden="true"></span>
+            <span>Открытая альтернатива OpenAI Skydive · CUA нового поколения</span>
           </div>
-          <pre id="ru-build">cargo build --locked --no-default-features --release -p rust-cua --bin kikidive
-.\target\release\kikidive.exe doctor --json
-.\target\release\kikidive.exe mcp --print-config</pre>
-        </article>
-        <article class="card">
-          <div class="card-header">
-            <span class="card-title">Запуск stdio MCP</span>
-            <button class="copy-btn" type="button" data-copy-target="ru-mcp">Скопировать</button>
+          <h1>Управляйте любым <span class="accent-word">экраном.</span></h1>
+          <p class="lead">
+            <strong>Больше, чем OpenAI Skydive:</strong> один открытый движок для рабочего стола Windows 4K, браузера с вашими активными сессиями, смартфонов Android по ADB, удалённых ВМ и MCP. Подключайте DeepSeek, OpenAI, Anthropic, Gemini или Ollama, следите за живым HUD и перехватывайте управление по <span class="keycap">Alt+T</span>.
+          </p>
+          <div class="cta-row">
+            <a class="btn btn-primary" href="../docs/">Документация и старт</a>
+            <a class="btn btn-secondary" href="https://github.com/X-T-E-R/kiki-dive/releases">GitHub Releases</a>
+            <a class="btn btn-ghost" href="../#playground">Открыть интерактивный стенд &rarr;</a>
           </div>
-          <pre id="ru-mcp">.\target\release\kikidive.exe mcp</pre>
-        </article>
+        </div>
       </div>
-      <p class="caption">Шесть настольных инструментов: <code>desktop_observe</code>, <code>desktop_act</code>, <code>overlay_annotate</code>, <code>session_status</code>, <code>session_resume</code>, <code>session_stop</code>. <code>session_resume</code> проверяет локальное состояние и не снимает ручную паузу. Удалённые компьютеры и ВМ требуют провайдера на <code>kiki.cua.provider.v1</code>; Android требует adb; Ego и внешние MCP-клиенты — своих сред выполнения.</p>
     </section>
 
-    <section aria-labelledby="compare-heading">
-      <h2 id="compare-heading">Когда лучше выбрать другое</h2>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Если нужно…</th>
-              <th class="highlight-col">Начните с</th>
-              <th>Компромисс</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td data-label="Если нужно"><strong>Видимая передача управления в уже открытом приложении Windows</strong></td>
-              <td data-label="Начните с" class="highlight-col"><strong>Kiki Dive</strong></td>
-              <td data-label="Компромисс">Нативная оболочка Rust, настраиваемая пауза при движении мыши и явный перехват по Alt+T. Фоновые действия используют реальный рабочий стол. Интерфейс на китайском.</td>
-            </tr>
-            <tr>
-              <td data-label="Если нужно"><strong>Голос и управление экраном в ChatGPT в реальном времени</strong></td>
-              <td data-label="Начните с" class="highlight-col"><a href="https://developers.openai.com/codex/features/skydive">OpenAI Skydive</a></td>
-              <td data-label="Компромисс">Уже поддерживает Windows, разметку и перехват; проверьте доступность аккаунта и лимиты.</td>
-            </tr>
-            <tr>
-              <td data-label="Если нужно"><strong>Терминальный контроллер на Rust с MCP и HUD</strong></td>
-              <td data-label="Начните с" class="highlight-col"><a href="https://github.com/lymvista/DeskDive">DeskDive</a></td>
-              <td data-label="Компромисс">Kiki Dive развивается на базе DeskDive; для TUI и одного бинарника выбирайте исходный проект.</td>
-            </tr>
-            <tr>
-              <td data-label="Если нужно"><strong>Фоновые инструменты для уже работающего агента</strong></td>
-              <td data-label="Начните с" class="highlight-col"><a href="https://github.com/trycua/cua/tree/main/libs/cua-driver">Cua Driver</a></td>
-              <td data-label="Компромисс">Нативные локальные CLI и MCP без виртуальной машины; агент — свой.</td>
-            </tr>
-          </tbody>
-        </table>
+    <section class="section">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-kicker">Beyond Skydive</span>
+          <h2>Почему Kiki Dive выходит за рамки OpenAI Skydive</h2>
+          <p>Skydive привязан к закрытому клиенту ChatGPT на одном ПК. Kiki Dive открывает выбор моделей, шесть целевых сред и двусторонний MCP.</p>
+        </div>
+        <div class="compare-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Параметр</th>
+                <th class="col-kiki">Kiki Dive (Open Source)</th>
+                <th>OpenAI Skydive</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Модели (BYOK + Realtime)</strong></td>
+                <td class="col-kiki"><span class="tag-yes">Любой провайдер</span>DeepSeek, OpenAI, Anthropic, Gemini, Ollama или любой совместимый API плюс отдельный маршрут SkyDive WebRTC.</td>
+                <td><span class="tag-muted">Привязка к ChatGPT</span>Только тарифы и лимиты OpenAI.</td>
+              </tr>
+              <tr>
+                <td><strong>Целевые экраны</strong></td>
+                <td class="col-kiki"><span class="tag-yes">6 поверхностей</span><code>LocalDesktop</code>, <code>EgoBrowser</code>, <code>AndroidPhone</code> (ADB), <code>RemoteDesktop</code> и <code>IsolatedSeat</code> (<code>kiki.cua.provider.v1</code>), <code>ExternalMcp</code>.</td>
+                <td><span class="tag-muted">Один ПК</span>Только локальный рабочий стол.</td>
+              </tr>
+              <tr>
+                <td><strong>MCP и CLI</strong></td>
+                <td class="col-kiki"><span class="tag-yes">Сервер + Клиент</span>Отдельный CLI <code>kikidive</code> (12 команд, 6 MCP-инструментов) для Claude Code и Cursor, а также клиент внешних MCP-серверов.</td>
+                <td><span class="tag-muted">Нет MCP</span>Пользовательское приложение без stdio MCP.</td>
+              </tr>
+              <tr>
+                <td><strong>HUD и перехват</strong></td>
+                <td class="col-kiki"><span class="tag-yes">Чистый кадр</span>Курсор-дротик, шлейф, подсказки клавиш с запросом <code>WDA_EXCLUDEFROMCAPTURE</code>, непрерывный <code>stroke</code>, <code>Alt+T</code> и двойной <code>Esc</code>.</td>
+                <td><span class="tag-muted">Закрытый HUD</span>Фиксированное поведение внутри ChatGPT.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-kicker">Платформы 0.6.0</span>
+          <h2>Честная матрица возможностей</h2>
+        </div>
+        <div class="compare-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Компонент</th>
+                <th>Статус</th>
+                <th>Детали</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Windows x64 Desktop</strong></td>
+                <td><span class="tag-yes">Основная</span></td>
+                <td>Оболочка Native Shell (без Electron и WebView2), 4K DPI, HUD с <code>WDA_EXCLUDEFROMCAPTURE</code>, <code>stroke</code>, <code>Alt+T</code>, встроенный голосовой рантайм (интерфейс на китайском).</td>
+              </tr>
+              <tr>
+                <td><strong>macOS Apple Silicon</strong></td>
+                <td><span class="tag-muted">Preview</span></td>
+                <td>Сборка <code>.app</code> (~36 МБ); проверен запуск и отрисовка, без экранного HUD.</td>
+              </tr>
+              <tr>
+                <td><strong><code>kikidive</code> CLI &amp; MCP</strong></td>
+                <td><span class="tag-yes">Отдельный бинарник</span></td>
+                <td>Сборка <code>--no-default-features</code>: 12 команд и 6 stdio MCP-инструментов (<code>desktop_observe</code>, <code>desktop_act</code>, <code>overlay_annotate</code>, <code>session_status</code>, <code>session_resume</code>, <code>session_stop</code>).</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
       </div>
     </section>
   </main>
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>Kiki Dive · Desktop 0.6.0 pre-release · Бесплатно</span>
+      <div><strong>Kiki Dive</strong> · Desktop 0.6.0 · <code>MIT OR Apache-2.0</code> · На базе <a href="https://github.com/lymvista/DeskDive">DeskDive</a></div>
       <div class="footer-links">
         <a href="../">English</a>
-        <a href="../zh/">简体中文</a>
+        <a href="../zh/">中文</a>
+        <a href="../docs/">Docs</a>
+        <a href="../llms.txt">llms.txt</a>
         <a href="https://github.com/X-T-E-R/kiki-dive">GitHub</a>
-        <a href="https://github.com/X-T-E-R/kiki-dive/releases">Releases</a>
-        <a href="../llms-full.txt">llms-full.txt</a>
       </div>
     </div>
   </footer>
-
-  <script>
-    document.querySelectorAll('[data-copy-target]').forEach(function (button) {
-      var defaultLabel = button.textContent;
-      function flash(label) {
-        button.textContent = label;
-        button.setAttribute('data-copied', 'true');
-        setTimeout(function () {
-          button.textContent = defaultLabel;
-          button.removeAttribute('data-copied');
-        }, 1800);
-      }
-      function selectTarget(target) {
-        var selection = window.getSelection();
-        if (!selection) return false;
-        var range = document.createRange();
-        range.selectNodeContents(target);
-        selection.removeAllRanges();
-        selection.addRange(range);
-        return true;
-      }
-      button.addEventListener('click', function () {
-        var target = document.getElementById(button.getAttribute('data-copy-target'));
-        if (!target) return;
-        var text = target.textContent.trim();
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(text).then(function () {
-            flash('Скопировано');
-          }, function () {
-            if (selectTarget(target)) flash('Выделено — нажмите Ctrl+C');
-          });
-          return;
-        }
-        if (selectTarget(target)) flash('Выделено — нажмите Ctrl+C');
-      });
-    });
-  </script>
 </body>
 </html>

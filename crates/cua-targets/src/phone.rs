@@ -1381,7 +1381,7 @@ mod tests {
 List of devices attached
 device-demo-01         device product:demo model:DEMO01 device:demo transport_id:7
 unauth01               unauthorized usb:1-2 transport_id:4
-ca03b197               offline transport_id:3
+offline02              offline transport_id:3
 udev99                 no permissions (missing udev rules) transport_id:9
 ";
         let records = parse_adb_devices_l(sample);

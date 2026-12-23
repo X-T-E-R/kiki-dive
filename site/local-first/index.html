@@ -3,41 +3,42 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Local vs Cloud: What Leaves Your Windows PC | Kiki Dive</title>
-  <meta name="description" content="What Kiki Dive sends to a model provider, what stays on your Windows PC, and why local speech models do not make cloud chat offline.">
+  <title>Local vs Cloud Data Boundaries | Kiki Dive</title>
+  <meta name="description" content="Exact data boundaries in Kiki Dive: what stays on your machine, what goes to your chosen BYOK or Ollama endpoint, and how local speech and remote provider guards work.">
   <link rel="canonical" href="https://x-t-e-r.github.io/kiki-dive/local-first/">
   <link rel="describedby" href="https://x-t-e-r.github.io/kiki-dive/llms.txt" type="text/plain">
+  <link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/fonts/fonts.css">
   <link rel="stylesheet" href="../styles.css">
 
   <meta property="og:type" content="article">
   <meta property="og:site_name" content="Kiki Dive">
-  <meta property="og:title" content="Local vs Cloud: What Leaves Your Windows PC | Kiki Dive">
-  <meta property="og:description" content="Chat and real-time SkyDive are separate routes. Here is what each one can send off your machine.">
+  <meta property="og:title" content="Local vs Cloud Data Boundaries | Kiki Dive">
+  <meta property="og:description" content="Your screenshots and prompts go only to the model route you configure — cloud BYOK, local Ollama, or independent SkyDive realtime.">
   <meta property="og:url" content="https://x-t-e-r.github.io/kiki-dive/local-first/">
   <meta property="og:image" content="https://x-t-e-r.github.io/kiki-dive/assets/kiki-dive-social-preview.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Kiki Dive brand card: Watch it work. Take over for a step. Hand it back. Native Rust Windows desktop AI with Alt+T takeover.">
+  <meta property="og:image:alt" content="Kiki Dive — Control Anything With a Screen. Local vs cloud data boundaries.">
 
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Local vs Cloud: What Leaves Your Windows PC | Kiki Dive">
-  <meta name="twitter:description" content="Chat and real-time SkyDive are separate routes. Here is what each one can send off your machine.">
+  <meta name="twitter:title" content="Local vs Cloud Data Boundaries | Kiki Dive">
+  <meta name="twitter:description" content="Your screenshots and prompts go only to the model route you configure.">
   <meta name="twitter:image" content="https://x-t-e-r.github.io/kiki-dive/assets/kiki-dive-social-preview.png">
 
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
     "@type": "Article",
-    "headline": "Local vs Cloud in Kiki Dive: What Leaves Your Windows PC",
+    "headline": "Local vs Cloud Data Boundaries in Kiki Dive",
     "datePublished": "2026-12-16",
-    "dateModified": "2026-12-23",
+    "dateModified": "2026-12-24",
     "inLanguage": "en",
     "mainEntityOfPage": "https://x-t-e-r.github.io/kiki-dive/local-first/",
     "about": { "@id": "https://x-t-e-r.github.io/kiki-dive/#app" },
     "author": { "@type": "Organization", "name": "X-T-E-R" },
-    "publisher": { "@type": "Organization", "name": "X-T-E-R" },
     "image": "https://x-t-e-r.github.io/kiki-dive/assets/kiki-dive-social-preview.png",
-    "description": "What Kiki Dive sends to a model provider, what stays on your Windows PC, and why local speech models do not make cloud chat offline."
+    "description": "What Kiki Dive keeps local and what each model route sends to your configured endpoint."
   }
   </script>
 </head>
@@ -45,110 +46,96 @@
   <header class="site-header">
     <div class="container header-inner">
       <a class="brand-link" href="../" aria-label="Kiki Dive Home">
-        <span class="brand-word">Kiki Dive</span>
+        <svg class="brand-mark" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <rect x="2" y="2" width="60" height="60" rx="15" fill="#F2EFE9" stroke="#C7BFB1" stroke-width="2.5"/>
+          <path d="M11 11H36V22H22V36H11V11Z" fill="#141311"/>
+          <path d="M53 53H28V42H42V28H53V53Z" fill="#141311"/>
+          <rect x="24" y="24" width="16" height="16" fill="#D94626"/>
+        </svg>
+        <span>Kiki Dive</span>
       </a>
       <nav class="nav-links" aria-label="Primary">
-        <a href="../">Overview</a>
-        <a href="https://github.com/X-T-E-R/kiki-dive/blob/main/CHANGELOG.md">Changelog</a>
-        <a href="../openai-skydive-alternative/">vs OpenAI Skydive</a>
-        <a href="./" aria-current="page">Local-First</a>
-        <a href="../openai-skydive-alternative-eu-uk/">EU / UK</a>
-        <a href="../zh/">简体中文</a>
-        <a href="https://github.com/X-T-E-R/kiki-dive">GitHub</a>
+        <a href="../">Home</a>
+        <a href="../docs/">Docs</a>
+        <a href="../openai-skydive-alternative/">vs Skydive</a>
+        <a href="./" aria-current="page">Data Boundaries</a>
+        <a href="../skydive-cost-math/">Cost Math</a>
+        <a href="../zh/">中文</a>
+        <a class="nav-cta" href="https://github.com/X-T-E-R/kiki-dive">GitHub</a>
       </nav>
     </div>
   </header>
 
-  <main class="container">
+  <main>
     <section class="hero">
-      <span class="eyebrow">Data Boundary · Desktop 0.6.0</span>
-      <h1>Your data goes to the model you choose — nothing more is promised.</h1>
-      <p class="lead">
-        Kiki Dive has two independent model routes: bring-your-own-model chat under <code>通用对话</code>, and an optional SkyDive real-time connection. Where your screenshots, text and audio go depends on which route you configure. Local speech models do not turn cloud chat into an offline assistant.
-      </p>
-      <div class="cta-row">
-        <a class="btn btn-primary" href="#routes">Compare the routes</a>
-        <a class="btn btn-secondary" href="../openai-skydive-alternative/">Kiki Dive vs OpenAI Skydive</a>
+      <div class="container">
+        <div class="hero-centered">
+          <div class="eyebrow-pill"><span class="eyebrow-dot"></span><span>Data Boundaries · Desktop 0.6.0</span></div>
+          <h1>Your screen data goes strictly to the route you pick.</h1>
+          <p class="lead">
+            Kiki Dive runs zero telemetry cloud accounts of its own. General Chat (BYOK), local Ollama, optional SkyDive WebRTC realtime, and local speech are cleanly separated so you always know what leaves your PC.
+          </p>
+          <div class="cta-row">
+            <a class="btn btn-primary" href="../docs/#config">Configuration Guide</a>
+            <a class="btn btn-secondary" href="../openai-skydive-alternative/">Compare with Skydive</a>
+          </div>
+        </div>
       </div>
     </section>
 
-    <section id="routes" aria-labelledby="routes-heading">
-      <h2 id="routes-heading">What leaves your computer per route</h2>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Route</th>
-              <th class="highlight-col">Where data goes</th>
-              <th>Limits to know</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td data-label="Route"><strong>通用对话 with a hosted model</strong></td>
-              <td data-label="Where data goes" class="highlight-col">Screenshots and text go to the provider you configured (for example OpenAI, Anthropic, Gemini or a compatible endpoint).</td>
-              <td data-label="Limits to know">The provider may charge for usage and applies its own data terms. Choose a model with tool-calling and image-input support.</td>
-            </tr>
-            <tr>
-              <td data-label="Route"><strong>通用对话 with Ollama or a local endpoint</strong></td>
-              <td data-label="Where data goes" class="highlight-col">Requests go to the local or LAN endpoint you enter in the model service settings.</td>
-              <td data-label="Limits to know">You supply the model and hardware. Only a model with suitable vision and tool support can work from screenshots.</td>
-            </tr>
-            <tr>
-              <td data-label="Route"><strong>SkyDive real-time</strong></td>
-              <td data-label="Where data goes" class="highlight-col">A separate WebRTC connection that can transmit screen video and microphone audio.</td>
-              <td data-label="Limits to know">Requires its own access. A chat API key, including a DeepSeek key, does not provide Skydive access.</td>
-            </tr>
-            <tr>
-              <td data-label="Route"><strong>Local speech recognition and synthesis</strong></td>
-              <td data-label="Where data goes" class="highlight-col">Processed with compatible speech model files you provide.</td>
-              <td data-label="Limits to know">Local speech does not make cloud chat offline: screenshots and text still go to the configured chat provider. True microphone and speaker interruption was not validated on the full 0.6.0 package.</td>
-            </tr>
-            <tr>
-              <td data-label="Route"><strong>Saved service keys</strong></td>
-              <td data-label="Where data goes" class="highlight-col">Sent only to the service endpoint you configured.</td>
-              <td data-label="Limits to know">On your own machine you can view and copy your saved keys in the desktop settings.</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <section aria-labelledby="local-heading">
-      <h2 id="local-heading">Configure a local model in the desktop app</h2>
-      <div class="steps-grid">
-        <article class="card">
-          <span class="step-num">01</span>
-          <h3>Add the local service</h3>
-          <p>Open <code>通用对话 → 添加一个模型服务</code> and choose Ollama or a compatible local endpoint. Enter the model ID and endpoint; test the connection before selecting it as primary.</p>
-        </article>
-        <article class="card">
-          <span class="step-num">02</span>
-          <h3>Check image and tool support</h3>
-          <p>A text-only model cannot read screenshots. For DeepSeek-compatible endpoints choose <code>自定义兼容服务</code> and confirm <code>支持看图</code>; the <code>0.6.0</code> router treats <code>deepseek-v4-pro</code> as text-only.</p>
-        </article>
-        <article class="card">
-          <span class="step-num">03</span>
-          <h3>Keep the routes separate</h3>
-          <p>Selecting a local chat model does not enable SkyDive real-time, and exporting a chat key does not grant Skydive access. Check which assistant route the floating card is using before a task.</p>
-        </article>
-      </div>
-      <div class="limit-note">
-        <p><strong>Honest boundary.</strong> Kiki Dive's Windows UI uses Chinese labels, and foreground actions use your real keyboard and mouse. Hosted models may receive screenshots and text and may bill for usage. The desktop app is not marketed as a fully offline assistant.</p>
+    <section class="section">
+      <div class="container">
+        <div class="compare-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Route / Component</th>
+                <th class="col-kiki">Where Data Goes</th>
+                <th>Key Details</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Hosted BYOK Chat</strong></td>
+                <td class="col-kiki">Screenshots and task prompts go directly to your chosen provider (OpenAI, Anthropic, Gemini, DeepSeek, or custom compatible API).</td>
+                <td>Billed directly by your provider; choose a model with vision and tool-calling support.</td>
+              </tr>
+              <tr>
+                <td><strong>Local Ollama / LAN Endpoint</strong></td>
+                <td class="col-kiki">Stays strictly on <code>127.0.0.1</code> or your private LAN endpoint.</td>
+                <td>Loopback endpoints skip API keys by default; requires a local vision + tool model.</td>
+              </tr>
+              <tr>
+                <td><strong>SkyDive Realtime (Optional)</strong></td>
+                <td class="col-kiki">Independent WebRTC route capable of streaming screen video and audio to its configured gateway.</td>
+                <td>Requires separate access; BYOK keys do not unlock OpenAI Skydive accounts.</td>
+              </tr>
+              <tr>
+                <td><strong>Local Speech Runtime</strong></td>
+                <td class="col-kiki">Bundled <code>voice-transcribe</code> and <code>sherpa-onnx</code> / <code>piper</code> process audio locally once speech models are downloaded.</td>
+                <td>Local speech keeps ASR/TTS local, while cloud chat vision still talks to your selected chat endpoint.</td>
+              </tr>
+              <tr>
+                <td><strong>Secrets &amp; Diagnostics</strong></td>
+                <td class="col-kiki">Keys live in environment variables or owner-only <code>~/.kikidive/env</code> — never written to <code>deskdive.toml</code> or redacted logs.</td>
+                <td>Remote targets on <code>kiki.cua.provider.v1</code> fail closed on takeover or disconnect without touching your local desktop.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
       </div>
     </section>
   </main>
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>Kiki Dive · Desktop 0.6.0</span>
+      <div><strong>Kiki Dive</strong> · Desktop 0.6.0</div>
       <div class="footer-links">
-        <a href="../">Overview</a>
-        <a href="https://github.com/X-T-E-R/kiki-dive/blob/main/CHANGELOG.md">Changelog</a>
-        <a href="../openai-skydive-alternative/">vs OpenAI Skydive</a>
+        <a href="../">Home</a>
+        <a href="../docs/">Docs</a>
+        <a href="../openai-skydive-alternative/">vs Skydive</a>
         <a href="../skydive-cost-math/">Cost Math</a>
         <a href="https://github.com/X-T-E-R/kiki-dive">GitHub</a>
-        <a href="../llms-full.txt">llms-full.txt</a>
       </div>
     </div>
   </footer>
