@@ -68,6 +68,26 @@ pub(super) fn apply_duplex_telemetry_sample(
     tel: deskdive::audio::AudioDuplexTelemetry,
     sync_ptt: bool,
 ) {
+    apply_duplex_telemetry_fields(power, app, epoch, tel, sync_ptt, true);
+}
+
+pub(super) fn apply_daemon_chat_telemetry_sample(
+    power: &AssistantPowerController,
+    app: Option<&DesktopApp>,
+    epoch: u64,
+    tel: deskdive::audio::AudioDuplexTelemetry,
+) {
+    apply_duplex_telemetry_fields(power, app, epoch, tel, true, false);
+}
+
+fn apply_duplex_telemetry_fields(
+    power: &AssistantPowerController,
+    app: Option<&DesktopApp>,
+    epoch: u64,
+    tel: deskdive::audio::AudioDuplexTelemetry,
+    sync_ptt: bool,
+    sync_engine_speaking: bool,
+) {
     if sync_ptt {
         let snap = power.snapshot();
         if snap.session_epoch == epoch
@@ -82,7 +102,8 @@ pub(super) fn apply_duplex_telemetry_sample(
             }
         }
     }
-    if let Some(snap) = power.set_speaking(epoch, tel.speaking)
+    if sync_engine_speaking
+        && let Some(snap) = power.set_speaking(epoch, tel.speaking)
         && let Some(app_handle) = app
     {
         let st = app_handle.state();

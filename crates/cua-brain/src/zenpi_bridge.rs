@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use base64::Engine as _;
 use futures::future::BoxFuture;
 use serde_json::{Map, Value};
 use tokio::runtime::Handle;
@@ -1037,6 +1038,10 @@ pub struct PendingVisionFrame {
 #[derive(Default)]
 struct VisionSlotState {
     pending: Option<PendingVisionFrame>,
+    /// Additional non-desktop tool-result images (e.g. multiple `phone_screenshot`
+    /// calls in one turn, or `desktop_observe` + `phone_screenshot` in the same
+    /// turn) retained in call order so no attached image ever clobbers another.
+    extra_tool_frames: Vec<PendingVisionFrame>,
     /// Latest full-screen frame retained as the same-frame reference for a
     /// retained zoom crop (`observation_id` matches the crop's source frame).
     full_context: Option<PendingVisionFrame>,
@@ -1109,10 +1114,14 @@ struct EphemeralImageDescriptor {
     height: u32,
     roi: Option<Value>,
     source_bounds: Option<Value>,
+    source: Option<String>,
+    target: Option<String>,
+    tool_call_id: Option<String>,
 }
 
 impl EphemeralImageDescriptor {
     fn from_frame(frame: &PendingVisionFrame, role: &'static str) -> Self {
+        let is_tool_image = frame.observation_id >= TOOL_RESULT_VISION_OBSERVATION_ID_BASE;
         Self {
             observation_id: frame.observation_id,
             role,
@@ -1120,6 +1129,9 @@ impl EphemeralImageDescriptor {
             height: frame.height,
             roi: frame.roi.clone(),
             source_bounds: frame.source_bounds.clone(),
+            source: is_tool_image.then(|| frame.source.clone()),
+            target: is_tool_image.then(|| frame.monitor_id.clone()).flatten(),
+            tool_call_id: is_tool_image.then(|| frame.tool_call_id.clone()).flatten(),
         }
     }
 
@@ -1131,6 +1143,9 @@ impl EphemeralImageDescriptor {
             height: initial.height,
             roi: initial.roi.clone(),
             source_bounds: initial.source_bounds.clone(),
+            source: None,
+            target: None,
+            tool_call_id: None,
         }
     }
 }
@@ -1199,6 +1214,15 @@ fn vision_image_roles_json(frames: &[EphemeralImageDescriptor]) -> Vec<Value> {
             }
             if is_zoom {
                 entry.insert("zoom_relative".into(), Value::Bool(true));
+            }
+            if let Some(ref src) = desc.source {
+                entry.insert("source".into(), Value::String(src.clone()));
+            }
+            if let Some(ref target) = desc.target {
+                entry.insert("target".into(), Value::String(target.clone()));
+            }
+            if let Some(ref call_id) = desc.tool_call_id {
+                entry.insert("tool_call_id".into(), Value::String(call_id.clone()));
             }
             Value::Object(entry)
         })
@@ -1274,11 +1298,21 @@ impl VisionSlotState {
         }
         if current.is_none()
             && secondary.is_none()
+            && self.extra_tool_frames.is_empty()
             && let Some(initial) = &self.initial_pending
         {
             frames_tokens = frames_tokens
                 .saturating_add(estimate_ephemeral_image_tokens(initial.width, initial.height));
             descriptors.push(EphemeralImageDescriptor::from_initial(initial));
+        }
+        for frame in &self.extra_tool_frames {
+            frames_tokens = frames_tokens.saturating_add(ephemeral_frame_tokens(frame));
+            let role = if descriptors.is_empty() {
+                "Current"
+            } else {
+                "ToolImage"
+            };
+            descriptors.push(EphemeralImageDescriptor::from_frame(frame, role));
         }
         match &self.tail_state {
             Some(tail) => {
@@ -1333,12 +1367,44 @@ impl VisionFrameSlot {
         guard.pending = Some(frame);
     }
 
-    pub fn take(&self) -> Option<PendingVisionFrame> {
+    /// Queue one non-desktop tool-result image without clobbering any pending
+    /// desktop frame, zoom crop, or earlier same-turn tool-result image.
+    pub fn push_tool_frame(&self, frame: PendingVisionFrame) {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .pending
-            .take()
+            .extra_tool_frames
+            .push(frame);
+    }
+
+    #[must_use]
+    pub fn peek_tool_frames(&self) -> Vec<PendingVisionFrame> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .extra_tool_frames
+            .clone()
+    }
+
+    pub fn clear_tool_frames_by_ids(&self, ids: &[u64]) {
+        if ids.is_empty() {
+            return;
+        }
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .extra_tool_frames
+            .retain(|frame| !ids.contains(&frame.observation_id));
+    }
+
+    pub fn take(&self) -> Option<PendingVisionFrame> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.pending.take().or_else(|| {
+            (!guard.extra_tool_frames.is_empty()).then(|| guard.extra_tool_frames.remove(0))
+        })
     }
 
     pub fn clear(&self) {
@@ -1347,6 +1413,7 @@ impl VisionFrameSlot {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.pending = None;
+        guard.extra_tool_frames.clear();
         guard.zoom = None;
         guard.initial_pending = None;
         // `full_context` is retained as a same-frame zoom reference; it is only
@@ -1574,6 +1641,151 @@ impl VisionFrameSlot {
     }
 }
 
+/// Process-wide monotonic base for observation ids allocated to images attached
+/// from non-desktop tool results (e.g. `phone_screenshot`). Starts at
+/// `1_000_000_000`, far above desktop E1 observation ids (`1, 2, 3, ...`), so
+/// tool-result frames never collide with desktop frame identities.
+const TOOL_RESULT_VISION_OBSERVATION_ID_BASE: u64 = 1_000_000_000;
+
+static NEXT_TOOL_RESULT_VISION_OBSERVATION_ID: AtomicU64 =
+    AtomicU64::new(TOOL_RESULT_VISION_OBSERVATION_ID_BASE);
+
+fn allocate_tool_result_vision_observation_id() -> u64 {
+    NEXT_TOOL_RESULT_VISION_OBSERVATION_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn first_json_u32(obj: &Map<String, Value>, keys: &[&str]) -> Option<u32> {
+    keys.iter()
+        .filter_map(|key| obj.get(*key).and_then(Value::as_u64))
+        .find_map(|value| u32::try_from(value).ok())
+}
+
+fn first_json_nonempty_str<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .filter_map(|key| obj.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+}
+
+fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8]) {
+        Some("image/jpeg")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+fn resolve_tool_image_mime(declared: Option<&str>, sniffed: &'static str) -> String {
+    let Some(declared) = declared else {
+        return sniffed.to_owned();
+    };
+    let normalized = match declared.trim().to_ascii_lowercase().as_str() {
+        "image/jpg" | "image/pjpeg" => "image/jpeg".to_owned(),
+        other => other.to_owned(),
+    };
+    if normalized.starts_with("image/")
+        && !normalized.chars().any(char::is_control)
+        && normalized == sniffed
+    {
+        normalized
+    } else {
+        sniffed.to_owned()
+    }
+}
+
+/// Attach an image embedded in a non-desktop tool result (e.g.
+/// `phone_screenshot`) to `slot` as a real multimodal vision frame, and strip
+/// the huge base64 fields from `output` so they never enter conversation text
+/// tokens.
+///
+/// Returns `true` only when `output` carried a decodable `"image_base64"` or
+/// `"png_base64"` image and the frame was placed into `slot`; `output` is then
+/// updated with `"vision_attached": true` and
+/// `"image_omitted_from_json": true` and without `"image_base64"` /
+/// `"png_base64"`. Any tool result without an image (or with invalid base64 /
+/// non-image bytes) returns `false` and leaves `output` untouched.
+pub fn attach_tool_result_image_to_vision_slot(
+    tool_name: &str,
+    tool_call_id: &str,
+    output: &mut Value,
+    slot: &VisionFrameSlot,
+) -> bool {
+    let Some(obj) = output.as_object() else {
+        return false;
+    };
+    let Some(raw_base64) = ["image_base64", "png_base64"]
+        .into_iter()
+        .find_map(|field| {
+            obj.get(field)
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+        })
+    else {
+        return false;
+    };
+    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(raw_base64.trim()) else {
+        return false;
+    };
+    if decoded.is_empty() {
+        return false;
+    }
+    let Some(sniffed_mime) = sniff_image_mime(&decoded) else {
+        return false;
+    };
+    let mime_type =
+        resolve_tool_image_mime(obj.get("mime_type").and_then(Value::as_str), sniffed_mime);
+    let physical_width = first_json_u32(obj, &["width"]).unwrap_or(0);
+    let physical_height = first_json_u32(obj, &["height"]).unwrap_or(0);
+    let declared_image_width = first_json_u32(obj, &["image_width", "width"]);
+    let declared_image_height = first_json_u32(obj, &["image_height", "height"]);
+    let (image_width, image_height) = match (declared_image_width, declared_image_height) {
+        (Some(width), Some(height)) if width > 0 && height > 0 => (width, height),
+        _ => match image::load_from_memory(&decoded) {
+            Ok(decoded_image) => (decoded_image.width(), decoded_image.height()),
+            Err(_) => (
+                declared_image_width.unwrap_or(physical_width),
+                declared_image_height.unwrap_or(physical_height),
+            ),
+        },
+    };
+    let target = first_json_nonempty_str(obj, &["serial", "target_id"]).unwrap_or("unknown");
+    let coordinate_hint = if tool_name == "phone_screenshot" {
+        "tap/swipe coordinates use this physical pixel space"
+    } else {
+        "coordinate actions use this physical pixel space"
+    };
+    let caption = format!(
+        "{tool_name} image from {target}: physical screen {physical_width}x{physical_height} px ({coordinate_hint}); transmitted image {image_width}x{image_height} px ({mime_type})"
+    );
+    let frame = PendingVisionFrame {
+        observation_id: allocate_tool_result_vision_observation_id(),
+        mime_type,
+        bytes: decoded,
+        caption,
+        roi_label: None,
+        width: image_width,
+        height: image_height,
+        monitor_id: Some(target.to_owned()),
+        source: tool_name.to_owned(),
+        roi: None,
+        source_bounds: None,
+        tool_call_id: (!tool_call_id.trim().is_empty()).then(|| tool_call_id.to_owned()),
+    };
+    slot.push_tool_frame(frame);
+    let Some(map) = output.as_object_mut() else {
+        return false;
+    };
+    map.remove("image_base64");
+    map.remove("png_base64");
+    map.insert("vision_attached".into(), Value::Bool(true));
+    map.insert("image_omitted_from_json".into(), Value::Bool(true));
+    true
+}
+
 /// Wraps a `zenpi` [`Backend`] to enforce:
 /// 1. Pre-request `SessionMeter::reserve` and post-response `SessionMeter::settle`
 ///    (blocking further HTTP requests before dispatch when the session budget
@@ -1790,7 +2002,7 @@ impl MeteredVisionBackend {
         request: &CompletionRequest<'_>,
         session_id: &str,
         is_compaction: bool,
-    ) -> Option<(Vec<Turn>, Vec<RequestAttachment>, Option<u64>, Option<u64>, bool, u64)> {
+    ) -> Option<AugmentedVisionRequest> {
         // Semantic compaction MUST NEVER consume, clear, or attach live desktop frames.
         if is_compaction {
             return None;
@@ -1804,61 +2016,87 @@ impl MeteredVisionBackend {
             .as_ref()
             .map(VisionFrameSlot::peek_bundle)
             .unwrap_or((None, None, None));
+        let tool_frames = self
+            .vision_slot
+            .as_ref()
+            .map(VisionFrameSlot::peek_tool_frames)
+            .unwrap_or_default();
 
-        // Legacy non-desktop / non-tail mode: preserve original behavior when `tail_state` is absent.
+        // Legacy non-desktop / non-tail mode: preserve original behavior when `tail_state` is absent,
+        // while preserving all same-turn tool-result images alongside any desktop frame.
         if slot_tail.is_none() {
             if !self.route.supports_vision() {
                 return None;
             }
             if last_is_tool {
-                let current = slot_current?;
-                let current_id = current.observation_id;
-                let zoom_id = slot_secondary
-                    .as_ref()
-                    .filter(|(_, role)| *role == "Zoom")
-                    .map(|(frame, _)| frame.observation_id);
-                self.persist_and_record_vision_frame(session_id, request.turn_id, &current);
-                if let Some((sec, _)) = &slot_secondary {
-                    self.persist_and_record_vision_frame(session_id, request.turn_id, sec);
+                if slot_current.is_none() && tool_frames.is_empty() {
+                    return None;
+                }
+                let mut frames_to_send: Vec<(PendingVisionFrame, &'static str)> = Vec::new();
+                let mut sent_current_id: Option<u64> = None;
+                let mut sent_zoom_id: Option<u64> = None;
+                let mut sent_tool_frame_ids: Vec<u64> = Vec::with_capacity(tool_frames.len());
+                if let Some(current) = slot_current {
+                    sent_current_id = Some(current.observation_id);
+                    frames_to_send.push((current, "Current"));
+                    if let Some((sec, role)) = slot_secondary {
+                        if role == "Zoom" {
+                            sent_zoom_id = Some(sec.observation_id);
+                        }
+                        frames_to_send.push((sec, role));
+                    }
+                }
+                for frame in tool_frames {
+                    sent_tool_frame_ids.push(frame.observation_id);
+                    let role = if frames_to_send.is_empty() {
+                        "Current"
+                    } else {
+                        "ToolImage"
+                    };
+                    frames_to_send.push((frame, role));
+                }
+                let first_id = frames_to_send[0].0.observation_id;
+                let synth_id = format!("obs-frame-{first_id}");
+                let mut caption_lines = Vec::with_capacity(frames_to_send.len());
+                let mut attachments = request.attachments.to_vec();
+                let mut ephemeral_tokens = 0_u64;
+                for (idx, (frame, role)) in frames_to_send.into_iter().enumerate() {
+                    self.persist_and_record_vision_frame(session_id, request.turn_id, &frame);
+                    ephemeral_tokens =
+                        ephemeral_tokens.saturating_add(ephemeral_frame_tokens(&frame));
+                    let image_num = idx + 1;
+                    let line = match (role, &frame.roi_label) {
+                        ("Zoom", _) => format!(
+                            "Image {image_num} (Zoom, obs={}, zoom_relative=true): {}",
+                            frame.observation_id, frame.caption
+                        ),
+                        ("Baseline", _) => format!(
+                            "Image {image_num} (Pre-action baseline, obs={}, comparison only): {}",
+                            frame.observation_id, frame.caption
+                        ),
+                        (r, Some(roi)) => format!(
+                            "Image {image_num} ({r}, obs={}, {roi}): {}",
+                            frame.observation_id, frame.caption
+                        ),
+                        (r, None) => format!(
+                            "Image {image_num} ({r}, obs={}): {}",
+                            frame.observation_id, frame.caption
+                        ),
+                    };
+                    caption_lines.push(line);
+                    attachments.push(Self::build_request_attachment(synth_id.clone(), frame));
                 }
                 let mut turns = request.turns.to_vec();
-                let synth_id = format!("obs-frame-{current_id}");
-                let caption = match (&current.roi_label, &slot_secondary) {
-                    (Some(roi), Some((sec, "Zoom"))) => format!(
-                        "Image 1 (Current, obs={current_id}, {roi}): {}\nImage 2 (Zoom, obs={}, zoom_relative=true): {}",
-                        current.caption, sec.observation_id, sec.caption
-                    ),
-                    (None, Some((sec, "Zoom"))) => format!(
-                        "Image 1 (Current, obs={current_id}): {}\nImage 2 (Zoom, obs={}, zoom_relative=true): {}",
-                        current.caption, sec.observation_id, sec.caption
-                    ),
-                    (Some(roi), Some((sec, _))) => format!(
-                        "Image 1 (Current, obs={current_id}, {roi}): {}\nImage 2 (Pre-action baseline, obs={}, comparison only): {}",
-                        current.caption, sec.observation_id, sec.caption
-                    ),
-                    (None, Some((sec, _))) => format!(
-                        "Image 1 (Current, obs={current_id}): {}\nImage 2 (Pre-action baseline, obs={}, comparison only): {}",
-                        current.caption, sec.observation_id, sec.caption
-                    ),
-                    (Some(roi), None) => format!("Image 1 (Current, obs={current_id}, {roi}): {}", current.caption),
-                    (None, None) => format!("Image 1 (Current, obs={current_id}): {}", current.caption),
-                };
-                turns.push(Turn::new(synth_id.clone(), TurnRole::User, caption));
-                let mut attachments = request.attachments.to_vec();
-                let mut ephemeral_tokens = ephemeral_frame_tokens(&current);
-                attachments.push(Self::build_request_attachment(synth_id.clone(), current));
-                if let Some((sec, _)) = slot_secondary {
-                    ephemeral_tokens = ephemeral_tokens.saturating_add(ephemeral_frame_tokens(&sec));
-                    attachments.push(Self::build_request_attachment(synth_id, sec));
-                }
-                return Some((
+                turns.push(Turn::new(synth_id, TurnRole::User, caption_lines.join("\n")));
+                return Some(AugmentedVisionRequest {
                     turns,
                     attachments,
-                    Some(current_id),
-                    zoom_id,
-                    false,
+                    sent_current_id,
+                    sent_zoom_id,
+                    sent_tool_frame_ids,
+                    was_initial: false,
                     ephemeral_tokens,
-                ));
+                });
             }
             let initial = self
                 .initial_frame
@@ -1877,22 +2115,25 @@ impl MeteredVisionBackend {
             let turns = request.turns.to_vec();
             let mut attachments = request.attachments.to_vec();
             attachments.push(Self::build_request_attachment(user_turn_id, initial));
-            return Some((
+            return Some(AugmentedVisionRequest {
                 turns,
                 attachments,
-                Some(initial_id),
-                None,
-                true,
+                sent_current_id: Some(initial_id),
+                sent_zoom_id: None,
+                sent_tool_frame_ids: Vec::new(),
+                was_initial: true,
                 ephemeral_tokens,
-            ));
+            });
         }
 
-        // Ephemeral user tail package path (new user turn AND tool continuation,
-        // with 0..=2 live images: Current + (Zoom priority, else Baseline)).
+        // Ephemeral user tail package path (new user turn AND tool continuation):
+        // attaches desktop Current + (Zoom priority, else Baseline) PLUS every same-turn
+        // non-desktop tool image without clobbering.
         let tail_map = slot_tail.unwrap_or_default();
         let mut attached_frames: Vec<(PendingVisionFrame, &'static str)> = Vec::new();
         let mut sent_current_id: Option<u64> = None;
         let mut sent_zoom_id: Option<u64> = None;
+        let mut sent_tool_frame_ids: Vec<u64> = Vec::new();
         let mut was_initial = false;
 
         if self.route.supports_vision() {
@@ -1906,6 +2147,7 @@ impl MeteredVisionBackend {
                     attached_frames.push((sec, role));
                 }
             } else if !last_is_tool
+                && tool_frames.is_empty()
                 && let Some(initial) = self
                     .initial_frame
                     .lock()
@@ -1921,6 +2163,15 @@ impl MeteredVisionBackend {
                     sent_zoom_id = Some(sec.observation_id);
                     attached_frames.push((sec, role));
                 }
+            }
+            for frame in tool_frames {
+                sent_tool_frame_ids.push(frame.observation_id);
+                let role = if attached_frames.is_empty() {
+                    "Current"
+                } else {
+                    "ToolImage"
+                };
+                attached_frames.push((frame, role));
             }
         }
 
@@ -1938,7 +2189,10 @@ impl MeteredVisionBackend {
                 .unwrap_or(u64::MAX)
                 .div_ceil(4),
         );
-        let synth_id = match sent_current_id.or(sent_zoom_id) {
+        let synth_id = match sent_current_id
+            .or(sent_zoom_id)
+            .or_else(|| sent_tool_frame_ids.first().copied())
+        {
             Some(id) => format!("obs-tail-{id}-{}", request.turn_id),
             None => format!("obs-tail-{}", request.turn_id),
         };
@@ -1948,37 +2202,33 @@ impl MeteredVisionBackend {
         for (frame, _) in attached_frames {
             attachments.push(Self::build_request_attachment(synth_id.clone(), frame));
         }
-        Some((
+        Some(AugmentedVisionRequest {
             turns,
             attachments,
             sent_current_id,
             sent_zoom_id,
+            sent_tool_frame_ids,
             was_initial,
             ephemeral_tokens,
-        ))
+        })
     }
 
-    fn commit_sent_vision(
-        &self,
-        sent_id: Option<u64>,
-        sent_zoom_id: Option<u64>,
-        was_initial: bool,
-        ephemeral_tokens: u64,
-    ) {
-        if was_initial {
+    fn commit_sent_vision(&self, aug: &AugmentedVisionRequest) {
+        if aug.was_initial {
             self.initial_frame
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .take();
         }
         if let Some(slot) = &self.vision_slot {
-            if let Some(id) = sent_id {
+            if let Some(id) = aug.sent_current_id {
                 slot.clear_if_id(id);
             }
-            if let Some(zid) = sent_zoom_id {
+            if let Some(zid) = aug.sent_zoom_id {
                 slot.clear_zoom_if_id(zid);
             }
-            slot.commit_ephemeral_request(ephemeral_tokens, was_initial);
+            slot.clear_tool_frames_by_ids(&aug.sent_tool_frame_ids);
+            slot.commit_ephemeral_request(aug.ephemeral_tokens, aug.was_initial);
             slot.set_tail_next_hint(None);
         }
     }
@@ -1988,6 +2238,16 @@ impl MeteredVisionBackend {
             self.observed_output_or_tool.store(true, Ordering::SeqCst);
         }
     }
+}
+
+struct AugmentedVisionRequest {
+    turns: Vec<Turn>,
+    attachments: Vec<RequestAttachment>,
+    sent_current_id: Option<u64>,
+    sent_zoom_id: Option<u64>,
+    sent_tool_frame_ids: Vec<u64>,
+    was_initial: bool,
+    ephemeral_tokens: u64,
 }
 
 impl Backend for MeteredVisionBackend {
@@ -2035,10 +2295,10 @@ impl Backend for MeteredVisionBackend {
                 .instructions
                 .is_some_and(|i| i.contains("只总结用户任务") || i.contains("summarization assistant"));
         let augmented = self.augment_request_with_vision(&request, session_id, is_compaction);
-        let result = if let Some((ref turns, ref attachments, _, _, _, _)) = augmented {
+        let result = if let Some(ref aug) = augmented {
             let forwarded = CompletionRequest {
-                turns: turns.as_slice(),
-                attachments: attachments.as_slice(),
+                turns: aug.turns.as_slice(),
+                attachments: aug.attachments.as_slice(),
                 ..request
             };
             self.inner.complete(forwarded)
@@ -2047,8 +2307,8 @@ impl Backend for MeteredVisionBackend {
         };
         match result {
             Ok(completion) => {
-                if let Some((_, _, sent_id, sent_zoom_id, was_initial, ephemeral_tokens)) = augmented {
-                    self.commit_sent_vision(sent_id, sent_zoom_id, was_initial, ephemeral_tokens);
+                if let Some(ref aug) = augmented {
+                    self.commit_sent_vision(aug);
                 }
                 self.record_completion_activity(&completion);
                 self.settle_budget(&completion);
@@ -2087,10 +2347,10 @@ impl Backend for MeteredVisionBackend {
             }
             sink(event)
         };
-        let result = if let Some((ref turns, ref attachments, _, _, _, _)) = augmented {
+        let result = if let Some(ref aug) = augmented {
             let forwarded = CompletionRequest {
-                turns: turns.as_slice(),
-                attachments: attachments.as_slice(),
+                turns: aug.turns.as_slice(),
+                attachments: aug.attachments.as_slice(),
                 ..request
             };
             self.inner
@@ -2101,8 +2361,8 @@ impl Backend for MeteredVisionBackend {
         };
         match result {
             Ok(completion) => {
-                if let Some((_, _, sent_id, sent_zoom_id, was_initial, ephemeral_tokens)) = augmented {
-                    self.commit_sent_vision(sent_id, sent_zoom_id, was_initial, ephemeral_tokens);
+                if let Some(ref aug) = augmented {
+                    self.commit_sent_vision(aug);
                 }
                 self.record_completion_activity(&completion);
                 self.settle_budget(&completion);
@@ -3713,6 +3973,484 @@ mod tests {
                 0,
                 "D12: resumed session with same-size initial frame must deduct previous 1024 image tokens and stay under threshold"
             );
+        }
+    }
+
+    fn phone_screenshot_test_payload() -> (Value, Vec<u8>) {
+        use base64::Engine as _;
+        let image_width = 576_u32;
+        let image_height = 1280_u32;
+        let rgb = image::RgbImage::from_fn(image_width, image_height, |x, y| {
+            image::Rgb([
+                (x * 255 / image_width) as u8,
+                (y * 255 / image_height) as u8,
+                ((x ^ y) & 0xFF) as u8,
+            ])
+        });
+        let mut jpeg_bytes = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_bytes, 82);
+        encoder.encode_image(&rgb).expect("encode test jpeg");
+        let payload = serde_json::json!({
+            "serial": "phone-sim-01",
+            "width": 1440,
+            "height": 3200,
+            "image_width": image_width,
+            "image_height": image_height,
+            "bytes_len": jpeg_bytes.len(),
+            "original_png_bytes_len": 2_580_000_u64,
+            "mime_type": "image/jpeg",
+            "image_base64": base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes),
+        });
+        (payload, jpeg_bytes)
+    }
+
+    #[derive(Debug, Clone)]
+    struct CapturedPhoneVisionRequest {
+        attachment_turn_ids: Vec<String>,
+        attachment_mimes: Vec<String>,
+        attachment_filenames: Vec<Option<String>>,
+        attachment_bytes: Vec<Vec<u8>>,
+        last_content: String,
+    }
+
+    struct CapturePhoneVisionBackend {
+        captured: Arc<Mutex<Vec<CapturedPhoneVisionRequest>>>,
+    }
+
+    impl Backend for CapturePhoneVisionBackend {
+        fn name(&self) -> &str {
+            "capture-phone-vision"
+        }
+
+        fn complete(&self, request: CompletionRequest<'_>) -> Result<Completion, BackendError> {
+            let last = request.turns.last().expect("at least one turn");
+            self.captured.lock().unwrap().push(CapturedPhoneVisionRequest {
+                attachment_turn_ids: request
+                    .attachments
+                    .iter()
+                    .map(|attachment| attachment.turn_id.clone())
+                    .collect(),
+                attachment_mimes: request
+                    .attachments
+                    .iter()
+                    .map(|attachment| attachment.input.mime_type.clone())
+                    .collect(),
+                attachment_filenames: request
+                    .attachments
+                    .iter()
+                    .map(|attachment| attachment.filename.clone())
+                    .collect(),
+                attachment_bytes: request
+                    .attachments
+                    .iter()
+                    .map(|attachment| attachment.data.clone().unwrap_or_default())
+                    .collect(),
+                last_content: last.content.clone(),
+            });
+            Ok(Completion::text("ok"))
+        }
+    }
+
+    #[test]
+    fn phone_screenshot_tool_result_attaches_vision_frame_and_strips_base64_from_json() {
+        let slot = VisionFrameSlot::new();
+        let (mut output, jpeg_bytes) = phone_screenshot_test_payload();
+        let original_json_len = serde_json::to_vec(&output).expect("serialize original").len();
+        assert!(
+            original_json_len > 1024,
+            "fixture payload must contain an embedded base64 image (got {original_json_len} bytes)"
+        );
+
+        assert!(attach_tool_result_image_to_vision_slot(
+            "phone_screenshot",
+            "call_phone_1",
+            &mut output,
+            &slot,
+        ));
+        assert!(output.get("image_base64").is_none());
+        assert!(output.get("png_base64").is_none());
+        let stripped_len = serde_json::to_vec(&output).expect("serialize stripped").len();
+        assert!(
+            stripped_len < 1024,
+            "output without base64 must stay compact (got {stripped_len} bytes)"
+        );
+        assert_eq!(output["vision_attached"], serde_json::json!(true));
+        assert_eq!(
+            output["image_omitted_from_json"],
+            serde_json::json!(true)
+        );
+        // Physical coordinate metadata stays visible to the model.
+        assert_eq!(output["width"], serde_json::json!(1440));
+        assert_eq!(output["height"], serde_json::json!(3200));
+        assert_eq!(output["image_width"], serde_json::json!(576));
+        assert_eq!(output["image_height"], serde_json::json!(1280));
+
+        let frame = slot.take().expect("phone screenshot frame attached");
+        assert!(frame.observation_id >= 1_000_000_000);
+        assert_eq!(frame.source, "phone_screenshot");
+        assert_eq!(frame.tool_call_id.as_deref(), Some("call_phone_1"));
+        assert_eq!(frame.mime_type, "image/jpeg");
+        assert_eq!((frame.width, frame.height), (576, 1280));
+        assert_eq!(frame.monitor_id.as_deref(), Some("phone-sim-01"));
+        assert_eq!(frame.bytes, jpeg_bytes);
+        assert!(frame.roi.is_none());
+        assert!(frame.source_bounds.is_none());
+        assert!(
+            frame.caption.contains("1440x3200"),
+            "caption must name physical dimensions: {}",
+            frame.caption
+        );
+        assert!(
+            frame.caption.contains("576x1280"),
+            "caption must name transmitted image dimensions: {}",
+            frame.caption
+        );
+        assert!(frame.caption.contains("phone-sim-01"));
+        assert!(frame.caption.contains("phone_screenshot"));
+
+        // Observation ids are monotonically increasing across process-wide high ids.
+        let (mut second_output, _) = phone_screenshot_test_payload();
+        assert!(attach_tool_result_image_to_vision_slot(
+            "phone_screenshot",
+            "call_phone_2",
+            &mut second_output,
+            &slot,
+        ));
+        let second_frame = slot.take().expect("second frame");
+        assert!(second_frame.observation_id > frame.observation_id);
+
+        // Ordinary tool output without an image returns false and is left untouched.
+        let mut plain = serde_json::json!({"ok": true, "serial": "phone-sim-01", "x": 10, "y": 20});
+        let plain_before = plain.clone();
+        assert!(!attach_tool_result_image_to_vision_slot(
+            "phone_tap",
+            "call_phone_3",
+            &mut plain,
+            &slot,
+        ));
+        assert_eq!(plain, plain_before);
+        assert!(slot.take().is_none());
+
+        // Invalid base64 or non-image bytes are refused without mutating output.
+        let mut bad_base64 = serde_json::json!({"image_base64": "!!!not-base64!!!"});
+        let bad_base64_before = bad_base64.clone();
+        assert!(!attach_tool_result_image_to_vision_slot(
+            "phone_screenshot",
+            "call_phone_4",
+            &mut bad_base64,
+            &slot,
+        ));
+        assert_eq!(bad_base64, bad_base64_before);
+
+        let mut non_image = serde_json::json!({
+            "image_base64": base64::engine::general_purpose::STANDARD.encode(b"plain text, not an image")
+        });
+        let non_image_before = non_image.clone();
+        assert!(!attach_tool_result_image_to_vision_slot(
+            "phone_screenshot",
+            "call_phone_5",
+            &mut non_image,
+            &slot,
+        ));
+        assert_eq!(non_image, non_image_before);
+        assert!(slot.take().is_none());
+
+        // Legacy PNG payloads carrying `png_base64` also work and infer image/png.
+        let mut png_bytes = Vec::new();
+        let mut png_cursor = std::io::Cursor::new(&mut png_bytes);
+        image::RgbaImage::from_pixel(8, 16, image::Rgba([10, 20, 30, 255]))
+            .write_to(&mut png_cursor, image::ImageFormat::Png)
+            .expect("encode small png");
+        let mut png_output = serde_json::json!({
+            "target_id": "tablet-sim-01",
+            "width": 8,
+            "height": 16,
+            "png_base64": base64::engine::general_purpose::STANDARD.encode(&png_bytes),
+        });
+        assert!(attach_tool_result_image_to_vision_slot(
+            "phone_screenshot",
+            "call_phone_6",
+            &mut png_output,
+            &slot,
+        ));
+        assert!(png_output.get("image_base64").is_none());
+        assert!(png_output.get("png_base64").is_none());
+        assert_eq!(png_output["vision_attached"], serde_json::json!(true));
+        let png_frame = slot.take().expect("png frame attached");
+        assert_eq!(png_frame.mime_type, "image/png");
+        assert_eq!(png_frame.bytes, png_bytes);
+        assert_eq!((png_frame.width, png_frame.height), (8, 16));
+        assert_eq!(png_frame.monitor_id.as_deref(), Some("tablet-sim-01"));
+    }
+
+    #[test]
+    fn phone_screenshot_attached_frame_becomes_multimodal_attachment_in_both_vision_modes() {
+        let tool_turns = [
+            Turn::new("u1", TurnRole::User, "check the phone screen"),
+            Turn::new("a1", TurnRole::Assistant, ""),
+            Turn::new("t1", TurnRole::Tool, "{\"serial\":\"phone-sim-01\"}"),
+        ];
+
+        // Mode 1: `slot_tail == None` (fresh slot without an ephemeral desktop tail).
+        let legacy_captured = Arc::new(Mutex::new(Vec::<CapturedPhoneVisionRequest>::new()));
+        let legacy_slot = VisionFrameSlot::new();
+        let (mut legacy_payload, legacy_jpeg) = phone_screenshot_test_payload();
+        assert!(attach_tool_result_image_to_vision_slot(
+            "phone_screenshot",
+            "call_phone_1",
+            &mut legacy_payload,
+            &legacy_slot,
+        ));
+        let (_, _, legacy_tail) = legacy_slot.peek_bundle();
+        assert!(legacy_tail.is_none(), "legacy mode must have no tail_state");
+        let legacy_obs_id = legacy_slot
+            .peek_tool_frames()
+            .first()
+            .expect("pending legacy tool frame")
+            .observation_id;
+        assert!(legacy_obs_id >= 1_000_000_000);
+
+        let legacy_backend = MeteredVisionBackend::new(
+            Box::new(CapturePhoneVisionBackend {
+                captured: Arc::clone(&legacy_captured),
+            }),
+            vision_flash_route_for_tests(),
+            None,
+            Some(legacy_slot.clone()),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
+        legacy_backend
+            .complete(CompletionRequest::new(
+                "op-phone-legacy",
+                &tool_turns,
+                None,
+                &[],
+            ))
+            .expect("legacy complete");
+        {
+            let caps = legacy_captured.lock().unwrap();
+            assert_eq!(caps.len(), 1);
+            assert_eq!(caps[0].attachment_mimes, vec!["image/jpeg".to_owned()]);
+            assert_eq!(caps[0].attachment_bytes, vec![legacy_jpeg.clone()]);
+            assert_eq!(
+                caps[0].attachment_turn_ids,
+                vec![format!("obs-frame-{legacy_obs_id}")]
+            );
+            assert_eq!(
+                caps[0].attachment_filenames,
+                vec![Some(format!("obs-{legacy_obs_id}.jpg"))]
+            );
+            assert!(caps[0].last_content.contains("1440x3200"));
+            assert!(caps[0].last_content.contains("576x1280"));
+            assert!(caps[0].last_content.contains("phone-sim-01"));
+        }
+        assert!(
+            legacy_slot.take().is_none(),
+            "pending phone frame is consumed after the vision request commits"
+        );
+
+        // Mode 2: `slot_tail == Some(...)` (ephemeral tail package path).
+        let tail_captured = Arc::new(Mutex::new(Vec::<CapturedPhoneVisionRequest>::new()));
+        let tail_slot = VisionFrameSlot::new();
+        let mut tail = Map::new();
+        tail.insert("device".into(), Value::String("phone".into()));
+        tail_slot.set_tail_state(tail);
+        let (mut tail_payload, tail_jpeg) = phone_screenshot_test_payload();
+        assert!(attach_tool_result_image_to_vision_slot(
+            "phone_screenshot",
+            "call_phone_tail",
+            &mut tail_payload,
+            &tail_slot,
+        ));
+        let (_, _, observed_tail) = tail_slot.peek_bundle();
+        assert!(observed_tail.is_some(), "tail mode must have tail_state");
+        let tail_obs_id = tail_slot
+            .peek_tool_frames()
+            .first()
+            .expect("pending tail tool frame")
+            .observation_id;
+        assert!(tail_obs_id > legacy_obs_id);
+
+        let tail_backend = MeteredVisionBackend::new(
+            Box::new(CapturePhoneVisionBackend {
+                captured: Arc::clone(&tail_captured),
+            }),
+            vision_flash_route_for_tests(),
+            None,
+            Some(tail_slot.clone()),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
+        tail_backend
+            .complete(CompletionRequest::new(
+                "op-phone-tail",
+                &tool_turns,
+                None,
+                &[],
+            ))
+            .expect("tail complete");
+        {
+            let caps = tail_captured.lock().unwrap();
+            assert_eq!(caps.len(), 1);
+            assert_eq!(caps[0].attachment_mimes, vec!["image/jpeg".to_owned()]);
+            assert_eq!(caps[0].attachment_bytes, vec![tail_jpeg.clone()]);
+            assert_eq!(
+                caps[0].attachment_turn_ids,
+                vec![format!("obs-tail-{tail_obs_id}-op-phone-tail")]
+            );
+            assert_eq!(
+                caps[0].attachment_filenames,
+                vec![Some(format!("obs-{tail_obs_id}.jpg"))]
+            );
+            let tail_json = caps[0]
+                .last_content
+                .split_once('\n')
+                .expect("tail header + json")
+                .1;
+            let parsed: Value = serde_json::from_str(tail_json).expect("valid tail json");
+            assert_eq!(parsed["device"], "phone");
+            assert_eq!(parsed["images"][0]["role"], "Current");
+            assert_eq!(parsed["images"][0]["frame"], format!("v{tail_obs_id}"));
+            assert_eq!(
+                parsed["images"][0]["image_px"],
+                serde_json::json!([576, 1280])
+            );
+            assert_eq!(parsed["images"][0]["coord_scope"], "full");
+        }
+        assert!(
+            tail_slot.take().is_none(),
+            "pending phone frame is consumed after the tail vision request commits"
+        );
+    }
+
+    #[test]
+    fn phone_screenshot_m9_same_turn_multiple_images_and_desktop_coexist_without_clobber() {
+        use base64::Engine as _;
+
+        let make_solid_jpeg = |r: u8, g: u8, b: u8| -> Vec<u8> {
+            let rgb = image::RgbImage::from_pixel(32, 64, image::Rgb([r, g, b]));
+            let mut out = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85)
+                .encode_image(&rgb)
+                .expect("encode jpeg");
+            out
+        };
+        let jpeg_a = make_solid_jpeg(220, 40, 40);
+        let jpeg_b = make_solid_jpeg(40, 220, 40);
+        let jpeg_desktop = make_solid_jpeg(40, 40, 220);
+
+        let tool_turns = [
+            Turn::new("u1", TurnRole::User, "compare both phones and desktop"),
+            Turn::new("a1", TurnRole::Assistant, ""),
+            Turn::new("t1", TurnRole::Tool, "{\"vision_attached\":true}"),
+            Turn::new("t2", TurnRole::Tool, "{\"vision_attached\":true}"),
+        ];
+
+        // Case 1: Two phone_screenshot calls in the same turn (tail mode) -> BOTH arrive in order.
+        let cap1 = Arc::new(Mutex::new(Vec::<CapturedPhoneVisionRequest>::new()));
+        let slot1 = VisionFrameSlot::new();
+        slot1.set_tail_state(Map::new());
+        let mut out_a = serde_json::json!({
+            "serial": "phone-a",
+            "width": 1080,
+            "height": 2400,
+            "image_width": 32,
+            "image_height": 64,
+            "mime_type": "image/jpeg",
+            "image_base64": base64::engine::general_purpose::STANDARD.encode(&jpeg_a),
+        });
+        let mut out_b = serde_json::json!({
+            "serial": "phone-b",
+            "width": 1440,
+            "height": 3200,
+            "image_width": 32,
+            "image_height": 64,
+            "mime_type": "image/jpeg",
+            "image_base64": base64::engine::general_purpose::STANDARD.encode(&jpeg_b),
+        });
+        assert!(attach_tool_result_image_to_vision_slot("phone_screenshot", "call_a", &mut out_a, &slot1));
+        assert!(attach_tool_result_image_to_vision_slot("phone_screenshot", "call_b", &mut out_b, &slot1));
+        assert_eq!(out_a["vision_attached"], serde_json::json!(true));
+        assert_eq!(out_b["vision_attached"], serde_json::json!(true));
+
+        let backend1 = MeteredVisionBackend::new(
+            Box::new(CapturePhoneVisionBackend { captured: Arc::clone(&cap1) }),
+            vision_flash_route_for_tests(),
+            None,
+            Some(slot1.clone()),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
+        backend1
+            .complete(CompletionRequest::new("op-m9-dual-phone", &tool_turns, None, &[]))
+            .expect("dual phone complete");
+        {
+            let caps = cap1.lock().unwrap();
+            assert_eq!(caps.len(), 1);
+            assert_eq!(caps[0].attachment_bytes.len(), 2, "both phone screenshots must be attached");
+            assert_eq!(caps[0].attachment_bytes[0], jpeg_a);
+            assert_eq!(caps[0].attachment_bytes[1], jpeg_b);
+            let tail_json = caps[0].last_content.split_once('\n').unwrap().1;
+            let parsed: Value = serde_json::from_str(tail_json).unwrap();
+            assert_eq!(parsed["images"].as_array().unwrap().len(), 2);
+            assert_eq!(parsed["images"][0]["tool_call_id"], "call_a");
+            assert_eq!(parsed["images"][1]["tool_call_id"], "call_b");
+        }
+        assert!(slot1.peek_tool_frames().is_empty());
+
+        // Case 2 & 3: Desktop + phone in BOTH orders (desktop->phone AND phone->desktop).
+        for phone_first in [false, true] {
+            let cap = Arc::new(Mutex::new(Vec::<CapturedPhoneVisionRequest>::new()));
+            let slot = VisionFrameSlot::new();
+            slot.set_tail_state(Map::new());
+            let desktop_frame = PendingVisionFrame {
+                observation_id: 42,
+                mime_type: "image/jpeg".to_owned(),
+                bytes: jpeg_desktop.clone(),
+                caption: "desktop screen".to_owned(),
+                roi_label: None,
+                width: 32,
+                height: 64,
+                monitor_id: Some("local:primary".to_owned()),
+                source: "desktop_observe".to_owned(),
+                roi: None,
+                source_bounds: None,
+                tool_call_id: Some("call_desktop".to_owned()),
+            };
+            let mut out_phone = serde_json::json!({
+                "serial": "phone-a",
+                "width": 1080,
+                "height": 2400,
+                "image_width": 32,
+                "image_height": 64,
+                "mime_type": "image/jpeg",
+                "image_base64": base64::engine::general_purpose::STANDARD.encode(&jpeg_a),
+            });
+            if phone_first {
+                assert!(attach_tool_result_image_to_vision_slot("phone_screenshot", "call_p", &mut out_phone, &slot));
+                slot.set(desktop_frame);
+            } else {
+                slot.set(desktop_frame);
+                assert!(attach_tool_result_image_to_vision_slot("phone_screenshot", "call_p", &mut out_phone, &slot));
+            }
+            let backend = MeteredVisionBackend::new(
+                Box::new(CapturePhoneVisionBackend { captured: Arc::clone(&cap) }),
+                vision_flash_route_for_tests(),
+                None,
+                Some(slot.clone()),
+                None,
+                Arc::new(AtomicBool::new(false)),
+            );
+            backend
+                .complete(CompletionRequest::new("op-m9-mixed", &tool_turns, None, &[]))
+                .expect("mixed desktop+phone complete");
+            let caps = cap.lock().unwrap();
+            assert_eq!(caps[0].attachment_bytes.len(), 2, "phone_first={phone_first} must send BOTH desktop and phone");
+            assert!(caps[0].attachment_bytes.contains(&jpeg_desktop));
+            assert!(caps[0].attachment_bytes.contains(&jpeg_a));
+            assert!(slot.take().is_none());
+            assert!(slot.peek_tool_frames().is_empty());
         }
     }
 }

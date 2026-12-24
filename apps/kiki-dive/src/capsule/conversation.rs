@@ -41,7 +41,7 @@ pub struct Message {
 }
 
 impl Message {
-    fn now(session: &str, item: &UserMessageItem) -> Self {
+    pub(crate) fn now(session: &str, item: &UserMessageItem) -> Self {
         let (kind, text) = match item {
             UserMessageItem::Progress { text, .. } => (Kind::Progress, text),
             UserMessageItem::Final { text, .. } => (Kind::Reply, text),
@@ -214,13 +214,17 @@ impl Capsule {
             // A session may be known only after its first message.
             let _ = session.get();
             told.with(|told| {
-                let Some((session, window)) = told else {
+                let Some(frame) = told else {
                     return;
                 };
-                if !is_of_conversation(&self.store.app(), session) {
+                if !is_of_conversation(&self.store.app(), &frame.session_id) {
                     return;
                 }
-                let items = window.items.iter().map(|item| Message::now(session, item));
+                let items = frame
+                    .window
+                    .items
+                    .iter()
+                    .map(|item| Message::now(&frame.session_id, item));
                 let all = self
                     .messages
                     .with_untracked(|known| merged(known, items.collect(), true));

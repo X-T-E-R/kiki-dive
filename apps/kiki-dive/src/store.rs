@@ -41,6 +41,16 @@ struct Edit {
     apply: EditFn,
 }
 
+/// One `user.message` window frame received from the resident delivery service.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageFrame {
+    pub session_id: String,
+    pub window: UserMessageWindow,
+    /// `true` for initial subscribe / lag-recovery snapshots that restore
+    /// historical state without re-triggering live floating bubbles.
+    pub snapshot: bool,
+}
+
 /// Something that went wrong, for the banner over the page.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Problem {
@@ -83,8 +93,12 @@ pub struct Store {
     pub confirmation: Signal<Option<PendingConfirmation>>,
     /// The latest turn of the conversation.
     pub turn: Signal<Option<TurnProgress>>,
-    /// The assistant's messages, with the session they are of.
-    pub messages: Signal<Option<(String, UserMessageWindow)>>,
+    /// The assistant's messages, with the session they are of and whether the
+    /// frame is a subscription recovery snapshot.
+    pub messages: Signal<Option<MessageFrame>>,
+    /// Whether the resident daemon's delivery `AudioDuplexGate` holds an active
+    /// TTS playback lease (embedded, external, SkyDive, and independent CLI).
+    pub daemon_speaking: Signal<bool>,
     /// What the assistant did last.
     pub operation: Signal<Option<RuntimeEvent>>,
     /// The model services.
@@ -123,6 +137,7 @@ impl Store {
             confirmation: signal(commands::pending_confirmation(&app)),
             turn: signal(commands::current_turn(&app)),
             messages: signal_with(None, SignalEquals::Never),
+            daemon_speaking: signal(app.assistant_power.daemon_speaking()),
             operation: signal_with(None, SignalEquals::Never),
             providers: signal(Vec::new()),
             capsule: signal(kiki_desktop_core::capsule::current_state(&app)),
@@ -543,9 +558,18 @@ impl Store {
             DesktopEvent::ControlHealth(health) => self.control_health.set(health),
             DesktopEvent::Confirmation(waiting) => self.confirmation.set(waiting),
             DesktopEvent::Turn(turn) => self.turn.set(turn),
-            DesktopEvent::Messages { session_id, window } => {
-                self.messages.set(Some((session_id, window)));
+            DesktopEvent::Messages {
+                session_id,
+                window,
+                snapshot,
+            } => {
+                self.messages.set(Some(MessageFrame {
+                    session_id,
+                    window,
+                    snapshot,
+                }));
             }
+            DesktopEvent::DaemonSpeaking(speaking) => self.daemon_speaking.set(speaking),
             DesktopEvent::Operation(operation) => self.operation.set(Some(operation)),
             DesktopEvent::Providers(providers) => self.providers.set(providers),
             DesktopEvent::Capsule(capsule) => self.capsule.set(capsule),
@@ -569,6 +593,7 @@ impl Store {
         let app = self.app();
         batch(|| {
             self.assistant.set(commands::get_assistant_state(&app));
+            self.daemon_speaking.set(app.assistant_power.daemon_speaking());
             self.capsule
                 .set(kiki_desktop_core::capsule::current_state(&app));
             self.control_health.set(commands::control_health(&app));

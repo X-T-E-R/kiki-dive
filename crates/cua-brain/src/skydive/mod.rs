@@ -16,6 +16,7 @@ pub mod recorder;
 pub mod replay;
 pub mod session;
 pub mod state_store;
+pub mod surface;
 pub mod tools;
 pub mod transport;
 
@@ -37,12 +38,12 @@ pub use cpr_http::{
 pub use dispatcher::{
     ActionGuardSink, AutoElapsedConfirmation, ConfirmationDecision, ConfirmationRequest,
     ConfirmationSink, DispatcherConfig, E1ControlSink, FailClosedConfirmation, OverlayRenderSink,
-    SkydiveDispatcher, SleepModel,
+    SkydiveDispatcher, SleepModel, command_grants_surface_focus, parse_drag_points_unclamped,
 };
 pub use display::{
     DisplayController, DisplayListSnapshot, DisplayPolicy, DisplaySelectionError, DisplayStrategy,
     DisplayStripLayout, DisplaySwitchReceipt, DisplayThumbnailSlot, DisplayToolExecutor,
-    MultiDisplayComposer, display_containing_point, list_displays_wire_tool,
+    MosaicTileRenderInput, MultiDisplayComposer, display_containing_point, list_displays_wire_tool,
     resolve_active_display, resolve_authorized_displays, switch_display_wire_tool,
 };
 pub use focus::{
@@ -56,7 +57,7 @@ pub use ink::{CanvasInfo, Ink, InkError, MAX_CANVASES, Tone, View};
 pub use protocol::{
     CloseReason, CommandAccumulator, CommandKind, CommandResult, CommandStatus, CommandUpdate,
     ConfirmCancelEvent, GuardianWait, InboundEvent, InboundEventKind, MAX_SKYDIVE_SESSION_TOOLS,
-    MonotonicClock, ReadyCommand, SkydiveAppBootstrap, TaskState, TaskStateCheckpoint,
+    MonotonicClock, ParsedCommand, ReadyCommand, SkydiveAppBootstrap, TaskState, TaskStateCheckpoint,
     TaskStateMutation, TaskStateSnapshot, TaskStateTask, TelemetryRecord, ToolCallEvent,
     ToolResultStatus, canonical_event_type,
 };
@@ -75,6 +76,17 @@ pub use session::{
     SkydiveVideoConfig, UserTextFollowUp, VideoConfigError, run_decoupled_session,
 };
 pub use state_store::{RtcReservationRecord, SkydiveStateStore, StateStoreError};
+pub use surface::{
+    ActiveFocus, ControlDomain, ControlSessionId, CustomTileRect, DEFAULT_TILE_BORDER_PX,
+    DEFAULT_TILE_HEADER_PX, Hit, HitRejectReason, HitRole, RouteTicket, SceneCompileOptions,
+    SceneMap, SourceGeometry, SurfaceDispatch, SurfaceId, SurfaceInputRequest, SurfaceKind,
+    SurfaceLayoutKind, SurfaceManageRequest, SurfaceRotation, SurfaceRouteDecision,
+    SurfaceToolController, SurfaceToolExecutor, TOOL_SURFACE_INPUT, TOOL_SURFACE_MANAGE,
+    TargetPoint, TileBinding, TileId, TileLayoutInput, TileMap, TileStatus, ToolScheduleClass,
+    ViewTransform, classify_skydive_tool_call, compile_scene_map, compile_scene_map_checked,
+    compute_slot_and_content, format_tile_header_label, index_scene_tiles, resolve_zoom_region,
+    scene_has_valid_bounds, surface_input_wire_tool, surface_manage_wire_tool,
+};
 pub use tools::{
     FittedToolResultFrame, NegotiatedToolSet, SharedToolAuthorization, SkydiveToolCallRequest,
     SkydiveToolExecOutcome, SkydiveToolExecutor, ToolCallAdmission, ToolCallReceiptSummary,

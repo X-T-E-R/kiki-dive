@@ -26,7 +26,7 @@ pub mod remote;
 pub mod uu_remote;
 
 #[cfg(windows)]
-pub(crate) mod win_process;
+pub mod win_process;
 
 use serde::{Deserialize, Serialize};
 
@@ -64,7 +64,8 @@ pub use uu_remote::{
     UuycCliDiscovery, UuycCliExecutor, UuycCommandOutput, UuycDeviceRecord, connect_uuyc_device,
     connect_uuyc_device_with_executor, disconnect_uuyc_device, disconnect_uuyc_device_with_executor,
     discover_default_healthy_providers, discover_healthy_providers, discover_uuyc_cli,
-    list_uuyc_devices, list_uuyc_devices_with_executor, now_unix_ms, parse_uuyc_json_output,
+    list_uuyc_devices, list_uuyc_devices_with_executor, map_remote_action_to_bus, now_unix_ms,
+    parse_uuyc_json_output,
     resolve_cua_provider_bus_dir, resolve_cua_provider_bus_dir_with_env, scan_provider_leases,
     strip_utf8_bom, validate_loopback_endpoint, validate_uuyc_device_id,
 };

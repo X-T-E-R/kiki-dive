@@ -422,6 +422,24 @@ pub fn decode_e1_observation(
 }
 
 #[cfg(windows)]
+pub(crate) fn rgba_to_i420_bytes_pub(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, String> {
+    win_impl::rgba_to_i420_bytes(rgba, width, height)
+}
+
+#[cfg(windows)]
+pub(crate) fn i420_to_rgba_bytes_pub(
+    i420: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, String> {
+    win_impl::i420_to_rgba_bytes(i420, width, height)
+}
+
+#[cfg(windows)]
 mod win_impl {
     use super::*;
 
@@ -461,8 +479,8 @@ mod win_impl {
     use windows_sys::core::w;
     use xxhash_rust::xxh3::xxh3_64;
     use yuvutils_rs::{
-        BufferStoreMut, YuvConversionMode, YuvPlanarImageMut, YuvRange, YuvStandardMatrix,
-        bgra_to_yuv420,
+        BufferStoreMut, YuvConversionMode, YuvPlanarImage, YuvPlanarImageMut, YuvRange,
+        YuvStandardMatrix, bgra_to_yuv420, rgba_to_yuv420, yuv420_to_rgba,
     };
 
     const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
@@ -1783,14 +1801,77 @@ mod win_impl {
     }
 
     pub(super) fn rgba_to_i420_bytes(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
-        let mut bgra = vec![0u8; rgba.len()];
-        for (dst, src) in bgra.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
-            dst[0] = src[2];
-            dst[1] = src[1];
-            dst[2] = src[0];
-            dst[3] = src[3];
+        let w = (width & !1).max(2);
+        let h = (height & !1).max(2);
+        if w != width || h != height {
+            return Err(format!(
+                "I420 conversion requires even dimensions, got {width}x{height}"
+            ));
         }
-        bgra_to_i420_bytes(&bgra, width, height)
+        let y_len = (w as usize) * (h as usize);
+        let uv_len = y_len / 4;
+        let mut out = vec![0u8; y_len + uv_len * 2];
+        let (y_slice, uv_rest) = out.split_at_mut(y_len);
+        let (u_slice, v_slice) = uv_rest.split_at_mut(uv_len);
+        let mut planar = YuvPlanarImageMut {
+            y_plane: BufferStoreMut::Borrowed(y_slice),
+            y_stride: w,
+            u_plane: BufferStoreMut::Borrowed(u_slice),
+            u_stride: w / 2,
+            v_plane: BufferStoreMut::Borrowed(v_slice),
+            v_stride: w / 2,
+            width: w,
+            height: h,
+        };
+        rgba_to_yuv420(
+            &mut planar,
+            rgba,
+            w * 4,
+            YuvRange::Limited,
+            YuvStandardMatrix::Bt601,
+            YuvConversionMode::Balanced,
+        )
+        .map_err(|err| format!("yuvutils rgba_to_yuv420 failed: {err:?}"))?;
+        Ok(out)
+    }
+
+    pub(super) fn i420_to_rgba_bytes(i420: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+        let w = width as usize;
+        let h = height as usize;
+        if w == 0 || h == 0 || (w & 1) != 0 || (h & 1) != 0 {
+            return Err(format!(
+                "I420 decode requires non-zero even dimensions, got {width}x{height}"
+            ));
+        }
+        let y_len = w * h;
+        let uv_len = (w / 2) * (h / 2);
+        if i420.len() < y_len + uv_len * 2 {
+            return Err(format!(
+                "I420 buffer truncated: expected {} bytes, got {}",
+                y_len + uv_len * 2,
+                i420.len()
+            ));
+        }
+        let planar = YuvPlanarImage {
+            y_plane: &i420[..y_len],
+            y_stride: width,
+            u_plane: &i420[y_len..y_len + uv_len],
+            u_stride: width / 2,
+            v_plane: &i420[y_len + uv_len..y_len + uv_len * 2],
+            v_stride: width / 2,
+            width,
+            height,
+        };
+        let mut rgba = vec![255u8; y_len * 4];
+        yuv420_to_rgba(
+            &planar,
+            &mut rgba,
+            width * 4,
+            YuvRange::Limited,
+            YuvStandardMatrix::Bt601,
+        )
+        .map_err(|err| format!("yuvutils yuv420_to_rgba failed: {err:?}"))?;
+        Ok(rgba)
     }
 
     // -----------------------------------------------------------------------

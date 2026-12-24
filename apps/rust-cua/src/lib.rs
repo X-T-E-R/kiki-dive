@@ -17,6 +17,7 @@ pub mod screen_reader;
 pub mod settings_applicability;
 pub mod skydive_audio;
 pub mod skydive_cli;
+pub mod surfaces;
 pub mod tool_wiring;
 
 use crate::error::Error;

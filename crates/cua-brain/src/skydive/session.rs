@@ -31,6 +31,7 @@ use tokio_util::sync::CancellationToken;
 use super::dispatcher::SkydiveDispatcher;
 use super::display::DisplayStripLayout;
 use super::focus::FocusPauseReason;
+use super::surface::{SceneMap, ToolScheduleClass, classify_skydive_tool_call};
 use super::protocol::{
     CloseReason, CommandResult, CommandStatus, MAX_EVENT_BYTES, ModifierNames, ProtocolError,
     ReadyCommand, build_result_frame, build_session_closed_json, parse_inbound_event,
@@ -746,6 +747,9 @@ pub struct CapturedVideoFrame {
     pub content_rect: Option<ContentRect>,
     /// Optional multi-display thumbnail strip hit-test layout (`main_with_strip`).
     pub strip_layout: Option<DisplayStripLayout>,
+    /// Optional immutable multi-surface mosaic [`SceneMap`] paired 1:1 with this frame.
+    /// `None` on standard single/multi-display desktop sessions.
+    pub scene_map: Option<Arc<SceneMap>>,
     /// When `Some`, target window/app/display is lost/paused: zero pixels are sent
     /// to WebRTC and desktop input is paused without falling back to the desktop.
     pub focus_paused: Option<FocusPauseReason>,
@@ -780,6 +784,7 @@ impl CapturedVideoFrame {
             timings: None,
             content_rect: None,
             strip_layout: None,
+            scene_map: None,
             focus_paused: None,
             target_changed: false,
             pending_monitor_switch: None,
@@ -807,6 +812,7 @@ impl CapturedVideoFrame {
             timings: None,
             content_rect: None,
             strip_layout: None,
+            scene_map: None,
             focus_paused: None,
             target_changed: false,
             pending_monitor_switch: None,
@@ -829,6 +835,7 @@ impl CapturedVideoFrame {
             timings: None,
             content_rect: None,
             strip_layout: None,
+            scene_map: None,
             focus_paused: None,
             target_changed: false,
             pending_monitor_switch: None,
@@ -856,6 +863,7 @@ impl CapturedVideoFrame {
             timings: None,
             content_rect: None,
             strip_layout: None,
+            scene_map: None,
             focus_paused: Some(reason),
             target_changed: false,
             pending_monitor_switch: None,
@@ -884,6 +892,7 @@ impl CapturedVideoFrame {
             timings: None,
             content_rect: None,
             strip_layout: None,
+            scene_map: None,
             focus_paused: None,
             target_changed: true,
             pending_monitor_switch,
@@ -924,6 +933,13 @@ impl CapturedVideoFrame {
         self.strip_layout = Some(strip_layout);
         self
     }
+
+    /// Attaches an immutable multi-surface mosaic [`SceneMap`].
+    #[must_use]
+    pub fn with_scene_map(mut self, scene_map: Arc<SceneMap>) -> Self {
+        self.scene_map = Some(scene_map);
+        self
+    }
 }
 
 /// Active authoritative baseline frame known to E1 and Skydive.
@@ -936,6 +952,7 @@ pub struct FrameBaseline {
     pub frame_height: u32,
     pub content_rect: Option<ContentRect>,
     pub strip_layout: Option<DisplayStripLayout>,
+    pub scene_map: Option<Arc<SceneMap>>,
 }
 
 /// Boxed future helper for session ports.
@@ -1008,8 +1025,11 @@ pub struct DecoupledSessionConfig {
     pub max_patch_budget: Option<u64>,
     /// Whether desktop observation and outbound video frame capture are enabled.
     /// When `false` (`desktop_input = false`), zero E1 observations and zero outbound
-    /// video frames are produced.
+    /// video frames are produced unless `has_video_source == Some(true)` (e.g. phone/camera mosaic).
     pub desktop_capture_enabled: bool,
+    /// Optional explicit video uplink override decoupled from local desktop capture (§1.3).
+    /// `None` preserves legacy behavior (`has_video_source == desktop_capture_enabled`).
+    pub has_video_source: Option<bool>,
     /// Optional live channel delivering user follow-up messages onto this active
     /// Skydive session's WebRTC data channel (`input.text.append`).
     pub user_text_rx: Option<Arc<tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<UserTextFollowUp>>>>>,
@@ -1030,6 +1050,7 @@ impl std::fmt::Debug for DecoupledSessionConfig {
             .field("max_tool_result_bytes", &self.max_tool_result_bytes)
             .field("max_patch_budget", &self.max_patch_budget)
             .field("desktop_capture_enabled", &self.desktop_capture_enabled)
+            .field("has_video_source", &self.has_video_source)
             .field("has_user_text_rx", &self.user_text_rx.is_some())
             .finish()
     }
@@ -1051,6 +1072,7 @@ impl Default for DecoupledSessionConfig {
             max_tool_result_bytes: super::protocol::DEFAULT_TOOL_RESULT_BYTES,
             max_patch_budget: Some(DEFAULT_VIDEO_PATCH_BUDGET),
             desktop_capture_enabled: true,
+            has_video_source: None,
             user_text_rx: None,
         }
     }
@@ -1089,6 +1111,10 @@ enum SessionWork {
         req: SkydiveToolCallRequest,
         reply_tx: oneshot::Sender<SkydiveToolExecOutcome>,
     },
+    OrderedToolCall {
+        req: SkydiveToolCallRequest,
+        reply_tx: oneshot::Sender<SkydiveToolExecOutcome>,
+    },
     RemoteClear,
     ReleaseHeldInputs,
     FocusPaused(Option<FocusPauseReason>),
@@ -1097,13 +1123,6 @@ enum SessionWork {
     },
     StatusLabel(String),
     Shutdown,
-}
-
-fn is_target_mutating_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "switch_display" | "focus_app" | "bind_target_window" | "focus_window" | "unfocus"
-    )
 }
 
 struct TransitionGateGuard(Arc<AtomicBool>);
@@ -1189,8 +1208,12 @@ pub async fn run_decoupled_session(
 
     let (work_tx, mut work_rx) = mpsc::channel::<SessionWork>(WORK_QUEUE_CAPACITY);
 
-    // Push initial authoritative baseline frame only when desktop capture is enabled.
-    if config.desktop_capture_enabled {
+    let video_capture_enabled = config
+        .has_video_source
+        .unwrap_or(config.desktop_capture_enabled);
+
+    // Push initial authoritative baseline frame whenever video capture is enabled.
+    if video_capture_enabled {
         match push_baseline_frame(
             &transport,
             &frame_source,
@@ -1226,6 +1249,9 @@ pub async fn run_decoupled_session(
                         base.content_rect,
                         base.strip_layout.clone(),
                     );
+                    if let Some(ref scene) = base.scene_map {
+                        dispatcher.sync_surface_scene(Arc::clone(scene));
+                    }
                     dispatcher.register_sent_frame(base.observation_id);
                 }
             }
@@ -1256,7 +1282,7 @@ pub async fn run_decoupled_session(
     let exec_max_w = config.max_video_width;
     let exec_max_h = config.max_video_height;
     let exec_max_patch_budget = max_patch_budget;
-    let exec_desktop_capture = config.desktop_capture_enabled;
+    let exec_desktop_capture = video_capture_enabled;
 
     let exec_join = tokio::task::spawn_blocking(move || {
         let mut last_synced_baseline: Option<FrameBaseline> =
@@ -1307,6 +1333,31 @@ pub async fn run_decoupled_session(
                         last_synced_baseline = None;
                     }
                     dispatcher.set_focus_paused(reason);
+                }
+                SessionWork::OrderedToolCall { req, reply_tx } => {
+                    if !exec_tool_auth.is_authorized(&req.name) {
+                        let _ = reply_tx.send(SkydiveToolExecOutcome::failed(
+                            "tool_revoked",
+                            format!("Tool {:?} authorization was revoked before execution.", req.name),
+                            false,
+                        ));
+                        continue;
+                    }
+                    let Some(ref executor) = exec_tool_executor else {
+                        let _ = reply_tx.send(SkydiveToolExecOutcome::failed(
+                            "tool_executor_unavailable",
+                            format!("No SkydiveToolExecutor configured for tool {:?}.", req.name),
+                            false,
+                        ));
+                        continue;
+                    };
+                    let outcome = rt_handle.block_on(executor.execute_tool(req));
+                    if matches!(outcome, SkydiveToolExecOutcome::Succeeded { .. })
+                        && !exec_cancel.is_cancelled()
+                    {
+                        exec_frame_wake.notify_one();
+                    }
+                    let _ = reply_tx.send(outcome);
                 }
                 SessionWork::TargetToolCall { req, reply_tx } => {
                     if let Some(ref f) = exec_freshness {
@@ -1436,6 +1487,9 @@ pub async fn run_decoupled_session(
                                     base.content_rect,
                                     base.strip_layout.clone(),
                                 );
+                                if let Some(ref scene) = base.scene_map {
+                                    dispatcher.sync_surface_scene(Arc::clone(scene));
+                                }
                                 dispatcher.register_sent_frame(base.observation_id);
                                 last_registered_baseline = Some(base.observation_id);
                                 if let SkydiveToolExecOutcome::Succeeded {
@@ -1552,6 +1606,9 @@ pub async fn run_decoupled_session(
                                     base.content_rect,
                                     base.strip_layout.clone(),
                                 );
+                                if let Some(ref scene) = base.scene_map {
+                                    dispatcher.sync_surface_scene(Arc::clone(scene));
+                                }
                                 dispatcher.register_sent_frame(base.observation_id);
                                 last_registered_baseline = Some(base.observation_id);
                                 last_synced_baseline = Some(base);
@@ -1616,6 +1673,9 @@ pub async fn run_decoupled_session(
                                 base.content_rect,
                                 base.strip_layout.clone(),
                             );
+                            if let Some(ref scene) = base.scene_map {
+                                dispatcher.sync_surface_scene(Arc::clone(scene));
+                            }
                             last_synced_baseline = Some(base.clone());
                         }
                         if last_registered_baseline != Some(base.observation_id) {
@@ -1711,6 +1771,9 @@ pub async fn run_decoupled_session(
                                                 base.content_rect,
                                                 base.strip_layout.clone(),
                                             );
+                                            if let Some(ref scene) = base.scene_map {
+                                                dispatcher.sync_surface_scene(Arc::clone(scene));
+                                            }
                                             dispatcher.register_sent_frame(obs_id);
                                             last_registered_baseline = Some(obs_id);
                                             last_synced_baseline = Some(base);
@@ -1956,7 +2019,7 @@ pub async fn run_decoupled_session(
     let pump_max_h = config.max_video_height;
     let pump_max_patch_budget = max_patch_budget;
 
-    let pump_desktop_capture = config.desktop_capture_enabled;
+    let pump_desktop_capture = video_capture_enabled;
     let pump_task = tokio::spawn(async move {
         if !pump_desktop_capture {
             pump_cancel.cancelled().await;
@@ -2214,11 +2277,16 @@ pub async fn run_decoupled_session(
                             };
                             match admission {
                                 ToolCallAdmission::Execute(req) => {
-                                    // B3-F3: Target-mutating tools obey guardian safety state
+                                    let schedule_class =
+                                        classify_skydive_tool_call(&req.name, &req.arguments);
+                                    // B3-F3 & §6: Mutating/input tools obey guardian safety state
                                     // and run serially through the ordered SessionWork arbitrator.
-                                    if is_target_mutating_tool(&req.name)
-                                        && (engine.is_safety_blocked()
-                                            || engine.has_active_safety_check())
+                                    if matches!(
+                                        schedule_class,
+                                        ToolScheduleClass::Transition
+                                            | ToolScheduleClass::OrderedInput
+                                    ) && (engine.is_safety_blocked()
+                                        || engine.has_active_safety_check())
                                     {
                                         let blocked = SkydiveToolExecOutcome::failed(
                                             "safety_blocked",
@@ -2340,21 +2408,35 @@ pub async fn run_decoupled_session(
                                         oneshot::Receiver<SkydiveToolExecOutcome>,
                                     > = None;
                                     let mut target_enqueue_closed = false;
-                                    if is_target_mutating_tool(&req.name)
-                                        && recv_tool_auth.is_authorized(&req.name)
+                                    if matches!(
+                                        schedule_class,
+                                        ToolScheduleClass::Transition
+                                            | ToolScheduleClass::OrderedInput
+                                    ) && recv_tool_auth.is_authorized(&req.name)
                                         && recv_tool_executor.is_some()
                                     {
-                                        if let Some(ref f) = recv_freshness {
+                                        if schedule_class == ToolScheduleClass::Transition
+                                            && let Some(ref f) = recv_freshness
+                                        {
                                             f.enqueue_target_transition();
                                         }
                                         let (reply_tx, reply_rx) = oneshot::channel();
+                                        let work_item =
+                                            if schedule_class == ToolScheduleClass::Transition {
+                                                SessionWork::TargetToolCall {
+                                                    req: req.clone(),
+                                                    reply_tx,
+                                                }
+                                            } else {
+                                                SessionWork::OrderedToolCall {
+                                                    req: req.clone(),
+                                                    reply_tx,
+                                                }
+                                            };
                                         let sent = tokio::select! {
                                             biased;
                                             _ = recv_cancel.cancelled() => false,
-                                            res = recv_work_tx.send(SessionWork::TargetToolCall {
-                                                req: req.clone(),
-                                                reply_tx,
-                                            }) => res.is_ok(),
+                                            res = recv_work_tx.send(work_item) => res.is_ok(),
                                         };
                                         if sent {
                                             target_reply_rx = Some(reply_rx);
@@ -2914,6 +2996,7 @@ async fn push_baseline_frame(
             frame_height: frame.frame_height,
             content_rect: frame.content_rect,
             strip_layout: frame.strip_layout,
+            scene_map: frame.scene_map,
         });
     }
     if let Some(fresh) = freshness {

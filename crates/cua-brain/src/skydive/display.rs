@@ -22,6 +22,9 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use super::session::{SessionFuture, SkydiveVideoConfig};
+use super::surface::{
+    HitRole, SceneMap, SurfaceRotation, TileId, TileMap, TileStatus, format_tile_header_label,
+};
 use super::tools::{SkydiveToolCallRequest, SkydiveToolExecOutcome, SkydiveToolExecutor};
 
 /// Multi-display streaming strategy.
@@ -688,6 +691,294 @@ impl MultiDisplayComposer {
         }
         Some((rgb, w, h, layout))
     }
+
+    /// Renders a multi-surface mosaic [`SceneMap`] into a fixed-size RGBA canvas
+    /// with crisp 2px status/focus borders, 20px high-contrast header label bands,
+    /// aspect-preserved tile content, and explicit `Starting / Stale / Offline /
+    /// HumanTakeover / Revoked` visual cues (§3.2 & §3.3).
+    #[must_use]
+    pub fn render_mosaic_rgba(
+        scene: &SceneMap,
+        tile_inputs: &HashMap<TileId, MosaicTileRenderInput<'_>>,
+        active_focus: Option<&TileId>,
+    ) -> RgbaImage {
+        let (cw, ch) = (scene.canvas.0.max(2), scene.canvas.1.max(2));
+        let backdrop = Rgba([12u8, 16u8, 24u8, 255u8]);
+        let mut canvas = RgbaImage::from_pixel(cw, ch, backdrop);
+
+        // Paint tiles in ascending z-order (preserving original index on tie) so
+        // higher-z tiles completely occlude lower tiles including chrome & padding.
+        let mut order: Vec<(usize, &TileMap)> = scene.tiles.iter().enumerate().collect();
+        order.sort_by_key(|(idx, tile)| (tile.z, *idx));
+
+        for (_, tile) in order {
+            let is_focused = active_focus.is_some_and(|f| f == &tile.tile)
+                && tile.role == HitRole::Direct
+                && tile.status == TileStatus::Live;
+
+            // Fill opaque outer tile region first so letterbox/header/border never leak lower tiles.
+            let tile_bg = Rgba([18u8, 22u8, 30u8, 255u8]);
+            fill_rect(&mut canvas, tile.outer, tile_bg);
+
+            let input = tile_inputs.get(&tile.tile);
+            render_tile_content(&mut canvas, tile, input);
+
+            // High-contrast top header label band (when height > 0).
+            if tile.header.width > 0 && tile.header.height > 0 {
+                let header_bg = match tile.status {
+                    TileStatus::HumanTakeover => Rgba([120, 53, 15, 255]),
+                    TileStatus::Stale => Rgba([92, 58, 20, 255]),
+                    TileStatus::Offline | TileStatus::Revoked => Rgba([82, 26, 32, 255]),
+                    TileStatus::Starting => Rgba([36, 44, 58, 255]),
+                    TileStatus::Live if is_focused => Rgba([24, 72, 148, 255]),
+                    TileStatus::Live if tile.role == HitRole::ReadOnly => Rgba([30, 41, 59, 255]),
+                    TileStatus::Live => Rgba([22, 29, 42, 255]),
+                };
+                fill_rect(&mut canvas, tile.header, header_bg);
+
+                let full_label = format_tile_header_label(tile, is_focused);
+                let label_text = if let Some(note) = input.and_then(|i| i.status_note.as_deref()) {
+                    if !note.is_empty() && tile.status != TileStatus::Live {
+                        format!("{full_label} {note}")
+                    } else {
+                        full_label
+                    }
+                } else {
+                    full_label
+                };
+                let font_size = ((tile.header.height as f32) * 0.62).clamp(9.0, 14.0);
+                let avail_w = tile.header.width.saturating_sub(8);
+                let fitted = fit_header_text_px(&label_text, tile.tile.as_str(), font_size, avail_w);
+                let text_y = tile
+                    .header
+                    .y
+                    .saturating_add(tile.header.height.saturating_sub(font_size.ceil() as u32) / 2);
+                super::ink::draw_label_text_rgba(
+                    &mut canvas,
+                    tile.header.x.saturating_add(4),
+                    text_y,
+                    font_size,
+                    &fitted,
+                    Rgba([244, 248, 255, 255]),
+                    tile.header.x.saturating_add(tile.header.width),
+                    tile.header.y.saturating_add(tile.header.height),
+                );
+            }
+
+            // Crisp inner border around `outer` matching status & keyboard focus;
+            // respects `tile.border_px == 0` so borderless tiles never obscure clickable content.
+            if tile.border_px > 0 {
+                let border_color = match tile.status {
+                    TileStatus::HumanTakeover => Rgba([245, 158, 11, 255]),
+                    TileStatus::Stale => Rgba([217, 119, 6, 255]),
+                    TileStatus::Offline | TileStatus::Revoked => Rgba([220, 68, 76, 255]),
+                    TileStatus::Starting => Rgba([100, 116, 139, 255]),
+                    TileStatus::Live if is_focused => Rgba([56, 189, 248, 255]),
+                    TileStatus::Live if tile.role == HitRole::SelectOnly => Rgba([140, 152, 174, 255]),
+                    TileStatus::Live if tile.role == HitRole::ReadOnly => Rgba([96, 112, 136, 255]),
+                    TileStatus::Live => Rgba([71, 85, 105, 255]),
+                };
+                let thickness = tile.border_px.min(tile.outer.width / 2).min(tile.outer.height / 2);
+                draw_inner_rect_border(&mut canvas, tile.outer, border_color, thickness);
+            }
+        }
+
+        canvas
+    }
+}
+
+/// Per-tile pixel input supplied to [`MultiDisplayComposer::render_mosaic_rgba`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MosaicTileRenderInput<'a> {
+    pub image: Option<&'a RgbaImage>,
+    /// Optional compact live age/status suffix (e.g. `"2.3s"`).
+    pub status_note: Option<&'a str>,
+}
+
+fn render_tile_content(
+    canvas: &mut RgbaImage,
+    tile: &TileMap,
+    input: Option<&MosaicTileRenderInput<'_>>,
+) {
+    let c = tile.content;
+    if c.width == 0 || c.height == 0 {
+        return;
+    }
+
+    let allow_pixels = !matches!(
+        tile.status,
+        TileStatus::Starting | TileStatus::Offline | TileStatus::Revoked
+    );
+
+    if allow_pixels
+        && let Some(src_img) = input.and_then(|i| i.image)
+        && src_img.width() > 0
+        && src_img.height() > 0
+    {
+        let rotated_owned = match tile.transform.source.rotation {
+            SurfaceRotation::Deg0 => None,
+            SurfaceRotation::Deg90 => Some(image::imageops::rotate90(src_img)),
+            SurfaceRotation::Deg180 => Some(image::imageops::rotate180(src_img)),
+            SurfaceRotation::Deg270 => Some(image::imageops::rotate270(src_img)),
+        };
+        let oriented: &RgbaImage = rotated_owned.as_ref().unwrap_or(src_img);
+        let scaled_owned = if oriented.dimensions() == (c.width, c.height) {
+            None
+        } else {
+            Some(image::imageops::resize(
+                oriented,
+                c.width,
+                c.height,
+                FilterType::Triangle,
+            ))
+        };
+        let scaled: &RgbaImage = scaled_owned.as_ref().unwrap_or(oriented);
+        let (cw, ch) = canvas.dimensions();
+        let dim_stale = tile.status == TileStatus::Stale;
+        for dy in 0..c.height {
+            let py = c.y.saturating_add(dy);
+            if py >= ch {
+                break;
+            }
+            for dx in 0..c.width {
+                let px = c.x.saturating_add(dx);
+                if px >= cw {
+                    break;
+                }
+                let mut pix = *scaled.get_pixel(dx, dy);
+                if dim_stale {
+                    // Desaturate and dim stale frames so outdated UI is unmistakably marked.
+                    let luma = ((u16::from(pix.0[0]) * 3
+                        + u16::from(pix.0[1]) * 6
+                        + u16::from(pix.0[2]))
+                        / 10) as u8;
+                    pix.0[0] = (u16::from(luma) * 55 / 100) as u8;
+                    pix.0[1] = (u16::from(luma) * 50 / 100) as u8;
+                    pix.0[2] = (u16::from(luma) * 45 / 100) as u8;
+                }
+                canvas.put_pixel(px, py, pix);
+            }
+        }
+        if tile.status == TileStatus::Stale {
+            draw_center_badge(canvas, c, "STALE", Rgba([245, 180, 65, 255]));
+        }
+        return;
+    }
+
+    // Placeholder gray/slate block for Starting / Offline / Revoked / Stale-without-frame.
+    let fill = match tile.status {
+        TileStatus::Offline | TileStatus::Revoked => Rgba([34, 30, 36, 255]),
+        TileStatus::Stale => Rgba([44, 38, 32, 255]),
+        _ => Rgba([36, 44, 56, 255]),
+    };
+    fill_rect(canvas, c, fill);
+    let badge = tile.status.badge_text().unwrap_or("NO SIGNAL");
+    draw_center_badge(canvas, c, badge, Rgba([226, 232, 240, 255]));
+}
+
+fn fill_rect(canvas: &mut RgbaImage, r: ContentRect, color: Rgba<u8>) {
+    let (cw, ch) = canvas.dimensions();
+    let x1 = r.x.saturating_add(r.width).min(cw);
+    let y1 = r.y.saturating_add(r.height).min(ch);
+    for y in r.y.min(ch)..y1 {
+        for x in r.x.min(cw)..x1 {
+            canvas.put_pixel(x, y, color);
+        }
+    }
+}
+
+fn draw_inner_rect_border(canvas: &mut RgbaImage, r: ContentRect, color: Rgba<u8>, thickness: u32) {
+    if r.width == 0 || r.height == 0 || thickness == 0 {
+        return;
+    }
+    let (cw, ch) = canvas.dimensions();
+    let x0 = r.x.min(cw);
+    let y0 = r.y.min(ch);
+    let x1 = r.x.saturating_add(r.width).min(cw);
+    let y1 = r.y.saturating_add(r.height).min(ch);
+    for t in 0..thickness {
+        let top = y0.saturating_add(t);
+        let bot = y1.saturating_sub(1 + t);
+        if top < y1 {
+            for x in x0..x1 {
+                canvas.put_pixel(x, top, color);
+            }
+        }
+        if bot >= y0 && bot < y1 {
+            for x in x0..x1 {
+                canvas.put_pixel(x, bot, color);
+            }
+        }
+        let left = x0.saturating_add(t);
+        let right = x1.saturating_sub(1 + t);
+        if left < x1 {
+            for y in y0..y1 {
+                canvas.put_pixel(left, y, color);
+            }
+        }
+        if right >= x0 && right < x1 {
+            for y in y0..y1 {
+                canvas.put_pixel(right, y, color);
+            }
+        }
+    }
+}
+
+fn draw_center_badge(canvas: &mut RgbaImage, rect: ContentRect, text: &str, fg: Rgba<u8>) {
+    let font_size = 11.0_f32;
+    let text_w = super::ink::measure_label_text_width(font_size, text);
+    let badge_w = text_w.saturating_add(12);
+    let badge_h = 18u32;
+    if rect.width < badge_w || rect.height < badge_h {
+        return;
+    }
+    let bx = rect.x + (rect.width.saturating_sub(badge_w)) / 2;
+    let by = rect.y + (rect.height.saturating_sub(badge_h)) / 2;
+    fill_rect(
+        canvas,
+        ContentRect {
+            x: bx,
+            y: by,
+            width: badge_w,
+            height: badge_h,
+        },
+        Rgba([14, 18, 26, 255]),
+    );
+    super::ink::draw_label_text_rgba(
+        canvas,
+        bx.saturating_add(6),
+        by.saturating_add(3),
+        font_size,
+        text,
+        fg,
+        bx.saturating_add(badge_w),
+        by.saturating_add(badge_h),
+    );
+}
+
+fn fit_header_text_px(full: &str, tile_id: &str, font_size: f32, max_width: u32) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if super::ink::measure_label_text_width(font_size, full) <= max_width {
+        return full.to_owned();
+    }
+    if let Some(dot_pos) = full.find('·') {
+        let suffix = full[dot_pos..].trim();
+        let compact = format!("[{tile_id} {suffix}");
+        if super::ink::measure_label_text_width(font_size, &compact) <= max_width {
+            return compact;
+        }
+    }
+    let mut out = String::new();
+    for ch in full.chars() {
+        out.push(ch);
+        if super::ink::measure_label_text_width(font_size, &out) > max_width {
+            out.pop();
+            break;
+        }
+    }
+    out
 }
 
 fn draw_rect_border(canvas: &mut RgbaImage, r: ContentRect, color: Rgba<u8>, thickness: u32) {
@@ -1026,5 +1317,80 @@ mod tests {
         let policy = DisplayPolicy::primary_only().with_strategy(DisplayStrategy::FollowPointer);
         let picked = resolve_active_display(&monitors, Some((-500, 400)), &policy).unwrap();
         assert_eq!(picked.id, r"\\.\DISPLAY2");
+    }
+
+    #[test]
+    fn as2_cjk_label_renders_with_cosmic_text_and_zero_border_draws_no_frame() {
+        use super::super::surface::{
+            ControlDomain, HitRole, SceneCompileOptions, SourceGeometry, SurfaceId, SurfaceKind,
+            SurfaceLayoutKind, TileBinding, TileId, TileLayoutInput, TileStatus, ViewTransform,
+            compile_scene_map_checked,
+        };
+
+        let make_input = |label: &str| TileLayoutInput {
+            tile: TileId::new("A"),
+            label: label.to_owned(),
+            kind: SurfaceKind::LocalDesktop,
+            binding: TileBinding {
+                surface: SurfaceId::new("display:primary"),
+                domain: ControlDomain::new("local:desktop"),
+                incarnation: 1,
+                geometry_rev: 1,
+            },
+            role: HitRole::Direct,
+            status: TileStatus::Live,
+            transform: ViewTransform::new(SourceGeometry::full_screen(320, 180)),
+            z: 0,
+            custom_rect: None,
+            header_px: Some(20),
+        };
+
+        let mut opts = SceneCompileOptions::new((320, 200));
+        opts.layout = SurfaceLayoutKind::Single;
+        opts.border_px = 0;
+        opts.header_px = 20;
+
+        let scene_zh = compile_scene_map_checked(&[make_input("主机")], &opts).expect("zh scene");
+        let scene_qq = compile_scene_map_checked(&[make_input("??")], &opts).expect("qq scene");
+        assert_eq!(scene_zh.tile("A").unwrap().border_px, 0);
+
+        let content_color = Rgba([10, 80, 200, 255]);
+        let img = RgbaImage::from_pixel(320, 180, content_color);
+        let mut inputs = HashMap::new();
+        inputs.insert(
+            TileId::new("A"),
+            MosaicTileRenderInput {
+                image: Some(&img),
+                status_note: None,
+            },
+        );
+
+        let rendered_zh = MultiDisplayComposer::render_mosaic_rgba(&scene_zh, &inputs, None);
+        let rendered_qq = MultiDisplayComposer::render_mosaic_rgba(&scene_qq, &inputs, None);
+
+        // Header strip must differ from `??` fallback (proving cosmic-text renders UTF-8 CJK).
+        let mut header_diffs = 0usize;
+        for y in 0..20 {
+            for x in 0..160 {
+                if rendered_zh.get_pixel(x, y) != rendered_qq.get_pixel(x, y) {
+                    header_diffs += 1;
+                }
+            }
+        }
+        assert!(
+            header_diffs > 10,
+            "expected UTF-8 CJK header `[A: 主机]` to render distinct pixels from `[A: ??]`, got {header_diffs} diffs"
+        );
+
+        // With `border_px = 0`, content edge pixels must NOT be overwritten by a forced 2px border!
+        let content = scene_zh.tile("A").unwrap().content;
+        assert_eq!(
+            *rendered_zh.get_pixel(content.x, content.y + content.height / 2),
+            content_color
+        );
+        assert_eq!(
+            *rendered_zh.get_pixel(content.x + content.width - 1, content.y + content.height - 1),
+            content_color
+        );
     }
 }

@@ -64,10 +64,16 @@ pub enum DesktopEvent {
     /// none any more.
     Turn(Option<TurnProgress>),
     /// The assistant's messages in one session. Replaces what was shown for it.
+    /// `snapshot` is `true` for initial subscribe / lag-recovery frames that
+    /// restore cached windows without re-triggering live toasts.
     Messages {
         session_id: String,
         window: UserMessageWindow,
+        snapshot: bool,
     },
+    /// Whether the resident daemon's delivery `AudioDuplexGate` currently holds
+    /// an active TTS playback lease (covers embedded, external, SkyDive, and CLI).
+    DaemonSpeaking(bool),
     /// Something the assistant just did with the mouse, the keyboard or a
     /// browser. Live only: nothing replays it.
     Operation(RuntimeEvent),

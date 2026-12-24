@@ -59,6 +59,18 @@ pub const MAX_SWIPE_DURATION_MS: u32 = 10_000;
 pub const MAX_PHONE_TEXT_BYTES: usize = 1_024;
 /// Maximum Android serial length.
 const MAX_SERIAL_BYTES: usize = 128;
+/// Default long-edge ceiling for `phone_screenshot` wire previews.
+pub const DEFAULT_SCREENSHOT_MAX_EDGE: u32 = 1280;
+/// Default JPEG quality for `phone_screenshot` when `format = "jpeg"`.
+pub const DEFAULT_SCREENSHOT_JPEG_QUALITY: u8 = 82;
+/// Soft ceiling for the complete JSON-serialized `phone_screenshot` payload
+/// (768 KiB), leaving ample headroom below a 1 MiB tool-result limit.
+pub const PHONE_SCREENSHOT_JSON_SOFT_LIMIT_BYTES: usize = 768 * 1024;
+/// Fixed overhead reserved for JSON keys/values around `image_base64`.
+const PHONE_SCREENSHOT_JSON_FIXED_OVERHEAD_BYTES: usize = 4 * 1024;
+/// Graceful JPEG quality fallback ladder used only when the initial encode
+/// would push the serialized tool result past 768 KiB.
+const JPEG_QUALITY_RETRY_LADDER: &[u8] = &[68, 55, 42, 30, 20];
 
 /// Raw output of one `adb` CLI invocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -555,6 +567,164 @@ pub fn validate_png_screenshot(serial: &str, bytes: Vec<u8>) -> Result<PhoneScre
         height,
         png_bytes: bytes,
     })
+}
+
+/// Computes proportional target dimensions capped at `max_edge` on the long
+/// edge. `max_edge = 0` or an already-small image leaves dimensions unchanged.
+fn scaled_screenshot_dims(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
+    if max_edge == 0 || width.max(height) <= max_edge {
+        return (width, height);
+    }
+    let (w, h) = (u64::from(width), u64::from(height));
+    let edge = u64::from(max_edge);
+    if w >= h {
+        let target_h = ((h * edge + w / 2) / w).max(1);
+        (max_edge, target_h as u32)
+    } else {
+        let target_w = ((w * edge + h / 2) / h).max(1);
+        (target_w as u32, max_edge)
+    }
+}
+
+/// Encodes an RGB image as JPEG, stepping down quality only when the complete
+/// JSON payload would exceed [`PHONE_SCREENSHOT_JSON_SOFT_LIMIT_BYTES`].
+fn encode_jpeg_with_budget(
+    rgb: &image::RgbImage,
+    requested_quality: u8,
+) -> Result<Vec<u8>, TargetError> {
+    let mut qualities = vec![requested_quality];
+    for &candidate in JPEG_QUALITY_RETRY_LADDER {
+        if candidate < requested_quality {
+            qualities.push(candidate);
+        }
+    }
+    let mut last_encoded: Option<Vec<u8>> = None;
+    for quality in qualities {
+        let mut encoded = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, quality);
+        encoder.encode_image(rgb).map_err(|err| {
+            TargetError::Protocol(format!("phone screenshot JPEG encode failed: {err}"))
+        })?;
+        let base64_len = encoded.len().div_ceil(3) * 4;
+        let estimated_json_len =
+            base64_len.saturating_add(PHONE_SCREENSHOT_JSON_FIXED_OVERHEAD_BYTES);
+        last_encoded = Some(encoded);
+        if estimated_json_len <= PHONE_SCREENSHOT_JSON_SOFT_LIMIT_BYTES {
+            break;
+        }
+    }
+    last_encoded.ok_or_else(|| {
+        TargetError::Protocol("phone screenshot JPEG encode produced no output".to_owned())
+    })
+}
+
+/// Encodes a validated phone screenshot into a transport-safe JSON tool payload.
+///
+/// `width`/`height` always report the device's physical pixel dimensions so
+/// coordinate tools (`phone_tap`, `phone_swipe`) remain exact even when the
+/// transmitted preview is downscaled; `image_width`/`image_height` report the
+/// actual dimensions of the encoded `image_base64` image. JPEG is the compact
+/// default (long edge capped at `DEFAULT_SCREENSHOT_MAX_EDGE`); `format = "png"`
+/// keeps lossless output and the legacy `png_base64` alias.
+pub fn encode_phone_screenshot_payload(
+    serial: &str,
+    shot: &PhoneScreenshot,
+    max_edge: u32,
+    quality: u8,
+    format: &str,
+) -> Result<Value, TargetError> {
+    if !(1..=100).contains(&quality) {
+        return Err(TargetError::InvalidArguments(format!(
+            "quality ({quality}) must be in 1..=100"
+        )));
+    }
+    let normalized_format = format.trim().to_ascii_lowercase();
+    let use_jpeg = match normalized_format.as_str() {
+        "jpeg" => true,
+        "png" => false,
+        other => {
+            return Err(TargetError::InvalidArguments(format!(
+                "unsupported format '{other}': expected \"jpeg\" or \"png\""
+            )));
+        }
+    };
+    if shot.width == 0 || shot.height == 0 {
+        return Err(TargetError::Protocol(format!(
+            "screenshot for '{serial}' has invalid zero dimensions ({}x{})",
+            shot.width, shot.height
+        )));
+    }
+    let decoded = image::load_from_memory_with_format(&shot.png_bytes, image::ImageFormat::Png)
+        .map_err(|err| {
+            TargetError::Protocol(format!(
+                "screenshot for '{serial}' could not be decoded as PNG: {err}"
+            ))
+        })?;
+    if decoded.width() != shot.width || decoded.height() != shot.height {
+        return Err(TargetError::Protocol(format!(
+            "screenshot for '{serial}' dimension mismatch: metadata {}x{} vs decoded {}x{}",
+            shot.width,
+            shot.height,
+            decoded.width(),
+            decoded.height()
+        )));
+    }
+    let original_png_bytes_len = shot.png_bytes.len();
+    let (target_width, target_height) = scaled_screenshot_dims(shot.width, shot.height, max_edge);
+    let resized = if (target_width, target_height) != (shot.width, shot.height) {
+        image::DynamicImage::ImageRgba8(image::imageops::resize(
+            &decoded,
+            target_width,
+            target_height,
+            image::imageops::FilterType::Triangle,
+        ))
+    } else {
+        decoded
+    };
+
+    if use_jpeg {
+        let rgb = resized.to_rgb8();
+        let jpeg_bytes = encode_jpeg_with_budget(&rgb, quality)?;
+        let image_width = resized.width();
+        let image_height = resized.height();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
+        Ok(json!({
+            "serial": serial,
+            "width": shot.width,
+            "height": shot.height,
+            "image_width": image_width,
+            "image_height": image_height,
+            "bytes_len": jpeg_bytes.len(),
+            "original_png_bytes_len": original_png_bytes_len,
+            "mime_type": "image/jpeg",
+            "image_base64": encoded,
+        }))
+    } else {
+        let resized_png = (target_width, target_height) != (shot.width, shot.height);
+        let png_bytes = if resized_png {
+            let mut bytes = Vec::new();
+            let mut cursor = std::io::Cursor::new(&mut bytes);
+            resized.write_to(&mut cursor, image::ImageFormat::Png).map_err(|err| {
+                TargetError::Protocol(format!("phone screenshot PNG encode failed: {err}"))
+            })?;
+            bytes
+        } else {
+            shot.png_bytes.clone()
+        };
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+        Ok(json!({
+            "serial": serial,
+            "width": shot.width,
+            "height": shot.height,
+            "image_width": target_width,
+            "image_height": target_height,
+            "bytes_len": png_bytes.len(),
+            "original_png_bytes_len": original_png_bytes_len,
+            "mime_type": "image/png",
+            "image_base64": encoded.clone(),
+            "png_base64": encoded,
+        }))
+    }
 }
 
 #[derive(Default)]
@@ -1119,13 +1289,32 @@ impl TargetToolRunner for AndroidPhoneAdapter {
             },
             TargetToolDescriptor {
                 name: PHONE_SCREENSHOT_TOOL.to_owned(),
-                description: "Capture a verified PNG screenshot from an online Android device via ADB.".to_owned(),
+                description: "Capture a verified screenshot from an online Android device via ADB. Returns a compact JPEG by default (long edge capped at max_edge=1280) so results stay well below model tool-output limits; pass format=\"png\" for lossless PNG or max_edge=0 for full resolution. Coordinates for phone_tap/phone_swipe always use the reported physical width x height pixels, while image_width x image_height describe the transmitted preview image.".to_owned(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "serial": {
                             "type": "string",
                             "description": "ADB device serial returned by phone_devices."
+                        },
+                        "max_edge": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "default": DEFAULT_SCREENSHOT_MAX_EDGE,
+                            "description": "Longest edge of the transmitted preview image in pixels; 0 disables resizing."
+                        },
+                        "quality": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 100,
+                            "default": DEFAULT_SCREENSHOT_JPEG_QUALITY,
+                            "description": "JPEG quality (1..=100) when format is \"jpeg\"."
+                        },
+                        "format": {
+                            "type": "string",
+                            "enum": ["jpeg", "png"],
+                            "default": "jpeg",
+                            "description": "Transmitted image encoding: \"jpeg\" (compact default) or \"png\" (lossless)."
                         }
                     },
                     "required": ["serial"],
@@ -1233,18 +1422,36 @@ impl TargetToolRunner for AndroidPhoneAdapter {
                     Ok(json!({ "devices": devices }))
                 }
                 PHONE_SCREENSHOT_TOOL => {
-                    reject_extra_fields(obj, &["serial"])?;
+                    reject_extra_fields(obj, &["serial", "max_edge", "quality", "format"])?;
                     let serial = require_string_field(obj, "serial")?;
+                    let max_edge = match obj.get("max_edge") {
+                        None | Some(Value::Null) => DEFAULT_SCREENSHOT_MAX_EDGE,
+                        Some(_) => require_u32_field(obj, "max_edge")?,
+                    };
+                    let quality = match obj.get("quality") {
+                        None | Some(Value::Null) => DEFAULT_SCREENSHOT_JPEG_QUALITY,
+                        Some(_) => {
+                            let raw = require_u32_field(obj, "quality")?;
+                            if !(1..=100).contains(&raw) {
+                                return Err(TargetError::InvalidArguments(format!(
+                                    "field 'quality' must be in 1..=100 (got {raw})"
+                                )));
+                            }
+                            raw as u8
+                        }
+                    };
+                    let format = match obj.get("format") {
+                        None | Some(Value::Null) => "jpeg",
+                        Some(Value::String(value)) => value.as_str(),
+                        Some(_) => {
+                            return Err(TargetError::InvalidArguments(
+                                "field 'format' must be the string \"jpeg\" or \"png\""
+                                    .to_owned(),
+                            ));
+                        }
+                    };
                     let shot = self.screenshot_png(serial, cancel).await?;
-                    let encoded = base64::engine::general_purpose::STANDARD.encode(&shot.png_bytes);
-                    Ok(json!({
-                        "serial": shot.serial,
-                        "width": shot.width,
-                        "height": shot.height,
-                        "bytes_len": shot.png_bytes.len(),
-                        "mime_type": "image/png",
-                        "png_base64": encoded,
-                    }))
+                    encode_phone_screenshot_payload(&shot.serial, &shot, max_edge, quality, format)
                 }
                 PHONE_TAP_TOOL => {
                     reject_extra_fields(obj, &["serial", "x", "y"])?;
@@ -1887,5 +2094,189 @@ offline1 offline
             shot.height,
             shot.png_bytes.len()
         );
+    }
+
+    /// Deterministic 1440x3200 gradient + textured-noise PNG mimicking a real
+    /// high-resolution phone screenshot whose raw PNG payload exceeds 1 MiB.
+    fn make_phone_screenshot_png(width: u32, height: u32) -> Vec<u8> {
+        let mut img = image::RgbImage::new(width, height);
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        for (x, y, pixel) in img.enumerate_pixels_mut() {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let grad_r = (x * 255 / width.max(1)) as u8;
+            let grad_g = (y * 255 / height.max(1)) as u8;
+            let band = if ((x / 48) + (y / 96)) % 2 == 0 { 20 } else { 0 };
+            let texture = ((state as u32) ^ (x.wrapping_mul(7) ^ y.wrapping_mul(13))) & 0x07;
+            *pixel = image::Rgb([
+                grad_r.wrapping_add(band).wrapping_add((texture & 0x01) as u8),
+                grad_g.wrapping_add(band / 2).wrapping_add(((texture >> 1) & 0x01) as u8),
+                128u8.wrapping_add(((texture >> 2) & 0x03) as u8),
+            ]);
+        }
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut cursor, image::ImageFormat::Png)
+            .expect("encode high-entropy test png");
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn phone_screenshot_payload_downscales_and_reencodes_large_capture_as_compact_jpeg() {
+        let png_bytes = make_phone_screenshot_png(1440, 3200);
+        assert!(
+            png_bytes.len() > 1_048_576,
+            "fixture must exceed 1 MiB like a real 1440x3200 phone screenshot (got {} bytes)",
+            png_bytes.len()
+        );
+        let shot = validate_png_screenshot("phone-sim-01", png_bytes.clone()).expect("valid png");
+        assert_eq!((shot.width, shot.height), (1440, 3200));
+
+        let payload = encode_phone_screenshot_payload(
+            "phone-sim-01",
+            &shot,
+            DEFAULT_SCREENSHOT_MAX_EDGE,
+            DEFAULT_SCREENSHOT_JPEG_QUALITY,
+            "jpeg",
+        )
+        .expect("encode jpeg payload");
+
+        let serialized = serde_json::to_vec(&payload).expect("serialize payload");
+        assert!(
+            serialized.len() < 512_000,
+            "serialized phone_screenshot JSON must stay far below 1 MiB (got {} bytes)",
+            serialized.len()
+        );
+        assert_eq!(payload["serial"], json!("phone-sim-01"));
+        assert_eq!(payload["width"], json!(1440));
+        assert_eq!(payload["height"], json!(3200));
+        assert_eq!(payload["image_width"], json!(576));
+        assert_eq!(payload["image_height"], json!(1280));
+        assert_eq!(payload["mime_type"], json!("image/jpeg"));
+        assert_eq!(payload["original_png_bytes_len"], json!(png_bytes.len()));
+        assert!(payload.get("png_base64").is_none());
+
+        let encoded_bytes = base64::engine::general_purpose::STANDARD
+            .decode(payload["image_base64"].as_str().expect("image_base64 string"))
+            .expect("valid base64");
+        assert_eq!(payload["bytes_len"], json!(encoded_bytes.len()));
+        assert!(
+            encoded_bytes.starts_with(&[0xFF, 0xD8]),
+            "encoded preview must carry JPEG SOI magic"
+        );
+        let decoded = image::load_from_memory_with_format(&encoded_bytes, image::ImageFormat::Jpeg)
+            .expect("valid JPEG preview");
+        assert_eq!((decoded.width(), decoded.height()), (576, 1280));
+    }
+
+    #[test]
+    fn phone_screenshot_payload_max_edge_zero_keeps_full_resolution_and_validates_parameters() {
+        let png_bytes = make_phone_screenshot_png(1440, 3200);
+        let shot = validate_png_screenshot("phone-sim-01", png_bytes).expect("valid png");
+
+        // max_edge = 0 disables resizing while still reporting physical dimensions.
+        let full = encode_phone_screenshot_payload("phone-sim-01", &shot, 0, 82, "jpeg")
+            .expect("max_edge=0 jpeg");
+        assert_eq!(full["width"], json!(1440));
+        assert_eq!(full["height"], json!(3200));
+        assert_eq!(full["image_width"], json!(1440));
+        assert_eq!(full["image_height"], json!(3200));
+        assert_eq!(full["mime_type"], json!("image/jpeg"));
+        let full_bytes = base64::engine::general_purpose::STANDARD
+            .decode(full["image_base64"].as_str().expect("image_base64 string"))
+            .expect("valid base64");
+        let full_decoded =
+            image::load_from_memory_with_format(&full_bytes, image::ImageFormat::Jpeg)
+                .expect("valid full-resolution JPEG");
+        assert_eq!((full_decoded.width(), full_decoded.height()), (1440, 3200));
+
+        // Invalid parameters are rejected explicitly.
+        let err_q0 = encode_phone_screenshot_payload("phone-sim-01", &shot, 1280, 0, "jpeg")
+            .expect_err("quality 0 must be rejected");
+        assert_eq!(err_q0.code(), "invalid_arguments");
+        let err_q101 = encode_phone_screenshot_payload("phone-sim-01", &shot, 1280, 101, "jpeg")
+            .expect_err("quality 101 must be rejected");
+        assert_eq!(err_q101.code(), "invalid_arguments");
+        let err_bmp = encode_phone_screenshot_payload("phone-sim-01", &shot, 1280, 82, "bmp")
+            .expect_err("format bmp must be rejected");
+        assert_eq!(err_bmp.code(), "invalid_arguments");
+
+        // PNG format stays lossless and keeps the legacy `png_base64` field.
+        let png_payload = encode_phone_screenshot_payload("phone-sim-01", &shot, 1280, 82, "png")
+            .expect("png payload");
+        assert_eq!(png_payload["mime_type"], json!("image/png"));
+        assert_eq!(png_payload["image_width"], json!(576));
+        assert_eq!(png_payload["image_height"], json!(1280));
+        assert_eq!(png_payload["image_base64"], png_payload["png_base64"]);
+        let png_decoded = base64::engine::general_purpose::STANDARD
+            .decode(png_payload["image_base64"].as_str().expect("image_base64 string"))
+            .expect("valid base64");
+        assert!(png_decoded.starts_with(&PNG_MAGIC));
+        let decoded_png = image::load_from_memory_with_format(&png_decoded, image::ImageFormat::Png)
+            .expect("valid resized png");
+        assert_eq!((decoded_png.width(), decoded_png.height()), (576, 1280));
+    }
+
+    #[tokio::test]
+    async fn phone_screenshot_invoke_defaults_are_backward_compatible_and_accept_options() {
+        let mock = Arc::new(MockAdb::new(
+            "List of devices attached\nphone-sim-01 device model:TestPhone\n",
+            make_valid_png(64, 128),
+        ));
+        let adapter = AndroidPhoneAdapter::with_executor(Arc::clone(&mock) as Arc<dyn AdbExecutor>);
+
+        // Legacy call with only `serial` keeps working and now returns compact JPEG by default.
+        let legacy = adapter
+            .invoke(
+                PHONE_SCREENSHOT_TOOL,
+                json!({"serial": "phone-sim-01"}),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("legacy phone_screenshot call");
+        assert_eq!(legacy["serial"], json!("phone-sim-01"));
+        assert_eq!(legacy["width"], json!(64));
+        assert_eq!(legacy["height"], json!(128));
+        assert_eq!(legacy["image_width"], json!(64));
+        assert_eq!(legacy["image_height"], json!(128));
+        assert_eq!(legacy["mime_type"], json!("image/jpeg"));
+        assert!(legacy.get("image_base64").and_then(Value::as_str).is_some());
+        assert!(legacy.get("png_base64").is_none());
+
+        // Optional max_edge / format options are honored through the real invoke entry.
+        let png = adapter
+            .invoke(
+                PHONE_SCREENSHOT_TOOL,
+                json!({"serial": "phone-sim-01", "max_edge": 32, "format": "png"}),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("png option call");
+        assert_eq!(png["width"], json!(64));
+        assert_eq!(png["height"], json!(128));
+        assert_eq!(png["image_width"], json!(16));
+        assert_eq!(png["image_height"], json!(32));
+        assert_eq!(png["mime_type"], json!("image/png"));
+        assert_eq!(png["image_base64"], png["png_base64"]);
+
+        // Invalid quality / format are rejected explicitly through invoke.
+        let err_quality = adapter
+            .invoke(
+                PHONE_SCREENSHOT_TOOL,
+                json!({"serial": "phone-sim-01", "quality": 0}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_quality.code(), "invalid_arguments");
+        let err_format = adapter
+            .invoke(
+                PHONE_SCREENSHOT_TOOL,
+                json!({"serial": "phone-sim-01", "format": "bmp"}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_format.code(), "invalid_arguments");
     }
 }

@@ -432,6 +432,9 @@ pub enum IpcResponse {
         reason: Option<String>,
     },
     RuntimeEventFrame(cua_contract::RuntimeEvent),
+    /// Initial subscribe or lag-recovery snapshot of a cached `user.message`
+    /// window, restoring state without re-triggering live toasts.
+    RuntimeEventSnapshot(cua_contract::RuntimeEvent),
     HotkeyEvent(crate::control::GlobalHotkeyEvent),
     ControlState(crate::control::ControlSurfaceState),
     AudioTelemetry {
@@ -488,6 +491,15 @@ pub struct ShownBrowserRun {
     _connection: Box<dyn Send + Sync>,
 }
 
+/// One runtime event delivered over the daemon's read-only IPC event stream,
+/// preserving whether it came from an initial / lag-recovery snapshot or live broadcast.
+#[cfg(feature = "byok")]
+#[derive(Clone, Debug)]
+pub struct SubscribedRuntimeEvent {
+    pub event: cua_contract::RuntimeEvent,
+    pub is_snapshot: bool,
+}
+
 #[cfg(feature = "byok")]
 #[derive(Clone, Debug)]
 pub struct LocalIpcClient {
@@ -537,6 +549,17 @@ impl LocalIpcClient {
         self.subscribe_events_drawing(session_id, topics, Vec::new()).await
     }
 
+    /// [`Self::subscribe_delivery_events`] preserving whether each frame is an
+    /// initial / lag-recovery snapshot or a live event emitted after subscribe.
+    pub async fn subscribe_delivery_events_with_origin(
+        &self,
+        session_id: String,
+        topics: Vec<cua_contract::RuntimeEventTopic>,
+    ) -> io::Result<tokio::sync::mpsc::Receiver<SubscribedRuntimeEvent>> {
+        self.subscribe_events_mapped(session_id, topics, Vec::new(), |item| item)
+            .await
+    }
+
     /// [`Self::subscribe_delivery_events`] for an overlay that draws the built-in
     /// input hints in `draws` itself. The daemon leaves them out until the
     /// receiver is dropped.
@@ -546,6 +569,17 @@ impl LocalIpcClient {
         topics: Vec<cua_contract::RuntimeEventTopic>,
         draws: Vec<String>,
     ) -> io::Result<tokio::sync::mpsc::Receiver<cua_contract::RuntimeEvent>> {
+        self.subscribe_events_mapped(session_id, topics, draws, |item| item.event)
+            .await
+    }
+
+    async fn subscribe_events_mapped<T: Send + 'static>(
+        &self,
+        session_id: String,
+        topics: Vec<cua_contract::RuntimeEventTopic>,
+        draws: Vec<String>,
+        map: impl Fn(SubscribedRuntimeEvent) -> T + Send + 'static,
+    ) -> io::Result<tokio::sync::mpsc::Receiver<T>> {
         let mut stream = transport::connect(&self.endpoint).await?;
         let wire = IpcWireRequest {
             protocol_version: crate::host::IPC_PROTOCOL_VERSION,
@@ -564,13 +598,19 @@ impl LocalIpcClient {
                     () = tx.closed() => break,
                     frame = receive::<IpcResponse>(&mut stream, MAX_RESPONSE) => frame,
                 };
-                match frame {
-                    Ok(IpcResponse::RuntimeEventFrame(event)) => {
-                        if tx.send(event).await.is_err() {
-                            break;
-                        }
-                    }
+                let next = match frame {
+                    Ok(IpcResponse::RuntimeEventFrame(event)) => SubscribedRuntimeEvent {
+                        event,
+                        is_snapshot: false,
+                    },
+                    Ok(IpcResponse::RuntimeEventSnapshot(event)) => SubscribedRuntimeEvent {
+                        event,
+                        is_snapshot: true,
+                    },
                     _ => break,
+                };
+                if tx.send(map(next)).await.is_err() {
+                    break;
                 }
             }
         });
@@ -1969,13 +2009,13 @@ async fn serve_delivery_event_stream(
         if wildcard_sessions {
             let (rx, snapshots, wm) = hub.subscribe_all_with_snapshots();
             for snap in snapshots {
-                send(&mut writer, &IpcResponse::RuntimeEventFrame(snap), MAX_RESPONSE).await?;
+                send(&mut writer, &IpcResponse::RuntimeEventSnapshot(snap), MAX_RESPONSE).await?;
             }
             (rx, wm)
         } else {
             let (rx, snapshot) = hub.subscribe_with_session_snapshot(&session_id);
             let wm = snapshot.seq;
-            send(&mut writer, &IpcResponse::RuntimeEventFrame(snapshot), MAX_RESPONSE).await?;
+            send(&mut writer, &IpcResponse::RuntimeEventSnapshot(snapshot), MAX_RESPONSE).await?;
             (rx, wm)
         }
     } else {
@@ -2014,13 +2054,13 @@ async fn serve_delivery_event_stream(
                                 rx = fresh_rx;
                                 watermark_seq = wm;
                                 for snap in snapshots {
-                                    send(&mut writer, &IpcResponse::RuntimeEventFrame(snap), MAX_RESPONSE).await?;
+                                    send(&mut writer, &IpcResponse::RuntimeEventSnapshot(snap), MAX_RESPONSE).await?;
                                 }
                             } else {
                                 let (fresh_rx, snapshot) = hub.subscribe_with_session_snapshot(&session_id);
                                 rx = fresh_rx;
                                 watermark_seq = snapshot.seq;
-                                send(&mut writer, &IpcResponse::RuntimeEventFrame(snapshot), MAX_RESPONSE).await?;
+                                send(&mut writer, &IpcResponse::RuntimeEventSnapshot(snapshot), MAX_RESPONSE).await?;
                             }
                         }
                     }

@@ -1024,7 +1024,7 @@ impl UuRemoteBusTarget {
     }
 }
 
-fn map_remote_action_to_bus(action: RemoteTargetAction) -> (Option<&'static str>, Value) {
+pub fn map_remote_action_to_bus(action: RemoteTargetAction) -> (Option<&'static str>, Value) {
     match action {
         RemoteTargetAction::Observe => (None, Value::Null),
         RemoteTargetAction::Click {
@@ -1114,6 +1114,35 @@ fn map_remote_action_to_bus(action: RemoteTargetAction) -> (Option<&'static str>
     }
 }
 
+impl UuRemoteBusTarget {
+    /// Execute a mapped [`RemoteTargetAction`] on this bus target while optionally
+    /// binding it to an authoritative `screenshot_id` observation token.
+    pub async fn execute_action_with_screenshot_id(
+        &self,
+        action: RemoteTargetAction,
+        screenshot_id: Option<&str>,
+        cancel: CancellationToken,
+    ) -> Result<Value, TargetError> {
+        match action {
+            RemoteTargetAction::Observe => {
+                self.client
+                    .observe(&UuObserveRequest::for_target(&self.target_id), cancel)
+                    .await
+            }
+            other => {
+                let (coord_mode, payload) = map_remote_action_to_bus(other);
+                let mut req = UuActRequest::new(&self.target_id, vec![payload]);
+                if let Some(mode) = coord_mode {
+                    req.coordinate_mode = Some(mode.to_owned());
+                }
+                req.screenshot_id = screenshot_id.map(ToOwned::to_owned);
+                req.zoom_relative = Some(false);
+                self.client.act(&req, cancel).await
+            }
+        }
+    }
+}
+
 impl RemoteTargetAdapter for UuRemoteBusTarget {
     fn target_id(&self) -> &str {
         &self.target_id
@@ -1177,21 +1206,8 @@ impl RemoteTargetAdapter for UuRemoteBusTarget {
         cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<Value, TargetError>> {
         Box::pin(async move {
-            match action {
-                RemoteTargetAction::Observe => {
-                    self.client
-                        .observe(&UuObserveRequest::for_target(&self.target_id), cancel)
-                        .await
-                }
-                other => {
-                    let (coord_mode, payload) = map_remote_action_to_bus(other);
-                    let mut req = UuActRequest::new(&self.target_id, vec![payload]);
-                    if let Some(mode) = coord_mode {
-                        req.coordinate_mode = Some(mode.to_owned());
-                    }
-                    self.client.act(&req, cancel).await
-                }
-            }
+            self.execute_action_with_screenshot_id(action, None, cancel)
+                .await
         })
     }
 }

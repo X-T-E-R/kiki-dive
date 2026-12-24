@@ -16,7 +16,7 @@ cua-browser = { path = "../cua-browser" }
 cua-contract = { path = "../cua-contract" }
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 http = "1"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "json"] }
 rmcp = { version = "3.16", default-features = false, features = ["client", "transport-async-rw", "transport-streamable-http-client-reqwest", "reqwest"] }
 serde = { version = "1", features = ["derive"] }

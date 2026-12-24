@@ -4864,6 +4864,8 @@ pub struct FrozenViewZenpiCatalog {
     authorization: Option<SharedToolAuthorization>,
     cancellation: CancellationToken,
     invocation_count: Arc<AtomicUsize>,
+    vision_slot: Option<VisionFrameSlot>,
+    vision_enabled: bool,
 }
 
 impl FrozenViewZenpiCatalog {
@@ -4876,7 +4878,19 @@ impl FrozenViewZenpiCatalog {
             authorization: None,
             cancellation: CancellationToken::new(),
             invocation_count: Arc::new(AtomicUsize::new(0)),
+            vision_slot: None,
+            vision_enabled: false,
         }
+    }
+
+    /// Attach the shared [`VisionFrameSlot`] so image-returning tools such as
+    /// `phone_screenshot` inject multimodal image blocks for vision-capable models
+    /// and strip bulky base64 payloads from tool JSON text.
+    #[must_use]
+    pub fn with_vision_slot(mut self, slot: VisionFrameSlot, vision_enabled: bool) -> Self {
+        self.vision_slot = Some(slot);
+        self.vision_enabled = vision_enabled;
+        self
     }
 
     /// Attach the live session [`SharedToolAuthorization`]; revoked tools are
@@ -4977,7 +4991,17 @@ impl ZenpiToolCatalog for FrozenViewZenpiCatalog {
                 }));
             }
             match self.view.invoke(name, &scope, arguments).await {
-                Ok(output) => {
+                Ok(mut output) => {
+                    if self.vision_enabled
+                        && let Some(ref slot) = self.vision_slot
+                    {
+                        let _ = cua_brain::zenpi_bridge::attach_tool_result_image_to_vision_slot(
+                            name,
+                            &meta.call_id,
+                            &mut output,
+                            slot,
+                        );
+                    }
                     let delivery_ticket =
                         scope
                             .take_delivery_receipt()
@@ -5426,13 +5450,32 @@ impl DeliveryPort for IpcDeliveryPort {
 
 /// Summary of cross-target runners mounted from configuration into the host
 /// tool catalog.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct MountedTargets {
     pub ego: bool,
     /// `adb` is installed; the phone tools look up devices when they are called.
     pub android: bool,
     pub uu_remote_targets: Vec<String>,
     pub mcp_servers: Vec<String>,
+    /// Shared Android ADB adapter already mounted into the catalog (reused by
+    /// SkyDive Mosaic `phone:*` surfaces so config/allowlists stay single-source).
+    pub android_adapter: Option<Arc<cua_targets::AndroidPhoneAdapter>>,
+    /// Healthy `kiki.cua.provider.v1` remote bus clients already discovered while
+    /// mounting remote targets (reused by SkyDive Mosaic `remote:*` surfaces).
+    pub remote_providers: Vec<Arc<cua_targets::UuRemoteBusClient>>,
+}
+
+impl std::fmt::Debug for MountedTargets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MountedTargets")
+            .field("ego", &self.ego)
+            .field("android", &self.android)
+            .field("uu_remote_targets", &self.uu_remote_targets)
+            .field("mcp_servers", &self.mcp_servers)
+            .field("android_adapter_mounted", &self.android_adapter.is_some())
+            .field("remote_providers_count", &self.remote_providers.len())
+            .finish()
+    }
 }
 
 /// Discovers active `kiki.cua.provider.v1` providers in `bus_dir`, enumerates
@@ -5446,6 +5489,15 @@ pub async fn mount_uu_remote_from_bus_dir(
     bus_dir: &std::path::Path,
     channels: BTreeSet<ToolChannel>,
 ) -> Result<Vec<String>, CatalogToolError> {
+    let (ids, _) = mount_uu_remote_from_bus_dir_with_clients(catalog, bus_dir, channels).await?;
+    Ok(ids)
+}
+
+async fn mount_uu_remote_from_bus_dir_with_clients(
+    catalog: &mut DiveToolCatalog,
+    bus_dir: &std::path::Path,
+    channels: BTreeSet<ToolChannel>,
+) -> Result<(Vec<String>, Vec<Arc<cua_targets::UuRemoteBusClient>>), CatalogToolError> {
     let cancel = CancellationToken::new();
     let providers = cua_targets::discover_healthy_providers(
         bus_dir,
@@ -5454,7 +5506,7 @@ pub async fn mount_uu_remote_from_bus_dir(
     )
     .await;
     if providers.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
 
     let mut active_providers = Vec::new();
@@ -5491,12 +5543,13 @@ pub async fn mount_uu_remote_from_bus_dir(
     }
 
     if active_providers.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
-    let runner: Arc<dyn TargetToolRunner> =
-        Arc::new(cua_targets::UuRemoteFleetRunner::new(active_providers));
+    let runner: Arc<dyn TargetToolRunner> = Arc::new(cua_targets::UuRemoteFleetRunner::new(
+        active_providers.clone(),
+    ));
     register_target_runner(catalog, runner, channels)?;
-    Ok(target_ids)
+    Ok((target_ids, active_providers))
 }
 
 fn fully_quoted_command(input: &str) -> Option<&str> {
@@ -5826,11 +5879,16 @@ pub async fn mount_configured_targets(
     if engine_permission(tools, engine, "android_device") {
         match cua_targets::AndroidPhoneAdapter::discover() {
             Some(adapter) => {
-                let adapter = adapter.with_wireless_addresses(
+                let adapter = Arc::new(adapter.with_wireless_addresses(
                     crate::capability_report::saved_wireless_phones(targets),
-                );
-                register_target_runner(catalog, Arc::new(adapter), channels.clone())?;
+                ));
+                register_target_runner(
+                    catalog,
+                    Arc::clone(&adapter) as Arc<dyn TargetToolRunner>,
+                    channels.clone(),
+                )?;
                 mounted.android = true;
+                mounted.android_adapter = Some(adapter);
             }
             None => {
                 tracing::info!("adb was not found; Android target tools are not mounted");
@@ -5862,8 +5920,8 @@ pub async fn mount_configured_targets(
     if engine_permission(tools, engine, "remote_desktop")
         && let Some(bus_dir) = cua_targets::resolve_cua_provider_bus_dir()
     {
-        match mount_uu_remote_from_bus_dir(catalog, &bus_dir, channels.clone()).await {
-            Ok(ids) => {
+        match mount_uu_remote_from_bus_dir_with_clients(catalog, &bus_dir, channels.clone()).await {
+            Ok((ids, providers)) => {
                 if !ids.is_empty() {
                     tracing::info!(
                         count = ids.len(),
@@ -5871,6 +5929,7 @@ pub async fn mount_configured_targets(
                     );
                 }
                 mounted.uu_remote_targets = ids;
+                mounted.remote_providers = providers;
             }
             Err(error) => {
                 tracing::warn!(%error, "Skipping UU remote bus targets due to catalog registration error");
@@ -5911,7 +5970,22 @@ impl FrozenViewSkydiveExecutor {
         authorization: Option<SharedToolAuthorization>,
         invocation: HostInvocationConfig,
     ) -> Self {
-        let projection = view.project_for_skydive(false);
+        Self::new_with_profile(
+            view,
+            authorization,
+            invocation,
+            cua_brain::catalog::SkydiveToolProfile::DesktopDefault,
+        )
+    }
+
+    #[must_use]
+    pub fn new_with_profile(
+        view: Arc<FrozenToolView>,
+        authorization: Option<SharedToolAuthorization>,
+        invocation: HostInvocationConfig,
+        profile: cua_brain::catalog::SkydiveToolProfile,
+    ) -> Self {
+        let projection = view.project_for_skydive_with_profile(false, profile);
         Self {
             view,
             projection,

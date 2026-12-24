@@ -6,7 +6,7 @@ mod bar;
 mod card;
 mod composer;
 mod controls;
-mod conversation;
+pub(crate) mod conversation;
 mod frame;
 mod motion;
 mod notices;

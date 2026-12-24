@@ -82,6 +82,108 @@ pub fn with_font_system<R>(f: impl FnOnce(&mut FontSystem) -> R) -> R {
         .font_system)
 }
 
+/// Measures and rasterizes single-line UTF-8 (including CJK) text onto an
+/// [`image::RgbaImage`] using the shared `cosmic-text` font system + swash
+/// glyph cache. Clips cleanly to `(max_x, max_y)` and returns the rendered
+/// advance width in pixels.
+pub(crate) fn draw_label_text_rgba(
+    canvas: &mut image::RgbaImage,
+    start_x: u32,
+    start_y: u32,
+    font_size: f32,
+    text: &str,
+    color: image::Rgba<u8>,
+    max_x: u32,
+    max_y: u32,
+) -> u32 {
+    if text.is_empty() || start_x >= max_x || start_y >= max_y {
+        return 0;
+    }
+    let (cw, ch) = canvas.dimensions();
+    let lim_x = max_x.min(cw);
+    let lim_y = max_y.min(ch);
+    let max_w = lim_x.saturating_sub(start_x) as f32;
+    let line_h = (font_size * 1.25).ceil().max(font_size + 1.0);
+    let mut engine = text_engine()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let TextEngine {
+        font_system,
+        swash_cache,
+    } = &mut *engine;
+    let mut buffer = Buffer::new(font_system, Metrics::new(font_size, line_h));
+    buffer.set_size(Some(max_w.max(1.0)), Some(line_h * 1.5));
+    buffer.set_wrap(Wrap::None);
+    let attrs = Attrs::new()
+        .family(Family::SansSerif)
+        .weight(Weight::MEDIUM);
+    buffer.set_text(text, &attrs, Shaping::Advanced, None);
+    buffer.shape_until_scroll(font_system, false);
+
+    let text_color = TextColor::rgba(color.0[0], color.0[1], color.0[2], color.0[3]);
+    let mut advance_w = 0.0_f32;
+    if let Some(run) = buffer.layout_runs().next() {
+        let baseline = run.line_y - run.line_top;
+        for glyph in run.glyphs {
+            advance_w = advance_w.max(glyph.x + glyph.w);
+            let physical = glyph.physical((0.0, baseline), 1.0);
+            swash_cache.with_pixels(font_system, physical.cache_key, text_color, |gx, gy, c| {
+                let (sr, sg, sb, sa) = c.as_rgba_tuple();
+                if sa == 0 {
+                    return;
+                }
+                let px = start_x as i32 + physical.x + gx;
+                let py = start_y as i32 + physical.y + gy;
+                if px < start_x as i32 || py < start_y as i32 {
+                    return;
+                }
+                let (ux, uy) = (px as u32, py as u32);
+                if ux >= lim_x || uy >= lim_y {
+                    return;
+                }
+                let dst = canvas.get_pixel_mut(ux, uy);
+                let alpha = u16::from(sa);
+                let inv = 255u16.saturating_sub(alpha);
+                dst.0[0] = ((u16::from(sr) * alpha + u16::from(dst.0[0]) * inv) / 255) as u8;
+                dst.0[1] = ((u16::from(sg) * alpha + u16::from(dst.0[1]) * inv) / 255) as u8;
+                dst.0[2] = ((u16::from(sb) * alpha + u16::from(dst.0[2]) * inv) / 255) as u8;
+                dst.0[3] = 255;
+            });
+        }
+    }
+    advance_w.ceil().max(0.0) as u32
+}
+
+/// Measures single-line UTF-8 text width in pixels using the shared cosmic-text engine.
+pub(crate) fn measure_label_text_width(font_size: f32, text: &str) -> u32 {
+    if text.is_empty() {
+        return 0;
+    }
+    let line_h = (font_size * 1.25).ceil().max(font_size + 1.0);
+    let mut engine = text_engine()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut buffer = Buffer::new(&mut engine.font_system, Metrics::new(font_size, line_h));
+    buffer.set_size(None, Some(line_h * 1.5));
+    buffer.set_wrap(Wrap::None);
+    let attrs = Attrs::new()
+        .family(Family::SansSerif)
+        .weight(Weight::MEDIUM);
+    buffer.set_text(text, &attrs, Shaping::Advanced, None);
+    buffer.shape_until_scroll(&mut engine.font_system, false);
+    buffer
+        .layout_runs()
+        .next()
+        .map(|run| {
+            run.glyphs
+                .iter()
+                .map(|g| g.x + g.w)
+                .fold(0.0_f32, f32::max)
+                .ceil() as u32
+        })
+        .unwrap_or(0)
+}
+
 fn text_engine() -> &'static Mutex<TextEngine> {
     static ENGINE: OnceLock<Mutex<TextEngine>> = OnceLock::new();
     ENGINE.get_or_init(|| {

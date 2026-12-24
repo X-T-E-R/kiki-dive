@@ -375,8 +375,11 @@ struct PowerInner {
     /// Whether the active engine actually has a live speech/audio capture sink
     /// (e.g. false when BYOK `routing.speech == "disabled"`).
     mic_capture_available: bool,
-    /// Real active TTS/voice playback state from `AudioDuplexGate` / Owner.
+    /// Real active TTS/voice playback state from the local engine's `AudioDuplexGate`.
     speaking: bool,
+    /// Real active TTS playback state from the resident daemon's `AudioDuplexGate`
+    /// (embedded or external), kept separate so a local upstream gate never stomps it.
+    daemon_speaking: bool,
     /// Optional explicit active phase (`Thinking` / `Speaking`) reported by live tasks.
     explicit_phase: Option<AssistantPhase>,
 }
@@ -408,6 +411,7 @@ impl AssistantPowerController {
                 // or external attach — never guessed from config route strings while Off.
                 mic_capture_available: false,
                 speaking: false,
+                daemon_speaking: false,
                 explicit_phase: None,
             }),
             stop_settled: Notify::new(),
@@ -728,17 +732,54 @@ impl AssistantPowerController {
         Some(guard.snapshot.clone())
     }
 
-    /// Updates real active speech playback state for `epoch`; rejects stale epochs.
+    /// Whether the resident daemon's `AudioDuplexGate` currently holds a live TTS playback lease.
+    #[must_use]
+    pub fn daemon_speaking(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .daemon_speaking
+    }
+
+    /// Updates real active speech playback state for `epoch` from the engine's
+    /// local gate; rejects stale epochs and never clears an active daemon lease.
     pub fn set_speaking(&self, epoch: u64, speaking: bool) -> Option<AssistantSnapshot> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.snapshot.session_epoch != epoch || guard.snapshot.power != AssistantPowerState::On
         {
             return None;
         }
+        let prev_effective = guard.speaking || guard.daemon_speaking;
         if guard.speaking == speaking {
             return None;
         }
         guard.speaking = speaking;
+        let next_effective = guard.speaking || guard.daemon_speaking;
+        if prev_effective == next_effective {
+            return None;
+        }
+        guard.snapshot.revision = guard.snapshot.revision.saturating_add(1);
+        recompute_phase_locked(&mut guard);
+        guard.snapshot.recompute_label();
+        Some(guard.snapshot.clone())
+    }
+
+    /// Updates live TTS playback state reported by the resident daemon's
+    /// `AudioDuplexGate` (embedded or external) across all engines (`Chat` and `Skydive`).
+    pub fn set_daemon_speaking(&self, speaking: bool) -> Option<AssistantSnapshot> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_effective = guard.speaking || guard.daemon_speaking;
+        if guard.daemon_speaking == speaking {
+            return None;
+        }
+        guard.daemon_speaking = speaking;
+        if guard.snapshot.power != AssistantPowerState::On {
+            return None;
+        }
+        let next_effective = guard.speaking || guard.daemon_speaking;
+        if prev_effective == next_effective {
+            return None;
+        }
         guard.snapshot.revision = guard.snapshot.revision.saturating_add(1);
         recompute_phase_locked(&mut guard);
         guard.snapshot.recompute_label();
@@ -804,7 +845,8 @@ impl AssistantPowerController {
             // Never overwrite an already-selected conversation work_session_id during external
             // daemon reconciliation.
             let work_id = *guard.work_session_id.get_or_insert_with(Uuid::new_v4);
-            guard.speaking = speaking;
+            guard.daemon_speaking = speaking;
+            guard.speaking = false;
             guard.snapshot.revision = guard.snapshot.revision.saturating_add(1);
             guard.snapshot.session_epoch = next_epoch;
             guard.snapshot.work_session_id = Some(work_id.to_string());
@@ -1270,7 +1312,7 @@ fn recompute_phase_locked(inner: &mut PowerInner) {
         snap.phase = AssistantPhase::Idle;
         return;
     }
-    if inner.speaking {
+    if inner.speaking || inner.daemon_speaking {
         snap.phase = AssistantPhase::Speaking;
         return;
     }

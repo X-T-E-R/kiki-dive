@@ -18,9 +18,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     ActiveEngineChannel, ActiveEngineSession, ActiveSessionGuard, CONTROL_IPC_TIMEOUT, CapsuleTaskOutcome,
-    DesktopAppState, absolute_config_dir, brain_config, emit_assistant_snapshot, probe_daemon_health,
-    query_daemon_status, apply_duplex_telemetry_sample, power_off_request, spawn_duplex_telemetry_bridge,
-    spawn_voice_speech_final_bridge, submit_capsule_task_with_app, tell_service,
+    DesktopAppState, absolute_config_dir, apply_daemon_chat_telemetry_sample, brain_config,
+    emit_assistant_snapshot, power_off_request, probe_daemon_health, query_daemon_status,
+    spawn_duplex_telemetry_bridge, spawn_voice_speech_final_bridge, submit_capsule_task_with_app,
+    tell_service,
 };
 use crate::{
     assistant_power::{
@@ -576,14 +577,23 @@ async fn start_assistant_session_inner(
         }
     }
     if daemon_speaking
-        && let Some(speaking_snap) = state.assistant_power.set_speaking(epoch, true)
+        && let Some(speaking_snap) = state.assistant_power.set_daemon_speaking(true)
     {
         on_snap = speaking_snap;
+        if let Some(app_handle) = app {
+            app_handle.emit(DesktopEvent::DaemonSpeaking(true));
+        }
     }
     // Following the service may have begun while the assistant was off, when its samples meant nothing.
     if let Some(gate) = state.shared_duplex_gate() {
         let sample = *gate.subscribe_telemetry().borrow();
-        apply_duplex_telemetry_sample(&state.assistant_power, app, epoch, sample, true);
+        if state.assistant_power.daemon_speaking() != sample.speaking {
+            let _ = state.assistant_power.set_daemon_speaking(sample.speaking);
+            if let Some(app_handle) = app {
+                app_handle.emit(DesktopEvent::DaemonSpeaking(sample.speaking));
+            }
+        }
+        apply_daemon_chat_telemetry_sample(&state.assistant_power, app, epoch, sample);
         on_snap = state.assistant_power.snapshot();
     }
     started.cancel();

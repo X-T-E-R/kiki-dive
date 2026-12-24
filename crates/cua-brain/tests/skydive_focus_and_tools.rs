@@ -2918,6 +2918,7 @@ async fn b3_f3_target_tool_serializes_before_click_and_rejects_stale_old_screen_
                 timings: None,
                 content_rect: None,
                 strip_layout: None,
+                scene_map: None,
                 focus_paused: None,
                 target_changed: false,
                 pending_monitor_switch: None,

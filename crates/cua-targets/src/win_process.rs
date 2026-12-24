@@ -14,13 +14,13 @@ use windows_sys::Win32::System::JobObjects::{
 };
 
 /// Win32 creation flag preventing console window flashes for background children.
-pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Owned Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
 ///
 /// Closing or terminating this job kills every process assigned to it as well
 /// as any descendants spawned by those processes.
-pub(crate) struct WinJobObject {
+pub struct WinJobObject {
     handle: HANDLE,
 }
 
@@ -31,7 +31,7 @@ unsafe impl Send for WinJobObject {}
 unsafe impl Sync for WinJobObject {}
 
 impl WinJobObject {
-    pub(crate) fn new() -> io::Result<Self> {
+    pub fn new() -> io::Result<Self> {
         // SAFETY: Passing null security attributes and null name creates a new
         // private anonymous Job Object owned by this handle.
         let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
@@ -57,7 +57,7 @@ impl WinJobObject {
         Ok(job)
     }
 
-    pub(crate) fn assign_raw_handle(&self, raw_handle: *mut std::ffi::c_void) -> io::Result<()> {
+    pub fn assign_raw_handle(&self, raw_handle: *mut std::ffi::c_void) -> io::Result<()> {
         if raw_handle.is_null() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -73,7 +73,7 @@ impl WinJobObject {
         Ok(())
     }
 
-    pub(crate) fn terminate(&self, exit_code: u32) {
+    pub fn terminate(&self, exit_code: u32) {
         // SAFETY: `self.handle` is a valid Job Object; errors are ignored
         // because all member processes may already have exited.
         unsafe {

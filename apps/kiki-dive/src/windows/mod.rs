@@ -24,7 +24,7 @@ use kiki_desktop_core::{
 use nsh_core::{
     desktop::{
         WindowAttributes, WindowFrameStyle, WindowKind, WindowLevel, WindowPointerEvents,
-        WindowPosition, Workspaces,
+        WindowPosition, WindowState, Workspaces,
     },
     element::desktop::{Window, WindowRef, current_window, quit, window},
     prelude::*,
@@ -134,6 +134,9 @@ pub struct Windows {
     /// from then on hides and shows.
     first: Signal<Option<CapsulePlacement>>,
     capsule: Stored<Option<Capsule>>,
+    /// The capsule window's live screen-point state (bounds, display, scale),
+    /// updated on open, mode switch, drag settle, and DPI changes.
+    pub capsule_window_state: Signal<Option<WindowState>>,
     mode: Signal<CapsuleState>,
     /// The mounted plugin overlays.
     pub overlays: Signal<Vec<PluginOverlaySpec>>,
@@ -162,6 +165,7 @@ pub fn connect(store: Store) -> Result<Windows, String> {
         store,
         first: signal(None),
         capsule: stored(None),
+        capsule_window_state: signal(None),
         mode: signal(CapsuleState::Collapsed),
         overlays: signal(Vec::new()),
     };
@@ -374,8 +378,13 @@ pub fn capsule_window<E: IntoElement>(
                         root,
                         dress,
                     }));
+                    let state_window = window.clone();
+                    effect(move || {
+                        windows.capsule_window_state.set(state_window.state());
+                    });
                     cleanup(move || {
                         windows.capsule.replace(None);
+                        windows.capsule_window_state.set(None);
                     });
                     follow_moves(windows.store, window, root);
                     view()

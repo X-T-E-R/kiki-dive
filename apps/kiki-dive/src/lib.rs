@@ -123,6 +123,7 @@ pub fn App(props: AppProps) -> impl IntoElement {
         .child(settings::settings_window(store))
         .child(windows::capsule_window(windows, capsule::capsule))
         .child(overlays::plugin_overlays(store, windows))
+        .child(overlays::user_message_bubble(store, windows))
 }
 
 /// The appearance a saved theme asks for.

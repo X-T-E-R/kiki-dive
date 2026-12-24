@@ -33,7 +33,64 @@ use super::protocol::{
     parse_command, parse_point_with_current, resolve_coord,
 };
 use super::state_store::SkydiveStateStore;
+use super::surface::{SceneMap, SurfaceDispatch, SurfaceRotation, SurfaceRouteDecision, TileId};
 use crate::contracts::{E1ActionReceipt, E1ActionStatus};
+
+/// Parses drag waypoints (`points`, `from`/`to`, or `x`/`y` relative to `cursor`)
+/// strictly WITHOUT clamping to canvas bounds so pre-clamp mosaic hit-testing
+/// and desktop drag execution consume the exact same coordinate grammar (AS1).
+#[must_use]
+pub fn parse_drag_points_unclamped(parsed: &ParsedCommand, cursor: (i32, i32)) -> Vec<(i32, i32)> {
+    let mut points = Vec::new();
+    if let Some(arr) = parsed.field("points").and_then(Value::as_array) {
+        for entry in arr {
+            if let Some(point) = parse_point_with_current(entry, cursor) {
+                points.push(point);
+            }
+        }
+    }
+    if points.is_empty() {
+        let has_xy = parsed.field("x").is_some() && parsed.field("y").is_some();
+        let from = parsed
+            .field("from")
+            .and_then(|v| parse_point_with_current(v, cursor))
+            .or_else(|| has_xy.then_some(cursor));
+        let to = parsed
+            .field("to")
+            .and_then(|v| parse_point_with_current(v, cursor))
+            .or_else(|| {
+                has_xy.then(|| {
+                    (
+                        resolve_coord(parsed.field("x"), cursor.0),
+                        resolve_coord(parsed.field("y"), cursor.1),
+                    )
+                })
+            });
+        if let (Some(from), Some(to)) = (from, to) {
+            points.push(from);
+            points.push(to);
+        }
+    }
+    points
+}
+
+/// Returns `true` only for pointer commands that explicitly activate / focus
+/// the target tile (clicks, drags, mouse button holds). Hover, move, and scroll
+/// MUST NOT steal keyboard focus (M2).
+#[must_use]
+pub fn command_grants_surface_focus(parsed: &ParsedCommand) -> bool {
+    match parsed.kind {
+        CommandKind::Click | CommandKind::Drag => true,
+        CommandKind::Hold => {
+            let has_button = parsed
+                .str_field(&["button", "mouse_button"])
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_key = parsed.field("key").is_some() || parsed.field("keys").is_some();
+            has_button || !has_key
+        }
+        _ => false,
+    }
+}
 
 /// Number of distinct recent sent source frame ids retained for verification.
 pub const SENT_FRAME_HISTORY: usize = 64;
@@ -482,6 +539,23 @@ impl CommandResult {
 
 /// Any non-`Succeeded` cleanup receipt is surfaced as an explicit failure so
 /// unresolved held inputs are never reported as released.
+/// Returns true for Skydive pointer/keyboard commands that must pass through
+/// [`SurfaceDispatch::route_command`] before desktop clamping or E1 planning.
+fn is_surface_routed_kind(kind: CommandKind) -> bool {
+    matches!(
+        kind,
+        CommandKind::Move
+            | CommandKind::Click
+            | CommandKind::Drag
+            | CommandKind::Scroll
+            | CommandKind::Press
+            | CommandKind::Hotkey
+            | CommandKind::Text
+            | CommandKind::Hold
+            | CommandKind::Release
+    )
+}
+
 fn cleanup_failure_result(command_id: &str, receipt: &E1ActionReceipt) -> CommandResult {
     let code = receipt
         .code
@@ -730,6 +804,9 @@ struct BatchSegment {
     source_frame_id: Option<u64>,
     origin_epoch: ExecutionEpoch,
     batch_seq: u64,
+    tile_binding_key: Option<String>,
+    local_tile_id: Option<TileId>,
+    grants_focus: bool,
     commands: Vec<PlannedCommand>,
     steps: Vec<PlannedStep>,
     pointer_targets: Vec<(i32, i32)>,
@@ -770,6 +847,7 @@ pub struct SkydiveDispatcher {
     /// single-window WGC frames).
     desktop_bounds: Rect,
     content_rect: Option<ContentRect>,
+    local_surface_rotation: SurfaceRotation,
     strip_layout: Option<DisplayStripLayout>,
     pending_display_switches: Vec<(String, String)>,
     focus_pause_reason: Option<FocusPauseReason>,
@@ -805,6 +883,7 @@ pub struct SkydiveDispatcher {
     confirmation: Box<dyn ConfirmationSink>,
     overlay_sink: Option<Box<dyn OverlayRenderSink>>,
     action_guard: Option<Box<dyn ActionGuardSink>>,
+    surface_dispatch: Option<Arc<dyn SurfaceDispatch>>,
 }
 
 impl SkydiveDispatcher {
@@ -820,6 +899,7 @@ impl SkydiveDispatcher {
             source_bounds: config.desktop_bounds,
             desktop_bounds: config.desktop_bounds,
             content_rect: None,
+            local_surface_rotation: SurfaceRotation::Deg0,
             strip_layout: None,
             pending_display_switches: Vec::new(),
             focus_pause_reason: None,
@@ -862,6 +942,22 @@ impl SkydiveDispatcher {
             confirmation,
             overlay_sink: None,
             action_guard: None,
+            surface_dispatch: None,
+        }
+    }
+
+    /// Attaches a multi-surface mosaic dispatch port evaluated BEFORE desktop
+    /// coordinate clamping or E1 planning.
+    #[must_use]
+    pub fn with_surface_dispatch(mut self, dispatch: Arc<dyn SurfaceDispatch>) -> Self {
+        self.surface_dispatch = Some(dispatch);
+        self
+    }
+
+    /// Synchronizes the latest composed [`SceneMap`] into the attached surface router.
+    pub fn sync_surface_scene(&mut self, scene: Arc<SceneMap>) {
+        if let Some(ref surface) = self.surface_dispatch {
+            surface.sync_scene(scene);
         }
     }
 
@@ -1231,6 +1327,12 @@ impl SkydiveDispatcher {
     /// the final `ReleaseAll` itself is not confirmed so callers never treat
     /// lease teardown as cleanup proof.
     pub fn release_held_inputs_in_place_checked(&mut self) -> Result<Vec<E1ActionReceipt>, String> {
+        let ext_release = self
+            .surface_dispatch
+            .as_ref()
+            .map(|surface| surface.release_external_held_inputs())
+            .transpose()?;
+        let _ = ext_release;
         if self.held_modifiers.is_empty() && self.held_buttons.is_empty() {
             return Ok(Vec::new());
         }
@@ -1322,6 +1424,209 @@ impl SkydiveDispatcher {
             }
 
             let parsed = parse_command(&item.command);
+            // Multi-surface mosaic pre-clamp routing hook (§2.1 & §4):
+            // Runs BEFORE coordinate clamping, thumbnail-strip interception, or desktop E1 planning.
+            // When `surface_dispatch` is installed, every pointer/keyboard command receives a
+            // final decision (LocalDesktop / ExternalExecuted / ViewChanged / Rejected) and NEVER
+            // silently falls back to the local desktop.
+            let mut local_surface_route: Option<(TileId, String, u64)> = None;
+            if let Some(surface) = self.surface_dispatch.clone()
+                && let Ok(ref parsed_cmd) = parsed
+                && is_surface_routed_kind(parsed_cmd.kind)
+            {
+                if let Err(result) =
+                    self.check_pre_parse(&item.command_id, item.origin_epoch, item.batch_seq)
+                {
+                    if self.flush_segment(&mut segment, &mut results) {
+                        self.release_held_if_any();
+                        batch_aborted = true;
+                        results[index] = Some(self.tail_result(&item.command_id));
+                        continue;
+                    }
+                    let aborted = matches!(
+                        result.status,
+                        CommandStatus::Failed | CommandStatus::Interrupted
+                    );
+                    results[index] = Some(result);
+                    if aborted {
+                        self.release_held_if_any();
+                        batch_aborted = true;
+                    }
+                    continue;
+                }
+                if parsed_cmd.kind.requires_verified_frame() {
+                    if let Err(code) = frame_gate(parsed_cmd.kind) {
+                        if self.flush_segment(&mut segment, &mut results) {
+                            self.release_held_if_any();
+                            batch_aborted = true;
+                            results[index] = Some(self.tail_result(&item.command_id));
+                            continue;
+                        }
+                        results[index] = Some(
+                            CommandResult::failed(&item.command_id, code).with_message(
+                                "Refusing frame-dependent command because no fresh video frame has been delivered to the WebRTC track.",
+                            ),
+                        );
+                        self.release_held_if_any();
+                        continue;
+                    }
+                    if let Some(blocked) =
+                        self.check_source_frame(&item.command_id, item.source_frame_id)
+                    {
+                        if self.flush_segment(&mut segment, &mut results) {
+                            self.release_held_if_any();
+                            batch_aborted = true;
+                            results[index] = Some(self.tail_result(&item.command_id));
+                            continue;
+                        }
+                        results[index] = Some(blocked);
+                        self.release_held_if_any();
+                        batch_aborted = true;
+                        continue;
+                    }
+                }
+                let probe_cursor = segment
+                    .as_ref()
+                    .map_or(self.cursor, |seg| seg.spec.cursor);
+                // M2: Before routing any cross-domain or focus-dependent command (e.g.
+                // `click(S) -> text` or `hold(Ctrl on S) -> click(P)`), flush any open
+                // local-desktop segment FIRST so E1 effects and focus transitions commit
+                // (or abort the batch on failure) strictly in batch order before any
+                // external side effect runs!
+                let must_flush_before_route = match segment.as_ref() {
+                    Some(seg) => {
+                        let same_local = surface
+                            .peek_local_binding(parsed_cmd, probe_cursor)
+                            .is_some_and(|key| seg.tile_binding_key.as_deref() == Some(key.as_str()));
+                        !same_local
+                    }
+                    None => false,
+                };
+                if must_flush_before_route && self.flush_segment(&mut segment, &mut results) {
+                    self.release_held_if_any();
+                    batch_aborted = true;
+                    results[index] = Some(self.tail_result(&item.command_id));
+                    continue;
+                }
+                let probe_cursor = segment
+                    .as_ref()
+                    .map_or(self.cursor, |seg| seg.spec.cursor);
+                // M2: When leaving the local desktop domain (e.g. `hold(Ctrl on S) -> tap(P)`),
+                // release held local desktop modifiers/buttons FIRST before any external action runs!
+                // If E1 refuses to release held inputs, abort the cross-domain action and fail
+                // honestly instead of continuing to the external device with stuck modifiers.
+                if (!self.held_modifiers.is_empty() || !self.held_buttons.is_empty())
+                    && surface.will_leave_local_desktop(parsed_cmd, probe_cursor)
+                    && let Some(failure) = self.try_release_held_if_any()
+                {
+                    batch_aborted = true;
+                    results[index] = Some(cleanup_failure_result(&item.command_id, &failure));
+                    continue;
+                }
+                match surface.route_command(&item.command_id, parsed_cmd, probe_cursor, &self.clock)
+                {
+                    SurfaceRouteDecision::LocalDesktop {
+                        tile_id,
+                        binding_key,
+                        e1_observation_id,
+                        source_bounds,
+                        roi_bounds,
+                        content_rect,
+                        rotation,
+                        cursor_hint,
+                    } => {
+                        let binding_changed = segment.as_ref().is_some_and(|seg| {
+                            seg.tile_binding_key.as_deref() != Some(binding_key.as_str())
+                        });
+                        if binding_changed && self.flush_segment(&mut segment, &mut results) {
+                            self.release_held_if_any();
+                            batch_aborted = true;
+                            results[index] = Some(self.tail_result(&item.command_id));
+                            continue;
+                        }
+                        self.source_bounds = source_bounds;
+                        self.desktop_bounds = roi_bounds;
+                        self.content_rect = Some(content_rect);
+                        self.local_surface_rotation = rotation;
+                        if let Some(c) = cursor_hint {
+                            self.cursor = c;
+                        }
+                        local_surface_route = Some((tile_id, binding_key, e1_observation_id));
+                    }
+                    SurfaceRouteDecision::ExternalExecuted {
+                        result,
+                        cursor,
+                        release_desktop_held,
+                    } => {
+                        if self.flush_segment(&mut segment, &mut results) {
+                            self.release_held_if_any();
+                            batch_aborted = true;
+                            results[index] = Some(self.tail_result(&item.command_id));
+                            continue;
+                        }
+                        if release_desktop_held
+                            && let Some(failure) = self.try_release_held_if_any()
+                        {
+                            batch_aborted = true;
+                            results[index] = Some(cleanup_failure_result(&item.command_id, &failure));
+                            continue;
+                        }
+                        if let Some(c) = cursor {
+                            self.cursor = c;
+                        }
+                        let aborted = matches!(
+                            result.status,
+                            CommandStatus::Failed | CommandStatus::Interrupted
+                        );
+                        results[index] = Some(result);
+                        if aborted {
+                            self.release_held_if_any();
+                            batch_aborted = true;
+                        }
+                        continue;
+                    }
+                    SurfaceRouteDecision::ViewChanged {
+                        result,
+                        target_tile,
+                        cursor,
+                    } => {
+                        if self.flush_segment(&mut segment, &mut results) {
+                            self.release_held_if_any();
+                            batch_aborted = true;
+                            results[index] = Some(self.tail_result(&item.command_id));
+                            continue;
+                        }
+                        if let Some(c) = cursor {
+                            self.cursor = c;
+                        }
+                        self.sent_frames.clear();
+                        self.advanced_source_frame = None;
+                        self.pending_display_switches
+                            .push((item.command_id.clone(), target_tile.0));
+                        results[index] = Some(result);
+                        batch_aborted = true;
+                        continue;
+                    }
+                    SurfaceRouteDecision::Rejected {
+                        result,
+                        release_desktop_held,
+                    } => {
+                        if self.flush_segment(&mut segment, &mut results) {
+                            self.release_held_if_any();
+                            batch_aborted = true;
+                            results[index] = Some(self.tail_result(&item.command_id));
+                            continue;
+                        }
+                        if release_desktop_held {
+                            self.release_held_if_any();
+                        }
+                        results[index] = Some(result);
+                        batch_aborted = true;
+                        continue;
+                    }
+                }
+            }
+
             let candidate = parsed
                 .as_ref()
                 .ok()
@@ -1359,11 +1664,26 @@ impl SkydiveDispatcher {
                         continue;
                     }
                 }
-                let result = self.dispatch_inner(item, item.origin_epoch);
+                let mut effective_item = item.clone();
+                if let Some((_, _, e1_obs_id)) = &local_surface_route {
+                    effective_item.source_frame_id = Some(*e1_obs_id);
+                    self.register_sent_frame(*e1_obs_id);
+                }
+                let result = self.dispatch_inner(&effective_item, effective_item.origin_epoch);
                 let aborted = matches!(
                     result.status,
                     CommandStatus::Failed | CommandStatus::Interrupted
                 );
+                if !aborted
+                    && let Some((ref tile_id, _, _)) = local_surface_route
+                    && let Some(ref surface) = self.surface_dispatch
+                {
+                    let grants_focus = parsed
+                        .as_ref()
+                        .ok()
+                        .is_some_and(command_grants_surface_focus);
+                    surface.on_local_desktop_command_succeeded(tile_id, grants_focus);
+                }
                 results[index] = Some(result);
                 if aborted {
                     self.release_held_if_any();
@@ -1394,10 +1714,16 @@ impl SkydiveDispatcher {
                 }
             };
 
+            let effective_source_frame_id = local_surface_route
+                .as_ref()
+                .map(|(_, _, e1_obs)| *e1_obs)
+                .or(item.source_frame_id);
             let key_changed = segment.as_ref().is_some_and(|seg| {
-                seg.source_frame_id != item.source_frame_id
+                seg.source_frame_id != effective_source_frame_id
                     || seg.origin_epoch != item.origin_epoch
                     || (!stroke && seg.batch_seq != item.batch_seq)
+                    || seg.tile_binding_key.as_deref()
+                        != local_surface_route.as_ref().map(|(_, k, _)| k.as_str())
             });
             if key_changed && self.flush_segment(&mut segment, &mut results) {
                 self.release_held_if_any();
@@ -1426,7 +1752,7 @@ impl SkydiveDispatcher {
                 }
                 continue;
             }
-            self.active_source_frame_id = item.source_frame_id;
+            self.active_source_frame_id = effective_source_frame_id;
             if parsed.kind.requires_verified_frame() {
                 if let Some(reason_str) = self
                     .focus_pause_reason
@@ -1449,42 +1775,45 @@ impl SkydiveDispatcher {
                     batch_aborted = true;
                     continue;
                 }
-                if let Err(code) = frame_gate(parsed.kind) {
-                    if self.flush_segment(&mut segment, &mut results) {
+                if local_surface_route.is_none() {
+                    if let Err(code) = frame_gate(parsed.kind) {
+                        if self.flush_segment(&mut segment, &mut results) {
+                            self.release_held_if_any();
+                            batch_aborted = true;
+                            results[index] = Some(self.tail_result(&item.command_id));
+                            continue;
+                        }
+                        results[index] = Some(
+                            CommandResult::failed(&item.command_id, code).with_message(
+                                "Refusing frame-dependent command because no fresh video frame has been delivered to the WebRTC track.",
+                            ),
+                        );
                         self.release_held_if_any();
-                        batch_aborted = true;
-                        results[index] = Some(self.tail_result(&item.command_id));
                         continue;
                     }
-                    results[index] = Some(
-                        CommandResult::failed(&item.command_id, code).with_message(
-                            "Refusing frame-dependent command because no fresh video frame has been delivered to the WebRTC track.",
-                        ),
-                    );
-                    self.release_held_if_any();
-                    continue;
-                }
-                if let Some(blocked) =
-                    self.check_source_frame(&item.command_id, item.source_frame_id)
-                {
-                    if self.flush_segment(&mut segment, &mut results) {
+                    if let Some(blocked) =
+                        self.check_source_frame(&item.command_id, item.source_frame_id)
+                    {
+                        if self.flush_segment(&mut segment, &mut results) {
+                            self.release_held_if_any();
+                            batch_aborted = true;
+                            results[index] = Some(self.tail_result(&item.command_id));
+                            continue;
+                        }
+                        results[index] = Some(blocked);
                         self.release_held_if_any();
                         batch_aborted = true;
-                        results[index] = Some(self.tail_result(&item.command_id));
                         continue;
                     }
-                    results[index] = Some(blocked);
-                    self.release_held_if_any();
-                    batch_aborted = true;
-                    continue;
                 }
             }
 
             let probe_cursor = segment
                 .as_ref()
                 .map_or(self.cursor, |seg| seg.spec.cursor);
-            if let Some(strip_outcome) =
-                self.try_intercept_thumbnail_strip(&item.command_id, &parsed, probe_cursor)
+            if local_surface_route.is_none()
+                && let Some(strip_outcome) =
+                    self.try_intercept_thumbnail_strip(&item.command_id, &parsed, probe_cursor)
             {
                 if self.flush_segment(&mut segment, &mut results) {
                     self.release_held_if_any();
@@ -1587,12 +1916,24 @@ impl SkydiveDispatcher {
                     results[index] = Some(self.tail_result(&item.command_id));
                     continue;
                 }
-                let result =
-                    self.execute_oversized_command(&item.command_id, &draft, item.source_frame_id);
+                let result = self.execute_oversized_command(
+                    &item.command_id,
+                    &draft,
+                    effective_source_frame_id,
+                );
                 let aborted = matches!(
                     result.status,
                     CommandStatus::Failed | CommandStatus::Interrupted
                 );
+                if !aborted
+                    && let Some((ref tile_id, _, _)) = local_surface_route
+                    && let Some(ref surface) = self.surface_dispatch
+                {
+                    surface.on_local_desktop_command_succeeded(
+                        tile_id,
+                        command_grants_surface_focus(&parsed),
+                    );
+                }
                 results[index] = Some(result);
                 if aborted {
                     self.release_held_if_any();
@@ -1611,15 +1952,24 @@ impl SkydiveDispatcher {
                 end,
                 primary_step: start + draft.primary_offset,
             };
+            let (local_tile_id, tile_binding_key) = match local_surface_route {
+                Some((tid, key, _)) => (Some(tid), Some(key)),
+                None => (None, None),
+            };
+            let seg_grants_focus = command_grants_surface_focus(&parsed);
             let seg = segment.get_or_insert(BatchSegment {
-                source_frame_id: item.source_frame_id,
+                source_frame_id: effective_source_frame_id,
                 origin_epoch: item.origin_epoch,
                 batch_seq: item.batch_seq,
+                tile_binding_key,
+                local_tile_id,
+                grants_focus: false,
                 commands: Vec::new(),
                 steps: Vec::new(),
                 pointer_targets: Vec::new(),
                 spec: start_spec,
             });
+            seg.grants_focus |= seg_grants_focus;
             seg.commands.push(command);
             seg.steps.extend(draft.steps);
             seg.pointer_targets.extend(draft.pointer_guard_targets);
@@ -1644,6 +1994,22 @@ impl SkydiveDispatcher {
     fn release_held_if_any(&mut self) {
         if !self.held_modifiers.is_empty() || !self.held_buttons.is_empty() {
             let _ = self.release_held_inputs_at(self.epoch);
+        }
+    }
+
+    /// Releases held desktop modifiers/buttons and returns the first failed E1
+    /// receipt if any held input could not be confirmed released.
+    fn try_release_held_if_any(&mut self) -> Option<E1ActionReceipt> {
+        if self.held_modifiers.is_empty() && self.held_buttons.is_empty() {
+            return None;
+        }
+        let receipts = self.release_held_inputs_at(self.epoch);
+        if self.held_modifiers.is_empty() && self.held_buttons.is_empty() {
+            None
+        } else {
+            receipts
+                .into_iter()
+                .find(|r| r.status != E1ActionStatus::Succeeded)
         }
     }
 
@@ -1974,7 +2340,40 @@ impl SkydiveDispatcher {
         // then project that physical pixel into E1's authoritative `source_bounds` coordinate space
         // using `cua_contract::{CoordMapper, NormPoint}` so offset, negative-origin, cross-screen,
         // and partially off-screen windows always land on the exact physical pixel in E1!
-        let (desktop, norm) = if self.source_bounds.contains_rect(self.desktop_bounds) {
+        let (desktop, norm) = if self.local_surface_rotation != SurfaceRotation::Deg0 {
+            let (wr, hr) = self
+                .local_surface_rotation
+                .rotated_size(self.desktop_bounds.width, self.desktop_bounds.height);
+            let rot_rect = Rect {
+                x: 0,
+                y: 0,
+                width: wr.max(1),
+                height: hr.max(1),
+            };
+            let rot_mapper = CoordMapper::new(
+                rot_rect,
+                rot_rect,
+                (self.frame_width, self.frame_height),
+                self.content_rect,
+            )
+            .map_err(|err| Self::coordinate_error(command_id, &err))?;
+            let (a, b) = rot_mapper
+                .frame_pixel_to_physical(frame_x, frame_y)
+                .map_err(|err| Self::coordinate_error(command_id, &err))?;
+            let (u, v) = self.local_surface_rotation.unrotate_point(
+                a,
+                b,
+                self.desktop_bounds.width,
+                self.desktop_bounds.height,
+            );
+            let desktop = (
+                self.desktop_bounds.x.saturating_add(u),
+                self.desktop_bounds.y.saturating_add(v),
+            );
+            let norm = NormPoint::from_pixel(self.source_bounds, desktop.0, desktop.1)
+                .map_err(|err| Self::coordinate_error(command_id, &err))?;
+            (desktop, norm)
+        } else if self.source_bounds.contains_rect(self.desktop_bounds) {
             let mapper = CoordMapper::new(
                 self.source_bounds,
                 self.desktop_bounds,
@@ -2511,41 +2910,7 @@ impl SkydiveDispatcher {
     }
 
     fn drag_points(&self, parsed: &ParsedCommand, cursor: (i32, i32)) -> Vec<(i32, i32)> {
-        let mut points = Vec::new();
-        if let Some(arr) = parsed.field("points").and_then(Value::as_array) {
-            for entry in arr {
-                if let Some(point) = parse_point_with_current(entry, cursor) {
-                    points.push(point);
-                }
-            }
-        }
-        if points.is_empty() {
-            let from = parsed
-                .field("from")
-                .and_then(|v| parse_point_with_current(v, cursor))
-                .or_else(|| {
-                    if Self::has_xy(parsed) {
-                        Some(cursor)
-                    } else {
-                        None
-                    }
-                });
-            let to = parsed
-                .field("to")
-                .and_then(|v| parse_point_with_current(v, cursor))
-                .or_else(|| {
-                    if Self::has_xy(parsed) {
-                        Some(self.resolve_xy_with(parsed, cursor))
-                    } else {
-                        None
-                    }
-                });
-            if let (Some(from), Some(to)) = (from, to) {
-                points.push(from);
-                points.push(to);
-            }
-        }
-        points
+        parse_drag_points_unclamped(parsed, cursor)
             .into_iter()
             .map(|(x, y)| {
                 (
@@ -2840,6 +3205,15 @@ impl SkydiveDispatcher {
                 };
                 results[command.result_index] = Some(result);
             }
+            if let Some(ref tile_id) = seg.local_tile_id
+                && let Some(ref surface) = self.surface_dispatch
+            {
+                if halted_at.is_none() {
+                    surface.on_local_desktop_command_succeeded(tile_id, seg.grants_focus);
+                } else {
+                    surface.on_local_desktop_command_failed(tile_id, seg.grants_focus);
+                }
+            }
             return halted_at.is_some();
         }
         let actions: Vec<CoreAction> = seg.steps.iter().map(|step| step.action.clone()).collect();
@@ -2859,6 +3233,15 @@ impl SkydiveDispatcher {
                         self.batch_command_result(epoch, command, halted_at, &receipts),
                     );
                 }
+                if let Some(ref tile_id) = seg.local_tile_id
+                    && let Some(ref surface) = self.surface_dispatch
+                {
+                    if halted_at.is_none() {
+                        surface.on_local_desktop_command_succeeded(tile_id, seg.grants_focus);
+                    } else {
+                        surface.on_local_desktop_command_failed(tile_id, seg.grants_focus);
+                    }
+                }
                 halted_at.is_some()
             }
             Err(receipt) => {
@@ -2871,6 +3254,11 @@ impl SkydiveDispatcher {
                     results[command.result_index] = Some(
                         self.batch_command_result(epoch, command, halted_at, &receipts),
                     );
+                }
+                if let Some(ref tile_id) = seg.local_tile_id
+                    && let Some(ref surface) = self.surface_dispatch
+                {
+                    surface.on_local_desktop_command_failed(tile_id, seg.grants_focus);
                 }
                 true
             }

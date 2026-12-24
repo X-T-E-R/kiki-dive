@@ -2518,7 +2518,8 @@ pub async fn execute_prompt_with_telemetry(
         FrozenViewZenpiCatalog::new(Arc::clone(&view), invocation.clone())
             .with_authorization(authorization)
             .with_cancellation(cancellation.clone())
-            .with_invocation_count(Arc::clone(&invocation_count)),
+            .with_invocation_count(Arc::clone(&invocation_count))
+            .with_vision_slot(vision_slot.clone(), route.supports_vision()),
     );
     let zenpi_catalog: Arc<dyn ZenpiToolCatalog> = Arc::new(SteerAwareZenpiCatalog {
         inner: raw_zenpi_catalog,

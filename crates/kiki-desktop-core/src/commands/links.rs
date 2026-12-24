@@ -20,8 +20,9 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::{
-    CONTROL_IPC_TIMEOUT, DAEMON_PROBE_TIMEOUT, DesktopAppState, EmbeddedDaemonHandle, apply_duplex_telemetry_sample,
-    dispatch_global_hotkey, emit_assistant_snapshot, emit_daemon_lifecycle, query_daemon_status_detail,
+    CONTROL_IPC_TIMEOUT, DAEMON_PROBE_TIMEOUT, DesktopAppState, EmbeddedDaemonHandle,
+    apply_daemon_chat_telemetry_sample, dispatch_global_hotkey, emit_assistant_snapshot,
+    emit_daemon_lifecycle, query_daemon_status_detail,
 };
 use crate::{
     assistant_power::{AssistantControlState, AssistantEngineKind, AssistantPowerState, AssistantSnapshot},
@@ -163,22 +164,23 @@ async fn controls(service: Service) -> Option<BoxStream<'static, Option<ControlS
     Some(states.map(Some).chain(stream::once(async { None })).boxed())
 }
 
-async fn telemetry(service: Service) -> Option<BoxStream<'static, AudioDuplexTelemetry>> {
-    match service {
+async fn telemetry(service: Service) -> Option<BoxStream<'static, Option<AudioDuplexTelemetry>>> {
+    let samples = match service {
         Service::Embedded(server) => {
             let mut rx = server.delivery_service()?.duplex_gate().subscribe_telemetry();
             rx.mark_changed();
-            Some(
-                stream::unfold(rx, |mut rx| async move {
-                    rx.changed().await.ok()?;
-                    let sample = *rx.borrow_and_update();
-                    Some((sample, rx))
-                })
-                .boxed(),
-            )
+            stream::unfold(rx, |mut rx| async move {
+                rx.changed().await.ok()?;
+                let sample = *rx.borrow_and_update();
+                Some((sample, rx))
+            })
+            .boxed()
         }
-        Service::External(client) => from_ipc(client.subscribe_audio_telemetry().await),
-    }
+        Service::External(client) => from_ipc(client.subscribe_audio_telemetry().await)?,
+    };
+    // Emit a trailing `None` when the service disconnects so `daemon_speaking`
+    // never wedges open across daemon crashes or restarts.
+    Some(samples.map(Some).chain(stream::once(async { None })).boxed())
 }
 
 #[cfg(feature = "voice-hub")]
@@ -205,7 +207,7 @@ async fn voice_state(service: Service) -> Option<BoxStream<'static, cua_contract
 /// What the service tells about itself and about what the assistant does.
 enum Feed {
     Connected { embedded: bool },
-    Event(RuntimeEvent),
+    Event { event: RuntimeEvent, snapshot: bool },
     Lost,
 }
 
@@ -234,20 +236,38 @@ async fn feed(service: Service) -> Option<BoxStream<'static, Feed>> {
                 Some(delivery) => delivery.event_hub().clone(),
                 None => server.control().event_hub()?,
             };
-            let (rx, messages, _) = hub.subscribe_all_with_snapshots();
-            stream::iter(messages)
-                .chain(from_broadcast(rx).filter(|event| std::future::ready(FEED_TOPICS.contains(&event.topic()))))
-                .boxed()
+            let (rx, messages, watermark) = hub.subscribe_all_with_snapshots();
+            let snapshots = stream::iter(messages).map(|event| Feed::Event {
+                event,
+                snapshot: true,
+            });
+            let live = from_broadcast(rx)
+                .filter(move |event| {
+                    let keep = FEED_TOPICS.contains(&event.topic())
+                        && (event.topic() != RuntimeEventTopic::UserMessage
+                            || event.seq > watermark);
+                    std::future::ready(keep)
+                })
+                .map(|event| Feed::Event {
+                    event,
+                    snapshot: false,
+                });
+            snapshots.chain(live).boxed()
         }
         Service::External(client) => from_ipc(
             client
-                .subscribe_delivery_events(String::new(), FEED_TOPICS.to_vec())
+                .subscribe_delivery_events_with_origin(String::new(), FEED_TOPICS.to_vec())
                 .await,
-        )?,
+        )?
+        .map(|sub| Feed::Event {
+            event: sub.event,
+            snapshot: sub.is_snapshot,
+        })
+        .boxed(),
     };
     Some(
         stream::once(async move { Feed::Connected { embedded } })
-            .chain(events.map(Feed::Event))
+            .chain(events)
             .chain(stream::once(async { Feed::Lost }))
             .boxed(),
     )
@@ -261,12 +281,20 @@ async fn apply_feed(app: &DesktopApp, item: Feed) {
                 emit_daemon_lifecycle(app, app).await;
             }
         }
-        Feed::Event(RuntimeEvent {
+        Feed::Event {
+            event:
+                RuntimeEvent {
+                    session_id,
+                    payload: RuntimeEventPayload::UserMessage(window),
+                    ..
+                },
+            snapshot,
+        } => app.emit(DesktopEvent::Messages {
             session_id,
-            payload: RuntimeEventPayload::UserMessage(window),
-            ..
-        }) => app.emit(DesktopEvent::Messages { session_id, window }),
-        Feed::Event(event) => {
+            window,
+            snapshot,
+        }),
+        Feed::Event { event, .. } => {
             if matches!(event.payload, RuntimeEventPayload::SessionState { .. }) {
                 app.notice_outside_estop(Some(app)).await;
             }
@@ -318,9 +346,29 @@ impl DesktopAppState {
         let power = Arc::clone(&self.assistant_power);
         let telemetry_app = app.cloned();
         tokio::spawn(follow(source.clone(), cancel.clone(), telemetry, move |sample| {
-            let snap = power.snapshot();
-            if snap.power == AssistantPowerState::On && snap.engine == AssistantEngineKind::Chat {
-                apply_duplex_telemetry_sample(&power, telemetry_app.as_ref(), snap.session_epoch, sample, true);
+            let prev_daemon_speaking = power.daemon_speaking();
+            let next_daemon_speaking = sample.is_some_and(|s| s.speaking);
+            if prev_daemon_speaking != next_daemon_speaking {
+                if let Some(snap) = power.set_daemon_speaking(next_daemon_speaking)
+                    && let Some(app_handle) = telemetry_app.as_ref()
+                {
+                    let st = app_handle.state();
+                    emit_assistant_snapshot(app_handle, &st, &snap);
+                }
+                if let Some(app_handle) = telemetry_app.as_ref() {
+                    app_handle.emit(DesktopEvent::DaemonSpeaking(next_daemon_speaking));
+                }
+            }
+            if let Some(sample) = sample {
+                let snap = power.snapshot();
+                if snap.power == AssistantPowerState::On && snap.engine == AssistantEngineKind::Chat {
+                    apply_daemon_chat_telemetry_sample(
+                        &power,
+                        telemetry_app.as_ref(),
+                        snap.session_epoch,
+                        sample,
+                    );
+                }
             }
             std::future::ready(())
         }));
@@ -523,6 +571,228 @@ mod tests {
             std::future::ready(app.assistant_power.snapshot().control == AssistantControlState::EstopLatched)
         })
         .await;
+        app.shutdown_embedded_daemon_async().await;
+        daemon.shutdown().await;
+    }
+
+    async fn submit_cli_message(
+        endpoint: &std::path::Path,
+        session_id: &str,
+        call_key: &str,
+        text: &str,
+        continue_work: bool,
+    ) {
+        let client = LocalIpcClient::new(endpoint.to_path_buf()).with_timeout(CONTROL_IPC_TIMEOUT);
+        let bind = client
+            .request(IpcRequest::DeliveryBindSession {
+                session_id: session_id.to_owned(),
+                channel: Some("skydive".to_owned()),
+                is_root_session: true,
+                allow_host_delivery: true,
+            })
+            .await
+            .expect("ipc bind session");
+        assert!(
+            matches!(bind, IpcResponse::Accepted),
+            "expected Accepted from DeliveryBindSession, got {bind:?}"
+        );
+        let resp = client
+            .request(IpcRequest::DeliverySubmit {
+                session_id: session_id.to_owned(),
+                task_id: "t1".to_owned(),
+                input_segment_id: "seg1".to_owned(),
+                call_key: call_key.to_owned(),
+                text: text.to_owned(),
+                continue_work,
+                severity: cua_contract::DeliverySeverity::Normal,
+            })
+            .await
+            .expect("ipc submit");
+        assert!(
+            matches!(resp, IpcResponse::DeliveryAccepted { .. }),
+            "expected DeliveryAccepted, got {resp:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn external_daemon_marks_presubscribe_history_as_snapshot_and_live_and_empty_first_as_live() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (app, _) = test_app(dir.path());
+        let daemon = TestDaemon::start_at(app.ipc_endpoint.clone(), true).await;
+
+        // Seed history into the external daemon BEFORE the desktop app attaches.
+        submit_cli_message(
+            &app.ipc_endpoint,
+            "existing-session",
+            "k-old-1",
+            "冷启动前已存在的旧消息",
+            false,
+        )
+        .await;
+        eventually("old session cached in event hub", || {
+            let hub = daemon
+                .server
+                .delivery_service()
+                .expect("delivery")
+                .event_hub()
+                .clone();
+            let (_, snapshots, _) = hub.subscribe_all_with_snapshots();
+            std::future::ready(
+                snapshots
+                    .iter()
+                    .any(|ev| ev.session_id == "existing-session"),
+            )
+        })
+        .await;
+
+        let mut events = app.subscribe();
+        assert!(!app.ensure_embedded_daemon(Some(&app)).await.expect("attach"));
+
+        // 1. Pre-existing cached history arrives explicitly tagged `snapshot: true`.
+        let initial = next_event(&mut events, "initial snapshot for existing-session", |ev| {
+            match ev {
+                DesktopEvent::Messages {
+                    session_id,
+                    window,
+                    snapshot,
+                } if session_id == "existing-session" => Some((window, snapshot)),
+                _ => None,
+            }
+        })
+        .await;
+        assert!(initial.1, "pre-subscribe cached history must be marked snapshot=true");
+        assert_eq!(initial.0.items.len(), 1);
+
+        // 2. Subsequent live message on the same session arrives with `snapshot: false`.
+        submit_cli_message(
+            &app.ipc_endpoint,
+            "existing-session",
+            "k-live-2",
+            "订阅后新到达的实时消息",
+            false,
+        )
+        .await;
+        let live_same = next_event(&mut events, "live update for existing-session", |ev| {
+            match ev {
+                DesktopEvent::Messages {
+                    session_id,
+                    window,
+                    snapshot,
+                } if session_id == "existing-session" && window.items.len() >= 2 => {
+                    Some((window, snapshot))
+                }
+                _ => None,
+            }
+        })
+        .await;
+        assert!(!live_same.1, "post-subscribe message must be marked snapshot=false");
+
+        // 3. First message on a brand-new empty-history independent CLI session arrives with `snapshot: false`.
+        submit_cli_message(
+            &app.ipc_endpoint,
+            "cli-empty-session",
+            "k-cli-1",
+            "独立 CLI 新会话首条消息",
+            true,
+        )
+        .await;
+        let first_empty = next_event(&mut events, "first live message for cli-empty-session", |ev| {
+            match ev {
+                DesktopEvent::Messages {
+                    session_id,
+                    window,
+                    snapshot,
+                } if session_id == "cli-empty-session" => Some((window, snapshot)),
+                _ => None,
+            }
+        })
+        .await;
+        assert!(
+            !first_empty.1,
+            "empty-history new session's very first message must be marked snapshot=false"
+        );
+        assert_eq!(first_empty.0.items.len(), 1);
+
+        app.shutdown_embedded_daemon_async().await;
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn external_daemon_speaking_holds_skydive_phase_against_local_uplink_telemetry() {
+        use crate::assistant_power::AssistantPhase;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (app, _) = test_app(dir.path());
+        let daemon = TestDaemon::start_at(app.ipc_endpoint.clone(), true).await;
+        assert!(!app.ensure_embedded_daemon(Some(&app)).await.expect("attach"));
+        operation_arrives(&app, &daemon).await;
+
+        // Put desktop assistant into SkyDive + On mode with active mic capture.
+        let (epoch, _, _) = app.assistant_power.begin_start(AssistantEngineKind::Skydive);
+        app.assistant_power
+            .mark_started(
+                epoch,
+                AssistantActualActivity {
+                    capturing_mic: true,
+                    ..AssistantActualActivity::default()
+                },
+            )
+            .expect("skydive on");
+
+        let mut events = app.subscribe();
+        let gate = daemon
+            .server
+            .delivery_service()
+            .expect("delivery")
+            .duplex_gate()
+            .clone();
+
+        // External daemon acquires playback (silent flag — zero audio hardware).
+        gate.set_playback_active(true);
+
+        next_event(&mut events, "DaemonSpeaking(true)", |ev| {
+            matches!(ev, DesktopEvent::DaemonSpeaking(true)).then_some(())
+        })
+        .await;
+        assert_eq!(
+            app.assistant_power.snapshot().phase,
+            AssistantPhase::Speaking,
+            "SkyDive must enter Speaking when external daemon holds TTS playback"
+        );
+        assert!(app.assistant_power.daemon_speaking());
+
+        // Local SkyDive uplink gate (which has no local TTS playback) reports `speaking: false`.
+        super::super::apply_duplex_telemetry_sample(
+            &app.assistant_power,
+            Some(&app),
+            epoch,
+            AudioDuplexTelemetry {
+                capture_level: 0.42,
+                speaking: false,
+                ptt_active: false,
+            },
+            false,
+        );
+        let after_local = app.assistant_power.snapshot();
+        assert_eq!(
+            after_local.phase,
+            AssistantPhase::Speaking,
+            "local uplink gate with speaking=false must NOT clear external daemon speaking phase"
+        );
+        assert!((after_local.audio_level - 0.42).abs() < 0.02);
+
+        // External daemon finishes playback -> SkyDive exits Speaking and notifies DaemonSpeaking(false).
+        gate.set_playback_active(false);
+        next_event(&mut events, "DaemonSpeaking(false)", |ev| {
+            matches!(ev, DesktopEvent::DaemonSpeaking(false)).then_some(())
+        })
+        .await;
+        assert!(!app.assistant_power.daemon_speaking());
+        assert_eq!(
+            app.assistant_power.snapshot().phase,
+            AssistantPhase::Listening
+        );
+
         app.shutdown_embedded_daemon_async().await;
         daemon.shutdown().await;
     }

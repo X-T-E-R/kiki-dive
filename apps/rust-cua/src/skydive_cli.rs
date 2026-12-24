@@ -1229,6 +1229,18 @@ pub struct SkydiveRuntimeOptions {
     pub cancel_token: Option<CancellationToken>,
     /// Credential key reference used to resolve the Skydive secret.
     pub credential_key_env: Option<String>,
+    /// Optional composable multi-surface mosaic plan (`--surface-plan` / `--surfaces`).
+    pub surface_plan: Option<crate::surfaces::SurfacePlan>,
+    /// Saved wireless Android ADB endpoints passed through to `AndroidPhoneSource`.
+    pub wireless_phones: Vec<String>,
+    /// Mirrors `tools.permissions.skydive.android_device` so Mosaic respects explicit disable (M7).
+    pub android_device_enabled: bool,
+    /// Mirrors `tools.permissions.skydive.remote_desktop` so Mosaic respects explicit disable (M7).
+    pub remote_desktop_enabled: bool,
+    /// Shared Android adapter mounted during target wiring (reused by Mosaic `phone:*` tiles).
+    pub mounted_phone_adapter: Option<Arc<cua_targets::AndroidPhoneAdapter>>,
+    /// Shared healthy remote providers discovered during target wiring (reused by Mosaic `remote:*`).
+    pub mounted_remote_providers: Option<Vec<Arc<cua_targets::UuRemoteBusClient>>>,
     #[cfg(windows)]
     pub focus_host: Option<Arc<Win32WindowFocusHost>>,
     #[cfg(windows)]
@@ -1277,6 +1289,12 @@ impl From<SkydiveConnectOptions> for SkydiveRuntimeOptions {
             execution_mode: ExecutionMode::default(),
             cancel_token: None,
             credential_key_env: None,
+            surface_plan: None,
+            wireless_phones: Vec::new(),
+            android_device_enabled: true,
+            remote_desktop_enabled: true,
+            mounted_phone_adapter: None,
+            mounted_remote_providers: None,
             #[cfg(windows)]
             focus_host: None,
             #[cfg(windows)]
@@ -1303,6 +1321,8 @@ pub struct SkydiveConnectCliOverrides {
     pub fps: Option<u32>,
     pub bitrate: Option<u32>,
     pub gop: Option<u32>,
+    pub surface_plan: Option<PathBuf>,
+    pub surfaces: Option<String>,
 }
 
 /// Relative paths belong to the configuration directory: the working directory differs
@@ -1734,7 +1754,38 @@ pub async fn build_production_runtime_with_gate(
             None
         }
     };
+    let surface_plan = match (&overrides.surface_plan, &overrides.surfaces) {
+        (Some(_), Some(_)) => {
+            return Err(coded(
+                ExitStatusCode::Config,
+                "conflicting_surface_plan",
+                "Pass either --surface-plan <JSON> or --surfaces <SPEC>, not both.",
+            ));
+        }
+        (Some(path), None) => {
+            let plan = crate::surfaces::SurfacePlan::load_from_file(path).map_err(|err| {
+                coded(ExitStatusCode::Config, "invalid_surface_plan", err)
+            })?;
+            Some(plan)
+        }
+        (None, Some(spec)) => {
+            let plan = crate::surfaces::SurfacePlan::from_spec_str(spec).map_err(|err| {
+                coded(ExitStatusCode::Config, "invalid_surface_plan", err)
+            })?;
+            Some(plan)
+        }
+        (None, None) => None,
+    };
+    let wireless_phones = crate::capability_report::saved_wireless_phones(&app.targets);
     let desktop_input_enabled = engine_permission(&app.tools, "skydive", "desktop_input");
+    let android_device_enabled = engine_permission(&app.tools, "skydive", "android_device");
+    let remote_desktop_enabled = engine_permission(&app.tools, "skydive", "remote_desktop");
+    let mosaic_includes_desktop = surface_plan
+        .as_ref()
+        .map_or(true, crate::surfaces::SurfacePlan::includes_local_desktop);
+    let enable_builtin_display_tools = desktop_input_enabled && mosaic_includes_desktop;
+    let enable_builtin_focus_tools =
+        engine_permission(&app.tools, "skydive", "window_list") && mosaic_includes_desktop;
     let cursor_speed = match skydive.cursor_speed {
         SkydiveCursorSpeed::Balanced => "balanced",
         SkydiveCursorSpeed::Careful => "careful",
@@ -1763,8 +1814,8 @@ pub async fn build_production_runtime_with_gate(
         tool_authorization: Some(SharedToolAuthorization::new(NegotiatedToolSet::default())),
         max_patch_budget,
         desktop_input_enabled,
-        enable_builtin_display_tools: desktop_input_enabled,
-        enable_builtin_focus_tools: engine_permission(&app.tools, "skydive", "window_list"),
+        enable_builtin_display_tools,
+        enable_builtin_focus_tools,
         tool_catalog: Some(catalog),
         tool_delivery_port: Some(delivery_port),
         tool_delivery_config,
@@ -1795,6 +1846,12 @@ pub async fn build_production_runtime_with_gate(
         execution_mode: app.control.execution_mode,
         cancel_token: None,
         credential_key_env: Some(credential_key_env),
+        surface_plan,
+        wireless_phones,
+        android_device_enabled,
+        remote_desktop_enabled,
+        mounted_phone_adapter: mounted.android_adapter,
+        mounted_remote_providers: remote_desktop_enabled.then_some(mounted.remote_providers),
         #[cfg(windows)]
         focus_host: prebound_focus_host,
         #[cfg(windows)]
@@ -2213,8 +2270,21 @@ pub(crate) async fn run_connect_with_runtime_with_e1_ready(
     };
     check_cancelled()?;
 
+    let surface_plan = runtime.surface_plan.take();
+    // Decouple video uplink from local desktop E1 capture/probing (§1.3):
+    // When a SurfacePlan has no `display:*` tiles (e.g. phone-only or camera-only),
+    // skip all local E1 probing, input binding, and E1 emergency-stop calls.
+    // Separate read-only desktop observation from desktop input control so a mosaic
+    // with `display:*` still captures read-only video even when `desktop_input = false`,
+    // while non-desktop plans skip E1 display probing and input completely (M5/M7).
+    let needs_local_desktop_capture = match &surface_plan {
+        Some(plan) => plan.includes_local_desktop(),
+        None => runtime.desktop_input_enabled,
+    };
+    let needs_local_desktop_input = needs_local_desktop_capture && runtime.desktop_input_enabled;
+
     let (discovered_monitors, active_monitor_id, bounds, max_frame_width, max_frame_height) =
-        if runtime.desktop_input_enabled {
+        if needs_local_desktop_capture {
             if let Some(e1_ready) = &e1_ready {
                 e1_ready().await?;
             }
@@ -2247,7 +2317,8 @@ pub(crate) async fn run_connect_with_runtime_with_e1_ready(
                 probe_frame.frame_height,
             )
         } else {
-            // `desktop_input = false`: perform zero E1 observations and skip display probing.
+            // Either `desktop_input = false` or a non-desktop SurfacePlan:
+            // perform zero E1 observations and skip display probing.
             (
                 Vec::new(),
                 String::new(),
@@ -2357,7 +2428,7 @@ pub(crate) async fn run_connect_with_runtime_with_e1_ready(
     let overlay_runtime =
         OverlayRuntime::with_confirm_hub(Arc::clone(&overlay), Arc::clone(&confirm_hub))?;
     let (e1_sink_box, e1_handle): (Box<dyn E1ControlSink>, Option<E1IpcControlHandle>) =
-        if runtime.desktop_input_enabled {
+        if needs_local_desktop_input {
             let sink = E1IpcControlSink::connect(&options.ipc_endpoint)?;
             let handle = sink.handle();
             (Box::new(sink), Some(handle))
@@ -2443,11 +2514,20 @@ pub(crate) async fn run_connect_with_runtime_with_e1_ready(
 
     // Construct the shared frame source + display controller BEFORE handshake so
     // `ToolRouter` derives wire `session.tools` 1:1 from live bound executors (`B3-S1`).
+    // In mosaic mode, keep `HybridSkydiveFrameSource` single-screen (`PrimaryOnly`)
+    // so `LocalDesktopSource` never double-composites a bottom thumbnail strip (§2.1).
+    let effective_display_policy = if surface_plan.is_some() {
+        let mut single = runtime.display_policy.clone();
+        single.strategy = DisplayStrategy::PrimaryOnly;
+        single
+    } else {
+        runtime.display_policy.clone()
+    };
     let hybrid_source = HybridSkydiveFrameSource::with_display_policy(
         E1Client::new(options.ipc_endpoint.clone()),
-        runtime.display_policy.clone(),
-        discovered_monitors,
-        active_monitor_id,
+        effective_display_policy.clone(),
+        discovered_monitors.clone(),
+        active_monitor_id.clone(),
         bounds,
         video.frame_interval(),
     )
@@ -2457,6 +2537,60 @@ pub(crate) async fn run_connect_with_runtime_with_e1_ready(
     let hybrid_source = hybrid_source.with_win32_focus(Arc::clone(&focus_host));
     let hybrid_source = Arc::new(hybrid_source);
 
+    let stop_signal = CancellationToken::new();
+    let surface_router: Option<Arc<crate::surfaces::SurfaceRouter>> = if let Some(ref plan) =
+        surface_plan
+    {
+        let local_desktop = needs_local_desktop_capture.then(|| {
+            crate::surfaces::LocalDesktopAssembly {
+                ipc_endpoint: options.ipc_endpoint.clone(),
+                display_policy: effective_display_policy.clone(),
+                monitors: discovered_monitors.clone(),
+                active_monitor_id: active_monitor_id.clone(),
+                frame_interval: video.frame_interval(),
+                max_patch_budget: runtime.max_patch_budget,
+                include_cursor: runtime.include_cursor,
+                input_enabled: needs_local_desktop_input,
+                #[cfg(windows)]
+                focus_host: Some(Arc::clone(&focus_host)),
+            }
+        });
+        let local_stop: Option<Arc<dyn EmergencyStopPort>> = needs_local_desktop_input.then(|| {
+            Arc::new(E1EmergencyStopPort {
+                client: E1Client::new(options.ipc_endpoint.clone()),
+            }) as Arc<dyn EmergencyStopPort>
+        });
+        let assembly_ctx = crate::surfaces::SurfaceAssemblyContext {
+            local_desktop,
+            local_emergency_stop: local_stop,
+            android_enabled: runtime.android_device_enabled,
+            phone_adapter: runtime.mounted_phone_adapter.clone(),
+            wireless_phones: runtime.wireless_phones.clone(),
+            remote_enabled: runtime.remote_desktop_enabled,
+            remote_providers: runtime.mounted_remote_providers.clone(),
+        };
+        let router = crate::surfaces::assemble_surface_router(
+            plan,
+            (video.width, video.height),
+            assembly_ctx,
+            stop_signal.child_token(),
+        )
+        .await
+        .map_err(|err| coded(ExitStatusCode::Config, "surface_router_init_failed", err))?;
+        dispatcher = dispatcher.with_surface_dispatch(
+            Arc::clone(&router) as Arc<dyn cua_brain::skydive::SurfaceDispatch>,
+        );
+        Some(router)
+    } else {
+        None
+    };
+
+    let tool_profile = if surface_router.is_some() {
+        cua_brain::catalog::SkydiveToolProfile::SurfaceMosaic
+    } else {
+        cua_brain::catalog::SkydiveToolProfile::DesktopDefault
+    };
+
     let mut tool_router = ToolRouter::new();
     let mut catalog = match runtime.tool_catalog.take() {
         Some(catalog) => catalog,
@@ -2464,7 +2598,7 @@ pub(crate) async fn run_connect_with_runtime_with_e1_ready(
             coded(ExitStatusCode::Config, "invalid_tool_catalog", err.to_string())
         })?,
     };
-    if runtime.enable_builtin_display_tools {
+    if runtime.enable_builtin_display_tools && surface_router.is_none() {
         let display_ctrl: Arc<dyn cua_brain::skydive::DisplayController> =
             Arc::clone(&hybrid_source) as Arc<dyn cua_brain::skydive::DisplayController>;
         register_display_tools(&mut catalog, display_ctrl).map_err(|err| {
@@ -2472,7 +2606,7 @@ pub(crate) async fn run_connect_with_runtime_with_e1_ready(
         })?;
     }
     #[cfg(windows)]
-    if runtime.enable_builtin_focus_tools {
+    if runtime.enable_builtin_focus_tools && surface_router.is_none() {
         let focus_ctrl: Arc<dyn cua_brain::skydive::FocusController> =
             Arc::clone(&focus_host) as Arc<dyn cua_brain::skydive::FocusController>;
         register_focus_tools(&mut catalog, focus_ctrl).map_err(|err| {
@@ -2490,7 +2624,6 @@ pub(crate) async fn run_connect_with_runtime_with_e1_ready(
         user_grants: granted_capabilities.clone(),
         is_root_session: true,
     }));
-    let stop_signal = CancellationToken::new();
     let mut invocation = HostInvocationConfig::new(
         runtime.tool_session_id.clone(),
         runtime.tool_task_id.clone(),
@@ -2503,10 +2636,11 @@ pub(crate) async fn run_connect_with_runtime_with_e1_ready(
         invocation = invocation.with_delivery_port(port);
     }
     let skydive_executor = Arc::new(
-        FrozenViewSkydiveExecutor::new(
+        FrozenViewSkydiveExecutor::new_with_profile(
             view,
             runtime.tool_authorization.clone(),
             invocation,
+            tool_profile,
         )
         .with_cancellation(stop_signal.child_token()),
     );
@@ -2515,6 +2649,15 @@ pub(crate) async fn run_connect_with_runtime_with_e1_ready(
         .iter()
         .map(|(name, reason)| format!("{name} ({reason})"))
         .collect();
+    if let Some(ref router) = surface_router {
+        let surface_exec = Arc::new(cua_brain::skydive::SurfaceToolExecutor::new(
+            Arc::clone(router) as Arc<dyn cua_brain::skydive::SurfaceToolController>,
+            router.has_controllable_tile(),
+        ));
+        tool_router
+            .register_executor(surface_exec as Arc<dyn SkydiveToolExecutor>)
+            .map_err(|err| coded(ExitStatusCode::Config, "invalid_tool_router", err))?;
+    }
     tool_router
         .register_executor(Arc::clone(&skydive_executor) as Arc<dyn SkydiveToolExecutor>)
         .map_err(|err| coded(ExitStatusCode::Config, "invalid_tool_router", err))?;
@@ -2523,10 +2666,12 @@ pub(crate) async fn run_connect_with_runtime_with_e1_ready(
             .register_executor(extra)
             .map_err(|err| coded(ExitStatusCode::Config, "invalid_tool_router", err))?;
     }
-    let router_trimmed =
-        tool_router.apply_wire_budget(cua_brain::skydive::MAX_SKYDIVE_SESSION_TOOLS);
+    let router_trimmed = tool_router.apply_wire_budget_with_profile(
+        cua_brain::skydive::MAX_SKYDIVE_SESSION_TOOLS,
+        tool_profile,
+    );
     let wire_tools = tool_router.wire_tools();
-    let wire_tool_names = tool_router.tool_names();
+    let wire_tool_names = tool_router.tool_names_for_profile(tool_profile);
     for name in router_trimmed {
         trimmed_summary.push(format!(
             "{name} (exceeded Skydive session.tools wire limit ({}))",
@@ -2559,8 +2704,19 @@ pub(crate) async fn run_connect_with_runtime_with_e1_ready(
         .with_canvases(runtime.canvases)
         .with_ink(runtime.ink);
     request.frame_telemetry = runtime.frame_telemetry;
-    if !runtime.instructions.trim().is_empty() {
-        request = request.with_context(runtime.instructions.clone());
+    let merged_context = match &surface_router {
+        Some(router) => {
+            let topo = router.build_context_summary();
+            if runtime.instructions.trim().is_empty() {
+                topo
+            } else {
+                format!("{}\n\n{topo}", runtime.instructions.trim())
+            }
+        }
+        None => runtime.instructions.clone(),
+    };
+    if !merged_context.trim().is_empty() {
+        request = request.with_context(merged_context);
     }
     if let Some(prompt) = &options.prompt {
         request = request.with_message(prompt.clone());
@@ -2632,10 +2788,20 @@ pub(crate) async fn run_connect_with_runtime_with_e1_ready(
     };
 
     let (http, transport_arc, dispatcher) = client.into_session_parts();
-    let frame_source: Arc<dyn FrameSource> = hybrid_source;
-    let emergency_stop: Arc<dyn EmergencyStopPort> = Arc::new(E1EmergencyStopPort {
-        client: E1Client::new(options.ipc_endpoint.clone()),
-    });
+    let (frame_source, emergency_stop): (Arc<dyn FrameSource>, Arc<dyn EmergencyStopPort>) =
+        if let Some(ref router) = surface_router {
+            (
+                Arc::clone(router) as Arc<dyn FrameSource>,
+                Arc::clone(router) as Arc<dyn EmergencyStopPort>,
+            )
+        } else {
+            (
+                hybrid_source as Arc<dyn FrameSource>,
+                Arc::new(E1EmergencyStopPort {
+                    client: E1Client::new(options.ipc_endpoint.clone()),
+                }) as Arc<dyn EmergencyStopPort>,
+            )
+        };
     let stop_trigger = stop_signal.clone();
     let listener_overlay = Arc::clone(&overlay);
     let stop_listener = tokio::spawn(async move {
@@ -2714,7 +2880,12 @@ pub(crate) async fn run_connect_with_runtime_with_e1_ready(
         tool_executor,
         max_tool_result_bytes: runtime.max_tool_result_bytes,
         max_patch_budget: runtime.max_patch_budget,
-        desktop_capture_enabled: runtime.desktop_input_enabled,
+        desktop_capture_enabled: needs_local_desktop_capture,
+        has_video_source: if surface_router.is_some() {
+            Some(true)
+        } else {
+            None
+        },
         user_text_rx: runtime.user_text_rx.clone(),
         ..DecoupledSessionConfig::default()
     };
@@ -2730,6 +2901,10 @@ pub(crate) async fn run_connect_with_runtime_with_e1_ready(
         session_config,
     )
     .await;
+
+    if let Some(ref router) = surface_router {
+        router.shutdown().await;
+    }
 
     let audio_frames_sent = if let Some(handle) = audio_handle {
         let frames = handle.audio_frames_sent();

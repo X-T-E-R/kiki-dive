@@ -472,10 +472,18 @@ impl ToolRouter {
 
     #[must_use]
     pub fn tool_names(&self) -> Vec<String> {
+        self.tool_names_for_profile(crate::tool_catalog::SkydiveToolProfile::DesktopDefault)
+    }
+
+    #[must_use]
+    pub fn tool_names_for_profile(
+        &self,
+        profile: crate::tool_catalog::SkydiveToolProfile,
+    ) -> Vec<String> {
         let mut names: Vec<String> = self.wire_tools.keys().cloned().collect();
         names.sort_by(|a, b| {
-            crate::tool_catalog::skydive_tool_priority(a)
-                .cmp(&crate::tool_catalog::skydive_tool_priority(b))
+            crate::tool_catalog::skydive_tool_priority_for_profile(a, profile)
+                .cmp(&crate::tool_catalog::skydive_tool_priority_for_profile(b, profile))
         });
         names
     }
@@ -485,7 +493,20 @@ impl ToolRouter {
     /// entries from both `wire_tools` and `handlers` to preserve 1:1 backing.
     /// Returns the trimmed tool names in priority order.
     pub fn apply_wire_budget(&mut self, max_tools: usize) -> Vec<String> {
-        let ordered = self.tool_names();
+        self.apply_wire_budget_with_profile(
+            max_tools,
+            crate::tool_catalog::SkydiveToolProfile::DesktopDefault,
+        )
+    }
+
+    /// Scene-aware variant of [`Self::apply_wire_budget`] using the same
+    /// [`crate::tool_catalog::SkydiveToolProfile`] as initial catalog projection.
+    pub fn apply_wire_budget_with_profile(
+        &mut self,
+        max_tools: usize,
+        profile: crate::tool_catalog::SkydiveToolProfile,
+    ) -> Vec<String> {
+        let ordered = self.tool_names_for_profile(profile);
         if ordered.len() <= max_tools {
             return Vec::new();
         }

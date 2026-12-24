@@ -2,6 +2,9 @@
 //! from what the plugin describes.
 
 mod key_hints;
+pub mod user_message_bubble;
+
+pub use user_message_bubble::user_message_bubble;
 
 use cua_contract::{FeedbackAnchor, PluginPlacement};
 use kiki_desktop_core::plugins;

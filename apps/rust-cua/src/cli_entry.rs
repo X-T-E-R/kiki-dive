@@ -372,6 +372,12 @@ pub enum SkydiveAction {
         /// H.264 GOP intra-frame period in frames (defaults to config).
         #[arg(long)]
         gop: Option<u32>,
+        /// Optional JSON file describing a composable multi-surface mosaic plan.
+        #[arg(long, value_name = "JSON")]
+        surface_plan: Option<PathBuf>,
+        /// Optional inline surface list shorthand (e.g. `display:primary,phone:auto,camera:test:desk`).
+        #[arg(long, value_name = "SPEC")]
+        surfaces: Option<String>,
     },
     /// Replay a recorded redacted Skydive JSONL trace offline (zero network/API calls).
     Replay {
@@ -1283,6 +1289,8 @@ async fn run_skydive(cli: &Cli, action: SkydiveAction) -> Result<(), Error> {
             fps,
             bitrate,
             gop,
+            surface_plan,
+            surfaces,
         } => {
             let (_, app) = management_app_config(cli)?;
             let runtime = skydive_cli::build_production_runtime(
@@ -1303,14 +1311,22 @@ async fn run_skydive(cli: &Cli, action: SkydiveAction) -> Result<(), Error> {
                     fps,
                     bitrate,
                     gop,
+                    surface_plan,
+                    surfaces,
                 },
             )
             .await?;
-            // E1 is consumed by the display probe, frame source and control sink.
-            let e1_ready = e1_ready_hook(cli, runtime.connect.headless);
+            // Only prepare local E1 when the session actually uses the local desktop.
+            let needs_e1 = runtime
+                .surface_plan
+                .as_ref()
+                .map_or(runtime.desktop_input_enabled, |plan| {
+                    plan.includes_local_desktop() && runtime.desktop_input_enabled
+                });
+            let e1_ready = needs_e1.then(|| e1_ready_hook(cli, runtime.connect.headless));
             let summary = skydive_cli::run_connect_with_runtime_with_e1_ready(
                 runtime,
-                Some(e1_ready),
+                e1_ready,
             )
             .await?;
             match serde_json::to_value(&summary) {

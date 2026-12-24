@@ -11,8 +11,9 @@ pub use crate::tool_catalog::{
     AcceptedDelivery, DeliveryPort, DiveTool, DiveToolCatalog, FrozenToolView, InvocationScope,
     MAX_TOOL_CALL_ID_BYTES, MAX_TOOL_DESCRIPTION_BYTES, MAX_TOOL_NAME_BYTES, MAX_TOOL_SCHEMA_BYTES,
     SendArtifactArgs, SendArtifactTool, SendUserMessageArgs, SendUserMessageTool,
-    SkydiveToolProjection, TOOL_SEND_ARTIFACT, TOOL_SEND_USER_MESSAGE, ToolCapability, ToolChannel,
-    ToolConcurrency, ToolEntry, ToolError, ViewFilter, builtin_send_artifact_entry,
+    SkydiveToolProfile, SkydiveToolProjection, TOOL_SEND_ARTIFACT, TOOL_SEND_USER_MESSAGE,
+    TOOL_SURFACE_INPUT, TOOL_SURFACE_MANAGE, ToolCapability, ToolChannel, ToolConcurrency,
+    ToolEntry, ToolError, ViewFilter, builtin_send_artifact_entry,
     builtin_send_user_message_entry,
 };
 

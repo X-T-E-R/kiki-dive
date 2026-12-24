@@ -26,6 +26,20 @@ pub const MAX_SKYDIVE_SESSION_TOOLS: usize = 8;
 
 pub const TOOL_SEND_USER_MESSAGE: &str = "send_user_message";
 pub const TOOL_SEND_ARTIFACT: &str = "send_artifact";
+pub const TOOL_SURFACE_MANAGE: &str = "surface_manage";
+pub const TOOL_SURFACE_INPUT: &str = "surface_input";
+
+/// Scene-aware slot priority profile for Skydive's 8-tool wire budget (§6).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkydiveToolProfile {
+    /// Standard single/multi-display desktop profile (preserves original priority order).
+    #[default]
+    DesktopDefault,
+    /// Multi-surface mosaic profile: keeps `surface_manage`, `surface_input`,
+    /// and host delivery tools inside the 8-slot wire budget ahead of per-device tools.
+    SurfaceMosaic,
+}
 
 /// Deterministic wire-slot priority order for Skydive `session.tools` projection.
 ///
@@ -33,6 +47,81 @@ pub const TOOL_SEND_ARTIFACT: &str = "send_artifact";
 /// tools are enabled simultaneously.
 #[must_use]
 pub fn skydive_tool_priority(name: &str) -> (u8, usize, &str) {
+    skydive_tool_priority_for_profile(name, SkydiveToolProfile::DesktopDefault)
+}
+
+/// Scene-aware deterministic wire-slot priority order.
+#[must_use]
+/// Tools that manipulate unbound phone/remote devices directly outside a
+/// [`SkydiveToolProfile::SurfaceMosaic`] scene binding. Excluded from
+/// `SurfaceMosaic` projection so unbound tools cannot fill spare wire slots
+/// and bypass per-tile `mode=observe` or domain ordering (M7).
+pub fn is_unbound_mosaic_device_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "phone_devices"
+            | "phone_screenshot"
+            | "phone_tap"
+            | "phone_swipe"
+            | "phone_text"
+            | "phone_keyevent"
+            | "remote_targets"
+            | "remote_observe"
+            | "remote_action"
+            | "remote_inspect"
+            | "remote_takeover"
+    )
+}
+
+pub fn skydive_tool_priority_for_profile(
+    name: &str,
+    profile: SkydiveToolProfile,
+) -> (u8, usize, &str) {
+    if profile == SkydiveToolProfile::SurfaceMosaic {
+        const M1: &[&str] = &[
+            TOOL_SURFACE_MANAGE,
+            TOOL_SURFACE_INPUT,
+            TOOL_SEND_USER_MESSAGE,
+            TOOL_SEND_ARTIFACT,
+        ];
+        const M2: &[&str] = &["ego_run", "ego_status"];
+        const M3: &[&str] = &["list_displays", "switch_display"];
+        const M4: &[&str] = &[
+            "window_query",
+            "focus_app",
+            "bind_target_window",
+            "remote_targets",
+            "remote_observe",
+            "remote_action",
+            "remote_inspect",
+            "remote_takeover",
+        ];
+        const M5: &[&str] = &[
+            "phone_devices",
+            "phone_screenshot",
+            "phone_tap",
+            "phone_swipe",
+            "phone_text",
+            "phone_keyevent",
+        ];
+        if let Some(pos) = M1.iter().position(|t| *t == name) {
+            return (1, pos, name);
+        }
+        if let Some(pos) = M2.iter().position(|t| *t == name) {
+            return (2, pos, name);
+        }
+        if let Some(pos) = M3.iter().position(|t| *t == name) {
+            return (3, pos, name);
+        }
+        if let Some(pos) = M4.iter().position(|t| *t == name) {
+            return (4, pos, name);
+        }
+        if let Some(pos) = M5.iter().position(|t| *t == name) {
+            return (5, pos, name);
+        }
+        return (6, 0, name);
+    }
+
     const P1: &[&str] = &[TOOL_SEND_USER_MESSAGE, TOOL_SEND_ARTIFACT];
     const P2: &[&str] = &[
         "list_displays",
@@ -610,9 +699,27 @@ impl FrozenToolView {
     ///   in deterministic [`skydive_tool_priority`] order, recording overflow tools
     ///   in `hidden`.
     pub fn project_for_skydive(&self, allow_nested: bool) -> SkydiveToolProjection {
+        self.project_for_skydive_with_profile(allow_nested, SkydiveToolProfile::DesktopDefault)
+    }
+
+    /// Scene-aware Skydive projection honoring [`SkydiveToolProfile`] so mosaic
+    /// sessions keep `surface_manage` + `surface_input` + delivery tools inside
+    /// the 8-slot wire cap ahead of legacy per-device desktop/phone tools (§6).
+    pub fn project_for_skydive_with_profile(
+        &self,
+        allow_nested: bool,
+        profile: SkydiveToolProfile,
+    ) -> SkydiveToolProjection {
         let mut candidates: Vec<(String, Value)> = Vec::new();
         let mut hidden = Vec::new();
         for (name, entry) in &self.entries {
+            if profile == SkydiveToolProfile::SurfaceMosaic && is_unbound_mosaic_device_tool(name) {
+                hidden.push((
+                    name.clone(),
+                    "superseded by surface_manage/surface_input in SurfaceMosaic mode".into(),
+                ));
+                continue;
+            }
             let decl = entry.tool.declaration();
             let Some(description) = decl.get("description").and_then(Value::as_str) else {
                 hidden.push((name.clone(), "missing description".into()));
@@ -639,7 +746,10 @@ impl FrozenToolView {
                 }
             }
         }
-        candidates.sort_by(|(a, _), (b, _)| skydive_tool_priority(a).cmp(&skydive_tool_priority(b)));
+        candidates.sort_by(|(a, _), (b, _)| {
+            skydive_tool_priority_for_profile(a, profile)
+                .cmp(&skydive_tool_priority_for_profile(b, profile))
+        });
         let mut tools = Vec::with_capacity(candidates.len().min(MAX_SKYDIVE_SESSION_TOOLS));
         for (idx, (name, tool)) in candidates.into_iter().enumerate() {
             if idx < MAX_SKYDIVE_SESSION_TOOLS {
@@ -1588,5 +1698,94 @@ mod tests {
                 "remote_targets",
             ]
         );
+    }
+
+    #[test]
+    fn skydive_surface_mosaic_profile_prioritizes_surface_tools_in_eight_slot_budget() {
+        let mut catalog = DiveToolCatalog::with_builtin_delivery().unwrap();
+        let all_extra = [
+            "list_displays",
+            "switch_display",
+            "window_query",
+            "focus_app",
+            "bind_target_window",
+            "ego_run",
+            "ego_status",
+            "remote_targets",
+            "remote_observe",
+            "remote_action",
+            "phone_devices",
+            "phone_screenshot",
+            "phone_tap",
+            "surface_manage",
+            "surface_input",
+        ];
+        for name in all_extra {
+            catalog
+                .register(ToolEntry {
+                    tool: Arc::new(CustomEnumPropTool {
+                        decl: json!({
+                            "name": name,
+                            "description": format!("Synthetic tool {name}."),
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "arg": { "type": "string", "description": "Property doc." }
+                                }
+                            }
+                        }),
+                    }),
+                    required_capabilities: BTreeSet::new(),
+                    supported_channels: BTreeSet::from([ToolChannel::Skydive]),
+                    root_session_only: false,
+                    concurrency: ToolConcurrency::ParallelReadOnly,
+                })
+                .unwrap();
+        }
+
+        let full_view = catalog.freeze_view(&ViewFilter {
+            channel: ToolChannel::Skydive,
+            device_capabilities: BTreeSet::from([ToolCapability::HostDelivery]),
+            user_grants: BTreeSet::from([ToolCapability::HostDelivery]),
+            is_root_session: true,
+        });
+        let mosaic =
+            full_view.project_for_skydive_with_profile(false, SkydiveToolProfile::SurfaceMosaic);
+        assert!(mosaic.tools.len() <= MAX_SKYDIVE_SESSION_TOOLS);
+        let mosaic_names: Vec<&str> = mosaic
+            .tools
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(
+            &mosaic_names[..4],
+            &[
+                "surface_manage",
+                "surface_input",
+                "send_user_message",
+                "send_artifact",
+            ]
+        );
+        // M7: Unbound phone_* / remote_* tools must NEVER sneak into spare mosaic wire slots.
+        for forbidden in [
+            "phone_devices",
+            "phone_screenshot",
+            "phone_tap",
+            "remote_targets",
+            "remote_observe",
+            "remote_action",
+        ] {
+            assert!(
+                !mosaic_names.contains(&forbidden),
+                "unbound tool {forbidden} must be excluded from SurfaceMosaic projection: {mosaic_names:?}"
+            );
+            assert!(
+                mosaic
+                    .hidden
+                    .iter()
+                    .any(|(n, reason)| n == forbidden && reason.contains("SurfaceMosaic")),
+                "expected {forbidden} to be recorded in hidden list"
+            );
+        }
     }
 }
