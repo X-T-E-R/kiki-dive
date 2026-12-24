@@ -17,7 +17,7 @@
 
 <p>
   <a href="https://x-t-e-r.github.io/kiki-dive/docs/"><img alt="Docs" src="https://img.shields.io/badge/Docs-Interactive_Site-111214?style=flat-square"></a>
-  <a href="https://github.com/X-T-E-R/kiki-dive/releases"><img alt="Desktop 0.6.0" src="https://img.shields.io/badge/Desktop-0.6.0-D94626?style=flat-square"></a>
+  <a href="https://github.com/X-T-E-R/kiki-dive/releases"><img alt="Desktop · Windows x64" src="https://img.shields.io/badge/Desktop-Windows_x64-D94626?style=flat-square"></a>
   <a href="../../LICENSE"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-111214?style=flat-square"></a>
 </p>
 
@@ -42,7 +42,7 @@
 > Explore o **[site interativo](https://x-t-e-r.github.io/kiki-dive/)** e a **[documentação completa](https://x-t-e-r.github.io/kiki-dive/docs/)**.
 
 ```powershell
-# Empacotar o app desktop Windows x64 (snapshot de código pré-lançamento 0.6.0)
+# Empacotar o app desktop Windows x64 (código-fonte de pré-lançamento)
 .\scripts\package-desktop.ps1
 
 # Compilar a CLI independente e o servidor MCP stdio (Rust >= 1.97 / cargo)
@@ -59,6 +59,6 @@ cargo build --locked --no-default-features --release -p rust-cua --bin kikidive
 
 ## Plataformas, licença e créditos
 
-- **Plataformas (0.6.0)**: Windows x64 principal (UI desktop em chinês; runtime local de voz `voice-transcribe` / `sherpa-onnx` / `piper` incluso com modelos sob demanda). macOS Apple Silicon em prévia `.app` (sem HUD na tela). Linux suportado no núcleo/CLI (X11/Wayland).
+- **Plataformas**: Windows x64 principal (UI desktop em chinês; runtime local de voz `voice-transcribe` / `sherpa-onnx` / `piper` incluso com modelos sob demanda). macOS Apple Silicon em prévia `.app` (sem HUD na tela). Linux suportado no núcleo/CLI (X11/Wayland).
 - **Licença**: Núcleo `MIT OR Apache-2.0`; `crates/zenpi-embedded` `MITNC-1.0`; `vendor/nsh` `Apache-2.0` ([NOTICE](../../NOTICE)).
 - **Créditos**: Construído sobre [lymvista/DeskDive](https://github.com/lymvista/DeskDive) e [longbridge/nsh](https://github.com/longbridge/nsh).

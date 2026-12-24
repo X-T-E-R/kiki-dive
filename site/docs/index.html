@@ -105,7 +105,7 @@
 
     <main class="docs-content">
       <div class="docs-hero">
-        <div class="eyebrow-pill"><span class="eyebrow-dot"></span><span>Kiki Dive 0.6.0 · Technical Documentation</span></div>
+        <div class="eyebrow-pill"><span class="eyebrow-dot"></span><span>Kiki Dive · Technical Documentation</span></div>
         <h1>Control Anything With a Screen.</h1>
         <p>Everything you need to run Kiki Dive on Windows, attach any vision model or SkyDive realtime route, orchestrate six screen surfaces, and wire <code>kikidive mcp</code> into Claude Code, Cursor, or your own agent.</p>
       </div>
@@ -127,7 +127,7 @@
       <section id="quick-start" class="docs-section">
         <span class="docs-chapter-num">CHAPTER 02</span>
         <h2>Quick Start</h2>
-        <p>Desktop <code>0.6.0</code> is currently a pre-release source snapshot; the Windows x64 ZIP publishes on the release tag. Build from source with the Rust <code>&gt;= 1.97</code> toolchain (on Windows: Visual Studio C++ Build Tools, CMake, and libclang).</p>
+        <p>The desktop app is available as a pre-release source snapshot. The Windows x64 ZIP ships with tagged releases. Build from source with the Rust <code>&gt;= 1.97</code> toolchain (on Windows: Visual Studio C++ Build Tools, CMake, and libclang).</p>
 
         <h3>1. Package &amp; launch Windows x64 Desktop</h3>
         <div class="docs-code-block">
@@ -135,7 +135,7 @@
             <span>PowerShell · Windows x64 Desktop Bundle</span>
             <button type="button" class="copy-btn">Copy</button>
           </div>
-          <pre><code># Build and package dist\kiki-dive-0.6.0-windows-x64.zip (~43 MB, includes speech runtime)
+          <pre><code># Build and package dist\kiki-dive-*-windows-x64.zip (~43 MB, includes speech runtime)
 .\scripts\package-desktop.ps1
 
 # Extract the entire ZIP (keep companion DLLs and bin/ beside kiki-dive.exe) and run:
@@ -287,7 +287,7 @@ cargo build --locked --no-default-features --release -p rust-cua --bin kikidive
         <h2>Models, SkyDive &amp; Voice</h2>
         <p>Kiki Dive cleanly decouples BYOK chat models, optional SkyDive realtime streaming, and local speech processing:</p>
         <ul>
-          <li><strong>BYOK General Chat (<code>通用对话</code>):</strong> Connect OpenAI, Anthropic, Gemini, Ollama, DeepSeek, or any custom OpenAI-compatible HTTP endpoint. Pick a model supporting both <strong>image input</strong> and <strong>tool calling</strong> (note: the <code>0.6.0</code> router treats <code>deepseek-v4-pro</code> as text-only).</li>
+          <li><strong>BYOK General Chat (<code>通用对话</code>):</strong> Connect OpenAI, Anthropic, Gemini, Ollama, DeepSeek, or any custom OpenAI-compatible HTTP endpoint. Pick a model supporting both <strong>image input</strong> and <strong>tool calling</strong> (note: the model router treats <code>deepseek-v4-pro</code> as text-only).</li>
           <li><strong>Explicit model IDs:</strong> Generic and local kinds (<code>openai</code>, <code>openai-compatible</code>, <code>anthropic</code>, <code>gemini-http</code>, <code>ollama</code>) require an explicit <code>model = "..."</code> field so Kiki Dive never silently falls back to stale hardcoded IDs.</li>
           <li><strong>SkyDive Realtime Route (Optional):</strong> Independent WebRTC video/audio route configured separately from General Chat. <strong>A BYOK chat API key does not grant OpenAI Skydive access</strong>; realtime streaming requires its own gateway authorization.</li>
           <li><strong>Local Speech Runtime:</strong> The Windows x64 desktop ZIP ships with <code>bin/voice-transcribe.exe</code> and <code>sherpa-onnx</code> / <code>piper</code> companion libraries; download ASR/TTS model weights on demand. Local speech keeps audio synthesis/transcription local while cloud chat endpoints continue receiving task screenshots and prompts.</li>
@@ -406,7 +406,7 @@ hud_scale = 1.0</code></pre>
 
         <p><strong>Zero means unlimited:</strong> Throughout Kiki Dive's config and CLI, passing <code>0</code> cleanly disables artificial caps where supported — for example, <code>kikidive observe --max-width 0</code> disables PNG downscaling, and <code>max_tool_result_bytes = 0</code> uses the full channel capacity.</p>
 
-        <h3>Platform Support Matrix (<code>0.6.0</code>)</h3>
+        <h3>Platform Support Matrix</h3>
         <div class="docs-table-wrap">
           <table>
             <thead>

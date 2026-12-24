@@ -1,6 +1,6 @@
 # Kiki Dive Open-Source Launch Metadata (SEO / GEO)
 
-Maintainer checklist and copy-ready metadata for publishing `X-T-E-R/kiki-dive` (`v0.6.0`).
+Maintainer checklist and copy-ready metadata for publishing `X-T-E-R/kiki-dive`.
 
 ## 1. GitHub Repository About
 
@@ -27,10 +27,10 @@ Do not add unverified capability tags (such as `fully-offline`, `macos-hud`, or 
 ## 2. Public Fact Card (Single Source of Truth)
 
 ```text
-Kiki Dive | Desktop 0.6.0 | Open-source OpenAI Skydive alternative | 6 targets (Desktop, EgoBrowser, AndroidPhone, RemoteDesktop, IsolatedSeat, ExternalMcp) | WDA_EXCLUDEFROMCAPTURE HUD & continuous stroke | Alt+T handoff & Esc×2 stop | BYOK + independent SkyDive route | standalone kikidive CLI (12 commands) & 6-tool stdio MCP
+Kiki Dive | Open-source OpenAI Skydive alternative | 6 targets (Desktop, EgoBrowser, AndroidPhone, RemoteDesktop, IsolatedSeat, ExternalMcp) | WDA_EXCLUDEFROMCAPTURE HUD & continuous stroke | Alt+T handoff & Esc×2 stop | BYOK + independent SkyDive route | standalone kikidive CLI (12 commands) & 6-tool stdio MCP
 ```
 
-Keep version numbers, platform scope, and control defaults consistent across GitHub About, `README.md`, `README.zh-CN.md`, `site/`, `site/docs/`, `site/zh/docs/`, `llms.txt`, and Release notes. Refer to the external product as `OpenAI Skydive` and the in-app realtime route label as `SkyDive`.
+Keep release numbers in Git tags and package metadata. Keep platform scope and control defaults consistent across GitHub About, `README.md`, `README.zh-CN.md`, `site/`, `site/docs/`, `site/zh/docs/`, `llms.txt`, and Release notes. Refer to the external product as `OpenAI Skydive` and the in-app realtime route label as `SkyDive`.
 
 ## 3. Search Intent & Keyword Matrix
 
@@ -43,10 +43,10 @@ Keep version numbers, platform scope, and control defaults consistent across Git
 | Developer CLI & MCP | Windows 桌面 MCP server；kikidive mcp Claude Code | desktop MCP server Claude Code Cursor; kikidive CLI | `README.md#cli--mcp`, `site/docs/#cli-mcp` |
 | BYOK & local models | DeepSeek 操作电脑；Ollama 本地视觉代理 | BYOK desktop agent DeepSeek Ollama; Skydive cost math | `site/skydive-cost-math/`, `site/local-first/`, `site/docs/#models` |
 
-## 4. GitHub Release Notes Template (`v0.6.0`)
+## 4. GitHub Release Notes Template
 
 ```markdown
-## Kiki Dive v0.6.0
+## Kiki Dive
 
 **Control Anything With a Screen — Open-source OpenAI Skydive alternative.**
 
@@ -62,8 +62,8 @@ Kiki Dive operates 4K Windows desktops (`kiki-dive.exe` on Native Shell — no E
 
 ### Assets
 
-- **`kiki-dive-0.6.0-windows-x64.zip`** — Primary Windows x64 desktop bundle (`kiki-dive.exe`, companion speech runtime, and `bin/voice-transcribe.exe`). Extract the entire archive before running.
-- **`kiki-dive-0.6.0-macos-arm64.tar.gz`** — macOS Apple Silicon `.app` preview bundle (ad-hoc signed; launch and rendering verified, no Windows-style on-screen input HUD yet).
+- **`kiki-dive-*-windows-x64.zip`** — Primary Windows x64 desktop bundle (`kiki-dive.exe`, companion speech runtime, and `bin/voice-transcribe.exe`). Extract the entire archive before running.
+- **`kiki-dive-*-macos-arm64.tar.gz`** — macOS Apple Silicon `.app` preview bundle (ad-hoc signed; launch and rendering verified, no Windows-style on-screen input HUD yet).
 - **`kikidive-<target>.*`** — Standalone single-file CLI and stdio MCP server (`kikidive doctor --json`, `kikidive mcp --print-config`).
 - **`SHA256SUMS`** — SHA-256 verification checksums for every archive.
 
@@ -78,5 +78,5 @@ Kiki Dive operates 4K Windows desktops (`kiki-dive.exe` on Native Shell — no E
 
 1. **Orphan clean public snapshot:** Ensure `git rev-list --count HEAD` stays minimal and clean with zero internal endpoints or private paths before pushing or tagging.
 2. **Real-capture media reel upgrade (post-tag):** Record real 4K screen capture reels (continuous `stroke` drawing, `Alt+T` handoff, multi-screen switching) and mount them into the reserved media reel slot beneath the Interactive Playground.
-3. **Flip pre-release CTAs:** Once `v0.6.0` ZIP artifacts are uploaded to GitHub Releases, switch source-build CTAs to direct Release ZIP links and verify all pages (`/`, `/zh/`, `/ru/`, `/docs/`, `/zh/docs/`, `/llms.txt`, `/sitemap.xml`, `/robots.txt`) return HTTP 200.
+3. **Flip pre-release CTAs:** Once the Windows ZIP packages are uploaded to GitHub Releases, switch source-build CTAs to direct Release ZIP links and verify all pages (`/`, `/zh/`, `/ru/`, `/docs/`, `/zh/docs/`, `/llms.txt`, `/sitemap.xml`, `/robots.txt`) return HTTP 200.
 4. **Apply GitHub Repository About:** Paste the 278-character Description, Website, and 19 Topics from §1 into `X-T-E-R/kiki-dive`.

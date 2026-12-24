@@ -32,7 +32,7 @@ function desktop(c, [x, y, w, h], state, small) {
     box(c, 26, 25, 8, 8, 0, '#d94626');
   }
   text(c, 'Kiki Dive', small ? 8 : 53, small ? 16 : 29, small ? 11 : 15, '#222429', 700, 'left', 'display');
-  text(c, 'v0.6.0', margin, small ? 37 : 78, small ? 23 : 43, '#121416', 700, 'left', 'display');
+  text(c, tr('Release', '生产发布', 'Релиз'), margin, small ? 37 : 78, small ? 21 : 41, '#121416', 700, 'left', 'display');
   const checks = [tr('Build passed', '构建通过', 'Сборка готова'), tr('Tests passed', '测试通过', 'Тесты пройдены')];
   checks.slice(0, small ? 1 : 2).forEach((label, i) => {
     const cy = small ? 57 : 118 + 23 * i;
@@ -71,7 +71,7 @@ function security(c, state, t) {
   }
   c.restore();
   text(c, [tr('Authenticator', '验证器', 'Защита входа'), tr('Confirm release', '确认发布', 'Подтвердить?'), tr('Approved', '已确认', 'Подтверждено')][state], 90, 190, 17, '#17191c', 700, 'center', 'display', 145);
-  text(c, state ? 'Kiki Dive  v0.6.0' : tr('No requests', '暂无请求', 'Нет запросов'), 90, 215, 13, '#535763', 500, 'center');
+  text(c, state ? 'Kiki Dive' : tr('No requests', '暂无请求', 'Нет запросов'), 90, 215, 13, '#535763', 500, 'center');
   text(c, '2FA  ·  Android', 90, 238, 11, '#616572', 500, 'center', 'mono');
   box(c, 18, 268, 144, 40, 20, state ? color : '#efebe4');
   text(c, [tr('Waiting', '等待请求', 'Ожидание'), tr('Approve', '同意发布', 'Разрешить'), tr('Done', '完成', 'Готово')][state], 90, 288, 15, state ? 'white' : '#585961', 600, 'center');
@@ -104,7 +104,7 @@ function desk(c, [x, y, w, h], live, t) {
   box(c, 76, 38, 149, 82, 2, live ? '#00281578' : '#07162088');
   if (live) tick(c, 150, 64, 16, '#0eaa73');
   else text(c, '•••', 150, 63, 24, '#fff2c9', 600, 'center');
-  text(c, live ? 'v0.6.0' : 'v0.5.0', 150, 99, 21, 'white', 700, 'center', 'display');
+  text(c, live ? tr('Live', '已上线', 'Запущено') : tr('Standby', '待发布', 'Ожидание'), 150, 99, 21, 'white', 700, 'center', 'display');
   dot(c, 224, 126, 1, live ? '#22ff88' : '#ff7232');
   path(c, 'M92 151l105-1 15 16-134 2z', '#1a181c', '#746055', 2);
   for (let i = 0; i < 4; i++) {
@@ -125,7 +125,7 @@ function desk(c, [x, y, w, h], live, t) {
 }
 
 export const mosaic = {
-  prompt: tr('Ship v0.6.0, confirm the 2FA prompt on my phone, and verify the desk monitor.', '发布 v0.6.0，在我手机上通过二次验证，再看一眼工位显示器，确认上线。', 'Выпусти v0.6.0, подтверди запрос на телефоне и проверь версию на мониторе.'),
+  prompt: tr('Deploy to production, approve the request on my phone, then check the desk monitor.', '发布到生产环境，在我手机上通过二次验证，再看工位屏幕确认上线。', 'Запусти релиз, подтверди запрос на телефоне и проверь результат на мониторе.'),
   steps: tr(['Deploy', 'Approve', 'Check monitor'], ['电脑发布', '手机确认', '查看工位屏幕'], ['Выпуск', 'Проверка 2FA', 'Монитор']),
   duration: 6.1, poster: 2.32,
   frame(c, t, small) {
@@ -149,7 +149,7 @@ export const mosaic = {
     const cy = y + (small ? 12.5 : 92);
     if (state === 2) tick(c, x + 20, cy, 8);
     else dot(c, x + 20, cy, 4.5, color);
-    text(c, [tr('Ready to deploy', '准备发布', 'Всё готово'), tr('Waiting for 2FA', '等待手机二次验证', 'Ожидание 2FA'), tr('v0.6.0 is live', 'v0.6.0 已上线', 'v0.6.0 запущена')][state], x + 37, cy, small ? 12 : 18, color, 700, 'left', 'display');
+    text(c, [tr('Ready to deploy', '准备发布', 'Всё готово'), tr('Waiting for 2FA', '等待手机二次验证', 'Ожидание 2FA'), tr('Release is live', '发布成功', 'Релиз запущен')][state], x + 37, cy, small ? 12 : 18, color, 700, 'left', 'display');
     const tap = [phone[0] + phone[2] * .75, phone[1] + phone[3] * .81];
     const end = [camera[0] + camera[2] * .65, camera[1] + camera[3] * .56];
     const cursor = flight([0, pc[0] + pc[2] * .64, pc[1] + pc[3] * .47], [launch, ...button, -14], [1.27, ...button],

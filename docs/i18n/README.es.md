@@ -17,7 +17,7 @@
 
 <p>
   <a href="https://x-t-e-r.github.io/kiki-dive/docs/"><img alt="Docs" src="https://img.shields.io/badge/Docs-Interactive_Site-111214?style=flat-square"></a>
-  <a href="https://github.com/X-T-E-R/kiki-dive/releases"><img alt="Desktop 0.6.0" src="https://img.shields.io/badge/Desktop-0.6.0-D94626?style=flat-square"></a>
+  <a href="https://github.com/X-T-E-R/kiki-dive/releases"><img alt="Desktop · Windows x64" src="https://img.shields.io/badge/Desktop-Windows_x64-D94626?style=flat-square"></a>
   <a href="../../LICENSE"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-111214?style=flat-square"></a>
 </p>
 
@@ -42,7 +42,7 @@
 > Consulta el **[sitio interactivo](https://x-t-e-r.github.io/kiki-dive/)** y la **[documentación completa](https://x-t-e-r.github.io/kiki-dive/docs/)**.
 
 ```powershell
-# Empaquetar la app de escritorio Windows x64 (instantánea fuente pre-release 0.6.0)
+# Empaquetar la app de escritorio Windows x64 (código fuente preliminar)
 .\scripts\package-desktop.ps1
 
 # Compilar la CLI independiente y el servidor MCP stdio (Rust >= 1.97 / cargo)
@@ -59,6 +59,6 @@ cargo build --locked --no-default-features --release -p rust-cua --bin kikidive
 
 ## Plataformas, licencia y créditos
 
-- **Plataformas (0.6.0)**: Windows x64 principal (etiquetas de UI en chino; runtime local de voz `voice-transcribe` / `sherpa-onnx` / `piper` incluido con modelos bajo demanda). macOS Apple Silicon en vista previa `.app` (sin HUD de escritorio). Linux soportado en núcleo/CLI (X11/Wayland).
+- **Plataformas**: Windows x64 principal (etiquetas de UI en chino; runtime local de voz `voice-transcribe` / `sherpa-onnx` / `piper` incluido con modelos bajo demanda). macOS Apple Silicon en vista previa `.app` (sin HUD de escritorio). Linux soportado en núcleo/CLI (X11/Wayland).
 - **Licencia**: Núcleo `MIT OR Apache-2.0`; `crates/zenpi-embedded` `MITNC-1.0`; `vendor/nsh` `Apache-2.0` ([NOTICE](../../NOTICE)).
 - **Créditos**: Basado en [lymvista/DeskDive](https://github.com/lymvista/DeskDive) y [longbridge/nsh](https://github.com/longbridge/nsh).

@@ -4,7 +4,7 @@
 
 Bring DeepSeek, OpenAI, Anthropic, Gemini, Ollama, or connect an optional SkyDive realtime route. Watch every move through a live capture-excluded HUD, press `Alt+T` anytime to step in yourself, then hand the turn right back. No Electron, no WebView2, no VM sandbox required.
 
-[![Desktop 0.6.0](https://img.shields.io/badge/Desktop-0.6.0-D94626?style=flat-square)](#build-from-source) [![Interactive Docs](https://img.shields.io/badge/Docs-Interactive_Site-111214?style=flat-square)](https://x-t-e-r.github.io/kiki-dive/docs/) [![MCP: 6 Tools](https://img.shields.io/badge/MCP-kikidive_mcp-1B7A4E?style=flat-square)](#cli--mcp) [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-111214?style=flat-square)](LICENSE)
+[![Desktop · Windows x64](https://img.shields.io/badge/Desktop-Windows_x64-D94626?style=flat-square)](#build-from-source) [![Interactive Docs](https://img.shields.io/badge/Docs-Interactive_Site-111214?style=flat-square)](https://x-t-e-r.github.io/kiki-dive/docs/) [![MCP: 6 Tools](https://img.shields.io/badge/MCP-kikidive_mcp-1B7A4E?style=flat-square)](#cli--mcp) [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-111214?style=flat-square)](LICENSE)
 
 [Interactive Website](https://x-t-e-r.github.io/kiki-dive/) · [Documentation](https://x-t-e-r.github.io/kiki-dive/docs/) · [Beyond Skydive](#beyond-skydive) · [CLI & MCP](#cli--mcp) · [Build from Source](#build-from-source) · [简体中文](README.zh-CN.md)
 
@@ -50,7 +50,7 @@ Backed by the six canonical targets in [`crates/cua-targets/src/lib.rs`](crates/
 
 ### Desktop App (Windows x64)
 
-Desktop `0.6.0` is currently a pre-release source snapshot (Windows x64 ZIP publishes on the release tag; watch [Releases](https://github.com/X-T-E-R/kiki-dive/releases)). Build locally with `.\scripts\package-desktop.ps1`, extract the full ZIP folder (keeping companion DLLs and `bin/` together), and launch `kiki-dive.exe`.
+The desktop app is available as a pre-release source snapshot. Windows x64 ZIP packages ship with tagged [releases](https://github.com/X-T-E-R/kiki-dive/releases). Build locally with `.\scripts\package-desktop.ps1`, extract the full ZIP folder (keeping companion DLLs and `bin/` together), and launch `kiki-dive.exe`.
 
 1. **Preview the live HUD with zero API keys:** Open **外观与提示 → 试看操作提示 → 试看** to watch the dart cursor, trail, ripples, and keystroke bubbles render directly on screen.
 2. **Plug in your model:** Open **通用对话 → 添加一个模型服务** and connect DeepSeek, OpenAI, Anthropic, Gemini, Ollama, or any OpenAI-compatible vision + tool model (the optional SkyDive realtime WebRTC route is configured separately — a chat API key does not unlock OpenAI Skydive access).
@@ -90,7 +90,7 @@ Paste the binary path into your MCP client:
 
 ---
 
-## Capability Matrix (`0.6.0`)
+## Capability Matrix
 
 | Surface / Runtime | Status | Boundaries & Notes |
 | --- | --- | --- |
@@ -111,7 +111,7 @@ Config lives in `~/.kikidive/deskdive.toml`; secrets stay isolated in environmen
 Requires the Rust `>= 1.97` toolchain (`cargo`) — on Windows, also Visual Studio C++ Build Tools, CMake, and libclang:
 
 ```powershell
-# Package the Windows x64 desktop app (dist\kiki-dive-0.6.0-windows-x64.zip)
+# Package the Windows x64 desktop app (dist\kiki-dive-*-windows-x64.zip)
 .\scripts\package-desktop.ps1
 
 # Build the standalone single-file CLI & stdio MCP server

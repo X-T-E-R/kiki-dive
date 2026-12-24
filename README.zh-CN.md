@@ -4,7 +4,7 @@
 
 自带 DeepSeek、OpenAI、Anthropic、Gemini、Ollama 或任意兼容模型，同时独立支持 SkyDive 实时音画链路。真屏飞镖与按键提示一目了然，按 `Alt+T` 随时插手改一步再无缝交还；不塞 Electron、不塞 WebView2、无需另开虚拟机。
 
-[![Desktop 0.6.0](https://img.shields.io/badge/Desktop-0.6.0-D94626?style=flat-square)](#源码构建) [![中文文档站](https://img.shields.io/badge/文档站-三栏交互文档-111214?style=flat-square)](https://x-t-e-r.github.io/kiki-dive/zh/docs/) [![MCP: 6 工具](https://img.shields.io/badge/MCP-kikidive_mcp-1B7A4E?style=flat-square)](#cli-与-mcp) [![许可: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-111214?style=flat-square)](LICENSE)
+[![Desktop · Windows x64](https://img.shields.io/badge/Desktop-Windows_x64-D94626?style=flat-square)](#源码构建) [![中文文档站](https://img.shields.io/badge/文档站-三栏交互文档-111214?style=flat-square)](https://x-t-e-r.github.io/kiki-dive/zh/docs/) [![MCP: 6 工具](https://img.shields.io/badge/MCP-kikidive_mcp-1B7A4E?style=flat-square)](#cli-与-mcp) [![许可: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-111214?style=flat-square)](LICENSE)
 
 [中文官网与交互演练场](https://x-t-e-r.github.io/kiki-dive/zh/) · [中文文档站](https://x-t-e-r.github.io/kiki-dive/zh/docs/) · [超越 Skydive](#超越-skydive) · [CLI 与 MCP](#cli-与-mcp) · [源码构建](#源码构建) · [English](README.md)
 
@@ -50,7 +50,7 @@ OpenAI Skydive 被锁在闭源 ChatGPT 桌面端的单机黑盒里；**Kiki Dive
 
 ### 桌面端（Windows x64）
 
-当前 `0.6.0` 为预发布源码快照（Windows x64 绿色压缩包随正式版本发布，请关注 [GitHub Releases](https://github.com/X-T-E-R/kiki-dive/releases)）。本地运行 `.\scripts\package-desktop.ps1` 打包后，完整解压整个目录（保留伴随 DLL 与 `bin/`），运行 `kiki-dive.exe`。
+桌面端目前提供预发布源码快照（Windows x64 绿色压缩包随正式版本发布，请关注 [GitHub Releases](https://github.com/X-T-E-R/kiki-dive/releases)）。本地运行 `.\scripts\package-desktop.ps1` 打包后，完整解压整个目录（保留伴随 DLL 与 `bin/`），运行 `kiki-dive.exe`。
 
 1. **零密钥先试看 HUD：** 打开 **外观与提示 → 试看操作提示 → 试看**，主屏立刻演示飞镖指针、拖尾、涟漪与按键气泡。
 2. **接入你的视觉模型：** 在 **通用对话 → 添加一个模型服务** 配置 DeepSeek、OpenAI、Anthropic、Gemini、Ollama 或自定义 OpenAI 兼容端点（SkyDive 实时 WebRTC 通道独立配置，通用对话密钥不代表 OpenAI Skydive 账号权限）。
@@ -90,7 +90,7 @@ cargo build --locked --no-default-features --release -p rust-cua --bin kikidive
 
 ---
 
-## 能力矩阵（`0.6.0`）
+## 能力矩阵
 
 | 形态 / 通道 | 当前状态 | 范围与边界 |
 | --- | --- | --- |
@@ -111,7 +111,7 @@ cargo build --locked --no-default-features --release -p rust-cua --bin kikidive
 编译环境需要 Rust `>= 1.97` 工具链（`cargo`）；Windows 需同时安装 Visual Studio C++ 生成工具、CMake 与 libclang：
 
 ```powershell
-# 打包 Windows x64 桌面应用（输出 dist\kiki-dive-0.6.0-windows-x64.zip）
+# 打包 Windows x64 桌面应用（输出 dist\kiki-dive-*-windows-x64.zip）
 .\scripts\package-desktop.ps1
 
 # 构建独立单文件 CLI 与 stdio MCP 服务

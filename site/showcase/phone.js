@@ -3,7 +3,7 @@ import { poster } from './mosaic.js';
 
 const focus = 2.32, deploy = 4.84;
 const code = 'CANARY';
-const labels = tr(['Build #412', 'Tests passed', 'Signed APK'], ['构建 #412', '测试通过', 'APK 已签名'], ['Сборка №412', 'Тесты пройдены', 'APK подписан']);
+const labels = tr(['Build passed', 'Tests passed', 'Signed APK'], ['构建通过', '测试通过', 'APK 已签名'], ['Сборка готова', 'Тесты пройдены', 'APK подписан']);
 
 function dashboard(c, t) {
   const sent = t >= deploy, editing = t >= focus && !sent;
@@ -15,7 +15,7 @@ function dashboard(c, t) {
   c.translate(0, -scroll);
   box(c, 14, 71, 152, 86, 9, '#243346');
   c.save(); c.clip(); c.drawImage(poster, 14, 71, 152, 86); c.restore();
-  text(c, 'v0.6.0', 23, 105, 19, 'white', 700, 'left', 'display');
+  text(c, 'Kiki Dive', 23, 105, 17, 'white', 700, 'left', 'display');
   text(c, 'Android', 23, 125, 11, 'white', 500);
   text(c, tr('Release checks', '发布检查', 'Проверки'), 16, 181, 14, '#17181b', 700, 'left', 'display');
   labels.forEach((label, i) => {

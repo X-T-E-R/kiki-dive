@@ -1,4 +1,4 @@
-# Kiki Dive — Full Technical Reference (`0.6.0`)
+# Kiki Dive — Full Technical Reference
 
 ## Positioning & Architecture
 
@@ -6,7 +6,7 @@ Kiki Dive (`X-T-E-R/kiki-dive`) is a next-generation open-source Computer Use Ag
 
 - **Desktop shell (`apps/kiki-dive`):** Built on Native Shell (`vendor/nsh`) with no Electron or WebView2 runtime. Windows x64 is the primary target (~43 MB ZIP including companion speech libraries and `bin/voice-transcribe.exe`; desktop UI labels are currently in Chinese). macOS Apple Silicon is a preview `.app` bundle (~36 MB, ad-hoc signed; launch, rendering, and exit verified; no Windows-style on-screen input HUD yet). Linux is not packaged as a GUI bundle while core crates and CLI retain X11/Wayland support.
 - **Single writable owner:** All CLI commands, MCP calls, and desktop actions route through a single resident local IPC service so concurrent callers never fight over input.
-- **Release status:** Desktop `0.6.0` is a pre-release source snapshot; Windows x64 ZIP publishes on the release tag.
+- **Release status:** The desktop app is available as a pre-release source snapshot. The Windows x64 ZIP ships with tagged releases.
 
 ## Six Unified Target Surfaces (`crates/cua-targets/src/lib.rs:75-82`)
 
@@ -27,7 +27,7 @@ Remote & isolated targets enforce strict state guards (`TargetDeviceState`): act
 
 ## Models, SkyDive Realtime & Voice
 
-- **BYOK General Chat (`通用对话`):** Supports DeepSeek, OpenAI, Anthropic, Gemini, Ollama, and custom OpenAI-compatible endpoints. Select a model with both image input and tool calling (`0.6.0` routing treats `deepseek-v4-pro` as text-only). Generic and local provider kinds require an explicit `model` ID.
+- **BYOK General Chat (`通用对话`):** Supports DeepSeek, OpenAI, Anthropic, Gemini, Ollama, and custom OpenAI-compatible endpoints. Select a model with both image input and tool calling (the model router treats `deepseek-v4-pro` as text-only). Generic and local provider kinds require an explicit `model` ID.
 - **SkyDive Realtime Route (Optional):** Independent WebRTC video/audio pipeline configured separately from General Chat. A chat API key (DeepSeek, OpenAI, etc.) does NOT grant OpenAI Skydive account access.
 - **Local Speech Runtime:** Windows desktop bundle includes `bin/voice-transcribe.exe` and `sherpa-onnx` / `piper` companion libraries; speech models download on demand. Local speech keeps ASR/TTS local, while cloud chat models still receive screenshots and text.
 

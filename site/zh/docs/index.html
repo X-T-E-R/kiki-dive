@@ -105,7 +105,7 @@
 
     <main class="docs-content">
       <div class="docs-hero">
-        <div class="eyebrow-pill"><span class="eyebrow-dot"></span><span>Kiki Dive 0.6.0 · 中文技术文档</span></div>
+        <div class="eyebrow-pill"><span class="eyebrow-dot"></span><span>Kiki Dive · 中文技术文档</span></div>
         <h1>只要有屏幕，就能动手操作。</h1>
         <p>从 Windows 4K 桌面与 <code>stroke</code> 手绘、已登录 Ego 浏览器、安卓真机 ADB、远程虚拟机总线，到独立 <code>kikidive mcp</code> 与 <code>deskdive.toml</code> 配置的一站式参考。</p>
       </div>
@@ -127,7 +127,7 @@
       <section id="quick-start" class="docs-section">
         <span class="docs-chapter-num">CHAPTER 02</span>
         <h2>快速上手</h2>
-        <p>桌面端 <code>0.6.0</code> 当前为预发布源码快照（Windows x64 绿色压缩包随正式版本发布）。源码构建需要 Rust <code>&gt;= 1.97</code> 工具链（Windows 需安装 Visual Studio C++ 生成工具、CMake 与 libclang）。</p>
+        <p>桌面端目前提供预发布源码快照（Windows x64 绿色压缩包随正式版本发布）。源码构建需要 Rust <code>&gt;= 1.97</code> 工具链（Windows 需安装 Visual Studio C++ 生成工具、CMake 与 libclang）。</p>
 
         <h3>1. 打包并启动 Windows x64 桌面应用</h3>
         <div class="docs-code-block">
@@ -135,7 +135,7 @@
             <span>PowerShell · 打包 Windows x64 绿色版</span>
             <button type="button" class="copy-btn">复制</button>
           </div>
-          <pre><code># 在仓库根目录打包 dist\kiki-dive-0.6.0-windows-x64.zip（约 43 MB，含本地语音运行时）
+          <pre><code># 在仓库根目录打包 dist\kiki-dive-*-windows-x64.zip（约 43 MB，含本地语音运行时）
 .\scripts\package-desktop.ps1
 
 # 完整解压整个目录（保留同级 DLL 与 bin/ 文件夹）后启动：
@@ -286,7 +286,7 @@ cargo build --locked --no-default-features --release -p rust-cua --bin kikidive
         <span class="docs-chapter-num">CHAPTER 05</span>
         <h2>模型、SkyDive 与语音</h2>
         <ul>
-          <li><strong>通用对话（BYOK）：</strong>支持 OpenAI、Anthropic、Gemini、Ollama、DeepSeek 及任意 OpenAI 兼容端点。操控屏幕需选择同时支持<strong>图像输入</strong>与<strong>工具调用</strong>的模型（<code>0.6.0</code> 路由将 <code>deepseek-v4-pro</code> 视为纯文字模型）。</li>
+          <li><strong>通用对话（BYOK）：</strong>支持 OpenAI、Anthropic、Gemini、Ollama、DeepSeek 及任意 OpenAI 兼容端点。操控屏幕需选择同时支持<strong>图像输入</strong>与<strong>工具调用</strong>的模型（模型路由将 <code>deepseek-v4-pro</code> 视为纯文字模型）。</li>
           <li><strong>显式模型 ID 原则：</strong><code>openai</code>、<code>openai-compatible</code>、<code>anthropic</code>、<code>gemini-http</code>、<code>ollama</code> 均要求显式填写 <code>model</code>，绝不暗中塞入过时硬编码默认值。</li>
           <li><strong>SkyDive 实时音画通道（可选）：</strong>独立于通用对话的 WebRTC 音视频通道。<strong>BYOK 密钥（含 DeepSeek / 普通 OpenAI Key）不代表 OpenAI Skydive 账号权限</strong>，实时通道需单独配置网关授权。</li>
           <li><strong>内附本地语音运行时：</strong>Windows 桌面包自带 <code>bin/voice-transcribe.exe</code> 与 <code>sherpa-onnx</code> / <code>piper</code> 运行时，ASR/TTS 模型权重按需下载。本地语音仅处理语音转写与朗读，云端视觉模型仍会接收任务截图与对话文本。</li>
@@ -405,7 +405,7 @@ hud_scale = 1.0</code></pre>
 
         <p><strong><code>0 = 不限</code> 原则：</strong>配置与 CLI 参数在合理处统一支持用 <code>0</code> 关闭人为上限，例如 <code>kikidive observe --max-width 0</code> 关闭缩放降采样，<code>max_tool_result_bytes = 0</code> 放行至通道原生上限。</p>
 
-        <h3><code>0.6.0</code> 平台与许可矩阵</h3>
+        <h3>平台与许可矩阵</h3>
         <div class="docs-table-wrap">
           <table>
             <thead>

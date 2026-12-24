@@ -17,7 +17,7 @@
 
 <p>
   <a href="https://x-t-e-r.github.io/kiki-dive/docs/"><img alt="Docs" src="https://img.shields.io/badge/Docs-Interactive_Site-111214?style=flat-square"></a>
-  <a href="https://github.com/X-T-E-R/kiki-dive/releases"><img alt="Desktop 0.6.0" src="https://img.shields.io/badge/Desktop-0.6.0-D94626?style=flat-square"></a>
+  <a href="https://github.com/X-T-E-R/kiki-dive/releases"><img alt="Desktop · Windows x64" src="https://img.shields.io/badge/Desktop-Windows_x64-D94626?style=flat-square"></a>
   <a href="../../LICENSE"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-111214?style=flat-square"></a>
 </p>
 
@@ -42,7 +42,7 @@
 > 전체 가이드와 인터랙티브 플레이그라운드는 **[공식 웹사이트](https://x-t-e-r.github.io/kiki-dive/)** 및 **[문서 사이트](https://x-t-e-r.github.io/kiki-dive/docs/)** 에서 확인하세요.
 
 ```powershell
-# Windows x64 데스크톱 번들 패키징 (0.6.0 프리릴리스 소스 스냅샷)
+# Windows x64 데스크톱 번들 패키징 (프리릴리스 소스 스냅샷)
 .\scripts\package-desktop.ps1
 
 # 독립 단일 파일 CLI & stdio MCP 서버 빌드 (Rust >= 1.97 / cargo)
@@ -59,6 +59,6 @@ cargo build --locked --no-default-features --release -p rust-cua --bin kikidive
 
 ## 플랫폼 · 라이선스 · 크레딧
 
-- **플랫폼 (0.6.0)**: Windows x64 주력(데스크톱 UI 라벨 중국어, `voice-transcribe` / `sherpa-onnx` / `piper` 로컬 음성 런타임 동봉, 음성 모델은 필요 시 다운로드). macOS Apple Silicon은 프리뷰 `.app`(실행·렌더링 검증, 화면 HUD 미포함). Linux는 코어/CLI에서 X11·Wayland 지원.
+- **플랫폼**: Windows x64 주력(데스크톱 UI 라벨 중국어, `voice-transcribe` / `sherpa-onnx` / `piper` 로컬 음성 런타임 동봉, 음성 모델은 필요 시 다운로드). macOS Apple Silicon은 프리뷰 `.app`(실행·렌더링 검증, 화면 HUD 미포함). Linux는 코어/CLI에서 X11·Wayland 지원.
 - **라이선스**: 코어 `MIT OR Apache-2.0`, `crates/zenpi-embedded` `MITNC-1.0`, `vendor/nsh` `Apache-2.0` ([NOTICE](../../NOTICE)).
 - **크레딧**: [lymvista/DeskDive](https://github.com/lymvista/DeskDive) 및 [longbridge/nsh](https://github.com/longbridge/nsh) 기반.

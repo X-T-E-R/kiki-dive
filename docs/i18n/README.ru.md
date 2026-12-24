@@ -17,7 +17,7 @@
 
 <p>
   <a href="https://x-t-e-r.github.io/kiki-dive/docs/"><img alt="Docs" src="https://img.shields.io/badge/Docs-Interactive_Site-111214?style=flat-square"></a>
-  <a href="https://github.com/X-T-E-R/kiki-dive/releases"><img alt="Desktop 0.6.0" src="https://img.shields.io/badge/Desktop-0.6.0-D94626?style=flat-square"></a>
+  <a href="https://github.com/X-T-E-R/kiki-dive/releases"><img alt="Desktop · Windows x64" src="https://img.shields.io/badge/Desktop-Windows_x64-D94626?style=flat-square"></a>
   <a href="../../LICENSE"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-111214?style=flat-square"></a>
 </p>
 
@@ -42,7 +42,7 @@
 > См. **[интерактивный сайт](https://x-t-e-r.github.io/kiki-dive/ru/)** и **[полную документацию](https://x-t-e-r.github.io/kiki-dive/docs/)**.
 
 ```powershell
-# Сборка настольного пакета Windows x64 (предварительный снимок исходников 0.6.0)
+# Сборка настольного пакета Windows x64 (предварительная сборка из исходников)
 .\scripts\package-desktop.ps1
 
 # Сборка отдельного однофайлового CLI и stdio MCP-сервера (Rust >= 1.97 / cargo)
@@ -59,6 +59,6 @@ cargo build --locked --no-default-features --release -p rust-cua --bin kikidive
 
 ## Платформы, лицензия и благодарности
 
-- **Платформы (0.6.0)**: Windows x64 — основная (подписи UI на китайском; локальный голосовой рантайм `voice-transcribe` / `sherpa-onnx` / `piper` в комплекте, модели загружаются по требованию). macOS Apple Silicon — предварительная сборка `.app` (без экранного HUD). Linux поддерживается в ядре/CLI (X11/Wayland).
+- **Платформы**: Windows x64 — основная (подписи UI на китайском; локальный голосовой рантайм `voice-transcribe` / `sherpa-onnx` / `piper` в комплекте, модели загружаются по требованию). macOS Apple Silicon — предварительная сборка `.app` (без экранного HUD). Linux поддерживается в ядре/CLI (X11/Wayland).
 - **Лицензия**: Ядро `MIT OR Apache-2.0`; `crates/zenpi-embedded` `MITNC-1.0`; `vendor/nsh` `Apache-2.0` ([NOTICE](../../NOTICE)).
 - **Благодарности**: Построено на базе [lymvista/DeskDive](https://github.com/lymvista/DeskDive) и [longbridge/nsh](https://github.com/longbridge/nsh).
