@@ -1,6 +1,6 @@
-# cua-driver-sdk
+# cua-driver-sdk（WU-1.2 力工 4）
 
-Kiki Dive 的 IPC-only 驱动 SDK：版本化 C ABI、UniFFI 壳层、头文件与绑定生成工具链。所有操作只通过 `CoreIpcClient` 向本机驻留服务发 `IpcWireEnvelope<CoreIpcRequest>`，不链接原生桌面写端，也不在 `sdk/` 生产代码里打开任何 listener/server。
+RustCUA 的 IPC-only 驱动 SDK：版本化 C ABI、UniFFI 壳层、头文件与绑定生成工具链。所有操作只通过 `CoreIpcClient` 向 E1 服务发 `IpcWireEnvelope<CoreIpcRequest>`，不链接原生桌面写端，也不在 `sdk/` 生产代码里打开任何 listener/server。
 
 ## 布局
 
@@ -32,7 +32,7 @@ cargo test --workspace
 CUA_REQUIRE_C_COMPILER=1 cargo test -p cua-driver-sdk --test c_consumer_live -- --nocapture
 ```
 
-直接编译并运行 C 消费者（离线模式，不依赖驻留服务）：
+直接编译并运行 C 消费者（离线模式，不依赖 E1 服务）：
 
 ```bash
 cd sdk
@@ -74,7 +74,7 @@ python -m py_compile target/uniffi-python/cua_driver_sdk.py
 - 省略 `holder` 时使用 SDK 身份：driver 为 `cua-driver-sdk:<uuid>`，session 为 `cua-driver-sdk:session:<uuid>`，`owner = cli`，`pid = 当前进程`。`acquire_lease` 默认 `domain = local:desktop`。
 - 返回结果统一为 JSON 信封：`{"tool","transport":"ipc","is_error","error_code","message","response"}`。`CoreIpcResponse::Busy` 与 `Error` 映射为 `is_error: true`（`Busy` 的 `error_code = "busy"`）。
 - 观察者事件：`SessionStarted` / `SessionEnded`、`AuthorizedAction`、`AuthorizationRefused`（busy / 权限拒绝类 `IpcErrorCode`）、`ActionFailed`、`GrantIssued` / `GrantRevoked`；`submit` 的 `adapter_ids = ["ipc_core"]`。
-- `cua_driver_shutdown_v1` 只关闭本地 SDK 客户端（回调结果为 JSON `null`），不发送 `CoreIpcRequest::Shutdown`；需要请求驻留服务停机时调用 `service_shutdown` 工具。
+- `cua_driver_shutdown_v1` 只关闭本地 SDK 客户端（回调结果为 JSON `null`），不发送 `CoreIpcRequest::Shutdown`；需要请求 E1 停机时调用 `service_shutdown` 工具。
 
 ## 长调用轮询基础（Rust）
 
@@ -89,5 +89,5 @@ python -m py_compile target/uniffi-python/cua_driver_sdk.py
 
 - `metadata` 固定报告 `transport: "ipc"`、`native_desktop_write: false`、`embedded: false`、`ipc_protocol_version: 2`。
 - C ABI 每个入口外层 `catch_unwind`；Rust 2024 `#[unsafe(no_mangle)]`；全部 `unsafe` 块带 `// SAFETY:`；生产代码零裸 `.unwrap()`、零 `println!`/`dbg!`、零 listener/server。
-- 默认 IPC endpoint 与根 `src/daemon/ipc.rs` 使用同名的 pipe/socket：Windows 为 `\\.\pipe\deskdive-ipc-{user_sid}`；Unix 下 SDK 默认连接兼容路径 `$HOME/.config/deskdive/run/deskdive.sock`（超过 socket 路径上限时退到 `/tmp/deskdive-{uid}/deskdive.sock`）。根守护进程默认改用 `~/.kikidive/run/deskdive.sock`（`KIKIDIVE_HOME` 可覆盖），路径不一致时请用 `DriverOptions.ipc_endpoint` 显式指定；根实现的长路径 xxh3 回退未在 SDK 中复刻。客户端校验对端归属（Windows pipe owner SID / Unix peer uid）。
-- `observe` 目前把 `CoreIpcResponse` 原样透传；`cua-contract` 尚无观察结果变体，若驻留服务扩展响应枚举，SDK 会自动序列化新变体。
+- 默认 IPC endpoint 对齐根 `src/daemon/ipc.rs`：Windows 为 `\\.\pipe\deskdive-ipc-{user_sid}`，Unix 为 `$HOME/.config/deskdive/run/deskdive.sock`（超过 socket 路径上限时 SDK 退到 `/tmp/deskdive-{uid}/deskdive.sock`；根实现的长路径 xxh3 回退未复刻，可用 `DriverOptions.ipc_endpoint` 显式指定）。客户端校验对端归属（Windows pipe owner SID / Unix peer uid）。
+- `observe` 目前把 `CoreIpcResponse` 原样透传；`cua-contract` 尚无观察结果变体，若 E1 扩展响应枚举，SDK 会自动序列化新变体。

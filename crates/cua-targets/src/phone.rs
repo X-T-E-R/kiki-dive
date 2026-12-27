@@ -15,6 +15,8 @@
 //!   truncates), verifies the 8-byte PNG signature, and decodes real dimensions
 //!   via the `image` crate.
 
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -22,7 +24,13 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use base64::Engine as _;
+use fast_image_resize::{
+    FilterType as FirFilterType, PixelType as FirPixelType, ResizeAlg as FirResizeAlg,
+    ResizeOptions as FirResizeOptions, Resizer as FirResizer,
+    images::{Image as FirImage, ImageRef as FirImageRef},
+};
 use futures::future::BoxFuture;
+use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
@@ -95,6 +103,11 @@ pub trait AdbExecutor: Send + Sync {
         timeout: Duration,
         cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<AdbCommandOutput, TargetError>>;
+
+    /// Optional filesystem path to the underlying `adb` binary when backed by a real CLI.
+    fn adb_path(&self) -> Option<&Path> {
+        None
+    }
 }
 
 /// Real `adb` CLI executor using `tokio::process::Command` argument arrays.
@@ -116,6 +129,10 @@ impl SystemAdbExecutor {
 }
 
 impl AdbExecutor for SystemAdbExecutor {
+    fn adb_path(&self) -> Option<&Path> {
+        Some(&self.adb_path)
+    }
+
     fn run_adb<'a>(
         &'a self,
         args: &'a [String],
@@ -440,6 +457,37 @@ pub fn parse_adb_devices_l(stdout: &str) -> Vec<AndroidDeviceRecord> {
     records
 }
 
+/// Parses `adb shell wm size` output into `(width, height)`.
+///
+/// Android `input tap/swipe` and `screencap` operate in the active display size:
+/// `Override size` takes precedence over `Physical size` when both are reported.
+pub fn parse_wm_size(stdout: &str) -> Option<(u32, u32)> {
+    let mut physical: Option<(u32, u32)> = None;
+    let mut override_size: Option<(u32, u32)> = None;
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        let Some((label, dims_raw)) = line.split_once(':') else {
+            continue;
+        };
+        let label_lower = label.trim().to_ascii_lowercase();
+        let Some((w_str, h_str)) = dims_raw.trim().split_once(['x', 'X']) else {
+            continue;
+        };
+        let (Ok(w), Ok(h)) = (w_str.trim().parse::<u32>(), h_str.trim().parse::<u32>()) else {
+            continue;
+        };
+        if w == 0 || h == 0 {
+            continue;
+        }
+        if label_lower.contains("override") {
+            override_size = Some((w, h));
+        } else if label_lower.contains("physical") {
+            physical = Some((w, h));
+        }
+    }
+    override_size.or(physical)
+}
+
 /// Validates an Android ADB serial against empty values, leading `-` option
 /// injection, whitespace, and shell metacharacters.
 pub fn validate_android_serial(serial: &str) -> Result<(), TargetError> {
@@ -586,12 +634,104 @@ fn scaled_screenshot_dims(width: u32, height: u32, max_edge: u32) -> (u32, u32) 
     }
 }
 
-/// Encodes an RGB image as JPEG, stepping down quality only when the complete
-/// JSON payload would exceed [`PHONE_SCREENSHOT_JSON_SOFT_LIMIT_BYTES`].
+thread_local! {
+    static PHONE_THREAD_RESIZER: RefCell<FirResizer> = RefCell::new(FirResizer::new());
+}
+
+/// Matches `src/frame.rs` opaque scan so alpha premultiplication is skipped on
+/// opaque phone frames while transparent pixels still resample cleanly.
+#[inline]
+fn is_fully_opaque_rgba(source: &RgbaImage) -> bool {
+    const ALPHA_MASK_U64: u64 = 0xff00_0000_ff00_0000;
+    let raw = source.as_raw();
+    let mut blocks = raw.chunks_exact(64);
+    for block in &mut blocks {
+        let w0 = u64::from_le_bytes(block[0..8].try_into().unwrap_or([0u8; 8]));
+        let w1 = u64::from_le_bytes(block[8..16].try_into().unwrap_or([0u8; 8]));
+        let w2 = u64::from_le_bytes(block[16..24].try_into().unwrap_or([0u8; 8]));
+        let w3 = u64::from_le_bytes(block[24..32].try_into().unwrap_or([0u8; 8]));
+        let w4 = u64::from_le_bytes(block[32..40].try_into().unwrap_or([0u8; 8]));
+        let w5 = u64::from_le_bytes(block[40..48].try_into().unwrap_or([0u8; 8]));
+        let w6 = u64::from_le_bytes(block[48..56].try_into().unwrap_or([0u8; 8]));
+        let w7 = u64::from_le_bytes(block[56..64].try_into().unwrap_or([0u8; 8]));
+        if ((w0 & w1 & w2 & w3 & w4 & w5 & w6 & w7) & ALPHA_MASK_U64) != ALPHA_MASK_U64 {
+            return false;
+        }
+    }
+    blocks.remainder().chunks_exact(4).all(|px| px[3] == 255)
+}
+
+/// SIMD `fast_image_resize` U8x4 Bilinear resize with thread-local `Resizer`.
+fn resize_rgba_bilinear(source: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImage {
+    if dst_w == 0 || dst_h == 0 {
+        return RgbaImage::new(dst_w, dst_h);
+    }
+    let (src_w, src_h) = source.dimensions();
+    if src_w == 0 || src_h == 0 {
+        return RgbaImage::new(dst_w, dst_h);
+    }
+    let fallback = |src: &RgbaImage| {
+        image::imageops::resize(
+            src,
+            dst_w,
+            dst_h,
+            image::imageops::FilterType::Triangle,
+        )
+    };
+    let Some(total_bytes) = (dst_w as usize)
+        .checked_mul(dst_h as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return fallback(source);
+    };
+    let mut dst_buf = vec![0u8; total_bytes];
+    let Ok(mut dst) = FirImage::from_slice_u8(dst_w, dst_h, &mut dst_buf, FirPixelType::U8x4) else {
+        return fallback(source);
+    };
+    let Ok(src_ref) = FirImageRef::new(src_w, src_h, source.as_raw(), FirPixelType::U8x4) else {
+        return fallback(source);
+    };
+    let opaque = is_fully_opaque_rgba(source);
+    let options = FirResizeOptions::new()
+        .resize_alg(FirResizeAlg::Convolution(FirFilterType::Bilinear))
+        .use_alpha(!opaque);
+    let resized = PHONE_THREAD_RESIZER.with(|cell| {
+        let mut resizer = cell.borrow_mut();
+        resizer.resize(&src_ref, &mut dst, &options)
+    });
+    if resized.is_err() {
+        return fallback(source);
+    }
+    RgbaImage::from_raw(dst_w, dst_h, dst_buf).unwrap_or_else(|| fallback(source))
+}
+
+/// Encodes an RGBA image as JPEG (alpha channel ignored) using SIMD
+/// `jpeg-encoder`, preserving `image::codecs::jpeg::JpegEncoder`'s 4:4:4 chroma
+/// subsampling and stepping down quality only when the complete JSON payload
+/// would exceed [`PHONE_SCREENSHOT_JSON_SOFT_LIMIT_BYTES`].
 fn encode_jpeg_with_budget(
-    rgb: &image::RgbImage,
+    rgba: &RgbaImage,
     requested_quality: u8,
 ) -> Result<Vec<u8>, TargetError> {
+    let width = u16::try_from(rgba.width()).map_err(|_| {
+        TargetError::Protocol(format!(
+            "phone screenshot JPEG width {} exceeds u16::MAX",
+            rgba.width()
+        ))
+    })?;
+    let height = u16::try_from(rgba.height()).map_err(|_| {
+        TargetError::Protocol(format!(
+            "phone screenshot JPEG height {} exceeds u16::MAX",
+            rgba.height()
+        ))
+    })?;
+    if width == 0 || height == 0 {
+        return Err(TargetError::Protocol(format!(
+            "phone screenshot JPEG invalid zero dimensions ({}x{})",
+            rgba.width(),
+            rgba.height()
+        )));
+    }
     let mut qualities = vec![requested_quality];
     for &candidate in JPEG_QUALITY_RETRY_LADDER {
         if candidate < requested_quality {
@@ -601,10 +741,13 @@ fn encode_jpeg_with_budget(
     let mut last_encoded: Option<Vec<u8>> = None;
     for quality in qualities {
         let mut encoded = Vec::new();
-        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, quality);
-        encoder.encode_image(rgb).map_err(|err| {
-            TargetError::Protocol(format!("phone screenshot JPEG encode failed: {err}"))
-        })?;
+        let mut encoder = jpeg_encoder::Encoder::new(&mut encoded, quality);
+        encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_4_4);
+        encoder
+            .encode(rgba.as_raw(), width, height, jpeg_encoder::ColorType::Rgba)
+            .map_err(|err| {
+                TargetError::Protocol(format!("phone screenshot JPEG encode failed: {err}"))
+            })?;
         let base64_len = encoded.len().div_ceil(3) * 4;
         let estimated_json_len =
             base64_len.saturating_add(PHONE_SCREENSHOT_JSON_FIXED_OVERHEAD_BYTES);
@@ -671,20 +814,16 @@ pub fn encode_phone_screenshot_payload(
     }
     let original_png_bytes_len = shot.png_bytes.len();
     let (target_width, target_height) = scaled_screenshot_dims(shot.width, shot.height, max_edge);
-    let resized = if (target_width, target_height) != (shot.width, shot.height) {
-        image::DynamicImage::ImageRgba8(image::imageops::resize(
-            &decoded,
-            target_width,
-            target_height,
-            image::imageops::FilterType::Triangle,
-        ))
-    } else {
-        decoded
-    };
+    let resized_png = (target_width, target_height) != (shot.width, shot.height);
 
     if use_jpeg {
-        let rgb = resized.to_rgb8();
-        let jpeg_bytes = encode_jpeg_with_budget(&rgb, quality)?;
+        let rgba = decoded.into_rgba8();
+        let resized: Cow<'_, RgbaImage> = if resized_png {
+            Cow::Owned(resize_rgba_bilinear(&rgba, target_width, target_height))
+        } else {
+            Cow::Borrowed(&rgba)
+        };
+        let jpeg_bytes = encode_jpeg_with_budget(resized.as_ref(), quality)?;
         let image_width = resized.width();
         let image_height = resized.height();
         let encoded = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
@@ -700,13 +839,23 @@ pub fn encode_phone_screenshot_payload(
             "image_base64": encoded,
         }))
     } else {
-        let resized_png = (target_width, target_height) != (shot.width, shot.height);
         let png_bytes = if resized_png {
+            use image::ImageEncoder;
+            use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+
+            let rgba = decoded.into_rgba8();
+            let resized = resize_rgba_bilinear(&rgba, target_width, target_height);
             let mut bytes = Vec::new();
-            let mut cursor = std::io::Cursor::new(&mut bytes);
-            resized.write_to(&mut cursor, image::ImageFormat::Png).map_err(|err| {
-                TargetError::Protocol(format!("phone screenshot PNG encode failed: {err}"))
-            })?;
+            PngEncoder::new_with_quality(&mut bytes, CompressionType::Fast, FilterType::Sub)
+                .write_image(
+                    resized.as_raw(),
+                    target_width,
+                    target_height,
+                    image::ExtendedColorType::Rgba8,
+                )
+                .map_err(|err| {
+                    TargetError::Protocol(format!("phone screenshot PNG encode failed: {err}"))
+                })?;
             bytes
         } else {
             shot.png_bytes.clone()
@@ -752,6 +901,13 @@ pub struct AndroidPhoneAdapter {
     executor: Arc<dyn AdbExecutor>,
     authorized_serials: Arc<RwLock<BTreeSet<String>>>,
     blocked_serials: Arc<RwLock<BTreeSet<String>>>,
+    /// Optional strict scope: when `Some(set)`, enumeration (`phone_devices`), screenshot,
+    /// and all input actions are restricted strictly to serials in `set` (empty `Some({})`
+    /// allows zero devices instead of meaning "all").
+    pinned_serials: Arc<RwLock<Option<BTreeSet<String>>>>,
+    /// When true, input tools (`phone_tap`, `phone_swipe`, `phone_text`, `phone_keyevent`)
+    /// are omitted from descriptors and rejected at invocation time (`observe` mode).
+    observe_only: bool,
     verified: Arc<RwLock<VerificationState>>,
     timeout: Duration,
     wireless_addresses: Vec<String>,
@@ -774,6 +930,8 @@ impl AndroidPhoneAdapter {
             executor,
             authorized_serials: Arc::new(RwLock::new(BTreeSet::new())),
             blocked_serials: Arc::new(RwLock::new(BTreeSet::new())),
+            pinned_serials: Arc::new(RwLock::new(None)),
+            observe_only: false,
             verified: Arc::new(RwLock::new(VerificationState::default())),
             timeout: Duration::from_millis(DEFAULT_ADB_TIMEOUT_MS),
             wireless_addresses: Vec::new(),
@@ -786,6 +944,49 @@ impl AndroidPhoneAdapter {
     pub fn with_wireless_addresses(mut self, addresses: Vec<String>) -> Self {
         self.wireless_addresses = addresses;
         self
+    }
+
+    /// Pin this adapter strictly to a fixed set of serials for enumeration, observation,
+    /// and input. Unlike `with_allowed_serials`, an empty set here allows ZERO devices.
+    pub fn with_pinned_serials<I, S>(self, serials: I) -> Result<Self, TargetError>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut set = BTreeSet::new();
+        for s in serials {
+            let s = s.into();
+            validate_android_serial(&s)?;
+            set.insert(s);
+        }
+        *self
+            .pinned_serials
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(set);
+        Ok(self)
+    }
+
+    /// Restrict this adapter to read-only discovery and screenshot tools only (`observe` mode).
+    #[must_use]
+    pub fn with_observe_only(mut self, observe_only: bool) -> Self {
+        self.observe_only = observe_only;
+        self
+    }
+
+    fn ensure_serial_in_scope(&self, serial: &str) -> Result<(), TargetError> {
+        let guard = self
+            .pinned_serials
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(pinned) = guard.as_ref()
+            && !pinned.contains(serial)
+        {
+            return Err(TargetError::Unauthorized {
+                target_id: format!("android:{serial}"),
+                reason: format!("serial '{serial}' is outside this task's pinned phone scope"),
+            });
+        }
+        Ok(())
     }
 
     /// Replaces the optional allowlist of serials authorized for input actions.
@@ -887,6 +1088,43 @@ impl AndroidPhoneAdapter {
         self
     }
 
+    /// Returns the resolved `adb` executable path when backed by [`SystemAdbExecutor`].
+    pub fn adb_path(&self) -> Option<&Path> {
+        self.executor.adb_path()
+    }
+
+    /// Queries the active touch/display resolution via `adb -s <serial> shell wm size`,
+    /// preferring `Override size` over `Physical size` to match `adb input tap/swipe`.
+    pub async fn query_display_size(
+        &self,
+        serial: &str,
+        cancel: CancellationToken,
+    ) -> Result<(u32, u32), TargetError> {
+        validate_android_serial(serial)?;
+        let args = vec![
+            "-s".to_owned(),
+            serial.to_owned(),
+            "shell".to_owned(),
+            "wm".to_owned(),
+            "size".to_owned(),
+        ];
+        let out = self.executor.run_adb(&args, self.timeout, cancel).await?;
+        if !out.succeeded() {
+            return Err(TargetError::ExecutionFailed(format!(
+                "adb wm size failed on '{serial}' (exit {:?}): {}",
+                out.status_code,
+                out.stderr.trim()
+            )));
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        parse_wm_size(&stdout).ok_or_else(|| {
+            TargetError::Protocol(format!(
+                "adb wm size for '{serial}' returned unparseable output: {}",
+                stdout.trim()
+            ))
+        })
+    }
+
     /// Runs `adb devices -l` and returns all discovered Android device records.
     pub async fn discover_devices(
         &self,
@@ -976,9 +1214,10 @@ impl AndroidPhoneAdapter {
         let ver = self.verified.read().unwrap_or_else(|e| e.into_inner());
         Ok(records
             .into_iter()
+            .filter(|r| self.ensure_serial_in_scope(&r.serial).is_ok())
             .map(|r| {
                 let verified_controllable =
-                    self.is_serial_permitted(&r.serial) && ver.is_controllable(&r.serial);
+                    !self.observe_only && self.is_serial_permitted(&r.serial) && ver.is_controllable(&r.serial);
                 r.to_target_device_info(verified_controllable)
             })
             .collect())
@@ -1325,7 +1564,13 @@ impl TargetToolRunner for AndroidPhoneAdapter {
             },
         ];
 
-        let has_authorized = true;
+        let has_authorized = !self.observe_only
+            && self
+                .pinned_serials
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_none_or(|set| !set.is_empty());
         if has_authorized {
             tools.extend([
                 TargetToolDescriptor {
@@ -1424,6 +1669,7 @@ impl TargetToolRunner for AndroidPhoneAdapter {
                 PHONE_SCREENSHOT_TOOL => {
                     reject_extra_fields(obj, &["serial", "max_edge", "quality", "format"])?;
                     let serial = require_string_field(obj, "serial")?;
+                    self.ensure_serial_in_scope(serial)?;
                     let max_edge = match obj.get("max_edge") {
                         None | Some(Value::Null) => DEFAULT_SCREENSHOT_MAX_EDGE,
                         Some(_) => require_u32_field(obj, "max_edge")?,
@@ -1454,16 +1700,30 @@ impl TargetToolRunner for AndroidPhoneAdapter {
                     encode_phone_screenshot_payload(&shot.serial, &shot, max_edge, quality, format)
                 }
                 PHONE_TAP_TOOL => {
+                    if self.observe_only {
+                        return Err(TargetError::Unauthorized {
+                            target_id: "android".to_owned(),
+                            reason: "phone_tap is disabled in observe-only mode".to_owned(),
+                        });
+                    }
                     reject_extra_fields(obj, &["serial", "x", "y"])?;
                     let serial = require_string_field(obj, "serial")?;
+                    self.ensure_serial_in_scope(serial)?;
                     let x = require_u32_field(obj, "x")?;
                     let y = require_u32_field(obj, "y")?;
                     self.tap(serial, x, y, cancel).await?;
                     Ok(json!({ "ok": true, "serial": serial, "action": "tap", "x": x, "y": y }))
                 }
                 PHONE_SWIPE_TOOL => {
+                    if self.observe_only {
+                        return Err(TargetError::Unauthorized {
+                            target_id: "android".to_owned(),
+                            reason: "phone_swipe is disabled in observe-only mode".to_owned(),
+                        });
+                    }
                     reject_extra_fields(obj, &["serial", "x1", "y1", "x2", "y2", "duration_ms"])?;
                     let serial = require_string_field(obj, "serial")?;
+                    self.ensure_serial_in_scope(serial)?;
                     let x1 = require_u32_field(obj, "x1")?;
                     let y1 = require_u32_field(obj, "y1")?;
                     let x2 = require_u32_field(obj, "x2")?;
@@ -1483,15 +1743,29 @@ impl TargetToolRunner for AndroidPhoneAdapter {
                     }))
                 }
                 PHONE_TEXT_TOOL => {
+                    if self.observe_only {
+                        return Err(TargetError::Unauthorized {
+                            target_id: "android".to_owned(),
+                            reason: "phone_text is disabled in observe-only mode".to_owned(),
+                        });
+                    }
                     reject_extra_fields(obj, &["serial", "text"])?;
                     let serial = require_string_field(obj, "serial")?;
+                    self.ensure_serial_in_scope(serial)?;
                     let text = require_string_field(obj, "text")?;
                     self.text(serial, text, cancel).await?;
                     Ok(json!({ "ok": true, "serial": serial, "action": "text" }))
                 }
                 PHONE_KEYEVENT_TOOL => {
+                    if self.observe_only {
+                        return Err(TargetError::Unauthorized {
+                            target_id: "android".to_owned(),
+                            reason: "phone_keyevent is disabled in observe-only mode".to_owned(),
+                        });
+                    }
                     reject_extra_fields(obj, &["serial", "keycode"])?;
                     let serial = require_string_field(obj, "serial")?;
+                    self.ensure_serial_in_scope(serial)?;
                     let keycode = require_string_field(obj, "keycode")?;
                     self.keyevent(serial, keycode, cancel).await?;
                     Ok(json!({
@@ -1586,14 +1860,14 @@ mod tests {
 * daemon not running; starting now at tcp:5037
 * daemon started successfully
 List of devices attached
-device-demo-01         device product:demo model:DEMO01 device:demo transport_id:7
+phone-sim-01           device product:sim_phone model:Pixel_9 device:sim transport_id:7
 unauth01               unauthorized usb:1-2 transport_id:4
-offline02              offline transport_id:3
+offline-sim-02         offline transport_id:3
 udev99                 no permissions (missing udev rules) transport_id:9
 ";
         let records = parse_adb_devices_l(sample);
         assert_eq!(records.len(), 4);
-        assert_eq!(records[0].serial, "device-demo-01");
+        assert_eq!(records[0].serial, "phone-sim-01");
         assert_eq!(records[0].state, TargetDeviceState::OnlineObserved);
         let unverified_info = records[0].to_target_device_info(false);
         assert_eq!(unverified_info.state, TargetDeviceState::OnlineObserved);
@@ -1609,7 +1883,7 @@ udev99                 no permissions (missing udev rules) transport_id:9
 
     #[test]
     fn validates_serial_keyevent_and_text_without_shell_injection() {
-        assert!(validate_android_serial("device-demo-01").is_ok());
+        assert!(validate_android_serial("phone-sim-01").is_ok());
         assert!(validate_android_serial("127.0.0.1:5555").is_ok());
         assert!(validate_android_serial("").is_err());
         assert!(validate_android_serial("-d").is_err());
@@ -2044,7 +2318,10 @@ offline1 offline
                 .iter()
                 .find(|d| d.serial == serial && d.is_adb_online())
         } else {
-            devices.iter().find(|d| d.is_adb_online())
+            devices
+                .iter()
+                .find(|d| d.serial == "phone-sim-01" && d.is_adb_online())
+                .or_else(|| devices.iter().find(|d| d.is_adb_online()))
         };
         let Some(online) = selected else {
             eprintln!("skipping live Android read-only check: no matching online device attached");
@@ -2278,5 +2555,238 @@ offline1 offline
             .await
             .unwrap_err();
         assert_eq!(err_format.code(), "invalid_arguments");
+    }
+
+    #[test]
+    fn parse_wm_size_prefers_override_over_physical_and_rejects_invalid() {
+        assert_eq!(
+            parse_wm_size("Physical size: 1440x3200\r\n"),
+            Some((1440, 3200))
+        );
+        assert_eq!(
+            parse_wm_size("Physical size: 1440x3200\r\nOverride size: 1080x2400\r\n"),
+            Some((1080, 2400))
+        );
+        assert_eq!(parse_wm_size("Physical size: 0x2400\n"), None);
+        assert_eq!(parse_wm_size("error: device not found"), None);
+    }
+
+    fn encode_direct_jpeg_444(rgba: &RgbaImage, quality: u8) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut enc = jpeg_encoder::Encoder::new(&mut out, quality);
+        enc.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_4_4);
+        enc.encode(
+            rgba.as_raw(),
+            u16::try_from(rgba.width()).expect("w fits u16"),
+            u16::try_from(rgba.height()).expect("h fits u16"),
+            jpeg_encoder::ColorType::Rgba,
+        )
+        .expect("direct jpeg encode");
+        out
+    }
+
+    fn estimated_jpeg_json_len(jpeg_bytes: usize) -> usize {
+        (jpeg_bytes.div_ceil(3) * 4).saturating_add(PHONE_SCREENSHOT_JSON_FIXED_OVERHEAD_BYTES)
+    }
+
+    #[test]
+    fn p1_5b_phone_screenshot_jpeg_soi_eoi_decode_dims_and_budget_ladder() {
+        let png_bytes = make_phone_screenshot_png(1440, 3200);
+        let shot = validate_png_screenshot("phone-jpeg-01", png_bytes).expect("valid png");
+        let payload = encode_phone_screenshot_payload(
+            "phone-jpeg-01",
+            &shot,
+            DEFAULT_SCREENSHOT_MAX_EDGE,
+            DEFAULT_SCREENSHOT_JPEG_QUALITY,
+            "jpeg",
+        )
+        .expect("jpeg payload");
+
+        let (exp_w, exp_h) =
+            scaled_screenshot_dims(shot.width, shot.height, DEFAULT_SCREENSHOT_MAX_EDGE);
+        assert_eq!(payload["serial"], json!("phone-jpeg-01"));
+        assert_eq!(payload["width"], json!(shot.width));
+        assert_eq!(payload["height"], json!(shot.height));
+        assert_eq!(payload["image_width"], json!(exp_w));
+        assert_eq!(payload["image_height"], json!(exp_h));
+        assert_eq!(payload["mime_type"], json!("image/jpeg"));
+        assert_eq!(payload["original_png_bytes_len"], json!(shot.png_bytes.len()));
+        assert!(payload.get("png_base64").is_none());
+
+        let jpeg_bytes = base64::engine::general_purpose::STANDARD
+            .decode(payload["image_base64"].as_str().expect("image_base64"))
+            .expect("valid base64");
+        assert_eq!(payload["bytes_len"], json!(jpeg_bytes.len()));
+        assert_eq!(&jpeg_bytes[..2], &[0xFF, 0xD8], "JPEG SOI marker");
+        assert_eq!(
+            &jpeg_bytes[jpeg_bytes.len() - 2..],
+            &[0xFF, 0xD9],
+            "JPEG EOI marker"
+        );
+        assert!(
+            estimated_jpeg_json_len(jpeg_bytes.len())
+                <= PHONE_SCREENSHOT_JSON_SOFT_LIMIT_BYTES
+        );
+        let decoded = image::load_from_memory_with_format(&jpeg_bytes, image::ImageFormat::Jpeg)
+            .expect("independent JPEG decode");
+        assert_eq!((decoded.width(), decoded.height()), (exp_w, exp_h));
+
+        // Same-fixture isolated timing A/B: FIR vs Triangle, SIMD jpeg-encoder vs image JpegEncoder.
+        let rgba = decoded_reference_rgba(&shot);
+        for _ in 0..2 {
+            std::hint::black_box(resize_rgba_bilinear(&rgba, exp_w, exp_h));
+        }
+        let mut fir_t = Vec::new();
+        let mut tri_t = Vec::new();
+        let mut simd_jpeg_t = Vec::new();
+        let mut img_jpeg_t = Vec::new();
+        for _ in 0..8 {
+            let t0 = std::time::Instant::now();
+            std::hint::black_box(resize_rgba_bilinear(&rgba, exp_w, exp_h));
+            fir_t.push(t0.elapsed());
+
+            let t1 = std::time::Instant::now();
+            std::hint::black_box(image::imageops::resize(
+                &rgba,
+                exp_w,
+                exp_h,
+                image::imageops::FilterType::Triangle,
+            ));
+            tri_t.push(t1.elapsed());
+
+            let resized = resize_rgba_bilinear(&rgba, exp_w, exp_h);
+            let t2 = std::time::Instant::now();
+            std::hint::black_box(encode_jpeg_with_budget(&resized, 82).expect("simd jpeg"));
+            simd_jpeg_t.push(t2.elapsed());
+
+            let rgb = image::DynamicImage::ImageRgba8(resized.clone()).to_rgb8();
+            let t3 = std::time::Instant::now();
+            let mut legacy = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut legacy, 82)
+                .encode_image(&rgb)
+                .expect("legacy jpeg");
+            std::hint::black_box(legacy);
+            img_jpeg_t.push(t3.elapsed());
+        }
+        fir_t.sort();
+        tri_t.sort();
+        simd_jpeg_t.sort();
+        img_jpeg_t.sort();
+        eprintln!(
+            "P1-5b phone 1440x3200->{exp_w}x{exp_h} p50: FIR={:.3} ms vs Triangle={:.3} ms; JPEG q82 SIMD={:.3} ms vs image JpegEncoder={:.3} ms",
+            fir_t[4].as_secs_f64() * 1000.0,
+            tri_t[4].as_secs_f64() * 1000.0,
+            simd_jpeg_t[4].as_secs_f64() * 1000.0,
+            img_jpeg_t[4].as_secs_f64() * 1000.0
+        );
+
+        // First-rung quality is used unchanged when under budget (byte-identical to direct q82).
+        let small = RgbaImage::from_pixel(64, 64, image::Rgba([40, 120, 200, 255]));
+        assert_eq!(
+            encode_jpeg_with_budget(&small, 82).expect("small jpeg"),
+            encode_direct_jpeg_444(&small, 82),
+            "under-budget payload must keep requested first-rung quality"
+        );
+
+        // Budget ladder steps down on an over-budget high-entropy frame until under soft limit.
+        let mut noise = RgbaImage::new(1280, 960);
+        let mut state: u64 = 0x243F_6A88_85A3_08D3;
+        for px in noise.as_mut().chunks_exact_mut(4) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            px[0] = state as u8;
+            px[1] = (state >> 16) as u8;
+            px[2] = (state >> 32) as u8;
+            px[3] = 255;
+        }
+        let q100_only = encode_direct_jpeg_444(&noise, 100);
+        assert!(
+            estimated_jpeg_json_len(q100_only.len()) > PHONE_SCREENSHOT_JSON_SOFT_LIMIT_BYTES,
+            "fixture q100 must exceed soft limit so ladder is genuinely exercised"
+        );
+        let budgeted = encode_jpeg_with_budget(&noise, 100).expect("budgeted noise jpeg");
+        assert_eq!(&budgeted[..2], &[0xFF, 0xD8]);
+        assert_eq!(&budgeted[budgeted.len() - 2..], &[0xFF, 0xD9]);
+        assert!(
+            estimated_jpeg_json_len(budgeted.len()) <= PHONE_SCREENSHOT_JSON_SOFT_LIMIT_BYTES,
+            "ladder must reach a quality within PHONE_SCREENSHOT_JSON_SOFT_LIMIT_BYTES (got {} jpeg bytes)",
+            budgeted.len()
+        );
+        assert_ne!(
+            budgeted, q100_only,
+            "over-budget frame must step down from q100"
+        );
+        let decoded_budgeted =
+            image::load_from_memory_with_format(&budgeted, image::ImageFormat::Jpeg)
+                .expect("budgeted jpeg decodes independently");
+        assert_eq!((decoded_budgeted.width(), decoded_budgeted.height()), (1280, 960));
+    }
+
+    fn decoded_reference_rgba(shot: &PhoneScreenshot) -> RgbaImage {
+        image::load_from_memory_with_format(&shot.png_bytes, image::ImageFormat::Png)
+            .expect("decode source png")
+            .into_rgba8()
+    }
+
+    #[test]
+    fn p1_5b_phone_screenshot_png_fast_sub_lossless_and_alias_fields() {
+        let (src_w, src_h) = (900u32, 1600u32);
+        let src_rgba = RgbaImage::from_fn(src_w, src_h, |x, y| {
+            image::Rgba([
+                (x * 255 / src_w) as u8,
+                (y * 255 / src_h) as u8,
+                ((x ^ y) & 0xff) as u8,
+                ((x + y) % 256) as u8,
+            ])
+        });
+        let mut png_cursor = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(src_rgba.clone())
+            .write_to(&mut png_cursor, image::ImageFormat::Png)
+            .expect("encode RGBA fixture png");
+        let src_png = png_cursor.into_inner();
+        let shot = validate_png_screenshot("phone-png-01", src_png).expect("valid RGBA png");
+
+        let max_edge = 720u32;
+        let payload =
+            encode_phone_screenshot_payload("phone-png-01", &shot, max_edge, 82, "png")
+                .expect("png payload");
+        let (exp_w, exp_h) = scaled_screenshot_dims(src_w, src_h, max_edge);
+        assert_eq!((exp_w, exp_h), (405, 720));
+
+        assert_eq!(payload["serial"], json!("phone-png-01"));
+        assert_eq!(payload["width"], json!(src_w));
+        assert_eq!(payload["height"], json!(src_h));
+        assert_eq!(payload["image_width"], json!(exp_w));
+        assert_eq!(payload["image_height"], json!(exp_h));
+        assert_eq!(payload["mime_type"], json!("image/png"));
+        assert_eq!(payload["original_png_bytes_len"], json!(shot.png_bytes.len()));
+        assert_eq!(payload["image_base64"], payload["png_base64"]);
+
+        let png_bytes = base64::engine::general_purpose::STANDARD
+            .decode(payload["png_base64"].as_str().expect("png_base64"))
+            .expect("valid base64");
+        assert_eq!(payload["bytes_len"], json!(png_bytes.len()));
+        assert!(png_bytes.starts_with(&PNG_MAGIC));
+        let decoded_png = image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png)
+            .expect("independent PNG decode");
+        assert_eq!((decoded_png.width(), decoded_png.height()), (exp_w, exp_h));
+        let expected_resized = resize_rgba_bilinear(&src_rgba, exp_w, exp_h);
+        assert_eq!(
+            decoded_png.to_rgba8().as_raw(),
+            expected_resized.as_raw(),
+            "Fast+Sub PNG must be lossless for exact resized RGBA pixels (including alpha)"
+        );
+
+        // Unscaled PNG returns original bytes untouched and preserves all fields.
+        let full = encode_phone_screenshot_payload("phone-png-01", &shot, 0, 82, "png")
+            .expect("unscaled png");
+        assert_eq!(full["image_width"], json!(src_w));
+        assert_eq!(full["image_height"], json!(src_h));
+        assert_eq!(full["image_base64"], full["png_base64"]);
+        let full_bytes = base64::engine::general_purpose::STANDARD
+            .decode(full["png_base64"].as_str().expect("png_base64"))
+            .expect("valid base64");
+        assert_eq!(full_bytes, shot.png_bytes);
     }
 }

@@ -1,4 +1,4 @@
-// Ported and adapted from upstream trycua/cua (libs/cua-driver/rust/crates/cua-driver-sdk/src/lib.rs:1-24,260-294,1348-1390,2019)
+// Ported and adapted from donors/cua/libs/cua-driver/rust/crates/cua-driver-sdk/src/lib.rs:1-24,260-294,1348-1390,2019
 //! Versioned C ABI and UniFFI shell for the RustCUA IPC-only driver SDK.
 //!
 //! Every runtime operation travels to the E1 service as one

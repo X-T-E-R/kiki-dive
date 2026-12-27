@@ -1,6 +1,8 @@
 [workspace]
 members = [
     "crates/cua-contract",
+    "crates/cua-screen-wire",
+    "crates/cua-devices",
     "crates/cua-a11y",
     "crates/cua-a11y/xa11y-core",
     "crates/cua-a11y/xa11y-windows",
@@ -11,6 +13,8 @@ members = [
     "crates/cua-browser",
     "crates/cua-brain",
     "crates/cua-targets",
+    "crates/cua-devices-remote",
+    "crates/cua-devices-android",
     "crates/kiki-desktop-core",
     "crates/zenpi-embedded",
     "crates/cua-hud-overlay",
@@ -24,7 +28,7 @@ exclude = ["workers/cua-perception", "vendor/crossterm", "vendor/nsh"]
 resolver = "2"
 
 [workspace.lints.rust]
-# Safer unsafe
+# Safer unsafe (donors/IronRDP/Cargo.toml:50-55)
 unsafe_op_in_unsafe_fn = "warn"
 invalid_reference_casting = "warn"
 unused_unsafe = "warn"
@@ -37,7 +41,7 @@ unused_lifetimes = "warn"
 noop_method_call = "warn"
 
 [workspace.lints.clippy]
-# Safer unsafe
+# Safer unsafe (donors/IronRDP/Cargo.toml:84-94)
 undocumented_unsafe_blocks = "warn"
 unnecessary_safety_comment = "warn"
 missing_safety_doc = "warn"
@@ -45,7 +49,7 @@ transmute_ptr_to_ptr = "warn"
 as_ptr_cast_mut = "warn"
 cast_ptr_alignment = "warn"
 ptr_cast_constness = "warn"
-# Correctness & zero-panic lints in production (tests relaxed via clippy.toml)
+# Correctness & Zero-Panic in prod (donors/IronRDP/Cargo.toml:107-120 + clippy.toml allow-*-in-tests)
 unwrap_used = "warn"
 panic = "warn"
 get_unwrap = "warn"
@@ -54,7 +58,7 @@ mem_forget = "warn"
 rc_mutex = "warn"
 large_futures = "warn"
 clone_on_ref_ptr = "warn"
-# Explicitly suppress noisy style lints on systems code
+# Explicitly suppress Rust 1.96+ noisy style lints on systems code (donors/arcbox/Cargo.toml:366-370)
 collapsible_if = "allow"
 duration_suboptimal_units = "allow"
 manual_is_multiple_of = "allow"
@@ -64,15 +68,23 @@ name = "deskdive"
 version = "0.4.1"
 edition = "2024"
 rust-version = "1.89"
-description = "Kiki Dive core desktop control runtime, overlay HUD, and MCP server"
-repository = "https://github.com/X-T-E-R/kiki-dive"
-homepage = "https://x-t-e-r.github.io/kiki-dive/"
+description = "Native Rust real-time voice and vision desktop control agent"
+repository = "https://github.com/lymvista/DeskDive"
+homepage = "https://lymvista.github.io/DeskDive/"
 license = "MIT OR Apache-2.0"
 
 [[bin]]
 name = "deskdive"
 path = "src/main.rs"
 required-features = ["byok", "audio", "recording", "tui", "i18n"]
+
+[[test]]
+name = "mcp_queue_stop"
+path = "tests/wu-1.2/mcp_queue_stop.rs"
+
+[[test]]
+name = "wu21_same_frame_pool"
+path = "tests/wu-2.1/v1_same_frame_pool.rs"
 
 [features]
 default = ["byok", "audio", "recording", "tui", "i18n", "tray", "ego-service", "rmcp"]
@@ -100,15 +112,19 @@ byok = [
     "dep:rmcp",
     "dep:rusqlite",
     "dep:rustls",
+    "dep:schemars",
+    "dep:sha2",
     "dep:tiny-skia",
     "dep:tokio-tungstenite",
     "dep:toml",
     "dep:toml_edit",
     "dep:unicode-segmentation",
     "dep:unicode-width",
+    "wic-jpeg",
 ]
 audio = ["dep:cpal"]
 winrt-tts = ["dep:windows"]
+wic-jpeg = ["dep:windows"]
 recording = []
 tui = ["dep:ratatui", "dep:crossterm"]
 i18n = ["dep:sys-locale"]
@@ -148,6 +164,7 @@ rmcp = { version = "3.5.1", optional = true, features = ["transport-io"] }
 rmp-serde = "1"
 rusqlite = { version = "0.32", features = ["bundled"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
+schemars = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_bytes = "0.11"
 serde_json = "1"
@@ -188,7 +205,19 @@ zbus = { version = "6.6", optional = true, default-features = false, features = 
 cpal = { version = "0.18.2", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.101", optional = true, features = ["Foundation", "Media_Core", "Media_SpeechSynthesis", "Storage_Streams"] }
+windows = { version = "0.101", optional = true, features = [
+    "Foundation",
+    "Media_Core",
+    "Media_SpeechSynthesis",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Graphics_Imaging",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+] }
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -204,7 +233,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring"]
 cc = "1.14"
 
 [profile.dev.package."*"]
-# Speed up debug image encoding and capture
+# Speed up debug image encoding and capture (donors/arcbox/Cargo.toml:388-390)
 opt-level = 2
 
 [profile.release]

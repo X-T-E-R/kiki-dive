@@ -3,7 +3,7 @@
 //!
 //! - Preserves exact `screenshotId`, `logicalSize`, and `cropBounds` from `/v1/observe`.
 //! - Sends `/v1/act` with `coordinateMode = "target_pixels"` and the latest valid
-//!   `screenshotId`.
+//!   `screenshotId` (`SKYDIVE_UNIVERSAL_SURFACE_MAPPING_63A.md` §7.2).
 //! - Detects `takeoverActive` / `TargetError::HumanTakeover` and immediately
 //!   transitions the tile to [`TileState::HumanTakeover`] (`HUMAN` read-only badge).
 

@@ -3,7 +3,7 @@ name = "rust-cua"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Kiki Dive CLI, resident daemon, and stdio MCP server (run/daemon/mcp/history/doctor/bench/skydive/console)"
+description = "Form B single binary for RustCUA (run/daemon/mcp/history/doctor/bench/skydive/console)"
 license = "MIT OR Apache-2.0"
 
 [[bin]]
@@ -25,10 +25,14 @@ clap = { version = "4", features = ["derive"] }
 cua-brain = { path = "../../crates/cua-brain", features = ["skydive-client", "zenpi"] }
 cua-browser = { path = "../../crates/cua-browser" }
 cua-contract = { path = "../../crates/cua-contract", features = ["delivery"] }
+cua-devices = { path = "../../crates/cua-devices", features = ["all-devices"] }
+cua-devices-android = { path = "../../crates/cua-devices-android", default-features = false, features = ["adb"] }
+cua-devices-remote = { path = "../../crates/cua-devices-remote", default-features = false }
 cua-targets = { path = "../../crates/cua-targets" }
 deskdive = { path = "../..", default-features = false, features = ["byok", "audio", "recording", "tui", "i18n", "tray", "ego-service", "rmcp"] }
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+openh264 = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 subtle = "2"
@@ -50,6 +54,8 @@ yuvutils-rs = "0.8"
 
 [dev-dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+sha2 = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "test-util"] }
 tokio-tungstenite = "0.30"

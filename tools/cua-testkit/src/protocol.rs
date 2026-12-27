@@ -1,5 +1,5 @@
 //! Shared wire contract between the Win32 receiver fixture process (`cua-win32-fixture`) and the
-//! experiment harness (`cua-fixture-harness`). Every struct here is serialized as JSON across a real
+//! experiment harness (`cua-wu11-harness`). Every struct here is serialized as JSON across a real
 //! process boundary; both sides use these exact definitions.
 
 use serde::{Deserialize, Serialize};
@@ -27,7 +27,7 @@ pub const FOREGROUND_A_INITIAL_SEL: (u32, u32) = (5, 25);
 /// Background Form B's initial EDIT text.
 pub const FORM_B_INITIAL_TEXT: &str = "INITIAL_VALUE";
 /// Background write payload used by experiment 1.
-pub const FORM_B_SAVE_PAYLOAD: &str = "FORM_B_BG_SAVE_PAYLOAD_2026";
+pub const FORM_B_SAVE_PAYLOAD: &str = "WU11_BG_SAVE_PAYLOAD_2026";
 /// Approval token carried by the experiment 2 `SavedRef`.
 pub const EXP2_APPROVAL_TOKEN: &str = "consent-exp2-v1";
 
@@ -198,7 +198,7 @@ mod tests {
         assert_eq!(
             value,
             json!({
-                "text": "FORM_B_BG_SAVE_PAYLOAD_2026",
+                "text": "WU11_BG_SAVE_PAYLOAD_2026",
                 "modified": true,
                 "save_count": 1,
                 "edit_hwnd": 4242,

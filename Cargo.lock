@@ -927,8 +927,10 @@ version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "45b4c992923b8e9b6bbf40cbc26a6e531c07c128d8baf2ec9ff67fddbfaf88b5"
 dependencies = [
+ "block-buffer 0.12.2",
  "crypto-common 0.2.2",
  "inout 0.2.6",
+ "zeroize",
 ]
 
 [[package]]
@@ -1435,6 +1437,7 @@ dependencies = [
  "bytes",
  "cosmic-text",
  "cua-contract",
+ "fast_image_resize",
  "futures",
  "image",
  "libloading",
@@ -1496,6 +1499,78 @@ dependencies = [
 ]
 
 [[package]]
+name = "cua-devices"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "cua-contract",
+ "cua-devices-android",
+ "cua-devices-remote",
+ "cua-screen-wire",
+ "deskdive",
+ "futures",
+ "image",
+ "parking_lot",
+ "rmp-serde",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "toml_edit 0.25.22+spec-1.1.0",
+ "tracing",
+ "uuid",
+ "xxhash-rust",
+ "zeroize",
+]
+
+[[package]]
+name = "cua-devices-android"
+version = "0.1.0"
+dependencies = [
+ "fastrand",
+ "image",
+ "openh264",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "windows-sys 0.101.0",
+ "yuvutils-rs",
+]
+
+[[package]]
+name = "cua-devices-remote"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "cipher 0.5.3",
+ "cua-contract",
+ "des",
+ "deskdive",
+ "flate2",
+ "futures",
+ "image",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "windows-sys 0.101.0",
+ "zeroize",
+]
+
+[[package]]
 name = "cua-hud-overlay"
 version = "0.1.0"
 dependencies = [
@@ -1532,6 +1607,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cua-screen-wire"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
 name = "cua-targets"
 version = "0.1.0"
 dependencies = [
@@ -1540,9 +1626,12 @@ dependencies = [
  "cua-brain",
  "cua-browser",
  "cua-contract",
+ "cua-devices",
+ "fast_image_resize",
  "futures",
  "http",
  "image",
+ "jpeg-encoder",
  "reqwest 0.12.28",
  "rmcp",
  "serde",
@@ -1757,6 +1846,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "des"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "916a94e407b54f9034d71dd748234cd1e516ced6284009906ae246f177eafe5a"
+dependencies = [
+ "cipher 0.5.3",
+]
+
+[[package]]
 name = "deskdive"
 version = "0.4.1"
 dependencies = [
@@ -1790,6 +1888,7 @@ dependencies = [
  "rmp-serde",
  "rusqlite",
  "rustls",
+ "schemars",
  "serde",
  "serde_bytes",
  "serde_json",
@@ -5569,14 +5668,20 @@ dependencies = [
  "cua-brain",
  "cua-browser",
  "cua-contract",
+ "cua-devices",
+ "cua-devices-android",
+ "cua-devices-remote",
  "cua-targets",
  "deskdive",
  "fast_image_resize",
  "futures",
  "image",
+ "openh264",
  "reqwest 0.12.28",
+ "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "subtle",
  "tempfile",
  "thiserror 2.0.21",

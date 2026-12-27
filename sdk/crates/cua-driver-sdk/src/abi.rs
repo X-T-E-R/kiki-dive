@@ -1,4 +1,4 @@
-// Ported and adapted from upstream trycua/cua (libs/cua-driver/rust/crates/cua-driver-sdk/src/abi.rs:36-109,
+// Ported and adapted from donors/cua/libs/cua-driver/rust/crates/cua-driver-sdk/src/abi.rs:36-109,
 // 143-171, 391-456, 473-708, 710-1180, 1842-1863, 1865-2044
 //! Stable C ABI below the UniFFI shell for the RustCUA IPC-only SDK.
 //!
@@ -993,7 +993,7 @@ mod tests {
 
     #[test]
     fn metadata_and_tool_inventory_report_ipc_only_surface() {
-        let options = br#"{"ipc_endpoint":"\\\\.\\pipe\\cua-sdk-unit-test-absent","timeout_ms":50}"#;
+        let options = br#"{"ipc_endpoint":"\\\\.\\pipe\\cua-wu12-unit-test-absent","timeout_ms":50}"#;
         let mut handle = ptr::null_mut();
         let mut error = CuaDriverBuffer::empty();
         // SAFETY: valid input slice and out pointers for the duration of the call.
@@ -1011,7 +1011,7 @@ mod tests {
         assert_eq!(metadata["native_desktop_write"], false);
         assert_eq!(metadata["embedded"], false);
         assert_eq!(metadata["ipc_protocol_version"], 2);
-        assert_eq!(metadata["ipc_endpoint"], r"\\.\pipe\cua-sdk-unit-test-absent");
+        assert_eq!(metadata["ipc_endpoint"], r"\\.\pipe\cua-wu12-unit-test-absent");
 
         let mut tools_buffer = CuaDriverBuffer::empty();
         // SAFETY: valid handle, out buffers, and error pointer.

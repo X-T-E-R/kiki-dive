@@ -2,7 +2,7 @@
 //! the optional perception worker.
 //!
 //! The single-frame ceilings mirror `cua-perception/1` validation in
-//! `upstream trycua/cua (libs/cua-driver/rust/crates/cua-perception/src/lib.rs:30-35)`
+//! `donors/cua/libs/cua-driver/rust/crates/cua-perception/src/lib.rs:30-35`
 //! (commit `b3a4fcebd8f089a362d06e4df4e1a5db95491189`); this module adapts them
 //! for RustCUA's full-image coordinate contract and deterministic region merge.
 

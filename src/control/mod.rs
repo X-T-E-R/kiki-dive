@@ -767,6 +767,8 @@ pub struct ControlHandle {
     direct_host: desktop_ops::DirectHost,
     boundary: Arc<std::sync::Mutex<SessionBoundary>>,
     browser_stop_hub: Arc<BrowserStopHub>,
+    lease_end_hook: Arc<std::sync::Mutex<Option<Arc<dyn Fn(GrantId) + Send + Sync>>>>,
+    external_local_write_active: Arc<std::sync::Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>>,
     #[cfg(feature = "byok")]
     event_hub: Option<crate::delivery::RuntimeEventHub>,
     service_instance_id: uuid::Uuid,
@@ -872,6 +874,8 @@ impl ControlHandle {
         let approvers = owner.approvers();
         let boundary = owner.boundary();
         let browser_stop_hub = owner.browser_stop_hub();
+        let lease_end_hook = owner.lease_end_hook();
+        let external_local_write_active = owner.external_local_write_active();
         owner.listen();
         owner.present().await?;
         owner.refresh_local_panel();
@@ -886,6 +890,8 @@ impl ControlHandle {
             direct_host,
             boundary,
             browser_stop_hub,
+            lease_end_hook,
+            external_local_write_active,
             #[cfg(feature = "byok")]
             event_hub,
             service_instance_id,
@@ -922,6 +928,26 @@ impl ControlHandle {
 
     pub fn browser_stop_hub(&self) -> Arc<BrowserStopHub> {
         self.browser_stop_hub.clone()
+    }
+
+    /// Register a synchronous callback invoked whenever the control owner
+    /// expires a TTL lease or reclaims a dead-holder lease.
+    pub fn set_on_lease_ended(&self, hook: Arc<dyn Fn(GrantId) + Send + Sync>) {
+        *self
+            .lease_end_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    /// Register a lightweight probe reporting whether another in-process local
+    /// writer (e.g. `cua-devices::DeviceRuntime`) currently holds active write
+    /// authority on `PhysicalDomainKey::Local`, so coexistence `auto_yield`
+    /// reacts to human pointer/keyboard motion during device writes as well.
+    pub fn set_external_local_write_active(&self, probe: Arc<dyn Fn() -> bool + Send + Sync>) {
+        *self
+            .external_local_write_active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(probe);
     }
 
     /// Live hotkey, speech, approval and HUD state for the local UI.
@@ -1574,6 +1600,102 @@ impl ControlHandle {
             return Err(ControlError::Blocked(after.state));
         }
         Ok(built)
+    }
+
+    /// Truly passive observation view for Form B concurrent `observe` mode.
+    ///
+    /// Uses [`Self::observe_passive`] so it never mutates the foreground writer's
+    /// `status.observation_id` or 16-slot execution observation pool, while still
+    /// encoding the requested image view and bounded accessibility snapshot.
+    #[cfg(feature = "byok")]
+    pub async fn observe_view_passive(
+        &self,
+        req: cua_contract::ObserveViewRequest,
+    ) -> Result<(cua_contract::ObservationMeta, Vec<u8>), ControlError> {
+        use desktop_ops::{
+            ViewBuildError, build_fresh_observation_view_with_prefetched_ax,
+            build_passive_roi_observation_view_with_prefetched_ax,
+        };
+        let map_view_err = |err: ViewBuildError| match err {
+            ViewBuildError::Evicted(_) | ViewBuildError::StaleOrUnknown(_) => {
+                ControlError::StaleBinding(err.to_string())
+            }
+            ViewBuildError::Invalid(msg) => ControlError::InvalidRequest(msg),
+            ViewBuildError::Encode(msg) => ControlError::Desktop(DesktopError::Backend(msg)),
+        };
+        if let Some((mw, mh)) = req.capture.max_size
+            && (mw == 0 || mh == 0)
+        {
+            return Err(ControlError::InvalidRequest(format!(
+                "max_size ({mw}, {mh}) requires positive width and height"
+            )));
+        }
+        let before = self.boundary_snapshot();
+        let mut capture = req.capture.clone();
+        capture.max_size = None;
+        let a11y_config = desktop_ops::effective_a11y_config_for_request(&req);
+        let hint_window_id = req
+            .include_accessibility
+            .then(|| self.desktop.foreground_window_id_hint())
+            .flatten();
+        let snapshot_scope = Some((
+            before.session_id.clone(),
+            before.generation_id,
+            before.execution_epoch,
+            None,
+        ));
+        let ax_prefetch_fut = async {
+            if let Some(win_id) = hint_window_id.as_deref() {
+                Some(
+                    desktop_ops::accessibility_summary_with_scope(
+                        &self.desktop,
+                        Some(win_id),
+                        a11y_config,
+                        snapshot_scope,
+                    )
+                    .await,
+                )
+            } else {
+                None
+            }
+        };
+        if let Some(roi) = req.roi {
+            let capture_fut = self.desktop.observe_passive_roi(capture, roi);
+            let (obs_res, prefetched_ax) = tokio::join!(capture_fut, ax_prefetch_fut);
+            let passive_roi = obs_res.map_err(|err| match err {
+                DesktopError::InvalidInput(msg) => ControlError::InvalidRequest(msg),
+                other => ControlError::Desktop(other),
+            })?;
+            let status = self.status().await?;
+            return build_passive_roi_observation_view_with_prefetched_ax(
+                &self.desktop,
+                passive_roi,
+                &req,
+                status.session_id,
+                status.generation_id,
+                status.execution_epoch,
+                status.scene_revision,
+                prefetched_ax,
+            )
+            .await
+            .map_err(map_view_err);
+        }
+        let capture_fut = self.observe_passive(capture);
+        let (obs_res, prefetched_ax) = tokio::join!(capture_fut, ax_prefetch_fut);
+        let obs = obs_res?;
+        let status = self.status().await?;
+        build_fresh_observation_view_with_prefetched_ax(
+            &self.desktop,
+            obs,
+            &req,
+            status.session_id,
+            status.generation_id,
+            status.execution_epoch,
+            status.scene_revision,
+            prefetched_ax,
+        )
+        .await
+        .map_err(map_view_err)
     }
 
     pub async fn stop(&self) -> Result<(), ControlError> {

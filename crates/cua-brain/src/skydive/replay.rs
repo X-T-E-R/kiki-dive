@@ -2,7 +2,7 @@
 //! single shared [`super::InboundProtocolEngine`] + [`super::execute_ready_batch`].
 //!
 //! Ported from `freefall/examples/replay.rs` (MIT), seamlessly reading all three
-//! Skydive trace shapes emitted by [`super::recorder::SessionRecorder`] or upstream reference recorders:
+//! Skydive trace shapes emitted by [`super::recorder::SessionRecorder`] or donors:
 //!
 //! 1. Unified / `freefall` `Trace` lines: `{"ts", "dir": "in", "event": {...}}`
 //!    (also the shape emitted by [`super::recorder::SessionRecorder::record_inbound`]).

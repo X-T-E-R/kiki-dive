@@ -1,5 +1,5 @@
-//! Resident user-message delivery service, SQLite store, single-writer
-//! runtime event bus, and dual-gate TTS scheduler.
+//! Form B resident user-message delivery service, SQLite store, single-writer
+//! runtime event bus, and dual-gate TTS scheduler (`USER_MESSAGE_AND_TOOL_MAPPING_63A.md`).
 
 pub mod clock;
 pub mod event_bus;

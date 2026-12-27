@@ -1,0 +1,802 @@
+[
+  {
+    "accesses": [
+      {
+        "kind": "all"
+      }
+    ],
+    "description": "Snapshot, refresh, select, manage device lifecycle (pair/connect/disconnect/reconnect/forget/bind/open_client), or toggle takeover across local displays/windows, Android phones, and remote desktops (uu-device:*, uu:*, pve:*, vnc:*, v42:*).",
+    "disclosure": "inline",
+    "name": "dive_targets",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "default": "list",
+          "description": "list returns cached L0 snapshot; refresh probes sources; select sets scope target; lifecycle ops manage device connection.",
+          "enum": [
+            "list",
+            "refresh",
+            "select",
+            "takeover",
+            "pair",
+            "connect",
+            "disconnect",
+            "reconnect",
+            "forget",
+            "bind",
+            "open_client"
+          ],
+          "type": "string"
+        },
+        "address": {
+          "description": "Endpoint address for wireless pair/connect.",
+          "type": "string"
+        },
+        "credentialRef": {
+          "description": "One-time host-issued reference for transient credentials (never raw secrets).",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Short reason note recorded with takeover or lifecycle calls.",
+          "type": "string"
+        },
+        "requestId": {
+          "description": "Caller idempotency call ID for deduplication.",
+          "type": "string"
+        },
+        "sessionId": {
+          "description": "Enumerated live window/session instance reference for bind.",
+          "type": "string"
+        },
+        "sshHost": {
+          "description": "SSH host alias for tunneled VNC routes.",
+          "type": "string"
+        },
+        "takeoverActive": {
+          "description": "For takeover: true sets agent pause; false releases agent pause (human locks release from Dive Preview).",
+          "type": "boolean"
+        },
+        "targetId": {
+          "description": "Canonical target key (local:primary, local:monitor-N, local:window:<hwnd>, phone:<serial>, uu-device:<id>, pve:<ssh>:<vmid>, vnc:<host>:<port>, v42:<computer>:desktop).",
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "schemaVersion": 1
+  },
+  {
+    "accesses": [
+      {
+        "kind": "all"
+      }
+    ],
+    "concurrencySafe": true,
+    "description": "Capture a single frame, pointer/foreground/power metadata, screenshotId geometry guard, and optional bounded accessibility controls from the selected or specified target.",
+    "disclosure": "inline",
+    "name": "dive_observe",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "coordinateMode": {
+          "default": "normalized_1000",
+          "enum": [
+            "normalized_1000",
+            "normalized_01",
+            "target_pixels",
+            "image_pixels"
+          ],
+          "type": "string"
+        },
+        "format": {
+          "enum": [
+            "png",
+            "jpeg"
+          ],
+          "type": "string"
+        },
+        "includeAccessibility": {
+          "default": false,
+          "description": "Explicitly request bounded accessibility nodes (never enabled implicitly; forbidden on Tier S vision-only targets).",
+          "type": "boolean"
+        },
+        "maxAccessibilityDepth": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "maxAccessibilityNodes": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "maxHeight": {
+          "default": 900,
+          "description": "Optional max output height in pixels (0 = native unscaled).",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "maxWidth": {
+          "default": 1280,
+          "description": "Optional max output width in pixels (0 = native unscaled).",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "overlay": {
+          "default": "none",
+          "enum": [
+            "none",
+            "grid",
+            "som"
+          ],
+          "type": "string"
+        },
+        "quality": {
+          "maximum": 100,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "targetId": {
+          "description": "Optional canonical target key; defaults to selected target.",
+          "type": "string"
+        },
+        "zoom": {
+          "additionalProperties": false,
+          "properties": {
+            "height": {
+              "type": "number"
+            },
+            "width": {
+              "type": "number"
+            },
+            "x": {
+              "type": "number"
+            },
+            "y": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "x",
+            "y",
+            "width",
+            "height"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "schemaVersion": 1
+  },
+  {
+    "accesses": [
+      {
+        "kind": "all"
+      }
+    ],
+    "description": "Execute 1..16 ordered deterministic micro-actions on one bound device target under physical input-domain arbitration, geometry guard, and optional post-action observation.",
+    "disclosure": "inline",
+    "name": "dive_act",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "actions": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "argv": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
+              "box": {
+                "description": "[x, y, width, height] in coordinateMode.",
+                "items": {
+                  "type": "number"
+                },
+                "maxItems": 4,
+                "minItems": 4,
+                "type": "array"
+              },
+              "button": {
+                "enum": [
+                  "left",
+                  "right",
+                  "middle"
+                ],
+                "type": "string"
+              },
+              "count": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "deltaX": {
+                "type": "number"
+              },
+              "deltaY": {
+                "type": "number"
+              },
+              "durationMs": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "endX": {
+                "type": "number"
+              },
+              "endY": {
+                "type": "number"
+              },
+              "key": {
+                "type": "string"
+              },
+              "keys": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "kind": {
+                "enum": [
+                  "click",
+                  "move",
+                  "mouse_down",
+                  "mouse_up",
+                  "drag",
+                  "scroll",
+                  "type",
+                  "key",
+                  "hold_key",
+                  "wait",
+                  "clipboard_get",
+                  "clipboard_set",
+                  "long_press",
+                  "wake",
+                  "sleep",
+                  "ime",
+                  "launch",
+                  "open_url",
+                  "shell",
+                  "rotate",
+                  "shade",
+                  "appearance"
+                ],
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "mode": {
+                "enum": [
+                  "auto",
+                  "unicode",
+                  "clipboard"
+                ],
+                "type": "string"
+              },
+              "modifiers": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "raw": {
+                "type": "boolean"
+              },
+              "root": {
+                "type": "boolean"
+              },
+              "startX": {
+                "type": "number"
+              },
+              "startY": {
+                "type": "number"
+              },
+              "submit": {
+                "type": "boolean"
+              },
+              "text": {
+                "type": "string"
+              },
+              "value": {
+                "type": "string"
+              },
+              "x": {
+                "type": "number"
+              },
+              "y": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          "maxItems": 16,
+          "minItems": 1,
+          "type": "array"
+        },
+        "coordinateMode": {
+          "default": "normalized_1000",
+          "enum": [
+            "normalized_1000",
+            "normalized_01",
+            "target_pixels",
+            "image_pixels"
+          ],
+          "type": "string"
+        },
+        "observationId": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "observeAfter": {
+          "default": true,
+          "type": "boolean"
+        },
+        "overrideHumanTakeover": {
+          "description": "When explicitly true, may reclaim soft phone touch takeover; never overrides manual locks or emergency stop.",
+          "type": "boolean"
+        },
+        "requestId": {
+          "description": "Caller idempotency call ID; prevents replay of unknown/executed writes.",
+          "type": "string"
+        },
+        "screenshotId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "settleMs": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "targetId": {
+          "type": "string"
+        },
+        "zoomRelative": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "actions"
+      ],
+      "type": "object"
+    },
+    "schemaVersion": 1
+  },
+  {
+    "accesses": [
+      {
+        "kind": "all"
+      }
+    ],
+    "description": "List visible desktop windows or focus/restore/rescue a specific local, UU, or V42 desktop window.",
+    "disclosure": "deferred",
+    "name": "dive_windows",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "default": "list",
+          "enum": [
+            "list",
+            "focus",
+            "restore",
+            "rescue"
+          ],
+          "type": "string"
+        },
+        "hwnd": {
+          "type": "string"
+        },
+        "pinTarget": {
+          "default": false,
+          "type": "boolean"
+        },
+        "query": {
+          "type": "string"
+        },
+        "targetId": {
+          "type": "string"
+        },
+        "windowId": {
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "schemaVersion": 1
+  },
+  {
+    "accesses": [
+      {
+        "kind": "all"
+      }
+    ],
+    "description": "Run or continue a bounded autonomous Operator task sharing the same physical device write arbiter.",
+    "disclosure": "deferred",
+    "name": "dive_run",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "contract": {
+          "additionalProperties": false,
+          "description": "Task contract (v1/v2). Call operator_control(op='discover', scope='schema', topic='criteria') for check/wait_for details.",
+          "properties": {
+            "acceptance_criteria": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "check": {
+                    "type": "object"
+                  },
+                  "description": {
+                    "type": "string"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "tile": {
+                    "type": "string"
+                  },
+                  "wait_for": {
+                    "type": "object"
+                  },
+                  "when": {
+                    "enum": [
+                      "checkpoint",
+                      "final"
+                    ]
+                  }
+                },
+                "required": [
+                  "id",
+                  "description"
+                ],
+                "type": "object"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "allowed_side_effects": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "budget": {
+              "additionalProperties": false,
+              "properties": {
+                "max_cost_micro_usd": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "timeout_ms": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            },
+            "caller_context": {
+              "type": "string"
+            },
+            "context_mode": {
+              "enum": [
+                "direct",
+                "summary"
+              ]
+            },
+            "engine": {
+              "enum": [
+                "auto",
+                "byok",
+                "skydive"
+              ]
+            },
+            "evidence_mode": {
+              "enum": [
+                "metadata",
+                "screenshot"
+              ]
+            },
+            "forbidden_actions": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "goal": {
+              "type": "string"
+            },
+            "mode": {
+              "enum": [
+                "observe",
+                "read_only",
+                "execute"
+              ]
+            },
+            "model": {
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            },
+            "reasoning_effort": {
+              "type": "string"
+            },
+            "resume_from": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "schema_version": {
+              "enum": [
+                1,
+                2
+              ]
+            },
+            "skills": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "surfaces": {
+              "additionalProperties": false,
+              "properties": {
+                "layout": {
+                  "enum": [
+                    "auto",
+                    "single",
+                    "split",
+                    "grid",
+                    "strip"
+                  ]
+                },
+                "main": {
+                  "type": "string"
+                },
+                "tiles": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "mode": {
+                        "enum": [
+                          "direct",
+                          "observe",
+                          "select_only",
+                          "proposal_only"
+                        ]
+                      },
+                      "ref": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "ref",
+                      "mode"
+                    ],
+                    "type": "object"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                }
+              },
+              "required": [
+                "tiles"
+              ],
+              "type": "object"
+            },
+            "target": {
+              "oneOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "tools": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "schema_version",
+            "goal",
+            "mode",
+            "acceptance_criteria"
+          ],
+          "type": "object"
+        },
+        "delivery_mode": {
+          "default": "queue",
+          "enum": [
+            "queue",
+            "steer"
+          ]
+        },
+        "expected_task_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "handoff_from": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "message": {
+          "pattern": "\\S",
+          "type": "string"
+        },
+        "reply_to": {
+          "pattern": "\\S",
+          "type": "string"
+        },
+        "session_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "submission_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "task_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "schemaVersion": 1
+  },
+  {
+    "accesses": [
+      {
+        "kind": "all"
+      }
+    ],
+    "description": "Discover capabilities and topic docs (summary|models|targets|tools|schema), or inspect/wait/cancel Operator tasks and read chunked artifacts.",
+    "disclosure": "deferred",
+    "name": "dive_control",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "active": {
+          "type": "boolean"
+        },
+        "active_only": {
+          "type": "boolean"
+        },
+        "after_seq": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "artifact_id": {
+          "pattern": "\\S",
+          "type": "string"
+        },
+        "cursor": {
+          "type": "string"
+        },
+        "engine": {
+          "enum": [
+            "auto",
+            "byok",
+            "skydive"
+          ]
+        },
+        "length": {
+          "maximum": 4194304,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "limit": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "op": {
+          "enum": [
+            "discover",
+            "list",
+            "status",
+            "inspect",
+            "artifact",
+            "wait",
+            "cancel",
+            "steer"
+          ]
+        },
+        "provider": {
+          "pattern": "\\S",
+          "type": "string"
+        },
+        "refresh": {
+          "type": "boolean"
+        },
+        "scope": {
+          "enum": [
+            "summary",
+            "models",
+            "targets",
+            "tools",
+            "schema"
+          ]
+        },
+        "session_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "submission_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "target": {
+          "pattern": "\\S",
+          "type": "string"
+        },
+        "task_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "tasks": {
+          "items": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "text": {
+          "pattern": "\\S",
+          "type": "string"
+        },
+        "topic": {
+          "pattern": "\\S",
+          "type": "string"
+        },
+        "wait_ms": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "type": "object"
+    },
+    "schemaVersion": 1
+  }
+]

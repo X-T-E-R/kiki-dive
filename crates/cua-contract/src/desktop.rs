@@ -1,6 +1,6 @@
-// Ported from upstream DeskDive src/desktop/mod.rs:171-231,244-307,358-383
-// Ported from upstream DeskDive src/desktop/geometry.rs:30-35 (Rect::contains)
-// Ported from upstream DeskDive src/models/mod.rs:248-254 (Target)
+// Ported from donors/DeskDive/src/desktop/mod.rs:171-231,244-307,358-383
+// Ported from donors/DeskDive/src/desktop/geometry.rs:30-35 (Rect::contains)
+// Ported from donors/DeskDive/src/models/mod.rs:248-254 (Target)
 
 use std::time::Duration;
 
@@ -142,7 +142,7 @@ pub enum CursorMotionPolicy {
     Pacing,
     /// Zero added latency: single direct jump to target pixel.
     Instant,
-    /// Logarithmic timing: `t = (600 / points_per_sec) * log2(1 + d / 150) / log2(5)`.
+    /// 63A §4.3 logarithmic timing: `t = (600 / points_per_sec) * log2(1 + d / 150) / log2(5)`.
     Logarithmic { points_per_sec: f64 },
     /// Linear timing: `t = d / points_per_sec` (no upper duration cap).
     Linear { points_per_sec: f64 },

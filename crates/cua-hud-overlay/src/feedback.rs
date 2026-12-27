@@ -4,7 +4,7 @@
 //! pill from sanitized [`RuntimeEvent`] streams using layered configuration
 //! overrides and optional Tier-1 [`UiPackStyle`] styling.
 
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
 use cosmic_text::{Attrs, Buffer, Color as TextColor, Family, FontSystem, Metrics, Shaping, SwashCache, Weight};
 use cua_contract::{
@@ -24,6 +24,53 @@ use crate::{
     refresh::{FramePacing, RefreshScheduler},
     ui_pack::UiPackStyle,
 };
+
+/// Canvas-local dirty rectangle in physical pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirtyRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Conservative damage metadata produced by [`HudOverlayEngine::render_into_with_damage`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RenderDamage {
+    /// Canvas-local pixel rectangles touched by this frame (empty when `full_frame` or blank).
+    pub rects: Vec<DirtyRect>,
+    /// True when full-canvas effects (e.g. `edge_glow`) touched the full viewport perimeter.
+    pub full_frame: bool,
+    /// True when at least one visible feedback layer was rendered into the pixmap.
+    pub has_visible: bool,
+}
+
+impl RenderDamage {
+    fn push_bounds(&mut self, min_x: f32, min_y: f32, max_x: f32, max_y: f32, pm_w: u32, pm_h: u32) {
+        if pm_w == 0
+            || pm_h == 0
+            || !min_x.is_finite()
+            || !min_y.is_finite()
+            || !max_x.is_finite()
+            || !max_y.is_finite()
+        {
+            return;
+        }
+        let x0 = min_x.floor().clamp(0.0, pm_w as f32) as u32;
+        let y0 = min_y.floor().clamp(0.0, pm_h as f32) as u32;
+        let x1 = max_x.ceil().clamp(0.0, pm_w as f32) as u32;
+        let y1 = max_y.ceil().clamp(0.0, pm_h as f32) as u32;
+        if x1 > x0 && y1 > y0 {
+            self.rects.push(DirtyRect {
+                x: x0,
+                y: y0,
+                width: x1 - x0,
+                height: y1 - y0,
+            });
+            self.has_visible = true;
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 struct ClickRipple {
@@ -373,6 +420,12 @@ impl HudOverlayEngine {
             .next_pacing(self.has_active_animations(), self.dirty)
     }
 
+    /// Minimum inter-frame interval implied by the active refresh scheduler.
+    #[must_use]
+    pub fn min_frame_interval(&self) -> Duration {
+        self.scheduler.min_frame_interval()
+    }
+
     /// Apply a sanitized [`RuntimeEvent`] normalized to `(width, height)` viewport pixels.
     pub fn ingest_event(&mut self, event: &RuntimeEvent, width: u32, height: u32) {
         let cfg = self.effective_config();
@@ -712,9 +765,19 @@ impl HudOverlayEngine {
     /// and clear the dirty flag once rendered so both `render_frame` and `render_into` return
     /// cleanly to 0 Hz idle when animations complete.
     pub fn render_into(&mut self, pixmap: &mut Pixmap) {
+        let _ = self.render_into_with_damage(pixmap);
+    }
+
+    /// Render all active feedback layers onto `pixmap` and return conservative canvas-local
+    /// dirty rectangles so callers can locally clear and partially upload only touched pixels
+    /// instead of zeroing and uploading an entire 4K frame.
+    pub fn render_into_with_damage(&mut self, pixmap: &mut Pixmap) -> RenderDamage {
         let cfg = self.effective_config();
-        let w = pixmap.width() as f32;
-        let h = pixmap.height() as f32;
+        let pm_w = pixmap.width();
+        let pm_h = pixmap.height();
+        let w = pm_w as f32;
+        let h = pm_h as f32;
+        let mut damage = RenderDamage::default();
 
         // 1. Optional ultra-fine hairline frost mist (off by default)
         if cfg.edge_glow {
@@ -724,13 +787,17 @@ impl HudOverlayEngine {
                 self.state_elapsed_secs
             };
             render_edge_glow(pixmap, self.session_state, cfg.edge_glow_px, elapsed);
+            damage.full_frame = true;
+            damage.has_visible = true;
         }
 
         // 2. Caller annotations, inked progressively
         if cfg.annotations {
             let accent = self.accent().unwrap_or(Color::from_rgba8(59, 130, 246, 255));
             for ann in self.annotations.clone() {
-                self.draw_annotation(pixmap, &ann, &cfg, accent);
+                if let Some((x0, y0, x1, y1)) = self.draw_annotation(pixmap, &ann, &cfg, accent) {
+                    damage.push_bounds(x0, y0, x1, y1, pm_w, pm_h);
+                }
             }
         }
 
@@ -761,6 +828,9 @@ impl HudOverlayEngine {
                 14.0,
                 Color::from_rgba8(63, 63, 70, (alpha * 105.0) as u8),
             );
+            if alpha > 0.0 {
+                damage.push_bounds(rx - 4.0, ry - 4.0, rx + rw + 6.0, ry + rh + 6.0, pm_w, pm_h);
+            }
         }
 
         // 4. Delicate silk drag curve (1.5px low-opacity arc, zero dashed blue lines)
@@ -774,6 +844,16 @@ impl HudOverlayEngine {
             };
             let scale = self.scale_at(&cfg, drag.to_x, drag.to_y);
             draw_drag_trajectory(pixmap, drag, alpha, scale);
+            if alpha > 0.0 {
+                let mx = (drag.from_x + drag.to_x) * 0.5;
+                let my = (drag.from_y + drag.to_y) * 0.5 - 22.0 * scale;
+                let pad = 8.0 * scale + 4.0;
+                let min_x = drag.from_x.min(drag.to_x).min(mx) - pad;
+                let min_y = drag.from_y.min(drag.to_y).min(my) - pad;
+                let max_x = drag.from_x.max(drag.to_x).max(mx) + pad;
+                let max_y = drag.from_y.max(drag.to_y).max(my) + pad;
+                damage.push_bounds(min_x, min_y, max_x, max_y, pm_w, pm_h);
+            }
         }
 
         // 5. Layered low-saturation mist click ripples & subtle hold ring
@@ -782,10 +862,28 @@ impl HudOverlayEngine {
             for ripple in &ripples {
                 let scale = self.scale_at(&cfg, ripple.x, ripple.y);
                 draw_click_ripple(pixmap, ripple, scale, cfg.reduced_motion);
+                let pad = 34.0 * scale + 4.0;
+                damage.push_bounds(
+                    ripple.x - pad,
+                    ripple.y - pad,
+                    ripple.x + pad,
+                    ripple.y + pad,
+                    pm_w,
+                    pm_h,
+                );
             }
             if let Some(ref ring) = self.hold_ring {
                 let scale = self.scale_at(&cfg, ring.x, ring.y);
                 draw_hold_ring(pixmap, ring, scale, cfg.reduced_motion);
+                let pad = 20.0 * scale + 4.0;
+                damage.push_bounds(
+                    ring.x - pad,
+                    ring.y - pad,
+                    ring.x + pad,
+                    ring.y + pad,
+                    pm_w,
+                    pm_h,
+                );
             }
         }
 
@@ -799,16 +897,46 @@ impl HudOverlayEngine {
                 palette.stroke = c;
             }
         }
+        let cursor_size_px =
+            f32::from(cfg.cursor_size_px) * self.scale_at(&cfg, self.cursor.x, self.cursor.y);
         render_cursor(
             pixmap,
             &self.cursor,
             cfg.cursor_style,
-            f32::from(cfg.cursor_size_px) * self.scale_at(&cfg, self.cursor.x, self.cursor.y),
+            cursor_size_px,
             cfg.trail_lifetime_ms as f32 / 1000.0,
             cfg.pointer_cursor,
             cfg.pointer_trail,
             palette,
         );
+        if self.cursor.placed {
+            if cfg.pointer_trail && self.cursor.trail.len() >= 2 {
+                let mut min_x = f32::INFINITY;
+                let mut min_y = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                let mut max_y = f32::NEG_INFINITY;
+                for pt in &self.cursor.trail {
+                    min_x = min_x.min(pt.x);
+                    min_y = min_y.min(pt.y);
+                    max_x = max_x.max(pt.x);
+                    max_y = max_y.max(pt.y);
+                }
+                if min_x.is_finite() {
+                    damage.push_bounds(min_x - 4.0, min_y - 4.0, max_x + 4.0, max_y + 4.0, pm_w, pm_h);
+                }
+            }
+            if cfg.pointer_cursor && cfg.cursor_style != cua_contract::CursorStyle::RippleOnly {
+                let pad = cursor_size_px * 1.6 + 8.0;
+                damage.push_bounds(
+                    self.cursor.x - pad,
+                    self.cursor.y - pad,
+                    self.cursor.x + pad,
+                    self.cursor.y + pad,
+                    pm_w,
+                    pm_h,
+                );
+            }
+        }
 
         // 7. Single translucent frosted-glass Ambient Action Pill (non-interactive feedback only;
         // never lingers on Idle/Stopped once transient keystrokes/scroll/wait have cleared,
@@ -824,9 +952,14 @@ impl HudOverlayEngine {
                 || self.wait_arc.is_some())
         {
             let latest_pill = self.keystrokes.pills().last().cloned();
-            self.render_ambient_action_pill(pixmap, latest_pill.as_ref(), &cfg);
+            if let Some((x0, y0, x1, y1)) =
+                self.render_ambient_action_pill(pixmap, latest_pill.as_ref(), &cfg)
+            {
+                damage.push_bounds(x0, y0, x1, y1, pm_w, pm_h);
+            }
         }
         self.dirty = false;
+        damage
     }
 
     /// Save the current rendered frame to a PNG file (for offscreen visual QA).
@@ -844,7 +977,7 @@ impl HudOverlayEngine {
         pixmap: &mut Pixmap,
         latest_pill: Option<&FeedbackPill>,
         cfg: &InputFeedbackConfig,
-    ) {
+    ) -> Option<(f32, f32, f32, f32)> {
         let w = pixmap.width() as f32;
         let h = pixmap.height() as f32;
         let confirming = self.session_state == OverlaySessionState::Confirming;
@@ -923,26 +1056,40 @@ impl HudOverlayEngine {
             _ => None,
         };
 
-        // Compute adaptive compact pill width
+        // Compute adaptive compact pill width from real shaped text widths so
+        // rendered glyphs and damage bounds share one source of truth.
         let mut inner_w = 16.0 * scale + 12.0 * scale; // left pad + dot
-        if let Some(ref txt) = action_text {
-            inner_w += approx_text_width(txt, 12.5 * scale) + 6.0 * scale;
+        let action_text_w = action_text
+            .as_deref()
+            .map(|txt| self.measure_text_width(txt, 12.5 * scale, true))
+            .unwrap_or(0.0);
+        if action_text.is_some() {
+            inner_w += action_text_w + 6.0 * scale;
         }
+        let keycap_widths: Vec<f32> = hotkey_info
+            .map(|(keys, _, _)| {
+                keys.iter()
+                    .map(|k| self.measure_text_width(k, 11.0 * scale, true))
+                    .collect()
+            })
+            .unwrap_or_default();
         if let Some((keys, repeat, held)) = hotkey_info {
             if action_text.is_some() {
                 inner_w += 12.0 * scale; // subtle separator dot
             }
-            for (i, k) in keys.iter().enumerate() {
+            for (i, text_w) in keycap_widths.iter().copied().enumerate() {
                 if i > 0 {
                     inner_w += 4.0 * scale;
                 }
-                inner_w += (approx_text_width(k, 11.0 * scale) + 12.0 * scale).max(20.0 * scale);
+                inner_w += (text_w + 12.0 * scale).max(20.0 * scale);
             }
             if held {
-                inner_w += 28.0 * scale;
+                inner_w += self.measure_text_width("按住", 11.0 * scale, false) + 8.0 * scale;
             } else if repeat > 1 {
-                inner_w += 20.0 * scale;
+                let rep = format!("×{repeat}");
+                inner_w += self.measure_text_width(&rep, 11.5 * scale, true) + 8.0 * scale;
             }
+            let _ = keys;
             inner_w += 6.0 * scale;
         }
         let pill_w = (inner_w + 18.0 * scale).clamp(112.0 * scale, 540.0 * scale);
@@ -966,7 +1113,7 @@ impl HudOverlayEngine {
             1.0
         };
         if whole_pill_alpha <= 0.01 {
-            return;
+            return None;
         }
         let scale_a = |base: u8, mult: f32| -> u8 {
             ((f32::from(base) * mult).round()).clamp(0.0, 255.0) as u8
@@ -1110,6 +1257,21 @@ impl HudOverlayEngine {
         }
         cursor_x += 13.0 * scale;
 
+        let pad = 6.0 * scale + 4.0;
+        let mut dmg_x0 = x - pad;
+        let mut dmg_y0 = y - pad;
+        let mut dmg_x1 = x + pill_w + pad;
+        let mut dmg_y1 = y + pill_h + 12.0 * scale + pad;
+        let clip_right = Some((x + pill_w - 8.0 * scale).max(x));
+        let mut extend_dmg = |bbox: Option<(f32, f32, f32, f32)>| {
+            if let Some((bx0, by0, bx1, by1)) = bbox {
+                dmg_x0 = dmg_x0.min(bx0 - 1.0);
+                dmg_y0 = dmg_y0.min(by0 - 1.0);
+                dmg_x1 = dmg_x1.max(bx1 + 1.0);
+                dmg_y1 = dmg_y1.max(by1 + 1.0);
+            }
+        };
+
         // 4. Current single action text (calm near-black ink #18181B)
         let content_alpha = if latest_pill.is_some() {
             pill_opacity.clamp(0.0, 1.0)
@@ -1117,7 +1279,7 @@ impl HudOverlayEngine {
             whole_pill_alpha
         };
         if let Some(ref txt) = action_text {
-            self.draw_text(
+            extend_dmg(self.draw_text_clipped(
                 pixmap,
                 txt,
                 cursor_x,
@@ -1125,8 +1287,9 @@ impl HudOverlayEngine {
                 12.5 * scale,
                 Color::from_rgba8(24, 24, 27, scale_a(235, content_alpha)),
                 true,
-            );
-            cursor_x += approx_text_width(txt, 12.5 * scale) + 6.0 * scale;
+                clip_right,
+            ));
+            cursor_x += action_text_w + 6.0 * scale;
         }
 
         // 5. Optional tactile alabaster micro-keycaps (Raycast / Apple light keycap feel)
@@ -1159,8 +1322,14 @@ impl HudOverlayEngine {
                 if i > 0 {
                     cursor_x += 4.0 * scale;
                 }
-                let text_w = approx_text_width(key, 11.0 * scale);
+                let text_w = keycap_widths.get(i).copied().unwrap_or(0.0);
                 let cap_w = (text_w + 12.0 * scale).max(20.0 * scale);
+                extend_dmg(Some((
+                    cursor_x - 2.0,
+                    cap_y - 2.0,
+                    cursor_x + cap_w + 3.0,
+                    cap_y + cap_h + 3.0,
+                )));
                 // Subtle bottom bevel
                 draw_rounded_rect_fill(
                     pixmap,
@@ -1190,7 +1359,7 @@ impl HudOverlayEngine {
                     Color::from_rgba8(24, 24, 27, scale_a(28, content_alpha)),
                     1.0,
                 );
-                self.draw_text(
+                extend_dmg(self.draw_text_clipped(
                     pixmap,
                     key,
                     cursor_x + (cap_w - text_w) * 0.5,
@@ -1198,11 +1367,12 @@ impl HudOverlayEngine {
                     11.0 * scale,
                     Color::from_rgba8(cap_fg.0, cap_fg.1, cap_fg.2, scale_a(235, content_alpha)),
                     true,
-                );
+                    clip_right,
+                ));
                 cursor_x += cap_w;
             }
             if held {
-                self.draw_text(
+                extend_dmg(self.draw_text_clipped(
                     pixmap,
                     "按住",
                     cursor_x + 5.0 * scale,
@@ -1210,10 +1380,11 @@ impl HudOverlayEngine {
                     11.0 * scale,
                     Color::from_rgba8(113, 113, 122, scale_a(220, content_alpha)),
                     false,
-                );
+                    clip_right,
+                ));
             } else if repeat > 1 {
                 let rep = format!("×{repeat}");
-                self.draw_text(
+                extend_dmg(self.draw_text_clipped(
                     pixmap,
                     &rep,
                     cursor_x + 5.0 * scale,
@@ -1221,9 +1392,11 @@ impl HudOverlayEngine {
                     11.5 * scale,
                     Color::from_rgba8(113, 113, 122, scale_a(225, content_alpha)),
                     true,
-                );
+                    clip_right,
+                ));
             }
         }
+        Some((dmg_x0, dmg_y0, dmg_x1, dmg_y1))
     }
 
     fn accent(&self) -> Option<Color> {
@@ -1239,7 +1412,7 @@ impl HudOverlayEngine {
         ann: &Annotation,
         cfg: &InputFeedbackConfig,
         ink: Color,
-    ) {
+    ) -> Option<(f32, f32, f32, f32)> {
         let max_x = pixmap.width().saturating_sub(1) as f32;
         let max_y = pixmap.height().saturating_sub(1) as f32;
         let at = |p: NormPoint| {
@@ -1274,6 +1447,17 @@ impl HudOverlayEngine {
             Mark::Label { at: point } => (Vec::new(), at(*point)),
         };
         let scale = self.scale_at(cfg, label_at.0, label_at.1);
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_bx = f32::NEG_INFINITY;
+        let mut max_by = f32::NEG_INFINITY;
+        let stroke_pad = 18.0 * scale + 4.0;
+        for &(px, py) in &points {
+            min_x = min_x.min(px - stroke_pad);
+            min_y = min_y.min(py - stroke_pad);
+            max_bx = max_bx.max(px + stroke_pad);
+            max_by = max_by.max(py + stroke_pad);
+        }
         // A light underlay keeps the ink readable on dark content.
         let halo = Color::from_rgba8(255, 255, 255, 170);
         draw_partial_line(pixmap, &points, progress, halo, 5.0 * scale);
@@ -1300,7 +1484,8 @@ impl HudOverlayEngine {
         if let Some(text) = ann.label.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
             let text = ellipsized(text, 60);
             let size = 13.0 * scale;
-            let width = approx_text_width(&text, size) + 16.0 * scale;
+            let text_w = self.measure_text_width(&text, size, true);
+            let width = (text_w + 16.0 * scale).min(max_x.max(1.0));
             let height = 26.0 * scale;
             let x = label_at.0.min(max_x - width).max(0.0);
             let y = (label_at.1 + 6.0 * scale).min(max_y - height).max(0.0);
@@ -1313,7 +1498,7 @@ impl HudOverlayEngine {
                 7.0 * scale,
                 Color::from_rgba8(24, 24, 27, (225.0 * progress) as u8),
             );
-            self.draw_text(
+            let text_bbox = self.draw_text_clipped(
                 pixmap,
                 &text,
                 x + 8.0 * scale,
@@ -1321,10 +1506,42 @@ impl HudOverlayEngine {
                 size,
                 Color::from_rgba8(255, 255, 255, (245.0 * progress) as u8),
                 true,
+                Some((x + width - 4.0 * scale).max(x)),
             );
+            min_x = min_x.min(x - 4.0);
+            min_y = min_y.min(y - 4.0);
+            max_bx = max_bx.max(x + width + 4.0);
+            max_by = max_by.max(y + height + 4.0);
+            if let Some((tx0, ty0, tx1, ty1)) = text_bbox {
+                min_x = min_x.min(tx0 - 1.0);
+                min_y = min_y.min(ty0 - 1.0);
+                max_bx = max_bx.max(tx1 + 1.0);
+                max_by = max_by.max(ty1 + 1.0);
+            }
         }
+        min_x.is_finite().then_some((min_x, min_y, max_bx, max_by))
     }
 
+    fn measure_text_width(&mut self, text: &str, size: f32, bold: bool) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let metrics = Metrics::new(size, size * 1.3);
+        let mut buffer = Buffer::new(&mut self.font_system, metrics);
+        buffer.set_size(None, None);
+        let mut attrs = Attrs::new().family(Family::SansSerif);
+        if bold {
+            attrs = attrs.weight(Weight::SEMIBOLD);
+        }
+        buffer.set_text(text, &attrs, Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut self.font_system, false);
+        buffer
+            .layout_runs()
+            .map(|run| run.line_w)
+            .fold(0.0_f32, f32::max)
+    }
+
+    #[cfg(test)]
     fn draw_text(
         &mut self,
         pixmap: &mut Pixmap,
@@ -1334,10 +1551,24 @@ impl HudOverlayEngine {
         size: f32,
         color: Color,
         bold: bool,
-    ) {
+    ) -> Option<(f32, f32, f32, f32)> {
+        self.draw_text_clipped(pixmap, text, x, y, size, color, bold, None)
+    }
+
+    fn draw_text_clipped(
+        &mut self,
+        pixmap: &mut Pixmap,
+        text: &str,
+        x: f32,
+        y: f32,
+        size: f32,
+        color: Color,
+        bold: bool,
+        max_x_clip: Option<f32>,
+    ) -> Option<(f32, f32, f32, f32)> {
         let metrics = Metrics::new(size, size * 1.3);
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
-        buffer.set_size(Some(800.0), Some(size * 2.0));
+        buffer.set_size(None, Some(size * 2.0));
         let mut attrs = Attrs::new().family(Family::SansSerif);
         if bold {
             attrs = attrs.weight(Weight::SEMIBOLD);
@@ -1354,7 +1585,12 @@ impl HudOverlayEngine {
         let width = pixmap.width();
         let pw = width as i32;
         let ph = pixmap.height() as i32;
+        let clip_right = max_x_clip.map(|v| v.floor() as i32).unwrap_or(pw).min(pw);
         let pixels = pixmap.pixels_mut();
+        let mut min_px = i32::MAX;
+        let mut min_py = i32::MAX;
+        let mut max_px = i32::MIN;
+        let mut max_py = i32::MIN;
 
         buffer.draw(
             &mut self.font_system,
@@ -1365,7 +1601,7 @@ impl HudOverlayEngine {
                 let py = y.round() as i32 + gy;
                 // cosmic-text reports glyph coverage alone and drops the alpha it was given.
                 let alpha = ((u16::from(col.a()) * u16::from(text_color.a()) + 127) / 255) as u8;
-                if px < 0 || py < 0 || px >= pw || py >= ph || alpha == 0 {
+                if px < 0 || py < 0 || px >= clip_right || py >= ph || alpha == 0 {
                     return;
                 }
                 let idx = (py as u32 * width + px as u32) as usize;
@@ -1383,9 +1619,19 @@ impl HudOverlayEngine {
                     a.min(255) as u8,
                 ) {
                     pixels[idx] = pm;
+                    min_px = min_px.min(px);
+                    min_py = min_py.min(py);
+                    max_px = max_px.max(px);
+                    max_py = max_py.max(py);
                 }
             },
         );
+        (min_px <= max_px && min_py <= max_py).then_some((
+            min_px as f32,
+            min_py as f32,
+            (max_px + 1) as f32,
+            (max_py + 1) as f32,
+        ))
     }
 }
 
@@ -1442,23 +1688,6 @@ fn draw_partial_line(
         };
         pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
     }
-}
-
-/// Estimate rendered text width distinguishing CJK full-width glyphs from Latin glyphs.
-fn approx_text_width(text: &str, font_size: f32) -> f32 {
-    text.chars()
-        .map(|c| {
-            if c.is_ascii() {
-                if matches!(c, 'i' | 'l' | 'I' | 't' | 'r' | 'f' | '.' | ',' | ':' | ' ') {
-                    font_size * 0.34
-                } else {
-                    font_size * 0.50
-                }
-            } else {
-                font_size * 0.94
-            }
-        })
-        .sum()
 }
 
 /// Save a premultiplied `tiny-skia::Pixmap` as a straight-alpha PNG file.

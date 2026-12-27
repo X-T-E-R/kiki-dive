@@ -45,6 +45,7 @@ pub enum McpError {
 pub async fn serve_stdio(host: &LocalHost) -> Result<(), McpError> {
     rmcp_adapter::serve_bridged(
         Arc::new(host.clone()),
+        None,
         rmcp_adapter::CancelHook::noop(),
         tokio::io::stdin(),
         tokio::io::stdout(),
@@ -56,6 +57,7 @@ pub async fn serve_stdio(host: &LocalHost) -> Result<(), McpError> {
 pub async fn serve_stdio_with_canceller(host: &LocalHost, canceller: &dyn RequestCanceller) -> Result<(), McpError> {
     rmcp_adapter::serve_bridged_with_canceller(
         Arc::new(host.clone()),
+        None,
         tokio::io::stdin(),
         tokio::io::stdout(),
         canceller,
@@ -63,10 +65,11 @@ pub async fn serve_stdio_with_canceller(host: &LocalHost, canceller: &dyn Reques
     .await
 }
 
-/// Resident-daemon IPC stdio entry point.
+/// Resident-daemon IPC stdio entry point (dynamically exposes Operator tools when daemon advertises v1).
 pub async fn serve_stdio_over_ipc(host: &IpcHost) -> Result<(), McpError> {
     rmcp_adapter::serve_bridged(
         Arc::new(host.clone()),
+        Some(host.ipc()),
         rmcp_adapter::CancelHook::noop(),
         tokio::io::stdin(),
         tokio::io::stdout(),
@@ -78,6 +81,7 @@ pub async fn serve_stdio_over_ipc(host: &IpcHost) -> Result<(), McpError> {
 pub async fn serve_rmcp_stdio(control: ControlHandle) -> Result<(), McpError> {
     rmcp_adapter::serve_bridged(
         Arc::new(LocalHost::new(control)),
+        None,
         rmcp_adapter::CancelHook::noop(),
         tokio::io::stdin(),
         tokio::io::stdout(),
@@ -93,6 +97,7 @@ pub async fn serve_rw(
 ) -> Result<(), McpError> {
     rmcp_adapter::serve_bridged(
         Arc::new(LocalHost::new(control)),
+        None,
         rmcp_adapter::CancelHook::noop(),
         reader,
         writer,
@@ -107,7 +112,14 @@ pub async fn serve_rw_with_canceller(
     writer: impl AsyncWrite + Unpin,
     canceller: &dyn RequestCanceller,
 ) -> Result<(), McpError> {
-    rmcp_adapter::serve_bridged_with_canceller(Arc::new(LocalHost::new(control)), reader, writer, canceller).await
+    rmcp_adapter::serve_bridged_with_canceller(
+        Arc::new(LocalHost::new(control)),
+        None,
+        reader,
+        writer,
+        canceller,
+    )
+    .await
 }
 
 pub use serve_rw as serve_rw_attached;
@@ -118,7 +130,8 @@ pub async fn serve_rw_over_ipc(
     writer: impl AsyncWrite + Unpin,
 ) -> Result<(), McpError> {
     rmcp_adapter::serve_bridged(
-        Arc::new(IpcHost::new(ipc)),
+        Arc::new(IpcHost::new(Arc::clone(&ipc))),
+        Some(ipc),
         rmcp_adapter::CancelHook::noop(),
         reader,
         writer,

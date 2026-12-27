@@ -5,15 +5,15 @@ edition = "2024"
 rust-version = "1.89"
 publish = false
 license = "MIT OR Apache-2.0"
-description = "Independent Win32 receiver fixtures and E2E contract helpers for Kiki Dive"
+description = "Independent Win32 receiver fixtures, E2E contracts, and WU-1.1 discriminant experiment harness"
 
 [dependencies]
-# Core protocol types and accessibility facade.
+# C1 pure protocol types (WU-0.1) and X1 accessibility facade (WU-1.1).
 cua-contract = { path = "../../crates/cua-contract" }
 cua-a11y = { path = "../../crates/cua-a11y" }
-# Core crate under test with minimal desktop feature set (no model/audio/recording/TUI/i18n dependencies).
+# Core crate under test, Form A feature set (no model/audio/recording/TUI/i18n dependencies).
 deskdive = { path = "../..", default-features = false }
-# Typed CLI parsing.
+# Typed CLI parsing instead of hand-rolled `std::env::args()` parsing (CODING_STANDARDS §3.2).
 clap = { version = "4", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 serde = { version = "1", features = ["derive"] }

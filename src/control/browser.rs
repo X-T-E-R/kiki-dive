@@ -49,6 +49,7 @@ struct StopHubState {
 pub struct BrowserStopHub {
     state: Mutex<StopHubState>,
     stop_notify: watch::Sender<u64>,
+    estop_in_progress: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for BrowserStopHub {
@@ -75,7 +76,23 @@ impl BrowserStopHub {
                 stop_listeners: Vec::new(),
             }),
             stop_notify,
+            estop_in_progress: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Mark whether the current synchronous `latch_stop` transition originated
+    /// from a physical E-stop hotkey (`GlobalHotkeyEvent::Estop`) so downstream
+    /// stop listeners do not issue a duplicate local domain revocation alongside
+    /// the authoritative `emergency_stop` handler.
+    pub fn set_estop_in_progress(&self, active: bool) {
+        self.estop_in_progress
+            .store(active, std::sync::atomic::Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn is_estop_in_progress(&self) -> bool {
+        self.estop_in_progress
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn snapshot(&self) -> BrowserStopSnapshot {

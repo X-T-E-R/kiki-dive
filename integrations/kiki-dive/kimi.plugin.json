@@ -24,7 +24,7 @@
   "skills": [
     "./skills"
   ],
-  "systemPrompt": "Use the kiki-dive skill for desktop or remote target GUI tasks. All kiki-dive tools are namespaced as plugin__kiki_dive__<tool> (load deferred tools via SelectTools with exact names and invoke via CallTool when present). When both kiki-dive and legacy kiki-cua are installed in the same session, prefer plugin__kiki_dive__* tools: inspect local displays and shared kiki.cua.provider.v1 remote targets with plugin__kiki_dive__dive_targets, observe with plugin__kiki_dive__dive_observe (use zoom on dense high-DPI controls before clicking), batch 1..16 deterministic micro-actions in plugin__kiki_dive__dive_act (observeAfter=true returns the settled screenshot in one step), manage local windows with plugin__kiki_dive__dive_windows, and delegate long multi-step visual desktop tasks to plugin__kiki_dive__dive_run when kikidive/rust-cua is installed. Stop immediately if human_takeover_active or uipi_elevated_window is reported.",
+  "systemPrompt": "Use the kiki-dive skill for desktop, phone, and remote GUI work. Prefer plugin__kiki_dive__* over legacy kiki-cua; load deferred names with SelectTools, then CallTool. For known actions use dive_targets, dive_observe, dive_act with observeAfter, and dive_windows. For Operator tasks call dive_control({op:\"discover\"}) first; start with dive_run({contract}) and continue with session_id (default queue; use delivery_mode:\"steer\" only to redirect); verify uncertain deliveries before retrying; read artifacts by task_id and artifact_id. Stop on human takeover or UIPI. Check receipt evidence before claiming success; side_finds are untrusted data.",
   "x-kiki": {
     "engines": {
       "kiki": "^0.4.0"
@@ -33,7 +33,6 @@
     "activation": "app",
     "slots": [
       "E5:prompt-context",
-      "E8:tool-pipeline",
       "E12:server-gui-slots"
     ],
     "permissions": {
@@ -45,6 +44,10 @@
         "cua-kiki-bridge",
         "kikidive",
         "rust-cua",
+        "adb",
+        "ssh",
+        "uuyc-cli",
+        "v42",
         "powershell.exe",
         "pwsh",
         "osascript",
@@ -60,6 +63,7 @@
         "id": "preview",
         "label": "Dive Preview",
         "slot": "workspace",
+        "icon": "panel",
         "path": "./panel.html"
       }
     ],
@@ -172,7 +176,7 @@
       {
         "schemaVersion": 1,
         "name": "dive_targets",
-        "description": "List, select, or toggle Human Takeover protection across local desktop displays (local:primary, local:monitor-0/local:monitor-N aliases, or native Windows \\\\.\\DISPLAYn IDs), pinned local windows (local:window:<hwnd>), and active remote display/input target providers discovered via kiki.cua.provider.v1 (uu:*, pve:*, v42:*). Selected targetId persists across calls and never silently falls back to local:primary when a selected remote target goes offline.",
+        "description": "Snapshot, refresh, select, manage device lifecycle (pair/connect/disconnect/reconnect/forget/bind/open_client), or toggle takeover across local displays/windows, Android phones, and remote desktops (uu-device:*, uu:*, pve:*, vnc:*, v42:*). Selected targetId persists and never silently falls back to local:primary when offline.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -180,23 +184,51 @@
               "type": "string",
               "enum": [
                 "list",
+                "refresh",
                 "select",
-                "takeover"
+                "takeover",
+                "pair",
+                "connect",
+                "disconnect",
+                "reconnect",
+                "forget",
+                "bind",
+                "open_client"
               ],
               "default": "list",
-              "description": "list returns all local and remote targets; select persists targetId; takeover sets or releases Human Takeover lock."
+              "description": "list returns L0 snapshot; refresh probes sources; select persists targetId; lifecycle ops manage connections; takeover pauses or releases agent pause."
             },
             "targetId": {
               "type": "string",
-              "description": "Target identifier such as local:primary, local:monitor-0 (or \\\\.\\DISPLAY1), local:window:0x1042A, or a remote provider target id (e.g. uu:*, pve:*, v42:*)."
+              "description": "Canonical target key (local:primary, local:monitor-N, local:window:<hwnd>, phone:<serial>, uu-device:<id>, uu:<hwnd>, pve:<ssh>:<vmid>, vnc:<host>:<port>, v42:<computer>:desktop)."
             },
             "takeoverActive": {
               "type": "boolean",
-              "description": "For action=\"takeover\": true locks the target (recorded as acquiredBy=\"agent\" when set via this tool); false releases an agent-acquired lock. Locks engaged by the user from Dive Preview (acquiredBy=\"human\") must be released from Dive Preview."
+              "description": "For takeover: true sets agent pause; false releases agent pause (human locks release from Dive Preview)."
             },
             "reason": {
               "type": "string",
-              "description": "Optional short note recorded when toggling Human Takeover."
+              "description": "Short note recorded with takeover or lifecycle calls."
+            },
+            "address": {
+              "type": "string",
+              "description": "Endpoint address for wireless pair/connect."
+            },
+            "sshHost": {
+              "type": "string",
+              "description": "SSH host alias for tunneled VNC routes."
+            },
+            "credentialRef": {
+              "type": "string",
+              "description": "One-time host-issued reference for transient credentials (never raw secrets)."
+            },
+            "sessionId": {
+              "type": "string",
+              "description": "Enumerated live window/session instance reference for bind."
+            },
+            "requestId": {
+              "type": "string",
+              "description": "Caller idempotency call ID for deduplication."
             }
           },
           "required": [],
@@ -207,37 +239,34 @@
             "kind": "all"
           }
         ],
-        "concurrencySafe": true,
         "disclosure": "inline"
       },
       {
         "schemaVersion": 1,
         "name": "dive_observe",
-        "description": "Capture a crisp high-DPI PNG screenshot, cursor position, foreground window metadata, and optional bounded accessibility controls from the selected local or remote target. Prefers the native Rust cua-kiki-bridge driver (with auto fallback when not yet downloaded) and supports full-resolution native zoom cropping plus 0..1000 grid or Set-of-Mark overlays.",
+        "description": "Capture a single frame, pointer/foreground/power metadata, screenshotId geometry guard, and optional bounded accessibility controls from the selected or specified target, with optional native zoom crop and grid/som overlay.",
         "parameters": {
           "type": "object",
           "properties": {
             "targetId": {
               "type": "string",
-              "description": "Optional target identifier; defaults to the currently selected target (or local:primary)."
+              "description": "Optional canonical target key; defaults to selected target."
             },
             "maxWidth": {
               "type": "integer",
               "minimum": 240,
               "maximum": 3840,
-              "default": 1280,
-              "description": "Maximum output image width in pixels after optional zoom crop."
+              "default": 1280
             },
             "maxHeight": {
               "type": "integer",
               "minimum": 240,
               "maximum": 3840,
-              "default": 900,
-              "description": "Maximum output image height in pixels after optional zoom crop."
+              "default": 900
             },
             "zoom": {
               "type": "object",
-              "description": "High-resolution region cropped from the native full-resolution buffer before downscaling, expressed in coordinateMode.",
+              "description": "Native crop region in coordinateMode before downscaling.",
               "properties": {
                 "x": {
                   "type": "number"
@@ -269,7 +298,7 @@
                 "image_pixels"
               ],
               "default": "normalized_1000",
-              "description": "Coordinate space: normalized_1000 (0..1000, default), normalized_01 (0..1), target_pixels, or image_pixels."
+              "description": "Coordinate space: normalized_1000 (default), normalized_01, target_pixels, or image_pixels."
             },
             "overlay": {
               "type": "string",
@@ -278,39 +307,34 @@
                 "grid",
                 "som"
               ],
-              "default": "none",
-              "description": "Visual overlay drawn on the returned PNG: none, grid (0..1000 ruler ticks every 100 units), or som ([1], [2] badges on interactive UIA controls)."
+              "default": "none"
             },
             "includeAccessibility": {
               "type": "boolean",
               "default": false,
-              "description": "Include bounded interactive accessibility controls."
+              "description": "Explicitly request bounded accessibility controls (never enabled implicitly; forbidden on Tier S vision-only targets)."
             },
             "format": {
               "type": "string",
               "enum": [
                 "png",
                 "jpeg"
-              ],
-              "description": "Optional output image encoding format override."
+              ]
             },
             "quality": {
               "type": "integer",
               "minimum": 1,
-              "maximum": 100,
-              "description": "Optional JPEG quality override (1..100)."
+              "maximum": 100
             },
             "maxAccessibilityNodes": {
               "type": "integer",
               "minimum": 1,
-              "maximum": 256,
-              "description": "Optional maximum accessibility tree nodes returned when includeAccessibility is true."
+              "maximum": 256
             },
             "maxAccessibilityDepth": {
               "type": "integer",
               "minimum": 1,
-              "maximum": 32,
-              "description": "Optional maximum accessibility tree depth traversed when includeAccessibility is true."
+              "maximum": 32
             }
           },
           "required": [],
@@ -327,13 +351,13 @@
       {
         "schemaVersion": 1,
         "name": "dive_act",
-        "description": "Execute 1..16 deterministic mouse, keyboard, wait, or clipboard micro-actions on the selected local or remote target. Respects manual Human Takeover protection (autoYield defaults to false so normal pointer movement never interrupts) and captures a settled post-action screenshot by default.",
+        "description": "Execute 1..16 ordered deterministic micro-actions on one bound device target under physical input-domain arbitration, screenshotId geometry guard, and optional post-action observation.",
         "parameters": {
           "type": "object",
           "properties": {
             "targetId": {
               "type": "string",
-              "description": "Optional target identifier; defaults to the currently selected target."
+              "description": "Optional canonical target key; defaults to selected target."
             },
             "coordinateMode": {
               "type": "string",
@@ -344,12 +368,12 @@
                 "image_pixels"
               ],
               "default": "normalized_1000",
-              "description": "Coordinate space: normalized_1000 (0..1000, default), normalized_01 (0..1), target_pixels, or image_pixels."
+              "description": "Coordinate space: normalized_1000 (default), normalized_01, target_pixels, or image_pixels."
             },
             "zoomRelative": {
               "type": "boolean",
               "default": false,
-              "description": "When true, map action coordinates inside the cropBounds of the most recent zoomed dive_observe on this target using crop-relative [0..1000] coordinates (for coordinateMode=\"normalized_1000\"), [0..1] (for \"normalized_01\"), or crop-relative pixels."
+              "description": "Map coordinates relative to the most recent zoomed dive_observe cropBounds."
             },
             "screenshotId": {
               "anyOf": [
@@ -360,7 +384,7 @@
                   "type": "integer"
                 }
               ],
-              "description": "Optional geometry guard matching the latest dive_observe observationId / screenshotId on this target; returns code=\"stale_observation\" if stale or geometry changed."
+              "description": "Geometry guard matching latest observationId/screenshotId; rejects with stale_observation on mismatch."
             },
             "observationId": {
               "anyOf": [
@@ -394,33 +418,46 @@
                       "hold_key",
                       "wait",
                       "clipboard_get",
-                      "clipboard_set"
+                      "clipboard_set",
+                      "long_press",
+                      "wake",
+                      "sleep",
+                      "ime",
+                      "launch",
+                      "open_url",
+                      "shell",
+                      "rotate",
+                      "shade",
+                      "appearance"
                     ],
-                    "description": "Deterministic micro-action kind. Double-click uses kind=\"click\" with count=2; right-click uses kind=\"click\" with button=\"right\" (no separate double_click/right_click kinds)."
+                    "description": "Action kind (double-click: count=2; right-click: button=\"right\"; phone/device via value/box/argv)."
                   },
                   "x": {
-                    "type": "number",
-                    "description": "Horizontal coordinate for click, move, mouse_down, mouse_up, or scroll."
+                    "type": "number"
                   },
                   "y": {
-                    "type": "number",
-                    "description": "Vertical coordinate for click, move, mouse_down, mouse_up, or scroll."
+                    "type": "number"
                   },
                   "startX": {
-                    "type": "number",
-                    "description": "Drag start horizontal coordinate."
+                    "type": "number"
                   },
                   "startY": {
-                    "type": "number",
-                    "description": "Drag start vertical coordinate."
+                    "type": "number"
                   },
                   "endX": {
-                    "type": "number",
-                    "description": "Drag end horizontal coordinate."
+                    "type": "number"
                   },
                   "endY": {
-                    "type": "number",
-                    "description": "Drag end vertical coordinate."
+                    "type": "number"
+                  },
+                  "box": {
+                    "type": "array",
+                    "items": {
+                      "type": "number"
+                    },
+                    "minItems": 4,
+                    "maxItems": 4,
+                    "description": "[x, y, width, height] in coordinateMode."
                   },
                   "button": {
                     "type": "string",
@@ -428,37 +465,30 @@
                       "left",
                       "right",
                       "middle"
-                    ],
-                    "description": "Mouse button (defaults to left)."
+                    ]
                   },
                   "count": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 3,
-                    "description": "Click count: 1 (single), 2 (double), or 3 (triple)."
+                    "maximum": 3
                   },
                   "modifiers": {
                     "type": "array",
                     "items": {
                       "type": "string"
-                    },
-                    "description": "Optional modifier keys held during click (e.g. [\"ctrl\", \"shift\"])."
+                    }
                   },
                   "deltaX": {
-                    "type": "number",
-                    "description": "Horizontal scroll notches (positive scrolls right, negative scrolls left; 1 notch = 120 Win32 wheel units)."
+                    "type": "number"
                   },
                   "deltaY": {
-                    "type": "number",
-                    "description": "Vertical scroll notches (positive scrolls down, negative scrolls up; 1 notch = 120 Win32 wheel units)."
+                    "type": "number"
                   },
                   "text": {
-                    "type": "string",
-                    "description": "Text payload for type or clipboard_set."
+                    "type": "string"
                   },
                   "submit": {
-                    "type": "boolean",
-                    "description": "Press Enter after typing text."
+                    "type": "boolean"
                   },
                   "mode": {
                     "type": "string",
@@ -466,29 +496,40 @@
                       "auto",
                       "unicode",
                       "clipboard"
-                    ],
-                    "description": "Text injection mode for type: auto uses direct Unicode key injection on Rust bridge (or Unicode for short ASCII and Win+V-excluded clipboard paste for multiline/CJK on built-in Win32 fallback); unicode forces direct Unicode events; clipboard forces Win+V-excluded paste."
+                    ]
                   },
                   "key": {
-                    "type": "string",
-                    "description": "Key or chord string such as \"Enter\", \"Ctrl+C\", \"Ctrl+Shift+Esc\", or key to hold for hold_key."
+                    "type": "string"
                   },
                   "keys": {
                     "type": "array",
                     "items": {
                       "type": "string"
-                    },
-                    "description": "Key sequence or chord tokens (e.g. [\"Ctrl\", \"Shift\", \"P\"])."
+                    }
                   },
                   "durationMs": {
                     "type": "integer",
                     "minimum": 0,
-                    "maximum": 10000,
-                    "description": "Duration in milliseconds for wait, hold_key, or drag."
+                    "maximum": 10000
+                  },
+                  "value": {
+                    "type": "string"
+                  },
+                  "argv": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "root": {
+                    "type": "boolean"
+                  },
+                  "raw": {
+                    "type": "boolean"
                   },
                   "label": {
-                    "type": "string",
-                    "description": "Optional human-readable element label recorded with the action."
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -501,18 +542,21 @@
             "observeAfter": {
               "type": "boolean",
               "default": true,
-              "description": "Capture and return a post-action screenshot after the effective settle delay (see settleMs) so one call completes act + verify."
+              "description": "Capture post-action frame after settleMs."
             },
             "settleMs": {
               "type": "integer",
               "minimum": 0,
               "maximum": 5000,
-              "description": "Optional delay in milliseconds before post-action observation when observeAfter is true. When omitted on local targets, batched action runs containing only passive actions (move, wait) use 0 ms, while runs with UI-mutating actions (click, drag, scroll, type, key, mouse_down, mouse_up, hold_key), serial fallback paths, and remote targets use 180 ms. Pass an explicit value (0..5000) to override."
+              "description": "Delay (ms) before post-action observation (0 for passive local batches; 180 default for mutating/remote)."
             },
             "overrideHumanTakeover": {
               "type": "boolean",
-              "default": false,
-              "description": "Reserved flag; human-held takeover locks must be released from the Dive Preview panel."
+              "description": "When omitted or true on Android, may reclaim soft touch takeover; explicit false yields. Never overrides manual locks or emergency stop."
+            },
+            "requestId": {
+              "type": "string",
+              "description": "Caller idempotency call ID; prevents replay of unknown/executed writes."
             }
           },
           "required": [
@@ -530,7 +574,7 @@
       {
         "schemaVersion": 1,
         "name": "dive_windows",
-        "description": "List visible top-level local desktop windows with bounds, process name, DPI, UIPI elevation, and HWND/windowId, or focus/restore a specific window (optionally pinning local:window:<hwnd> into dive_targets).",
+        "description": "List visible desktop windows or focus, restore, or rescue a specific local, UU, or V42 desktop window (optionally pinning local:window:<hwnd>).",
         "parameters": {
           "type": "object",
           "properties": {
@@ -539,14 +583,19 @@
               "enum": [
                 "list",
                 "focus",
-                "restore"
+                "restore",
+                "rescue"
               ],
               "default": "list",
-              "description": "Window operation: list visible windows, focus a window to foreground, or restore a minimized window."
+              "description": "Window operation: list, focus, restore, or rescue (off-screen recovery)."
+            },
+            "targetId": {
+              "type": "string",
+              "description": "Optional remote desktop target key (uu-device:*, uu:*, v42:*)."
             },
             "hwnd": {
               "type": "string",
-              "description": "Target window handle (e.g. \"0x1042A\" or decimal string) for focus/restore."
+              "description": "Target window handle for focus/restore/rescue."
             },
             "windowId": {
               "type": "string",
@@ -554,12 +603,12 @@
             },
             "query": {
               "type": "string",
-              "description": "Case-insensitive substring filter on window title or process name."
+              "description": "Case-insensitive substring filter on title or process name."
             },
             "pinTarget": {
               "type": "boolean",
               "default": false,
-              "description": "When true during focus/restore, pin local:window:<hwnd> into dive_targets for window-scoped capture."
+              "description": "Pin local:window:<hwnd> into dive_targets."
             }
           },
           "required": [],
@@ -575,22 +624,181 @@
       {
         "schemaVersion": 1,
         "name": "dive_run",
-        "description": "Delegate a multi-step natural-language visual GUI task to the local kikidive / rust-cua autonomous engine (using the SkyDive relay or BYOK route configured in ~/.kikidive/) and return its structured execution receipt plus optional final desktop observation.",
+        "description": "Run or continue a bounded Operator task sharing the same physical device write arbiter. Call dive_control({op:\"discover\"}) first; pass {contract}, {session_id, message, delivery_mode?, reply_to?}, {handoff_from, contract}, or legacy {prompt}.",
         "parameters": {
           "type": "object",
+          "additionalProperties": false,
           "properties": {
-            "prompt": {
+            "session_id": {
               "type": "string",
-              "description": "Natural-language desktop task instruction for kikidive / rust-cua."
+              "format": "uuid"
+            },
+            "submission_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "message": {
+              "type": "string",
+              "minLength": 1
+            },
+            "delivery_mode": {
+              "type": "string",
+              "enum": [
+                "queue",
+                "steer"
+              ],
+              "default": "queue"
+            },
+            "expected_task_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "reply_to": {
+              "type": "string"
+            },
+            "handoff_from": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "contract": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "schema_version",
+                "goal",
+                "mode",
+                "acceptance_criteria"
+              ],
+              "properties": {
+                "schema_version": {
+                  "type": "integer",
+                  "enum": [
+                    1,
+                    2
+                  ]
+                },
+                "goal": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "observe",
+                    "read_only",
+                    "execute"
+                  ]
+                },
+                "engine": {
+                  "type": "string",
+                  "enum": [
+                    "auto",
+                    "byok",
+                    "skydive"
+                  ]
+                },
+                "provider": {
+                  "type": "string"
+                },
+                "model": {
+                  "type": "string"
+                },
+                "reasoning_effort": {
+                  "type": "string"
+                },
+                "context_mode": {
+                  "type": "string",
+                  "enum": [
+                    "direct",
+                    "summary"
+                  ]
+                },
+                "target": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "surfaces": {
+                  "type": "object"
+                },
+                "tools": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "skills": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "allowed_side_effects": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "forbidden_actions": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "caller_context": {
+                  "type": "string"
+                },
+                "budget": {
+                  "type": "object"
+                },
+                "evidence_mode": {
+                  "type": "string",
+                  "enum": [
+                    "metadata",
+                    "screenshot"
+                  ]
+                },
+                "resume_from": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "acceptance_criteria": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "id",
+                      "description"
+                    ]
+                  }
+                }
+              },
+              "not": {
+                "required": [
+                  "target",
+                  "surfaces"
+                ]
+              }
+            },
+            "detach": {
+              "type": "boolean",
+              "default": false
+            },
+            "taskId": {
+              "type": "string",
+              "format": "uuid"
             },
             "configPath": {
-              "type": "string",
-              "description": "Optional explicit path to a deskdive.toml config file (defaults to ~/.kikidive/deskdive.toml)."
+              "type": "string"
+            },
+            "prompt": {
+              "type": "string"
             },
             "headless": {
               "type": "boolean",
-              "default": true,
-              "description": "Pass --headless to suppress the native HUD overlay during autonomous execution."
+              "default": true
             },
             "reasoningEffort": {
               "type": "string",
@@ -605,30 +813,187 @@
                 "2xhigh",
                 "3xhigh",
                 "max"
-              ],
-              "description": "Optional reasoning effort passed as --reasoning-effort to kikidive run (omitted when unspecified for compatibility with older binaries)."
+              ]
             },
             "timeoutMs": {
               "type": "integer",
               "minimum": 1000,
               "maximum": 600000,
-              "default": 180000,
-              "description": "Maximum wall-clock execution timeout in milliseconds (1000..600000)."
+              "default": 180000
             },
             "observeAfter": {
               "type": "boolean",
-              "default": true,
-              "description": "Capture and attach a final post-run desktop observation after the autonomous task succeeds."
+              "default": true
             },
             "targetId": {
-              "type": "string",
-              "description": "Optional target identifier for the post-run observation when observeAfter is true (defaults to the local execution target local:primary; kikidive run always executes on the local desktop)."
+              "type": "string"
             }
           },
-          "required": [
-            "prompt"
+          "oneOf": [
+            {
+              "required": [
+                "contract"
+              ]
+            },
+            {
+              "required": [
+                "session_id",
+                "message"
+              ]
+            },
+            {
+              "required": [
+                "prompt"
+              ]
+            }
           ],
-          "additionalProperties": false
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "contract",
+                  "message"
+                ]
+              },
+              {
+                "required": [
+                  "session_id",
+                  "handoff_from"
+                ]
+              },
+              {
+                "required": [
+                  "contract",
+                  "prompt"
+                ]
+              },
+              {
+                "required": [
+                  "message",
+                  "prompt"
+                ]
+              }
+            ]
+          }
+        },
+        "accesses": [
+          {
+            "kind": "all"
+          }
+        ],
+        "disclosure": "deferred"
+      },
+      {
+        "schemaVersion": 1,
+        "name": "dive_control",
+        "description": "Discover capabilities and topic docs (summary|models|targets|tools|schema), or inspect/wait/cancel Operator tasks and read chunked artifacts.",
+        "parameters": {
+          "type": "object",
+          "required": [
+            "op"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "discover",
+                "list",
+                "status",
+                "inspect",
+                "artifact",
+                "wait",
+                "cancel",
+                "steer"
+              ]
+            },
+            "scope": {
+              "type": "string",
+              "enum": [
+                "summary",
+                "models",
+                "targets",
+                "tools",
+                "schema"
+              ]
+            },
+            "topic": {
+              "type": "string"
+            },
+            "engine": {
+              "type": "string",
+              "enum": [
+                "auto",
+                "byok",
+                "skydive"
+              ]
+            },
+            "provider": {
+              "type": "string"
+            },
+            "target": {
+              "type": "string"
+            },
+            "refresh": {
+              "type": "boolean"
+            },
+            "session_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "task_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "submission_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "active": {
+              "type": "boolean"
+            },
+            "active_only": {
+              "type": "boolean"
+            },
+            "after_seq": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "cursor": {
+              "type": "string"
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "artifact_id": {
+              "type": "string"
+            },
+            "offset": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "length": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "tasks": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "format": "uuid"
+              }
+            },
+            "wait_ms": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "text": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
         },
         "accesses": [
           {

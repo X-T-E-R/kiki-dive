@@ -1,4 +1,4 @@
-// Ported from upstream trycua/cua (libs/cua-driver/rust/crates/cua-driver-bindgen/src/abi_header.rs:1-55)
+// Ported from donors/cua/libs/cua-driver/rust/crates/cua-driver-bindgen/src/abi_header.rs:1-55
 // Generates and checks `sdk/include/cua_driver_abi.h` from `cua-driver-sdk/src/abi.rs`.
 
 use std::path::PathBuf;

@@ -1,8 +1,8 @@
-// Ported from upstream trycua/cua (libs/cua-driver/rust/crates/platform-windows/src/capture.rs:896-1145)
+// Ported from donors/cua/libs/cua-driver/rust/crates/platform-windows/src/capture.rs:896-1145
 //! Windows window capture ladder (`PrintWindow(PW_RENDERFULLCONTENT)` -> black-frame detection
 //! -> WGC -> DXGI -> screen-region `BitBlt`).
 //!
-//! The ladder follows upstream trycua/cua (`libs/cua-driver/rust/crates/platform-windows/src/capture.rs`):
+//! The ladder follows `donors/cua/libs/cua-driver/rust/crates/platform-windows/src/capture.rs`:
 //! minimized windows fail loudly instead of returning a deceptive all-black bitmap; fullscreen
 //! flip-model Direct3D windows prefer DXGI Desktop Duplication; XAML / WinUI3 / UWP targets prefer
 //! Windows.Graphics.Capture; and every screen-region or display-output frame reports its real
@@ -36,7 +36,7 @@ use super::{Rect, RgbaImage};
 const PW_RENDERFULLCONTENT: u32 = 0x2;
 
 /// Window classes that identify a XAML / WinUI3 / UWP host.
-/// Ported from upstream trycua/cua (`libs/cua-driver/rust/crates/platform-windows/src/input/keyboard.rs:64-70`).
+/// Ported from `donors/cua/libs/cua-driver/rust/crates/platform-windows/src/input/keyboard.rs:64-70`.
 const XAML_HOST_CLASSES: &[&str] = &[
     "ApplicationFrameWindow",
     "WinUIDesktopWin32WindowClass",

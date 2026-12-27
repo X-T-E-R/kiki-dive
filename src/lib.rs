@@ -1,3 +1,4 @@
+pub use cua_contract::atomic_file;
 #[cfg(all(feature = "audio", feature = "byok"))]
 pub mod audio;
 #[cfg(feature = "byok")]

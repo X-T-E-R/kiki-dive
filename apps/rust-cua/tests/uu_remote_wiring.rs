@@ -62,12 +62,12 @@ async fn targets(State(s): State<Arc<MockBus>>, headers: HeaderMap) -> Response 
         "ok": true,
         "targets": [
             {
-                "id": "uu:1000001",
+                "id": "uu:1516862",
                 "providerId": UU_PROVIDER_ID,
                 "provider": "uu-remote",
                 "transport": "uu-win32",
                 "kind": "remote-desktop",
-                "label": "workstation-demo-01",
+                "label": "dlp工控机",
                 "platform": "desktop",
                 "online": true,
                 "state": "active",
@@ -77,12 +77,12 @@ async fn targets(State(s): State<Arc<MockBus>>, headers: HeaderMap) -> Response 
                 "capabilities": ["screenshot", "click", "type", "key", "clipboard", "takeover"]
             },
             {
-                "id": "pve:pve-demo:103",
+                "id": "pve:pve-lab:103",
                 "providerId": UU_PROVIDER_ID,
                 "provider": "pve-qmp",
                 "transport": "pve-rfb",
                 "kind": "remote-desktop",
-                "label": "vm-demo-01",
+                "label": "demo-vm-xp",
                 "platform": "desktop",
                 "online": true,
                 "state": "active",
@@ -106,7 +106,7 @@ async fn observe(
     }
     Json(json!({
         "ok": true,
-        "targetId": body["targetId"].as_str().unwrap_or("uu:1000001"),
+        "targetId": body["targetId"].as_str().unwrap_or("uu:1516862"),
         "screenshotId": "shot-wiring-1",
         "mimeType": "image/png",
         "imageBase64": "iVBORw0KGgo="
@@ -122,13 +122,13 @@ async fn act(
     if !authorized(&headers, &s.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    if body["targetId"].as_str() == Some("uu:1000001") && *s.takeover.lock().unwrap() {
+    if body["targetId"].as_str() == Some("uu:1516862") && *s.takeover.lock().unwrap() {
         return (
             StatusCode::CONFLICT,
             Json(json!({
                 "ok": false,
                 "code": "human_takeover_active",
-                "targetId": "uu:1000001",
+                "targetId": "uu:1516862",
                 "takeoverActive": true,
                 "controlledBy": "human",
                 "message": "Human takeover active"
@@ -152,7 +152,7 @@ async fn takeover(
     *s.takeover.lock().unwrap() = active;
     Json(json!({
         "ok": true,
-        "targetId": body["targetId"].as_str().unwrap_or("uu:1000001"),
+        "targetId": body["targetId"].as_str().unwrap_or("uu:1516862"),
         "takeoverActive": active,
         "controlledBy": if active { "human" } else { "agent" }
     }))
@@ -226,8 +226,8 @@ async fn mount_configured_targets_auto_discovers_uu_remote_bus_and_invokes_throu
     assert_eq!(
         mounted.uu_remote_targets,
         vec![
-            "uu:1000001".to_owned(),
-            "pve:pve-demo:103".to_owned()
+            "uu:1516862".to_owned(),
+            "pve:pve-lab:103".to_owned()
         ]
     );
 
@@ -275,7 +275,7 @@ async fn mount_configured_targets_auto_discovers_uu_remote_bus_and_invokes_throu
         .invoke(
             REMOTE_OBSERVE_TOOL,
             meta("call-obs"),
-            json!({ "target_id": "uu:1000001" }),
+            json!({ "target_id": "uu:1516862" }),
         )
         .await
         .expect("remote_observe via catalog");
@@ -285,7 +285,7 @@ async fn mount_configured_targets_auto_discovers_uu_remote_bus_and_invokes_throu
         .invoke(
             REMOTE_ACTION_TOOL,
             meta("call-act"),
-            json!({ "target_id": "uu:1000001", "action": "click", "x": 120, "y": 240 }),
+            json!({ "target_id": "uu:1516862", "action": "click", "x": 120, "y": 240 }),
         )
         .await
         .expect("remote_action via catalog");
@@ -297,7 +297,7 @@ async fn mount_configured_targets_auto_discovers_uu_remote_bus_and_invokes_throu
         .invoke(
             REMOTE_TAKEOVER_TOOL,
             meta("call-tk"),
-            json!({ "target_id": "uu:1000001", "active": true }),
+            json!({ "target_id": "uu:1516862", "active": true }),
         )
         .await
         .expect("remote_takeover via catalog");
@@ -307,7 +307,7 @@ async fn mount_configured_targets_auto_discovers_uu_remote_bus_and_invokes_throu
         .invoke(
             REMOTE_ACTION_TOOL,
             meta("call-act-2"),
-            json!({ "target_id": "uu:1000001", "action": "key_press", "key": "Enter" }),
+            json!({ "target_id": "uu:1516862", "action": "key_press", "key": "Enter" }),
         )
         .await
         .unwrap_err();

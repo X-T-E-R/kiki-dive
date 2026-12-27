@@ -230,9 +230,9 @@ static char *make_options_json(const char *endpoint) {
 
 static void build_missing_endpoint(char *buffer, size_t size) {
 #ifdef _WIN32
-    int written = snprintf(buffer, size, "\\\\.\\pipe\\cua-sdk-c-smoke-absent-%lu", current_pid());
+    int written = snprintf(buffer, size, "\\\\.\\pipe\\cua-wu12-c-smoke-absent-%lu", current_pid());
 #else
-    int written = snprintf(buffer, size, "/tmp/cua-sdk-c-smoke-absent-%lu.sock", current_pid());
+    int written = snprintf(buffer, size, "/tmp/cua-wu12-c-smoke-absent-%lu.sock", current_pid());
 #endif
     CHECK(written > 0 && (size_t)written < size, "missing endpoint format failed");
 }

@@ -1,7 +1,7 @@
-//! Single-writer read-only [`RuntimeEventHub`] shared between the full desktop daemon
+//! Single-writer read-only [`RuntimeEventHub`] shared between Form B daemon
 //! (`deskdive`) and the opt-in loopback console WebSocket (`apps/rust-cua`).
 //!
-//! Guarantees:
+//! Guarantees (`USER_MESSAGE_AND_TOOL_MAPPING_63A.md` §3):
 //! - Sequence numbering, per-session `user.message` window caching, and
 //!   broadcast publication are serialized under one writer mutex so two threads
 //!   can never publish out-of-order `seq` numbers or bind two bodies to one `seq`.

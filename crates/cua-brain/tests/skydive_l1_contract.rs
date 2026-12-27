@@ -3419,12 +3419,13 @@ async fn unnumbered_stop_fences_only_current_batch_and_confirm_failure_fences_ba
         frame1.contains("\"command_id\":\"stop_0\"") && frame1.contains("\"status\":\"succeeded\""),
         "unexpected stop result: {frame1}"
     );
-    // Official Skydive wire contract (`OpenDive/src/input/protocol.rs:140-170`):
-    // `skipped` results emit status:"skipped" and omit `code`.
+    // Live `/realtime/sd` wire contract (`p2_trace.jsonl:462/470` + `freefall`):
+    // skipped trailing commands serialize on the wire as status:"failed" with their code
+    // while local `commands_skipped()` still counts them as skipped.
     assert!(
         frame1.contains("\"command_id\":\"text_0\"")
-            && frame1.contains("\"status\":\"skipped\"")
-            && !frame1.contains("batch_stopped"),
+            && frame1.contains("\"status\":\"failed\"")
+            && frame1.contains("\"code\":\"batch_stopped\""),
         "unexpected skipped text result: {frame1}"
     );
     let after_stop = lock_arc(&actions).clone();
@@ -3471,9 +3472,9 @@ async fn unnumbered_stop_fences_only_current_batch_and_confirm_failure_fences_ba
     );
     assert!(
         frame3.contains("\"command_id\":\"text_after_confirm\"")
-            && frame3.contains("\"status\":\"skipped\"")
-            && !frame3.contains("batch_stopped"),
-        "failed confirm must skip residual batch commands without wire code: {frame3}"
+            && frame3.contains("\"status\":\"failed\"")
+            && frame3.contains("\"code\":\"batch_step_failed\""),
+        "failed confirm must serialize residual batch commands as failed with batch_step_failed code: {frame3}"
     );
     assert_eq!(
         lock_arc(&actions).len(),
@@ -3858,8 +3859,8 @@ async fn client_move_and_current_drag_batch_through_real_entry()
             ),
             (
                 "d1".to_owned(),
-                "skipped".to_owned(),
-                None
+                "failed".to_owned(),
+                Some("batch_step_failed".to_owned())
             ),
         ]
     );

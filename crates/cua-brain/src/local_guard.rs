@@ -1,7 +1,7 @@
 //! Local-only mode egress guard preventing accidental cloud connections.
 //!
-//! Ported from `upstream lymvista/DeskDive (src/models/brain/transport.rs:156-170)` and
-//! `upstream lymvista/DeskDive (src/models/catalog.rs:843-878)`, tightened so `LocalOnly`
+//! Ported from `donors/DeskDive/src/models/brain/transport.rs:156-170` and
+//! `donors/DeskDive/src/models/catalog.rs:843-878`, tightened so `LocalOnly`
 //! permits only `127.0.0.1`, `::1` and `localhost`.
 
 use std::net::{Ipv4Addr, Ipv6Addr};

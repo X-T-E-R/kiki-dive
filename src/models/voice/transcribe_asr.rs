@@ -1,6 +1,6 @@
-//! transcribe-cpp ASR adapter (Qwen3-ASR 0.6B/1.7B + streaming families).
+//! transcribe-cpp ASR adapter (Qwen3-ASR 0.6B/1.7B + streaming families, owned by W3).
 //!
-//! Ported from upstream Handy (`Handy/src-tauri/src/managers/transcription.rs`,
+//! Ported from Handy's transcription manager (`donors/Handy/src-tauri/src/managers/transcription.rs`,
 //! `transcription/live.rs`, author: cjpais, v0.10.3 / snapshot `da0efb5`, MIT license) and adapted
 //! to the resident [`TranscribeSupervisor`]:
 //! - `open_transcribe_asr` synchronously captures the per-owner `CapturePolicy` through

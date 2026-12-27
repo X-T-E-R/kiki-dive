@@ -1,8 +1,8 @@
-//! Local voice engine, model download center, and custom script/HTTP provider contracts.
+//! Wave 3 local voice engine, model download center, and custom script/HTTP provider contracts.
 //!
-//! Strictly gated behind the default-off `delivery` feature so the model-free bridge
+//! Strictly gated behind the default-off `delivery` feature so Form A
 //! (`cua-kiki-bridge` and `deskdive --no-default-features`) stays zero-polluted.
-//! All shapes follow the local voice hub contract §2.1, §3.1–§3.4, §4.1–§4.2.
+//! All shapes follow `DESIGN_LOCAL_VOICE_HUB_63A.md` §2.1, §3.1–§3.4, §4.1–§4.2.
 //!
 //! Numeric byte counts (`Bytes`) and timeout milliseconds (`timeoutMs`) are stored
 //! as `u64` in Rust and serialized as decimal strings (or `null` when unknown) across
@@ -83,7 +83,7 @@ pub const VOICE_EVENT_OPERATION: &str = "voice:operation";
 
 // ───────────────────────── Structured Error ─────────────────────────
 
-/// Structured rejection payload for all local voice commands (`Result<T, VoiceError>`).
+/// Structured rejection payload for all Wave 3 voice commands (`Result<T, VoiceError>`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VoiceError {

@@ -318,6 +318,8 @@ pub struct Backends {
     /// The machine's own desktop needs a lit display and belongs to one process at a
     /// time. With another one it is neither opened nor claimed.
     pub desktop: Option<Arc<dyn desktop::DesktopBackend>>,
+    /// Optional custom Operator runner (defaults to `FormBOperatorRunner::new()`).
+    pub operator_runner: Option<Arc<dyn deskdive::daemon::OperatorRunner>>,
 }
 
 /// [`launch_resident_daemon`] with some of the devices replaced.
@@ -330,10 +332,36 @@ pub async fn launch_resident_daemon_with_backends(
     embedded: bool,
     backends: Backends,
 ) -> Result<DaemonServer, Error> {
+    let (server, _devices) = launch_resident_daemon_with_device_runtime(
+        app,
+        hud,
+        config_dir,
+        config_path,
+        headless,
+        embedded,
+        backends,
+    )
+    .await?;
+    Ok(server)
+}
+
+/// Start the single writable desktop owner together with the unified
+/// [`cua_devices::DeviceRuntime`] sharing the exact same `runtime_instance`,
+/// [`desktop::DesktopBackend`], `DesktopClaim`, and [`cua_devices::UnifiedDomainArbiter`].
+pub async fn launch_resident_daemon_with_device_runtime(
+    app: AppConfig,
+    hud: HudOptions,
+    config_dir: Option<PathBuf>,
+    config_path: PathBuf,
+    headless: bool,
+    embedded: bool,
+    backends: Backends,
+) -> Result<(DaemonServer, Arc<cua_devices::DeviceRuntime>), Error> {
     let Backends {
         audio: audio_override,
         overlay: overlay_override,
         desktop: desktop_override,
+        operator_runner: operator_override,
     } = backends;
     let boot_start = std::time::Instant::now();
     let root = match config_dir {
@@ -344,11 +372,12 @@ pub async fn launch_resident_daemon_with_backends(
     let (power_tx, _power_rx) = tokio::sync::watch::channel(initial_power_on);
     let (watcher_tx, watcher_rx) = tokio::sync::watch::channel(initial_power_on);
     let has_audio_override = audio_override.is_some();
+    let is_native_win32 = desktop_override.is_none() && cfg!(target_os = "windows");
     let hud_for_init = hud.clone();
     let root_for_init = root.clone();
     // Create the single resident `RuntimeEventHub` up front before overlay,
     // controller, and delivery assembly so native HUD feedback works even when
-    // microphone, TTS, or delivery SQLite are unavailable.
+    // microphone, TTS, or delivery SQLite are unavailable (63A §4.1).
     let event_hub = deskdive::delivery::RuntimeEventHub::default();
     let event_hub_for_init = event_hub.clone();
     let (
@@ -603,6 +632,7 @@ pub async fn launch_resident_daemon_with_backends(
         runtime,
     )
     .await?;
+    let device_config_path = config_path.clone();
     let mut server = DaemonServer::new_with_options(
         control_handle,
         overlay_backend,
@@ -612,11 +642,295 @@ pub async fn launch_resident_daemon_with_backends(
         Some(&hud),
         (!headless && !embedded).then(deskdive::tray::platform_tray),
         claim,
-        Some(desktop),
+        Some(Arc::clone(&desktop)),
     )?
     .with_power_channel(power_tx)
     .with_watcher_power_channel(watcher_tx);
+
+    // Mount the single shared `UnifiedDomainArbiter` + `DeviceRuntime` inside the
+    // same owner process, sharing `runtime_instance`, `DesktopBackend`, execution mode,
+    // coexistence policy, and emergency-stop authority (zero duplicate claims).
+    const HOST_SESSION_PAUSED_OWNER: &str = "host_session_paused";
+    let shared_contract_arbiter = Arc::new(cua_contract::UnifiedDomainArbiter::new());
+    let shared_arbiter = Arc::new(cua_devices::UnifiedDomainArbiter::from_contract(
+        Arc::clone(&shared_contract_arbiter),
+    ));
+    let device_store = Arc::new(cua_devices::TomlConfigDeviceStore::for_config_path(
+        device_config_path.clone(),
+    ));
+    let migration = crate::legacy_migration::migrate_legacy_ledgers_once(
+        &device_config_path,
+        device_store.as_ref(),
+    );
+    if !migration.imported_keys.is_empty() {
+        tracing::info!(
+            count = migration.imported_keys.len(),
+            "imported non-secret legacy device records into deskdive.toml"
+        );
+    }
+    if !migration.warnings.is_empty() {
+        tracing::warn!(
+            warnings = ?migration.warnings,
+            "legacy device ledger import reported warnings"
+        );
+    }
+    let device_store_dyn: Arc<dyn cua_devices::DeviceStore> = device_store;
+    let device_runtime = cua_devices::DeviceRuntime::with_store(
+        server.instance().nonce,
+        Arc::clone(&shared_arbiter),
+        Arc::clone(&device_store_dyn),
+    );
+    device_runtime.register_adapter(Arc::new(cua_devices::LocalDesktopAdapter::new_with_mode(
+        Arc::clone(&desktop),
+        app.control.execution_mode,
+        is_native_win32,
+    )));
+    device_runtime.register_adapter(Arc::new(
+        cua_devices::UuRemoteDeviceAdapter::with_desktop_backend(
+            Arc::clone(&desktop),
+            app.control.execution_mode,
+        ),
+    ));
+    device_runtime.register_adapter(Arc::new(
+        cua_devices::RfbPveDeviceAdapter::with_real_pve_bridge(Arc::clone(&device_store_dyn)),
+    ));
+    device_runtime.register_adapter(Arc::new(cua_devices::V42DeviceAdapter::new()));
+    device_runtime.register_adapter(Arc::new(cua_devices::AndroidDeviceAdapter::new()));
+    device_runtime.sync_local_policy_from_host(cua_devices::ControlPolicy {
+        auto_yield: app.control.coexistence.auto_yield,
+        deadband_px: app.control.coexistence.deadband_px,
+        last_actor_wins: false,
+    });
+    // Refresh local desktop synchronously so `local:primary` is online before the first
+    // IPC connection; run full multi-family discovery in the background so slow external
+    // CLIs (`uuyc-cli`/`v42`/`adb`) never block daemon readiness.
+    let _ = device_runtime
+        .refresh_adapter("local-desktop", tokio_util::sync::CancellationToken::new())
+        .await;
+    {
+        let bg_runtime = Arc::clone(&device_runtime);
+        let bg_cancel = server.cancellation_token();
+        tokio::spawn(async move {
+            let _ = bg_runtime.refresh_all(bg_cancel).await;
+        });
+    }
+    server = server.with_domain_arbiter(shared_contract_arbiter);
+
+    // Bidirectional synchronization between Core control surface and DeviceRuntime (F01/F03/F09).
+    let estop_sync_guard = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let rt_for_cfg = Arc::clone(&device_runtime);
+        server.set_on_config_applied(Arc::new(move |cfg| {
+            rt_for_cfg.sync_local_policy_from_host(cua_devices::ControlPolicy {
+                auto_yield: cfg.control.coexistence.auto_yield,
+                deadband_px: cfg.control.coexistence.deadband_px,
+                last_actor_wins: false,
+            });
+            rt_for_cfg.set_local_execution_mode(cfg.control.execution_mode);
+            if let Err(err) = rt_for_cfg.reload_saved_devices_from_store() {
+                tracing::warn!(%err, "failed to reload saved devices on config apply");
+            }
+        }));
+    }
+    {
+        let rt_for_coex = Arc::clone(&device_runtime);
+        server.set_on_coexistence_changed(Arc::new(move |policy| {
+            rt_for_coex.sync_local_policy_from_host(cua_devices::ControlPolicy {
+                auto_yield: policy.auto_yield,
+                deadband_px: policy.deadband_px,
+                last_actor_wins: false,
+            });
+        }));
+    }
+    {
+        let rt_for_state = Arc::clone(&device_runtime);
+        server.set_on_host_session_state(Arc::new(move |state| match state {
+            cua_contract::SessionState::Paused => {
+                // Synchronously stamp host-owned soft pause so callers observe it
+                // immediately, then flush held local inputs asynchronously.
+                rt_for_state.engage_host_soft_pause_sync(
+                    "local:primary",
+                    HOST_SESSION_PAUSED_OWNER,
+                    Some("host_paused".to_owned()),
+                );
+                let rt = Arc::clone(&rt_for_state);
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        rt.release_local_inputs().await;
+                    });
+                }
+            }
+            cua_contract::SessionState::Ready
+            | cua_contract::SessionState::Listening
+            | cua_contract::SessionState::Running => {
+                // Symmetrically clear ONLY the host-session soft pause; never touch
+                // an explicit Human ManualLock or another owner's lock.
+                rt_for_state.release_host_soft_pause_sync(
+                    "local:primary",
+                    HOST_SESSION_PAUSED_OWNER,
+                    Some("host_resumed".to_owned()),
+                );
+            }
+            _ => {}
+        }));
+    }
+    {
+        let rt_for_resume = Arc::clone(&device_runtime);
+        server.set_on_host_resume(Arc::new(move || {
+            rt_for_resume.release_host_soft_pause_sync(
+                "local:primary",
+                HOST_SESSION_PAUSED_OWNER,
+                Some("host_resumed".to_owned()),
+            );
+            // Trusted host-side Resume clears a persisted real emergency stop
+            // (untrusted IPC clients remain strictly blocked from clearing it).
+            if cua_contract::DomainArbiter::is_emergency_latched(rt_for_resume.arbiter().as_ref()) {
+                if let Err(err) = rt_for_resume.clear_emergency_stop(cua_devices::ActorOrigin::System)
+                {
+                    tracing::error!(%err, "failed to clear emergency stop on host resume");
+                }
+            }
+        }));
+    }
+    {
+        // F03: ONLY real physical emergency-stop hotkey events (`GlobalHotkeyEvent::Estop`)
+        // trigger persistent `emergency_stop` (single epoch increment, keys released before
+        // disk I/O). Routine `Shutdown` and normal Core `Stop` NEVER latch `emergency_latched`.
+        if let Ok(mut hotkey_rx) = server.control().hotkey_events().await {
+            let rt_for_hotkey = Arc::clone(&device_runtime);
+            let guard_for_hotkey = Arc::clone(&estop_sync_guard);
+            let cancel_for_hotkey = server.cancellation_token();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel_for_hotkey.cancelled() => break,
+                        ev = hotkey_rx.recv() => match ev {
+                            Ok(deskdive::control::GlobalHotkeyEvent::Estop) => {
+                                if guard_for_hotkey
+                                    .compare_exchange(
+                                        false,
+                                        true,
+                                        std::sync::atomic::Ordering::AcqRel,
+                                        std::sync::atomic::Ordering::Acquire,
+                                    )
+                                    .is_ok()
+                                {
+                                    let _ = rt_for_hotkey
+                                        .emergency_stop("hotkey_emergency_stop")
+                                        .await;
+                                    guard_for_hotkey
+                                        .store(false, std::sync::atomic::Ordering::Release);
+                                }
+                            }
+                            Ok(deskdive::control::GlobalHotkeyEvent::Takeover) => {
+                                let _ = rt_for_hotkey
+                                    .takeover(
+                                        "local:primary",
+                                        cua_devices::ActorOrigin::Human,
+                                        cua_devices::ControlKind::ManualLock,
+                                        "human_hotkey",
+                                        Some("hotkey_takeover".to_owned()),
+                                    )
+                                    .await;
+                            }
+                            Ok(_) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            });
+        }
+    }
+    {
+        // Routine Core `Stop` or daemon `Shutdown` cancels in-flight local device
+        // writes and releases held keys WITHOUT latching persistent emergency stop.
+        // When the synchronous stop originated from `GlobalHotkeyEvent::Estop`,
+        // `stop_hub.is_estop_in_progress()` is already true synchronously before
+        // `latch_stop` fires so we skip the duplicate local revocation and let
+        // the `Estop` hotkey handler perform the single authoritative increment.
+        let rt_for_stop = Arc::clone(&device_runtime);
+        let guard_for_stop = Arc::clone(&estop_sync_guard);
+        let stop_hub = server.control().browser_stop_hub();
+        let stop_hub_for_cb = Arc::clone(&stop_hub);
+        stop_hub.register_stop_listener(Arc::new(move |_epoch, latched| {
+            if !latched {
+                return;
+            }
+            if stop_hub_for_cb.is_estop_in_progress()
+                || guard_for_stop.load(std::sync::atomic::Ordering::Acquire)
+            {
+                // Originated from physical E-stop hotkey or our own `emergency_stop` -> `control.stop()` sync.
+                return;
+            }
+            let rt = Arc::clone(&rt_for_stop);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    rt.revoke_local_without_estop("host_stop_or_shutdown").await;
+                });
+            }
+        }));
+    }
+    {
+        // F01: Zero-polling lazy dead-holder reclamation hook for exited TTL-less
+        // Core lease peers when cua-devices encounters a `core:*` conflict.
+        let control_for_reclaim = server.control().clone();
+        device_runtime.set_on_reclaim_stale_holders(Arc::new(move || {
+            let control = control_for_reclaim.clone();
+            Box::pin(async move {
+                let _ = control.status().await;
+            })
+        }));
+    }
+    {
+        let control_for_policy = server.control().clone();
+        device_runtime.set_on_local_policy_changed(Arc::new(move |policy| {
+            let control = control_for_policy.clone();
+            Box::pin(async move {
+                let current = control.coexistence_policy().await.unwrap_or_default();
+                let updated = deskdive::control::CoexistencePolicy {
+                    operation_mode: current.operation_mode,
+                    auto_yield: policy.auto_yield,
+                    deadband_px: policy.deadband_px,
+                };
+                if let Err(err) = control.set_coexistence_policy(updated).await {
+                    tracing::warn!(%err, "failed to sync device policy back to CoreControlHandle");
+                }
+            })
+        }));
+    }
+    {
+        let control_for_estop = server.control().clone();
+        let guard_for_estop = Arc::clone(&estop_sync_guard);
+        device_runtime.set_on_emergency_stop(Arc::new(move |_reason| {
+            if guard_for_estop
+                .compare_exchange(
+                    false,
+                    true,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .is_err()
+            {
+                return;
+            }
+            let control = control_for_estop.clone();
+            let g = Arc::clone(&guard_for_estop);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = control.stop().await;
+                    g.store(false, std::sync::atomic::Ordering::Release);
+                });
+            } else {
+                guard_for_estop.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }));
+    }
     server = server.with_recording(recording_controller);
+    server = server.with_operator(
+        operator_override.unwrap_or_else(|| Arc::new(crate::operator::FormBOperatorRunner::new())),
+    );
     #[cfg(not(feature = "voice-hub"))]
     let _ = voice_runtime;
     #[cfg(feature = "voice-hub")]
@@ -712,12 +1026,16 @@ pub async fn launch_resident_daemon_with_backends(
             cua_browser::EgoRunner::discover,
         ));
     }
+    // Install non-blocking domain revocation hook AFTER all `.with_*` builder
+    // methods finish (so `Arc::get_mut` above sees unique ownership).
+    server.install_domain_revocation_hook();
     tracing::info!(
         elapsed_ms = boot_start.elapsed().as_millis(),
         embedded,
+        runtime_instance = %device_runtime.runtime_instance(),
         "resident_daemon_launch_ready"
     );
-    Ok(server)
+    Ok((server, device_runtime))
 }
 
 #[cfg(test)]

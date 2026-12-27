@@ -141,7 +141,7 @@ mod server {
 
     impl MockServer {
         pub async fn start() -> Self {
-            let endpoint = format!(r"\\.\pipe\cua-sdk-ipc-test-{}", Uuid::new_v4());
+            let endpoint = format!(r"\\.\pipe\cua-wu12-ipc-test-{}", Uuid::new_v4());
             let state = Arc::new(MockState::new());
             let first = ServerOptions::new()
                 .first_pipe_instance(true)
@@ -205,7 +205,7 @@ mod server {
 
     impl MockServer {
         pub async fn start() -> Self {
-            let path = std::env::temp_dir().join(format!("cua-sdk-ipc-test-{}.sock", Uuid::new_v4()));
+            let path = std::env::temp_dir().join(format!("cua-wu12-ipc-test-{}.sock", Uuid::new_v4()));
             let listener = UnixListener::bind(&path).unwrap();
             let endpoint = path.to_string_lossy().into_owned();
             let state = Arc::new(MockState::new());
@@ -266,12 +266,12 @@ impl DriverActivityObserver for RecordingObserver {
 fn missing_endpoint() -> String {
     #[cfg(windows)]
     {
-        format!(r"\\.\pipe\cua-sdk-missing-{}", Uuid::new_v4())
+        format!(r"\\.\pipe\cua-wu12-missing-{}", Uuid::new_v4())
     }
     #[cfg(unix)]
     {
         std::env::temp_dir()
-            .join(format!("cua-sdk-missing-{}.sock", Uuid::new_v4()))
+            .join(format!("cua-wu12-missing-{}.sock", Uuid::new_v4()))
             .to_string_lossy()
             .into_owned()
     }

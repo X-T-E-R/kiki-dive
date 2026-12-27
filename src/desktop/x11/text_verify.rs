@@ -1,4 +1,4 @@
-// Ported from upstream agent-sh/computer-use-linux (src/atspi_tree.rs:108-120,992-1178)
+// Ported from donors/computer-use-linux/src/atspi_tree.rs:108-120,992-1178
 
 //! Unicode scalar and UTF-16 write-then-readback verification for editable
 //! text controls.

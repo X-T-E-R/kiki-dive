@@ -1,6 +1,6 @@
 //! Falsifiable coverage for Squad C1 (`cua-brain` native desktop canonical
 //! schemas, tolerant ingress codec, and compact model-facing receipt
-//! projections).
+//! projections) per `DEEPSEEK_TOOL_PROMPT_AND_UX_DESIGN_63A.md` §1.2/§1.3/§1.5/§3.1.
 
 use cua_brain::codec::{
     self, NATIVE_DESKTOP_TOOL_NAMES, NativeBatchDecodeError, Norm1000Rect, ResolvedCoordUnit,
@@ -175,7 +175,7 @@ fn collect_property_keys(value: &Value, out: &mut Vec<String>) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Canonical 11 native desktop function schemas
+// 1. Canonical 11 native desktop function schemas (63a §1.2)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -220,7 +220,7 @@ fn canonical_native_desktop_declarations_cover_all_eleven_exactly() {
         assert_valid_object_schema(parameters, tool["name"].as_str().unwrap_or("<none>"));
     }
 
-    // Exact canonical transcriptions (line-for-line).
+    // Exact canonical transcriptions (63a §1.2 line-for-line).
     let by_name = |name: &str| -> &Value {
         declarations
             .iter()
@@ -735,7 +735,7 @@ fn native_declarations_filter_strictly_by_actual_capabilities() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Tolerant key / chord aliases
+// 2. Tolerant key / chord aliases (63a §1.3)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -824,7 +824,7 @@ fn tolerant_key_and_chord_aliases_normalize_through_keys_module() {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Tolerant op / field aliases and strict rejection of typos
+// 3. Tolerant op / field aliases and strict rejection of typos (63a §1.3)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1147,11 +1147,11 @@ impl ActionCountExt for CoreAction {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Coordinate disambiguation
+// 4. Coordinate disambiguation (63a §1.3/§3.1)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn coordinate_disambiguation_matches_rules() {
+fn coordinate_disambiguation_matches_63a_rules() {
     let mapper = hd_full().geometry.mapper().expect("mapper");
 
     // Flat (1,1) is norm1000, not bottom-right.
@@ -1335,7 +1335,7 @@ fn coordinate_disambiguation_matches_rules() {
 }
 
 #[test]
-fn zoom_relative_maps_negative_origin_4k_crop_exactly() {
+fn zoom_relative_maps_negative_origin_4k_crop_exactly_per_63a() {
     // Full monitor: (-3840, 0, 3840, 2160); zoom={0,500,100,250} physical crop
     // (-3840, 1080, 384, 540); (500,500) inside that crop lands on (-3648, 1350).
     let full = neg4k_full();
@@ -1578,7 +1578,7 @@ fn drag_flat_and_legacy_forms_resolve_and_reject_mixing() {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Batch pre-parse guarantees
+// 5. Batch pre-parse guarantees (63a §1.3)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1681,7 +1681,7 @@ fn batch_preparse_failure_on_item_one_returns_no_steps_and_valid_example() {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Direct function decoding & observe aliases
+// 6. Direct function decoding & observe aliases (63a §1.3)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -2109,7 +2109,7 @@ fn observe_decoder_supports_aliases_zoom_validation_and_roi_mutual_exclusion() {
 }
 
 // ---------------------------------------------------------------------------
-// 7. Norm1000Rect half-open area math
+// 7. Norm1000Rect half-open area math (63a §3.1)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -2239,7 +2239,7 @@ fn norm1000_rect_to_physical_rect_uses_half_open_area_math() {
 }
 
 // ---------------------------------------------------------------------------
-// 8. Compact model-facing receipt projections
+// 8. Compact model-facing receipt projections (63a §1.5)
 // ---------------------------------------------------------------------------
 
 #[test]

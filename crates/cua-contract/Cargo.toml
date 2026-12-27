@@ -3,7 +3,7 @@ name = "cua-contract"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Pure protocol types and contracts shared across Kiki Dive crates"
+description = "Pure protocol types and contracts shared across RustCUA crates"
 license = "MIT OR Apache-2.0"
 
 [lints]

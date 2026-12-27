@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Ported from upstream Handy/src-tauri/src/engine_supervisor/worker.rs:1-518
+// Ported from donors/Handy/src-tauri/src/engine_supervisor/worker.rs:1-518
 // (author: cjpais, Handy v0.10.3 / snapshot da0efb5, MIT license).
 //
 // Extensions for Kiki Dive Local Voice Hub:

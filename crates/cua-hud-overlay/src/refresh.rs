@@ -4,7 +4,7 @@
 //!   **0 Hz on-demand dirty frames** (zero redraws, zero idle CPU burn).
 //! - When animations are active, `RefreshMode::Auto` follows the target
 //!   monitor's actual hardware refresh rate / OS VSync (`DwmFlush` on Windows).
-//! - `RefreshMode::Fixed { hz }` applies an explicit user/layer cap (`15..=360 Hz`).
+//! - `RefreshMode::Fixed { hz }` applies an explicit user/layer cap (`1..=1000 Hz`).
 
 use std::time::Duration;
 
@@ -70,6 +70,16 @@ impl RefreshScheduler {
     #[must_use]
     pub const fn detected_monitor_hz(&self) -> u16 {
         self.detected_monitor_hz
+    }
+
+    /// Minimum inter-frame render interval implied by the configured refresh mode.
+    #[must_use]
+    pub fn min_frame_interval(&self) -> Duration {
+        let hz = match self.mode {
+            RefreshMode::Auto => self.detected_monitor_hz.max(30),
+            RefreshMode::Fixed { hz } => hz.clamp(MIN_FIXED_REFRESH_HZ, MAX_FIXED_REFRESH_HZ),
+        };
+        Duration::from_secs_f64(1.0 / f64::from(hz)).max(Duration::from_millis(1))
     }
 
     /// Decide how the overlay loop should wait before the next frame.
@@ -153,5 +163,7 @@ mod tests {
             }
             other => panic!("expected FixedCap, got {other:?}"),
         }
+        scheduler.set_mode(RefreshMode::Fixed { hz: 1000 });
+        assert_eq!(scheduler.min_frame_interval(), Duration::from_millis(1));
     }
 }

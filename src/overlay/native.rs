@@ -117,10 +117,10 @@ enum Command {
     ClearSkydiveCanvas,
     SetPointerTrail(bool),
     Dodge(Vec<(i32, i32)>),
-    ClearTrusted(u64),
-    Present(Scene, Option<HudContext>),
-    Reserved(PresentationTicket, Scene, HudContext),
-    Finish(Scene, HudContext),
+    ClearTrusted(u64, u64),
+    Present(u64, Scene, Option<HudContext>),
+    Reserved(u64, PresentationTicket, Scene, HudContext),
+    Finish(u64, Scene, HudContext),
     Wake,
     SkinReady,
     TogglePanel,
@@ -155,10 +155,79 @@ enum FeedbackPatch {
     UiPack(Option<cua_hud_overlay::UiPackStyle>),
 }
 
-#[derive(Clone, Default)]
+/// Non-blocking latest-wins HUD state transition published by the control plane
+/// and consumed asynchronously by the render thread.
+enum PendingHudUpdate {
+    Present(Scene, HudContext),
+    Finish(Scene, HudContext),
+}
+
+fn requires_sync_hud_barrier(scene: &Scene, context: &HudContext) -> bool {
+    matches!(scene.pill, PillState::Reviewing(_))
+        || matches!(context.presentation, HudPresentation::Trusted(_))
+}
+
+type ExclusionProbe = Arc<dyn Fn() -> bool + Send + Sync>;
+
+#[derive(Clone, Debug, Default)]
+struct HudGeometry {
+    hud_bounds: Option<Rect>,
+    dock: Option<(Rect, f32)>,
+    style: HudStyle,
+    anchor: HudAnchor,
+    initial_pill_bounds: Option<Rect>,
+    panel_open: bool,
+    recording_active: bool,
+    cold_present_pending: bool,
+    cold_editing: bool,
+    pending_layout_changes: u64,
+    predicted_transition_bounds: Option<Rect>,
+}
+
+impl HudGeometry {
+    fn predict_bounds(&self) -> Option<Rect> {
+        if self.panel_open {
+            return None;
+        }
+        let (dock, scale) = self.dock?;
+        let style = if self.recording_active {
+            HudStyle::Pill
+        } else {
+            self.style
+        };
+        match style {
+            HudStyle::Pill => self.initial_pill_bounds,
+            HudStyle::Companion => Some(
+                companion::CompanionGeometry::docked(dock, self.anchor, scale, 0.0).surface_bounds,
+            ),
+            HudStyle::TrayOnly => None,
+        }
+    }
+
+    fn begin_layout_change(&mut self, predicted: Option<Rect>) {
+        let had_pending = self.pending_layout_changes > 0;
+        self.pending_layout_changes = self.pending_layout_changes.saturating_add(1);
+        self.predicted_transition_bounds = if !had_pending {
+            predicted
+        } else {
+            match (self.predicted_transition_bounds, predicted) {
+                (Some(a), Some(b)) => Some(union_rect(a, b)),
+                _ => None,
+            }
+        };
+    }
+}
+
+#[derive(Clone)]
 struct Shared {
     actions: PanelEvents,
     wake_pending: Arc<std::sync::atomic::AtomicBool>,
+    worker_alive: Arc<std::sync::atomic::AtomicBool>,
+    live_capture_exclusion_probe: Arc<Mutex<Option<ExclusionProbe>>>,
+    excluded_hide_balance: Arc<std::sync::atomic::AtomicUsize>,
+    presentation_seq: Arc<AtomicU64>,
+    latest_scene_seq: Arc<AtomicU64>,
+    latest_hud: Arc<Mutex<Option<(u64, PendingHudUpdate)>>>,
     slot: PresentationSlot,
     trusted: Arc<Mutex<Option<TrustedPresentation>>>,
     minimum_generation: Arc<AtomicU64>,
@@ -168,8 +237,101 @@ struct Shared {
     feedback_patches: Arc<Mutex<Vec<FeedbackPatch>>>,
     annotations_disabled: Arc<std::sync::atomic::AtomicBool>,
     diagnostics: Arc<Mutex<Option<(f32, CaptureStrategy)>>>,
-    hud_bounds: Arc<Mutex<Option<Rect>>>,
+    hud_geometry: Arc<Mutex<HudGeometry>>,
     own_windows: Arc<Mutex<[isize; 3]>>,
+}
+
+impl Shared {
+    fn next_presentation_seq(&self) -> u64 {
+        self.presentation_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn record_scene_seq(&self, seq: u64) {
+        self.latest_scene_seq.fetch_max(seq, Ordering::AcqRel);
+    }
+
+    fn publish_latest_hud(&self, seq: u64, update: PendingHudUpdate) {
+        let mut slot = self.latest_hud.lock().unwrap_or_else(|p| p.into_inner());
+        if slot.as_ref().is_none_or(|(prev, _)| *prev < seq) {
+            *slot = Some((seq, update));
+        }
+    }
+
+    fn clear_older_latest_hud(&self, seq: u64) {
+        let mut slot = self.latest_hud.lock().unwrap_or_else(|p| p.into_inner());
+        if slot.as_ref().is_some_and(|(prev, _)| *prev < seq) {
+            *slot = None;
+        }
+    }
+
+    fn latest_hud_seq(&self) -> u64 {
+        self.latest_hud
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map_or(0, |(seq, _)| *seq)
+    }
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self {
+            actions: PanelEvents::default(),
+            wake_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            worker_alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            live_capture_exclusion_probe: Arc::new(Mutex::new(None)),
+            excluded_hide_balance: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            presentation_seq: Arc::new(AtomicU64::new(0)),
+            latest_scene_seq: Arc::new(AtomicU64::new(0)),
+            latest_hud: Arc::new(Mutex::new(None)),
+            slot: PresentationSlot::default(),
+            trusted: Arc::new(Mutex::new(None)),
+            minimum_generation: Arc::new(AtomicU64::new(0)),
+            feedback: Arc::new(Mutex::new(FeedbackInbox::default())),
+            trail: Arc::new(Mutex::new(MotionTrail::default())),
+            runtime_events: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            feedback_patches: Arc::new(Mutex::new(Vec::new())),
+            annotations_disabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            diagnostics: Arc::new(Mutex::new(None)),
+            hud_geometry: Arc::new(Mutex::new(HudGeometry::default())),
+            own_windows: Arc::new(Mutex::new([0; 3])),
+        }
+    }
+}
+
+fn clear_pixmap_rects(pm: &mut Pixmap, rects: &[Rect]) {
+    let width = pm.width() as usize;
+    let height = pm.height() as usize;
+    if width == 0 || height == 0 {
+        return;
+    }
+    let data = pm.data_mut();
+    for rect in rects {
+        let x0 = (rect.x.max(0) as usize).min(width);
+        let y0 = (rect.y.max(0) as usize).min(height);
+        let x1 = x0.saturating_add(rect.width as usize).min(width);
+        let y1 = y0.saturating_add(rect.height as usize).min(height);
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        let row_bytes = (x1 - x0) * 4;
+        for y in y0..y1 {
+            let offset = (y * width + x0) * 4;
+            data[offset..offset + row_bytes].fill(0);
+        }
+    }
+}
+
+fn dirty_rects_to_canvas(rects: &[cua_hud_overlay::DirtyRect]) -> Vec<Rect> {
+    rects
+        .iter()
+        .map(|r| Rect {
+            x: r.x as i32,
+            y: r.y as i32,
+            width: r.width,
+            height: r.height,
+        })
+        .collect()
 }
 
 pub struct NativeOverlay {
@@ -441,7 +603,7 @@ impl NativeOverlay {
                         } else {
                             // Standalone callers use present() as a readiness barrier.
                             // Keep polling Stop while replacement controls settle.
-                            let standalone = matches!(&command, Command::Present(_, None));
+                            let standalone = matches!(&command, Command::Present(_, _, None));
                             let result = hud.request(command);
                             if standalone
                                 && result.is_ok()
@@ -464,6 +626,7 @@ impl NativeOverlay {
                     }
                 }
                 let _ = hud.windows.set_editing(false);
+                hud.shared.worker_alive.store(false, Ordering::Release);
             })
             .map_err(|e| OverlayError::Unavailable(e.to_string()))?;
         let (waker, supports_confirmation) = started.recv().map_err(|_| closed())??;
@@ -509,18 +672,52 @@ impl Drop for NativeOverlay {
 
 impl Overlay for NativeOverlay {
     fn set_locale(&self, v: Locale) {
+        if self.requests.is_some() {
+            self.shared
+                .hud_geometry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .begin_layout_change(None);
+        }
         self.notify(Command::Locale(v))
     }
     fn set_skin(&self, v: SkinId) {
         self.notify(Command::Skin(v))
     }
     fn set_hud_anchor(&self, v: HudAnchor) {
+        if self.requests.is_some() {
+            let mut g = self
+                .shared
+                .hud_geometry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            g.anchor = v;
+            let predicted = g.predict_bounds();
+            g.begin_layout_change(predicted);
+        }
         self.notify(Command::Anchor(v))
     }
     fn set_hud_style(&self, v: HudStyle) {
+        if self.requests.is_some() {
+            let mut g = self
+                .shared
+                .hud_geometry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            g.style = v;
+            let predicted = g.predict_bounds();
+            g.begin_layout_change(predicted);
+        }
         self.notify(Command::Style(v))
     }
     fn set_tray_availability(&self, v: TrayAvailability) {
+        if self.requests.is_some() {
+            self.shared
+                .hud_geometry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .begin_layout_change(None);
+        }
         self.notify(Command::Tray(v))
     }
     fn set_quick_panel(&self, v: QuickPanel) {
@@ -541,7 +738,8 @@ impl Overlay for NativeOverlay {
     }
 
     fn clear_trusted(&self, presentation_id: u64) -> BoxFuture<'_, ResultOf<()>> {
-        self.request(Command::ClearTrusted(presentation_id))
+        let seq = self.shared.next_presentation_seq();
+        self.request(Command::ClearTrusted(seq, presentation_id))
     }
 
     fn supports_confirmation(&self) -> bool {
@@ -553,11 +751,25 @@ impl Overlay for NativeOverlay {
     }
 
     fn toggle_quick_panel(&self) {
+        if self.requests.is_some() {
+            self.shared
+                .hud_geometry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .begin_layout_change(None);
+        }
         self.notify(Command::TogglePanel);
     }
 
     fn present(&self, scene: Scene) -> BoxFuture<'_, ResultOf<()>> {
-        self.request(Command::Present(scene, None))
+        if self.feedback_only {
+            self.shared.slot.dismiss(None);
+            return Box::pin(std::future::ready(Ok(())));
+        }
+        let seq = self.shared.next_presentation_seq();
+        self.shared.record_scene_seq(seq);
+        self.shared.clear_older_latest_hud(seq);
+        self.request(Command::Present(seq, scene, None))
     }
 
     fn present_reserved(
@@ -566,14 +778,91 @@ impl Overlay for NativeOverlay {
         context: HudContext,
         ticket: PresentationTicket,
     ) -> BoxFuture<'_, ResultOf<()>> {
-        self.request(Command::Reserved(ticket, scene, context))
+        let seq = self.shared.next_presentation_seq();
+        self.shared.record_scene_seq(seq);
+        self.shared.clear_older_latest_hud(seq);
+        self.request(Command::Reserved(seq, ticket, scene, context))
     }
 
     fn present_hud(&self, scene: Scene, context: HudContext) -> BoxFuture<'_, ResultOf<()>> {
-        self.request(Command::Present(scene, Some(context)))
+        if self.feedback_only {
+            self.shared.slot.dismiss(None);
+            return Box::pin(std::future::ready(Ok(())));
+        }
+        let seq = self.shared.next_presentation_seq();
+        if !requires_sync_hud_barrier(&scene, &context) {
+            if self.requests.is_none() || !self.shared.worker_alive.load(Ordering::Acquire) {
+                return Box::pin(std::future::ready(Err(closed())));
+            }
+            {
+                let mut g = self
+                    .shared
+                    .hud_geometry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if g.hud_bounds.is_none() {
+                    g.cold_present_pending = true;
+                    g.cold_editing = matches!(scene.pill, PillState::Editing);
+                }
+            }
+            {
+                let mut trusted = self
+                    .shared
+                    .trusted
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                *trusted = None;
+                self.shared.slot.dismiss(None);
+                self.shared.record_scene_seq(seq);
+                self.shared
+                    .publish_latest_hud(seq, PendingHudUpdate::Present(scene, context));
+            }
+            self.wake();
+            return Box::pin(std::future::ready(Ok(())));
+        }
+        self.shared.record_scene_seq(seq);
+        self.shared.clear_older_latest_hud(seq);
+        self.request(Command::Present(seq, scene, Some(context)))
     }
     fn finish_hud(&self, scene: Scene, context: HudContext) -> BoxFuture<'_, ResultOf<()>> {
-        self.request(Command::Finish(scene, context))
+        if self.feedback_only {
+            self.shared.slot.dismiss(None);
+            return Box::pin(std::future::ready(Ok(())));
+        }
+        let seq = self.shared.next_presentation_seq();
+        if !requires_sync_hud_barrier(&scene, &context) {
+            if self.requests.is_none() || !self.shared.worker_alive.load(Ordering::Acquire) {
+                return Box::pin(std::future::ready(Err(closed())));
+            }
+            {
+                let mut g = self
+                    .shared
+                    .hud_geometry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if g.hud_bounds.is_none() {
+                    g.cold_present_pending = true;
+                    g.cold_editing = matches!(scene.pill, PillState::Editing);
+                }
+            }
+            {
+                let mut trusted = self
+                    .shared
+                    .trusted
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                *trusted = None;
+                self.shared.slot.dismiss(None);
+                self.shared.record_scene_seq(seq);
+                self.shared
+                    .publish_latest_hud(seq, PendingHudUpdate::Finish(scene, context));
+            }
+            self.wake();
+            return Box::pin(std::future::ready(Ok(())));
+        }
+        self.shared.record_scene_seq(seq);
+        self.shared.clear_older_latest_hud(seq);
+        self.request(Command::Finish(seq, scene, context))
     }
     fn invalidate_feedback(&self, generation_id: u64) {
         // Do not wait for a busy inbox or the native presentation thread.
@@ -706,13 +995,62 @@ impl Overlay for NativeOverlay {
         !self.feedback_only
     }
     fn hud_window_bounds(&self) -> Option<Rect> {
-        *self
-            .shared
-            .hud_bounds
+        self.shared
+            .hud_geometry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .hud_bounds
     }
     fn dodge_points(&self, targets: Vec<(i32, i32)>) -> BoxFuture<'_, ResultOf<()>> {
+        if targets.is_empty() || self.feedback_only {
+            return Box::pin(std::future::ready(Ok(())));
+        }
+        if self.requests.is_none() || !self.shared.worker_alive.load(Ordering::Acquire) {
+            return Box::pin(std::future::ready(Err(closed())));
+        }
+        let hits = |rect: Rect| {
+            targets
+                .iter()
+                .copied()
+                .any(|pt| dodge::rect_covers_point(rect, dodge::STATUS_CARD_PADDING_PX, pt))
+        };
+        let needs_dodge = {
+            let g = self
+                .shared
+                .hud_geometry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let transition_in_flight = g.pending_layout_changes > 0;
+            match g.hud_bounds {
+                Some(card) => {
+                    if hits(card) {
+                        true
+                    } else if transition_in_flight {
+                        g.predicted_transition_bounds.map_or(true, hits)
+                    } else {
+                        false
+                    }
+                }
+                None => {
+                    let pending_cold = g.cold_present_pending || self.shared.latest_hud_seq() > 0;
+                    if !pending_cold {
+                        false
+                    } else if g.cold_editing {
+                        true
+                    } else if transition_in_flight && g.predicted_transition_bounds.is_none() {
+                        true
+                    } else {
+                        let base_hit = g.predict_bounds().map_or(true, hits);
+                        let trans_hit = transition_in_flight
+                            && g.predicted_transition_bounds.map_or(true, hits);
+                        base_hit || trans_hit
+                    }
+                }
+            }
+        };
+        if !needs_dodge {
+            return Box::pin(std::future::ready(Ok(())));
+        }
         self.request(Command::Dodge(targets))
     }
     fn is_own_window_focused(&self) -> bool {
@@ -724,15 +1062,74 @@ impl Overlay for NativeOverlay {
         platform::foreground_is_own(&handles)
     }
     fn hud_diagnostics(&self) -> Option<(f32, CaptureStrategy)> {
-        *self.shared.diagnostics.lock().unwrap_or_else(|p| p.into_inner())
+        let live_strategy = self
+            .shared
+            .live_capture_exclusion_probe
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .map(|check| {
+                if check() {
+                    CaptureStrategy::Native
+                } else {
+                    CaptureStrategy::Hide
+                }
+            });
+        let mut diag = self
+            .shared
+            .diagnostics
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (scale, strategy) = (*diag)?;
+        let strategy = match live_strategy {
+            Some(live) => {
+                *diag = Some((scale, live));
+                live
+            }
+            None => strategy,
+        };
+        Some((scale, strategy))
     }
     fn events(&self) -> BoxStream<'static, ResultOf<OverlayEvent>> {
         self.events.stream()
     }
     fn hide_for_capture(&self) -> BoxFuture<'_, ResultOf<()>> {
+        let live_excluded = self
+            .shared
+            .live_capture_exclusion_probe
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .is_some_and(|check| check());
+        if self.requests.is_some()
+            && self.shared.worker_alive.load(Ordering::Acquire)
+            && live_excluded
+        {
+            if let Some((_, strategy)) = self
+                .shared
+                .diagnostics
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_mut()
+            {
+                *strategy = CaptureStrategy::Native;
+            }
+            self.shared
+                .excluded_hide_balance
+                .fetch_add(1, Ordering::AcqRel);
+            return Box::pin(std::future::ready(Ok(())));
+        }
         self.request(Command::Hide)
     }
     fn restore_after_capture(&self) -> BoxFuture<'_, ResultOf<()>> {
+        if self
+            .shared
+            .excluded_hide_balance
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Box::pin(std::future::ready(Ok(())));
+        }
         self.request(Command::Restore)
     }
 }
@@ -797,9 +1194,13 @@ struct Hud<S> {
     parked_engine: Option<(cua_hud_overlay::HudOverlayEngine, Instant)>,
     feedback_engine_active: bool,
     feedback_last_tick: Instant,
+    feedback_last_render: Option<Instant>,
+    feedback_dirty_pending: bool,
+    feedback_prev_damage: Option<Vec<Rect>>,
     feedback_pixmap: Option<Pixmap>,
     feedback_visible_pixels: bool,
     last_retired_generation: u64,
+    applied_presentation_seq: u64,
     options: HudOptions,
 }
 
@@ -842,9 +1243,11 @@ impl<S: Surfaces> Hud<S> {
                 height: 0,
             }
         };
-        if feedback_only
-            && let Ok(strategy) = windows.capture_strategy()
-        {
+        *shared
+            .live_capture_exclusion_probe
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = windows.live_capture_exclusion_probe();
+        if let Ok(strategy) = windows.capture_strategy() {
             let scale = windows
                 .displays()
                 .ok()
@@ -855,7 +1258,8 @@ impl<S: Surfaces> Hud<S> {
                         .map(|d| d.scale_factor as f32)
                 })
                 .unwrap_or(1.0);
-            *shared.diagnostics.lock().unwrap_or_else(|p| p.into_inner()) = Some((scale, strategy));
+            *shared.diagnostics.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some((scale, strategy));
         }
         let now = Instant::now();
         let mut hud = Self {
@@ -886,9 +1290,13 @@ impl<S: Surfaces> Hud<S> {
             parked_engine: None,
             feedback_engine_active: feedback_only,
             feedback_last_tick: now,
+            feedback_last_render: None,
+            feedback_dirty_pending: false,
+            feedback_prev_damage: None,
             feedback_pixmap: None,
             feedback_visible_pixels: false,
             last_retired_generation: 0,
+            applied_presentation_seq: 0,
             options,
             shared,
             context: HudContext::default(),
@@ -912,7 +1320,89 @@ impl<S: Surfaces> Hud<S> {
             captures: vec![],
         };
         hud.sync_look();
+        hud.init_hud_geometry();
         hud
+    }
+
+    fn init_hud_geometry(&mut self) {
+        if self.options.feedback_only {
+            return;
+        }
+        let Ok(mut displays) = self.windows.displays() else {
+            return;
+        };
+        if displays.is_empty() {
+            return;
+        }
+        for m in &mut displays {
+            m.scale_factor = match self.options.scale {
+                Some(s) if s.is_finite() => s as f64,
+                _ => self
+                    .windows
+                    .ui_scale(m)
+                    .map(f64::from)
+                    .unwrap_or(m.scale_factor),
+            };
+        }
+        displays
+            .sort_by(|a, b| (a.bounds.x, a.bounds.y, &a.id).cmp(&(b.bounds.x, b.bounds.y, &b.id)));
+        let Some(chosen) = self
+            .options
+            .monitor_id
+            .as_deref()
+            .and_then(|id| displays.iter().find(|d| d.id == id))
+            .or_else(|| displays.iter().find(|d| d.primary))
+            .or_else(|| displays.first())
+            .cloned()
+        else {
+            return;
+        };
+        let dock = chosen
+            .work_area
+            .and_then(|work| layout::intersection(chosen.bounds, work))
+            .unwrap_or(chosen.bounds);
+        if dock.width == 0 || dock.height == 0 {
+            return;
+        }
+        let mut opts = self.options.clone();
+        opts.scale = Some(chosen.scale_factor as f32);
+        let probe_scene = Scene {
+            revision: 0,
+            bounds: dock,
+            shapes: vec![],
+            pill: PillState::Running,
+        };
+        let layout = PillLayout::layout(
+            &probe_scene,
+            dock,
+            opts,
+            &HudPresentation::None,
+            &mut self.renderer.fonts,
+            self.windows.supports_confirmation(),
+        );
+        let mut g = self
+            .shared
+            .hud_geometry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        g.dock = Some((dock, layout.scale));
+        g.style = self.options.style;
+        g.anchor = self.options.anchor;
+        g.initial_pill_bounds = Some(layout.bounds);
+    }
+
+    fn finish_layout_change(&self) {
+        let mut g = self
+            .shared
+            .hud_geometry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        g.pending_layout_changes = g.pending_layout_changes.saturating_sub(1);
+        if g.pending_layout_changes == 0 {
+            g.predicted_transition_bounds = None;
+            g.style = self.options.style;
+            g.anchor = self.options.anchor;
+        }
     }
 
     fn session_engine(&mut self) -> &mut cua_hud_overlay::HudOverlayEngine {
@@ -1092,6 +1582,36 @@ impl<S: Surfaces> Hud<S> {
             self.workspace = self.windows.workspace()?;
         }
         let changed = self.drain_runtime_feedback();
+        if changed {
+            self.feedback_dirty_pending = true;
+        }
+        if self.hidden > 0 {
+            if changed
+                || !matches!(
+                    self.feedback_engine.next_pacing(),
+                    cua_hud_overlay::FramePacing::Idle
+                )
+            {
+                self.deferred = true;
+            }
+            return Ok(());
+        }
+        let pacing = self.feedback_engine.next_pacing();
+        let wants_render = self.feedback_dirty_pending
+            || self.deferred
+            || !matches!(pacing, cua_hud_overlay::FramePacing::Idle);
+        if !wants_render {
+            return Ok(());
+        }
+        // FramePacing interval throttle: coalesce burst wakes into at most 1 render per
+        // configured refresh interval so rapid runtime feedback never hammers 4K drawing.
+        let min_interval = self.feedback_engine.min_frame_interval();
+        if !self.deferred
+            && let Some(last_render) = self.feedback_last_render
+            && now.saturating_duration_since(last_render) < min_interval
+        {
+            return Ok(());
+        }
         let elapsed = now
             .saturating_duration_since(self.feedback_last_tick)
             .as_secs_f32();
@@ -1099,46 +1619,180 @@ impl<S: Surfaces> Hud<S> {
         if self.feedback_engine.has_active_animations() && elapsed > 0.0 {
             self.feedback_engine.step(elapsed);
         }
-        if self.hidden > 0 {
-            if changed || !matches!(self.feedback_engine.next_pacing(), cua_hud_overlay::FramePacing::Idle) {
-                self.deferred = true;
-            }
-            return Ok(());
-        }
-        let pacing = self.feedback_engine.next_pacing();
-        if !changed
-            && !self.deferred
-            && matches!(pacing, cua_hud_overlay::FramePacing::Idle)
-        {
-            return Ok(());
-        }
+        self.feedback_last_render = Some(now);
+        self.feedback_dirty_pending = false;
         let w = self.workspace.width.max(1);
         let h = self.workspace.height.max(1);
         let needs_alloc = self
             .feedback_pixmap
             .as_ref()
             .is_none_or(|pm| pm.width() != w || pm.height() != h);
-        if needs_alloc {
+        let prev_damage = if needs_alloc {
             self.feedback_pixmap = Some(
                 Pixmap::new(w, h)
                     .ok_or_else(|| OverlayError::Backend("Feedback pixmap unavailable".into()))?,
             );
-        } else if let Some(pm) = self.feedback_pixmap.as_mut() {
-            pm.data_mut().fill(0);
-        }
+            self.feedback_prev_damage = None;
+            None
+        } else {
+            let prev = self.feedback_prev_damage.take();
+            if let Some(pm) = self.feedback_pixmap.as_mut() {
+                match prev.as_deref() {
+                    Some(rects) => clear_pixmap_rects(pm, rects),
+                    None => pm.data_mut().fill(0),
+                }
+            }
+            prev
+        };
         if let Some(pm) = self.feedback_pixmap.as_mut() {
-            self.feedback_engine.render_into(pm);
-            let has_visible = pm.pixels().iter().any(|p| p.alpha() > 0);
-            self.windows
-                .draw_feedback_canvas(pm, self.workspace, has_visible)?;
-            self.feedback_visible_pixels = has_visible;
-            self.mapped = has_visible;
+            let was_mapped = self.mapped;
+            let render_damage = self.feedback_engine.render_into_with_damage(pm);
+            let curr_rects = dirty_rects_to_canvas(&render_damage.rects);
+            let next_prev_damage = if render_damage.full_frame {
+                None
+            } else {
+                Some(curr_rects.clone())
+            };
+            let should_upload =
+                render_damage.has_visible || self.feedback_visible_pixels || needs_alloc;
+            let mut retained_hidden_damage: Option<Vec<Rect>> = None;
+            if should_upload {
+                let mut combined = Vec::new();
+                let upload_damage =
+                    if needs_alloc || render_damage.full_frame || prev_damage.is_none() {
+                        None
+                    } else {
+                        if let Some(prev) = prev_damage {
+                            combined.extend(prev);
+                        }
+                        combined.extend(curr_rects);
+                        Some(combined.as_slice())
+                    };
+                self.windows.draw_feedback_canvas(
+                    pm,
+                    self.workspace,
+                    render_damage.has_visible,
+                    upload_damage,
+                )?;
+                if !render_damage.has_visible && !was_mapped {
+                    retained_hidden_damage = if upload_damage.is_none() {
+                        None
+                    } else {
+                        Some(combined)
+                    };
+                }
+            }
+            self.feedback_prev_damage =
+                if !render_damage.has_visible && !was_mapped && should_upload {
+                    retained_hidden_damage
+                } else {
+                    next_prev_damage
+                };
+            self.feedback_visible_pixels = render_damage.has_visible;
+            self.mapped = render_damage.has_visible;
             self.deferred = false;
         }
         Ok(())
     }
 
+    fn take_latest_hud(&self) -> Option<(u64, PendingHudUpdate)> {
+        let mut slot = self
+            .shared
+            .latest_hud
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (seq, _) = slot.as_ref()?;
+        if *seq <= self.applied_presentation_seq {
+            *slot = None;
+            return None;
+        }
+        slot.take()
+    }
+
+    fn is_stale_presentation(&self, seq: u64, context: Option<&HudContext>) -> bool {
+        if seq < self.applied_presentation_seq
+            || self.shared.latest_hud_seq() > seq
+            || self.shared.latest_scene_seq.load(Ordering::Acquire) > seq
+        {
+            return true;
+        }
+        if let Some(ctx) = context {
+            let minimum = self.shared.minimum_generation.load(Ordering::Acquire);
+            if ctx.generation_id > 0 && ctx.generation_id < minimum {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn apply_pending_hud(&mut self, seq: u64, pending: PendingHudUpdate) -> ResultOf<()> {
+        if seq <= self.applied_presentation_seq {
+            return Ok(());
+        }
+        self.applied_presentation_seq = seq;
+        let result = match pending {
+            PendingHudUpdate::Present(scene, context) => {
+                self.present_context_with_seq(seq, None, scene, Some(context))?;
+                if self.shared.latest_hud_seq() <= seq {
+                    self.shared.slot.dismiss(None);
+                }
+                Ok(())
+            }
+            PendingHudUpdate::Finish(scene, context) => self.finish_context(seq, scene, context),
+        };
+        if result.is_err() && self.shared.latest_hud_seq() <= seq {
+            let mut g = self
+                .shared
+                .hud_geometry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            g.cold_present_pending = false;
+            g.cold_editing = false;
+        }
+        result
+    }
+
+    fn finish_context(&mut self, seq: u64, scene: Scene, context: HudContext) -> ResultOf<()> {
+        self.retired = false;
+        self.replay = None;
+        self.complete_replay_waiters();
+        self.accept_pending(self.context.generation_id);
+        if self.feedback_engine_active {
+            self.animation.clear_visual_cues();
+        } else {
+            self.animation.finish_turn();
+        }
+        self.shared
+            .feedback
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .drain(context.generation_id);
+        self.context = context;
+        self.present(scene, true)?;
+        let mut trusted = self
+            .shared
+            .trusted
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if !self.is_stale_presentation(seq, Some(&self.context)) {
+            *trusted = None;
+            self.shared.slot.dismiss(None);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     fn present_context(&mut self, scene: Scene, context: Option<HudContext>) -> ResultOf<()> {
+        self.present_context_with_seq(self.applied_presentation_seq, None, scene, context)
+    }
+
+    fn present_context_with_seq(
+        &mut self,
+        seq: u64,
+        ticket: Option<PresentationTicket>,
+        scene: Scene,
+        context: Option<HudContext>,
+    ) -> ResultOf<()> {
         let live = context.is_some();
         let context = context.unwrap_or_default();
         if matches!(context.presentation, HudPresentation::Trusted(_))
@@ -1195,10 +1849,28 @@ impl<S: Surfaces> Hud<S> {
             }
             return Err(error);
         }
-        *self.shared.trusted.lock().unwrap_or_else(|p| p.into_inner()) = match &self.context.presentation {
-            HudPresentation::Trusted(card) => Some(card.clone()),
-            _ => None,
+        let superseded = {
+            let mut trusted = self
+                .shared
+                .trusted
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let stale = self.is_stale_presentation(seq, Some(&self.context))
+                || ticket.is_some_and(|t| !self.shared.slot.is_active(t));
+            if stale {
+                true
+            } else {
+                *trusted = match &self.context.presentation {
+                    HudPresentation::Trusted(card) => Some(card.clone()),
+                    _ => None,
+                };
+                false
+            }
         };
+        if superseded && exclusive {
+            self.context.presentation = HudPresentation::None;
+            return Err(OverlayError::Unavailable("Presentation superseded".into()));
+        }
         Ok(())
     }
 
@@ -1212,25 +1884,32 @@ impl<S: Surfaces> Hud<S> {
                 Ok(())
             }
             Command::TogglePanel => {
-                if self.scene.is_none() {
-                    self.present_ready()?;
-                }
-                let can_open = self
-                    .scene
-                    .as_ref()
-                    .is_some_and(|s| Chrome::allows_panel(&s.pill, &self.context.presentation));
-                if can_open {
-                    self.chrome.toggle(&self.options.skin);
-                    self.redraw_chrome()?;
-                }
-                Ok(())
+                let result = (|| {
+                    if self.scene.is_none() {
+                        self.present_ready()?;
+                    }
+                    let can_open = self
+                        .scene
+                        .as_ref()
+                        .is_some_and(|s| Chrome::allows_panel(&s.pill, &self.context.presentation));
+                    if can_open {
+                        self.chrome.toggle(&self.options.skin);
+                        self.redraw_chrome()?;
+                    }
+                    Ok(())
+                })();
+                self.finish_layout_change();
+                result
             }
             Command::Locale(v) => {
-                if self.options.locale == v {
-                    return Ok(());
-                }
-                self.options.locale = v;
-                self.relayout()
+                let result = if self.options.locale == v {
+                    Ok(())
+                } else {
+                    self.options.locale = v;
+                    self.relayout()
+                };
+                self.finish_layout_change();
+                result
             }
             Command::Skin(v) => {
                 self.options.skin = v.clone();
@@ -1240,19 +1919,26 @@ impl<S: Surfaces> Hud<S> {
             Command::Style(v) => {
                 self.chrome.remember_style(self.options.style);
                 self.options.style = v;
-                self.relayout()
+                let result = self.relayout();
+                self.finish_layout_change();
+                result
             }
             Command::Anchor(v) => {
                 self.options.anchor = v;
                 self.dodge_anchor = None;
-                self.relayout()
+                let result = self.relayout();
+                self.finish_layout_change();
+                result
             }
             Command::Tray(v) => {
-                if self.chrome.tray == v {
-                    return Ok(());
-                }
-                self.chrome.tray = v;
-                self.relayout()
+                let result = if self.chrome.tray == v {
+                    Ok(())
+                } else {
+                    self.chrome.tray = v;
+                    self.relayout()
+                };
+                self.finish_layout_change();
+                result
             }
             Command::Panel(v) => {
                 let mute_changed = self.chrome.model.settings.muted != v.settings.muted;
@@ -1379,7 +2065,7 @@ impl<S: Surfaces> Hud<S> {
                 Ok(())
             }
             Command::Dodge(targets) => self.dodge_points_at(&targets),
-            Command::ClearTrusted(id) => {
+            Command::ClearTrusted(seq, id) => {
                 if let HudPresentation::Trusted(card) = &self.context.presentation
                     && card.presentation_id() == id
                 {
@@ -1387,52 +2073,55 @@ impl<S: Surfaces> Hud<S> {
                     self.context.presentation = HudPresentation::None;
                     *self.shared.trusted.lock().unwrap_or_else(|p| p.into_inner()) = None;
                     self.shared.slot.dismiss(None);
-                    if let Some(mut scene) = self.scene.clone() {
-                        if matches!(scene.pill, PillState::Reviewing(_)) || was_agent {
-                            scene.pill = PillState::Ready;
+                    if self.shared.latest_hud_seq() <= seq && seq >= self.applied_presentation_seq {
+                        self.applied_presentation_seq = seq;
+                        if let Some(mut scene) = self.scene.clone() {
+                            if matches!(scene.pill, PillState::Reviewing(_)) || was_agent {
+                                scene.pill = PillState::Ready;
+                            }
+                            self.present(scene, true)?;
                         }
-                        self.present(scene, true)?;
                     }
                 }
                 Ok(())
             }
-            Command::Reserved(ticket, scene, context) => {
+            Command::Reserved(seq, ticket, scene, context) => {
                 let slot = self.shared.slot.clone();
-                slot.commit(ticket, || self.present_context(scene, Some(context)))
+                if self.is_stale_presentation(seq, Some(&context)) {
+                    return slot.commit(ticket, || {
+                        Err(OverlayError::Unavailable("Presentation superseded".into()))
+                    });
+                }
+                slot.commit(ticket, || {
+                    self.applied_presentation_seq = self.applied_presentation_seq.max(seq);
+                    self.present_context_with_seq(seq, Some(ticket), scene, Some(context))
+                })
             }
-            Command::Present(scene, context) => {
+            Command::Present(seq, scene, context) => {
                 if self.options.feedback_only {
                     self.shared.slot.dismiss(None);
                     return Ok(());
                 }
-                self.present_context(scene, context)?;
-                self.shared.slot.dismiss(None);
+                if self.is_stale_presentation(seq, context.as_ref()) {
+                    return Ok(());
+                }
+                self.applied_presentation_seq = self.applied_presentation_seq.max(seq);
+                self.present_context_with_seq(seq, None, scene, context)?;
+                if self.shared.latest_hud_seq() <= seq {
+                    self.shared.slot.dismiss(None);
+                }
                 Ok(())
             }
-            Command::Finish(scene, context) => {
+            Command::Finish(seq, scene, context) => {
                 if self.options.feedback_only {
                     self.shared.slot.dismiss(None);
                     return Ok(());
                 }
-                self.retired = false;
-                self.replay = None;
-                self.complete_replay_waiters();
-                self.accept_pending(self.context.generation_id);
-                if self.feedback_engine_active {
-                    self.animation.clear_visual_cues();
-                } else {
-                    self.animation.finish_turn();
+                if self.is_stale_presentation(seq, Some(&context)) {
+                    return Ok(());
                 }
-                self.shared
-                    .feedback
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .drain(context.generation_id);
-                self.context = context;
-                self.present(scene, true)?;
-                *self.shared.trusted.lock().unwrap_or_else(|p| p.into_inner()) = None;
-                self.shared.slot.dismiss(None);
-                Ok(())
+                self.applied_presentation_seq = self.applied_presentation_seq.max(seq);
+                self.finish_context(seq, scene, context)
             }
             Command::Hide => {
                 let strategy = self.windows.capture_strategy()?;
@@ -1471,19 +2160,20 @@ impl<S: Surfaces> Hud<S> {
     }
 
     fn record_strategy(&self, strategy: CaptureStrategy) {
-        if let Some(layout) = &self.layout {
-            *self.shared.diagnostics.lock().unwrap_or_else(|p| p.into_inner()) =
-                Some((layout.scale, strategy));
-        } else if self.options.feedback_only {
-            let scale = self
-                .shared
-                .diagnostics
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .map_or(1.0, |(s, _)| s);
-            *self.shared.diagnostics.lock().unwrap_or_else(|p| p.into_inner()) =
-                Some((scale, strategy));
-        }
+        let scale = self
+            .layout
+            .as_ref()
+            .map(|l| l.scale)
+            .or_else(|| {
+                self.shared
+                    .diagnostics
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .map(|(s, _)| s)
+            })
+            .unwrap_or(1.0);
+        *self.shared.diagnostics.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some((scale, strategy));
     }
 
     fn defer_replay_waiter(&mut self, done: Reply) {
@@ -1586,11 +2276,24 @@ impl<S: Surfaces> Hud<S> {
             self.mapped = visible;
             self.pending_remap = false;
             if !visible {
-                *self
+                let mut g = self
                     .shared
-                    .hud_bounds
+                    .hud_geometry
                     .lock()
-                    .unwrap_or_else(|p| p.into_inner()) = None;
+                    .unwrap_or_else(|p| p.into_inner());
+                g.hud_bounds = None;
+                g.cold_present_pending = false;
+                g.cold_editing = false;
+            } else if let Some(bounds) = self.current_hud_bounds() {
+                let mut g = self
+                    .shared
+                    .hud_geometry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                g.hud_bounds = Some(bounds);
+                g.panel_open = self.chrome.open;
+                g.cold_present_pending = false;
+                g.cold_editing = false;
             }
         }
         Ok(())
@@ -1678,6 +2381,9 @@ impl<S: Surfaces> Hud<S> {
             if self.hidden == 0 {
                 self.deferred = true;
                 self.step_and_render_feedback_only(Instant::now())?;
+                if let Ok(strategy) = self.windows.capture_strategy() {
+                    self.record_strategy(strategy);
+                }
             }
             return Ok(());
         }
@@ -1705,6 +2411,9 @@ impl<S: Surfaces> Hud<S> {
         }
         self.deferred = false;
         self.set_mapped(true)?;
+        if let Ok(strategy) = self.windows.capture_strategy() {
+            self.record_strategy(strategy);
+        }
         self.acknowledge_layout()
     }
 
@@ -1871,6 +2580,14 @@ impl<S: Surfaces> Hud<S> {
             self.deferred = false;
             self.set_mapped(true)?;
             self.acknowledge_layout()?;
+        } else {
+            let mut g = self
+                .shared
+                .hud_geometry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            g.cold_present_pending = false;
+            g.cold_editing = false;
         }
         Ok(())
     }
@@ -2034,13 +2751,45 @@ impl<S: Surfaces> Hud<S> {
                 cua_hud_overlay::FramePacing::Idle
             );
             if full || engine_dirty || self.feedback_visible_pixels {
-                canvas.restore_base();
-                self.feedback_engine.render_into(&mut canvas.pixels);
-                self.feedback_visible_pixels = self.feedback_engine.has_active_animations()
-                    || canvas.pixels.pixels().iter().any(|p| p.alpha() > 0);
-                full = true;
+                self.feedback_last_render = Some(now);
+                self.feedback_dirty_pending = false;
+                let prev = if full {
+                    canvas.restore_base();
+                    None
+                } else {
+                    match self.feedback_prev_damage.take() {
+                        Some(rects) => {
+                            canvas.restore_base_rects(&rects);
+                            Some(rects)
+                        }
+                        None => {
+                            canvas.restore_base();
+                            None
+                        }
+                    }
+                };
+                let render_damage = self
+                    .feedback_engine
+                    .render_into_with_damage(&mut canvas.pixels);
+                let curr_rects = dirty_rects_to_canvas(&render_damage.rects);
+                self.feedback_prev_damage = if render_damage.full_frame {
+                    None
+                } else {
+                    Some(curr_rects.clone())
+                };
+                self.feedback_visible_pixels =
+                    self.feedback_engine.has_active_animations() || render_damage.has_visible;
+                if full || render_damage.full_frame || prev.is_none() {
+                    full = true;
+                    Vec::new()
+                } else {
+                    let mut combined = prev.unwrap_or_default();
+                    combined.extend(curr_rects);
+                    combined
+                }
+            } else {
+                Vec::new()
             }
-            Vec::new()
         } else {
             canvas.update(
                 &mut self.renderer,
@@ -2100,11 +2849,40 @@ impl<S: Surfaces> Hud<S> {
                 pill_input,
                 panel_input,
             })?;
-            *self
-                .shared
-                .hud_bounds
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = Some(hud_bounds);
+            {
+                let mut g = self
+                    .shared
+                    .hud_geometry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                g.hud_bounds = Some(hud_bounds);
+                g.dock = Some((layout.host, layout.scale));
+                g.panel_open = self.chrome.open;
+                g.recording_active = self.chrome.model.recording.is_active();
+                g.cold_present_pending = false;
+                g.cold_editing = false;
+                if g.pending_layout_changes == 0 {
+                    g.style = self.options.style;
+                    g.anchor = self.options.anchor;
+                    if !self.chrome.compact
+                        && self.dodge_anchor.is_none()
+                        && matches!(
+                            scene.pill,
+                            PillState::Ready
+                                | PillState::Running
+                                | PillState::Listening
+                                | PillState::Paused
+                        )
+                        && self.context.presentation == HudPresentation::None
+                    {
+                        g.initial_pill_bounds = Some(layout.bounds);
+                    }
+                }
+            }
+            if let Ok(strategy) = self.windows.capture_strategy() {
+                *self.shared.diagnostics.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some((layout.scale, strategy));
+            }
             self.last_panel_gen = Some(self.chrome.panel_gen);
         }
         if skydive_changed {
@@ -2275,19 +3053,30 @@ impl<S: Surfaces> Hud<S> {
             if inputs.iter().any(|i| matches!(i, UiInput::Redraw)) {
                 self.workspace = self.windows.workspace()?;
                 self.feedback_pixmap = None;
+                self.feedback_prev_damage = None;
                 self.deferred = true;
             }
             return self.step_and_render_feedback_only(now);
         }
         let feedback_changed = self.drain_runtime_feedback();
+        if feedback_changed {
+            self.feedback_dirty_pending = true;
+        }
         let retired = self.retire_cues();
+        if self.scene.is_none() {
+            if let Some((seq, pending)) = self.take_latest_hud() {
+                return self.apply_pending_hud(seq, pending);
+            }
+            return Ok(());
+        }
         let Some(scene) = &self.scene else {
             return Ok(());
         };
         let state = scene.pill.clone();
         let now = Instant::now();
         let countdown = state.countdown(now);
-        let mut repaint = retired || feedback_changed || self.countdown != countdown;
+        let mut repaint =
+            retired || (!self.feedback_engine_active && feedback_changed) || self.countdown != countdown;
         if let PillState::Reviewing(prompt) = &state
             && now >= prompt.deadline
             && self.expired_presentation != Some(prompt.presentation_id)
@@ -2432,6 +3221,9 @@ impl<S: Surfaces> Hud<S> {
             prior.drained = true;
         }
         self.prior_stops.retain(|p| !p.drained || now < p.expires);
+        if let Some((seq, pending)) = self.take_latest_hud() {
+            return self.apply_pending_hud(seq, pending);
+        }
         if redraw {
             let Some(scene) = self.scene.clone() else {
                 return Ok(());
@@ -2483,6 +3275,16 @@ impl<S: Surfaces> Hud<S> {
             let delay = at.saturating_duration_since(now);
             wait = Some(wait.map_or(delay, |old| old.min(delay)));
         };
+        if !self.options.feedback_only
+            && self
+                .shared
+                .latest_hud
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some()
+        {
+            until(now);
+        }
         if self.hidden == 0 && self.feedback_engine_active {
             let pending_rt = !self
                 .shared
@@ -2496,18 +3298,30 @@ impl<S: Surfaces> Hud<S> {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .is_empty();
+            let min_interval = self.feedback_engine.min_frame_interval();
+            let throttle_until = |last: Option<Instant>| match last {
+                Some(prev) => prev + min_interval,
+                None => now,
+            };
             if pending_rt {
                 until(now);
+            } else if self.feedback_dirty_pending {
+                until(throttle_until(self.feedback_last_render));
             } else {
                 match self.feedback_engine.next_pacing() {
                     cua_hud_overlay::FramePacing::Idle => {}
-                    cua_hud_overlay::FramePacing::ImmediateDirty => until(now),
+                    cua_hud_overlay::FramePacing::ImmediateDirty => {
+                        until(throttle_until(self.feedback_last_render));
+                    }
                     cua_hud_overlay::FramePacing::AutoVsync { monitor_hz } => {
                         let step = Duration::from_secs_f64(1.0 / f64::from(monitor_hz.max(30)));
-                        until(self.feedback_last_tick + step);
+                        until(self.feedback_last_render.unwrap_or(self.feedback_last_tick) + step);
                     }
                     cua_hud_overlay::FramePacing::FixedCap { interval, .. } => {
-                        until(self.feedback_last_tick + interval.max(Duration::from_millis(2)));
+                        until(
+                            self.feedback_last_render.unwrap_or(self.feedback_last_tick)
+                                + interval.max(Duration::from_millis(1)),
+                        );
                     }
                 }
             }
@@ -2610,11 +3424,16 @@ impl<S: Surfaces> Hud<S> {
             }
             repaint |= self.chrome.motion.next.is_some_and(|at| now >= at);
         }
+        let feedback_due = self.feedback_last_render.is_none_or(|last| {
+            now.saturating_duration_since(last) >= self.feedback_engine.min_frame_interval()
+        });
         let feedback_tick = self.feedback_engine_active
-            && !matches!(
-                self.feedback_engine.next_pacing(),
-                cua_hud_overlay::FramePacing::Idle
-            );
+            && (self.feedback_dirty_pending
+                || !matches!(
+                    self.feedback_engine.next_pacing(),
+                    cua_hud_overlay::FramePacing::Idle
+                ))
+            && feedback_due;
         if repaint
             || tick
             || pending

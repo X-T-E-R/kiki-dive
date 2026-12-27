@@ -29,6 +29,7 @@ use crate::tools::{ToolCall, ToolDefinition};
 #[cfg(all(test, unix))]
 mod explicit_tests;
 pub(crate) mod transport;
+pub use transport::{CancelWaker, with_cancel_waker};
 
 /// Keep non-streaming provider responses and single SSE frames bounded even when
 /// an endpoint omits a content length.  The core applies the smaller per-turn

@@ -154,7 +154,7 @@ async fn byok_11_tools_registered_direct_call_and_malformed_batch_zero_exec_with
     };
     assert!(
         direct_caps.any(),
-        "resident daemon must advertise DesktopDirectCapabilities"
+        "Form B daemon must advertise DesktopDirectCapabilities"
     );
 
     let holder = ClientIdentity::new("byok-test", GrantOwner::Cli, None);
@@ -755,7 +755,7 @@ fn lucky_skydive_steering_mailbox_intent_classifier_and_asr_context_prompt_port(
         MidRunVoiceIntent::AdditiveFollowUp
     );
 
-    // Six real ASR transcripts keep the existing strong-redirect classifier and
+    // 63a: six real ASR transcripts keep the existing strong-redirect classifier and
     // fragment/sentence boundaries. Explicit redirect markers always win; S3 fragment and
     // S4 merged sentence stay unchanged from the original donor policy.
     let samples = [
@@ -5118,14 +5118,14 @@ async fn r2_f4d_evicted_baseline_with_verify_roi_never_reports_false_suspected_n
     let _ = client.release_lease(&lease).await;
 }
 
-/// Verify that: (A) When daemon mode query fails/is unavailable (pure Core E1 daemon),
+/// R2 F5: (A) When Form B mode query fails/is unavailable (pure Core E1 daemon),
 /// runtime must NOT default to writable `Standard` and must NOT move the floating
-/// card (paired with positive control on Standard daemon where the same card
+/// card (paired with positive control on Standard FormBDaemon where the same card
 /// DOES dodge). (B) Ordinary continuous clicks (`<=64` steps) with a visible floating
 /// card must stay in ONE single IPC batch (`next_seq` +1), not split per click.
 #[tokio::test]
 async fn r2_f5_unreachable_mode_never_moves_card_and_ordinary_clicks_stay_single_batch() {
-    // Part A: Pure CoreDaemonFixture (no full-daemon `IpcRequest::Status` handler -> mode=None).
+    // Part A: Pure CoreDaemonFixture (no Form B `IpcRequest::Status` handler -> mode=None).
     let core_fixture = support::CoreDaemonFixture::start().await;
     let core_card_state = Arc::new(Mutex::new(rust_cua::tool_wiring::AssistantCardSnapshot {
         rect: cua_contract::Rect {

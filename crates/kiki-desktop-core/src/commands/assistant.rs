@@ -328,7 +328,7 @@ pub async fn stop_assistant_session(app: &DesktopApp) -> Result<AssistantSnapsho
     stop_assistant_session_impl(app, Some(app)).await
 }
 
-/// Explicitly starts a brand-new conversation (`+ 新会话`):
+/// Explicitly starts a brand-new conversation (`+ 新会话`, `63A §5.2` & `§5.4`):
 /// - If currently busy/on, performs a normal confirmed stop first (never triggers E-stop).
 /// - If a physical E-stop lands while waiting for teardown, E-stop strictly overrides
 ///   auto-restart and stays latched (`C04`).

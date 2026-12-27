@@ -1,6 +1,6 @@
 //! Single-source host tool wiring for `rust-cua`.
 //!
-//! One [`DiveToolCatalog`] owns every desktop runtime tool declaration and invocation:
+//! One [`DiveToolCatalog`] owns every Form B tool declaration and invocation:
 //! - B1 `send_user_message` / `send_artifact` (`builtin_send_user_message_entry`,
 //!   `builtin_send_artifact_entry`);
 //! - B3 Skydive display/focus controllers wrapped as [`DiveTool`] using the
@@ -772,7 +772,7 @@ impl ConsecutiveMissTracker {
 }
 
 /// Computes a 2x-density same-frame zoom rectangle around a 0..1000 target point
-/// (approx 320x240 image-px equivalent, shifted inward at screen edges).
+/// (approx 320x240 image-px equivalent, shifted inward at screen edges, 63a §3.2/§3.3).
 fn compute_auto_zoom_around(point: [u16; 2], delivered_px: (u32, u32)) -> Norm1000Rect {
     let img_w = delivered_px.0.max(1);
     let img_h = delivered_px.1.max(1);
@@ -932,7 +932,7 @@ struct AdaptiveSettleSnapshot {
 }
 
 /// Live E1 desktop owner for the native desktop tools (`desktop_observe`, `desktop_act`,
-/// and `DesktopDirect` functions).
+/// and Form B `DesktopDirect` functions).
 pub struct DesktopE1Runtime {
     client: E1Client,
     holder: ClientIdentity,
@@ -949,6 +949,8 @@ pub struct DesktopE1Runtime {
     telemetry: DesktopTelemetry,
     post_action: deskdive::config::PostActionSettings,
     verify_roi: Option<Rect>,
+    observe_only: bool,
+    action_delivery_tracker: Option<Arc<OperatorActionDeliveryTracker>>,
 }
 
 impl DesktopE1Runtime {
@@ -986,7 +988,60 @@ impl DesktopE1Runtime {
             telemetry: DesktopTelemetry::default(),
             post_action: Default::default(),
             verify_roi: None,
+            observe_only: false,
+            action_delivery_tracker: None,
         }
+    }
+
+    /// Attach a host-owned per-action delivery tracker (Operator v2 blueprint §六).
+    #[must_use]
+    pub fn with_action_delivery_tracker(
+        mut self,
+        tracker: Arc<OperatorActionDeliveryTracker>,
+    ) -> Self {
+        self.action_delivery_tracker = Some(tracker);
+        self
+    }
+
+    /// Enforce physical zero-input mode: removes write tools and refuses lease acquisition.
+    #[must_use]
+    pub fn with_observe_only(mut self, observe_only: bool) -> Self {
+        self.observe_only = observe_only;
+        self
+    }
+
+    #[must_use]
+    pub fn is_observe_only(&self) -> bool {
+        self.observe_only
+    }
+
+    #[must_use]
+    pub fn a11y_text_cap_chars(&self) -> usize {
+        self.a11y.text_cap_chars
+    }
+
+    /// Capture a fresh, non-derived E1 observation directly for Operator host evidence verification.
+    pub async fn observe_fresh_for_operator(
+        &self,
+        include_accessibility: bool,
+    ) -> Result<(ObservationMeta, Vec<u8>), E1ClientError> {
+        let monitor_id = self.focused_monitor_id();
+        let request = ObserveViewRequest {
+            capture: CaptureRequest {
+                monitor_id,
+                max_size: None,
+            },
+            source_id: None,
+            include_accessibility,
+            ..Default::default()
+        };
+        let snapshot = self.capture_view(request).await?;
+        Ok((snapshot.meta, snapshot.raw_image))
+    }
+
+    /// Enumerate visible top-level window titles via read-only E1 `ListWindows`.
+    pub async fn list_visible_window_titles(&self) -> Option<Vec<String>> {
+        self.client.list_visible_window_titles().await
     }
 
     #[must_use]
@@ -1292,7 +1347,7 @@ impl DesktopE1Runtime {
         snapshot
     }
 
-    /// Update the ephemeral `<desktop_turn>` JSON tail on `vision_slot`.
+    /// Update the ephemeral `<desktop_turn>` JSON tail on `vision_slot` (63a §2.3).
     pub fn publish_tail_state(
         &self,
         meta: Option<&ObservationMeta>,
@@ -1458,6 +1513,10 @@ impl DesktopE1Runtime {
         request: ObserveViewRequest,
     ) -> Result<DesktopSnapshot, E1ClientError> {
         let request = self.apply_observation_budget(request);
+        if self.observe_only {
+            let (meta, image) = self.client.observe_view_passive(request).await?;
+            return Ok(DesktopSnapshot::from_raw(meta, image));
+        }
         if self.direct_capabilities.cursor_composition {
             let direct_req = CoreIpcRequest::DesktopDirect {
                 lease: None,
@@ -2212,6 +2271,12 @@ impl DesktopE1Runtime {
     }
 
     async fn ensure_lease(&self) -> Result<LeaseToken, E1ClientError> {
+        if self.observe_only {
+            return Err(E1ClientError::Ipc {
+                code: IpcErrorCode::Blocked,
+                message: "observe mode forbids desktop input and lease acquisition".into(),
+            });
+        }
         if let Some(lease) = self
             .shared
             .lease
@@ -2924,29 +2989,23 @@ fn prepare_vision_frame(
     }
     let frame = snapshot.decoded_frame()?;
     let (width, height) = vision_frame_dimensions(frame.dimensions(), media.max_size());
-    let dynamic = image::DynamicImage::ImageRgba8((*frame).clone());
-    let dynamic = if (width, height) == frame.dimensions() {
-        dynamic
+    let resized = if (width, height) == frame.dimensions() {
+        std::borrow::Cow::Borrowed(frame.as_ref())
     } else {
-        dynamic.resize_exact(width, height, image::imageops::FilterType::Triangle)
+        std::borrow::Cow::Owned(
+            deskdive::frame::resize_rgba(frame.as_ref(), width, height, media.resize_filter)
+                .ok()?,
+        )
     };
-    let mut bytes = Vec::new();
-    match media.format {
-        ImageFormat::Jpeg => {
-            let rgb = dynamic.to_rgb8();
-            let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
-                &mut bytes,
-                media.jpeg_quality,
-            );
-            encoder.encode_image(&rgb).ok()?;
-        }
-        ImageFormat::Png => {
-            let mut cursor = std::io::Cursor::new(&mut bytes);
-            dynamic
-                .write_to(&mut cursor, image::ImageFormat::Png)
-                .ok()?;
-        }
-    }
+    let bytes = deskdive::frame::encode_image_view_with_options(
+        resized.as_ref(),
+        media.format,
+        Some(media.jpeg_quality),
+        media.jpeg_subsampling,
+        media.png_compression,
+        media.png_filter,
+    )
+    .ok()?;
     if bytes.is_empty() {
         return None;
     }
@@ -3009,7 +3068,7 @@ fn compact_active_window_json(active: &WindowInfo, source_bounds: Rect) -> Value
     Value::Object(obj)
 }
 
-/// Compact model-facing accessibility projection: converts physical
+/// Compact model-facing accessibility projection (63a §1.4/§2.3): converts physical
 /// bounds to full-source `0..1000` `[x, y]` centers AND compact `[x1, y1, x2, y2]`
 /// boundary rects so canvases, sliders, and controls remain directly readable.
 /// Never emits password values.
@@ -3068,7 +3127,7 @@ enum TargetTextSnap {
     None,
 }
 
-/// Local UIA `target_text` snap (D11): ONLY allow exact case-insensitive
+/// Local UIA `target_text` snap (63a §3.3, D11): ONLY allow exact case-insensitive
 /// match within ±120 thousandths (never substring-snap "保存" to "不保存"). Multiple
 /// matching controls return `Ambiguous` with candidate coordinates instead of blindly clicking.
 fn snap_click_to_ax_target(step: &mut DecodedActStep, view: &ObservationMeta) -> TargetTextSnap {
@@ -3776,6 +3835,13 @@ async fn invoke_desktop_act_with_call(
     runtime
         .telemetry
         .record_batch(&actions, &receipt, dispatch_wall_ms, after_batch_wall_ms);
+    if let Some(ref tracker) = runtime.action_delivery_tracker {
+        tracker.record_desktop_batch(
+            tool_call_id.unwrap_or("desktop_act"),
+            "local:desktop",
+            &receipt,
+        );
+    }
 
     if interruption.as_ref().is_some_and(|i| i.cancelled) {
         if batch_has_side_effect(&actions, &receipt) {
@@ -4597,7 +4663,7 @@ async fn invoke_desktop_direct_with_call(
     }
     // D08: When post-action observation fails, keep the real `state`/`executed`
     // counts intact but consistently report `ok: false` across full receipt,
-    // `_model_text`, and ephemeral tail state.
+    // `_model_text`, and ephemeral tail state (63a §1.5).
     let mut effective_outcome = outcome;
     if post_observe_error.is_some() {
         effective_outcome.ok = false;
@@ -4740,6 +4806,7 @@ pub fn register_native_desktop_tools_with_direct(
     capabilities: ServiceCapabilities,
     direct_capabilities: DesktopDirectCapabilities,
 ) -> Result<(), CatalogToolError> {
+    let observe_only = runtime.is_observe_only();
     let declarations = codec::native_desktop_declarations(capabilities, direct_capabilities);
     let channels = BTreeSet::from([ToolChannel::Zenpi]);
     let mut entries = Vec::with_capacity(declarations.len());
@@ -4749,6 +4816,9 @@ pub fn register_native_desktop_tools_with_direct(
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
+        if observe_only && !matches!(name.as_str(), "desktop_observe" | "list_windows") {
+            continue;
+        }
         let entry = match name.as_str() {
             "desktop_act" => ToolEntry {
                 tool: Arc::new(DesktopActTool {
@@ -5280,7 +5350,7 @@ fn map_ipc_delivery_error(code: &str, message: String) -> CatalogToolError {
     }
 }
 
-/// [`DeliveryPort`] backed by the resident desktop daemon over IPC: binds the
+/// [`DeliveryPort`] backed by the resident Form B daemon over IPC: binds the
 /// session grant (`DeliveryBindSession`) and submits user messages/artifacts
 /// (`DeliverySubmit` / `DeliverySubmitArtifact`) so deliveries persist in the
 /// resident delivery service rather than a per-run sqlite file.
@@ -5489,7 +5559,8 @@ pub async fn mount_uu_remote_from_bus_dir(
     bus_dir: &std::path::Path,
     channels: BTreeSet<ToolChannel>,
 ) -> Result<Vec<String>, CatalogToolError> {
-    let (ids, _) = mount_uu_remote_from_bus_dir_with_clients(catalog, bus_dir, channels).await?;
+    let (ids, _) =
+        mount_uu_remote_from_bus_dir_with_clients(catalog, bus_dir, channels, None).await?;
     Ok(ids)
 }
 
@@ -5497,6 +5568,7 @@ async fn mount_uu_remote_from_bus_dir_with_clients(
     catalog: &mut DiveToolCatalog,
     bus_dir: &std::path::Path,
     channels: BTreeSet<ToolChannel>,
+    scope: Option<&MountTargetScope>,
 ) -> Result<(Vec<String>, Vec<Arc<cua_targets::UuRemoteBusClient>>), CatalogToolError> {
     let cancel = CancellationToken::new();
     let providers = cua_targets::discover_healthy_providers(
@@ -5509,6 +5581,7 @@ async fn mount_uu_remote_from_bus_dir_with_clients(
         return Ok((Vec::new(), Vec::new()));
     }
 
+    let pinned_target = scope.and_then(|s| s.pinned_remote_target.as_deref());
     let mut active_providers = Vec::new();
     let mut target_ids = Vec::new();
     for client in providers {
@@ -5519,10 +5592,15 @@ async fn mount_uu_remote_from_bus_dir_with_clients(
         .await
         {
             Ok(Ok(targets)) => {
-                if !targets.is_empty() {
-                    for target in targets {
-                        target_ids.push(target.id);
-                    }
+                let matching: Vec<String> = targets
+                    .into_iter()
+                    .map(|t| t.id)
+                    .filter(|id| {
+                        pinned_target.is_none_or(|pin| id.eq_ignore_ascii_case(pin))
+                    })
+                    .collect();
+                if !matching.is_empty() {
+                    target_ids.extend(matching);
                     active_providers.push(client);
                 }
             }
@@ -5545,9 +5623,17 @@ async fn mount_uu_remote_from_bus_dir_with_clients(
     if active_providers.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
-    let runner: Arc<dyn TargetToolRunner> = Arc::new(cua_targets::UuRemoteFleetRunner::new(
-        active_providers.clone(),
-    ));
+    let mut fleet = cua_targets::UuRemoteFleetRunner::new(active_providers.clone());
+    if let Some(s) = scope {
+        fleet = fleet
+            .with_expose_takeover(s.expose_remote_takeover)
+            .with_observe_only(s.observe_only);
+        if let Some(ref pin) = s.pinned_remote_target {
+            fleet = fleet.with_pinned_target(pin.clone());
+        }
+    }
+    let raw_runner: Arc<dyn TargetToolRunner> = Arc::new(fleet);
+    let runner = wrap_runner_with_scope(raw_runner, "remote", scope);
     register_target_runner(catalog, runner, channels)?;
     Ok((target_ids, active_providers))
 }
@@ -5832,13 +5918,330 @@ impl<R: TargetToolRunner> TargetToolRunner for ShownBrowserRuns<R> {
     }
 }
 
+/// Host-owned per-action 5-state delivery tracker shared by desktop batches
+/// and non-local cross-target runners (Operator v2 blueprint §六).
+#[derive(Default)]
+pub struct OperatorActionDeliveryTracker {
+    next_call_seq: AtomicU64,
+    records: Mutex<Vec<deskdive::daemon::ActionDeliveryRecord>>,
+}
+
+impl OperatorActionDeliveryTracker {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record_desktop_batch(
+        &self,
+        call_id: &str,
+        target: &str,
+        receipt: &cua_contract::BatchReceipt,
+    ) {
+        use deskdive::daemon::{ActionDeliveryRecord, ActionDeliveryStatus, ActionRetrySafety};
+        let mut guard = self
+            .records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (idx, item) in receipt.items.iter().enumerate() {
+            let (delivery, retry, next) = match item.outcome {
+                StepOutcome::Executed => (
+                    ActionDeliveryStatus::DeliveredVerified,
+                    ActionRetrySafety::Unsafe,
+                    None,
+                ),
+                StepOutcome::AppliedUnverified => (
+                    ActionDeliveryStatus::DeliveredUnverified,
+                    ActionRetrySafety::Unsafe,
+                    Some("read_only_verify".to_owned()),
+                ),
+                StepOutcome::InFlightUnknown | StepOutcome::Interrupted => (
+                    ActionDeliveryStatus::DeliveryUncertain,
+                    ActionRetrySafety::Unsafe,
+                    Some("read_only_verify_before_retry".to_owned()),
+                ),
+                StepOutcome::Planned | StepOutcome::Skipped | StepOutcome::Failed => (
+                    ActionDeliveryStatus::NotDelivered,
+                    ActionRetrySafety::Safe,
+                    None,
+                ),
+            };
+            guard.push(ActionDeliveryRecord {
+                call_id: call_id.to_owned(),
+                action_index: idx,
+                target: target.to_owned(),
+                delivery,
+                retry,
+                next,
+                detail: item.detail.clone(),
+            });
+        }
+    }
+
+    pub fn record_target_call(
+        &self,
+        tool_name: &str,
+        target: &str,
+        read_only: bool,
+        outcome: &Result<Value, cua_targets::TargetError>,
+    ) {
+        use deskdive::daemon::{ActionDeliveryRecord, ActionDeliveryStatus, ActionRetrySafety};
+        if read_only {
+            return;
+        }
+        let call_seq = self.next_call_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let call_id = format!("{tool_name}#{call_seq}");
+        let (delivery, retry, next, detail) = match outcome {
+            Ok(val) => {
+                let verified = val
+                    .get("verified")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                (
+                    if verified {
+                        ActionDeliveryStatus::DeliveredVerified
+                    } else {
+                        ActionDeliveryStatus::DeliveredUnverified
+                    },
+                    ActionRetrySafety::Unsafe,
+                    (!verified).then(|| "read_only_verify".to_owned()),
+                    None,
+                )
+            }
+            Err(err) => match err {
+                cua_targets::TargetError::InvalidArguments(_)
+                | cua_targets::TargetError::NotFound { .. }
+                | cua_targets::TargetError::ServerDisabled { .. }
+                | cua_targets::TargetError::Disconnected { .. }
+                | cua_targets::TargetError::ToolNotAllowed { .. } => (
+                    ActionDeliveryStatus::NotDelivered,
+                    ActionRetrySafety::Safe,
+                    None,
+                    Some(crate::redact::redact_text(&err.to_string())),
+                ),
+                cua_targets::TargetError::HumanTakeover { .. }
+                | cua_targets::TargetError::Unauthorized { .. }
+                | cua_targets::TargetError::Offline { .. }
+                | cua_targets::TargetError::ViewOnly { .. } => (
+                    ActionDeliveryStatus::NotDelivered,
+                    ActionRetrySafety::Unsafe,
+                    Some("stop_and_inspect".to_owned()),
+                    Some(crate::redact::redact_text(&err.to_string())),
+                ),
+                cua_targets::TargetError::Timeout { .. }
+                | cua_targets::TargetError::Cancelled { .. }
+                | cua_targets::TargetError::Protocol(_)
+                | cua_targets::TargetError::Transport(_)
+                | _ => (
+                    ActionDeliveryStatus::DeliveryUncertain,
+                    ActionRetrySafety::Unsafe,
+                    Some("read_only_verify_before_retry".to_owned()),
+                    Some(crate::redact::redact_text(&err.to_string())),
+                ),
+            },
+        };
+        self.records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(ActionDeliveryRecord {
+                call_id,
+                action_index: 0,
+                target: target.to_owned(),
+                delivery,
+                retry,
+                next,
+                detail,
+            });
+    }
+
+    pub fn push_record(&self, record: deskdive::daemon::ActionDeliveryRecord) {
+        self.records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(record);
+    }
+
+    #[must_use]
+    pub fn records(&self) -> Vec<deskdive::daemon::ActionDeliveryRecord> {
+        self.records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    #[must_use]
+    pub fn has_unknown_delivery(&self) -> bool {
+        self.records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|r| r.delivery.is_uncertain_or_unknown())
+    }
+
+    #[must_use]
+    pub fn planned_count(&self) -> u64 {
+        self.records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len() as u64
+    }
+
+    #[must_use]
+    pub fn executed_count(&self) -> u64 {
+        use deskdive::daemon::ActionDeliveryStatus;
+        self.records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.delivery,
+                    ActionDeliveryStatus::DeliveredVerified
+                        | ActionDeliveryStatus::DeliveredUnverified
+                )
+            })
+            .count() as u64
+    }
+}
+
+/// Optional per-task scoping applied by [`mount_configured_targets_scoped`] for Operator v2.
+/// Ordinary Chat and standalone SkyDive pass `None` and retain full legacy behavior.
+#[derive(Clone, Default)]
+pub struct MountTargetScope {
+    pub allow_ego: bool,
+    pub allow_android: bool,
+    /// When `Some`, strictly pins `AndroidPhoneAdapter` to these exact serials (empty = zero devices).
+    pub pinned_android_serials: Option<BTreeSet<String>>,
+    pub allow_remote: bool,
+    /// When `Some`, strictly pins `UuRemoteFleetRunner` to this exact remote target id.
+    pub pinned_remote_target: Option<String>,
+    /// Whether `remote_takeover` may be exposed (always `false` in Operator mode).
+    pub expose_remote_takeover: bool,
+    pub allow_mcp: bool,
+    /// When `Some`, borrows ONLY these enabled MCP server IDs without calling `POOL.retain`.
+    pub selected_mcp_servers: Option<BTreeSet<String>>,
+    /// Optional explicit allowlist intersection of tool descriptor names.
+    pub allowed_tool_names: Option<BTreeSet<String>>,
+    /// Enforces passive read-only descriptors and blocks mutating calls at invoke time.
+    pub observe_only: bool,
+    /// Optional human/protocol target label used when recording per-action deliveries.
+    pub target_label: Option<String>,
+    /// Optional host-owned action delivery tracker for Operator v2.
+    pub action_delivery_tracker: Option<Arc<OperatorActionDeliveryTracker>>,
+    /// Optional override for `kiki.cua.provider.v1` bus directory (for isolated tests).
+    pub remote_bus_dir_override: Option<std::path::PathBuf>,
+}
+
+impl std::fmt::Debug for MountTargetScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MountTargetScope")
+            .field("allow_ego", &self.allow_ego)
+            .field("allow_android", &self.allow_android)
+            .field("pinned_android_serials", &self.pinned_android_serials)
+            .field("allow_remote", &self.allow_remote)
+            .field("pinned_remote_target", &self.pinned_remote_target)
+            .field("expose_remote_takeover", &self.expose_remote_takeover)
+            .field("allow_mcp", &self.allow_mcp)
+            .field("selected_mcp_servers", &self.selected_mcp_servers)
+            .field("allowed_tool_names", &self.allowed_tool_names)
+            .field("observe_only", &self.observe_only)
+            .field("target_label", &self.target_label)
+            .field(
+                "has_action_delivery_tracker",
+                &self.action_delivery_tracker.is_some(),
+            )
+            .finish()
+    }
+}
+
+struct ScopedTargetRunner {
+    inner: Arc<dyn TargetToolRunner>,
+    target_label: String,
+    observe_only: bool,
+    allowed_tool_names: Option<BTreeSet<String>>,
+    tracker: Option<Arc<OperatorActionDeliveryTracker>>,
+}
+
+impl ScopedTargetRunner {
+    fn descriptor_allowed(&self, d: &cua_targets::TargetToolDescriptor) -> bool {
+        if self.observe_only && !d.read_only {
+            return false;
+        }
+        if let Some(ref allowed) = self.allowed_tool_names
+            && !allowed.contains(&d.name)
+        {
+            return false;
+        }
+        true
+    }
+}
+
+impl TargetToolRunner for ScopedTargetRunner {
+    fn descriptors(&self) -> Vec<cua_targets::TargetToolDescriptor> {
+        self.inner
+            .descriptors()
+            .into_iter()
+            .filter(|d| self.descriptor_allowed(d))
+            .collect()
+    }
+
+    fn invoke<'a>(
+        &'a self,
+        name: &'a str,
+        args: Value,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<Value, cua_targets::TargetError>> {
+        let descriptors = self.inner.descriptors();
+        let desc = descriptors.into_iter().find(|d| d.name == name);
+        let read_only = desc.as_ref().is_some_and(|d| d.read_only);
+        let permitted = desc.as_ref().is_some_and(|d| self.descriptor_allowed(d));
+        let target_label = self.target_label.clone();
+        let tracker = self.tracker.clone();
+        Box::pin(async move {
+            if !permitted {
+                let err = cua_targets::TargetError::ViewOnly {
+                    target_id: target_label.clone(),
+                };
+                if let Some(ref t) = tracker {
+                    t.record_target_call(name, &target_label, read_only, &Err(err.clone()));
+                }
+                return Err(err);
+            }
+            let res = self.inner.invoke(name, args, cancel).await;
+            if let Some(ref t) = tracker {
+                t.record_target_call(name, &target_label, read_only, &res);
+            }
+            res
+        })
+    }
+}
+
+fn wrap_runner_with_scope(
+    inner: Arc<dyn TargetToolRunner>,
+    default_label: &str,
+    scope: Option<&MountTargetScope>,
+) -> Arc<dyn TargetToolRunner> {
+    let Some(s) = scope else {
+        return inner;
+    };
+    if !s.observe_only && s.allowed_tool_names.is_none() && s.action_delivery_tracker.is_none() {
+        return inner;
+    }
+    Arc::new(ScopedTargetRunner {
+        inner,
+        target_label: s
+            .target_label
+            .clone()
+            .unwrap_or_else(|| default_label.to_owned()),
+        observe_only: s.observe_only,
+        allowed_tool_names: s.allowed_tool_names.clone(),
+        tracker: s.action_delivery_tracker.clone(),
+    })
+}
+
 /// Mount configured Ego / Android / MCP cross-target runners into the single
-/// host catalog. Ego is gated by `tools.permissions.<engine>.ego_browser`,
-/// online ADB `device` phones are controllable by default (no manual serial
-/// allowlist required; `unauthorized`/`offline` states still fail), and MCP
-/// servers borrow the process-wide connections of [`crate::mcp_runtime`]; an
-/// empty `allowed_tools` list allows every tool the server exports. `service` is the
-/// endpoint of the desktop service, which shows the browser scripts.
+/// host catalog. Ordinary Chat and standalone SkyDive pass `None` to
+/// [`mount_configured_targets_scoped`].
 pub async fn mount_configured_targets(
     catalog: &mut DiveToolCatalog,
     targets: &TargetsSettings,
@@ -5847,9 +6250,30 @@ pub async fn mount_configured_targets(
     key_store: &EnvAndFileKeyStore,
     service: &Path,
 ) -> Result<MountedTargets, CatalogToolError> {
+    mount_configured_targets_scoped(catalog, targets, tools, engine, key_store, service, None).await
+}
+
+/// Scoped variant of [`mount_configured_targets`] shared by Operator v2 (BYOK & SkyDive).
+/// When `scope` is `Some`, enforces target pinning, `observe_only`, `remote_takeover` removal,
+/// non-destructive MCP pool borrowing (zero `POOL.retain`), and per-action delivery tracking.
+pub async fn mount_configured_targets_scoped(
+    catalog: &mut DiveToolCatalog,
+    targets: &TargetsSettings,
+    tools: &ToolsSettings,
+    engine: &str,
+    key_store: &EnvAndFileKeyStore,
+    service: &Path,
+    scope: Option<&MountTargetScope>,
+) -> Result<MountedTargets, CatalogToolError> {
     let channels = host_target_channels();
     let mut mounted = MountedTargets::default();
-    if engine_permission(tools, engine, "ego_browser")
+    let allow_ego = scope.map_or(true, |s| s.allow_ego);
+    let allow_android = scope.map_or(true, |s| s.allow_android);
+    let allow_mcp = scope.map_or(true, |s| s.allow_mcp);
+    let allow_remote = scope.map_or(true, |s| s.allow_remote);
+
+    if allow_ego
+        && engine_permission(tools, engine, "ego_browser")
         && let Some(ego) = cua_targets::EgoTargetAdapter::discover()
     {
         let (effective_timeout, clamped) = effective_ego_timeout_ms(tools.ego.timeout_ms);
@@ -5862,11 +6286,12 @@ pub async fn mount_configured_targets(
         }
         match ego.with_default_timeout_ms(effective_timeout) {
             Ok(ego) => {
-                let shown = ShownBrowserRuns {
+                let shown: Arc<dyn TargetToolRunner> = Arc::new(ShownBrowserRuns {
                     runner: ego,
                     service: LocalIpcClient::new(service),
-                };
-                register_target_runner(catalog, Arc::new(shown), channels.clone())?;
+                });
+                let runner = wrap_runner_with_scope(shown, "ego", scope);
+                register_target_runner(catalog, runner, channels.clone())?;
                 mounted.ego = true;
             }
             Err(error) => {
@@ -5876,17 +6301,29 @@ pub async fn mount_configured_targets(
     }
     // Respect explicit user disable of `android_device` while staying enabled by default
     // without requiring a manual serial allowlist.
-    if engine_permission(tools, engine, "android_device") {
+    if allow_android && engine_permission(tools, engine, "android_device") {
         match cua_targets::AndroidPhoneAdapter::discover() {
             Some(adapter) => {
-                let adapter = Arc::new(adapter.with_wireless_addresses(
+                let mut adapter = adapter.with_wireless_addresses(
                     crate::capability_report::saved_wireless_phones(targets),
-                ));
-                register_target_runner(
-                    catalog,
+                );
+                if let Some(s) = scope {
+                    if let Some(ref serials) = s.pinned_android_serials {
+                        adapter = adapter
+                            .with_pinned_serials(serials.clone())
+                            .map_err(|err| CatalogToolError::InvalidArguments(err.to_string()))?;
+                    }
+                    if s.observe_only {
+                        adapter = adapter.with_observe_only(true);
+                    }
+                }
+                let adapter = Arc::new(adapter);
+                let runner = wrap_runner_with_scope(
                     Arc::clone(&adapter) as Arc<dyn TargetToolRunner>,
-                    channels.clone(),
-                )?;
+                    "phone",
+                    scope,
+                );
+                register_target_runner(catalog, runner, channels.clone())?;
                 mounted.android = true;
                 mounted.android_adapter = Some(adapter);
             }
@@ -5895,15 +6332,25 @@ pub async fn mount_configured_targets(
             }
         }
     }
-    if engine_permission(tools, engine, "mcp_external_tools") {
+    if allow_mcp && engine_permission(tools, engine, "mcp_external_tools") {
         let registry = Arc::new(cua_targets::McpClientRegistry::new());
-        for client in crate::mcp_runtime::connect_enabled_servers(
-            tools,
-            key_store,
-            crate::mcp_runtime::TURN_CONNECT_WAIT,
-        )
-        .await
-        {
+        let clients = if let Some(selected) = scope.and_then(|s| s.selected_mcp_servers.as_ref()) {
+            crate::mcp_runtime::borrow_selected_servers(
+                tools,
+                key_store,
+                selected,
+                crate::mcp_runtime::TURN_CONNECT_WAIT,
+            )
+            .await
+        } else {
+            crate::mcp_runtime::connect_enabled_servers(
+                tools,
+                key_store,
+                crate::mcp_runtime::TURN_CONNECT_WAIT,
+            )
+            .await
+        };
+        for client in clients {
             let server_id = client.server_id().to_owned();
             match registry.register(client) {
                 Ok(()) => mounted.mcp_servers.push(server_id),
@@ -5913,14 +6360,23 @@ pub async fn mount_configured_targets(
             }
         }
         if !registry.descriptors().is_empty() {
-            let runner: Arc<dyn cua_targets::TargetToolRunner> = registry;
+            let runner = wrap_runner_with_scope(
+                registry as Arc<dyn cua_targets::TargetToolRunner>,
+                "mcp",
+                scope,
+            );
             register_target_runner(catalog, runner, channels.clone())?;
         }
     }
-    if engine_permission(tools, engine, "remote_desktop")
-        && let Some(bus_dir) = cua_targets::resolve_cua_provider_bus_dir()
+    if allow_remote
+        && engine_permission(tools, engine, "remote_desktop")
+        && let Some(bus_dir) = scope
+            .and_then(|s| s.remote_bus_dir_override.clone())
+            .or_else(cua_targets::resolve_cua_provider_bus_dir)
     {
-        match mount_uu_remote_from_bus_dir_with_clients(catalog, &bus_dir, channels.clone()).await {
+        match mount_uu_remote_from_bus_dir_with_clients(catalog, &bus_dir, channels.clone(), scope)
+            .await
+        {
             Ok((ids, providers)) => {
                 if !ids.is_empty() {
                     tracing::info!(
@@ -5937,6 +6393,7 @@ pub async fn mount_configured_targets(
         }
     }
     if mounted.uu_remote_targets.is_empty()
+        && allow_remote
         && targets
             .devices
             .values()

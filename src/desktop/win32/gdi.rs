@@ -733,20 +733,8 @@ impl Dib {
         // SAFETY: self.bits points to this Dib's DIBSection buffer of self.len bytes, the blit
         // that filled it has completed, and &self prevents concurrent uploads.
         let source = unsafe { std::slice::from_raw_parts(self.bits, self.len) };
-        let pixels = source.as_chunks::<4>().0;
         let mut data = Vec::<u8>::with_capacity(self.len);
-        {
-            let spare = &mut data.spare_capacity_mut()[..self.len];
-            for (dst, pixel) in spare.as_chunks_mut::<4>().0.iter_mut().zip(pixels) {
-                dst[0].write(pixel[2]);
-                dst[1].write(pixel[1]);
-                dst[2].write(pixel[0]);
-                dst[3].write(u8::MAX);
-            }
-        }
-        // SAFETY: `spare` covers all self.len bytes, a multiple of four, and the loop above
-        // initialized every byte of each pixel before exposing the vector length.
-        unsafe { data.set_len(self.len) };
+        bgra_to_opaque_rgba_into(source, &mut data);
         RgbaImage::from_raw(width, height, data).ok_or_else(|| io::Error::other("Invalid DIB dimensions"))
     }
 
@@ -773,27 +761,67 @@ impl Dib {
     }
 }
 
-// GDI handles are thread-local. Blocking workers can be reused for unrelated
-// work, so one capture DIB is cached on its owning thread and released when
-// that thread exits, rather than sharing handles across threads.
+/// Convert packed BGRA/BGRX pixels into opaque RGBA (`alpha = 255`) into `out`,
+/// reusing `out`'s existing capacity without zero-initializing the spare buffer.
+pub(crate) fn bgra_to_opaque_rgba_into(bgra: &[u8], out: &mut Vec<u8>) {
+    let pixel_bytes = bgra.len() - (bgra.len() % 4);
+    out.clear();
+    out.reserve(pixel_bytes);
+    let pixels = bgra[..pixel_bytes].as_chunks::<4>().0;
+    {
+        let spare = &mut out.spare_capacity_mut()[..pixel_bytes];
+        for (dst, pixel) in spare.as_chunks_mut::<4>().0.iter_mut().zip(pixels) {
+            dst[0].write(pixel[2]);
+            dst[1].write(pixel[1]);
+            dst[2].write(pixel[0]);
+            dst[3].write(u8::MAX);
+        }
+    }
+    // SAFETY: `spare` covers all `pixel_bytes` (a multiple of four) and the loop above
+    // initialized every byte of each pixel before exposing the vector length.
+    unsafe { out.set_len(pixel_bytes) };
+}
+
+// GDI handles are thread-local. Blocking workers can rotate across a primary 4K
+// monitor, secondary portrait monitor, full virtual desktop, and passive ROI
+// captures, so keep a 4-slot MRU cache on the owning thread and release handles
+// when that thread exits.
+const CAPTURE_DIB_SLOTS: usize = 4;
+
 thread_local! {
-    static CAPTURE_DIB: RefCell<Option<Dib>> = const { RefCell::new(None) };
+    static CAPTURE_DIBS: RefCell<[Option<Dib>; CAPTURE_DIB_SLOTS]> =
+        const { RefCell::new([None, None, None, None]) };
 }
 
 fn take_capture_dib(width: u32, height: u32) -> io::Result<(Dib, bool)> {
     dib_len(width, height)?;
-    if let Some(cached) = CAPTURE_DIB.with(|slot| slot.borrow_mut().take()) {
-        if cached.size == (width, height) {
-            return Ok((cached, true));
-        }
-        drop(cached);
+    let cached = CAPTURE_DIBS.with(|slots| {
+        let mut slots = slots.borrow_mut();
+        let idx = slots
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|d| d.size == (width, height)))?;
+        let dib = slots[idx].take();
+        slots[idx..].rotate_left(1);
+        dib
+    });
+    if let Some(dib) = cached {
+        return Ok((dib, true));
     }
     Ok((Dib::new(width, height)?, false))
 }
 
 fn store_capture_dib(dib: Dib) {
-    CAPTURE_DIB.with(|slot| {
-        *slot.borrow_mut() = Some(dib);
+    CAPTURE_DIBS.with(|slots| {
+        let mut slots = slots.borrow_mut();
+        if let Some(dup) = slots
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|d| d.size == dib.size))
+        {
+            slots[dup] = None;
+            slots[dup..].rotate_left(1);
+        }
+        slots.rotate_right(1);
+        slots[0] = Some(dib);
     });
 }
 
@@ -856,8 +884,11 @@ mod tests {
     }
 
     fn clear_capture_dib() {
-        CAPTURE_DIB.with(|slot| {
-            slot.borrow_mut().take();
+        CAPTURE_DIBS.with(|slots| {
+            let mut slots = slots.borrow_mut();
+            for slot in slots.iter_mut() {
+                slot.take();
+            }
         });
     }
 
@@ -907,18 +938,70 @@ mod tests {
         assert_eq!(third.size, (8, 8));
         assert_eq!(third.len, 8 * 8 * 4);
         assert!(bitmap_is_live(third.bitmap));
-        assert!(
-            !bitmap_is_live(first_bitmap),
-            "resizing the cache must release prior handles"
-        );
         let third_bitmap = third.bitmap;
         store_capture_dib(third);
 
+        // 4-slot MRU cache keeps up to 4 distinct capture sizes live simultaneously
+        // (e.g. primary 4K, secondary portrait, full virtual desktop, passive ROI).
+        assert!(
+            bitmap_is_live(first_bitmap),
+            "4-slot cache must keep prior size live when second size is stored"
+        );
+        let (third_size, reused) = take_capture_dib(12, 12).unwrap();
+        assert!(!reused);
+        let third_size_bitmap = third_size.bitmap;
+        store_capture_dib(third_size);
+
+        let (fourth_size, reused) = take_capture_dib(16, 16).unwrap();
+        assert!(!reused);
+        let fourth_size_bitmap = fourth_size.bitmap;
+        store_capture_dib(fourth_size);
+
+        // All 4 distinct sizes must hit cache without reallocating.
+        for (dims, expected_bitmap) in [
+            ((4, 4), first_bitmap),
+            ((8, 8), third_bitmap),
+            ((12, 12), third_size_bitmap),
+            ((16, 16), fourth_size_bitmap),
+        ] {
+            let (hit, reused) = take_capture_dib(dims.0, dims.1).unwrap();
+            assert!(reused, "4-slot MRU must hit cached size {dims:?}");
+            assert_eq!(hit.bitmap, expected_bitmap);
+            store_capture_dib(hit);
+        }
+
+        // Storing a 5th distinct size evicts the LRU slot ((4, 4)) and frees its GDI handle.
+        let (fifth, reused) = take_capture_dib(20, 20).unwrap();
+        assert!(!reused);
+        let fifth_bitmap = fifth.bitmap;
+        store_capture_dib(fifth);
+        assert!(
+            !bitmap_is_live(first_bitmap),
+            "evicting the LRU slot on a 5th size must release its prior GDI handles"
+        );
+        assert!(bitmap_is_live(third_bitmap));
+        assert!(bitmap_is_live(third_size_bitmap));
+        assert!(bitmap_is_live(fourth_size_bitmap));
+        assert!(bitmap_is_live(fifth_bitmap));
+
         clear_capture_dib();
         assert!(
-            !bitmap_is_live(third_bitmap),
-            "clearing the cache must release the retained handles"
+            !bitmap_is_live(third_bitmap)
+                && !bitmap_is_live(third_size_bitmap)
+                && !bitmap_is_live(fourth_size_bitmap)
+                && !bitmap_is_live(fifth_bitmap),
+            "clearing the cache must release all retained handles"
         );
+    }
+
+    #[test]
+    fn bgra_to_opaque_rgba_into_converts_and_reuses_capacity() {
+        let bgra = [10u8, 20, 30, 0, 40, 50, 60, 128];
+        let mut out = Vec::with_capacity(64);
+        let cap_before = out.capacity();
+        bgra_to_opaque_rgba_into(&bgra, &mut out);
+        assert_eq!(out, vec![30, 20, 10, 255, 60, 50, 40, 255]);
+        assert_eq!(out.capacity(), cap_before);
     }
 
     #[test]
@@ -1010,8 +1093,8 @@ mod tests {
         clear_capture_dib();
         let target = bounds(2, 2);
         let _ = capture_with_cache(target, |_| Ok(RgbaImage::from_raw(2, 2, vec![1; 16]).unwrap())).unwrap();
-        let stale_bitmap = CAPTURE_DIB
-            .with(|slot| slot.borrow().as_ref().map(|dib| dib.bitmap))
+        let stale_bitmap = CAPTURE_DIBS
+            .with(|slots| slots.borrow()[0].as_ref().map(|dib| dib.bitmap))
             .unwrap();
         let attempts = Cell::new(0);
         let handles = RefCell::new(Vec::new());
@@ -1051,7 +1134,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.to_string(), "capture device unavailable");
         assert_eq!(fresh_attempts.get(), 1);
-        assert!(CAPTURE_DIB.with(|slot| slot.borrow().is_none()));
+        assert!(CAPTURE_DIBS.with(|slots| slots.borrow().iter().all(Option::is_none)));
 
         // When both a stale cached handle and its replacement fail, the error
         // propagates and no stale handles stay cached for later captures.
@@ -1064,7 +1147,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(double_attempts.get(), 2);
         assert_eq!(error.to_string(), "screen capture denied");
-        assert!(CAPTURE_DIB.with(|slot| slot.borrow().is_none()));
+        assert!(CAPTURE_DIBS.with(|slots| slots.borrow().iter().all(Option::is_none)));
 
         // A later capture still creates fresh handles and succeeds.
         let recovered = capture_with_cache(target, |_| Ok(RgbaImage::from_raw(2, 2, vec![3; 16]).unwrap())).unwrap();

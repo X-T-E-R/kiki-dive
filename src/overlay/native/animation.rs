@@ -452,6 +452,32 @@ impl Canvas {
         self.clean.clear();
     }
 
+    pub(super) fn restore_base_rects(&mut self, rects: &[Rect]) {
+        let width = self.pixels.width() as usize;
+        let height = self.pixels.height() as usize;
+        if width == 0 || height == 0 {
+            return;
+        }
+        let src = self.base.data();
+        let dst = self.pixels.data_mut();
+        for rect in rects {
+            let x0 = (rect.x.max(0) as usize).min(width);
+            let y0 = (rect.y.max(0) as usize).min(height);
+            let x1 = x0.saturating_add(rect.width as usize).min(width);
+            let y1 = y0.saturating_add(rect.height as usize).min(height);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let row_bytes = (x1 - x0) * 4;
+            for y in y0..y1 {
+                let offset = (y * width + x0) * 4;
+                dst[offset..offset + row_bytes].copy_from_slice(&src[offset..offset + row_bytes]);
+            }
+        }
+        self.previous.clear();
+        self.clean.clear();
+    }
+
     pub(super) fn update(
         &mut self,
         renderer: &mut Renderer,

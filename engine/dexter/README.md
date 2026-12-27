@@ -1,6 +1,6 @@
-# Kiki Dive Dexter worker
+# DeskDive Dexter worker
 
-Run from `engine/dexter`. The installed Python package keeps its historical module name `deskdive_dexter`. This Conda environment uses Python 3.13 and pins
+Run from `engine/dexter`. This Conda environment uses Python 3.13 and pins
 the [Dexter model and protocol packages](https://github.com/Steelman-Labs/dexter/tree/959f53a545d23359ad28ee374ba9b7fcd1718692)
 to one Apache-2.0 revision.
 

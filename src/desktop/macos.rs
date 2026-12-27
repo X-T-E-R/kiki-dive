@@ -25,7 +25,7 @@ pub use app_windows::KeptOut;
 pub(crate) use filter::valid_hud;
 #[expect(
     unused_imports,
-    reason = "Desktop overlay wiring may register the hover wake hook"
+    reason = "Form B overlay wiring may register the hover wake hook exposed by WU-3.1"
 )]
 pub(crate) use monitor::register_hover_wake_hook;
 pub(crate) use screen::Screen;

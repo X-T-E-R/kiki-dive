@@ -1,4 +1,4 @@
-// Ported from upstream lymvista/DeskDive (src/daemon/ipc/windows.rs:17-197)
+// Ported from donors/DeskDive/src/daemon/ipc/windows.rs:17-197
 // Client-only named-pipe transport. No listener/server API is used here.
 
 use std::ffi::{CStr, c_void};

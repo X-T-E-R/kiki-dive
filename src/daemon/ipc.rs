@@ -23,8 +23,10 @@ use uuid::Uuid;
 use super::InstanceMetadata;
 #[cfg(feature = "byok")]
 use super::{
-    DaemonServer, DaemonStatus, GrantOwner, JobRef, PromptReceipt, RuntimeSettings,
-    RuntimeSettingsPatch, SteerReceipt, UplinkInfo, UplinkProgressPage,
+    DaemonServer, DaemonStatus, DiscoverResponse, GrantOwner, JobRef, OperatorControl,
+    OperatorControlV2, OperatorControlV2Response, OperatorRunAck, OperatorRunRequest,
+    OperatorTaskContract, PromptReceipt, RuntimeSettings, RuntimeSettingsPatch, SteerAck,
+    SteerReceipt, TaskView, UplinkInfo, UplinkProgressPage,
 };
 #[cfg(unix)]
 #[path = "ipc/unix.rs"]
@@ -143,6 +145,23 @@ pub enum IpcRequest {
         #[serde(default)]
         limit: Option<usize>,
     },
+    OperatorStart {
+        task_id: JobRef,
+        contract: OperatorTaskContract,
+    },
+    OperatorControl(OperatorControl),
+    OperatorWatch {
+        task_id: JobRef,
+        after_seq: u64,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    /// Operator v2 unified run envelope (new session / same-session continue / queue / steer / handoff).
+    OperatorRunV2(OperatorRunRequest),
+    /// Operator v2 unified control envelope (`discover` / `list` / `status` / `inspect` / `artifact` / `wait` / `cancel`).
+    OperatorControlV2(OperatorControlV2),
+    /// Truly passive Form B observation view that never mutates the active writer's observation_id.
+    ObserveViewPassive(cua_contract::ObserveViewRequest),
     RecordStart,
     RecordStop,
     RecordStatus,
@@ -389,6 +408,16 @@ pub enum IpcResponse {
     Prompted(PromptReceipt),
     Steered(SteerReceipt),
     UplinkProgress(UplinkProgressPage),
+    OperatorTask(TaskView),
+    OperatorSteered(SteerAck),
+    OperatorDiscover(DiscoverResponse),
+    OperatorRunV2(OperatorRunAck),
+    OperatorControlV2(OperatorControlV2Response),
+    ObservationView {
+        meta: cua_contract::ObservationMeta,
+        #[serde(with = "serde_bytes")]
+        image: Vec<u8>,
+    },
     Recording(crate::recording::RecordingStatus),
     DeliveryAccepted {
         id: String,
@@ -686,6 +715,49 @@ impl LocalIpcClient {
         Ok(rx)
     }
 
+    /// Open a dedicated streaming subscription for an Operator task's progress and terminal receipt.
+    pub async fn watch_operator(
+        &self,
+        task_id: JobRef,
+        after_seq: u64,
+        limit: Option<usize>,
+    ) -> io::Result<tokio::sync::mpsc::Receiver<Result<TaskView, (String, String)>>> {
+        let mut stream = transport::connect(&self.endpoint).await?;
+        let wire = IpcWireRequest {
+            protocol_version: crate::host::IPC_PROTOCOL_VERSION,
+            request: IpcRequest::OperatorWatch {
+                task_id,
+                after_seq,
+                limit,
+            },
+        };
+        send(&mut stream, &wire, MAX_REQUEST).await?;
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        tokio::spawn(async move {
+            loop {
+                let frame = tokio::select! {
+                    _ = tx.closed() => break,
+                    frame = receive::<IpcResponse>(&mut stream, MAX_RESPONSE) => frame,
+                };
+                match frame {
+                    Ok(IpcResponse::OperatorTask(view)) => {
+                        let done = view.state == super::TaskState::Finished
+                            && view.next_cursor >= view.last_seq;
+                        if tx.send(Ok(view)).await.is_err() || done {
+                            break;
+                        }
+                    }
+                    Ok(IpcResponse::Error { code, message }) => {
+                        let _ = tx.send(Err((code, message))).await;
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        });
+        Ok(rx)
+    }
+
     /// Has the service show that a browser script runs, until the returned value is
     /// dropped or this process ends.
     pub async fn show_browser_run(&self) -> io::Result<ShownBrowserRun> {
@@ -924,7 +996,13 @@ impl LocalIpcClient {
 impl DaemonIpc for LocalIpcClient {
     fn request(&self, request: IpcRequest) -> BoxFuture<'_, io::Result<IpcResponse>> {
         Box::pin(async move {
-            tokio::time::timeout(self.timeout, async {
+            let effective_timeout = match &request {
+                IpcRequest::OperatorControlV2(OperatorControlV2::Wait { wait_ms, .. }) => self
+                    .timeout
+                    .max(Duration::from_millis(wait_ms.saturating_add(10_000))),
+                _ => self.timeout,
+            };
+            tokio::time::timeout(effective_timeout, async {
                 if !matches!(request, IpcRequest::Status | IpcRequest::StatusCurrent) {
                     return self.exchange(request).await;
                 }
@@ -991,6 +1069,121 @@ pub(crate) async fn receive<T: DeserializeOwned>(
 ) -> io::Result<T> {
     let bytes = receive_bytes(stream, limit).await?;
     rmp_serde::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Model-free local IPC transport and bounded framing primitives shared with
+/// sibling sub-endpoints (such as `cua-devices`) without expanding `CoreIpcRequest`.
+pub mod local_transport {
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    use serde::{Serialize, de::DeserializeOwned};
+    use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+
+    use super::{InstanceMetadata, transport};
+
+    pub const MAX_REQUEST: usize = super::MAX_REQUEST;
+    pub const MAX_RESPONSE: usize = super::MAX_RESPONSE;
+
+    #[cfg(unix)]
+    pub type ServerStream = tokio::net::UnixStream;
+    #[cfg(unix)]
+    pub type ClientStream = tokio::net::UnixStream;
+
+    #[cfg(windows)]
+    pub type ServerStream = tokio::net::windows::named_pipe::NamedPipeServer;
+    #[cfg(windows)]
+    pub type ClientStream = tokio::net::windows::named_pipe::NamedPipeClient;
+
+    /// Local same-user exclusive IPC listener (Windows SDDL named pipe / Unix 0o600 socket).
+    pub struct LocalListener(transport::Listener);
+
+    impl LocalListener {
+        pub fn bind(endpoint: PathBuf, instance: &InstanceMetadata) -> io::Result<Self> {
+            Ok(Self(transport::Listener::bind(endpoint, instance)?))
+        }
+
+        pub async fn accept(&mut self) -> io::Result<ServerStream> {
+            self.0.accept().await
+        }
+    }
+
+    pub async fn connect(endpoint: &Path) -> io::Result<ClientStream> {
+        transport::connect(endpoint).await
+    }
+
+    pub fn peer_pid(stream: &ServerStream) -> Option<u32> {
+        transport::peer_pid(stream)
+    }
+
+    pub async fn send_msgpack(
+        stream: &mut (impl AsyncWrite + Unpin),
+        value: &impl Serialize,
+        limit: usize,
+    ) -> io::Result<()> {
+        super::send(stream, value, limit).await
+    }
+
+    pub async fn receive_msgpack<T: DeserializeOwned>(
+        stream: &mut (impl AsyncRead + Unpin),
+        limit: usize,
+    ) -> io::Result<T> {
+        super::receive(stream, limit).await
+    }
+
+    pub async fn send_raw(
+        stream: &mut (impl AsyncWrite + Unpin),
+        bytes: &[u8],
+        limit: usize,
+    ) -> io::Result<()> {
+        if bytes.len() > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "IPC frame too large",
+            ));
+        }
+        stream.write_u32(bytes.len() as u32).await?;
+        stream.write_all(bytes).await?;
+        stream.flush().await
+    }
+
+    pub async fn receive_raw(
+        stream: &mut (impl AsyncRead + Unpin),
+        limit: usize,
+    ) -> io::Result<Vec<u8>> {
+        super::receive_bytes(stream, limit).await
+    }
+
+    /// Derive a sibling sub-endpoint address from a main daemon IPC endpoint
+    /// (e.g., `\\.\pipe\deskdive-ipc-S-1-...` -> `\\.\pipe\deskdive-ipc-S-1-...-devices`).
+    #[must_use]
+    pub fn derive_sub_endpoint(main_endpoint: &Path, suffix: &str) -> PathBuf {
+        let clean_suffix = suffix.trim().trim_start_matches(['-', '.', '_', '/']);
+        #[cfg(windows)]
+        {
+            let base = main_endpoint.to_string_lossy();
+            PathBuf::from(format!("{base}-{clean_suffix}"))
+        }
+        #[cfg(unix)]
+        {
+            let parent = main_endpoint.parent().unwrap_or_else(|| Path::new("/tmp"));
+            let stem = main_endpoint
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("deskdive");
+            let ext = main_endpoint
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("sock");
+            transport::resolve_endpoint(parent.join(format!("{stem}-{clean_suffix}.{ext}")))
+        }
+    }
+
+    /// Default device sub-endpoint path matching [`super::default_ipc_endpoint`].
+    #[must_use]
+    pub fn default_device_ipc_endpoint() -> PathBuf {
+        derive_sub_endpoint(&super::default_ipc_endpoint(), "devices")
+    }
 }
 
 /// Optional wire-surface discriminator sent by [`CoreLocalIpcClient`] so a
@@ -1677,7 +1870,9 @@ pub fn spawn_ipc_server(
     endpoint: impl Into<PathBuf>,
     server: DaemonServer,
 ) -> io::Result<JoinHandle<io::Result<()>>> {
-    let mut listener = transport::Listener::bind(endpoint.into(), server.instance())?;
+    let endpoint = endpoint.into();
+    server.set_ipc_endpoint(endpoint.clone());
+    let mut listener = transport::Listener::bind(endpoint, server.instance())?;
     let cancel = server.cancellation_token();
     let guard = cancel.clone().drop_guard();
     let background = server.run_background();
@@ -1813,6 +2008,14 @@ async fn serve(
     }
     if let IpcRequest::ControlSubscribeState { approver } = request {
         return serve_control_state_stream(stream, &server, approver).await;
+    }
+    if let IpcRequest::OperatorWatch {
+        task_id,
+        after_seq,
+        limit,
+    } = request
+    {
+        return serve_operator_watch_stream(stream, &server, task_id, after_seq, limit).await;
     }
     if matches!(request, IpcRequest::ControlShowBrowserRun) {
         return serve_browser_run(stream, &server).await;
@@ -2127,6 +2330,61 @@ async fn serve_control_state_stream(
             // closed window must stop counting as an approval surface at once.
             _ = reader.read(&mut hangup) => return Ok(()),
             changed = state.changed() => if changed.is_err() {
+                return Ok(());
+            },
+        }
+    }
+}
+
+#[cfg(feature = "byok")]
+async fn serve_operator_watch_stream(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    server: &DaemonServer,
+    task_id: JobRef,
+    after_seq: u64,
+    limit: Option<usize>,
+) -> io::Result<()> {
+    // Subscribe BEFORE reading the initial snapshot so no state/progress transition is missed.
+    let mut updates = server.subscribe_operator_updates();
+    let cancel = server.cancellation_token();
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let mut hangup = [0_u8; 1];
+    let mut cursor = after_seq;
+    let mut last_sent_state: Option<(super::TaskState, u64, u64)> = None;
+    loop {
+        let _ = updates.borrow_and_update();
+        match server.operator_status_view(task_id, cursor, limit) {
+            Ok(view) => {
+                let done = view.state == super::TaskState::Finished
+                    && view.next_cursor >= view.last_seq;
+                let has_new = !view.events.is_empty()
+                    || view.gap
+                    || last_sent_state != Some((view.state, view.rev, view.last_seq));
+                if has_new {
+                    last_sent_state = Some((view.state, view.rev, view.last_seq));
+                    cursor = view.next_cursor;
+                    let more_buffered = view.next_cursor < view.last_seq;
+                    send(&mut writer, &IpcResponse::OperatorTask(view), MAX_RESPONSE).await?;
+                    if done {
+                        return Ok(());
+                    }
+                    if more_buffered {
+                        continue;
+                    }
+                } else if done {
+                    return Ok(());
+                }
+            }
+            Err((code, message)) => {
+                let err = IpcResponse::Error { code, message };
+                return send(&mut writer, &err, MAX_RESPONSE).await;
+            }
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(()),
+            _ = reader.read(&mut hangup) => return Ok(()),
+            changed = updates.changed() => if changed.is_err() {
                 return Ok(());
             },
         }
@@ -3063,5 +3321,61 @@ mod core_tests {
             client.effective_timeout_for(&submit_req) >= Duration::from_secs(60),
             "Submit IPC timeout must allow legitimate slow custom moves > 15s"
         );
+    }
+
+    #[cfg(feature = "byok")]
+    #[test]
+    fn observation_view_image_uses_msgpack_bin_via_serde_bytes() {
+        let payload = vec![0xFFu8; 4096];
+        let meta = crate::frame::build_wire_observation_meta(
+            7,
+            "s".into(),
+            1,
+            cua_contract::ExecutionEpoch::default(),
+            0,
+            None,
+            cua_contract::Rect {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 64,
+            },
+            (64, 64),
+            cua_contract::Rect {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 64,
+            },
+            (64, 64),
+            cua_contract::ImageFormat::Jpeg,
+            Vec::new(),
+            None,
+            None,
+            None,
+            false,
+            false,
+            None,
+        );
+        let msg = IpcResponse::ObservationView {
+            meta,
+            image: payload.clone(),
+        };
+        let encoded = rmp_serde::to_vec_named(&msg).expect("encode ObservationView");
+        // Without serde_bytes, 4096 bytes of 0xFF serialize as a MessagePack array of
+        // uint8 items (~8192 bytes). With serde_bytes, it serializes as a single bin
+        // chunk (~4096 bytes + small metadata overhead).
+        assert!(
+            encoded.len() < payload.len() + 1024,
+            "expected compact msgpack bin encoding, got {} bytes for {} byte image",
+            encoded.len(),
+            payload.len()
+        );
+        let decoded: IpcResponse =
+            rmp_serde::from_slice(&encoded).expect("decode ObservationView");
+        match decoded {
+            IpcResponse::ObservationView { image, .. } => assert_eq!(image, payload),
+            other => panic!("unexpected variant: {other:?}"),
+        }
     }
 }

@@ -1,4 +1,4 @@
-// Ported from upstream vercel-labs/agent-desktop (crates/windows/src/actions/chain.rs:47-90)
+// Ported from donors/agent-desktop/crates/windows/src/actions/chain.rs:47-90
 //!
 //! Windows rungs for the core delivery chain (`execute_chain`).
 //!

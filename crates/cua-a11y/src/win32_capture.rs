@@ -1,8 +1,8 @@
-// Ported from upstream trycua/cua (libs/cua-driver/rust/crates/platform-windows/src/{wgc.rs,dxgi_duplication.rs})
+// Ported from donors/cua/libs/cua-driver/rust/crates/platform-windows/src/{wgc.rs,dxgi_duplication.rs}
 //! Windows Graphics Capture (WGC) and DXGI Desktop Duplication capture extensions aligned with
 //! `windows = "0.101"`.
 //!
-//! Ported from upstream trycua/cua (`libs/cua-driver/rust/crates/platform-windows/src/wgc.rs`),
+//! Ported from `donors/cua/libs/cua-driver/rust/crates/platform-windows/src/wgc.rs`,
 //! `.../dxgi_duplication.rs`, and the window-geometry / WGC validation helpers in
 //! `.../capture.rs:57-299,738-765`:
 //!

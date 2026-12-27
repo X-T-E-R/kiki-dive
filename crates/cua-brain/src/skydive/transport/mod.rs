@@ -11,6 +11,7 @@
 
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -193,6 +194,16 @@ pub trait SkydiveRtcTransport: Send + Sync {
     fn request_keyframe(&self) -> TransportFuture<'_, ()>;
     /// Returns the latest statistics snapshot.
     fn stats(&self) -> TransportFuture<'_, TransportStats>;
+    /// Waits (up to `max_wait`) for already-sent data channel messages to drain
+    /// from local transport buffers before session teardown. Returns immediately
+    /// when the data channel is already drained or closed; never fails teardown.
+    ///
+    /// Default is a no-op for transports whose `send_event` is already
+    /// synchronous with buffer handoff (or that expose no buffer-depth query).
+    fn flush_before_close(&self, max_wait: Duration) -> TransportFuture<'_, ()> {
+        let _ = max_wait;
+        Box::pin(async { Ok(()) })
+    }
     /// Closes the transport and releases resources.
     fn close(&self) -> TransportFuture<'_, ()>;
 }

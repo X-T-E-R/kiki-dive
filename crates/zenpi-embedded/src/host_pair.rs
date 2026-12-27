@@ -1575,8 +1575,8 @@ mod lan_selection_tests {
     fn tailnet_hints_follow_the_lan_hint_and_bind_only_what_the_listener_misses() {
         let lan: SocketAddr = "192.168.50.55:7777".parse().unwrap();
         let overlay: Vec<IpAddr> = vec![
-            "100.64.0.10".parse().unwrap(),
-            "fd7a:115c:a1e0::1".parse().unwrap(),
+            "100.83.245.109".parse().unwrap(),
+            "fd7a:115c:a1e0::e736:f56d".parse().unwrap(),
         ];
         // Selected interface (host serve): every overlay address needs its own listener.
         let (hints, binds) = overlay_hints(lan, lan, &overlay, true).unwrap();
@@ -1585,8 +1585,8 @@ mod lan_selection_tests {
             addresses,
             [
                 lan,
-                "100.64.0.10:7777".parse().unwrap(),
-                "[fd7a:115c:a1e0::1]:7777".parse().unwrap()
+                "100.83.245.109:7777".parse().unwrap(),
+                "[fd7a:115c:a1e0::e736:f56d]:7777".parse().unwrap()
             ]
         );
         assert_eq!(hints[0].kind, crate::remote::pairing::HintKind::Lan);
@@ -1596,7 +1596,7 @@ mod lan_selection_tests {
         let any: SocketAddr = "0.0.0.0:7777".parse().unwrap();
         let (hints, binds) = overlay_hints(lan, any, &overlay, true).unwrap();
         assert_eq!(hints.len(), 3);
-        assert_eq!(binds, ["[fd7a:115c:a1e0::1]:7777".parse().unwrap()]);
+        assert_eq!(binds, ["[fd7a:115c:a1e0::e736:f56d]:7777".parse().unwrap()]);
         // Without --tailnet nothing is added; with it, no overlay address is an error.
         assert_eq!(overlay_hints(lan, lan, &[], false).unwrap().0.len(), 1);
         assert!(overlay_hints(lan, lan, &[], true).is_err());

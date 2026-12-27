@@ -3,9 +3,9 @@
 //! same-PID popup/dialog following, pause-on-loss state machine, and standard
 //! `window_query` / `focus_app` / `bind_target_window` Skydive tools.
 //!
-//! Aligned with the settings IA design, upstream `lucky-skydive`
-//! (`Sources/Skydive/Session/MacAppFocusController.swift`), and upstream `cua`
-//! (`libs/cua-driver/rust/crates/platform-windows/src/wgc/live.rs`):
+//! Aligned with `SETTINGS_IA_REDESIGN_63A.md` §4.5,
+//! `donors/lucky-skydive/Sources/Skydive/Session/MacAppFocusController.swift`,
+//! and `donors/cua/libs/cua-driver/rust/crates/platform-windows/src/wgc/live.rs`:
 //! - Three capture scopes: `desktop`, `app`, `window`.
 //! - Session tokens are opaque UUIDs backed by an in-memory runtime registry;
 //!   reusable raw Win32 HWNDs are NEVER persisted or serialized into tool outputs.
@@ -30,7 +30,7 @@ use uuid::Uuid;
 use super::session::SessionFuture;
 use super::tools::{SkydiveToolCallRequest, SkydiveToolExecOutcome, SkydiveToolExecutor};
 
-/// Capture & input scope.
+/// Capture & input scope (`SETTINGS_IA_REDESIGN_63A.md` §4.5).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "scope", rename_all = "snake_case")]
 pub enum FocusScope {

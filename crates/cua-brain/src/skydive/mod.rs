@@ -72,8 +72,8 @@ pub use session::{
     CapturedVideoFrame, ConfirmHub, ConfirmOutcome, ConfirmRequest,
     DEFAULT_MEDIA_FRESHNESS_MAX_AGE, DEFAULT_VIDEO_BITRATE_BPS, DEFAULT_VIDEO_FPS,
     DEFAULT_VIDEO_PATCH_BUDGET, DecoupledSessionConfig, DecoupledSessionOutcome, EmergencyStopPort,
-    FrameBaseline, FrameCaptureTimings, FrameSource, MediaFreshness, SessionFuture,
-    SkydiveVideoConfig, UserTextFollowUp, VideoConfigError, run_decoupled_session,
+    FrameBaseline, FrameCaptureTimings, FrameSource, MediaFreshness, OperatorSessionGuard,
+    SessionFuture, SkydiveVideoConfig, UserTextFollowUp, VideoConfigError, run_decoupled_session,
 };
 pub use state_store::{RtcReservationRecord, SkydiveStateStore, StateStoreError};
 pub use surface::{

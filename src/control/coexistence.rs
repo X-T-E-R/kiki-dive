@@ -1,7 +1,7 @@
 //! Coexistence policy evaluation for physical human input and monitor health.
 //!
-//! Single source of truth shared by both the model-free execution service and
-//! the full BYOK owner build. Defaults to `operation_mode = preferred` and
+//! Single source of truth shared by both Form A (model-free execution service)
+//! and Form B (full BYOK Owner). Defaults to `operation_mode = preferred` and
 //! `auto_yield = false`: ordinary mouse motion, clicks, scroll, typing, and
 //! physical monitor failures never pause, revoke authority, or block execution.
 //! Explicit stop gestures (`Alt+T`, double-Escape) always stop immediately.
@@ -17,7 +17,7 @@ use crate::desktop::{HotkeyClaims, InputEvent, InputKind, InputSource};
 pub const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(350);
 
 /// Frozen physical key names recognized by [`PhysicalInputTracker`] across platform
-/// input monitors (e.g., Win32 WH_KEYBOARD_LL, Quartz EventTap, X11/Wayland)
+/// input monitors (e.g., Win32 WH_KEYBOARD_LL in `WU-1.1`, Quartz EventTap, X11/Wayland)
 /// without capturing arbitrary user typing.
 pub const PHYSICAL_KEY_ALT: &str = "Alt";
 pub const PHYSICAL_KEY_CTRL: &str = "Ctrl";

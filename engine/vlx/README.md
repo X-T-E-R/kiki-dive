@@ -1,6 +1,6 @@
-# Kiki Dive SystemOne worker
+# DeskDive SystemOne worker
 
-Run from `engine/vlx`. The installed Python package keeps its historical module name `deskdive_vlx`. This Python 3.12 environment has its own Transformers
+Run from `engine/vlx`. This Python 3.12 environment has its own Transformers
 and flash-linear-attention versions. Keep it separate from Dexter.
 
 ```sh

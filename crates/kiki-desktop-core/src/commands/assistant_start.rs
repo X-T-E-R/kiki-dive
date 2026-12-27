@@ -559,7 +559,7 @@ async fn start_assistant_session_inner(
         daemon_speech_listening,
     ) else {
         // Session was already stopped or superseded while starting: revoke daemon power
-        // cleanly WITHOUT injecting a fake error banner into the settled snapshot.
+        // cleanly WITHOUT injecting a fake error banner into the settled snapshot (`63A §5.3`).
         *user_cancelled = true;
         let _ = client
             .request(power_off_request())

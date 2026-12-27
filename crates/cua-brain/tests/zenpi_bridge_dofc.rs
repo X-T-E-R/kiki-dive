@@ -84,7 +84,7 @@ impl Backend for SharedBackend {
 }
 
 /// Canonical B1-compatible `send_user_message` schema & parser fixture
-/// (mirrors `tool_catalog.rs:131-145`).
+/// (`USER_MESSAGE_AND_TOOL_MAPPING_63A.md` §2, B1 `tool_catalog.rs:131-145`).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FixtureMessageArgs {

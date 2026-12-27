@@ -1,6 +1,6 @@
 //! Single-source-of-truth Form B custom tool catalog (`DiveToolCatalog`),
 //! typed message/artifact schemas, frozen capability views, and Skydive
-//! schema-node projection.
+//! schema-node projection (`USER_MESSAGE_AND_TOOL_MAPPING_63A.md` §2, §5, §6).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -50,7 +50,7 @@ pub fn skydive_tool_priority(name: &str) -> (u8, usize, &str) {
     skydive_tool_priority_for_profile(name, SkydiveToolProfile::DesktopDefault)
 }
 
-/// Scene-aware deterministic wire-slot priority order.
+/// Scene-aware deterministic wire-slot priority order (`SKYDIVE_UNIVERSAL_SURFACE_MAPPING_63A.md` §6).
 #[must_use]
 /// Tools that manipulate unbound phone/remote devices directly outside a
 /// [`SkydiveToolProfile::SurfaceMosaic`] scene binding. Excluded from
@@ -248,7 +248,7 @@ impl ToolError {
     }
 }
 
-/// Canonical arguments for `send_user_message`.
+/// Canonical arguments for `send_user_message` (`USER_MESSAGE_AND_TOOL_MAPPING_63A.md` §2).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SendUserMessageArgs {
@@ -268,7 +268,7 @@ impl SendUserMessageArgs {
     }
 }
 
-/// Canonical arguments for `send_artifact`.
+/// Canonical arguments for `send_artifact` (`USER_MESSAGE_AND_TOOL_MAPPING_63A.md` §2).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SendArtifactArgs {
@@ -684,7 +684,8 @@ impl FrozenToolView {
         entry.tool.invoke(scope, args).await
     }
 
-    /// Project this frozen view into flat Skydive `session.tools` declarations.
+    /// Project this frozen view into flat Skydive `session.tools` declarations
+    /// (`USER_MESSAGE_AND_TOOL_MAPPING_63A.md` §6 line 352).
     ///
     /// - Preserves any property literally named `"enum"` while recognizing
     ///   JSON Schema `enum` keywords on schema nodes.

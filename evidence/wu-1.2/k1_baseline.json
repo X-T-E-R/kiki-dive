@@ -1,0 +1,931 @@
+{
+  "schema": "k1-baseline/v1",
+  "collectedAt": "2026-12-20T09:12:04.344Z",
+  "platform": "win32",
+  "nodeVersion": "v24.22.2",
+  "plugin": {
+    "relativePath": "integrations/kiki-cua/",
+    "manifestVersion": "0.1.9",
+    "manifestToolsMatchDefinitions": true,
+    "entryRegisterTools": [
+      {
+        "name": "cua_targets",
+        "hasExecute": true
+      },
+      {
+        "name": "cua_observe",
+        "hasExecute": true
+      },
+      {
+        "name": "cua_act",
+        "hasExecute": true
+      },
+      {
+        "name": "cua_windows",
+        "hasExecute": true
+      }
+    ],
+    "collectionNote": "Collected against unmodified original kiki-cua plugin code. The local display driver is a deterministic in-script stub with no physical desktop input; provider bus flow uses real loopback HTTP via createCuaProviderServer. All secrets and embedded PNG base64 are redacted."
+  },
+  "toolContracts": [
+    {
+      "name": "cua_targets",
+      "disclosure": "inline",
+      "concurrencySafe": true,
+      "accesses": [
+        {
+          "kind": "all"
+        }
+      ],
+      "description": "List, select, or toggle Human Takeover protection across local desktop displays (local:primary, local:monitor-*), pinned local windows (local:window:<hwnd>), and active remote display/input target providers discovered via kiki.cua.provider.v1. Selected targetId persists across calls.",
+      "parameters": {
+        "type": "object",
+        "required": [],
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "list returns all local and remote targets; select persists targetId; takeover sets or releases Human Takeover lock.",
+            "enum": [
+              "list",
+              "select",
+              "takeover"
+            ],
+            "default": "list"
+          },
+          "targetId": {
+            "type": "string",
+            "description": "Target identifier such as local:primary, local:monitor-0, local:window:0x1042A, or a remote provider target id."
+          },
+          "takeoverActive": {
+            "type": "boolean",
+            "description": "For action=\"takeover\": true locks target under human control; false hands control back to the agent."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Optional short note recorded when toggling Human Takeover."
+          }
+        }
+      }
+    },
+    {
+      "name": "cua_observe",
+      "disclosure": "inline",
+      "concurrencySafe": true,
+      "accesses": [
+        {
+          "kind": "all"
+        }
+      ],
+      "description": "Capture a crisp PNG screenshot, cursor position, active window metadata, and optional bounded accessibility controls from the selected local or remote target. Supports full-resolution native zoom cropping before bicubic downscaling plus optional 0..1000 grid or Set-of-Mark ([1], [2]) overlays.",
+      "parameters": {
+        "type": "object",
+        "required": [],
+        "additionalProperties": false,
+        "properties": {
+          "targetId": {
+            "type": "string",
+            "description": "Optional target identifier; defaults to the currently selected target (or local:primary)."
+          },
+          "maxWidth": {
+            "type": "integer",
+            "description": "Maximum output image width in pixels after optional zoom crop.",
+            "default": 1280,
+            "minimum": 240,
+            "maximum": 3840
+          },
+          "maxHeight": {
+            "type": "integer",
+            "description": "Maximum output image height in pixels after optional zoom crop.",
+            "default": 900,
+            "minimum": 240,
+            "maximum": 3840
+          },
+          "zoom": {
+            "type": "object",
+            "description": "High-resolution region cropped from the native full-resolution buffer before downscaling, expressed in coordinateMode.",
+            "required": [
+              "x",
+              "y",
+              "width",
+              "height"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "x": {
+                "type": "number"
+              },
+              "y": {
+                "type": "number"
+              },
+              "width": {
+                "type": "number"
+              },
+              "height": {
+                "type": "number"
+              }
+            }
+          },
+          "coordinateMode": {
+            "type": "string",
+            "description": "Coordinate space: normalized_1000 (0..1000, default), normalized_01 (0..1), target_pixels, or image_pixels.",
+            "enum": [
+              "normalized_1000",
+              "normalized_01",
+              "target_pixels",
+              "image_pixels"
+            ],
+            "default": "normalized_1000"
+          },
+          "overlay": {
+            "type": "string",
+            "description": "Visual overlay drawn on the returned PNG: none, grid (0..1000 ruler ticks every 100 units), or som ([1], [2] badges on interactive UIA controls).",
+            "enum": [
+              "none",
+              "grid",
+              "som"
+            ],
+            "default": "none"
+          },
+          "includeAccessibility": {
+            "type": "boolean",
+            "description": "Include bounded interactive accessibility controls (capped at <=120 items with 750ms timeout).",
+            "default": false
+          }
+        }
+      }
+    },
+    {
+      "name": "cua_act",
+      "disclosure": "inline",
+      "accesses": [
+        {
+          "kind": "all"
+        }
+      ],
+      "description": "Execute 1..16 deterministic mouse, keyboard, wait, or clipboard actions on the selected local or remote target. Enforces Human Takeover protection (manual lock or physical mouse displacement > takeoverThresholdPx aborts immediately with human_takeover_active) and captures a settled post-action screenshot by default.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "actions"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "targetId": {
+            "type": "string",
+            "description": "Optional target identifier; defaults to the currently selected target."
+          },
+          "coordinateMode": {
+            "type": "string",
+            "description": "Coordinate space: normalized_1000 (0..1000, default), normalized_01 (0..1), target_pixels, or image_pixels.",
+            "enum": [
+              "normalized_1000",
+              "normalized_01",
+              "target_pixels",
+              "image_pixels"
+            ],
+            "default": "normalized_1000"
+          },
+          "zoomRelative": {
+            "type": "boolean",
+            "description": "When true, map action coordinates inside the cropBounds of the most recent zoomed cua_observe on this target.",
+            "default": false
+          },
+          "actions": {
+            "type": "array",
+            "description": "Ordered batch of 1..16 deterministic actions.",
+            "minItems": 1,
+            "maxItems": 16,
+            "items": {
+              "type": "object",
+              "required": [
+                "kind"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "description": "Deterministic computer-use micro-action kind.",
+                  "enum": [
+                    "click",
+                    "move",
+                    "mouse_down",
+                    "mouse_up",
+                    "drag",
+                    "scroll",
+                    "type",
+                    "key",
+                    "hold_key",
+                    "wait",
+                    "clipboard_get",
+                    "clipboard_set"
+                  ]
+                },
+                "x": {
+                  "type": "number",
+                  "description": "Horizontal coordinate for click, move, mouse_down, mouse_up, or scroll."
+                },
+                "y": {
+                  "type": "number",
+                  "description": "Vertical coordinate for click, move, mouse_down, mouse_up, or scroll."
+                },
+                "startX": {
+                  "type": "number",
+                  "description": "Drag start horizontal coordinate."
+                },
+                "startY": {
+                  "type": "number",
+                  "description": "Drag start vertical coordinate."
+                },
+                "endX": {
+                  "type": "number",
+                  "description": "Drag end horizontal coordinate."
+                },
+                "endY": {
+                  "type": "number",
+                  "description": "Drag end vertical coordinate."
+                },
+                "button": {
+                  "type": "string",
+                  "description": "Mouse button (defaults to left).",
+                  "enum": [
+                    "left",
+                    "right",
+                    "middle"
+                  ]
+                },
+                "count": {
+                  "type": "integer",
+                  "description": "Click count: 1 (single), 2 (double), or 3 (triple).",
+                  "minimum": 1,
+                  "maximum": 3
+                },
+                "modifiers": {
+                  "type": "array",
+                  "description": "Optional modifier keys held during click (e.g. [\"ctrl\", \"shift\"]).",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "deltaX": {
+                  "type": "number",
+                  "description": "Horizontal scroll notches or pixels (positive scrolls right)."
+                },
+                "deltaY": {
+                  "type": "number",
+                  "description": "Vertical scroll notches (positive scrolls down, negative scrolls up)."
+                },
+                "text": {
+                  "type": "string",
+                  "description": "Text payload for type or clipboard_set."
+                },
+                "submit": {
+                  "type": "boolean",
+                  "description": "Press Enter after typing text."
+                },
+                "mode": {
+                  "type": "string",
+                  "description": "Text injection mode for type (auto uses Unicode events for short text and Win+V-excluded clipboard paste for multiline/CJK).",
+                  "enum": [
+                    "auto",
+                    "unicode",
+                    "clipboard"
+                  ]
+                },
+                "key": {
+                  "type": "string",
+                  "description": "Key or chord string such as \"Enter\", \"Ctrl+C\", \"Ctrl+Shift+Esc\", or key to hold for hold_key."
+                },
+                "keys": {
+                  "type": "array",
+                  "description": "Key sequence or chord tokens (e.g. [\"Ctrl\", \"Shift\", \"P\"]).",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "durationMs": {
+                  "type": "integer",
+                  "description": "Duration in milliseconds for wait, hold_key, or drag.",
+                  "minimum": 0,
+                  "maximum": 10000
+                },
+                "label": {
+                  "type": "string",
+                  "description": "Optional element description for external grounding refinement when groundingEndpoint is configured."
+                }
+              }
+            }
+          },
+          "observeAfter": {
+            "type": "boolean",
+            "description": "Capture and return a post-action screenshot after settleMs so one call completes act + verify.",
+            "default": true
+          },
+          "settleMs": {
+            "type": "integer",
+            "description": "Delay in milliseconds before post-action observation when observeAfter is true.",
+            "default": 180,
+            "minimum": 0,
+            "maximum": 5000
+          },
+          "overrideHumanTakeover": {
+            "type": "boolean",
+            "description": "Set true only when explicitly instructed by the user to resume control while Human Takeover is active.",
+            "default": false
+          }
+        }
+      }
+    },
+    {
+      "name": "cua_windows",
+      "disclosure": "deferred",
+      "accesses": [
+        {
+          "kind": "all"
+        }
+      ],
+      "description": "List visible top-level local desktop windows with bounds, process name, DPI, UIPI elevation, and HWND/windowId, or focus/restore a specific window (optionally pinning local:window:<hwnd> as a selectable target).",
+      "parameters": {
+        "type": "object",
+        "required": [],
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "Window operation: list visible windows, focus a window to foreground, or restore a minimized window.",
+            "enum": [
+              "list",
+              "focus",
+              "restore"
+            ],
+            "default": "list"
+          },
+          "hwnd": {
+            "type": "string",
+            "description": "Target window handle (e.g. \"0x1042A\" or decimal string) for focus/restore."
+          },
+          "windowId": {
+            "type": "string",
+            "description": "Alias for hwnd / cross-platform window identifier."
+          },
+          "query": {
+            "type": "string",
+            "description": "Case-insensitive substring filter on window title or process name."
+          },
+          "pinTarget": {
+            "type": "boolean",
+            "description": "When true during focus/restore, pin local:window:<hwnd> into cua_targets for window-scoped capture.",
+            "default": false
+          }
+        }
+      }
+    }
+  ],
+  "providerBus": {
+    "protocol": "kiki.cua.provider.v1",
+    "providerId": "kiki-uu-baseline",
+    "targetId": "uu:k1-baseline-desk",
+    "endpoint": "http://127.0.0.1:59619",
+    "leaseFile": "kiki-uu-baseline.json",
+    "leaseFileMetadata": {
+      "exists": true,
+      "modeOctal": "666",
+      "sizeBytes": 516,
+      "atomicStaleTmpFiles": 0,
+      "transientTmpFilesSeen": 0
+    },
+    "leaseSnapshot": {
+      "protocol": "kiki.cua.provider.v1",
+      "providerId": "kiki-uu-baseline",
+      "displayName": "K1 Baseline Remote Provider",
+      "pid": 91228,
+      "endpoint": "http://127.0.0.1:59619",
+      "authToken": "<redacted>",
+      "humanPanelToken": "<redacted>",
+      "startedAtMs": 1797757923288,
+      "updatedAtMs": 1797757924188,
+      "ttlMs": 1000,
+      "capabilities": [
+        "targets",
+        "observe",
+        "act",
+        "clipboard",
+        "takeover"
+      ]
+    },
+    "heartbeat": {
+      "configuredHeartbeatMs": 80,
+      "configuredTtlMs": 1000,
+      "observedUpdates": 3,
+      "firstUpdatedAtMs": 1797757923413,
+      "lastUpdatedAtMs": 1797757923746,
+      "deltaUpdatedAtMs": 333,
+      "parseFailures": 0
+    },
+    "discovery": {
+      "providers": [
+        {
+          "protocol": "kiki.cua.provider.v1",
+          "providerId": "kiki-uu-baseline",
+          "displayName": "K1 Baseline Remote Provider",
+          "pid": 91228,
+          "endpoint": "http://127.0.0.1:59619",
+          "authToken": "<redacted>",
+          "humanPanelToken": "<redacted>",
+          "startedAtMs": 1797757923288,
+          "updatedAtMs": 1797757924188,
+          "ttlMs": 1000,
+          "capabilities": [
+            "targets",
+            "observe",
+            "act",
+            "clipboard",
+            "takeover"
+          ]
+        }
+      ],
+      "rejected": []
+    }
+  },
+  "httpRoundTrips": {
+    "health": {
+      "request": {
+        "method": "GET",
+        "path": "/v1/health",
+        "headers": {
+          "Accept": "application/json",
+          "Authorization": "Bearer <redacted>"
+        }
+      },
+      "response": {
+        "httpStatus": 200,
+        "contentType": "application/json; charset=utf-8",
+        "body": {
+          "ok": true,
+          "providerId": "kiki-uu-baseline",
+          "pid": 91228,
+          "updatedAtMs": 1797757924270
+        }
+      }
+    },
+    "targets_unlocked": {
+      "request": {
+        "method": "GET",
+        "path": "/v1/targets",
+        "headers": {
+          "Accept": "application/json",
+          "Authorization": "Bearer <redacted>"
+        }
+      },
+      "response": {
+        "httpStatus": 200,
+        "contentType": "application/json; charset=utf-8",
+        "body": {
+          "ok": true,
+          "targets": [
+            {
+              "id": "uu:k1-baseline-desk",
+              "providerId": "kiki-uu-baseline",
+              "kind": "remote-desktop",
+              "label": "K1 Baseline Remote Surface",
+              "platform": "desktop",
+              "online": true,
+              "takeoverActive": false,
+              "controlledBy": "agent",
+              "dimensions": {
+                "width": 1280,
+                "height": 800,
+                "scaleFactor": 1
+              },
+              "capabilities": [
+                "screenshot",
+                "zoom",
+                "click",
+                "move",
+                "drag",
+                "scroll",
+                "type",
+                "key",
+                "clipboard",
+                "takeover"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "observe": {
+      "request": {
+        "method": "POST",
+        "path": "/v1/observe",
+        "headers": {
+          "Accept": "application/json",
+          "Authorization": "Bearer <redacted>",
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "targetId": "uu:k1-baseline-desk",
+          "maxWidth": 320,
+          "maxHeight": 200,
+          "coordinateMode": "normalized_1000"
+        }
+      },
+      "response": {
+        "httpStatus": 200,
+        "contentType": "application/json; charset=utf-8",
+        "body": {
+          "ok": true,
+          "targetId": "uu:k1-baseline-desk",
+          "capturedAtMs": 1797757924299,
+          "mimeType": "image/png",
+          "imageBase64": {
+            "redacted": true,
+            "originalKey": "imageBase64",
+            "encoding": "base64",
+            "bytes": 2250,
+            "sha256": "819e0b620281ed9b09e15067570b8da3a9693f367eee36555a11e178bdf7c67f"
+          },
+          "imageSize": {
+            "width": 320,
+            "height": 200
+          },
+          "logicalSize": {
+            "width": 1280,
+            "height": 800
+          },
+          "cropBounds": null,
+          "contentRect": {
+            "x": 0,
+            "y": 0,
+            "width": 1280,
+            "height": 800
+          },
+          "cursor": {
+            "x": 160,
+            "y": 100
+          },
+          "takeoverActive": false,
+          "controlledBy": "agent",
+          "accessibility": []
+        }
+      }
+    },
+    "act_unlocked": {
+      "request": {
+        "method": "POST",
+        "path": "/v1/act",
+        "headers": {
+          "Accept": "application/json",
+          "Authorization": "Bearer <redacted>",
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "targetId": "uu:k1-baseline-desk",
+          "coordinateMode": "normalized_1000",
+          "actions": [
+            {
+              "kind": "click",
+              "x": 500,
+              "y": 400
+            }
+          ],
+          "overrideHumanTakeover": false
+        }
+      },
+      "response": {
+        "httpStatus": 200,
+        "contentType": "application/json; charset=utf-8",
+        "body": {
+          "ok": true,
+          "targetId": "uu:k1-baseline-desk",
+          "executed": 1,
+          "results": [
+            {
+              "kind": "click",
+              "x": 500,
+              "y": 400
+            }
+          ],
+          "lastPoint": {
+            "x": 500,
+            "y": 400,
+            "normX": 500,
+            "normY": 400
+          },
+          "takeoverActive": false,
+          "controlledBy": "agent"
+        }
+      }
+    },
+    "takeover_lock_by_panel": {
+      "request": {
+        "method": "POST",
+        "path": "/v1/takeover",
+        "headers": {
+          "Accept": "application/json",
+          "Authorization": "Bearer <redacted>",
+          "Content-Type": "application/json",
+          "X-Kiki-Human-Panel-Token": "<valid-human-panel-token:redacted>"
+        },
+        "body": {
+          "targetId": "uu:k1-baseline-desk",
+          "active": true,
+          "holder": "human",
+          "reason": "K1 baseline panel lock"
+        }
+      },
+      "response": {
+        "httpStatus": 200,
+        "contentType": "application/json; charset=utf-8",
+        "body": {
+          "ok": true,
+          "targetId": "uu:k1-baseline-desk",
+          "takeoverActive": true,
+          "controlledBy": "human"
+        }
+      }
+    }
+  },
+  "lockAndAuthority": {
+    "lock_established_via": "POST /v1/takeover with a valid X-Kiki-Human-Panel-Token (human panel gesture)",
+    "direct_provider_bus_act_409": {
+      "requestBody": {
+        "targetId": "uu:k1-baseline-desk",
+        "coordinateMode": "normalized_1000",
+        "actions": [
+          {
+            "kind": "click",
+            "x": 500,
+            "y": 400
+          }
+        ],
+        "overrideHumanTakeover": false
+      },
+      "result": {
+        "ok": false,
+        "code": "human_takeover_active",
+        "targetId": "uu:k1-baseline-desk",
+        "takeoverActive": true,
+        "controlledBy": "human",
+        "message": "Remote target is locked under Human Takeover; a verified panel gesture is required.",
+        "httpStatus": 409
+      },
+      "remoteActAttemptsBefore": 1,
+      "remoteActAttemptsAfter": 2
+    },
+    "agent_tool_cua_act_cannot_override": {
+      "request": {
+        "tool": "cua_act",
+        "args": {
+          "targetId": "uu:k1-baseline-desk",
+          "actions": [
+            {
+              "kind": "click",
+              "x": 500,
+              "y": 400
+            }
+          ],
+          "observeAfter": false,
+          "overrideHumanTakeover": true
+        }
+      },
+      "isError": true,
+      "result": {
+        "ok": false,
+        "code": "human_takeover_active",
+        "targetId": "uu:k1-baseline-desk",
+        "takeoverActive": true,
+        "controlledBy": "human",
+        "reason": "Human Takeover is active on this target.",
+        "executed": 0,
+        "message": "Action blocked: target \"uu:k1-baseline-desk\" is locked under Human Takeover. Wait for the user to release takeover in the Preview Panel."
+      },
+      "remoteActAttemptsBefore": 2,
+      "remoteActAttemptsAfter": 2
+    },
+    "agent_tool_takeover_release_denied": {
+      "request": {
+        "tool": "cua_targets",
+        "args": {
+          "action": "takeover",
+          "targetId": "uu:k1-baseline-desk",
+          "takeoverActive": false
+        }
+      },
+      "isError": true,
+      "result": {
+        "ok": false,
+        "code": "human_takeover_active",
+        "targetId": "uu:k1-baseline-desk",
+        "takeoverActive": true,
+        "controlledBy": "human",
+        "reason": "Human Takeover is active on this target.",
+        "message": "Cannot release Human Takeover on \"uu:k1-baseline-desk\" from an agent tool while held by the user. Ask the user to hand back control from the Preview Panel."
+      },
+      "remoteTakeoverCallsBefore": 1,
+      "remoteTakeoverCallsAfter": 1
+    },
+    "forged_internal_panel_identity_denied": {
+      "request": {
+        "call": "service.handlePanelRequest('takeover', { targetId, active: false }, {}, {})",
+        "fromHumanPanel": false
+      },
+      "result": {
+        "ok": false,
+        "code": "human_takeover_active",
+        "targetId": "uu:k1-baseline-desk",
+        "takeoverActive": true,
+        "controlledBy": "human",
+        "reason": "Human Takeover is active on this target.",
+        "message": "Cannot release Human Takeover on \"uu:k1-baseline-desk\" from an agent tool while held by the user. Ask the user to hand back control from the Preview Panel."
+      },
+      "remoteTakeoverCallsBefore": 1,
+      "remoteTakeoverCallsAfter": 1
+    },
+    "forged_http_panel_header_act_409": {
+      "roundTrip": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/act",
+          "headers": {
+            "Accept": "application/json",
+            "Authorization": "Bearer <redacted>",
+            "Content-Type": "application/json",
+            "X-Kiki-Human-Panel-Token": "<forged-invalid-token>"
+          },
+          "body": {
+            "targetId": "uu:k1-baseline-desk",
+            "coordinateMode": "normalized_1000",
+            "actions": [
+              {
+                "kind": "click",
+                "x": 500,
+                "y": 400
+              }
+            ],
+            "overrideHumanTakeover": true
+          }
+        },
+        "response": {
+          "httpStatus": 409,
+          "contentType": "application/json; charset=utf-8",
+          "body": {
+            "ok": false,
+            "code": "human_takeover_active",
+            "targetId": "uu:k1-baseline-desk",
+            "takeoverActive": true,
+            "controlledBy": "human",
+            "message": "Remote target is locked under Human Takeover; a verified panel gesture is required."
+          }
+        }
+      },
+      "remoteActAttemptsBefore": 2,
+      "remoteActAttemptsAfter": 3,
+      "remainedLocked": true
+    },
+    "forged_http_panel_header_takeover_release_denied": {
+      "roundTrip": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/takeover",
+          "headers": {
+            "Accept": "application/json",
+            "Authorization": "Bearer <redacted>",
+            "Content-Type": "application/json",
+            "X-Kiki-Human-Panel-Token": "<forged-invalid-token>"
+          },
+          "body": {
+            "targetId": "uu:k1-baseline-desk",
+            "active": false,
+            "holder": "agent"
+          }
+        },
+        "response": {
+          "httpStatus": 200,
+          "contentType": "application/json; charset=utf-8",
+          "body": {
+            "ok": false,
+            "code": "human_takeover_active",
+            "targetId": "uu:k1-baseline-desk",
+            "takeoverActive": true,
+            "controlledBy": "human",
+            "message": "Only a verified human panel request can release Human Takeover."
+          }
+        }
+      },
+      "remoteTakeoverCallsBefore": 1,
+      "remoteTakeoverCallsAfter": 2,
+      "releaseCallsBefore": 0,
+      "releaseCallsAfter": 0
+    },
+    "trusted_panel_release": {
+      "request": {
+        "call": "service.handlePanelRequest('takeover', { targetId, active: false }, {}, { fromHumanPanel: true })",
+        "fromHumanPanel": true,
+        "note": "entry.mjs handlePanelRequest hardcodes { fromHumanPanel: true } for the trusted host panel route."
+      },
+      "result": {
+        "ok": true,
+        "targetId": "uu:k1-baseline-desk",
+        "takeoverActive": false,
+        "controlledBy": "agent",
+        "reason": null
+      },
+      "remoteTakeoverCallsBefore": 2,
+      "remoteTakeoverCallsAfter": 3,
+      "releaseCallsBefore": 0,
+      "releaseCallsAfter": 1,
+      "remoteTakeoverHistory": [
+        {
+          "active": true,
+          "holder": "human",
+          "reason": "K1 baseline panel lock",
+          "fromHumanPanel": true
+        },
+        {
+          "active": false,
+          "holder": "agent",
+          "reason": null,
+          "fromHumanPanel": false
+        },
+        {
+          "active": false,
+          "holder": "agent",
+          "reason": null,
+          "fromHumanPanel": true
+        }
+      ],
+      "postReleaseReadbackTargets": {
+        "httpStatus": 200,
+        "contentType": "application/json; charset=utf-8",
+        "body": {
+          "ok": true,
+          "targets": [
+            {
+              "id": "uu:k1-baseline-desk",
+              "providerId": "kiki-uu-baseline",
+              "kind": "remote-desktop",
+              "label": "K1 Baseline Remote Surface",
+              "platform": "desktop",
+              "online": true,
+              "takeoverActive": false,
+              "controlledBy": "agent",
+              "dimensions": {
+                "width": 1280,
+                "height": 800,
+                "scaleFactor": 1
+              },
+              "capabilities": [
+                "screenshot",
+                "zoom",
+                "click",
+                "move",
+                "drag",
+                "scroll",
+                "type",
+                "key",
+                "clipboard",
+                "takeover"
+              ]
+            }
+          ]
+        }
+      }
+    }
+  },
+  "remoteStats": {
+    "listTargetsCalls": 7,
+    "observeCalls": 1,
+    "actAttempts": 3,
+    "actExecuted": 1,
+    "actBlockedHumanTakeover": 2,
+    "takeoverCalls": 3,
+    "takeoverReleaseCalls": 1,
+    "takeoverHistory": [
+      {
+        "active": true,
+        "holder": "human",
+        "reason": "K1 baseline panel lock",
+        "fromHumanPanel": true
+      },
+      {
+        "active": false,
+        "holder": "agent",
+        "reason": null,
+        "fromHumanPanel": false
+      },
+      {
+        "active": false,
+        "holder": "agent",
+        "reason": null,
+        "fromHumanPanel": true
+      }
+    ]
+  },
+  "redaction": {
+    "authToken": "<redacted>",
+    "humanPanelToken": "<redacted>",
+    "imageBase64": "replaced with byte count and SHA-256",
+    "localPaths": "normalized to placeholders"
+  }
+}

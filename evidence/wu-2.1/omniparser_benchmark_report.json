@@ -1,0 +1,347 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-20T14:02:53.413419+00:00",
+  "corpus": {
+    "dir": "<TEMP>\\rustcua-benchmark-corpus-j4u4sq89",
+    "name": "synthetic-4k-small-icons",
+    "kind": "synthetic_smoke",
+    "sample_count": 2,
+    "target_count": 16,
+    "probe_count": 6,
+    "canvas_sizes": [
+      [
+        3840,
+        2160
+      ],
+      [
+        3840,
+        2160
+      ]
+    ]
+  },
+  "metric_definitions": {
+    "hit_rate": "matched ground-truth targets / total ground-truth targets; a predicted icon matches when its box center lies inside the target bounds or IoU >= 0.5",
+    "misclick_rate": "predicted icon regions matching no ground-truth target / total predicted icon regions (0.0 when nothing was predicted)",
+    "latency_ms": "wall-clock time; for worker routes it includes cua-perception/1 frame round-trip; for zoom baseline it is crop + inverse map per probe plus pure inverse-map loop mean",
+    "peak_memory_mb": "OS-reported peak working set / RSS: child process for worker routes, benchmark process for the in-process zoom baseline",
+    "zoom_coordinate_error_px": "Euclidean distance between inverse-mapped original pixel and expected original pixel (0 px expected)"
+  },
+  "routes": [
+    {
+      "status": "Measured",
+      "name": "Native HD zoom baseline (no external model)",
+      "engine": "rustcua_native_zoom_crop_and_inverse_map",
+      "license": "none (RustCUA native, no model weights)",
+      "passed": true,
+      "gap_reasons": [],
+      "metrics": {
+        "probes": 6,
+        "hits": 6,
+        "hit_rate": 1.0,
+        "misclick_rate": 0.0,
+        "coordinate_error_px_max": 0.0,
+        "coordinate_error_px_mean": 0.0,
+        "zero_px_error_probes": 6,
+        "native_pixel_color_match_rate": 1.0,
+        "native_pixel_checks": 4,
+        "latency_ms": {
+          "probe_crop_and_map_mean": 0.5136,
+          "inverse_map_mean": 0.0007924583333333334,
+          "total_phase_ms": 94.2329
+        },
+        "peak_memory_mb": 132.64453125,
+        "memory_measurement": "benchmark process peak working set (GetProcessMemoryInfo / ru_maxrss); includes harness and image loading",
+        "per_probe": [
+          {
+            "id": "4k-toolbar-a-probe-1-native",
+            "mode": "native",
+            "mapped_original_pixel": {
+              "x": 108,
+              "y": 36
+            },
+            "expected_original_pixel": {
+              "x": 108,
+              "y": 36
+            },
+            "error_px": 0.0,
+            "target_hit": true,
+            "native_pixel_color_match": true,
+            "latency_ms": 0.0674
+          },
+          {
+            "id": "4k-toolbar-a-probe-2-native",
+            "mode": "native",
+            "mapped_original_pixel": {
+              "x": 348,
+              "y": 36
+            },
+            "expected_original_pixel": {
+              "x": 348,
+              "y": 36
+            },
+            "error_px": 0.0,
+            "target_hit": true,
+            "native_pixel_color_match": true,
+            "latency_ms": 0.0579
+          },
+          {
+            "id": "4k-toolbar-a-probe-3-upscaled_2x",
+            "mode": "upscaled_2x",
+            "mapped_original_pixel": {
+              "x": 2251,
+              "y": 431
+            },
+            "expected_original_pixel": {
+              "x": 2251,
+              "y": 431
+            },
+            "error_px": 0.0,
+            "target_hit": true,
+            "native_pixel_color_match": null,
+            "latency_ms": 2.0292
+          },
+          {
+            "id": "4k-sidebar-b-probe-1-native",
+            "mode": "native",
+            "mapped_original_pixel": {
+              "x": 80,
+              "y": 166
+            },
+            "expected_original_pixel": {
+              "x": 80,
+              "y": 166
+            },
+            "error_px": 0.0,
+            "target_hit": true,
+            "native_pixel_color_match": true,
+            "latency_ms": 0.0696
+          },
+          {
+            "id": "4k-sidebar-b-probe-2-native",
+            "mode": "native",
+            "mapped_original_pixel": {
+              "x": 80,
+              "y": 398
+            },
+            "expected_original_pixel": {
+              "x": 80,
+              "y": 398
+            },
+            "error_px": 0.0,
+            "target_hit": true,
+            "native_pixel_color_match": true,
+            "latency_ms": 0.0573
+          },
+          {
+            "id": "4k-sidebar-b-probe-3-upscaled_2x",
+            "mode": "upscaled_2x",
+            "mapped_original_pixel": {
+              "x": 3290,
+              "y": 1550
+            },
+            "expected_original_pixel": {
+              "x": 3290,
+              "y": 1550
+            },
+            "error_px": 0.0,
+            "target_hit": true,
+            "native_pixel_color_match": null,
+            "latency_ms": 0.8002
+          }
+        ]
+      },
+      "route_id": "native_hd_zoom_baseline"
+    },
+    {
+      "route_id": "icon_detect_v2_onnx_agpl",
+      "name": "icon_detect v2 (ONNX / AGPL-3.0-only via workers/cua-perception)",
+      "engine": "onnxruntime_cpu",
+      "license": "AGPL-3.0-only",
+      "status": "Gap",
+      "metrics": null,
+      "gap_reasons": [
+        "no --cua-perception-bin supplied; build workers/cua-perception for this host target and pass the compiled binary path",
+        "no --v2-manifest supplied; assemble model-manifest.json from workers/cua-perception/models/model-manifest.template.json after fetching the pack",
+        "no --ort-lib supplied; fetch the ONNX Runtime 1.26.0 library for this host target (pack omniparser-v2-onnx-agpl pins it) and pass its path"
+      ],
+      "missing_requirements": [
+        "no --cua-perception-bin supplied; build workers/cua-perception for this host target and pass the compiled binary path",
+        "no --v2-manifest supplied; assemble model-manifest.json from workers/cua-perception/models/model-manifest.template.json after fetching the pack",
+        "no --ort-lib supplied; fetch the ONNX Runtime 1.26.0 library for this host target (pack omniparser-v2-onnx-agpl pins it) and pass its path"
+      ],
+      "fetch_command": "python model-packs/fetch_model_packs.py --pack omniparser-v2-onnx-agpl --dest model-packs/downloads",
+      "measure_command": "python workers/omniparser-v3/benchmark_compare.py --corpus-dir <corpus-dir> --cua-perception-bin <workers/cua-perception/cua-perception[.exe]> --v2-manifest <model-manifest.json> --ort-lib <onnxruntime library> --v3-weights-dir model-packs/downloads --output .tmp/benchmark_compare.json"
+    },
+    {
+      "route_id": "icon_detect_v3_torchscript_mit",
+      "name": "icon_detect_v3 YOLOv9-E TorchScript (MIT via workers/omniparser-v3)",
+      "engine": "pytorch_torchscript",
+      "license": "MIT",
+      "status": "Gap",
+      "metrics": null,
+      "gap_reasons": [
+        "detector weights missing: C:\\Programs\\AI\\RustCUA\\worktrees\\wu-2.1\\model-packs\\downloads\\icon_detect_v3-model.pt (expected sha256 11c6cbb77f22569fab22d86c76407a83ec81ab89dbfe28279854822d6e3fb00c, size 281182680)",
+        "python module 'torchvision' is not importable (ModuleNotFoundError: No module named 'torchvision'); required for torchvision.ops.nms; install with: python -m pip install torchvision"
+      ],
+      "missing_requirements": [
+        "detector weights missing: C:\\Programs\\AI\\RustCUA\\worktrees\\wu-2.1\\model-packs\\downloads\\icon_detect_v3-model.pt (expected sha256 11c6cbb77f22569fab22d86c76407a83ec81ab89dbfe28279854822d6e3fb00c, size 281182680)",
+        "python module 'torchvision' is not importable (ModuleNotFoundError: No module named 'torchvision'); required for torchvision.ops.nms; install with: python -m pip install torchvision"
+      ],
+      "fetch_command": "python model-packs/fetch_model_packs.py --pack omniparser-v3-torchscript-mit --dest C:\\Programs\\AI\\RustCUA\\worktrees\\wu-2.1\\model-packs\\downloads",
+      "measure_command": "python workers/omniparser-v3/benchmark_compare.py --corpus-dir <corpus-dir> --v3-weights-dir C:\\Programs\\AI\\RustCUA\\worktrees\\wu-2.1\\model-packs\\downloads --manifest C:\\Programs\\AI\\RustCUA\\worktrees\\wu-2.1\\workers\\omniparser-v3\\manifest.json --output .tmp/benchmark_compare.json",
+      "worker_health": {
+        "ready": false,
+        "protocol": "cua-perception/1",
+        "runtime": "pytorch_torchscript",
+        "identity": {
+          "backend": "pytorch_torchscript",
+          "extension": {
+            "id": "omniparser-v3",
+            "version": "0.1.0"
+          },
+          "model": {
+            "name": "omniparser-icon-detect-v3",
+            "version": "2026-09-23",
+            "source_url": "https://huggingface.co/microsoft/OmniParser-v2.0",
+            "source_revision": "f55d0750e5b94db2125ef0b45b0fa4a85ddc59b4",
+            "weights_filename": "icon_detect_v3-model.pt",
+            "weights_sha256": "11c6cbb77f22569fab22d86c76407a83ec81ab89dbfe28279854822d6e3fb00c",
+            "manifest_sha256": "81749d1926512e190cb8b169d8851e8452faa4050ddcf256d3b15c065db9ca33"
+          }
+        },
+        "capabilities": [
+          "health",
+          "self_test",
+          "parse",
+          "icon_detection"
+        ],
+        "weights": {
+          "filename": "icon_detect_v3-model.pt",
+          "path": "C:\\Programs\\AI\\RustCUA\\worktrees\\wu-2.1\\model-packs\\downloads\\icon_detect_v3-model.pt",
+          "weights_dir": "C:\\Programs\\AI\\RustCUA\\worktrees\\wu-2.1\\model-packs\\downloads",
+          "expected_sha256": "11c6cbb77f22569fab22d86c76407a83ec81ab89dbfe28279854822d6e3fb00c",
+          "expected_size": 281182680,
+          "exists": false,
+          "sha256_ok": false,
+          "status": "missing",
+          "actual_sha256": null,
+          "actual_size": null,
+          "verification_error": "missing"
+        },
+        "runtime_modules": {
+          "torch": {
+            "available": true,
+            "version": "2.15.0+cpu"
+          },
+          "torchvision": {
+            "available": false,
+            "error": "ModuleNotFoundError: No module named 'torchvision'"
+          },
+          "numpy": {
+            "available": true,
+            "version": "2.4.6"
+          },
+          "PIL.Image": {
+            "available": true,
+            "version": "12.3.0"
+          }
+        },
+        "caption": {
+          "enabled": false,
+          "ready": false,
+          "missing_requirements": [
+            "icon_caption artifact icon_caption-model.safetensors is missing at C:\\Programs\\AI\\RustCUA\\worktrees\\wu-2.1\\model-packs\\downloads\\icon_caption-model.safetensors",
+            "icon_caption artifact icon_caption-config.json is missing at C:\\Programs\\AI\\RustCUA\\worktrees\\wu-2.1\\model-packs\\downloads\\icon_caption-config.json",
+            "icon_caption artifact icon_caption-generation_config.json is missing at C:\\Programs\\AI\\RustCUA\\worktrees\\wu-2.1\\model-packs\\downloads\\icon_caption-generation_config.json",
+            "python module 'transformers' is not importable (ModuleNotFoundError: No module named 'transformers'); required for icon_caption; install with: python -m pip install transformers"
+          ],
+          "artifacts": [
+            {
+              "filename": "icon_caption-model.safetensors",
+              "path": "C:\\Programs\\AI\\RustCUA\\worktrees\\wu-2.1\\model-packs\\downloads\\icon_caption-model.safetensors",
+              "expected_sha256": "01b934b0fe2d07b181e2d07752f16ae27c9d0ea88ddffe13a9a003aa9680f233",
+              "exists": false,
+              "sha256_ok": false,
+              "status": "missing",
+              "required": true
+            },
+            {
+              "filename": "icon_caption-config.json",
+              "path": "C:\\Programs\\AI\\RustCUA\\worktrees\\wu-2.1\\model-packs\\downloads\\icon_caption-config.json",
+              "expected_sha256": "1c3c63bb16910b8fa7f3b74fb7ae4c8ffefbe7b008847e2e0b21be6aa807593b",
+              "exists": false,
+              "sha256_ok": false,
+              "status": "missing",
+              "required": true
+            },
+            {
+              "filename": "icon_caption-generation_config.json",
+              "path": "C:\\Programs\\AI\\RustCUA\\worktrees\\wu-2.1\\model-packs\\downloads\\icon_caption-generation_config.json",
+              "expected_sha256": "a2ef03e814a7ecbf6fcfe7479afd3e7385c6800202fcede1dc1bc01849375464",
+              "exists": false,
+              "sha256_ok": false,
+              "status": "missing",
+              "required": true
+            },
+            {
+              "filename": "icon_caption-LICENSE",
+              "path": "C:\\Programs\\AI\\RustCUA\\worktrees\\wu-2.1\\model-packs\\downloads\\icon_caption-LICENSE",
+              "expected_sha256": "d9a1b1e30d633d5732ea18e3cba9538d293ebc53e1a9e4e96ab739e0c5c4f1cb",
+              "exists": false,
+              "sha256_ok": false,
+              "status": "missing",
+              "required": false
+            }
+          ]
+        },
+        "license_metadata": {
+          "detector": "MIT",
+          "icon_caption": "MIT",
+          "torch_runtime": "BSD-3-Clause",
+          "torchvision_runtime": "BSD-3-Clause",
+          "transformers_runtime": "Apache-2.0",
+          "model_card_url": "https://huggingface.co/microsoft/OmniParser-v2.0",
+          "notice": "Per Microsoft model card (revision f55d0750e5b94db2125ef0b45b0fa4a85ddc59b4): icon_detect_v3 and icon_caption are MIT licensed. Unlike icon_detect (YOLOv8/Ultralytics, AGPL-3.0-only), no AGPL obligation applies to this pack.",
+          "limitations": [
+            "Chinese OCR is not part of this pack; only the English PP-OCRv5 recognizer is pinned in pack ppocrv5-en-onnx-apache2.",
+            "icon_detect_v3 is single-class (interactable region); detection confidence alone does not prove an element is clickable."
+          ]
+        },
+        "inference_spec": {
+          "imgsz": 1280,
+          "strides": [
+            8,
+            16,
+            32
+          ],
+          "conf_threshold": 0.05,
+          "iou_threshold": 0.45,
+          "letterbox_anchor": "top_left",
+          "letterbox_fill": [
+            114,
+            114,
+            114
+          ]
+        },
+        "missing_requirements": [
+          "detector weights missing: C:\\Programs\\AI\\RustCUA\\worktrees\\wu-2.1\\model-packs\\downloads\\icon_detect_v3-model.pt (expected sha256 11c6cbb77f22569fab22d86c76407a83ec81ab89dbfe28279854822d6e3fb00c, size 281182680)",
+          "python module 'torchvision' is not importable (ModuleNotFoundError: No module named 'torchvision'); required for torchvision.ops.nms; install with: python -m pip install torchvision"
+        ],
+        "remediation_commands": [
+          "python model-packs/fetch_model_packs.py --pack omniparser-v3-torchscript-mit --dest C:\\Programs\\AI\\RustCUA\\worktrees\\wu-2.1\\model-packs\\downloads",
+          "python -m pip install torchvision"
+        ],
+        "known_gaps": [
+          "Chinese OCR is not part of this pack; only the English PP-OCRv5 recognizer is pinned in pack ppocrv5-en-onnx-apache2.",
+          "icon_detect_v3 is single-class (interactable region); detection confidence alone does not prove an element is clickable.",
+          "icon_caption is disabled (pass --enable-caption to enable the optional MIT pack)"
+        ]
+      }
+    }
+  ],
+  "all_routes_measured": false,
+  "gaps": [
+    "icon_detect_v2_onnx_agpl",
+    "icon_detect_v3_torchscript_mit"
+  ]
+}

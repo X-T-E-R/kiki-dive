@@ -1,5 +1,5 @@
-# Kiki Dive configuration schema v1 (stored by default at ~/.kikidive/deskdive.toml).
-# Run with: kikidive run --config deskdive.example.toml
+# DeskDive configuration schema v1.
+# Run with: deskdive run --config deskdive.example.toml
 # Keep credentials in your environment or ~/.kikidive/env.
 # The selected brain receives commands and screen captures.
 version = 1

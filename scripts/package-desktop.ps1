@@ -79,7 +79,7 @@ foreach ($place in $stage, (Join-Path $stage 'bin')) {
 }
 if ($openmp) { Copy-Item (Join-Path $openmp.FullName '*.dll') (Join-Path $stage 'bin') }
 
-foreach ($notice in 'LICENSE', 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE', 'THIRD_PARTY_LICENSES') {
+foreach ($notice in 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE', 'THIRD_PARTY_LICENSES') {
     Copy-Item -Recurse (Join-Path $repo $notice) $stage
 }
 $zip = "$stage.zip"

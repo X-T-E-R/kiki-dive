@@ -270,7 +270,7 @@ fn main() {
     let out_dir = std::env::args()
         .nth(1)
         .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("kiki-dive-hud-preview"));
+        .unwrap_or_else(|| PathBuf::from("C:/Programs/AI/RustCUA/evidence/stage3-ui"));
     std::fs::create_dir_all(&out_dir).expect("create evidence dir");
 
     let (w, h) = (1280u32, 720u32);

@@ -2,7 +2,7 @@
 //! `computer-use-2025-11-24`).
 //!
 //! Donor reference:
-//! `upstream anthropics/claude-quickstarts (computer-use-demo/computer_use_demo/tools/computer.py:100-111,312-509)`.
+//! `donors/claude-quickstarts/computer-use-demo/computer_use_demo/tools/computer.py:100-111,312-509`.
 //! Coordinates and `zoom` regions are screenshot-frame pixels mapped through
 //! [`CoordMapper::frame_pixel_to_source_norm`]; a `zoom` action becomes an
 //! [`DecodedIntent::Observe`] carrying the physical source ROI so callers derive

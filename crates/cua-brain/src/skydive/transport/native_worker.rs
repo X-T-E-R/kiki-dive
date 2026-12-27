@@ -7,7 +7,7 @@
 //! - stdin packet `[0x00, b'F', b'F', b'K']` repeat the last frame
 //! - stdin packet `[0x00, b'F', b'F', b'A']` + BE u32 sample count + LE i16 PCM
 //! - any other stdin packet is UTF-8 JSON control (`config`, `answer`, `dc_send`,
-//!   `keyframe`, `stats_request`, `close`).
+//!   `dc_flush`, `keyframe`, `stats_request`, `close`).
 //!
 //! [`NativePeerSession`] exposes the same [`SkydiveRtcTransport`] contract
 //! in-process without spawning a child, so both paths share identical
@@ -1115,6 +1115,32 @@ impl NativeRtcSession {
         *lock_or_poison(&self.stats)
     }
 
+    /// Waits up to `max_wait` for data channel `buffered_amount` to reach zero.
+    /// Returns immediately (`0ms` sleep) when already drained or not open.
+    pub async fn flush_data_channel(&self, max_wait: Duration) {
+        if max_wait.is_zero()
+            || self.closed.load(Ordering::SeqCst)
+            || self.dc.ready_state() != RTCDataChannelState::Open
+            || self.dc.buffered_amount().await == 0
+        {
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + max_wait;
+        loop {
+            if self.closed.load(Ordering::SeqCst)
+                || self.dc.ready_state() != RTCDataChannelState::Open
+                || self.dc.buffered_amount().await == 0
+            {
+                break;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            tokio::time::sleep((deadline - now).min(Duration::from_millis(2))).await;
+        }
+    }
+
     /// Closes the peer connection once.
     pub async fn close(&self) -> Result<(), TransportError> {
         if self.closed.swap(true, Ordering::SeqCst) {
@@ -1229,6 +1255,15 @@ impl SkydiveRtcTransport for NativePeerSession {
 
     fn stats(&self) -> TransportFuture<'_, TransportStats> {
         Box::pin(async { Ok(self.inner.stats()) })
+    }
+
+    fn flush_before_close(&self, max_wait: Duration) -> TransportFuture<'_, ()> {
+        Box::pin(async move {
+            self.inner
+                .flush_data_channel(max_wait.min(Duration::from_millis(250)))
+                .await;
+            Ok(())
+        })
     }
 
     fn close(&self) -> TransportFuture<'_, ()> {
@@ -1688,6 +1723,28 @@ impl SkydiveRtcTransport for NativeWorkerTransport {
         })
     }
 
+    fn flush_before_close(&self, max_wait: Duration) -> TransportFuture<'_, ()> {
+        Box::pin(async move {
+            let max_wait = max_wait.min(Duration::from_millis(250));
+            if max_wait.is_zero() || self.closed.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            let max_wait_ms = u64::try_from(max_wait.as_millis()).unwrap_or(250).min(250);
+            // `send_event` already awaited the worker's `dc_send` ControlAck (which
+            // follows `dc.send_text` completion). `dc_flush` is a lightweight
+            // ordered round-trip that also drains any prior stdin packets and
+            // confirms worker-side SCTP `buffered_amount == 0`. Bounded locally by
+            // `max_wait` so an older external worker binary without `dc_flush`
+            // support can never stall teardown.
+            let _ = tokio::time::timeout(
+                max_wait,
+                self.control_with_ack("dc_flush", json!({ "max_wait_ms": max_wait_ms })),
+            )
+            .await;
+            Ok(())
+        })
+    }
+
     fn close(&self) -> TransportFuture<'_, ()> {
         Box::pin(async move {
             if self.closed.swap(true, Ordering::SeqCst) {
@@ -1862,6 +1919,23 @@ async fn run_worker_async() -> Result<(), String> {
                             Err(err) => (false, Some(format!("dc_send failed: {err}"))),
                         };
                         let _ = tx.send(WorkerEvent::ControlAck { req_id, ok, error });
+                    }
+                    Some("dc_flush") => {
+                        let Some(req_id) = message.get("req_id").and_then(Value::as_u64) else {
+                            let _ = tx.send(WorkerEvent::Log("dc_flush missing req_id".into()));
+                            continue;
+                        };
+                        let max_wait_ms = message
+                            .get("max_wait_ms")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0)
+                            .min(250);
+                        session.flush_data_channel(Duration::from_millis(max_wait_ms)).await;
+                        let _ = tx.send(WorkerEvent::ControlAck {
+                            req_id,
+                            ok: true,
+                            error: None,
+                        });
                     }
                     Some("keyframe") => session.request_keyframe(),
                     Some("stats_request") => {

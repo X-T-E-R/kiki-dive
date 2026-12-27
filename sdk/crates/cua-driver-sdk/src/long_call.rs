@@ -1,7 +1,7 @@
 // Bounded long-call polling and targeted cancellation primitives for the
 // RustCUA IPC-only SDK. This module deliberately does not encode `ego.v1` IPC
 // frames: callers supply the read-only result query and targeted cancel
-// callbacks once the wire contract is frozen.
+// callbacks once WU-0.1 freezes the wire contract.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

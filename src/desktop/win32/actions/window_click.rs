@@ -1,4 +1,4 @@
-// Ported from upstream vercel-labs/agent-desktop (crates/windows/src/actions/window_click.rs:33-78)
+// Ported from donors/agent-desktop/crates/windows/src/actions/window_click.rs:33-78
 //!
 //! A click at a physical screen point delivered through UI Automation only
 //! when the element offers a semantic activation pattern; no synthetic input,

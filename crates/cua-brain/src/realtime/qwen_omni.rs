@@ -1,8 +1,8 @@
 //! Qwen Omni Realtime framing: DashScope workspace routing, semantic VAD and
 //! audio-before-image ordering.
 //!
-//! Ported from `upstream lymvista/DeskDive (src/models/brain/qwen_omni_realtime.rs)` and
-//! `upstream lymvista/DeskDive (src/models/wire/realtime.rs)`.
+//! Ported from `donors/DeskDive/src/models/brain/qwen_omni_realtime.rs` and
+//! `donors/DeskDive/src/models/wire/realtime.rs`.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};

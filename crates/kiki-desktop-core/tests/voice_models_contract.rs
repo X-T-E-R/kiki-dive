@@ -1,5 +1,5 @@
 #![cfg(feature = "voice-hub")]
-//! Voice model catalog contract tests: offline catalog reconciliation, resumable
+//! Wave 3-A1 contract tests: offline catalog reconciliation, resumable
 //! transfers, archive safety, end-to-end manager flows, local import, package
 //! locking, deletion and cleanup.
 

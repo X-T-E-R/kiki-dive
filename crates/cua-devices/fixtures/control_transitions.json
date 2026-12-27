@@ -1,0 +1,43 @@
+{
+  "emergency_stop_latched": {
+    "control": null,
+    "domains": [
+      {
+        "kind": "local"
+      }
+    ],
+    "emergency_epoch": 3,
+    "emergency_latched": true,
+    "released_adapters": [
+      "local-desktop"
+    ],
+    "revoked_epoch": 3,
+    "target_key": null
+  },
+  "takeover_manual_lock": {
+    "control": {
+      "cause": "manual_panel_lock",
+      "epoch": 2,
+      "holder": "human",
+      "kind": "manual_lock",
+      "owner_id": "dive-preview",
+      "policy": {
+        "auto_yield": false,
+        "deadband_px": 48,
+        "last_actor_wins": false
+      }
+    },
+    "domains": [
+      {
+        "kind": "local"
+      }
+    ],
+    "emergency_epoch": 2,
+    "emergency_latched": false,
+    "released_adapters": [
+      "local-desktop"
+    ],
+    "revoked_epoch": 2,
+    "target_key": "local:primary"
+  }
+}

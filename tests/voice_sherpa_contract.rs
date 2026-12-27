@@ -1,4 +1,4 @@
-//! Contract tests for the Sherpa-ONNX ASR/TTS adapters.
+//! Wave 3-A2 contract tests for the Sherpa-ONNX ASR/TTS adapters.
 //!
 //! These tests are intentionally silent and never touch physical audio devices or real
 //! model weights: they lock the pure config mapping, the utterance state machine, the

@@ -1,9 +1,9 @@
-// Ported from upstream DeskDive src/daemon/ipc.rs:29-30,111-166 (wire envelope, error response)
-// Ported from upstream DeskDive src/control/mod.rs:90-136,356-389 (outcomes, reset, envelope, status)
-// Ported from upstream DeskDive src/host/mod.rs:21-78 (review, plan, receipt, assessment)
-// Ported from upstream DeskDive src/daemon/lifecycle.rs:10-16 (InstanceMetadata)
-// Ported from upstream DeskDive src/models/mod.rs:343-349 (Verdict)
-// Core* request/action/response are the model-free RustCUA wire surface.
+// Ported from donors/DeskDive/src/daemon/ipc.rs:29-30,111-166 (wire envelope, error response)
+// Ported from donors/DeskDive/src/control/mod.rs:90-136,356-389 (outcomes, reset, envelope, status)
+// Ported from donors/DeskDive/src/host/mod.rs:21-78 (review, plan, receipt, assessment)
+// Ported from donors/DeskDive/src/daemon/lifecycle.rs:10-16 (InstanceMetadata)
+// Ported from donors/DeskDive/src/models/mod.rs:343-349 (Verdict)
+// Core* request/action/response are the model-free RustCUA WU-0.1 wire surface.
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -241,11 +241,11 @@ pub struct InstanceMetadata {
     pub protocol_version: u32,
 }
 
-/// Optional sanitized model-route identity advertised by the full desktop resident
+/// Optional sanitized model-route identity advertised by a Form B resident
 /// service in [`CoreIpcResponse::Status`] so attaching clients can detect
 /// provider, model, endpoint, or `local_only` conflicts before submitting work.
 ///
-/// The model-free bridge build (`--no-default-features`) always omits this field (`None`).
+/// Form A (`--no-default-features`) always omits this field (`None`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResidentRouteInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -312,7 +312,7 @@ pub enum CoreAction {
     },
 }
 
-/// Full-build native direct-action capability set advertised by the resident daemon.
+/// Form B native direct-action capability set advertised by the resident daemon (63a §1.4).
 #[cfg(feature = "delivery")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopDirectCapabilities {
@@ -355,7 +355,7 @@ impl DesktopDirectCapabilities {
     }
 }
 
-/// Model-image cursor composition strategy for desktop captures.
+/// Model-image cursor composition strategy for desktop captures (63a §3.2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CursorCompositionMode {
@@ -379,7 +379,7 @@ pub enum WindowStateAction {
     Close,
 }
 
-/// Settle verdict returned by adaptive clean-frame polling.
+/// Settle verdict returned by adaptive clean-frame polling (63a §3.3).
 #[cfg(feature = "delivery")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -392,7 +392,7 @@ pub enum SettleOutcome {
     NotApplicable,
 }
 
-/// Canonical window summary returned by full-build direct window operations.
+/// Canonical window summary returned by Form B direct window operations (63a §1.5).
 #[cfg(feature = "delivery")]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectWindowInfo {
@@ -409,7 +409,7 @@ pub struct DirectWindowInfo {
     pub bounds: Rect,
 }
 
-/// Structured evidence item attached to a direct-action outcome.
+/// Structured evidence item attached to a direct-action outcome (63a §1.5).
 #[cfg(feature = "delivery")]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectEvidenceItem {
@@ -417,7 +417,7 @@ pub struct DirectEvidenceItem {
     pub detail: String,
 }
 
-/// Structured failure detail for direct desktop operations.
+/// Structured failure detail for direct desktop operations (63a §1.5).
 #[cfg(feature = "delivery")]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectActionError {
@@ -431,7 +431,7 @@ pub struct DirectActionError {
     pub candidates: Vec<String>,
 }
 
-/// Full-build direct desktop semantic requests routed over the resident E1 daemon.
+/// Form B direct desktop semantic requests routed over the resident E1 daemon (63a §1.4).
 #[cfg(feature = "delivery")]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -476,7 +476,7 @@ pub enum DesktopDirect {
     Focus {
         element: String,
     },
-    /// Full-build observation view with optional raster->encode cursor composition on a copy.
+    /// Form B observation view with optional raster->encode cursor composition on a copy.
     ObserveView {
         request: ObserveViewRequest,
         #[serde(default)]
@@ -497,7 +497,7 @@ pub enum DesktopDirect {
     },
 }
 
-/// Execution receipt for full-build direct semantic actions.
+/// Execution receipt for Form B direct semantic actions (63a §1.5).
 #[cfg(feature = "delivery")]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopDirectOutcome {
@@ -617,10 +617,10 @@ pub enum CoreIpcRequest {
         command_id: Uuid,
         caller: ClientIdentity,
     },
-    /// Full-build capability query for direct desktop semantic actions.
+    /// Form B capability query for direct desktop semantic actions.
     #[cfg(feature = "delivery")]
     DesktopDirectCapabilities,
-    /// Full-build direct desktop semantic action / observation / adaptive settle request.
+    /// Form B direct desktop semantic action / observation / adaptive settle request.
     #[cfg(feature = "delivery")]
     DesktopDirect {
         #[serde(default, skip_serializing_if = "Option::is_none")]

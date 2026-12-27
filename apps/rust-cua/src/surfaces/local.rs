@@ -1,7 +1,7 @@
 //! Local desktop surface adapter wrapping [`crate::native_capture::HybridSkydiveFrameSource`]
 //! in single-screen mode (zero double-strip compositing) while preserving the
 //! authoritative E1 `observation_id`, `source_bounds`, `roi_bounds`, and E1
-//! emergency-stop path.
+//! emergency-stop path (`SKYDIVE_UNIVERSAL_SURFACE_MAPPING_63A.md` §1.3 & §2.1).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

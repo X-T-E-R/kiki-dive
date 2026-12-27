@@ -184,6 +184,10 @@ fn connected(app: &mut Console, nonce: uuid::Uuid, revision: u64, locale: Locale
         voice_device: Default::default(),
         config_issues: Vec::new(),
         config_error: None,
+        operator_version: None,
+        operator_versions: Vec::new(),
+        operator_capabilities: Vec::new(),
+        config_path: None,
     };
     app.receive(&IpcRequest::Status, Ok(IpcResponse::Status(status)))
 }

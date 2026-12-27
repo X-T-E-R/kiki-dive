@@ -1,4 +1,4 @@
-//! The four real-host discriminant experiments.
+//! The four WU-1.1 real-host discriminant experiments.
 //!
 //! Every experiment drives real separate `cua-win32-fixture` receiver processes through the
 //! production `deskdive` / `cua-a11y` paths and reads outcomes back from state files, JSONL
@@ -6,7 +6,7 @@
 //! values alone. Sanitized reports contain fixture geometry, wire payloads, and assertion
 //! outcomes only: no user home paths, credentials, or clipboard contents.
 //!
-//! Experiments are serialized by the caller (`cua-fixture-harness` runs them one at a time on an
+//! Experiments are serialized by the caller (`cua-wu11-harness` runs them one at a time on an
 //! interactive Windows desktop).
 
 use std::{
@@ -76,8 +76,8 @@ pub async fn run_selected(selected: &[u8], evidence_dir: &Path) -> Vec<(u8, Expe
             3 => run_exp3(&root).await,
             4 => run_exp4(&root).await,
             other => {
-                let mut builder = ExperimentReportBuilder::new(format!("exp{other}-unsupported"));
-                builder.gap_reason(format!("experiment {other} is not defined"));
+                let mut builder = ExperimentReportBuilder::new(format!("wu11-exp{other}-unsupported"));
+                builder.gap_reason(format!("experiment {other} is not defined in WU-1.1"));
                 builder.finish()
             }
         };
@@ -171,13 +171,13 @@ impl Drop for FixtureChild {
 }
 
 fn fixture_binary() -> Result<PathBuf, String> {
-    if let Ok(path) = std::env::var("CUA_FIXTURE_BIN") {
+    if let Ok(path) = std::env::var("CUA_WU11_FIXTURE_BIN") {
         let path = PathBuf::from(path);
         if path.is_file() {
             return Ok(path);
         }
         return Err(format!(
-            "CUA_FIXTURE_BIN points at a missing file: {}",
+            "CUA_WU11_FIXTURE_BIN points at a missing file: {}",
             path.display()
         ));
     }
@@ -215,7 +215,7 @@ fn fixture_binary() -> Result<PathBuf, String> {
         .collect::<Vec<_>>()
         .join(", ");
     Err(format!(
-        "cua-win32-fixture binary not found; build it with `cargo build --bins` in tools/cua-testkit or set CUA_FIXTURE_BIN (searched: {searched})"
+        "cua-win32-fixture binary not found; build it with `cargo build --bins` in tools/cua-testkit or set CUA_WU11_FIXTURE_BIN (searched: {searched})"
     ))
 }
 
@@ -517,7 +517,7 @@ fn action_error_from_a11y(error: A11yError, context: &str) -> String {
 // ---------------------------------------------------------------------------
 
 async fn run_exp1(root: &Path) -> ExperimentReport {
-    let mut builder = ExperimentReportBuilder::new("exp1-background-directed-save-foreground-intact");
+    let mut builder = ExperimentReportBuilder::new("wu11-exp1-background-directed-save-foreground-intact");
     match exp1_body(&mut builder, root).await {
         Ok(readback) => {
             builder.readback(readback);
@@ -661,7 +661,7 @@ async fn exp1_body(builder: &mut ExperimentReportBuilder, root: &Path) -> Result
             "--mode",
             "foreground-a",
             "--title",
-            "Exp Foreground A",
+            "WU11 Foreground A",
             "--x",
             "40",
             "--y",
@@ -713,7 +713,7 @@ async fn exp1_body(builder: &mut ExperimentReportBuilder, root: &Path) -> Result
             "--mode",
             "background-form-b",
             "--title",
-            "Exp Background Form B",
+            "WU11 Background Form B",
             "--x",
             form_b_x_arg.as_str(),
             "--y",
@@ -1324,7 +1324,7 @@ async fn exp1_body(builder: &mut ExperimentReportBuilder, root: &Path) -> Result
 // ---------------------------------------------------------------------------
 
 async fn run_exp2(root: &Path) -> ExperimentReport {
-    let mut builder = ExperimentReportBuilder::new("exp2-saved-ref-replacement-approval-invalidated");
+    let mut builder = ExperimentReportBuilder::new("wu11-exp2-saved-ref-replacement-approval-invalidated");
     match exp2_body(&mut builder, root).await {
         Ok(readback) => {
             builder.readback(readback);
@@ -1359,7 +1359,7 @@ async fn exp2_body(builder: &mut ExperimentReportBuilder, root: &Path) -> Result
             "--mode",
             "background-form-b",
             "--title",
-            "Exp Replacement Form B",
+            "WU11 Replacement Form B",
             "--x",
             "280",
             "--y",
@@ -1660,7 +1660,7 @@ async fn exp2_body(builder: &mut ExperimentReportBuilder, root: &Path) -> Result
 // ---------------------------------------------------------------------------
 
 async fn run_exp3(root: &Path) -> ExperimentReport {
-    let mut builder = ExperimentReportBuilder::new("exp3-treeless-canvas-strict-vs-foreground-click");
+    let mut builder = ExperimentReportBuilder::new("wu11-exp3-treeless-canvas-strict-vs-foreground-click");
     match exp3_body(&mut builder, root).await {
         Ok(readback) => {
             builder.readback(readback);
@@ -1696,7 +1696,7 @@ async fn exp3_body(builder: &mut ExperimentReportBuilder, root: &Path) -> Result
             "--mode",
             "foreground-a",
             "--title",
-            "Exp Foreground A",
+            "WU11 Foreground A",
             "--x",
             "40",
             "--y",
@@ -1737,7 +1737,7 @@ async fn exp3_body(builder: &mut ExperimentReportBuilder, root: &Path) -> Result
             "--mode",
             "canvas-b",
             "--title",
-            "Exp Canvas B",
+            "WU11 Canvas B",
             "--event-log",
             event_arg.as_str(),
             "--x",
@@ -1992,7 +1992,7 @@ async fn exp3_body(builder: &mut ExperimentReportBuilder, root: &Path) -> Result
 // ---------------------------------------------------------------------------
 
 async fn run_exp4(root: &Path) -> ExperimentReport {
-    let mut builder = ExperimentReportBuilder::new("exp4-drag-cancel-stops-in-place");
+    let mut builder = ExperimentReportBuilder::new("wu11-exp4-drag-cancel-stops-in-place");
     match exp4_body(&mut builder, root).await {
         Ok(readback) => {
             builder.readback(readback);
@@ -2024,7 +2024,7 @@ async fn exp4_body(builder: &mut ExperimentReportBuilder, root: &Path) -> Result
             "--mode",
             "canvas-b",
             "--title",
-            "Exp Canvas B",
+            "WU11 Canvas B",
             "--event-log",
             event_arg.as_str(),
             "--x",

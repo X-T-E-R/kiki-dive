@@ -1,4 +1,4 @@
-// Ported from upstream trycua/cua (libs/cua-driver/rust/crates/cua-driver-contract/src/visual.rs:28-725)
+// Ported from donors/cua/libs/cua-driver/rust/crates/cua-driver-contract/src/visual.rs:28-725
 // (commit b3a4fcebd8f089a362d06e4df4e1a5db95491189)
 // SPDX-License-Identifier: MIT
 

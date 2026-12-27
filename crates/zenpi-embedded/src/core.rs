@@ -5960,7 +5960,7 @@ impl Agent {
                     });
                 }
             }
-            // Pre-check HostDelivery batch composition:
+            // Pre-check HostDelivery batch composition (63a §5):
             // - reject multi-message, duplicate-artifact, final-before-artifact,
             //   and final-mixed-with-non-delivery calls BEFORE any delivery runs.
             // - only the trailing final message of a clean pure-delivery batch

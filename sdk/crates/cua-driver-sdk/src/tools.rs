@@ -1,4 +1,4 @@
-// Adapted from upstream trycua/cua (libs/cua-driver/rust/crates/cua-driver-sdk/src/lib.rs:739-757,1557-1623)
+// Adapted from donors/cua/libs/cua-driver/rust/crates/cua-driver-sdk/src/lib.rs:739-757,1557-1623
 // Canonical tool inventory and JSON-to-contract dispatch for the IPC-only SDK.
 // Every tool maps to exactly one `cua_contract::CoreIpcRequest`.
 

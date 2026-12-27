@@ -1,7 +1,7 @@
 //! Model route resolution across non-realtime, realtime, and local backends.
 //!
-//! Ported from `upstream lymvista/DeskDive (src/models/routing.rs:1-761)` and
-//! `upstream lymvista/DeskDive (src/config/mod.rs:81-883)`, adapted for the standalone
+//! Ported from `donors/DeskDive/src/models/routing.rs:1-761` and
+//! `donors/DeskDive/src/config/mod.rs:81-883`, adapted for the standalone
 //! `cua-brain` crate. Configuration stores only [`crate::key_ref::KeyRef`]
 //! names, never raw credentials.
 

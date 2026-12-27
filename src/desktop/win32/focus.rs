@@ -11,17 +11,16 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT},
     Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+    UI::HiDpi::GetDpiForWindow,
     UI::WindowsAndMessaging::{
         EnumWindows, GetForegroundWindow, GetPropW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SW_RESTORE,
+        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, SW_RESTORE,
         SetForegroundWindow, ShowWindowAsync,
     },
 };
 
 use super::{DesktopError, PILL_PROPERTY, window_class};
 use crate::desktop::focus::{FocusCandidate, executable_basename};
-#[cfg(feature = "byok")]
-use windows_sys::Win32::UI::WindowsAndMessaging::IsZoomed;
 #[cfg(feature = "byok")]
 use super::{enumerate_monitors, launch_app};
 #[cfg(feature = "byok")]
@@ -139,15 +138,32 @@ pub fn window_state_label(minimized: bool, maximized: bool) -> &'static str {
     }
 }
 
+/// Unconditional Win32 top-level window snapshot with real OS bounds, UIPI
+/// elevation status, state, and per-window DPI scale.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Win32WindowSnapshot {
+    pub hwnd: isize,
+    pub id: String,
+    pub title: String,
+    pub process: Option<String>,
+    pub class: Option<String>,
+    pub bounds: crate::desktop::Rect,
+    pub state: &'static str,
+    pub visible: bool,
+    pub minimized: bool,
+    pub elevated: bool,
+    pub dpi_scale: f32,
+}
+
 struct CollectedWindow {
     hwnd: HWND,
     title: String,
     process: Option<String>,
     class: Option<String>,
-    #[cfg(feature = "byok")]
     bounds: crate::desktop::Rect,
-    #[cfg(feature = "byok")]
     state: &'static str,
+    visible: bool,
+    minimized: bool,
 }
 
 fn window_title(hwnd: HWND) -> Option<String> {
@@ -163,7 +179,6 @@ fn window_title(hwnd: HWND) -> Option<String> {
 fn collect_window(hwnd: HWND) -> Option<CollectedWindow> {
     let visible = unsafe { IsWindowVisible(hwnd) != 0 };
     let minimized = unsafe { IsIconic(hwnd) != 0 };
-    #[cfg(feature = "byok")]
     let maximized = unsafe { IsZoomed(hwnd) != 0 };
     let cloaked = is_window_cloaked(hwnd);
     let is_own_pill = !unsafe { GetPropW(hwnd, PILL_PROPERTY) }.is_null();
@@ -201,10 +216,10 @@ fn collect_window(hwnd: HWND) -> Option<CollectedWindow> {
         title: title.unwrap_or_default(),
         process,
         class,
-        #[cfg(feature = "byok")]
         bounds,
-        #[cfg(feature = "byok")]
         state: window_state_label(minimized, maximized),
+        visible,
+        minimized,
     })
 }
 
@@ -310,6 +325,81 @@ pub(super) async fn list_windows() -> Result<Option<Vec<FocusCandidate>>, Deskto
     });
     let windows = rx.await.map_err(|error| DesktopError::Backend(error.to_string()))??;
     Ok(Some(windows))
+}
+
+/// Parse a canonical Win32 window ID (`0x...`, decimal, or `local:window:<id>`).
+#[must_use]
+pub fn parse_window_hwnd(id: &str) -> Option<isize> {
+    let trimmed = id.trim();
+    let raw = trimmed
+        .strip_prefix("local:window:")
+        .or_else(|| trimmed.strip_prefix("LOCAL:WINDOW:"))
+        .unwrap_or(trimmed);
+    parse_hwnd_id(raw).map(|v| v as isize)
+}
+
+/// Enumerate real visible Win32 top-level windows with Per-Monitor V2 physical
+/// bounds, real UIPI elevation check, and per-window DPI scale.
+pub async fn list_window_snapshots() -> Result<Vec<Win32WindowSnapshot>, DesktopError> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let res = (|| -> Result<Vec<Win32WindowSnapshot>, DesktopError> {
+            let _pixels = super::gdi::PhysicalPixels::enter()
+                .map_err(|error| DesktopError::Backend(error.to_string()))?;
+            let collected = collect_visible_windows_sync()?;
+            let mut out = Vec::with_capacity(collected.len());
+            for w in collected {
+                let hwnd = w.hwnd as isize;
+                let dpi_raw = unsafe { GetDpiForWindow(w.hwnd) };
+                let dpi_scale = if dpi_raw > 0 {
+                    dpi_raw as f32 / 96.0
+                } else {
+                    1.0
+                };
+                let elevated = super::uipi::check_target_integrity(hwnd, "inspect").is_err();
+                out.push(Win32WindowSnapshot {
+                    hwnd,
+                    id: format!("{:p}", w.hwnd),
+                    title: w.title,
+                    process: w.process,
+                    class: w.class,
+                    bounds: w.bounds,
+                    state: w.state,
+                    visible: w.visible,
+                    minimized: w.minimized,
+                    elevated,
+                    dpi_scale,
+                });
+            }
+            Ok(out)
+        })();
+        let _ = tx.send(res);
+    });
+    rx.await
+        .map_err(|error| DesktopError::Backend(error.to_string()))?
+}
+
+/// Restore a Win32 window by ID (`SW_RESTORE`) and bring it to foreground.
+pub async fn restore_window_by_id(id: &str) -> Result<bool, DesktopError> {
+    let hwnd_val = parse_window_hwnd(id)
+        .ok_or_else(|| DesktopError::InvalidInput(format!("Invalid Windows window ID: {id}")))?;
+    let id_owned = id.to_owned();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _guard = CancelOnDrop(cancelled.clone());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let hwnd = hwnd_val as HWND;
+        if unsafe { IsWindow(hwnd) } == 0 {
+            let _ = tx.send(Ok(false));
+            return;
+        }
+        unsafe {
+            ShowWindowAsync(hwnd, SW_RESTORE);
+        }
+        let _ = tx.send(activate_hwnd(hwnd_val as usize, &id_owned, &cancelled));
+    });
+    rx.await
+        .map_err(|error| DesktopError::Backend(error.to_string()))?
 }
 
 pub(super) async fn focus_window_by_id(id: &str) -> Result<bool, DesktopError> {

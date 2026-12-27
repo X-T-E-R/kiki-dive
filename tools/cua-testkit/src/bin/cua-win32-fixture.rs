@@ -1,7 +1,7 @@
-//! Real native Win32 receiver fixture process for discriminant experiments.
+//! Real native Win32 receiver fixture process for WU-1.1 discriminant experiments.
 //!
 //! Every window here is an independent OS process creating genuine native Win32 windows and
-//! controls. Cross-process tests driven by the fixture harness exercise real UI Automation
+//! controls. Cross-process tests driven by `cua-wu11-harness` exercise real UI Automation
 //! (`WM_GETOBJECT`), real `SetForegroundWindow`, and real `SendInput` against these windows —
 //! never an in-memory fake object.
 //!

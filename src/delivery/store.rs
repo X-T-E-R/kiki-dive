@@ -1,5 +1,5 @@
 //! Local SQLite message & artifact store running on a dedicated blocking
-//! worker thread.
+//! worker thread (`USER_MESSAGE_AND_TOOL_MAPPING_63A.md` §2).
 //!
 //! Single table owns admission, call-key deduplication, semantic progress
 //! deduplication, reconnect window projection, crash recovery, and authorized
@@ -114,7 +114,7 @@ pub enum AdmitOutcome {
     Deduplicated { id: u64 },
 }
 
-/// Full local-only artifact record returned exclusively over authorized full-build IPC.
+/// Full local-only artifact record returned exclusively over authorized Form B IPC.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactRecord {
     pub session_id: String,

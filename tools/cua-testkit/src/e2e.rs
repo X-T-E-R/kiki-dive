@@ -1,6 +1,6 @@
-// Ported from upstream trycua/cua (libs/cua-driver/rust/crates/cua-driver-testkit/src/e2e.rs:20-81)
-// DriverRoute ported from upstream trycua/cua (libs/cua-driver/rust/crates/cua-driver-testkit/src/e2e.rs:113-146)
-// ExperimentVerdict / ExperimentReport are the sanitized evidence extension.
+// Ported from donors/cua/libs/cua-driver/rust/crates/cua-driver-testkit/src/e2e.rs:20-81
+// DriverRoute ported from donors/cua/libs/cua-driver/rust/crates/cua-driver-testkit/src/e2e.rs:113-146
+// ExperimentVerdict / ExperimentReport are the WU-1.1 sanitized evidence extension.
 
 //! Typed E2E contracts and sanitized JSON evidence records for Windows discriminant experiments.
 
@@ -450,12 +450,12 @@ mod tests {
     fn report_json_has_contract_fields_and_roundtrips() {
         let mut builder = ExperimentReportBuilder::new("exp-unit-serialization");
         builder
-            .inputs(json!({ "payload": "FORM_B_BG_SAVE_PAYLOAD_2026" }))
-            .readback(json!({ "save_text": "FORM_B_BG_SAVE_PAYLOAD_2026" }))
+            .inputs(json!({ "payload": "WU11_BG_SAVE_PAYLOAD_2026" }))
+            .readback(json!({ "save_text": "WU11_BG_SAVE_PAYLOAD_2026" }))
             .assertion(
                 AssertionRecord::new("save_text_matches", true)
-                    .expected(json!("FORM_B_BG_SAVE_PAYLOAD_2026"))
-                    .observed(json!("FORM_B_BG_SAVE_PAYLOAD_2026")),
+                    .expected(json!("WU11_BG_SAVE_PAYLOAD_2026"))
+                    .observed(json!("WU11_BG_SAVE_PAYLOAD_2026")),
             )
             .artifact("exp-unit/report.json");
         let report = builder.finish();

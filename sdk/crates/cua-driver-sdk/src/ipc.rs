@@ -1,5 +1,5 @@
-// Ported from upstream lymvista/DeskDive (src/daemon/ipc.rs:186-313) and
-// upstream lymvista/DeskDive (src/daemon/ipc/{windows,unix}.rs:45-51,177-197)
+// Ported from donors/DeskDive/src/daemon/ipc.rs:186-313 and
+// donors/DeskDive/src/daemon/ipc/{windows,unix}.rs:45-51,177-197
 // Client-only adaptation for the RustCUA SDK. Production code here only connects
 // to the E1 service: it never binds a listener or opens a named pipe server.
 

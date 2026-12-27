@@ -1,4 +1,4 @@
-// Ported from upstream agent-sh/computer-use-linux (src/remote_desktop.rs:63-199,2557-2766)
+// Ported from donors/computer-use-linux/src/remote_desktop.rs:63-199,2557-2766
 //! Remote Desktop portal input routing and resilient input-session state.
 //!
 //! The pure contracts in the first half of this module carry no OS or async

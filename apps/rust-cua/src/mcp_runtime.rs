@@ -138,6 +138,43 @@ pub(crate) async fn connect_enabled_servers(
     POOL.ensure(requests, wait, false).await
 }
 
+/// Borrow only the requested subset of enabled MCP servers from the process-wide pool
+/// without calling `POOL.retain`, so concurrent tasks using other servers never lose
+/// their live connections (Operator v2 blueprint §二).
+pub(crate) async fn borrow_selected_servers(
+    tools: &ToolsSettings,
+    key_store: &EnvAndFileKeyStore,
+    selected_ids: &BTreeSet<String>,
+    wait: Duration,
+) -> Vec<Arc<McpClient>> {
+    if selected_ids.is_empty() {
+        return Vec::new();
+    }
+    let mut requests = Vec::new();
+    for (id, entry) in tools
+        .mcp
+        .servers
+        .iter()
+        .filter(|(id, entry)| entry.enabled && selected_ids.contains(id.as_str()))
+    {
+        match prepare(id, entry, key_store) {
+            Ok(server) => {
+                if let Some(warning) = &server.warning {
+                    tracing::warn!(server = %id, %warning, "MCP server starts without its secret");
+                }
+                requests.push(server.request);
+            }
+            Err(error) => {
+                tracing::warn!(server = %id, error = %redact_text(&error), "Skipping selected MCP server");
+            }
+        }
+    }
+    if requests.is_empty() {
+        return Vec::new();
+    }
+    POOL.ensure(requests, wait, false).await
+}
+
 fn unusable(id: &str, entry: &McpServerEntryConfig, error: &str) -> McpConnectionReport {
     let name = if entry.name.trim().is_empty() { id } else { &entry.name };
     let transport = match entry.transport {

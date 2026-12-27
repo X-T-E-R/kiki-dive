@@ -2,9 +2,9 @@
 //!
 //! Directly ports the critically damped spring, velocity heading tilt, comet
 //! stretch, and click press-compression squash from
-//! `upstream Luckycat133/lucky-skydive (Sources/DesktopControl/SkydiveCursorOverlay.swift:217-300)`,
+//! `donors/lucky-skydive/Sources/DesktopControl/SkydiveCursorOverlay.swift:217-300`,
 //! combined with the 14 semantic cursor roles from
-//! `upstream trycua/cua (libs/cua-driver/rust/crates/cursor-overlay)`.
+//! `donors/cua/libs/cua-driver/rust/crates/cursor-overlay`.
 
 use cua_contract::{CursorSemantic, CursorStyle};
 use tiny_skia::{

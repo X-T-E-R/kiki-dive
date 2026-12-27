@@ -1,8 +1,8 @@
 //! Compatibility shim for the legacy `deskdive` binary.
 //!
-//! `apps/rust-cua` is the canonical full single-binary entrypoint
-//! (`rust-cua`). This compatibility binary stays buildable until
-//! `[[bin]] deskdive` is removed from the root `Cargo.toml`.
+//! `apps/rust-cua` is the canonical W2 Form B single-binary entrypoint
+//! (`rust-cua`). This binary stays buildable until `WU-0.1` removes
+//! `[[bin]] deskdive` from the root `Cargo.toml` during W2 merge.
 //!
 //! Local launch and attach both route strictly through the single E1 service
 //! on `default_ipc_endpoint()`: a client command either attaches to the running

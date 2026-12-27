@@ -1,13 +1,13 @@
 //! Key-name alias table and chord normalizer.
 //!
-//! Ported from `upstream The-Best-Codes/computer-use-rs (src/keys.rs:192-311)` (modifier aliases,
+//! Ported from `donors/computer-use-rs/src/keys.rs:192-311` (modifier aliases,
 //! named keys, F1-F24, keypad keys and the X11 keysym character table).
 //! Canonical output names match `src/desktop/win32/input.rs:208-242`:
 //! `ctrl`, `alt`, `shift`, `super`, `enter`, `tab`, `backspace`, `space`,
 //! `escape`, `home`, `end`, `insert`, `delete`, `left`, `right`, `up`, `down`,
 //! `pageup`, `pagedown`, `capslock`, `f1`..`f24`, or a single character.
 //!
-//! Deliberately does NOT port `upstream The-Best-Codes/computer-use-rs (src/keys.rs:183-188)`
+//! Deliberately does NOT port `donors/computer-use-rs/src/keys.rs:183-188`
 //! (auto-Shift for uppercase single ASCII letters): `Ctrl+C` normalizes to
 //! `["ctrl", "c"]`, never `["ctrl", "shift", "c"]`.
 

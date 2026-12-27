@@ -1,8 +1,10 @@
 /*
- * Native Hyprland virtual input reference implementation for Kiki Dive.
+ * Native Hyprland virtual input reference implementation for RustCUA WU-3.1.
  *
- * Adapted from upstream `hypr-cua-mcp` (`native/hypr-input.c`) virtual keyboard
- * and pointer cleanup patterns.
+ * First-hand source:
+ *   C:/CTF/WorkSpaces/analyses/skydive-codex/extracted/repos-external/jarvis-arc/
+ *   hypr-cua-mcp/native/hypr-input.c:347-440 (brief range 350-441, widened to
+ *   whole-function boundaries so key_press_evdev is not cut mid-function).
  *
  * Scope: key_release_evdev, btn_press_code / btn_release_code,
  * flush_and_roundtrip, and release_all_inputs (reverse-order release plus

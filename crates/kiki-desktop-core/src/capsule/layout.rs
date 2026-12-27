@@ -1,7 +1,7 @@
 //! Pure capsule layout, magnetic horizontal snapping, physical-pixel mixed-DPI
 //! monitor selection, origin-aware expansion, and work-area clamping.
 //!
-//! Single source of truth for three-state capsule geometry:
+//! Single source of truth for three-state capsule geometry (`63A §5.1`):
 //! - `SHADOW_PAD = 8.0` DIP transparent margin added **once** by the host on all 4 sides.
 //! - `Orb`: `52 x 52` visible / `68 x 68` outer HWND DIPs, docked at top by default.
 //! - `Collapsed` (compact bar): `280 x 44` visible / `296 x 60` outer HWND DIPs, docked at bottom by default.
@@ -382,7 +382,7 @@ fn physical_rect_at_custom_point(
 }
 
 /// Compute the capsule's physical pixel rectangle and owning monitor while respecting
-/// `origin_mode` when expanding (expand grows upward when more space is above,
+/// `origin_mode` when expanding (`63A §5.1`: expand grows upward when more space is above,
 /// downward when more space is below; docked orb expands downward, docked bar expands upward).
 #[must_use]
 pub fn capsule_physical_rect_from_origin(

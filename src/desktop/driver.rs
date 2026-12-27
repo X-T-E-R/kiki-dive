@@ -89,6 +89,9 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
     fn core(&self) -> &DesktopCore;
     fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError>;
     fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError>;
+    fn captures_opaque_frames(&self) -> bool {
+        false
+    }
     fn active_window(&self) -> Result<Option<WindowInfo>, DesktopError>;
     fn foreground_input_context(&self) -> (Option<String>, Option<bool>) {
         let app = self
@@ -416,8 +419,13 @@ fn observe_inner(driver: &impl Driver, request: CaptureRequest, publish: bool) -
         })
     });
     let resize_if_needed = |source: &RgbaImage| -> Result<Option<RgbaImage>, DesktopError> {
-        crate::frame::fit_rgba_inside(source, Some((w, h)), cua_contract::ResizeFilter::FastBilinear)
-            .map_err(DesktopError::Backend)
+        crate::frame::fit_rgba_inside_with_opacity(
+            source,
+            Some((w, h)),
+            cua_contract::ResizeFilter::FastBilinear,
+            driver.captures_opaque_frames(),
+        )
+        .map_err(DesktopError::Backend)
     };
     if !publish {
         let delivered = resize_if_needed(&native_frame)?.unwrap_or(native_frame);
@@ -824,6 +832,33 @@ impl<D: Driver> Action<'_, D> {
                 ));
             }
         }
+        // In-place release primitives carry no screen coordinates and must not depend
+        // on historical observation geometry or display topology.
+        match p {
+            Primitive::Release { button } => {
+                self.set(Held::Button(*button), false)?;
+                let pixel = self
+                    .driver
+                    .pointer()
+                    .ok()
+                    .flatten()
+                    .map(|(x, y, ..)| (x, y));
+                emit_driver_feedback(DriverFeedbackEvent::Button {
+                    pixel,
+                    button: *button,
+                    pressed: false,
+                });
+                return self.check();
+            }
+            Primitive::KeyUp { key } => {
+                if key.trim().is_empty() {
+                    return Err(DesktopError::InvalidInput("key".into()));
+                }
+                self.set(Held::Key(key.clone()), false)?;
+                return self.check();
+            }
+            _ => {}
+        }
         let monitors = self.driver.monitors()?;
         let bounds = self.driver.core().resolve(id, &monitors)?;
         let target_pixel = |point: NormPoint| {
@@ -857,19 +892,8 @@ impl<D: Driver> Action<'_, D> {
                     pressed: true,
                 });
             }
-            Primitive::Release { button } => {
-                self.set(Held::Button(*button), false)?;
-                let pixel = self
-                    .driver
-                    .pointer()
-                    .ok()
-                    .flatten()
-                    .map(|(x, y, ..)| (x, y));
-                emit_driver_feedback(DriverFeedbackEvent::Button {
-                    pixel,
-                    button: *button,
-                    pressed: false,
-                });
+            Primitive::Release { .. } | Primitive::KeyUp { .. } => {
+                unreachable!("in-place release primitives are dispatched before resolve")
             }
             Primitive::Click { point, button, count } => {
                 if *count == 0 {
@@ -974,12 +998,6 @@ impl<D: Driver> Action<'_, D> {
                 }
                 self.set(Held::Key(key.clone()), true)?;
             }
-            Primitive::KeyUp { key } => {
-                if key.trim().is_empty() {
-                    return Err(DesktopError::InvalidInput("key".into()));
-                }
-                self.set(Held::Key(key.clone()), false)?;
-            }
             Primitive::Text(text) => {
                 tokio::select! {
                     biased;
@@ -1041,10 +1059,11 @@ fn capture_staged_sync(driver: &impl Driver, request: CaptureRequest) -> Result<
     });
     let source_digest = xxhash_rust::xxh3::xxh3_128(native_frame.as_raw());
     let native_arc = Arc::new(native_frame);
-    let delivered_frame = match crate::frame::fit_rgba_inside(
+    let delivered_frame = match crate::frame::fit_rgba_inside_with_opacity(
         native_arc.as_ref(),
         Some((w, h)),
         cua_contract::ResizeFilter::FastBilinear,
+        driver.captures_opaque_frames(),
     )
     .map_err(DesktopError::Backend)?
     {
@@ -1113,6 +1132,62 @@ fn commit_staged_sync(driver: &impl Driver, mut staged: StagedObservation) -> Re
     })
 }
 
+fn observe_passive_roi_sync(
+    driver: &impl Driver,
+    request: CaptureRequest,
+    roi: Rect,
+) -> Result<super::PassiveRoiCapture, DesktopError> {
+    let monitors = driver.monitors()?;
+    let source_bounds = CoordinateMapper::new(monitors.clone())?.bounds(request.monitor_id.as_deref())?;
+    crate::frame::validate_roi(source_bounds, roi)
+        .map_err(|err| DesktopError::InvalidInput(err.to_string()))?;
+    if let Some((w, h)) = request.max_size
+        && (w == 0 || h == 0)
+    {
+        return Err(DesktopError::InvalidInput(format!("max_size {w}x{h}")));
+    }
+
+    // Forward the exact physical ROI rectangle directly to `driver.capture(roi)`
+    // instead of BitBlting the full display and discarding surrounding pixels.
+    let roi_frame = driver.capture(roi)?;
+    let captured_at = Instant::now();
+    let active_window = driver.active_window()?;
+    if roi_frame.dimensions() != (roi.width, roi.height) || monitors != driver.monitors()? {
+        return Err(DesktopError::Backend("capture geometry".into()));
+    }
+    let pointer = driver.pointer()?.and_then(|(x, y, left, right)| {
+        Some(PointerState {
+            point: NormPoint::from_pixel(source_bounds, x, y).ok()?,
+            left,
+            right,
+            scroll: driver.core().scroll.load(Ordering::Relaxed),
+        })
+    });
+    let delivered = match crate::frame::fit_rgba_inside_with_opacity(
+        &roi_frame,
+        request.max_size,
+        cua_contract::ResizeFilter::FastBilinear,
+        driver.captures_opaque_frames(),
+    )
+    .map_err(DesktopError::Backend)?
+    {
+        Some(resized) => resized,
+        None => roi_frame,
+    };
+    Ok(super::PassiveRoiCapture {
+        observation: Observation {
+            observation_id: 0,
+            captured_at,
+            bounds: source_bounds,
+            frame: Arc::new(delivered),
+            monitors,
+            active_window,
+            pointer,
+        },
+        captured_roi: roi,
+    })
+}
+
 impl<D: Driver> DesktopBackend for D {
     fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>> {
         let driver = self.clone();
@@ -1130,6 +1205,23 @@ impl<D: Driver> DesktopBackend for D {
                 .await
                 .map_err(|e| DesktopError::Backend(e.to_string()))?
         })
+    }
+
+    fn observe_passive_roi(
+        &self,
+        request: CaptureRequest,
+        roi: Rect,
+    ) -> BoxFuture<'_, Result<super::PassiveRoiCapture, DesktopError>> {
+        let driver = self.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || observe_passive_roi_sync(&driver, request, roi))
+                .await
+                .map_err(|e| DesktopError::Backend(e.to_string()))?
+        })
+    }
+
+    fn captures_opaque_frames(&self) -> bool {
+        Driver::captures_opaque_frames(self)
     }
 
     fn display_topology(&self) -> BoxFuture<'_, Result<cua_contract::DisplayTopology, DesktopError>> {
@@ -2387,5 +2479,119 @@ mod tests {
             "Click pre-positioning must use Pacing, not lingering Linear(100) Move policy (elapsed={:?})",
             started.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn observe_passive_roi_captures_exact_physical_rect_without_polluting_pool() {
+        #[derive(Clone)]
+        struct RecordingCaptureDriver {
+            core: Arc<DesktopCore>,
+            monitors: Vec<MonitorInfo>,
+            captured_rects: Arc<Mutex<Vec<Rect>>>,
+        }
+
+        impl Driver for RecordingCaptureDriver {
+            fn core(&self) -> &DesktopCore {
+                &self.core
+            }
+
+            fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError> {
+                Ok(self.monitors.clone())
+            }
+
+            fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError> {
+                self.captured_rects.lock().unwrap().push(bounds);
+                Ok(RgbaImage::from_pixel(
+                    bounds.width,
+                    bounds.height,
+                    image::Rgba([22, 44, 66, 255]),
+                ))
+            }
+
+            fn captures_opaque_frames(&self) -> bool {
+                true
+            }
+
+            fn active_window(&self) -> Result<Option<WindowInfo>, DesktopError> {
+                Ok(None)
+            }
+
+            fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {
+                Ok(Some((200, 150, false, false)))
+            }
+
+            fn move_to(&self, _x: i32, _y: i32) -> Result<(), DesktopError> {
+                Ok(())
+            }
+
+            fn button(&self, _button: MouseButton, _pressed: bool) -> Result<(), DesktopError> {
+                Ok(())
+            }
+
+            fn wheel(&self, _delta: i32) -> Result<(), DesktopError> {
+                Ok(())
+            }
+
+            fn key(&self, _key: &str, _pressed: bool) -> Result<(), DesktopError> {
+                Ok(())
+            }
+
+            async fn type_text(&self, _text: &str) -> Result<(), DesktopError> {
+                Ok(())
+            }
+
+            fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+                Box::pin(futures::stream::pending())
+            }
+
+            fn caps(&self) -> Capabilities {
+                Capabilities::default()
+            }
+        }
+
+        let display_bounds = Rect {
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2160,
+        };
+        let captured_rects = Arc::new(Mutex::new(Vec::new()));
+        let driver = RecordingCaptureDriver {
+            core: Arc::new(DesktopCore::default()),
+            monitors: vec![MonitorInfo {
+                id: "primary".into(),
+                bounds: display_bounds,
+                scale_factor: 2.0,
+                primary: true,
+                work_area: None,
+            }],
+            captured_rects: Arc::clone(&captured_rects),
+        };
+        let roi = Rect {
+            x: 120,
+            y: 90,
+            width: 400,
+            height: 300,
+        };
+        let passive = driver
+            .observe_passive_roi(
+                CaptureRequest {
+                    monitor_id: Some("primary".into()),
+                    max_size: None,
+                },
+                roi,
+            )
+            .await
+            .expect("passive ROI capture");
+
+        // Must have forwarded the exact 400x300 physical rectangle to Driver::capture, never 3840x2160.
+        assert_eq!(*captured_rects.lock().unwrap(), vec![roi]);
+        assert_eq!(passive.captured_roi, roi);
+        assert_eq!(passive.observation.bounds, display_bounds);
+        assert_eq!(passive.observation.frame.dimensions(), (400, 300));
+        assert_eq!(passive.observation.observation_id, 0);
+        // Must NOT pollute SharedSourceFramePool or bump sequence.
+        assert_eq!(driver.core.sequence.load(Ordering::Relaxed), 0);
+        assert_eq!(driver.core.pool.len(), 0);
     }
 }

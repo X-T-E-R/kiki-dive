@@ -1264,7 +1264,7 @@ fn classify_desktop_failure(reason: &str) -> Error {
 // Local topology & E1 / desktop helpers
 // ---------------------------------------------------------------------------
 
-fn sorted_monitors(mut monitors: Vec<MonitorInfo>) -> Vec<MonitorInfo> {
+pub(crate) fn sorted_monitors(mut monitors: Vec<MonitorInfo>) -> Vec<MonitorInfo> {
     monitors.sort_by(|a, b| {
         b.primary
             .cmp(&a.primary)

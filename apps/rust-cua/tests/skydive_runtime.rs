@@ -2870,3 +2870,185 @@ async fn b3_f1_focus_action_guard_physical_hit_test_in_dpi_unaware_thread() {
         "PhysicalPixels RAII guard must restore caller thread DPI awareness context"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e1_sink_caches_next_seq_resyncs_on_revision_conflict_and_fast_paths_pure_release() {
+    // Part A: Form A CoreDaemonFixture — verify next_seq caching across 10 batches,
+    // automatic RevisionConflict resync on external stop/revision bump, and transparent
+    // stale-observation fallback for pure in-place release batches.
+    let fixture = CoreDaemonFixture::start().await;
+    let endpoint = fixture.endpoint.clone();
+    let client = E1Client::new(endpoint.clone());
+    let obs_id = client
+        .observe(CaptureRequest::default())
+        .await
+        .expect("initial E1 observe")
+        .observation_id;
+
+    let endpoint_a = endpoint.clone();
+    let (status_after_10, status_after_conflict) = tokio::task::spawn_blocking(move || {
+        let epoch = ExecutionEpoch(1);
+        let mut sink = E1IpcControlSink::connect(&endpoint_a).expect("connect Form A E1 sink");
+        for i in 0..10u32 {
+            let x = 0.2 + (i as f64) * 0.05;
+            let receipt = sink
+                .execute_batch(
+                    epoch,
+                    Some(obs_id),
+                    vec![CoreAction::Move {
+                        target: point(x, 0.4),
+                    }],
+                )
+                .expect("cached batch must succeed");
+            assert_eq!(receipt.items.len(), 1);
+            assert_eq!(receipt.items[0].outcome, StepOutcome::Executed);
+        }
+        let refreshes_10 = sink.status_refresh_count();
+        assert_eq!(
+            refreshes_10, 1,
+            "10 consecutive batches must reuse cached session/next_seq with only 1 status_full IPC, got {refreshes_10}"
+        );
+
+        // Externally reset the E1 session behind the sink's back so session_id /
+        // generation_id / next_seq change and the sink's cached envelope hits RevisionConflict.
+        let external_client = E1Client::new(endpoint_a.clone());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            external_client
+                .reset_session()
+                .await
+                .expect("external reset_session bumps session/generation");
+        });
+        let fresh_obs_id = rt
+            .block_on(external_client.observe(CaptureRequest::default()))
+            .expect("observe after reset")
+            .observation_id;
+
+        // Next batch must transparently catch RevisionConflict, refresh status_full once, and succeed.
+        let recovered = sink
+            .execute_batch(
+                epoch,
+                Some(fresh_obs_id),
+                vec![CoreAction::Move {
+                    target: point(0.5, 0.5),
+                }],
+            )
+            .expect("batch after RevisionConflict must transparently resync and succeed");
+        let handle = sink.handle();
+        assert_eq!(recovered.items.len(), 1);
+        assert_eq!(recovered.items[0].outcome, StepOutcome::Executed);
+        let refreshes_conflict = sink.status_refresh_count();
+        assert_eq!(
+            refreshes_conflict, 2,
+            "RevisionConflict must trigger exactly 1 automatic status_full resync, got {refreshes_conflict}"
+        );
+
+        // Pure in-place release batch with an explicitly stale observation_id must succeed
+        // (transparently falling back to observation-free cleanup on Form A).
+        let release = sink
+            .execute_batch(
+                epoch,
+                Some(999_999),
+                vec![
+                    CoreAction::KeyUp {
+                        key: "Control".into(),
+                    },
+                    CoreAction::MouseUp {
+                        target: None,
+                        button: MouseButton::Left,
+                    },
+                ],
+            )
+            .expect("pure release batch with stale observation_id must succeed on Form A");
+        assert_eq!(release.items.len(), 2);
+        assert!(
+            release
+                .items
+                .iter()
+                .all(|i| i.outcome == StepOutcome::Executed)
+        );
+
+        let _ = handle.release_lease();
+        (refreshes_10, refreshes_conflict)
+    })
+    .await
+    .expect("Form A task joined");
+    assert_eq!(status_after_10, 1);
+    assert_eq!(status_after_conflict, 2);
+    fixture.shutdown().await;
+
+    // Part B: Form B DaemonServer — verify pure in-place release batch executes in a
+    // single cached IPC round-trip with stale/None observation_id and zero extra refreshes.
+    let fake_b = Arc::new(deskdive::desktop::FakeDesktop::new());
+    fake_b
+        .set_frame(support::non_blank_frame())
+        .expect("seed Form B frame");
+    let app_b = deskdive::config::AppConfig::default();
+    let daemon_b = support::FormBDaemon::start(&app_b, fake_b as Arc<dyn DesktopBackend>).await;
+    let endpoint_b = daemon_b.endpoint.clone();
+    let client_b = E1Client::new(endpoint_b.clone());
+    let obs_b = client_b
+        .observe(CaptureRequest::default())
+        .await
+        .expect("Form B observe")
+        .observation_id;
+
+    tokio::task::spawn_blocking(move || {
+        let epoch = ExecutionEpoch(2);
+        let mut sink = E1IpcControlSink::connect(&endpoint_b).expect("connect Form B E1 sink");
+        for i in 0..5u32 {
+            let receipt = sink
+                .execute_batch(
+                    epoch,
+                    Some(obs_b),
+                    vec![CoreAction::Move {
+                        target: point(0.3 + (i as f64) * 0.05, 0.5),
+                    }],
+                )
+                .expect("Form B cached batch must succeed");
+            assert_eq!(receipt.items[0].outcome, StepOutcome::Executed);
+        }
+        assert_eq!(
+            sink.status_refresh_count(),
+            1,
+            "Form B 5 consecutive batches must reuse cached session with 1 status_full IPC"
+        );
+
+        // Pure release batch with stale observation_id executes directly on Form B in 1 IPC
+        // without triggering fallback or extra status_full.
+        let release = sink
+            .execute_batch(
+                epoch,
+                Some(999_999),
+                vec![
+                    CoreAction::KeyUp {
+                        key: "Control".into(),
+                    },
+                    CoreAction::MouseUp {
+                        target: None,
+                        button: MouseButton::Left,
+                    },
+                ],
+            )
+            .expect("Form B pure release batch with stale obs must succeed directly");
+        assert_eq!(release.items.len(), 2);
+        assert!(
+            release
+                .items
+                .iter()
+                .all(|i| i.outcome == StepOutcome::Executed)
+        );
+        assert_eq!(
+            sink.status_refresh_count(),
+            1,
+            "Form B pure release fast path must not trigger fallback or extra status_full"
+        );
+        let _ = sink.handle().release_lease();
+    })
+    .await
+    .expect("Form B task joined");
+    daemon_b.shutdown().await;
+}

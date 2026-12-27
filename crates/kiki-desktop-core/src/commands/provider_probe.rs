@@ -1,12 +1,9 @@
 //! Asking a provider for its models.
 
-use std::{fmt, time::Duration};
-
 use cua_brain::key_ref::KeyRef;
+pub use cua_brain::provider_probe::{ProbeError, is_loopback_http_url};
 
 use super::{DesktopAppState, find_provider_key, key_in_use, route_of};
-
-const PROBE_HTTP_TIMEOUT: Duration = Duration::from_secs(4);
 
 fn resolve_credential_ref_name(raw: Option<&str>) -> Result<Option<String>, String> {
     let Some(trimmed) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
@@ -14,13 +11,6 @@ fn resolve_credential_ref_name(raw: Option<&str>) -> Result<Option<String>, Stri
     };
     let key_ref = KeyRef::new(trimmed).map_err(|_| "凭据名称无效，请使用字母、数字和下划线组成的标识。".to_owned())?;
     Ok(Some(key_ref.as_str().to_owned()))
-}
-
-pub(crate) fn is_loopback_http_url(raw: &str) -> bool {
-    url::Url::parse(raw)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
-        .is_some_and(|h| h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]")
 }
 
 /// A service to ask for its models: a saved one, or one still being entered.
@@ -34,31 +24,6 @@ pub struct ModelProbe {
     pub key: Option<String>,
     /// The name of a saved key or of an environment variable.
     pub key_env: Option<String>,
-}
-
-/// Why a service did not list its models.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ProbeError {
-    /// It answered, but not to this key, or not without one.
-    KeyRejected {
-        status: u16,
-    },
-    Failed(String),
-}
-
-impl fmt::Display for ProbeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::KeyRejected { status } => write!(f, "密钥被拒绝（状态码 {status}）。"),
-            Self::Failed(message) => f.write_str(message),
-        }
-    }
-}
-
-impl From<String> for ProbeError {
-    fn from(message: String) -> Self {
-        Self::Failed(message)
-    }
 }
 
 /// Asks a service which models it offers.
@@ -79,13 +44,6 @@ pub async fn probe_provider_models(state: &DesktopAppState, probe: ModelProbe) -
     let endpoint = given(probe.endpoint)
         .or_else(|| route.as_ref().map(|route| route.endpoint.as_str().to_owned()))
         .ok_or_else(|| "请先填写接口地址。".to_owned())?;
-    let url = url::Url::parse(&endpoint).map_err(|_| "接口地址格式无效。".to_owned())?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err("仅支持 http 或 https 接口地址".to_owned().into());
-    }
-    if config.local_only && !is_loopback_http_url(&endpoint) {
-        return Err("当前处于仅本地模式，已阻止探测非本机模型接口。".to_owned().into());
-    }
     let mut key = given(probe.key);
     if key.is_none()
         && let Some(name) = resolve_credential_ref_name(probe.key_env.as_deref())?
@@ -100,89 +58,7 @@ pub async fn probe_provider_models(state: &DesktopAppState, probe: ModelProbe) -
     let kind = given(probe.kind)
         .or_else(|| saved.as_ref().map(|(_, provider)| provider.kind.clone()))
         .unwrap_or_default();
-    ask_for_models(&url, &endpoint, &kind, key).await
-}
-
-async fn ask_for_models(
-    url: &url::Url,
-    endpoint: &str,
-    kind: &str,
-    key: Option<String>,
-) -> Result<Vec<String>, ProbeError> {
-    let kind = kind.to_ascii_lowercase();
-    let host_is = |host: &str| url.host_str().is_some_and(|h| h.eq_ignore_ascii_case(host));
-    let is_anthropic = kind.contains("anthropic") || host_is("api.anthropic.com");
-    let is_gemini = kind.contains("gemini") || kind.contains("google") || host_is("generativelanguage.googleapis.com");
-    let base = endpoint.trim_end_matches('/');
-    let is_ollama = url.port() == Some(11434) && (host_is("127.0.0.1") || host_is("localhost"));
-    let target = if is_gemini && !base.contains("/openai") {
-        if base.ends_with("/v1beta") || base.ends_with("/v1") {
-            format!("{base}/models")
-        } else {
-            format!("{base}/v1beta/models")
-        }
-    } else if base.ends_with("/v1") || base.contains("/v1/") {
-        format!("{base}/models")
-    } else if is_ollama {
-        format!("{base}/api/tags")
-    } else {
-        format!("{base}/v1/models")
-    };
-
-    let client = reqwest::Client::builder()
-        .timeout(PROBE_HTTP_TIMEOUT)
-        .build()
-        .map_err(|_| "初始化探测客户端失败。".to_owned())?;
-    let mut req = client.get(&target);
-    if let Some(key) = key {
-        if is_anthropic {
-            req = req.header("x-api-key", key).header("anthropic-version", "2023-06-01");
-        } else if is_gemini && !base.contains("/openai") {
-            req = req.header("x-goog-api-key", key);
-        } else {
-            req = req.bearer_auth(key);
-        }
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|err| format!("无法连接模型服务：{}", network_error_summary(&err)))?;
-    match resp.status().as_u16() {
-        200..=299 => {}
-        status @ (401 | 403) => return Err(ProbeError::KeyRejected { status }),
-        status => return Err(format!("模型列表接口返回状态码 {status}").into()),
-    }
-    let body: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|_| "解析模型列表响应失败，响应不是有效的 JSON。".to_owned())?;
-    let list = |key: &str, id: &str| {
-        let models = body.get(key)?.as_array()?;
-        let ids = models
-            .iter()
-            .filter_map(|model| Some(model.get(id)?.as_str()?.to_owned()));
-        Some(ids.collect::<Vec<_>>())
-    };
-    let ids: Vec<String> = list("data", "id")
-        .or_else(|| list("models", "name"))
-        .unwrap_or_default()
-        .into_iter()
-        .map(|id| id.strip_prefix("models/").map(ToOwned::to_owned).unwrap_or(id))
-        .collect();
-    if ids.is_empty() {
-        return Err("接口已响应但未返回可用模型列表".to_owned().into());
-    }
-    Ok(ids)
-}
-
-fn network_error_summary(err: &reqwest::Error) -> &'static str {
-    if err.is_timeout() {
-        "连接超时，请检查网络或服务地址。"
-    } else if err.is_connect() {
-        "无法建立连接，请检查服务地址与网络。"
-    } else {
-        "请求未完成，请稍后重试。"
-    }
+    cua_brain::provider_probe::probe_endpoint_models(&endpoint, &kind, key, config.local_only).await
 }
 
 #[cfg(test)]

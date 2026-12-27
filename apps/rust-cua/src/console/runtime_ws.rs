@@ -4,7 +4,7 @@
 //! numbering, per-session `user.message` full-window caching, and broadcast
 //! publication are strictly serialized while network sends happen outside the lock.
 //!
-//! Security guarantees:
+//! Security guarantees (`USER_MESSAGE_AND_TOOL_MAPPING_63A.md` §3):
 //! - Strictly read-only: any client text/binary write frame is ignored.
 //! - Private topic isolation: unauthenticated subscriptions, missing `topics`,
 //!   and all-invalid `topics` filters NEVER receive `user.message`.

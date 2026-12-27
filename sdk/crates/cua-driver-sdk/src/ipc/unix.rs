@@ -1,4 +1,4 @@
-// Ported from upstream lymvista/DeskDive (src/daemon/ipc/unix.rs:12-51)
+// Ported from donors/DeskDive/src/daemon/ipc/unix.rs:12-51
 // Client-only Unix-domain socket transport. Production code never binds a listener.
 
 use std::io;

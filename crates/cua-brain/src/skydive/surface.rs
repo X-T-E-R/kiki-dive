@@ -3,7 +3,7 @@
 //! tickets, action dispatch port, and flat Skydive meta-tools (`surface_manage`
 //! and `surface_input`).
 //!
-//! Architectural invariants:
+//! Architectural invariants (`SKYDIVE_UNIVERSAL_SURFACE_MAPPING_63A.md` §2–§6):
 //! - `cua-brain` owns only immutable geometry, routing metadata, hit-test math,
 //!   and narrow ports; device adapters (`AndroidPhoneAdapter`, `UuRemoteBusClient`,
 //!   local E1, cameras) live in `apps/rust-cua/src/surfaces/` so `cua-brain`

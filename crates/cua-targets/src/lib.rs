@@ -172,6 +172,45 @@ impl TargetDeviceState {
             }),
         }
     }
+
+    /// Derive the legacy Form B [`TargetDeviceState`] view directly from a
+    /// canonical [`cua_devices::TargetRecord`] without maintaining a parallel state machine.
+    #[must_use]
+    pub fn from_device_record(
+        record: &cua_devices::TargetRecord,
+        emergency_latched: bool,
+    ) -> Self {
+        if emergency_latched || record.control.holder == cua_devices::ControlHolder::Human {
+            return Self::HumanTakeover;
+        }
+        match record.connection.phase {
+            cua_devices::ConnectionPhase::NeedsAuth => Self::ConnectedPendingAuth,
+            cua_devices::ConnectionPhase::Ready => {
+                let can_input = record.caps.usable.iter().any(|c| c == "input");
+                let can_observe = record.caps.usable.iter().any(|c| c == "observe");
+                if can_input {
+                    Self::OnlineControllable
+                } else if can_observe {
+                    Self::ViewOnly
+                } else {
+                    Self::OnlineObserved
+                }
+            }
+            cua_devices::ConnectionPhase::Connecting
+            | cua_devices::ConnectionPhase::Verifying
+            | cua_devices::ConnectionPhase::Degraded
+            | cua_devices::ConnectionPhase::Ambiguous => Self::OnlineObserved,
+            cua_devices::ConnectionPhase::Detached
+            | cua_devices::ConnectionPhase::Stopped
+            | cua_devices::ConnectionPhase::Lost
+            | cua_devices::ConnectionPhase::Disconnecting => match record.presence {
+                cua_devices::TargetPresence::Online | cua_devices::TargetPresence::Discovered => {
+                    Self::OnlineObserved
+                }
+                _ => Self::Offline,
+            },
+        }
+    }
 }
 
 /// Logical or physical surface bounds of a target device in pixels.

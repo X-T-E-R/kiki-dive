@@ -1,4 +1,4 @@
-// Ported from upstream vercel-labs/agent-desktop (crates/windows/src/actions/value_write.rs:55-116)
+// Ported from donors/agent-desktop/crates/windows/src/actions/value_write.rs:55-116
 //!
 //! Native `EM_REPLACESEL`, ValuePattern, RangeValuePattern and
 //! LegacyIAccessible `SetValue` writes for `SetValue` and `Clear`.

@@ -320,7 +320,7 @@ rl.on('line', (line) => {
   return { workDir, binDir, scriptPath, logPath, fakeBinaryPath };
 }
 
-test('manifest, sync-manifest --check, 5-tool compact surface, settings defaults, and registration invariants', async () => {
+test('manifest, sync-manifest --check, 6-tool compact surface, settings defaults, and registration invariants', async () => {
   const syncCheck = spawnSync(
     process.execPath,
     [path.join(pluginRoot, 'scripts/sync-manifest.mjs'), '--check'],
@@ -341,19 +341,19 @@ test('manifest, sync-manifest --check, 5-tool compact surface, settings defaults
   assert.match(manifest.systemPrompt, /plugin__kiki_dive__/);
 
   const xk = manifest['x-kiki'];
-  assert.deepEqual(xk.slots, ['E5:prompt-context', 'E8:tool-pipeline', 'E12:server-gui-slots']);
+  assert.deepEqual(xk.slots, ['E5:prompt-context', 'E12:server-gui-slots']);
   assert.deepEqual(xk.panels, [
-    { schemaVersion: 1, id: 'preview', label: 'Dive Preview', slot: 'workspace', path: './panel.html' },
+    { schemaVersion: 1, id: 'preview', label: 'Dive Preview', slot: 'workspace', icon: 'panel', path: './panel.html' },
   ]);
-  for (const bin of ['cua-kiki-bridge', 'kikidive', 'rust-cua', 'powershell.exe', 'pwsh', 'osascript', 'xdotool', 'ydotool', 'grim']) {
+  for (const bin of ['cua-kiki-bridge', 'kikidive', 'rust-cua', 'adb', 'ssh', 'uuyc-cli', 'v42', 'powershell.exe', 'pwsh', 'osascript', 'xdotool', 'ydotool', 'grim']) {
     assert.ok(xk.permissions.exec.includes(bin), `permissions.exec missing ${bin}`);
   }
 
   assert.deepEqual(xk.settings, DIVE_SETTINGS_SCHEMA);
   assert.deepEqual(xk.tools, definitions);
 
-  // Strictly 5 tools: 3 inline, 2 deferred, zero overlap with cua_*
-  assert.equal(definitions.length, 5);
+  // Strictly 6 tools: 3 inline, 3 deferred, zero overlap with cua_*
+  assert.equal(definitions.length, 6);
   assert.deepEqual(
     definitions.map((t) => [t.name, t.disclosure]),
     [
@@ -362,6 +362,7 @@ test('manifest, sync-manifest --check, 5-tool compact surface, settings defaults
       ['dive_act', 'inline'],
       ['dive_windows', 'deferred'],
       ['dive_run', 'deferred'],
+      ['dive_control', 'deferred'],
     ],
   );
 
@@ -405,7 +406,7 @@ test('manifest, sync-manifest --check, 5-tool compact surface, settings defaults
   assert.equal(typeof handlePanelRequest, 'function');
   assert.equal(typeof openPanelStream, 'function');
   assert.equal(typeof slots['E5:prompt-context'], 'function');
-  assert.equal(typeof slots['E8:tool-pipeline'], 'function');
+  assert.equal(slots['E8:tool-pipeline'], undefined);
   assert.equal(typeof slots['E12:server-gui-slots'], 'function');
 });
 
@@ -571,7 +572,7 @@ test('cross-plugin kiki.cua.provider.v1 bus shares uu:*, pve:*, and v42:* remote
       async listTargets() {
         return [
           {
-            id: 'uu:1000001',
+            id: 'uu:1516862',
             kind: 'remote-desktop',
             label: 'Workshop PC',
             platform: 'windows',
@@ -653,24 +654,30 @@ test('cross-plugin kiki.cua.provider.v1 bus shares uu:*, pve:*, and v42:* remote
   });
 
   try {
-    const listed = JSON.parse((await service.executeTool('dive_targets', { action: 'list' }, {})).output);
+    // L0 list returns instantaneously without probing providers; explicit refresh discovers live providers
+    const coldList = JSON.parse((await service.executeTool('dive_targets', { action: 'list' }, {})).output);
+    assert.equal(coldList.ok, true);
+    assert.equal(coldList.freshness, 'cold');
+
+    const listed = JSON.parse((await service.executeTool('dive_targets', { action: 'refresh' }, {})).output);
     assert.equal(listed.ok, true);
+    assert.equal(listed.freshness, 'fresh');
     const ids = listed.targets.map((t) => t.id);
     assert.ok(ids.includes('local:primary'));
-    assert.ok(ids.includes('uu:1000001'));
+    assert.ok(ids.includes('uu:1516862'));
     assert.ok(ids.includes('pve:campus:103'));
     assert.ok(ids.includes('v42:i-demo:desktop'));
 
-    const obs = await service.executeTool('dive_observe', { targetId: 'uu:1000001', overlay: 'grid' }, {});
+    const obs = await service.executeTool('dive_observe', { targetId: 'uu:1516862', overlay: 'grid' }, {});
     assert.equal(Boolean(obs.isError), false);
     const obsMeta = JSON.parse(obs.output[0].text);
-    assert.equal(obsMeta.targetId, 'uu:1000001');
+    assert.equal(obsMeta.targetId, 'uu:1516862');
     assert.equal(obsMeta.providerId, 'kiki-uu-remote');
     const imgUrl = obs.output[1].imageUrl.url;
     assert.ok(isValidPngBuffer(Buffer.from(imgUrl.replace(/^data:image\/png;base64,/, ''), 'base64')));
 
     const actRes = await service.executeTool('dive_act', {
-      targetId: 'uu:1000001',
+      targetId: 'uu:1516862',
       actions: [{ kind: 'click', x: 500, y: 500 }],
       observeAfter: false,
     }, {});
@@ -679,7 +686,7 @@ test('cross-plugin kiki.cua.provider.v1 bus shares uu:*, pve:*, and v42:* remote
 
     const panelActRes = await service.handlePanelRequest(
       'action',
-      { targetId: 'uu:1000001', kind: 'click', x: 250, y: 250 },
+      { targetId: 'uu:1516862', kind: 'click', x: 250, y: 250 },
       {},
       { fromHumanPanel: true },
     );
@@ -690,7 +697,7 @@ test('cross-plugin kiki.cua.provider.v1 bus shares uu:*, pve:*, and v42:* remote
     // Engage remote takeover -> 409 blocks dive_act
     uuTakeover = true;
     const blocked = await service.executeTool('dive_act', {
-      targetId: 'uu:1000001',
+      targetId: 'uu:1516862',
       actions: [{ kind: 'click', x: 500, y: 500 }],
       observeAfter: false,
     }, {});
@@ -841,12 +848,14 @@ if (mode === 'ok') {
 
       // 4) Manual Human Takeover blocks dive_run before spawning CLI
       cliMode = 'ok';
-      const beforeCount = spawnedCalls.length;
+      const beforeTakeoverCount = spawnedCalls.length;
       await runService.executeTool('dive_targets', { action: 'takeover', targetId: 'local:primary', takeoverActive: true }, {});
+      const beforeBlockedRunCount = spawnedCalls.length;
       const blockedRun = await runService.executeTool('dive_run', { prompt: 'Should be blocked' }, {});
       assert.equal(blockedRun.isError, true);
       assert.equal(JSON.parse(blockedRun.output).code, 'human_takeover_active');
-      assert.equal(spawnedCalls.length, beforeCount);
+      assert.equal(spawnedCalls.length, beforeBlockedRunCount);
+      assert.equal(spawnedCalls.slice(beforeTakeoverCount).some((c) => c.args.includes('run')), false);
     } finally {
       await runService.dispose();
     }
@@ -925,7 +934,7 @@ test('autoYield defaults to false (normal mouse moves do not interrupt dive_act)
   }
 });
 
-test('E5/E8/E12 extension slots use distinct dive-* IDs and cover all 5 dive_* tools without colliding with kiki-cua', async () => {
+test('E5/E8/E12 extension slots use distinct dive-* IDs and cover all 6 dive_* tools without colliding with kiki-cua', async () => {
   const workDir = await makeIsolatedTmpDir('slots');
   const service = createDiveService({
     localDriver: createTestDriver(),
@@ -946,10 +955,9 @@ test('E5/E8/E12 extension slots use distinct dive-* IDs and cover all 5 dive_* t
     assert.equal(slashSlot.command, 'dive-preview');
 
     const toolCard = desc.guiSlots.find((s) => s.slot === 'tool-card-renderer');
-    assert.deepEqual(toolCard.toolNames, ['dive_targets', 'dive_observe', 'dive_act', 'dive_windows', 'dive_run']);
-
-    const pipe = await diveSlots['E8:tool-pipeline']({ args: { prompt: 'x' } });
-    assert.deepEqual(pipe, { action: 'continue', args: { prompt: 'x' } });
+    assert.deepEqual(toolCard.toolNames, ['dive_targets', 'dive_observe', 'dive_act', 'dive_windows', 'dive_run', 'dive_control']);
+    assert.ok(desc.guiSlots.every((s) => typeof s.icon === 'string' && s.icon.length > 0), 'Every E12 GUI slot must explicitly declare icon');
+    assert.equal(diveSlots['E8:tool-pipeline'], undefined, 'Dead E8 passthrough handler must be removed');
   } finally {
     await service.dispose();
     await rm(workDir, { recursive: true, force: true });
@@ -1006,7 +1014,7 @@ test('Kiki hostRunner JSON-RPC lifecycle (handshake, register, activate, panel-r
     const registeredNames = events
       .filter((e) => e.method === 'register')
       .map((e) => e.params.tool.name);
-    assert.deepEqual(registeredNames, ['dive_targets', 'dive_observe', 'dive_act', 'dive_windows', 'dive_run']);
+    assert.deepEqual(registeredNames, ['dive_targets', 'dive_observe', 'dive_act', 'dive_windows', 'dive_run', 'dive_control']);
 
     const actRes = await rpcCall(2, 'activate', {
       settings: { driverBackend: 'legacy', defaultMaxWidth: 1280, autoYield: false },

@@ -1,0 +1,98 @@
+{
+  "default_coexistence": {
+    "auto_yield": false,
+    "effective_deadband_px": 0,
+    "operation_mode": "preferred"
+  },
+  "host_arch": "x86_64",
+  "host_os": "windows",
+  "package": "WU-0.1",
+  "samples": {
+    "high_priority_stop_over_32_queued_and_blocked_apply": {
+      "initial_epoch": 1,
+      "latency_ms": 0,
+      "post_stop_epoch": 2,
+      "release_all_inputs_calls_at_stop": 1,
+      "response": {
+        "stopped": {
+          "applied_prefix": 0,
+          "cleanup_confirmed": true,
+          "in_flight_unknown": true,
+          "latched_epoch": 2
+        }
+      }
+    },
+    "incompatible_protocol_v99_rejected": {
+      "error": {
+        "code": "protocol_mismatch",
+        "message": "IPC protocol v2 required: protocol version mismatch: expected 2, got 99"
+      }
+    },
+    "observe_jpeg_ok": {
+      "decoded_dimensions": [
+        64,
+        64
+      ],
+      "observation_id": 1
+    },
+    "recovery_after_monitor_disconnect_auto_yield_off": {
+      "submitted": {
+        "receipt": {
+          "execution_ms": 0,
+          "observation_id": 2,
+          "queued_ms": 0
+        }
+      }
+    },
+    "same_class_client_b_busy": {
+      "busy": {
+        "owner": "cli"
+      }
+    },
+    "same_class_client_b_release_spoof": {
+      "error": {
+        "code": "holder_mismatch",
+        "message": "Lease holder mismatch: Only the lease holder may release this lease"
+      }
+    },
+    "same_class_client_b_submit_spoof": {
+      "error": {
+        "code": "holder_mismatch",
+        "message": "Lease holder mismatch: Execution lease holder identity mismatch"
+      }
+    },
+    "stale_pre_stop_lease_after_resume_rejected": {
+      "error": {
+        "code": "lease_invalid",
+        "message": "Invalid lease: Execution lease epoch is stale"
+      }
+    },
+    "stale_pre_stop_obs_after_resume_rejected": {
+      "error": {
+        "code": "invalid_request",
+        "message": "Observation 1 no longer matches the display geometry"
+      }
+    },
+    "submit_after_human_motion_scroll_click_key": {
+      "submitted": {
+        "receipt": {
+          "execution_ms": 0,
+          "observation_id": 1,
+          "queued_ms": 0
+        }
+      }
+    },
+    "submit_after_ordinary_release_rejected": {
+      "error": {
+        "code": "lease_invalid",
+        "message": "Invalid lease: No active lease matches the presented token"
+      }
+    },
+    "submit_after_ttl_expiry_rejected": {
+      "error": {
+        "code": "lease_expired",
+        "message": "Execution lease has expired"
+      }
+    }
+  }
+}

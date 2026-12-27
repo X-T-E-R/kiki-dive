@@ -1,0 +1,95 @@
+{
+  "canvas_dimensions": {
+    "height": 2160,
+    "width": 3840
+  },
+  "checks": {
+    "bidirectional_inverse_error_px": 0.0,
+    "f7_to_f8_save_to_delete_rejected_code": "capture_scene_revision_mismatch",
+    "first_click_crop_a_admitted_save": "Pass",
+    "oversized_9600x4320_tile_count": 6,
+    "oversized_overlap_dedup_exact_coords": [
+      3984,
+      200
+    ],
+    "parent_f7_rejected_code": "capture_consumed",
+    "passive_and_preview_non_consuming_non_renewing": "Pass",
+    "same_frame_hd_pixel_exact_match": "Pass",
+    "sibling_crop_b_rejected_code": "capture_consumed",
+    "target_resize_rejected_code": "capture_frame_mismatch",
+    "ttl_expiry_rejected_code": "capture_expired",
+    "worker_absent_native_zoom_independent": "Pass"
+  },
+  "crops": {
+    "crop_a": {
+      "local_center": [
+        480.0,
+        300.0
+      ],
+      "rect": [
+        1440,
+        780,
+        960,
+        600
+      ],
+      "sha256": "daec3fb0e17e7c0b1f0452f2b612b401ab6fea8aa063a918c6c28e7bbd37551f"
+    },
+    "crop_b": {
+      "local_center": [
+        240.0,
+        180.0
+      ],
+      "rect": [
+        1680,
+        900,
+        960,
+        600
+      ],
+      "sha256": "41ae52ccf2dd409ed0653d5e4a81b298d872de51a9aa3ef537feda38618104ef"
+    },
+    "f7_full": {
+      "bytes": 178026,
+      "sha256": "20b94b73b808e97b712f6905d205eaf88d211c93255ecd84ceeabebd8f1bddb4"
+    },
+    "f8_mutated_crop": {
+      "rect": [
+        1440,
+        780,
+        960,
+        600
+      ],
+      "sha256": "2813f92e3d04d8ebcb71955aca6447e03e4416cf41b2100e40a96e5e9cdcd85e"
+    }
+  },
+  "deliverable": "V1",
+  "honest_gaps": [
+    {
+      "component": "OmniParser v2 ONNX (icon_detect) & PP-OCRv5 real weights",
+      "reason": "Local hash-pinned ONNX weights and onnxruntime.dll are not pre-downloaded on this machine; real_models.rs remains #[ignore].",
+      "repro_command": "python model-packs/fetch_model_packs.py --pack omniparser-v2-onnx-agpl --dest model-packs/downloads",
+      "status": "Gap"
+    },
+    {
+      "component": "OmniParser v3 TorchScript (icon_detect_v3 YOLOv9-E MIT) & icon_caption (Florence-2 MIT)",
+      "reason": "Local 281 MB TorchScript / 1.08 GB safetensors weights and torchvision/transformers are not installed on this host.",
+      "repro_command": "python model-packs/fetch_model_packs.py --pack omniparser-v3-torchscript-mit --dest model-packs/downloads && python workers/omniparser-v3/benchmark_compare.py --v3-weights-dir model-packs/downloads",
+      "status": "Gap"
+    },
+    {
+      "component": "Chinese PP-OCRv5 dictionary (zh-CN)",
+      "reason": "Upstream artifacts.lock.json pins only en_PP-OCRv5_mobile_rec_onnx; Chinese recognizer weights and character dictionary require separate hash pinning.",
+      "status": "Gap"
+    }
+  ],
+  "primary_button_bounds": {
+    "center": [
+      1920.0,
+      1080.0
+    ],
+    "height": 120,
+    "width": 320,
+    "x": 1760,
+    "y": 1020
+  },
+  "work_unit": "WU-2.1"
+}

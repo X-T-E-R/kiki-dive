@@ -9,6 +9,7 @@ pub mod codec;
 pub mod contracts;
 pub mod key_ref;
 pub mod local_guard;
+pub mod provider_probe;
 pub mod realtime;
 pub mod routing;
 pub mod tool_catalog;

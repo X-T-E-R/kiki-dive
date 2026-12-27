@@ -426,6 +426,12 @@ trait Surfaces {
     fn capture_excluded(&self) -> ResultOf<bool> {
         Ok(false)
     }
+    /// Optional thread-safe live check for whether capture exclusion (`WDA_EXCLUDEFROMCAPTURE`)
+    /// is currently active on every mounted HUD surface. Returning `None` falls back to
+    /// synchronous `Command::Hide` on capture.
+    fn live_capture_exclusion_probe(&self) -> Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>> {
+        None
+    }
     fn workspace(&self) -> ResultOf<Rect>;
     fn draw(
         &mut self,
@@ -441,7 +447,9 @@ trait Surfaces {
         canvas: &Pixmap,
         workspace: Rect,
         visible: bool,
+        damage: Option<&[Rect]>,
     ) -> ResultOf<()> {
+        let _ = damage;
         if let Some(empty_pill) = Pixmap::new(1, 1) {
             self.draw(
                 Some(canvas),
@@ -537,6 +545,11 @@ impl PresentationSlot {
         if matches!(*state, SlotState::Active(id) if ticket.is_none_or(|t| t == id)) {
             *state = SlotState::Empty;
         }
+    }
+
+    fn is_active(&self, ticket: PresentationTicket) -> bool {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(*state, SlotState::Active(id) if id == ticket)
     }
 }
 

@@ -57,6 +57,7 @@ struct BatchProbeDesktop {
     inner: Arc<FakeDesktop>,
     fail_on_call: AtomicUsize,
     apply_calls: AtomicUsize,
+    observe_calls: AtomicUsize,
     background_input: bool,
     applied: Mutex<Vec<Primitive>>,
 }
@@ -75,9 +76,14 @@ impl BatchProbeDesktop {
             inner: Arc::new(inner),
             fail_on_call: AtomicUsize::new(0),
             apply_calls: AtomicUsize::new(0),
+            observe_calls: AtomicUsize::new(0),
             background_input,
             applied: Mutex::new(Vec::new()),
         })
+    }
+
+    fn observe_calls(&self) -> usize {
+        self.observe_calls.load(Ordering::SeqCst)
     }
 
     fn fail_on_nth_apply(&self, nth: usize) {
@@ -92,6 +98,7 @@ impl BatchProbeDesktop {
 
 impl DesktopBackend for BatchProbeDesktop {
     fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+        self.observe_calls.fetch_add(1, Ordering::SeqCst);
         let inner = Arc::clone(&self.inner);
         Box::pin(async move { inner.observe(request).await })
     }
@@ -606,4 +613,493 @@ async fn batch_feedback_preserves_background_strict_capable_backends() {
         receipt.items[0]
     );
     assert_eq!(clicks(&harness.overlay.cues()), vec![(370, 295)]);
+}
+
+#[tokio::test]
+async fn pure_inplace_release_fast_path_skips_capture_and_stale_observation_check() {
+    let harness = start_harness(ExecutionMode::Standard, false, false).await;
+    let lease = harness
+        .control
+        .acquire_lease(
+            ClientIdentity::new(
+                "release-fast-test",
+                GrantOwner::Cli,
+                Some(std::process::id()),
+            ),
+            InputDomain::local_desktop(),
+            Some(Duration::from_secs(30)),
+        )
+        .await
+        .expect("acquire lease")
+        .expect("lease granted");
+    let obs = harness
+        .control
+        .observe(CaptureRequest::default())
+        .await
+        .expect("initial observe");
+    let status = harness.control.status().await.expect("status");
+    // Prime held key + mouse button using our lease.
+    let prime = harness
+        .control
+        .submit_core_with_lease(
+            lease.clone(),
+            Envelope {
+                session_id: status.session_id.clone(),
+                generation_id: status.generation_id,
+                scene_revision: status.scene_revision,
+                observation_id: Some(obs.observation_id),
+                seq: status.next_seq,
+                command_id: "prime-held-1".into(),
+            },
+            CoreAction::Batch {
+                steps: vec![
+                    CoreAction::KeyDown {
+                        key: "Control".into(),
+                    },
+                    CoreAction::MouseDown {
+                        target: Some(point(0.25, 0.5)),
+                        button: MouseButton::Left,
+                    },
+                ],
+            },
+        )
+        .await
+        .expect("prime held inputs");
+    let ResultMsg::Batch(prime_receipt) = prime else {
+        panic!("expected ResultMsg::Batch, got {prime:?}");
+    };
+    assert_eq!(prime_receipt.items.len(), 2);
+    assert!(
+        prime_receipt
+            .items
+            .iter()
+            .all(|i| i.outcome == StepOutcome::Executed)
+    );
+    assert_eq!(harness.desktop.inner.held_buttons(), vec![MouseButton::Left]);
+    let obs_before = harness.desktop.observe_calls();
+
+    // 1. Pure in-place cleanup batch with an explicitly STALE observation_id must succeed
+    //    without performing any desktop screenshot capture.
+    let status = harness.control.status().await.expect("status");
+    let stale_release = harness
+        .control
+        .submit_core_with_lease(
+            lease.clone(),
+            Envelope {
+                session_id: status.session_id.clone(),
+                generation_id: status.generation_id,
+                scene_revision: status.scene_revision,
+                observation_id: Some(999_999),
+                seq: status.next_seq,
+                command_id: "release-stale-batch-1".into(),
+            },
+            CoreAction::Batch {
+                steps: vec![
+                    CoreAction::KeyUp {
+                        key: "Control".into(),
+                    },
+                    CoreAction::MouseUp {
+                        target: None,
+                        button: MouseButton::Left,
+                    },
+                ],
+            },
+        )
+        .await
+        .expect("pure release batch with stale observation_id must succeed");
+    let ResultMsg::Batch(receipt) = stale_release else {
+        panic!("expected ResultMsg::Batch, got {stale_release:?}");
+    };
+    assert_eq!(receipt.items.len(), 2);
+    assert!(
+        receipt
+            .items
+            .iter()
+            .all(|i| i.outcome == StepOutcome::Executed)
+    );
+    assert!(receipt.held.buttons.is_empty());
+    assert_eq!(
+        harness.desktop.observe_calls(),
+        obs_before,
+        "pure in-place release batch must perform 0 desktop captures"
+    );
+
+    // 2. Single-step KeyUp / unpositioned MouseUp / ReleaseAll must also perform 0 captures.
+    for (idx, action) in [
+        Action::KeyUp {
+            key: "Shift".into(),
+        },
+        Action::MouseUp {
+            target: None,
+            button: MouseButton::Left,
+        },
+        Action::ReleaseAll,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let st = harness.control.status().await.expect("status");
+        let res = harness
+            .control
+            .submit_with_lease(
+                lease.clone(),
+                Envelope {
+                    session_id: st.session_id,
+                    generation_id: st.generation_id,
+                    scene_revision: st.scene_revision,
+                    observation_id: None,
+                    seq: st.next_seq,
+                    command_id: format!("single-release-{idx}"),
+                },
+                Update::Ready(action),
+            )
+            .await
+            .expect("single-step in-place release must succeed");
+        assert!(
+            matches!(res, ResultMsg::Executed { .. }),
+            "expected Executed for single-step release #{idx}, got {res:?}"
+        );
+    }
+    assert_eq!(
+        harness.desktop.observe_calls(),
+        obs_before,
+        "single-step KeyUp/MouseUp(None)/ReleaseAll must perform 0 desktop captures"
+    );
+
+    // 3. Negative control: a coordinate-bearing Click batch with a stale observation_id
+    //    must STILL fail closed with Stale observation.
+    let st = harness.control.status().await.expect("status");
+    let stale_click = harness
+        .control
+        .submit_core_with_lease(
+            lease,
+            Envelope {
+                session_id: st.session_id,
+                generation_id: st.generation_id,
+                scene_revision: st.scene_revision,
+                observation_id: Some(999_999),
+                seq: st.next_seq,
+                command_id: "stale-click-must-fail".into(),
+            },
+            CoreAction::Batch {
+                steps: vec![click_target(point(0.5, 0.5))],
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            stale_click,
+            Ok(ResultMsg::Nack { ref reason, .. }) if reason.contains("Stale observation")
+        ),
+        "coordinate-bearing batch with stale observation_id must still be rejected with Nack(Stale observation): {stale_click:?}"
+    );
+}
+
+#[tokio::test]
+async fn r1_01_cold_release_and_dpi_change_preserves_other_held_keys() {
+    let harness = start_harness(ExecutionMode::Standard, false, false).await;
+    let lease = harness
+        .control
+        .acquire_lease(
+            ClientIdentity::new(
+                "r1-01-release-test",
+                GrantOwner::Cli,
+                Some(std::process::id()),
+            ),
+            InputDomain::local_desktop(),
+            Some(Duration::from_secs(30)),
+        )
+        .await
+        .expect("acquire lease")
+        .expect("lease granted");
+    assert_eq!(harness.desktop.observe_calls(), 0);
+
+    // 1. Cold start with 0 prior observations: both batch and single-step in-place releases
+    //    must execute without requiring any observation or display capture.
+    let st = harness.control.status().await.expect("status");
+    let cold_batch = harness
+        .control
+        .submit_core_with_lease(
+            lease.clone(),
+            Envelope {
+                session_id: st.session_id.clone(),
+                generation_id: st.generation_id,
+                scene_revision: st.scene_revision,
+                observation_id: None,
+                seq: st.next_seq,
+                command_id: "r1-01-cold-batch".into(),
+            },
+            CoreAction::Batch {
+                steps: vec![
+                    CoreAction::KeyUp {
+                        key: "Shift".into(),
+                    },
+                    CoreAction::MouseUp {
+                        target: None,
+                        button: MouseButton::Left,
+                    },
+                ],
+            },
+        )
+        .await
+        .expect("cold batch release must succeed");
+    let ResultMsg::Batch(cold_receipt) = cold_batch else {
+        panic!("expected Batch, got {cold_batch:?}");
+    };
+    assert!(
+        cold_receipt
+            .items
+            .iter()
+            .all(|i| i.outcome == StepOutcome::Executed),
+        "cold batch release items must all execute: {cold_receipt:?}"
+    );
+
+    let st = harness.control.status().await.expect("status");
+    let cold_single = harness
+        .control
+        .submit_with_lease(
+            lease.clone(),
+            Envelope {
+                session_id: st.session_id,
+                generation_id: st.generation_id,
+                scene_revision: st.scene_revision,
+                observation_id: None,
+                seq: st.next_seq,
+                command_id: "r1-01-cold-single".into(),
+            },
+            Update::Ready(Action::KeyUp {
+                key: "Shift".into(),
+            }),
+        )
+        .await
+        .expect("cold single KeyUp must succeed");
+    assert!(
+        matches!(cold_single, ResultMsg::Executed { .. }),
+        "cold single KeyUp must return Executed: {cold_single:?}"
+    );
+    assert_eq!(
+        harness.desktop.observe_calls(),
+        0,
+        "cold in-place releases must perform 0 desktop captures"
+    );
+
+    // 2. Hold both Shift and Control, then mutate display scale_factor (topology change).
+    //    Releasing ONLY Shift must succeed and MUST NOT release Control!
+    let obs = harness
+        .control
+        .observe(CaptureRequest::default())
+        .await
+        .expect("observe");
+    let st = harness.control.status().await.expect("status");
+    let hold = harness
+        .control
+        .submit_core_with_lease(
+            lease.clone(),
+            Envelope {
+                session_id: st.session_id,
+                generation_id: st.generation_id,
+                scene_revision: st.scene_revision,
+                observation_id: Some(obs.observation_id),
+                seq: st.next_seq,
+                command_id: "r1-01-hold-both".into(),
+            },
+            CoreAction::Batch {
+                steps: vec![
+                    CoreAction::KeyDown {
+                        key: "Shift".into(),
+                    },
+                    CoreAction::KeyDown {
+                        key: "Control".into(),
+                    },
+                ],
+            },
+        )
+        .await
+        .expect("hold Shift+Control");
+    assert!(matches!(hold, ResultMsg::Batch(ref r) if r.held.keys.len() == 2));
+
+    // Change DPI scale_factor from 1.0 -> 1.25 so prior observation geometry is stale.
+    harness
+        .desktop
+        .inner
+        .set_monitors(vec![MonitorInfo {
+            id: "primary".into(),
+            bounds: SOURCE_BOUNDS,
+            scale_factor: 1.25,
+            primary: true,
+            work_area: None,
+        }])
+        .expect("update scale_factor");
+
+    let st = harness.control.status().await.expect("status");
+    let release_shift = harness
+        .control
+        .submit_core_with_lease(
+            lease.clone(),
+            Envelope {
+                session_id: st.session_id,
+                generation_id: st.generation_id,
+                scene_revision: st.scene_revision,
+                observation_id: Some(obs.observation_id),
+                seq: st.next_seq,
+                command_id: "r1-01-release-shift-after-dpi".into(),
+            },
+            CoreAction::Batch {
+                steps: vec![CoreAction::KeyUp {
+                    key: "Shift".into(),
+                }],
+            },
+        )
+        .await
+        .expect("release Shift after DPI change must succeed");
+    let ResultMsg::Batch(rel_receipt) = release_shift else {
+        panic!("expected Batch, got {release_shift:?}");
+    };
+    assert_eq!(rel_receipt.items[0].outcome, StepOutcome::Executed);
+    assert_eq!(
+        rel_receipt.held.keys,
+        vec!["Control".to_owned()],
+        "releasing Shift after DPI change must keep Control held!"
+    );
+
+    // 3. Negative control: mixed batch with positioned MouseUp(Some(point)) under stale obs
+    //    must still be rejected with zero execution.
+    let applied_before = harness.desktop.applied().len();
+    let st = harness.control.status().await.expect("status");
+    let mixed = harness
+        .control
+        .submit_core_with_lease(
+            lease,
+            Envelope {
+                session_id: st.session_id,
+                generation_id: st.generation_id,
+                scene_revision: st.scene_revision,
+                observation_id: Some(999_999),
+                seq: st.next_seq,
+                command_id: "r1-01-mixed-positioned-mouseup".into(),
+            },
+            CoreAction::Batch {
+                steps: vec![
+                    CoreAction::KeyUp {
+                        key: "Control".into(),
+                    },
+                    CoreAction::MouseUp {
+                        target: Some(point(0.5, 0.5)),
+                        button: MouseButton::Left,
+                    },
+                ],
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            mixed,
+            Ok(ResultMsg::Nack { ref reason, .. }) if reason.contains("Stale observation")
+        ),
+        "mixed positioned MouseUp batch with stale observation must be rejected: {mixed:?}"
+    );
+    assert_eq!(
+        harness.desktop.applied().len(),
+        applied_before,
+        "rejected mixed batch must execute zero primitives"
+    );
+}
+
+#[tokio::test]
+async fn r1_05_inplace_cleanup_retry_after_new_observation_replays_exact_receipt() {
+    let harness = start_harness(ExecutionMode::Standard, false, false).await;
+    let lease = harness
+        .control
+        .acquire_lease(
+            ClientIdentity::new(
+                "r1-05-idempotency-test",
+                GrantOwner::Cli,
+                Some(std::process::id()),
+            ),
+            InputDomain::local_desktop(),
+            Some(Duration::from_secs(30)),
+        )
+        .await
+        .expect("acquire lease")
+        .expect("lease granted");
+    let obs1 = harness
+        .control
+        .observe(CaptureRequest::default())
+        .await
+        .expect("observe 1");
+    let st = harness.control.status().await.expect("status");
+    let env = Envelope {
+        session_id: st.session_id,
+        generation_id: st.generation_id,
+        scene_revision: st.scene_revision,
+        observation_id: Some(obs1.observation_id),
+        seq: st.next_seq,
+        command_id: "r1-05-retry-1".into(),
+    };
+    let steps = vec![CoreAction::KeyUp {
+        key: "Shift".into(),
+    }];
+
+    let first = harness
+        .control
+        .submit_core_with_lease(
+            lease.clone(),
+            env.clone(),
+            CoreAction::Batch {
+                steps: steps.clone(),
+            },
+        )
+        .await
+        .expect("first cleanup submit");
+    let ResultMsg::Batch(first_receipt) = first else {
+        panic!("expected Batch, got {first:?}");
+    };
+    assert_eq!(first_receipt.items[0].outcome, StepOutcome::Executed);
+    assert_eq!(harness.desktop.applied().len(), 1);
+
+    // Interleave a new observation so local_observation_id advances (obs1 -> obs2).
+    let obs2 = harness
+        .control
+        .observe(CaptureRequest::default())
+        .await
+        .expect("observe 2");
+    assert_ne!(obs2.observation_id, obs1.observation_id);
+
+    // Exact retry must return the cached idempotent receipt with 0 extra executions.
+    let retry = harness
+        .control
+        .submit_core_with_lease(
+            lease.clone(),
+            env.clone(),
+            CoreAction::Batch { steps },
+        )
+        .await
+        .expect("exact retry after new observation must replay cached receipt");
+    let ResultMsg::Batch(retry_receipt) = retry else {
+        panic!("expected replayed Batch, got {retry:?}");
+    };
+    assert_eq!(retry_receipt, first_receipt);
+    assert_eq!(
+        harness.desktop.applied().len(),
+        1,
+        "idempotent replay must not re-execute desktop input"
+    );
+
+    // Different payload with the same command_id must still fail with Conflict.
+    let conflict = harness
+        .control
+        .submit_core_with_lease(
+            lease,
+            env,
+            CoreAction::Batch {
+                steps: vec![CoreAction::KeyUp {
+                    key: "Control".into(),
+                }],
+            },
+        )
+        .await;
+    assert!(
+        conflict.is_err(),
+        "mutated payload on consumed command_id must return conflict error: {conflict:?}"
+    );
 }

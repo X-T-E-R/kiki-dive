@@ -1,4 +1,4 @@
-//! Outbound TTS synthesis contracts and backends.
+//! Outbound TTS synthesis contracts and backends (`USER_MESSAGE_AND_TOOL_MAPPING_63A.md` §4).
 //!
 //! Synthesis is strictly orthogonal to STT (`crate::models::speech`): every
 //! backend implements the thin [`Synthesize`] trait yielding 24 kHz mono s16le
@@ -189,7 +189,7 @@ pub fn decode_wav_pcm16_to_24k(bytes: &[u8]) -> Result<Pcm, ModelError> {
 }
 
 /// Build the single authoritative TTS synthesizer and normalized synthesis request
-/// from resolved full-build configuration, local credentials, and optional resident `VoiceRuntime`.
+/// from resolved Form B configuration, local credentials, and optional resident `VoiceRuntime`.
 #[cfg(feature = "voice-hub")]
 pub fn build_tts_backend_with_voice_runtime(
     app: &crate::config::AppConfig,
@@ -208,7 +208,7 @@ pub fn build_tts_backend_with_voice_runtime(
 }
 
 /// Build the single authoritative TTS synthesizer and normalized synthesis request
-/// from resolved full-build configuration and local credentials.
+/// from resolved Form B configuration and local credentials.
 pub fn build_tts_backend(
     app: &crate::config::AppConfig,
     store: &crate::config::EnvFileStore,

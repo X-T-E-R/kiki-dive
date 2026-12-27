@@ -3,7 +3,7 @@
 //!
 //! Design mirrors Marvis' `sherpa_models/manager.rs` (shared download job +
 //! commit gate + subscriber callbacks) and Handy's `managers/model/` download
-//! flow (resumable transfer, registry receipts), adapted to the
+//! flow (resumable transfer, registry receipts), adapted to the Wave 3
 //! `cua_contract::voice_hub` shapes and `deskdive` receipt/lock primitives.
 
 mod endpoint;

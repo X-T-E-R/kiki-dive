@@ -340,6 +340,52 @@ impl SurfaceRouter {
             .any(|s| s.role == HitRole::Direct && s.surface.control().is_some())
     }
 
+    /// Snapshot the latest published source frame proof for one tile (never the compositor
+    /// redraw sequence). Returns `(observation_id_str, numeric_id, is_placeholder_or_stale)`.
+    #[must_use]
+    pub fn operator_tile_snapshot(&self, tile_id: &str) -> Option<(String, Option<u64>, bool)> {
+        self.operator_tile_snapshot_with_image(tile_id)
+            .map(|(id, num, stale, _)| (id, num, stale))
+    }
+
+    /// Snapshot the latest published source frame proof AND decoded live RGBA image for one tile.
+    /// Returns `(observation_id_str, numeric_id, is_placeholder_or_stale, live_rgba)`.
+    #[must_use]
+    pub fn operator_tile_snapshot_with_image(
+        &self,
+        tile_id: &str,
+    ) -> Option<(String, Option<u64>, bool, Option<Arc<RgbaImage>>)> {
+        let slot = self.slots.iter().find(|s| s.tile_id.0 == tile_id)?;
+        let raw_state = slot.rx.borrow().clone();
+        let effective = apply_staleness_check(&raw_state, slot.stale_after, Instant::now());
+        match effective.as_ref() {
+            TileState::Live(frame) => {
+                let (id_str, numeric) = match &frame.proof {
+                    ProviderObservation::LocalE1 { observation_id, .. } => {
+                        (observation_id.to_string(), Some(*observation_id))
+                    }
+                    ProviderObservation::AndroidPhone { serial, seq } => {
+                        (format!("phone:{serial}:{seq}"), Some(*seq))
+                    }
+                    ProviderObservation::RemoteBus {
+                        target_id,
+                        screenshot_id,
+                        ..
+                    } => (
+                        screenshot_id
+                            .clone()
+                            .unwrap_or_else(|| format!("remote:{target_id}:live")),
+                        None,
+                    ),
+                    ProviderObservation::Camera { seq } => (format!("camera:{seq}"), Some(*seq)),
+                    ProviderObservation::Script { seq } => (format!("script:{seq}"), Some(*seq)),
+                };
+                Some((id_str, numeric, false, Some(Arc::clone(&frame.image))))
+            }
+            _ => Some((String::new(), None, true, None)),
+        }
+    }
+
     /// Builds a concise, human-readable mosaic topology context snippet injected
     /// into SkyDive's bootstrap `context` (§5.2).
     #[must_use]

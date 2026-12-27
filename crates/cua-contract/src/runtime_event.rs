@@ -36,7 +36,7 @@ pub struct NormRect {
     pub height: f64,
 }
 
-/// 14 semantic cursor shapes (aligned with upstream trycua/cua `cursor-overlay` presence cursors).
+/// 14 semantic cursor shapes (aligned with `donors/cua/cursor-overlay` presence cursors).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CursorSemantic {

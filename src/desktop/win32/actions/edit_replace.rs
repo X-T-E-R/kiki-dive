@@ -1,4 +1,4 @@
-// Ported from upstream vercel-labs/agent-desktop (crates/windows/src/actions/edit_replace.rs:1-60)
+// Ported from donors/agent-desktop/crates/windows/src/actions/edit_replace.rs:1-60
 //!
 //! Replacing the text of a native edit control as an edit.
 //!

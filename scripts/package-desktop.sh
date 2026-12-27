@@ -36,7 +36,7 @@ app="$PWD/dist/Kiki Dive.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/Resources"
 cp "$target/$dir/kiki-dive" "$worker_target/$dir/voice-transcribe" "$app/Contents/MacOS/"
-cp LICENSE LICENSE-MIT LICENSE-APACHE NOTICE "$app/Contents/Resources/"
+cp LICENSE-MIT LICENSE-APACHE NOTICE "$app/Contents/Resources/"
 cp -R THIRD_PARTY_LICENSES "$app/Contents/Resources/"
 
 # The libraries the executable names by @rpath, and those they name in turn.

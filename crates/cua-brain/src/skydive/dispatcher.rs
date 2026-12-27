@@ -327,7 +327,8 @@ pub enum SleepModel {
 
 /// Pointer speed policy for [`CommandKind::Move`] pointer motion.
 ///
-/// Presets use logarithmic pointer timing calibrated at 600 desktop points:
+/// Presets follow the 63A specification
+/// (`research/DEEPSEEK_TOOL_PROMPT_AND_UX_DESIGN_63A.md:274-277`):
 /// logarithmic timing calibrated at 600 desktop points with our own 5200/2600
 /// pts/sec rates. `Custom` rates use linear `t = d / r` with no upper
 /// duration cap. The resolved [`ResolvedMoveMotion`] is forwarded once to E1
@@ -338,9 +339,9 @@ pub enum CursorSpeedPolicy {
     /// Zero added latency: one `CoreAction::Move` direct to the target (default).
     #[default]
     Instant,
-    /// `balanced` preset: 5200.0 points/sec calibrated at 600 points.
+    /// 63A `balanced` preset: 5200.0 points/sec calibrated at 600 points.
     Balanced,
-    /// `careful` preset: 2600.0 points/sec calibrated at 600 points.
+    /// 63A `careful` preset: 2600.0 points/sec calibrated at 600 points.
     Careful,
     /// Explicit rate in points/sec; `0` means unlimited (same as [`Self::Instant`]).
     Custom {
@@ -350,9 +351,11 @@ pub enum CursorSpeedPolicy {
 }
 
 impl CursorSpeedPolicy {
-    /// Reference rate in desktop points per second calibrated at 600 points.
+    /// Reference rate in desktop points per second calibrated at 600 points
+    /// (63A spec `DEEPSEEK_TOOL_PROMPT_AND_UX_DESIGN_63A.md:274-277`).
     pub const BALANCED_POINTS_PER_SEC: f64 = 5200.0;
-    /// Reference rate in desktop points per second calibrated at 600 points.
+    /// Reference rate in desktop points per second calibrated at 600 points
+    /// (63A spec `DEEPSEEK_TOOL_PROMPT_AND_UX_DESIGN_63A.md:274-277`).
     pub const CAREFUL_POINTS_PER_SEC: f64 = 2600.0;
 
     /// Resolves a configured cursor-speed mode name and custom rate into a policy.
@@ -947,7 +950,7 @@ impl SkydiveDispatcher {
     }
 
     /// Attaches a multi-surface mosaic dispatch port evaluated BEFORE desktop
-    /// coordinate clamping or E1 planning.
+    /// coordinate clamping or E1 planning (`SKYDIVE_UNIVERSAL_SURFACE_MAPPING_63A.md` §2.1 & §4).
     #[must_use]
     pub fn with_surface_dispatch(mut self, dispatch: Arc<dyn SurfaceDispatch>) -> Self {
         self.surface_dispatch = Some(dispatch);
@@ -4517,12 +4520,7 @@ mod tests {
         let mut held = disp.held_modifiers();
         held.extend(["AltGr", "alt", "MetaLeft", "RWin", "a", "F1"].map(str::to_owned));
         let ack: Value = serde_json::from_str(&build_command_results_json(&[r3], &held)).unwrap();
-        let expected = if cfg!(target_os = "macos") {
-            json!(["ctrl", "shift", "option", "cmd"])
-        } else {
-            json!(["ctrl", "shift", "alt", "win"])
-        };
-        assert_eq!(ack["held_modifiers"], expected);
+        assert_eq!(ack["held_modifiers"], json!(["ctrl", "shift", "option", "cmd"]));
 
         // Release left shift via alias "lshift" -> removes "Shift", keeps "RShift" & "Ctrl".
         let r4 = disp.dispatch(
@@ -4852,7 +4850,7 @@ mod tests {
     }
 
     #[test]
-    fn preset_speeds_match_calibrated_speed_at_600_points() {
+    fn preset_speeds_match_63a_calibration_at_600_points() {
         let balanced = CursorSpeedPolicy::Balanced.resolve_motion(None);
         let careful = CursorSpeedPolicy::Careful.resolve_motion(None);
         let balanced_secs = balanced.duration_secs(600.0);

@@ -1,0 +1,39 @@
+[package]
+name = "cua-devices-android"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+description = "Pure Rust Android device driver: official ADB lifecycle, canonical identity, bidirectional scrcpy v4 video+control hub, humanized touch, HyperOS bottom-edge routing, and Tier S pure-vision guardrail"
+license = "MIT OR Apache-2.0"
+
+[lints]
+workspace = true
+
+[features]
+default = ["adb", "scrcpy-v4"]
+adb = []
+scrcpy-v4 = ["adb", "dep:sha2", "dep:uuid"]
+openh264-decode = ["scrcpy-v4", "dep:openh264", "dep:image", "dep:yuvutils-rs"]
+
+[dependencies]
+fastrand = "2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"], optional = true }
+openh264 = { version = "0.9", optional = true }
+roxmltree = "0.21"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = { version = "0.10", optional = true }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "process", "io-util", "net", "fs"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4"], optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+yuvutils-rs = { version = "0.8", optional = true }
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "test-util"] }

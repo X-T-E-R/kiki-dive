@@ -150,6 +150,18 @@ pub enum DriverFeedbackEvent {
     },
 }
 
+/// Passive read-only capture for a physical ROI rectangle.
+///
+/// `observation.bounds` preserves the full target monitor/desktop coordinate
+/// space while `observation.frame` holds only the pixels inside `captured_roi`
+/// (which equals `observation.bounds` on backends that fall back to full capture).
+/// Never inserted into `SharedSourceFramePool` or foreground action history.
+#[derive(Clone, Debug)]
+pub struct PassiveRoiCapture {
+    pub observation: Observation,
+    pub captured_roi: Rect,
+}
+
 pub trait DesktopBackend: Send + Sync {
     fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>>;
 
@@ -160,6 +172,33 @@ pub trait DesktopBackend: Send + Sync {
         request: CaptureRequest,
     ) -> BoxFuture<'_, Result<Observation, DesktopError>> {
         self.observe(request)
+    }
+
+    /// Passive read-only physical ROI capture that forwards `roi` directly to
+    /// the OS capture primitive when supported so callers do not BitBlt an entire
+    /// 4K/multi-monitor desktop only to discard 98% of its pixels.
+    fn observe_passive_roi(
+        &self,
+        request: CaptureRequest,
+        roi: Rect,
+    ) -> BoxFuture<'_, Result<PassiveRoiCapture, DesktopError>> {
+        Box::pin(async move {
+            let obs = self.observe_passive(request).await?;
+            crate::frame::validate_roi(obs.bounds, roi)
+                .map_err(|err| DesktopError::InvalidInput(err.to_string()))?;
+            let captured_roi = obs.bounds;
+            Ok(PassiveRoiCapture {
+                observation: obs,
+                captured_roi,
+            })
+        })
+    }
+
+    /// True when this backend guarantees every captured pixel has `alpha = 255`
+    /// (for example Win32 GDI `Dib::capture`), allowing resize paths to skip a
+    /// full-frame transparency scan.
+    fn captures_opaque_frames(&self) -> bool {
+        false
     }
 
     /// Lightweight display topology and pointer query without capturing pixels.

@@ -1,6 +1,6 @@
 // Ported from
-// `upstream trycua/cua (libs/cua-driver/rust/crates/cua-driver-core/src/perception_client.rs:1-2443)`
-// and `upstream trycua/cua (libs/cua-driver/rust/crates/cua-driver-core/src/perception_client/containment.rs:1-915)`
+// `donors/cua/libs/cua-driver/rust/crates/cua-driver-core/src/perception_client.rs:1-2443`
+// and `donors/cua/libs/cua-driver/rust/crates/cua-driver-core/src/perception_client/containment.rs:1-915`
 // (commit `b3a4fcebd8f089a362d06e4df4e1a5db95491189`, MIT).
 // Adapted for RustCUA: `cua-vision` contract types, stdio/Job-Object
 // containment with no listener endpoints, explicit `health`/`self_test`

@@ -1,49 +1,35 @@
 #!/bin/sh
 set -eu
 
-version=${KIKIDIVE_VERSION:-${DESKDIVE_VERSION:-latest}}
-bin=${KIKIDIVE_INSTALL_DIR:-${DESKDIVE_INSTALL_DIR:-${XDG_BIN_HOME:-$HOME/.local/bin}}}
-repo=https://github.com/X-T-E-R/kiki-dive
-base_url=${KIKIDIVE_BASE_URL:-${DESKDIVE_BASE_URL:-}}
+version=${DESKDIVE_VERSION:-latest}
+bin=${DESKDIVE_INSTALL_DIR:-${XDG_BIN_HOME:-$HOME/.local/bin}}
+repo=https://github.com/lymvista/DeskDive
 if [ "$version" = latest ]; then
-    base=${base_url:-$repo/releases/latest/download}
+    base=${DESKDIVE_BASE_URL:-$repo/releases/latest/download}
 else
-    base=${base_url:-$repo/releases/download/$version}
+    base=${DESKDIVE_BASE_URL:-$repo/releases/download/$version}
 fi
 
 fail() {
-    printf 'Kiki Dive: %s\n' "$1" >&2
+    printf 'DeskDive: %s\n' "$1" >&2
     exit 1
 }
 
-case "$(uname -s):$(uname -m)" in
-    Linux:x86_64|Linux:amd64)
-        arch=x86_64
-        platform=unknown-linux-gnu
-        prebuilt=1
-        ;;
-    Linux:arm64|Linux:aarch64)
-        arch=aarch64
-        platform=unknown-linux-gnu
-        prebuilt=0
-        ;;
-    Darwin:arm64|Darwin:aarch64)
-        arch=aarch64
-        platform=apple-darwin
-        prebuilt=1
-        ;;
-    Darwin:x86_64|Darwin:amd64)
-        arch=x86_64
-        platform=apple-darwin
-        prebuilt=0
-        ;;
-    *) fail "Unsupported platform: $(uname -s) $(uname -m)" ;;
+case "$(uname -s)" in
+    Linux) platform=unknown-linux-gnu ;;
+    Darwin) platform=apple-darwin ;;
+    *) fail "Unsupported operating system: $(uname -s)" ;;
 esac
-asset=kikidive-$arch-$platform.tar.gz
+case "$(uname -m)" in
+    x86_64|amd64) arch=x86_64 ;;
+    arm64|aarch64) arch=aarch64 ;;
+    *) fail "Unsupported architecture: $(uname -m)" ;;
+esac
+asset=deskdive-$arch-$platform.tar.gz
 mkdir -p "$bin"
 bin=$(CDPATH='' cd "$bin" && pwd)
-[ ! -d "$bin/kikidive" ] || fail "$bin/kikidive is a directory"
-stage=$(mktemp -d "$bin/.kikidive.XXXXXXXX")
+[ ! -d "$bin/deskdive" ] || fail "$bin/deskdive is a directory"
+stage=$(mktemp -d "$bin/.deskdive.XXXXXXXX")
 trap 'rm -rf "$stage"' 0
 trap 'exit 1' HUP INT TERM
 
@@ -61,7 +47,7 @@ fetch() {
         fi
         code=$(awk '/^[[:space:]]*HTTP\// {code=$2} END {print code}' "$stage/response")
     else
-        fail 'Install curl or wget to download Kiki Dive.'
+        fail 'Install curl or wget to download DeskDive.'
     fi
     case "$code" in
         404|410) return 44 ;;
@@ -69,7 +55,7 @@ fetch() {
     esac
 }
 
-if [ "$prebuilt" = 1 ] && fetch "$asset"; then
+if fetch "$asset"; then
     fetch SHA256SUMS || fail 'Could not download SHA256SUMS.'
     expected=$(awk -v name="$asset" '
         { sub(/\r$/, ""); sub(/^\*/, "", $2); sub(/^\.\//, "", $2) }
@@ -87,28 +73,26 @@ if [ "$prebuilt" = 1 ] && fetch "$asset"; then
     printf 'SHA256 verified: %s\n' "$asset"
     # Extract only the binary, whether at the root or in a release directory.
     tar -tzf "$stage/$asset" >"$stage/contents"
-    entry=$(awk -F/ '$NF == "kikidive" { n++; file=$0 } END { if (n != 1) exit 1; print file }' "$stage/contents") ||
-        fail "Expected one kikidive executable in $asset."
-    tar -xOzf "$stage/$asset" -- "$entry" >"$stage/kikidive"
+    entry=$(awk -F/ '$NF == "deskdive" { n++; file=$0 } END { if (n != 1) exit 1; print file }' "$stage/contents") ||
+        fail "Expected one deskdive executable in $asset."
+    tar -xOzf "$stage/$asset" -- "$entry" >"$stage/deskdive"
 else
     status=$?
-    if [ "$prebuilt" = 1 ]; then
-        [ "$status" = 44 ] || fail "Could not download $asset."
-    fi
-    if [ "${KIKIDIVE_NO_BUILD:-${DESKDIVE_NO_BUILD:-0}}" = 1 ] || ! command -v cargo >/dev/null 2>&1; then
+    [ "$status" = 44 ] || fail "Could not download $asset."
+    if [ "${DESKDIVE_NO_BUILD:-0}" = 1 ] || ! command -v cargo >/dev/null 2>&1; then
         fail "No prebuilt archive available for $arch-$platform at $version."
     fi
-    printf 'No %s available. Building the Kiki Dive CLI with Cargo.\n' "$asset" >&2
-    set -- install --locked --no-default-features --git "${repo}.git" rust-cua --bin kikidive --root "$stage/build"
+    printf 'No %s available. Building DeskDive with Cargo.\n' "$asset" >&2
+    set -- install --locked --git "$repo" --root "$stage/build"
     if [ "$version" != latest ]; then set -- "$@" --tag "$version"; fi
     cargo "$@"
-    mv "$stage/build/bin/kikidive" "$stage/kikidive"
+    mv "$stage/build/bin/deskdive" "$stage/deskdive"
 fi
 
-[ -s "$stage/kikidive" ] || fail 'The downloaded executable is empty.'
-chmod 755 "$stage/kikidive"
-mv -f "$stage/kikidive" "$bin/kikidive"
-printf 'Installed %s/kikidive\n' "$bin"
+[ -s "$stage/deskdive" ] || fail 'The downloaded executable is empty.'
+chmod 755 "$stage/deskdive"
+mv -f "$stage/deskdive" "$bin/deskdive"
+printf 'Installed %s/deskdive\n' "$bin"
 case ":${PATH:-}:" in
     *":$bin:"*) ;;
     *)
@@ -116,5 +100,4 @@ case ":${PATH:-}:" in
         printf "Install directory is not on PATH. Run:\nexport PATH='%s':\$PATH\n" "$quoted" >&2
         ;;
 esac
-printf 'Next step: kikidive doctor\n'
-printf 'Desktop app (Windows x64): download kiki-dive-<version>-windows-x64.zip from %s/releases\n' "$repo"
+printf 'Next step: deskdive doctor\n'

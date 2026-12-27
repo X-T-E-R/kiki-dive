@@ -1,4 +1,4 @@
-// Ported from upstream QwenLM/open-computer-use (packages/cua-driver/rust/crates/cua-driver-core/src/observation_revision.rs)
+// Ported from donors/open-computer-use/packages/cua-driver/rust/crates/cua-driver-core/src/observation_revision.rs
 // (commit bb825fd7fcd4aaf8306aea0d06b3472d7e0adc4b)
 
 use std::cell::Cell;

@@ -192,7 +192,7 @@ impl RemoteTargetAction {
 /// Unified asynchronous adapter contract for remote desktops and isolated seats
 /// (e.g. UU Remote, Proxmox/VNC, Vibe42 remote seats, or local hidden desktop).
 pub trait RemoteTargetAdapter: Send + Sync {
-    /// Stable target identifier (e.g. `remote:uu:1000001` or `isolated:seat-1`).
+    /// Stable target identifier (e.g. `remote:uu:1516862` or `isolated:seat-1`).
     fn target_id(&self) -> &str;
 
     /// Adapter provider name (e.g. `uu-remote`, `pve-rfb`, `win32-hidden-desktop`).
@@ -662,7 +662,7 @@ mod tests {
     #[tokio::test]
     async fn human_takeover_offline_view_only_refuse_without_local_fallback() {
         let remote = Arc::new(FakeRemote::new(
-            "remote:uu:1000001",
+            "remote:uu:1516862",
             TargetDeviceState::HumanTakeover,
         ));
         let guarded = GuardedRemoteTarget::new(Arc::clone(&remote));

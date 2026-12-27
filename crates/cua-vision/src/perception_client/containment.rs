@@ -1,9 +1,9 @@
-// Ported from upstream trycua/cua (libs/cua-driver/rust/crates/cua-driver-core/src/perception_client/containment.rs:1-915)
+// Ported from donors/cua/libs/cua-driver/rust/crates/cua-driver-core/src/perception_client/containment.rs:1-915
 // (commit b3a4fcebd8f089a362d06e4df4e1a5db95491189, MIT), adapted for RustCUA.
 //! Bounded external-process containment for the optional perception worker.
 //!
 //! Adapted from
-//! `upstream trycua/cua (libs/cua-driver/rust/crates/cua-driver-core/src/perception_client/containment.rs:1-915)`
+//! `donors/cua/libs/cua-driver/rust/crates/cua-driver-core/src/perception_client/containment.rs:1-915`
 //! (commit `b3a4fcebd8f089a362d06e4df4e1a5db95491189`) for RustCUA's worker
 //! contract. The worker is always a stdio-pipe child; no listener, socket or
 //! server endpoint is created anywhere in this module.

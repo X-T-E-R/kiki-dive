@@ -1,4 +1,4 @@
-// Ported from upstream trycua/cua (libs/cua-driver/rust/crates/cua-driver-sdk/src/activity_observer.rs:1-38)
+// Ported from donors/cua/libs/cua-driver/rust/crates/cua-driver-sdk/src/activity_observer.rs:1-38
 // Content-free activity callbacks shared by the UniFFI shell and the IPC runtime.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]

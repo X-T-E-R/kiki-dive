@@ -1,6 +1,6 @@
 //! Host-side heterogeneous multi-surface assembly layer for SkyDive Mosaic ("拼好机").
 //!
-//! Dependency direction invariant:
+//! Dependency direction invariant (`SKYDIVE_UNIVERSAL_SURFACE_MAPPING_63A.md` §2.1):
 //! `cua-brain` owns immutable `SceneMap` geometry and narrow ports; this module
 //! inside `rust-cua` bridges live heterogeneous sources (Local E1 desktop,
 //! Android ADB phone, UU/PVE/VNC remote bus, cameras, user custom scripts)
@@ -9,6 +9,7 @@
 pub mod camera;
 pub mod local;
 pub mod phone;
+pub mod phone_stream;
 pub mod plan;
 pub mod remote;
 pub mod router;
@@ -276,8 +277,7 @@ pub async fn assemble_surface_router(
                     if let Some(ref adapter) = shared_phone {
                         let interval = Duration::from_millis(
                             tile.poll_interval_ms
-                                .unwrap_or(phone::DEFAULT_PHONE_POLL_INTERVAL_MS)
-                                .max(1),
+                                .unwrap_or(phone::DEFAULT_PHONE_POLL_INTERVAL_MS),
                         );
                         (
                             Arc::new(AndroidPhoneSource::spawn(

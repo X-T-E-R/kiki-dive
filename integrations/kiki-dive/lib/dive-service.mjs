@@ -1,15 +1,45 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
   assertCoordinateMode,
   resolveActionsGeometry,
+  resolveTargetPoint,
   resolveZoomCropBounds,
   targetPixelsToNormalized1000,
 } from './coordinates.mjs';
-import { DRIVER_BACKENDS, normalizeDiveSettings } from './definitions.mjs';
-import { queryDiveDaemonStatus, runDiveCli } from './dive-cli.mjs';
+import {
+  DRIVER_BACKENDS,
+  normalizeDiveSettings,
+  resolveOverrideHumanTakeoverPolicy,
+  validateDiveRunArgs,
+  validateOperatorControlArgs,
+} from './definitions.mjs';
+import {
+  buildBindingFromTargetRecord,
+  canonicalizeTargetKey,
+  encodeActionStepsToRust,
+  encodeObserveOptionsToRust,
+  encodeScreenOfferToRust,
+  projectLegacyInventoryToSnapshot,
+  projectSnapshotToLegacyInventory,
+  toRustCoordinateMode,
+} from './device-runtime-adapter.mjs';
+import {
+  cancelOperatorTaskUntilSettled,
+  createOperatorMcpPool,
+  queryActiveOperatorSessions,
+  queryDiveDaemonStatus,
+  redactOperatorDiagnosticText,
+  resolveOperatorCliBinary,
+  resolveOperatorIpcEndpoint,
+  runDiveCli,
+  runOperatorContract,
+  runOperatorControl,
+  runOperatorControlV2,
+  runOperatorV2,
+} from './dive-cli.mjs';
 import { applyGridOverlayToPng, parsePngDimensions } from './png-utils.mjs';
 import {
   actProviderTarget,
@@ -510,14 +540,17 @@ function normalizeStreamEpoch(raw) {
   return num >>> 0;
 }
 
-function sanitizeAgentToolArgs(rawArgs) {
+function sanitizeAgentToolArgs(rawArgs, toolName = '') {
   if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) return {};
   const {
     fromHumanPanel: _ignoredFromHumanPanel,
-    overrideHumanTakeover: _ignoredOverrideHumanTakeover,
+    overrideHumanTakeover,
     humanPanelToken: _ignoredHumanPanelToken,
     ...safeArgs
   } = rawArgs;
+  if (toolName === 'dive_act' && typeof overrideHumanTakeover === 'boolean') {
+    safeArgs.overrideHumanTakeover = overrideHumanTakeover;
+  }
   return safeArgs;
 }
 
@@ -642,9 +675,16 @@ export function createDiveService({
   streamMetaHeartbeatMs = DEFAULT_STREAM_META_HEARTBEAT_MS,
   spawnProcess = null,
   cliSpawnProcess = null,
+  operatorMcpMode = 'auto',
+  operatorMcpIdleTimeoutMs = undefined,
+  operatorMcpBootTimeoutMs = undefined,
+  operatorMcpRpcTimeoutMs = undefined,
+  operatorMcpShutdownGraceMs = undefined,
+  operatorMcpPool: injectedOperatorMcpPool = null,
   legacyDriverFactory = null,
   rustBridgeFactory = null,
   remoteActTimeoutMs = null,
+  deviceRuntimeAdapter = null,
 } = {}) {
   const fastCacheTtlMs = Number.isFinite(fastTargetsCacheTtlMs) && fastTargetsCacheTtlMs >= 0
     ? fastTargetsCacheTtlMs
@@ -667,7 +707,7 @@ export function createDiveService({
   let activeDriverKind = injectedDriver ? 'legacy' : null;
   let switchInFlight = null;
   let activeDataDir = initialDataDir;
-  let rawActiveSettings = {};
+  let rawActiveSettings = null;
   let activeSettings = normalizeDiveSettings({});
   let selectedTargetId = null;
   let selectionLoadedFromDisk = false;
@@ -686,6 +726,1991 @@ export function createDiveService({
   let localCleanupRunSeq = 0;
   let localCleanupInFlight = 0;
   let localTakeoverAbortController = new AbortController();
+  const activeOperatorTasks = new Map();
+  const activeOperatorFollowChildren = new Map();
+  const ownsOperatorMcpPool = !injectedOperatorMcpPool;
+  const parseOptNonNegMs = (val) => (
+    val !== undefined && val !== null && val !== '' && Number.isFinite(Number(val)) && Number(val) >= 0
+      ? Math.round(Number(val))
+      : undefined
+  );
+  const parseOptPosMs = (val) => (
+    val !== undefined && val !== null && val !== '' && Number.isFinite(Number(val)) && Number(val) > 0
+      ? Math.round(Number(val))
+      : undefined
+  );
+  const baseOperatorMcpConfig = {
+    idleTimeoutMs: parseOptNonNegMs(operatorMcpIdleTimeoutMs),
+    bootTimeoutMs: parseOptPosMs(operatorMcpBootTimeoutMs),
+    rpcTimeoutMs: parseOptPosMs(operatorMcpRpcTimeoutMs),
+    shutdownGraceMs: parseOptNonNegMs(operatorMcpShutdownGraceMs),
+  };
+  const operatorMcpPool = injectedOperatorMcpPool || createOperatorMcpPool({
+    ...(baseOperatorMcpConfig.idleTimeoutMs !== undefined ? { idleTimeoutMs: baseOperatorMcpConfig.idleTimeoutMs } : {}),
+    ...(baseOperatorMcpConfig.bootTimeoutMs !== undefined ? { bootTimeoutMs: baseOperatorMcpConfig.bootTimeoutMs } : {}),
+    ...(baseOperatorMcpConfig.rpcTimeoutMs !== undefined ? { rpcTimeoutMs: baseOperatorMcpConfig.rpcTimeoutMs } : {}),
+    ...(baseOperatorMcpConfig.shutdownGraceMs !== undefined ? { shutdownGraceMs: baseOperatorMcpConfig.shutdownGraceMs } : {}),
+    redactDiagnostic: redactOperatorDiagnosticText,
+  });
+  const knownTaskProtocolByKey = new Map();
+  const knownSessionTargetScopes = new Map();
+  const requestIdLedger = new Map();
+  const requestIdLedgerCap = 2048;
+  const emergencyState = {
+    latched: false,
+    epoch: 0,
+    reason: null,
+  };
+  function syncEmergencyFromSnapshot(snap) {
+    if (!snap || typeof snap !== 'object') return;
+    if (typeof snap.emergency_latched === 'boolean') {
+      emergencyState.latched = snap.emergency_latched;
+    }
+    if (Number.isFinite(Number(snap.emergency_epoch))) {
+      emergencyState.epoch = Number(snap.emergency_epoch);
+    }
+  }
+  function resolveCallOwner(context, fallback = 'kiki-dive') {
+    if (typeof context?.ownerId === 'string' && context.ownerId.trim()) return context.ownerId.trim();
+    if (typeof context?.agentId === 'string' && context.agentId.trim()) return context.agentId.trim();
+    if (typeof context?.sessionId === 'string' && context.sessionId.trim()) return context.sessionId.trim();
+    return fallback;
+  }
+  function resolveCallId(raw, prefix = 'dive') {
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    return trimmed || `${prefix}-${randomUUID()}`;
+  }
+  function isLifecycleReceiptFailure(receipt) {
+    const st = typeof receipt?.status === 'string' ? receipt.status.trim().toLowerCase() : '';
+    return st === 'cancelled' || st === 'failed' || st === 'unknown' || st === 'rejected' || st === 'error';
+  }
+  const rustLastFrameRefs = new Map();
+  const rustSnapshotCache = { value: null, raw: null, at: 0, runtimeInstance: null };
+  let rustSnapshotFlight = null;
+  const panelPendingModifiers = new Map();
+
+  const MODIFIER_KEY_NAMES = new Set([
+    'control', 'ctrl', 'shift', 'alt', 'meta', 'super', 'win', 'command', 'cmd',
+    'controlleft', 'controlright', 'shiftleft', 'shiftright', 'altleft', 'altright', 'metaleft', 'metaright',
+  ]);
+
+  function canonicalModifierName(raw) {
+    const k = String(raw || '').trim();
+    const low = k.toLowerCase();
+    if (low === 'control' || low === 'ctrl' || low === 'controlleft' || low === 'controlright') return 'Control';
+    if (low === 'shift' || low === 'shiftleft' || low === 'shiftright') return 'Shift';
+    if (low === 'alt' || low === 'altleft' || low === 'altright') return 'Alt';
+    if (low === 'meta' || low === 'super' || low === 'win' || low === 'command' || low === 'cmd' || low === 'metaleft' || low === 'metaright') return 'Meta';
+    return k;
+  }
+
+  function isUnknownDeliveryError(err) {
+    return err?.code === 'delivery_unknown_after_send' || err?.code === 'ipc_frame_truncated';
+  }
+
+  function hasExplicitControlPolicyConfig(raw) {
+    if (!raw || typeof raw !== 'object') return false;
+    return raw.autoYield !== undefined
+      || raw.takeoverThresholdPx !== undefined
+      || raw.deadbandPx !== undefined;
+  }
+
+  function recordRustSnapshot(snap) {
+    if (!snap || typeof snap !== 'object') return null;
+    syncEmergencyFromSnapshot(snap);
+    const projected = projectSnapshotToLegacyInventory(snap);
+    rustSnapshotCache.raw = snap;
+    rustSnapshotCache.value = projected;
+    rustSnapshotCache.at = Date.now();
+    rustSnapshotCache.runtimeInstance = snap.runtime_instance || null;
+    return projected;
+  }
+
+  function redactRuntimeMessage(msg, extraSecrets = []) {
+    const text = typeof msg === 'string' ? msg : String(msg ?? '');
+    if (typeof deviceRuntimeAdapter?.redactText === 'function') {
+      return deviceRuntimeAdapter.redactText(text, extraSecrets);
+    }
+    let out = text;
+    if (Array.isArray(extraSecrets)) {
+      const ordered = Array.from(
+        new Set(extraSecrets.filter((s) => typeof s === 'string' && s.length > 0)),
+      ).sort((a, b) => b.length - a.length);
+      for (const s of ordered) {
+        out = out.split(s).join('[REDACTED]');
+      }
+    }
+    return out;
+  }
+
+  async function syncRustControlPolicyForSettings(settings, { rawSettings = null, snap = null, targetKey = 'local:primary', signal = null } = {}) {
+    if (!deviceRuntimeAdapter?.isMounted?.() || typeof deviceRuntimeAdapter.setControlPolicy !== 'function') {
+      return { synced: false };
+    }
+    if (!settings || typeof settings !== 'object' || !hasExplicitControlPolicyConfig(rawSettings)) {
+      return { synced: false };
+    }
+    const key = canonicalizeTargetKey(targetKey || 'local:primary');
+    const desiredAutoYield = Boolean(settings.autoYield);
+    const desiredDeadband = Number.isFinite(Number(settings.effectiveTakeoverThresholdPx))
+      ? Math.max(0, Math.round(Number(settings.effectiveTakeoverThresholdPx)))
+      : (desiredAutoYield ? 48 : 0);
+    const rec = snap ? findSnapshotTargetRecord(snap, key) : null;
+    const existingLaw = Boolean(rec?.control?.policy?.last_actor_wins);
+    const matchesCurrentRec = Boolean(
+      rec?.control?.policy
+      && Boolean(rec.control.policy.auto_yield) === desiredAutoYield
+      && Number(rec.control.policy.deadband_px) === desiredDeadband,
+    );
+    if (matchesCurrentRec) {
+      return { synced: false };
+    }
+    try {
+      const control = await deviceRuntimeAdapter.setControlPolicy({
+        target: key,
+        policy: {
+          auto_yield: desiredAutoYield,
+          deadband_px: desiredDeadband,
+          last_actor_wins: existingLaw,
+        },
+        signal,
+      });
+      return { synced: true, control };
+    } catch (err) {
+      return { synced: false, error: err };
+    }
+  }
+
+  function triggerBackgroundRustSnapshotRefresh(signal = null) {
+    if (!rustSnapshotFlight) {
+      rustSnapshotFlight = (async () => {
+        const rt = await resolveActiveDeviceRuntime({ signal });
+        if (!rt.active) return null;
+        const snap = await deviceRuntimeAdapter.snapshot({ signal });
+        return recordRustSnapshot(snap);
+      })()
+        .catch(() => null)
+        .finally(() => {
+          rustSnapshotFlight = null;
+        });
+    }
+    return rustSnapshotFlight;
+  }
+
+  async function ensureAdapterHandshaked(signal = null) {
+    if (!deviceRuntimeAdapter?.isMounted?.()) return null;
+    if (typeof deviceRuntimeAdapter.ensureHandshake === 'function') {
+      return deviceRuntimeAdapter.ensureHandshake({ signal }).catch(() => null);
+    }
+    if (!deviceRuntimeAdapter.getHandshake?.() && typeof deviceRuntimeAdapter.handshake === 'function') {
+      return deviceRuntimeAdapter.handshake({ signal }).catch(() => null);
+    }
+    return deviceRuntimeAdapter.getHandshake?.() || null;
+  }
+
+  async function resolveActiveDeviceRuntime({ signal = null, forceProbe = false } = {}) {
+    if (!deviceRuntimeAdapter?.isMounted?.()) {
+      return { active: false, reason: 'not_mounted', handshake: null, discovery: null };
+    }
+    if (typeof deviceRuntimeAdapter.ensureOnline === 'function') {
+      const res = await deviceRuntimeAdapter.ensureOnline({ signal, forceProbe });
+      return {
+        active: Boolean(res?.online),
+        reason: res?.reason || (res?.online ? 'online' : 'unavailable'),
+        handshake: res?.handshake || null,
+        discovery: res?.discovery || null,
+        error: res?.error || null,
+      };
+    }
+    const handshake = await ensureAdapterHandshaked(signal);
+    return { active: true, reason: 'mounted', handshake, discovery: null };
+  }
+
+  function getDeviceRuntimeDiagnostics() {
+    if (!deviceRuntimeAdapter?.isMounted?.()) return null;
+    if (typeof deviceRuntimeAdapter.getStatus === 'function') {
+      return deviceRuntimeAdapter.getStatus();
+    }
+    return {
+      mounted: true,
+      native: Boolean(deviceRuntimeAdapter.isNativeTransport?.()),
+      online: Boolean(deviceRuntimeAdapter.isOnline?.()),
+      endpoint: deviceRuntimeAdapter.endpoint ?? null,
+    };
+  }
+
+  function findSnapshotTargetRecord(snapshot, requestedTargetId = null) {
+    const records = Array.isArray(snapshot?.records) ? snapshot.records : [];
+    const req = typeof requestedTargetId === 'string' && requestedTargetId.trim()
+      ? canonicalizeTargetKey(requestedTargetId)
+      : '';
+    if (req) {
+      const exact = records.find((r) => r.key === req || (Array.isArray(r.aliases) && r.aliases.includes(req)));
+      if (exact) return exact;
+      const lowerReq = req.toLowerCase();
+      const ci = records.find((r) => r.key.toLowerCase() === lowerReq
+        || (Array.isArray(r.aliases) && r.aliases.some((a) => String(a).toLowerCase() === lowerReq)));
+      if (ci) return ci;
+      return null;
+    }
+    const sel = snapshot?.selected ? canonicalizeTargetKey(snapshot.selected) : '';
+    if (sel) {
+      const found = records.find((r) => r.key === sel);
+      if (found) return found;
+    }
+    return records[0] || null;
+  }
+
+  function mapRustActionsWithCoordinates(actions, {
+    coordinateMode = 'normalized_1000',
+    zoomRelative = false,
+    sourceSize,
+    cropBounds = null,
+    imageSize = null,
+  }) {
+    const srcW = Math.max(1, Number(sourceSize?.width) || 1);
+    const srcH = Math.max(1, Number(sourceSize?.height) || 1);
+    const geomCtx = {
+      coordinateMode,
+      zoomRelative,
+      logicalSize: { width: srcW, height: srcH },
+      lastObservation: (cropBounds || imageSize) ? { cropBounds, imageSize } : null,
+    };
+    const toNorm1000 = (rawX, rawY) => {
+      const pt = resolveTargetPoint(rawX, rawY, geomCtx);
+      return {
+        x: Math.min(1000, Math.max(0, (pt.targetX / srcW) * 1000)),
+        y: Math.min(1000, Math.max(0, (pt.targetY / srcH) * 1000)),
+      };
+    };
+    const defaultScrollPoint = () => {
+      if (coordinateMode === 'normalized_1000') return [500, 500];
+      if (coordinateMode === 'normalized_01') return [0.5, 0.5];
+      if (coordinateMode === 'image_pixels') {
+        const imgW = Number(imageSize?.width) || (zoomRelative && cropBounds ? Number(cropBounds.width) : srcW);
+        const imgH = Number(imageSize?.height) || (zoomRelative && cropBounds ? Number(cropBounds.height) : srcH);
+        return [Math.max(0, (imgW - 1) / 2), Math.max(0, (imgH - 1) / 2)];
+      }
+      const refW = zoomRelative && cropBounds ? Number(cropBounds.width) : srcW;
+      const refH = zoomRelative && cropBounds ? Number(cropBounds.height) : srcH;
+      return [Math.max(0, (refW - 1) / 2), Math.max(0, (refH - 1) / 2)];
+    };
+
+    return actions.map((a) => {
+      if (!a || typeof a !== 'object') return a;
+      const kind = String(a.kind || '').trim().toLowerCase();
+      if (['click', 'double_click', 'triple_click', 'right_click', 'middle_click', 'move', 'long_press'].includes(kind)) {
+        const pt = toNorm1000(a.x, a.y);
+        return { ...a, x: pt.x, y: pt.y };
+      }
+      if (kind === 'mouse_down' || kind === 'mouse_up') {
+        if (a.x !== undefined && a.x !== null && a.y !== undefined && a.y !== null) {
+          const pt = toNorm1000(a.x, a.y);
+          return { ...a, x: pt.x, y: pt.y };
+        }
+        return a;
+      }
+      if (kind === 'scroll') {
+        const [defX, defY] = defaultScrollPoint();
+        const rx = a.x !== undefined && a.x !== null ? a.x : defX;
+        const ry = a.y !== undefined && a.y !== null ? a.y : defY;
+        const pt = toNorm1000(rx, ry);
+        return { ...a, x: pt.x, y: pt.y };
+      }
+      if (kind === 'drag' || kind === 'swipe') {
+        const p1 = toNorm1000(a.start_x ?? a.startX ?? a.fromX ?? a.x, a.start_y ?? a.startY ?? a.fromY ?? a.y);
+        const p2 = toNorm1000(a.end_x ?? a.endX ?? a.toX, a.end_y ?? a.endY ?? a.toY);
+        return { ...a, start_x: p1.x, start_y: p1.y, end_x: p2.x, end_y: p2.y };
+      }
+      return a;
+    });
+  }
+
+  async function observeViaDeviceRuntime({
+    targetId = null,
+    maxWidth = 1280,
+    maxHeight = 900,
+    zoom = null,
+    coordinateMode = 'normalized_1000',
+    overlay = 'none',
+    includeAccessibility = false,
+    format = 'png',
+    quality = 80,
+    signal = null,
+    recordObservation = true,
+  } = {}) {
+    if (overlay === 'som') {
+      const err = new Error('Overlay "som" is not supported by the active Rust cua-devices observe endpoint.');
+      err.code = 'unsupported_capability';
+      err.capability = 'som';
+      throw err;
+    }
+    const snap = await deviceRuntimeAdapter.snapshot({ signal });
+    recordRustSnapshot(snap);
+    const record = findSnapshotTargetRecord(snap, targetId);
+    if (!record) {
+      const err = new Error(targetId
+        ? `Target "${targetId}" was not found in the active Rust cua-devices catalog.`
+        : 'No targets are available in the active Rust cua-devices catalog.');
+      err.code = 'target_not_found';
+      if (targetId) err.targetId = targetId;
+      throw err;
+    }
+
+    const srcW = Number(record.geometry?.source_px?.[0] || record.geometry?.logical_px?.[0] || 0);
+    const srcH = Number(record.geometry?.source_px?.[1] || record.geometry?.logical_px?.[1] || 0);
+    const logicalW = Number(record.geometry?.logical_px?.[0] || srcW || 0);
+    const logicalH = Number(record.geometry?.logical_px?.[1] || srcH || 0);
+    const originX = Number(record.geometry?.origin_px?.[0] || 0);
+    const originY = Number(record.geometry?.origin_px?.[1] || 0);
+    const prevRefEntry = rustLastFrameRefs.get(record.key) || null;
+
+    let roi = null;
+    let resolvedZoom = null;
+    if (zoom && srcW > 0 && srcH > 0) {
+      resolvedZoom = resolveZoomCropBounds(zoom, {
+        coordinateMode,
+        logicalSize: { width: srcW, height: srcH },
+        lastObservation: prevRefEntry
+          ? { cropBounds: prevRefEntry.cropBounds, imageSize: prevRefEntry.imageSize }
+          : null,
+      });
+      if (resolvedZoom && Number.isFinite(resolvedZoom.width) && Number.isFinite(resolvedZoom.height)) {
+        roi = {
+          x: resolvedZoom.x,
+          y: resolvedZoom.y,
+          width: resolvedZoom.width,
+          height: resolvedZoom.height,
+        };
+      }
+    }
+
+    const rustOptions = encodeObserveOptionsToRust({
+      passive: !recordObservation,
+      format: overlay === 'grid' ? 'png' : format,
+      quality,
+      maxWidth,
+      maxHeight,
+      roi,
+      includeAccessibility,
+    });
+    const frame = await deviceRuntimeAdapter.observe({
+      target: record.key,
+      options: rustOptions,
+      signal,
+    });
+
+    let bytesBuf = Buffer.from(frame.bytes.buffer, frame.bytes.byteOffset, frame.bytes.byteLength);
+    let mimeType = frame.encoding === 'jpeg' ? 'image/jpeg' : (frame.encoding === 'rgba_raw' ? 'application/octet-stream' : 'image/png');
+    let imgW = frame.width || srcW;
+    let imgH = frame.height || srcH;
+
+    if (overlay === 'grid') {
+      if (mimeType !== 'image/png' || bytesBuf.length === 0) {
+        const gridErr = new Error(`Grid overlay requires a non-empty PNG frame (received ${mimeType}, ${bytesBuf.length} bytes).`);
+        gridErr.code = 'grid_overlay_failed';
+        throw gridErr;
+      }
+      try {
+        bytesBuf = applyGridOverlayToPng(bytesBuf);
+        const dim = parsePngDimensions(bytesBuf);
+        if (dim?.width && dim?.height) {
+          imgW = dim.width;
+          imgH = dim.height;
+        }
+      } catch (err) {
+        const gridErr = new Error(`Failed to render grid overlay onto PNG frame: ${err?.message || String(err)}`);
+        gridErr.code = 'grid_overlay_failed';
+        gridErr.cause = err;
+        throw gridErr;
+      }
+    }
+
+    const capturedAtMs = Number(frame.frame_ref?.captured_at_ms) || Date.now();
+    const rustObservationId = Number(frame.frame_ref?.observation_id) || 0;
+    const observationId = allocateObservationId();
+    const screenshotId = `${snap.runtime_instance || 'local'}:${record.key}:${rustObservationId || observationId}`;
+    const effectiveCropBounds = frame.frame_ref?.transform?.crop_bounds || roi || null;
+
+    if (recordObservation && frame.frame_ref) {
+      rustLastFrameRefs.set(record.key, {
+        frameRef: frame.frame_ref,
+        screenshotId,
+        observationId,
+        rustObservationId,
+        runtimeInstance: snap.runtime_instance,
+        cropBounds: effectiveCropBounds,
+        imageSize: { width: imgW, height: imgH },
+        logicalSize: { width: logicalW || imgW, height: logicalH || imgH },
+        sourceSize: { width: srcW || imgW, height: srcH || imgH },
+        targetOrigin: { x: originX, y: originY },
+      });
+    }
+
+    const takeoverActive = Boolean(
+      record.control?.holder === 'human'
+      || record.control?.kind === 'agent_pause'
+      || snap.emergency_latched,
+    );
+    const controlledBy = record.control?.holder === 'human' ? 'human' : 'agent';
+    const cursor = Array.isArray(frame.pointer) ? { x: frame.pointer[0], y: frame.pointer[1] } : null;
+    const foregroundWindow = frame.active_window_title
+      ? { title: frame.active_window_title }
+      : null;
+
+    return {
+      ok: true,
+      targetId: record.key,
+      providerId: 'cua-devices',
+      capturedAtMs,
+      mimeType,
+      imageBase64: bytesBuf.toString('base64'),
+      imageSize: { width: imgW, height: imgH },
+      logicalSize: { width: logicalW || imgW, height: logicalH || imgH },
+      targetOrigin: { x: originX, y: originY },
+      cropBounds: effectiveCropBounds,
+      ...(resolvedZoom?.clamped
+        ? { clamped: true, zoomClamped: true, requestedBounds: resolvedZoom.requestedBounds }
+        : {}),
+      cursor,
+      foregroundWindow,
+      takeoverActive,
+      controlledBy,
+      control: record.control,
+      coordinateMode,
+      overlay,
+      observationId,
+      screenshotId,
+      frameRef: frame.frame_ref,
+    };
+  }
+
+  async function actViaDeviceRuntime({
+    targetId = null,
+    actions = [],
+    coordinateMode = 'normalized_1000',
+    zoomRelative = false,
+    observeAfter = true,
+    observeOverlay = 'none',
+    observeMaxWidth = undefined,
+    observeMaxHeight = undefined,
+    settleMs = undefined,
+    rawOverrideHumanTakeover = undefined,
+    requestId = '',
+    screenshotId = null,
+    observationId = null,
+    panelEnvelope = null,
+    isRelease = false,
+    fromHumanPanel = false,
+    settings = activeSettings,
+    context = {},
+    signal = null,
+  } = {}) {
+    const nativeTransport = Boolean(deviceRuntimeAdapter?.isNativeTransport?.());
+    // For non-native injected mock transports, honor local latched state first;
+    // for native live daemons, always refresh snapshot so external unlatch takes effect immediately.
+    if (!nativeTransport && emergencyState.latched) {
+      return {
+        ok: false,
+        code: 'emergency_stop_latched',
+        emergencyLatched: true,
+        emergencyEpoch: emergencyState.epoch,
+        executed: 0,
+        results: [],
+        message: 'Action blocked: Emergency Stop is latched. Clear Emergency Stop explicitly before resuming automation.',
+      };
+    }
+    const snap = await deviceRuntimeAdapter.snapshot({ signal });
+    recordRustSnapshot(snap);
+    if (emergencyState.latched) {
+      return {
+        ok: false,
+        code: 'emergency_stop_latched',
+        emergencyLatched: true,
+        emergencyEpoch: emergencyState.epoch,
+        executed: 0,
+        results: [],
+        message: 'Action blocked: Emergency Stop is latched. Clear Emergency Stop explicitly before resuming automation.',
+      };
+    }
+
+    const record = findSnapshotTargetRecord(snap, targetId);
+    if (!record) {
+      return {
+        ok: false,
+        code: 'target_not_found',
+        ...(targetId ? { targetId } : {}),
+        executed: 0,
+        results: [],
+        message: targetId
+          ? `Target "${targetId}" was not found in the active Rust cua-devices catalog.`
+          : 'No targets are available in the active Rust cua-devices catalog.',
+      };
+    }
+
+    // Sync user autoYield / deadbandPx settings into Rust control policy ONLY when explicitly configured.
+    const rawSettingsForPolicy = context?.settings ?? rawActiveSettings;
+    if (settings && hasExplicitControlPolicyConfig(rawSettingsForPolicy)) {
+      const syncRes = await syncRustControlPolicyForSettings(settings, {
+        rawSettings: rawSettingsForPolicy,
+        snap,
+        targetKey: record.key,
+        signal,
+      });
+      if (syncRes?.error) {
+        const isUnknownDelivery = isUnknownDeliveryError(syncRes.error);
+        return {
+          ok: false,
+          code: isUnknownDelivery ? 'delivery_unknown_after_send' : (syncRes.error?.code || 'control_policy_sync_failed'),
+          targetId: record.key,
+          executed: 0,
+          results: [],
+          ...(isUnknownDelivery ? { deliveryStatus: 'unknown', remoteRequestSent: true } : {}),
+          message: redactRuntimeMessage(syncRes.error?.message || String(syncRes.error)),
+        };
+      }
+    }
+
+    const cachedRefEntry = rustLastFrameRefs.get(record.key) || null;
+    const cropBounds = cachedRefEntry?.cropBounds || cachedRefEntry?.frameRef?.transform?.crop_bounds || null;
+    const srcW = Number(record.geometry?.source_px?.[0] || cachedRefEntry?.sourceSize?.width || 1);
+    const srcH = Number(record.geometry?.source_px?.[1] || cachedRefEntry?.sourceSize?.height || 1);
+    let effectiveActions = actions;
+    let effectiveCoordinateMode = coordinateMode;
+    if (zoomRelative) {
+      if (!cropBounds) {
+        return {
+          ok: false,
+          code: 'invalid_actions',
+          targetId: record.key,
+          executed: 0,
+          results: [],
+          message: 'zoomRelative=true requires a prior zoomed dive_observe on this target.',
+        };
+      }
+      try {
+        effectiveActions = mapRustActionsWithCoordinates(actions, {
+          coordinateMode,
+          zoomRelative: true,
+          sourceSize: { width: srcW, height: srcH },
+          cropBounds,
+          imageSize: cachedRefEntry?.imageSize || null,
+        });
+        effectiveCoordinateMode = 'normalized_1000';
+      } catch (coordErr) {
+        return {
+          ok: false,
+          code: 'invalid_actions',
+          targetId: record.key,
+          executed: 0,
+          results: [],
+          message: coordErr?.message || String(coordErr),
+        };
+      }
+    }
+
+    const coordContext = {
+      coordinateMode: effectiveCoordinateMode,
+      logicalSize: {
+        width: Number(record.geometry?.logical_px?.[0] || record.geometry?.source_px?.[0] || 0),
+        height: Number(record.geometry?.logical_px?.[1] || record.geometry?.source_px?.[1] || 0),
+      },
+      imageSize: cachedRefEntry?.imageSize || null,
+    };
+    const translated = encodeActionStepsToRust(effectiveActions, coordContext);
+    if (translated.error) {
+      return {
+        ok: false,
+        code: 'invalid_actions',
+        executed: 0,
+        results: [],
+        message: translated.error,
+      };
+    }
+    if (translated.steps.length === 0 || translated.steps.length > 16) {
+      return {
+        ok: false,
+        code: 'invalid_actions',
+        executed: 0,
+        results: [],
+        message: 'dive_act requires 1..16 actions.',
+      };
+    }
+
+    // Enforce background_strict on local targets for agent tool calls.
+    const isLocalRec = record.kind === 'local_display' || record.kind === 'local_window' || record.key.startsWith('local:');
+    if (!fromHumanPanel && isLocalRec && settings?.operationMode === 'background_strict' && translated.steps.some((s) => s.kind !== 'wait')) {
+      return {
+        ok: false,
+        code: 'background_strict_denied',
+        targetId: record.key,
+        executed: 0,
+        results: [],
+        message: `Action denied: operationMode is background_strict on local target "${record.key}", so shared mouse/keyboard writes are disabled. Only wait actions are allowed.`,
+      };
+    }
+
+    const binding = buildBindingFromTargetRecord(record, snap.runtime_instance);
+    let leaseEpoch = Number(record.control?.epoch ?? 0);
+
+    // Preserve panel-stamped geometryRev & leaseEpoch verbatim (never re-sign stale panel input with fresh snapshot).
+    if (fromHumanPanel && panelEnvelope && typeof panelEnvelope === 'object' && !isRelease) {
+      if (panelEnvelope.geometryRev !== undefined && panelEnvelope.geometryRev !== null && Number.isFinite(Number(panelEnvelope.geometryRev))) {
+        binding.geometry_rev = Math.max(0, Math.trunc(Number(panelEnvelope.geometryRev)));
+      }
+      if (panelEnvelope.leaseEpoch !== undefined && panelEnvelope.leaseEpoch !== null && Number.isFinite(Number(panelEnvelope.leaseEpoch))) {
+        leaseEpoch = Math.max(0, Math.trunc(Number(panelEnvelope.leaseEpoch)));
+      }
+    }
+
+    // Enforce explicit screenshotId / observationId geometry guard (fail closed with stale_observation on mismatch).
+    let frameRef = undefined;
+    const requestedShot = screenshotId !== null && screenshotId !== undefined && String(screenshotId).trim() !== ''
+      ? String(screenshotId).trim()
+      : (observationId !== null && observationId !== undefined && String(observationId).trim() !== ''
+          ? String(observationId).trim()
+          : null);
+    if (!fromHumanPanel) {
+      if (requestedShot !== null) {
+        const matchesCached = Boolean(
+          cachedRefEntry
+          && cachedRefEntry.runtimeInstance === snap.runtime_instance
+          && (requestedShot === cachedRefEntry.screenshotId || requestedShot === String(cachedRefEntry.observationId)),
+        );
+        if (!matchesCached) {
+          return {
+            ok: false,
+            code: 'stale_observation',
+            targetId: record.key,
+            requestedScreenshotId: requestedShot,
+            latestScreenshotId: cachedRefEntry?.screenshotId ?? null,
+            executed: 0,
+            results: [],
+            message: `Stale observation guard rejected action: requested screenshotId "${requestedShot}" does not match current observation "${cachedRefEntry?.screenshotId ?? 'none'}" for "${record.key}".`,
+          };
+        }
+        frameRef = cachedRefEntry.frameRef;
+      } else if (cachedRefEntry && cachedRefEntry.runtimeInstance === snap.runtime_instance) {
+        frameRef = cachedRefEntry.frameRef;
+      }
+    }
+
+    // Compute exact override_soft_takeover without coercing policy object via Boolean().
+    const isPhoneTarget = record.kind === 'android_phone' || record.key.startsWith('phone:');
+    const takeoverKind = record.control?.kind || 'manual_lock';
+    const policyDecision = resolveOverrideHumanTakeoverPolicy(rawOverrideHumanTakeover, {
+      isPhoneTarget,
+      takeoverKind,
+      emergencyLatched: Boolean(snap.emergency_latched),
+    });
+    const effectiveOverrideSoft = fromHumanPanel
+      ? true
+      : (snap.emergency_latched || takeoverKind !== 'soft'
+          ? false
+          : (policyDecision.explicit === false
+              ? false
+              : (policyDecision.explicit === true
+                  ? true
+                  : (isPhoneTarget ? policyDecision.effective : Boolean(record.control?.policy?.last_actor_wins)))));
+
+    const ownerId = resolveCallOwner(context, fromHumanPanel ? 'dive-preview' : 'kiki-dive');
+    const callId = resolveCallId(requestId, fromHumanPanel ? 'panel-act' : 'act');
+    const envelope = {
+      binding,
+      lease_epoch: leaseEpoch,
+      owner_id: ownerId,
+      ...(frameRef ? { frame_ref: frameRef } : {}),
+      call_id: callId,
+      coordinate_mode: toRustCoordinateMode(effectiveCoordinateMode),
+      steps: translated.steps,
+      // When JS follows up with observeViaDeviceRuntime (after settleMs), keep observe_after: false
+      // so Rust does not perform an unrequested duplicate capture before settleMs elapses.
+      observe_after: false,
+      override_soft_takeover: effectiveOverrideSoft,
+    };
+
+    let receipt;
+    try {
+      receipt = await deviceRuntimeAdapter.act(envelope, { signal, includeHostToken: Boolean(fromHumanPanel) });
+    } catch (err) {
+      const isUnknownDelivery = isUnknownDeliveryError(err);
+      return {
+        ok: false,
+        code: isUnknownDelivery ? 'delivery_unknown_after_send' : (err?.code || 'act_failed'),
+        targetId: record.key,
+        executed: 0,
+        results: [],
+        ...(isUnknownDelivery ? { remoteRequestSent: true, deliveryStatus: 'unknown' } : {}),
+        ...(err?.capability ? { capability: err.capability } : {}),
+        ...(err?.domain ? { domain: err.domain } : {}),
+        ...(err?.epoch !== undefined ? { epoch: err.epoch } : {}),
+        message: redactRuntimeMessage(err?.message || String(err)),
+      };
+    }
+
+    if (
+      receipt.delivery_status === 'not_dispatched'
+      || receipt.delivery_status === 'unknown'
+      || Boolean(receipt.error_code)
+    ) {
+      return {
+        ok: false,
+        code: receipt.error_code || (receipt.delivery_status === 'unknown' ? 'delivery_unknown' : 'act_rejected'),
+        targetId: record.key,
+        executed: receipt.completed_steps,
+        deliveryStatus: receipt.delivery_status,
+        outcome: receipt.outcome,
+        deduplicated: receipt.deduplicated,
+        ...(receipt.delivery_status === 'unknown' ? { remoteRequestSent: true } : {}),
+        receipt,
+        message: redactRuntimeMessage(
+          receipt.error_message || `Action ended with delivery_status="${receipt.delivery_status}" (${receipt.outcome}).`,
+        ),
+      };
+    }
+
+    if (receipt.evidence_ref) {
+      const evRustObsId = Number(receipt.evidence_ref.observation_id || 0);
+      const evObsId = allocateObservationId();
+      rustLastFrameRefs.set(record.key, {
+        frameRef: receipt.evidence_ref,
+        screenshotId: `${snap.runtime_instance || 'local'}:${record.key}:${evRustObsId || evObsId}`,
+        observationId: evObsId,
+        rustObservationId: evRustObsId,
+        runtimeInstance: snap.runtime_instance,
+        cropBounds: receipt.evidence_ref.transform?.crop_bounds || null,
+        imageSize: cachedRefEntry?.imageSize || null,
+        logicalSize: cachedRefEntry?.logicalSize || null,
+        sourceSize: cachedRefEntry?.sourceSize || null,
+        targetOrigin: cachedRefEntry?.targetOrigin || null,
+      });
+    }
+
+    const actionSummary = {
+      ok: true,
+      targetId: record.key,
+      driverBackend: 'cua-devices',
+      executed: receipt.completed_steps,
+      deliveryStatus: receipt.delivery_status,
+      outcome: receipt.outcome,
+      deduplicated: receipt.deduplicated,
+      receipt,
+    };
+
+    if (!fromHumanPanel && observeAfter) {
+      const isPassiveLocal = isLocalRec && translated.steps.every((s) => s.kind === 'wait');
+      const hasExplicitSettle = settleMs !== undefined && settleMs !== null && settleMs !== '';
+      const waitSettle = hasExplicitSettle
+        ? Math.max(0, Math.round(Number(settleMs) || 0))
+        : (isPassiveLocal ? 0 : DEFAULT_ACT_SETTLE_MS);
+      if (waitSettle > 0) {
+        try {
+          await sleepMs(waitSettle, signal);
+        } catch (settleErr) {
+          return {
+            ...actionSummary,
+            observeAfterFailed: true,
+            observeAfterError: settleErr?.message || String(settleErr),
+            observeAfterErrorCode: settleErr?.code || 'cancelled',
+          };
+        }
+      }
+      try {
+        const obs = await observeViaDeviceRuntime({
+          targetId: record.key,
+          maxWidth: observeMaxWidth,
+          maxHeight: observeMaxHeight,
+          coordinateMode: effectiveCoordinateMode,
+          overlay: observeOverlay || 'none',
+          signal,
+          recordObservation: true,
+        });
+        return {
+          ok: true,
+          withObservation: true,
+          observation: obs,
+          actionSummary,
+        };
+      } catch (obsErr) {
+        return {
+          ...actionSummary,
+          observeAfterFailed: true,
+          observeAfterError: obsErr?.message || String(obsErr),
+          observeAfterErrorCode: obsErr?.code || 'observe_failed',
+        };
+      }
+    }
+
+    return actionSummary;
+  }
+  function getAdapterNegotiatedCapabilities() {
+    if (!deviceRuntimeAdapter?.isMounted?.()) {
+      return {
+        handshaked: false,
+        snapshot: false,
+        emergencyStop: false,
+        lifecycle: false,
+        takeover: false,
+        screenV2: false,
+        windowRescue: false,
+        transientCredentials: false,
+      };
+    }
+    if (typeof deviceRuntimeAdapter.getNegotiatedCapabilities === 'function') {
+      return deviceRuntimeAdapter.getNegotiatedCapabilities();
+    }
+    return {
+      handshaked: false,
+      snapshot: false,
+      emergencyStop: false,
+      lifecycle: false,
+      takeover: false,
+      screenV2: false,
+      windowRescue: false,
+      transientCredentials: false,
+    };
+  }
+  function buildStreamControlSnapshot(targetObj, ledgerObj) {
+    const hasExplicitPolicy = Boolean(targetObj?.control?.policy && typeof targetObj.control.policy === 'object');
+    const lastActorWins = hasExplicitPolicy
+      ? Boolean(targetObj.control.policy.last_actor_wins)
+      : Boolean(targetObj?.supportsSoftTakeover);
+    const autoYield = hasExplicitPolicy ? Boolean(targetObj.control.policy.auto_yield) : false;
+    const deadbandPx = hasExplicitPolicy && Number.isFinite(Number(targetObj.control.policy.deadband_px))
+      ? Number(targetObj.control.policy.deadband_px)
+      : 48;
+    const active = Boolean(ledgerObj?.takeoverActive);
+    return {
+      holder: active ? 'human' : (ledgerObj?.controlledBy === 'human' ? 'human' : 'free'),
+      kind: active
+        ? (ledgerObj?.takeoverKind || (ledgerObj?.acquiredBy === 'agent' ? 'agent_pause' : 'manual_lock'))
+        : 'soft',
+      epoch: Number(ledgerObj?.takeoverEpoch || targetObj?.control?.epoch || 0),
+      policy: {
+        auto_yield: autoYield,
+        deadband_px: deadbandPx,
+        last_actor_wins: lastActorWins,
+      },
+    };
+  }
+  function adaptRemotePanelActions(actionsList, targetObj) {
+    const caps = Array.isArray(targetObj?.capabilities) ? targetObj.capabilities : [];
+    const supportsKeyPressRelease = caps.includes('key_down') || caps.includes('key_up');
+    if (supportsKeyPressRelease) return actionsList;
+    const adapted = [];
+    for (const act of actionsList) {
+      if (act?.kind === 'key_down') {
+        adapted.push({
+          kind: 'key',
+          key: act.key,
+          ...(Array.isArray(act.modifiers) && act.modifiers.length > 0 ? { modifiers: act.modifiers } : {}),
+        });
+      } else if (act?.kind === 'key_up') {
+        continue;
+      } else {
+        adapted.push(act);
+      }
+    }
+    return adapted;
+  }
+  function putRequestIdLedger(key, value) {
+    if (requestIdLedger.has(key)) requestIdLedger.delete(key);
+    requestIdLedger.set(key, value);
+    if (requestIdLedgerCap > 0 && requestIdLedger.size > requestIdLedgerCap) {
+      const oldest = requestIdLedger.keys().next().value;
+      if (oldest !== undefined) requestIdLedger.delete(oldest);
+    }
+  }
+  function parseToolOutputSafe(res) {
+    try {
+      if (typeof res?.output === 'string') return JSON.parse(res.output);
+      if (Array.isArray(res?.output) && typeof res.output[0]?.text === 'string') return JSON.parse(res.output[0].text);
+    } catch {}
+    return null;
+  }
+  function markToolResultDeduplicated(res, requestId) {
+    if (!res || typeof res !== 'object') return res;
+    if (typeof res.output === 'string') {
+      try {
+        const parsed = JSON.parse(res.output);
+        if (parsed && typeof parsed === 'object') {
+          return { ...res, output: JSON.stringify({ ...parsed, deduplicated: true, requestId }, null, 2) };
+        }
+      } catch {}
+    } else if (Array.isArray(res.output) && typeof res.output[0]?.text === 'string') {
+      try {
+        const parsed = JSON.parse(res.output[0].text);
+        if (parsed && typeof parsed === 'object') {
+          const next = [...res.output];
+          next[0] = { ...next[0], text: JSON.stringify({ ...parsed, deduplicated: true, requestId }, null, 2) };
+          return { ...res, output: next };
+        }
+      } catch {}
+    }
+    return res;
+  }
+  const operatorSessionsCache = {
+    at: 0,
+    sessions: [],
+    endpoint: '',
+    syncedOnce: false,
+    activeStatusUnsupported: false,
+  };
+  let operatorSessionsRefreshFlight = null;
+  const MAX_ARTIFACT_INLINE_IMAGE_BYTES = 4 * 1024 * 1024;
+  const OPERATOR_SESSIONS_CACHE_TTL_MS = 15_000;
+  const MAX_KNOWN_TASK_PROTOCOL_ENTRIES = 512;
+  const MAX_KNOWN_SESSION_SCOPE_ENTRIES = 256;
+
+  function resolveEffectiveIpcEndpoint() {
+    return resolveOperatorIpcEndpoint({ ipcEndpoint: bridgeIpcEndpoint, env });
+  }
+
+  function resolveCliSpawnProcess() {
+    return cliSpawnProcess || spawnProcess || undefined;
+  }
+
+  function syncOperatorMcpPoolConfig(settings = activeSettings) {
+    if (!ownsOperatorMcpPool || typeof operatorMcpPool.configure !== 'function') return;
+    const patch = {};
+    if (settings?.operatorMcpIdleTimeoutMs !== undefined) patch.idleTimeoutMs = settings.operatorMcpIdleTimeoutMs;
+    if (settings?.operatorMcpBootTimeoutMs !== undefined) patch.bootTimeoutMs = settings.operatorMcpBootTimeoutMs;
+    if (settings?.operatorMcpRpcTimeoutMs !== undefined) patch.rpcTimeoutMs = settings.operatorMcpRpcTimeoutMs;
+    if (settings?.operatorMcpShutdownGraceMs !== undefined) patch.shutdownGraceMs = settings.operatorMcpShutdownGraceMs;
+    if (Object.keys(patch).length > 0) {
+      operatorMcpPool.configure(patch);
+    }
+  }
+
+  function resolveOperatorRpcTimeoutMs(settings = activeSettings) {
+    if (settings?.operatorMcpRpcTimeoutMs !== undefined) return settings.operatorMcpRpcTimeoutMs;
+    return baseOperatorMcpConfig.rpcTimeoutMs;
+  }
+
+  function resolveOperatorMcpPool(settings = activeSettings) {
+    if (operatorMcpMode === 'cli') return null;
+    syncOperatorMcpPoolConfig(settings);
+    if (operatorMcpMode === 'mcp') return operatorMcpPool;
+    // Default 'auto': use persistent rust-cua mcp for real binaries; keep CLI-only custom spawnProcess test stubs intact.
+    return resolveCliSpawnProcess() ? null : operatorMcpPool;
+  }
+
+  function operatorTaskMapKey(endpoint, taskId) {
+    return `${endpoint || 'default'}::${taskId}`;
+  }
+
+  function rememberTaskProtocol(endpoint, taskId, version) {
+    if (!taskId || (version !== 1 && version !== 2)) return;
+    const key = operatorTaskMapKey(endpoint, taskId);
+    if (knownTaskProtocolByKey.has(key)) {
+      knownTaskProtocolByKey.delete(key);
+    }
+    knownTaskProtocolByKey.set(key, version);
+    if (knownTaskProtocolByKey.size > MAX_KNOWN_TASK_PROTOCOL_ENTRIES) {
+      const oldestKey = knownTaskProtocolByKey.keys().next().value;
+      if (oldestKey !== undefined) knownTaskProtocolByKey.delete(oldestKey);
+    }
+  }
+
+  function getKnownTaskProtocol(endpoint, taskId) {
+    if (!taskId) return null;
+    const exact = knownTaskProtocolByKey.get(operatorTaskMapKey(endpoint, taskId));
+    if (exact === 1 || exact === 2) return exact;
+    const defaultExact = knownTaskProtocolByKey.get(operatorTaskMapKey(resolveEffectiveIpcEndpoint(), taskId));
+    if (defaultExact === 1 || defaultExact === 2) return defaultExact;
+    const suffix = `::${taskId}`;
+    for (const [key, version] of knownTaskProtocolByKey.entries()) {
+      if (key.endsWith(suffix)) return version;
+    }
+    return null;
+  }
+
+  function cloneOperatorScope(scope, { forceInteractiveWrites = false } = {}) {
+    if (!scope || typeof scope !== 'object') return null;
+    const touchesLocal = Boolean(scope.touchesLocal);
+    const writesLocal = forceInteractiveWrites ? touchesLocal : Boolean(scope.writesLocal);
+    const remoteTargets = Array.isArray(scope.remoteTargets)
+      ? scope.remoteTargets.map((r) => ({
+          targetId: r.targetId,
+          writes: forceInteractiveWrites ? true : Boolean(r.writes),
+        }))
+      : [];
+    const takeoverTouchKeys = new Set(scope.takeoverTouchKeys || []);
+    const writeResourceKeys = new Set(scope.writeResourceKeys || []);
+    if (forceInteractiveWrites) {
+      for (const k of takeoverTouchKeys) {
+        writeResourceKeys.add(k);
+      }
+    }
+    return {
+      ok: true,
+      touchesLocal,
+      writesLocal,
+      localTargetIds: new Set(scope.localTargetIds || (touchesLocal ? ['local:desktop'] : [])),
+      remoteTargets,
+      phoneTargets: new Set(scope.phoneTargets || []),
+      takeoverTouchKeys,
+      writeResourceKeys,
+    };
+  }
+
+  function rememberSessionTargetScope(sessionId, scope, targetSummary = '') {
+    if (!sessionId || !scope) return;
+    const cloned = cloneOperatorScope(scope, { forceInteractiveWrites: false });
+    if (knownSessionTargetScopes.has(sessionId)) {
+      knownSessionTargetScopes.delete(sessionId);
+    }
+    knownSessionTargetScopes.set(sessionId, {
+      targetSummary: targetSummary || '',
+      scope: cloned,
+      updatedAtMs: Date.now(),
+    });
+    if (knownSessionTargetScopes.size > MAX_KNOWN_SESSION_SCOPE_ENTRIES) {
+      const oldest = knownSessionTargetScopes.keys().next().value;
+      if (oldest !== undefined) knownSessionTargetScopes.delete(oldest);
+    }
+  }
+
+  function buildScopeFromTargetSummary(summary, { writeDefault = true } = {}) {
+    const parsed = parseTargetSummaryToResourceKeys(summary, { writeDefault });
+    return {
+      ok: true,
+      touchesLocal: parsed.touchesLocal,
+      writesLocal: parsed.writesLocal,
+      localTargetIds: new Set(parsed.touchesLocal ? ['local:desktop'] : []),
+      remoteTargets: [...parsed.remoteIds].map((id) => ({ targetId: id, writes: writeDefault })),
+      phoneTargets: new Set(parsed.phoneIds),
+      takeoverTouchKeys: parsed.touchKeys,
+      writeResourceKeys: parsed.writeKeys,
+    };
+  }
+
+  function buildScopeFromResources(resources, { forceInteractiveWrites = false } = {}) {
+    const touchKeys = new Set();
+    const writeKeys = new Set();
+    const remoteTargets = [];
+    const phoneTargets = new Set();
+    let touchesLocal = false;
+    let writesLocal = false;
+    for (const res of (Array.isArray(resources) ? resources : [])) {
+      const canonical = canonicalResourceKeyFromDaemonKey(res?.key);
+      if (!canonical) continue;
+      const isWrite = forceInteractiveWrites || res?.access === 'write';
+      touchKeys.add(canonical);
+      if (isWrite) writeKeys.add(canonical);
+      if (canonical === 'local') {
+        touchesLocal = true;
+        if (isWrite) writesLocal = true;
+      } else if (canonical.startsWith('remote:')) {
+        remoteTargets.push({ targetId: canonical.slice('remote:'.length), writes: isWrite });
+      } else if (canonical.startsWith('phone:')) {
+        phoneTargets.add(canonical);
+      }
+    }
+    return {
+      ok: true,
+      touchesLocal,
+      writesLocal,
+      localTargetIds: new Set(touchesLocal ? ['local:desktop'] : []),
+      remoteTargets,
+      phoneTargets,
+      takeoverTouchKeys: touchKeys,
+      writeResourceKeys: writeKeys,
+    };
+  }
+
+  function buildScopeFromTrackedEntry(entry, { forceInteractiveWrites = true } = {}) {
+    if (!entry) return null;
+    const remoteIds = entry.remoteTargetIds instanceof Set ? [...entry.remoteTargetIds] : [];
+    const remoteTargets = remoteIds.map((id) => ({ targetId: id, writes: forceInteractiveWrites || true }));
+    return cloneOperatorScope({
+      touchesLocal: Boolean(entry.touchesLocal),
+      writesLocal: Boolean(entry.writesLocal),
+      localTargetIds: entry.localTargetIds,
+      remoteTargets,
+      phoneTargets: entry.phoneTargetIds,
+      takeoverTouchKeys: entry.takeoverTouchKeys,
+      writeResourceKeys: entry.writeResourceKeys,
+    }, { forceInteractiveWrites });
+  }
+
+  function deleteTrackedOperatorEntry(entry) {
+    if (!entry || !entry.mapKey) return;
+    if (activeOperatorTasks.get(entry.mapKey) === entry) {
+      activeOperatorTasks.delete(entry.mapKey);
+    }
+  }
+
+  function findTrackedOperatorEntryByTaskId(taskId, preferredEndpoint = '') {
+    if (!taskId) return null;
+    if (preferredEndpoint) {
+      const exact = activeOperatorTasks.get(operatorTaskMapKey(preferredEndpoint, taskId));
+      if (exact) return exact;
+    }
+    const defaultExact = activeOperatorTasks.get(operatorTaskMapKey(resolveEffectiveIpcEndpoint(), taskId));
+    if (defaultExact) return defaultExact;
+    for (const entry of activeOperatorTasks.values()) {
+      if (entry.taskId === taskId) return entry;
+    }
+    return null;
+  }
+
+  function canonicalResourceKeyFromDaemonKey(keyObj) {
+    if (!keyObj || typeof keyObj !== 'object') return null;
+    if (keyObj.kind === 'local') return 'local';
+    if (keyObj.kind === 'phone' && typeof keyObj.id === 'string' && keyObj.id.trim()) {
+      return `phone:${keyObj.id.trim()}`;
+    }
+    if (keyObj.kind === 'remote' && typeof keyObj.id === 'string' && keyObj.id.trim()) {
+      return `remote:${keyObj.id.trim()}`;
+    }
+    if (keyObj.kind === 'ego_space' && typeof keyObj.id === 'string' && keyObj.id.trim()) {
+      return `ego:${keyObj.id.trim()}`;
+    }
+    if (keyObj.kind === 'ego_shared') return 'ego:shared';
+    if (keyObj.kind === 'custom' && typeof keyObj.id === 'string' && keyObj.id.trim()) {
+      return keyObj.id.trim();
+    }
+    return null;
+  }
+
+  function syncTrackedEntryResourcesFromDaemon(entry, resources) {
+    if (!entry || !Array.isArray(resources) || resources.length === 0) return;
+    const touchKeys = new Set();
+    const writeKeys = new Set();
+    const remoteIds = new Set();
+    const phoneIds = new Set();
+    let touchesLocal = false;
+    let writesLocal = false;
+    for (const res of resources) {
+      const canonical = canonicalResourceKeyFromDaemonKey(res?.key);
+      if (!canonical) continue;
+      const isWrite = res?.access === 'write';
+      touchKeys.add(canonical);
+      if (isWrite) writeKeys.add(canonical);
+      if (canonical === 'local') {
+        touchesLocal = true;
+        if (isWrite) writesLocal = true;
+      } else if (canonical.startsWith('remote:')) {
+        remoteIds.add(canonical.slice('remote:'.length));
+      } else if (canonical.startsWith('phone:')) {
+        phoneIds.add(canonical);
+      }
+    }
+    if (touchKeys.size > 0) {
+      entry.takeoverTouchKeys = touchKeys;
+      entry.writeResourceKeys = writeKeys;
+      entry.touchesLocal = touchesLocal;
+      entry.writesLocal = writesLocal;
+      entry.remoteTargetIds = remoteIds;
+      entry.phoneTargetIds = phoneIds;
+    }
+  }
+
+  function parseTargetSummaryToResourceKeys(summary, { writeDefault = true } = {}) {
+    const touchKeys = new Set();
+    const writeKeys = new Set();
+    const remoteIds = new Set();
+    const phoneIds = new Set();
+    let touchesLocal = false;
+    let writesLocal = false;
+    if (typeof summary !== 'string' || !summary.trim()) {
+      return { touchKeys, writeKeys, remoteIds, phoneIds, touchesLocal, writesLocal };
+    }
+    const raw = summary.trim();
+    if (raw.toLowerCase() === 'none' || raw.toLowerCase() === 'pure_tools' || raw.toLowerCase() === 'tools_only') {
+      return { touchKeys, writeKeys, remoteIds, phoneIds, touchesLocal, writesLocal };
+    }
+    // Extract tokens from formats like "local:primary", "phone:A", "remote:uu:demo", "split(display:primary, phone:A)"
+    const inner = raw.includes('(') && raw.endsWith(')')
+      ? raw.slice(raw.indexOf('(') + 1, -1)
+      : raw;
+    const tokens = inner.split(/[,;+\s]+/).map((t) => t.trim()).filter(Boolean);
+    for (const tok of tokens) {
+      const lower = tok.toLowerCase();
+      if (lower.startsWith('local:') || lower.startsWith('display:') || lower === 'local') {
+        touchesLocal = true;
+        touchKeys.add('local');
+        if (writeDefault) {
+          writesLocal = true;
+          writeKeys.add('local');
+        }
+        continue;
+      }
+      const phoneRest = stripPrefixIgnoreCase(tok, 'phone:');
+      if (phoneRest !== null) {
+        if (phoneRest && phoneRest.toLowerCase() !== 'auto') {
+          const key = `phone:${phoneRest}`;
+          touchKeys.add(key);
+          phoneIds.add(key);
+          if (writeDefault) writeKeys.add(key);
+        }
+        continue;
+      }
+      const remoteRest = stripPrefixIgnoreCase(tok, 'remote:');
+      if (remoteRest !== null) {
+        if (remoteRest && remoteRest.toLowerCase() !== 'auto') {
+          const key = `remote:${remoteRest}`;
+          touchKeys.add(key);
+          remoteIds.add(remoteRest);
+          if (writeDefault) writeKeys.add(key);
+        }
+        continue;
+      }
+      if (/^(?:uu|pve|v42|vnc):/i.test(tok)) {
+        const key = `remote:${tok}`;
+        touchKeys.add(key);
+        remoteIds.add(tok);
+        if (writeDefault) writeKeys.add(key);
+      }
+    }
+    return { touchKeys, writeKeys, remoteIds, phoneIds, touchesLocal, writesLocal };
+  }
+
+  function updateTrackedOperatorTaskFromView(entryOrTaskId, view) {
+    if (!view || typeof view !== 'object') return;
+    const entry = typeof entryOrTaskId === 'string'
+      ? findTrackedOperatorEntryByTaskId(entryOrTaskId)
+      : entryOrTaskId;
+    if (!entry) return;
+    entry.state = view.state || entry.state;
+    entry.updatedAtMs = Date.now();
+    if (Array.isArray(view.resources) && view.resources.length > 0) {
+      syncTrackedEntryResourcesFromDaemon(entry, view.resources);
+    }
+    if (view.binding) {
+      entry.binding = view.binding;
+    }
+    if (view.state === 'finished') {
+      entry.lastReceipt = view.receipt || null;
+      deleteTrackedOperatorEntry(entry);
+    }
+  }
+
+  function stripPrefixIgnoreCase(value, prefix) {
+    if (typeof value !== 'string' || value.length < prefix.length) return null;
+    if (value.slice(0, prefix.length).toLowerCase() !== prefix) return null;
+    return value.slice(prefix.length).trim();
+  }
+
+  function analyzeOperatorContractTargets(contract, { schemaVersion = contract?.schema_version || 1 } = {}) {
+    const localTargetIds = new Set();
+    const remoteTargets = [];
+    const phoneTargets = new Set();
+    const takeoverTouchKeys = new Set();
+    const writeResourceKeys = new Set();
+    let touchesLocal = false;
+    let writesLocal = false;
+
+    if (contract.surfaces && Array.isArray(contract.surfaces.tiles)) {
+      for (const tile of contract.surfaces.tiles) {
+        const ref = String(tile.ref || '').trim();
+        const isDirectWrite = contract.mode !== 'observe' && tile.mode === 'direct';
+        const displayPart = stripPrefixIgnoreCase(ref, 'display:');
+        if (displayPart !== null) {
+          const mappedId = displayPart.toLowerCase() === 'primary'
+            ? 'local:primary'
+            : (displayPart || 'local:desktop');
+          touchesLocal = true;
+          takeoverTouchKeys.add('local');
+          if (isDirectWrite) {
+            writesLocal = true;
+            writeResourceKeys.add('local');
+          }
+          localTargetIds.add(mappedId);
+          continue;
+        }
+        const remotePart = stripPrefixIgnoreCase(ref, 'remote:');
+        if (remotePart !== null) {
+          if (remotePart) {
+            const normalizedRemoteId = remotePart.toLowerCase() === 'auto' ? 'auto' : remotePart;
+            remoteTargets.push({ targetId: normalizedRemoteId, writes: isDirectWrite });
+            if (normalizedRemoteId !== 'auto') {
+              takeoverTouchKeys.add(`remote:${normalizedRemoteId}`);
+              if (isDirectWrite) writeResourceKeys.add(`remote:${normalizedRemoteId}`);
+            }
+          }
+          continue;
+        }
+        const phonePart = stripPrefixIgnoreCase(ref, 'phone:');
+        if (phonePart !== null) {
+          phoneTargets.add(ref);
+          if (phonePart && phonePart.toLowerCase() !== 'auto') {
+            takeoverTouchKeys.add(`phone:${phonePart}`);
+            if (isDirectWrite) writeResourceKeys.add(`phone:${phonePart}`);
+          }
+          continue;
+        }
+        if (stripPrefixIgnoreCase(ref, 'camera:') !== null) {
+          continue;
+        }
+      }
+      return {
+        ok: true,
+        touchesLocal,
+        writesLocal,
+        localTargetIds,
+        remoteTargets,
+        phoneTargets,
+        takeoverTouchKeys,
+        writeResourceKeys,
+      };
+    }
+
+    // Explicit `"target": null` in schema_version 2 => pure software tools (zero physical device target).
+    if (contract.target === null && schemaVersion === 2) {
+      return {
+        ok: true,
+        pureTools: true,
+        touchesLocal: false,
+        writesLocal: false,
+        localTargetIds,
+        remoteTargets,
+        phoneTargets,
+        takeoverTouchKeys,
+        writeResourceKeys,
+      };
+    }
+
+    if (typeof contract.target === 'string' && contract.target.trim()) {
+      const target = contract.target.trim();
+      const isWrite = contract.mode !== 'observe';
+      if (stripPrefixIgnoreCase(target, 'local:window:') !== null) {
+        return {
+          ok: false,
+          error: 'unsupported_target',
+          detail: `Operator contract does not support window-scoped target "${target}"; use atomic dive_windows / dive_observe / dive_act tools instead.`,
+        };
+      }
+      if (target.toLowerCase() === 'local:desktop' || isLocalTargetId(target)) {
+        touchesLocal = true;
+        writesLocal = isWrite;
+        localTargetIds.add(target);
+        takeoverTouchKeys.add('local');
+        if (writesLocal) writeResourceKeys.add('local');
+        return {
+          ok: true,
+          touchesLocal,
+          writesLocal,
+          localTargetIds,
+          remoteTargets,
+          phoneTargets,
+          takeoverTouchKeys,
+          writeResourceKeys,
+        };
+      }
+      const phonePart = stripPrefixIgnoreCase(target, 'phone:');
+      if (phonePart !== null) {
+        phoneTargets.add(target);
+        if (phonePart && phonePart.toLowerCase() !== 'auto') {
+          takeoverTouchKeys.add(`phone:${phonePart}`);
+          if (isWrite) writeResourceKeys.add(`phone:${phonePart}`);
+        }
+        return {
+          ok: true,
+          touchesLocal: false,
+          writesLocal: false,
+          localTargetIds,
+          remoteTargets,
+          phoneTargets,
+          takeoverTouchKeys,
+          writeResourceKeys,
+        };
+      }
+      if (stripPrefixIgnoreCase(target, 'camera:') !== null) {
+        return {
+          ok: true,
+          touchesLocal: false,
+          writesLocal: false,
+          localTargetIds,
+          remoteTargets,
+          phoneTargets,
+          takeoverTouchKeys,
+          writeResourceKeys,
+        };
+      }
+      const strippedRemote = stripPrefixIgnoreCase(target, 'remote:');
+      const rawRemoteId = strippedRemote !== null ? strippedRemote : target;
+      if (rawRemoteId) {
+        const normalizedRemoteId = rawRemoteId.toLowerCase() === 'auto' ? 'auto' : rawRemoteId;
+        remoteTargets.push({ targetId: normalizedRemoteId, writes: isWrite });
+        if (normalizedRemoteId !== 'auto') {
+          takeoverTouchKeys.add(`remote:${normalizedRemoteId}`);
+          if (isWrite) writeResourceKeys.add(`remote:${normalizedRemoteId}`);
+        }
+      }
+      return {
+        ok: true,
+        touchesLocal: false,
+        writesLocal: false,
+        localTargetIds,
+        remoteTargets,
+        phoneTargets,
+        takeoverTouchKeys,
+        writeResourceKeys,
+      };
+    }
+
+    // Both target and surfaces omitted -> default local:desktop.
+    touchesLocal = true;
+    writesLocal = contract.mode !== 'observe';
+    localTargetIds.add('local:desktop');
+    takeoverTouchKeys.add('local');
+    if (writesLocal) writeResourceKeys.add('local');
+    return {
+      ok: true,
+      touchesLocal,
+      writesLocal,
+      localTargetIds,
+      remoteTargets,
+      phoneTargets,
+      takeoverTouchKeys,
+      writeResourceKeys,
+    };
+  }
+
+  function canonicalKeyForTargetCheck({ isLocal, targetId = '' }) {
+    if (isLocal) return 'local';
+    const cleanId = typeof targetId === 'string' ? targetId.trim() : '';
+    if (!cleanId) return '';
+    const phoneRest = stripPrefixIgnoreCase(cleanId, 'phone:');
+    if (phoneRest !== null) return phoneRest ? `phone:${phoneRest}` : '';
+    const remoteRest = stripPrefixIgnoreCase(cleanId, 'remote:');
+    return `remote:${remoteRest !== null ? remoteRest : cleanId}`;
+  }
+
+  function operatorTaskMatchesTakeover(entry, { isLocal, targetId = '' }) {
+    if (!entry || entry.state === 'finished') return false;
+    const key = canonicalKeyForTargetCheck({ isLocal, targetId });
+    if (!key) return false;
+    if (entry.takeoverTouchKeys instanceof Set && entry.takeoverTouchKeys.size > 0) {
+      return entry.takeoverTouchKeys.has(key);
+    }
+    if (isLocal) return entry.touchesLocal === true;
+    const cleanId = typeof targetId === 'string' ? targetId.trim() : '';
+    const stripped = stripPrefixIgnoreCase(cleanId, 'remote:');
+    const rawId = stripped !== null ? stripped : cleanId;
+    return entry.remoteTargetIds?.has(rawId) === true;
+  }
+
+  function operatorTaskBlocksAtomicWrite(entry, { isLocal, targetId = '' }) {
+    if (!entry || entry.state === 'finished' || entry.state === 'queued') return false;
+    const key = canonicalKeyForTargetCheck({ isLocal, targetId });
+    if (!key) return false;
+    if (entry.writeResourceKeys instanceof Set) {
+      return entry.writeResourceKeys.has(key);
+    }
+    if (isLocal) return entry.writesLocal === true;
+    const cleanId = typeof targetId === 'string' ? targetId.trim() : '';
+    const stripped = stripPrefixIgnoreCase(cleanId, 'remote:');
+    const rawId = stripped !== null ? stripped : cleanId;
+    return entry.remoteTargetIds?.has(rawId) === true;
+  }
+
+  function reconcileHydratedSessions(activeSessions, { endpoint, binaryPath }) {
+    const activeDaemonKeys = new Set();
+    const list = Array.isArray(activeSessions) ? activeSessions : [];
+    for (const sess of list) {
+      if (!sess || typeof sess !== 'object') continue;
+      if (sess.session_id) {
+        rememberSessionTargetScope(
+          sess.session_id,
+          buildScopeFromTargetSummary(sess.target_summary, { writeDefault: true }),
+          sess.target_summary,
+        );
+      }
+      const queuedList = Array.isArray(sess.queued) ? sess.queued : [];
+      for (const q of queuedList) {
+        if (q?.task_id) {
+          rememberTaskProtocol(endpoint, q.task_id, 2);
+          const qKey = operatorTaskMapKey(endpoint, q.task_id);
+          activeDaemonKeys.add(qKey);
+          if (!activeOperatorTasks.has(qKey)) {
+            const qKeys = parseTargetSummaryToResourceKeys(sess.target_summary, { writeDefault: false });
+            activeOperatorTasks.set(qKey, {
+              mapKey: qKey,
+              taskId: q.task_id,
+              sessionId: sess.session_id || '',
+              protocolVersion: 2,
+              hydratedFromDaemon: true,
+              state: 'queued',
+              sessionState: sess.state || 'running',
+              detached: true,
+              mode: q.mode || 'read_only',
+              engine: sess.engine || '',
+              provider: sess.provider || null,
+              model: sess.model || '',
+              targetSummary: sess.target_summary || '',
+              queuedCount: 0,
+              pendingInput: null,
+              touchesLocal: qKeys.touchesLocal,
+              writesLocal: false,
+              takeoverTouchKeys: qKeys.touchKeys,
+              writeResourceKeys: new Set(),
+              localTargetIds: new Set(qKeys.touchesLocal ? ['local:desktop'] : []),
+              remoteTargetIds: qKeys.remoteIds,
+              phoneTargetIds: qKeys.phoneIds,
+              ipcEndpoint: endpoint,
+              binaryPath: binaryPath || '',
+              admissionSettledPromise: Promise.resolve(),
+              preAdmissionFailed: false,
+              takeoverCancelRequested: false,
+              cancelInFlight: null,
+              followChild: null,
+              lastReceipt: null,
+              createdAtMs: q.created_at_ms || Date.now(),
+              updatedAtMs: Date.now(),
+            });
+          }
+        }
+      }
+      if (sess.state === 'idle') continue;
+      const taskId = sess.active_task_id || sess.head_task_id || '';
+      if (!taskId) continue;
+      rememberTaskProtocol(endpoint, taskId, 2);
+      const mapKey = operatorTaskMapKey(endpoint, taskId);
+      activeDaemonKeys.add(mapKey);
+      const parsedKeys = parseTargetSummaryToResourceKeys(sess.target_summary, { writeDefault: sess.state === 'running' });
+      const existing = activeOperatorTasks.get(mapKey);
+      if (existing) {
+        existing.sessionId = sess.session_id || existing.sessionId;
+        existing.sessionState = sess.state;
+        existing.engine = sess.engine || existing.engine;
+        existing.provider = sess.provider ?? existing.provider;
+        existing.model = sess.model || existing.model;
+        existing.targetSummary = sess.target_summary || existing.targetSummary;
+        existing.queuedCount = typeof sess.queued_count === 'number' ? sess.queued_count : existing.queuedCount;
+        existing.pendingInput = sess.pending_input || null;
+        existing.updatedAtMs = Date.now();
+        if (existing.hydratedFromDaemon && parsedKeys.touchKeys.size > 0) {
+          existing.takeoverTouchKeys = parsedKeys.touchKeys;
+          existing.writeResourceKeys = parsedKeys.writeKeys;
+          existing.touchesLocal = parsedKeys.touchesLocal;
+          existing.writesLocal = parsedKeys.writesLocal;
+          existing.remoteTargetIds = parsedKeys.remoteIds;
+          existing.phoneTargetIds = parsedKeys.phoneIds;
+        }
+      } else {
+        activeOperatorTasks.set(mapKey, {
+          mapKey,
+          taskId,
+          sessionId: sess.session_id || '',
+          protocolVersion: 2,
+          hydratedFromDaemon: true,
+          state: sess.state === 'running' ? 'running' : sess.state,
+          sessionState: sess.state,
+          detached: true,
+          mode: 'read_only',
+          engine: sess.engine || '',
+          provider: sess.provider || null,
+          model: sess.model || '',
+          targetSummary: sess.target_summary || '',
+          queuedCount: typeof sess.queued_count === 'number' ? sess.queued_count : 0,
+          pendingInput: sess.pending_input || null,
+          touchesLocal: parsedKeys.touchesLocal,
+          writesLocal: parsedKeys.writesLocal,
+          takeoverTouchKeys: parsedKeys.touchKeys,
+          writeResourceKeys: parsedKeys.writeKeys,
+          localTargetIds: new Set(parsedKeys.touchesLocal ? ['local:desktop'] : []),
+          remoteTargetIds: parsedKeys.remoteIds,
+          phoneTargetIds: parsedKeys.phoneIds,
+          ipcEndpoint: endpoint,
+          binaryPath: binaryPath || '',
+          admissionSettledPromise: Promise.resolve(),
+          preAdmissionFailed: false,
+          takeoverCancelRequested: false,
+          cancelInFlight: null,
+          followChild: null,
+          lastReceipt: sess.last_receipt || null,
+          createdAtMs: sess.last_activity_ms || Date.now(),
+          updatedAtMs: Date.now(),
+        });
+      }
+    }
+    // Evict previously daemon-hydrated entries on this endpoint that are no longer active.
+    for (const [key, entry] of activeOperatorTasks.entries()) {
+      if (entry.hydratedFromDaemon && entry.ipcEndpoint === endpoint && !activeDaemonKeys.has(key)) {
+        deleteTrackedOperatorEntry(entry);
+      }
+    }
+  }
+
+  async function syncActiveOperatorSessions({
+    settings = activeSettings,
+    timeoutMs = 1_500,
+    signal = null,
+  } = {}) {
+    const effectiveSettings = normalizeDiveSettings(settings ?? activeSettings);
+    const effectiveEndpoint = resolveEffectiveIpcEndpoint();
+    const bridgeBin = activeDriverSelection?.binaryPath || effectiveSettings.bridgeBinaryPath || '';
+    const res = await queryActiveOperatorSessions({
+      ipcEndpoint: effectiveEndpoint,
+      binaryPath: effectiveSettings.cliBinaryPath || '',
+      bridgeBinaryPath: bridgeBin,
+      env,
+      hostPlatform: platform,
+      ...(homeDir !== undefined ? { homeDir } : {}),
+      ...(cliRepoRoot !== undefined ? { repoRoot: cliRepoRoot } : {}),
+      rpcTimeoutMs: timeoutMs,
+      signal,
+      mcpPool: resolveOperatorMcpPool(effectiveSettings),
+      ...(resolveCliSpawnProcess() ? { spawnProcess: resolveCliSpawnProcess() } : {}),
+    });
+    if (res.ok) {
+      operatorSessionsCache.at = Date.now();
+      operatorSessionsCache.sessions = res.activeSessions;
+      operatorSessionsCache.endpoint = res.ipcEndpoint || effectiveEndpoint;
+      operatorSessionsCache.syncedOnce = true;
+      operatorSessionsCache.activeStatusUnsupported = false;
+      reconcileHydratedSessions(res.activeSessions, {
+        endpoint: res.ipcEndpoint || effectiveEndpoint,
+        binaryPath: res.binaryPath || effectiveSettings.cliBinaryPath || '',
+      });
+    } else if (!res.binaryFound) {
+      operatorSessionsCache.syncedOnce = true;
+    } else if (
+      res.requestError?.error === 'operator_v2_unsupported'
+      || res.requestError?.error === 'unknown_task'
+    ) {
+      operatorSessionsCache.syncedOnce = true;
+      operatorSessionsCache.activeStatusUnsupported = true;
+    } else if (res.requestError?.error === 'service_unavailable') {
+      operatorSessionsCache.at = Date.now();
+      operatorSessionsCache.sessions = [];
+      operatorSessionsCache.syncedOnce = true;
+    } else if (res.requestError?.error === 'operator_status_timeout') {
+      operatorSessionsCache.syncedOnce = true;
+    }
+    return res;
+  }
+
+  async function ensureOperatorSessionsSynced({
+    settings = activeSettings,
+    timeoutMs = 600,
+    signal = null,
+  } = {}) {
+    if (operatorSessionsCache.syncedOnce || operatorSessionsCache.activeStatusUnsupported) {
+      return;
+    }
+    const effectiveSettings = normalizeDiveSettings(settings ?? activeSettings);
+    const bridgeBin = activeDriverSelection?.binaryPath || effectiveSettings.bridgeBinaryPath || '';
+    const probe = resolveOperatorCliBinary({
+      binaryPath: effectiveSettings.cliBinaryPath || '',
+      bridgeBinaryPath: bridgeBin,
+      env,
+      hostPlatform: platform,
+      ...(homeDir !== undefined ? { homeDir } : {}),
+      ...(cliRepoRoot !== undefined ? { repoRoot: cliRepoRoot } : {}),
+    });
+    if (!probe.found) {
+      operatorSessionsCache.syncedOnce = true;
+      return;
+    }
+    if (!operatorSessionsRefreshFlight) {
+      operatorSessionsRefreshFlight = syncActiveOperatorSessions({
+        settings: effectiveSettings,
+        timeoutMs,
+        signal,
+      })
+        .catch(() => ({ ok: false, activeSessions: [] }))
+        .finally(() => {
+          operatorSessionsRefreshFlight = null;
+        });
+    }
+    try {
+      await raceTimeout(operatorSessionsRefreshFlight, timeoutMs + 100, 'operator initial sync budget elapsed');
+    } catch {}
+  }
+
+  function buildMergedOperatorContextSnapshot() {
+    const bySessionId = new Map();
+    for (const sess of operatorSessionsCache.sessions) {
+      if (!sess || typeof sess !== 'object') continue;
+      if (sess.session_id) {
+        bySessionId.set(sess.session_id, sess);
+      }
+    }
+    for (const entry of activeOperatorTasks.values()) {
+      if (!entry || entry.state === 'finished') continue;
+      const sid = entry.sessionId || entry.taskId;
+      if (!sid || bySessionId.has(sid)) continue;
+      bySessionId.set(sid, {
+        session_id: sid,
+        state: entry.sessionState || (entry.state === 'admitting' ? 'running' : entry.state) || 'running',
+        engine: entry.engine || entry.binding?.resolved?.engine || 'auto',
+        provider: entry.provider ?? entry.binding?.resolved?.provider ?? null,
+        model: entry.model || entry.binding?.resolved?.model || '',
+        target_summary: entry.targetSummary || [...(entry.takeoverTouchKeys || [])].join(',') || 'local:desktop',
+        active_task_id: entry.taskId,
+        head_task_id: entry.taskId,
+        pending_input: entry.pendingInput || null,
+        queued_count: entry.queuedCount || 0,
+        last_activity_ms: entry.updatedAtMs || entry.createdAtMs || Date.now(),
+      });
+    }
+    return {
+      sessions: [...bySessionId.values()],
+      cachedAt: operatorSessionsCache.at,
+    };
+  }
+
+  async function peekOperatorContext({
+    context = null,
+    maxAgeMs = OPERATOR_SESSIONS_CACHE_TTL_MS,
+    waitBudgetMs = 200,
+    noSpawn = false,
+  } = {}) {
+    const settings = normalizeDiveSettings(context?.settings ?? activeSettings);
+    const hasFreshCache = operatorSessionsCache.syncedOnce && (Date.now() - operatorSessionsCache.at) < maxAgeMs;
+    if (hasFreshCache || noSpawn) {
+      return buildMergedOperatorContextSnapshot();
+    }
+    const bridgeBin = activeDriverSelection?.binaryPath || settings.bridgeBinaryPath || '';
+    const probe = resolveOperatorCliBinary({
+      binaryPath: settings.cliBinaryPath || '',
+      bridgeBinaryPath: bridgeBin,
+      env,
+      hostPlatform: platform,
+      ...(homeDir !== undefined ? { homeDir } : {}),
+      ...(cliRepoRoot !== undefined ? { repoRoot: cliRepoRoot } : {}),
+    });
+    if (!probe.found) {
+      return buildMergedOperatorContextSnapshot();
+    }
+    if (!operatorSessionsRefreshFlight) {
+      operatorSessionsRefreshFlight = syncActiveOperatorSessions({
+        settings,
+        timeoutMs: Math.max(500, waitBudgetMs + 600),
+      })
+        .catch(() => ({ ok: false, activeSessions: [] }))
+        .finally(() => {
+          operatorSessionsRefreshFlight = null;
+        });
+    }
+    if (waitBudgetMs > 0) {
+      try {
+        await raceTimeout(operatorSessionsRefreshFlight, waitBudgetMs, 'operator context peek budget elapsed');
+      } catch {}
+    }
+    return buildMergedOperatorContextSnapshot();
+  }
+
+  async function checkActiveOperatorCollisionForTarget({ isLocal, targetId, settings, signal = null, skipColdSync = false }) {
+    if (!skipColdSync && activeOperatorTasks.size === 0 && !operatorSessionsCache.syncedOnce) {
+      await ensureOperatorSessionsSynced({ settings, timeoutMs: 600, signal });
+    }
+    const visited = new Set();
+    while (true) {
+      let conflict = null;
+      for (const entry of activeOperatorTasks.values()) {
+        if (visited.has(entry.mapKey)) continue;
+        if (operatorTaskBlocksAtomicWrite(entry, { isLocal, targetId })) {
+          conflict = entry;
+          break;
+        }
+      }
+      if (!conflict) return null;
+      visited.add(conflict.mapKey);
+
+      // If detached and past admission, refresh live status once so completed tasks do not block forever.
+      if (conflict.detached && conflict.state !== 'admitting') {
+        try {
+          const isV2 = conflict.protocolVersion === 2;
+          const statusRes = isV2
+            ? await runOperatorControlV2({
+                control: { op: 'status', task_id: conflict.taskId },
+                ipcEndpoint: conflict.ipcEndpoint || resolveEffectiveIpcEndpoint(),
+                configPath: conflict.configPath || '',
+                binaryPath: conflict.binaryPath || settings?.cliBinaryPath || '',
+                bridgeBinaryPath: activeDriverSelection?.binaryPath || settings?.bridgeBinaryPath || '',
+                env,
+                hostPlatform: platform,
+                ...(homeDir !== undefined ? { homeDir } : {}),
+                ...(cliRepoRoot !== undefined ? { repoRoot: cliRepoRoot } : {}),
+                rpcTimeoutMs: 4_000,
+                signal,
+                mcpPool: resolveOperatorMcpPool(settings),
+                ...(resolveCliSpawnProcess() ? { spawnProcess: resolveCliSpawnProcess() } : {}),
+              })
+            : await runOperatorControl({
+                control: { op: 'status', task_id: conflict.taskId, after_seq: 0 },
+                ipcEndpoint: conflict.ipcEndpoint || resolveEffectiveIpcEndpoint(),
+                binaryPath: conflict.binaryPath || settings?.cliBinaryPath || '',
+                bridgeBinaryPath: activeDriverSelection?.binaryPath || settings?.bridgeBinaryPath || '',
+                env,
+                hostPlatform: platform,
+                ...(homeDir !== undefined ? { homeDir } : {}),
+                ...(cliRepoRoot !== undefined ? { repoRoot: cliRepoRoot } : {}),
+                rpcTimeoutMs: 4_000,
+                signal,
+                ...(resolveCliSpawnProcess() ? { spawnProcess: resolveCliSpawnProcess() } : {}),
+              });
+          if (statusRes.ok && statusRes.kind === 'task_view') {
+            updateTrackedOperatorTaskFromView(conflict, statusRes.payload);
+            if (statusRes.payload.state === 'finished') {
+              continue;
+            }
+          } else if (statusRes.ok && statusRes.kind === 'status') {
+            const view = statusRes.payload?.task;
+            if (view) {
+              updateTrackedOperatorTaskFromView(conflict, view);
+              if (view.state === 'finished') continue;
+            } else if (statusRes.payload?.session?.state === 'idle') {
+              deleteTrackedOperatorEntry(conflict);
+              continue;
+            }
+          } else if (
+            statusRes.requestError?.error === 'unknown_task'
+            || statusRes.requestError?.error === 'task_finished'
+          ) {
+            deleteTrackedOperatorEntry(conflict);
+            continue;
+          }
+        } catch {
+          // Fail closed when live status cannot prove the detached task has finished.
+        }
+      }
+
+      const code = isLocal ? 'desktop_busy' : 'target_busy';
+      const detail = isLocal
+        ? `Action blocked: Operator task "${conflict.taskId}" is currently active on the local desktop. Use dive_control to inspect or cancel it before issuing direct desktop writes.`
+        : `Action blocked: Operator task "${conflict.taskId}" is currently active on target "${targetId}". Use dive_control to inspect or cancel it before issuing direct writes.`;
+      return {
+        isError: true,
+        output: JSON.stringify(formatErrorPayload({
+          code,
+          targetId,
+          activeTaskId: conflict.taskId,
+          executed: 0,
+          results: [],
+          message: detail,
+        }), null, 2),
+      };
+    }
+  }
+
+  async function cancelTrackedOperatorTask(entry, { reason = 'human_takeover', settings = activeSettings } = {}) {
+    if (!entry) return { ok: true, confirmedCleanup: true, taskId: null };
+    entry.takeoverCancelRequested = true;
+    entry.takeoverCancelReason = reason;
+    if (entry.cancelInFlight) {
+      return entry.cancelInFlight;
+    }
+
+    const cancelPromise = (async () => {
+      if (entry.state === 'admitting' && entry.admissionSettledPromise) {
+        try {
+          await entry.admissionSettledPromise;
+        } catch {}
+      }
+      if (entry.preAdmissionFailed) {
+        deleteTrackedOperatorEntry(entry);
+        return { ok: true, confirmedCleanup: true, taskId: entry.taskId };
+      }
+      if (entry.state === 'finished' || activeOperatorTasks.get(entry.mapKey) !== entry) {
+        const cleanupUnconfirmed = entry.lastReceipt?.blocker?.code === 'cleanup_unconfirmed';
+        if (cleanupUnconfirmed) {
+          return {
+            ok: false,
+            confirmedCleanup: false,
+            taskId: entry.taskId,
+            error: 'cleanup_unconfirmed',
+            detail: entry.lastReceipt?.blocker?.detail || 'Operator task finished with unconfirmed cleanup.',
+          };
+        }
+        return { ok: true, confirmedCleanup: true, taskId: entry.taskId, receipt: entry.lastReceipt || null };
+      }
+
+      const configuredRpcTimeoutMs = resolveOperatorRpcTimeoutMs(settings);
+      const res = await cancelOperatorTaskUntilSettled({
+        taskId: entry.taskId,
+        protocolVersion: entry.protocolVersion === 2 ? 2 : 1,
+        ipcEndpoint: entry.ipcEndpoint || resolveEffectiveIpcEndpoint(),
+        configPath: entry.configPath || '',
+        binaryPath: entry.binaryPath || settings?.cliBinaryPath || '',
+        bridgeBinaryPath: activeDriverSelection?.binaryPath || settings?.bridgeBinaryPath || '',
+        env,
+        hostPlatform: platform,
+        ...(homeDir !== undefined ? { homeDir } : {}),
+        ...(cliRepoRoot !== undefined ? { repoRoot: cliRepoRoot } : {}),
+        ...(configuredRpcTimeoutMs !== undefined ? { rpcTimeoutMs: configuredRpcTimeoutMs } : {}),
+        onTaskView: (view) => updateTrackedOperatorTaskFromView(entry, view),
+        mcpPool: resolveOperatorMcpPool(settings),
+        ...(resolveCliSpawnProcess() ? { spawnProcess: resolveCliSpawnProcess() } : {}),
+      });
+
+      if (res.confirmedCleanup) {
+        deleteTrackedOperatorEntry(entry);
+        if (entry.followChild) {
+          try { entry.followChild.kill(); } catch {}
+          activeOperatorFollowChildren.delete(entry.followChild);
+          entry.followChild = null;
+        }
+        return {
+          ok: true,
+          confirmedCleanup: true,
+          taskId: entry.taskId,
+          taskView: res.taskView || null,
+          cancelResponse: res.cancelResponse || null,
+          receipt: res.receipt || null,
+        };
+      }
+      return {
+        ok: false,
+        confirmedCleanup: false,
+        taskId: entry.taskId,
+        error: res.requestError?.error || 'cancel_cleanup_unconfirmed',
+        detail: res.requestError?.detail || `Failed to confirm cleanup for Operator task "${entry.taskId}".`,
+      };
+    })().finally(() => {
+      entry.cancelInFlight = null;
+    });
+
+    entry.cancelInFlight = cancelPromise;
+    return cancelPromise;
+  }
+
+  async function cancelTrackedOperatorTasksForTakeover({
+    isLocal,
+    targetId = '',
+    reason = 'human_takeover',
+    settings = activeSettings,
+  } = {}) {
+    if (!operatorSessionsCache.syncedOnce) {
+      await ensureOperatorSessionsSynced({ settings, timeoutMs: 600 });
+    }
+    const matching = [];
+    for (const entry of activeOperatorTasks.values()) {
+      if (operatorTaskMatchesTakeover(entry, { isLocal, targetId })) {
+        matching.push(entry);
+      }
+    }
+    if (matching.length === 0) {
+      return { ok: true, confirmedCleanup: true, cancelledTaskIds: [], errors: [] };
+    }
+    const outcomes = await Promise.all(
+      matching.map((entry) => cancelTrackedOperatorTask(entry, { reason, settings })),
+    );
+    const cancelledTaskIds = [];
+    const errors = [];
+    for (const outcome of outcomes) {
+      if (outcome.confirmedCleanup) {
+        if (outcome.taskId) cancelledTaskIds.push(outcome.taskId);
+      } else {
+        errors.push({
+          task_id: outcome.taskId,
+          error: outcome.error || 'cancel_cleanup_unconfirmed',
+          detail: outcome.detail || 'Operator task cleanup could not be confirmed.',
+        });
+      }
+    }
+    return {
+      ok: errors.length === 0,
+      confirmedCleanup: errors.length === 0,
+      cancelledTaskIds,
+      errors,
+    };
+  }
 
   function allocateObservationId() {
     syntheticObservationSeq += 1;
@@ -705,9 +2730,12 @@ export function createDiveService({
     if (typeof id !== 'string') return false;
     const trimmed = id.trim();
     if (!trimmed) return false;
-    if (trimmed.startsWith('local:')) return true;
+    const lower = trimmed.toLowerCase();
+    if (lower.startsWith('local:')) return true;
     if (trimmed.startsWith('\\\\.\\') || trimmed.startsWith('//./')) return true;
-    if (knownPrimaryMonitorId && trimmed === knownPrimaryMonitorId) return true;
+    if (knownPrimaryMonitorId && normalizeDisplayDeviceId(trimmed).toLowerCase() === normalizeDisplayDeviceId(knownPrimaryMonitorId).toLowerCase()) {
+      return true;
+    }
     if (knownLocalMonitorIds.has(trimmed)) return true;
     return false;
   }
@@ -734,12 +2762,35 @@ export function createDiveService({
   const IPC_EXECUTION_MODE_CACHE_TTL_MS = 1_500;
 
   function emptyTargetsSnapshot(context = null) {
+    const selId = (typeof selectedTargetId === 'string' && selectedTargetId.trim()) ? selectedTargetId.trim() : null;
+    const primaryId = knownPrimaryMonitorId || null;
+    const ledger = selId ? targetLedger.get(canonicalLedgerKey(selId, primaryId || 'local:monitor-0')) : null;
+    const syntheticSelected = selId && ledger
+      ? [{
+          id: selId,
+          providerId: isLocalTargetId(selId) ? 'local' : 'remote',
+          kind: isLocalTargetId(selId) ? 'local_display' : 'remote_desktop',
+          label: selId,
+          online: false,
+          verified: false,
+          presence: 'unknown',
+          connection: { phase: 'detached', generation: 0, transport: isLocalTargetId(selId) ? 'local' : 'remote', reason: 'unverified_cold' },
+          takeoverActive: ledger.takeoverActive,
+          controlledBy: ledger.controlledBy,
+          acquiredBy: ledger.acquiredBy ?? null,
+          takeoverReason: ledger.takeoverReason,
+          dimensions: { width: 0, height: 0, scaleFactor: 1 },
+        }]
+      : [];
     return {
-      selectedTargetId: selectedTargetId || 'local:primary',
-      primaryMonitorId: 'local:monitor-0',
+      freshness: 'cold',
+      selectedTargetId: selId,
+      primaryMonitorId: primaryId,
+      emergencyLatched: emergencyState.latched,
+      emergencyEpoch: emergencyState.epoch,
       virtualScreen: { x: 0, y: 0, width: 0, height: 0 },
       cursor: { x: 0, y: 0 },
-      targets: [],
+      targets: syntheticSelected,
       providers: [],
       rejectedLeases: [],
       busDir: resolveCuaProviderBusDir({ env, context, dataDir: activeDataDir }),
@@ -802,11 +2853,38 @@ export function createDiveService({
     return targetRefreshFlight;
   }
 
-  async function peekTargets({ context = null, maxAgeMs = 15_000, waitBudgetMs = 200 } = {}) {
+  async function peekTargets({ context = null, maxAgeMs = 15_000, waitBudgetMs = 200, noSpawn = false } = {}) {
     await ensureSelectionLoaded(context);
+    if (deviceRuntimeAdapter?.isMounted?.()) {
+      if (!deviceRuntimeAdapter.isNativeTransport?.()) {
+        const snap = await deviceRuntimeAdapter.snapshot({ signal: context?.signal });
+        return recordRustSnapshot(snap);
+      }
+      const status = deviceRuntimeAdapter.getStatus?.();
+      if (status?.endpoint) {
+        const hasFreshCache = rustSnapshotCache.value !== null && (Date.now() - rustSnapshotCache.at) < maxAgeMs;
+        if (hasFreshCache) {
+          return rustSnapshotCache.value;
+        }
+        const flight = triggerBackgroundRustSnapshotRefresh(context?.signal);
+        if (waitBudgetMs <= 0) {
+          return rustSnapshotCache.value || emptyTargetsSnapshot(context);
+        }
+        try {
+          const fresh = await raceTimeout(flight, waitBudgetMs, 'cua-devices peekTargets wait budget elapsed');
+          if (fresh) return fresh;
+        } catch {
+          // Wait budget elapsed: fall back immediately to cached snapshot without blocking slot.
+        }
+        return rustSnapshotCache.value || emptyTargetsSnapshot(context);
+      }
+    }
     const hasCached = fastSummaryCache.value !== null;
     if (hasCached && Date.now() - fastSummaryCache.at < maxAgeMs) {
       return overlayLiveLedger(fastSummaryCache.value);
+    }
+    if (noSpawn) {
+      return hasCached ? overlayLiveLedger(fastSummaryCache.value) : emptyTargetsSnapshot(context);
     }
     const flight = triggerBackgroundTargetRefresh(context);
     if (hasCached || waitBudgetMs <= 0) {
@@ -1557,7 +3635,7 @@ export function createDiveService({
     return task;
   }
 
-  async function stopLocalWriterForTakeover(drv, { reason, targetId, signal = null } = {}) {
+  async function stopLocalWriterForTakeover(drv, { reason, targetId, signal = null, settings = activeSettings } = {}) {
     const runId = ++localCleanupRunSeq;
     localCleanupInFlight += 1;
     localCleanupConfirmed = false;
@@ -1566,6 +3644,7 @@ export function createDiveService({
     let stopError = null;
     let cleanupOk = true;
     let cleanupError = null;
+    let operatorCancelErrors = [];
     try {
       const ipcStopOnly = await driverUsesIpcStopOnly(drv, { signal });
       if (typeof drv?.stop === 'function') {
@@ -1617,7 +3696,18 @@ export function createDiveService({
           cleanupError = cleanupError || err?.message || String(err);
         }
       }
-      return { stopOk, stopError, cleanupOk, cleanupError };
+      const opCancel = await cancelTrackedOperatorTasksForTakeover({
+        isLocal: true,
+        targetId: targetId || 'local:primary',
+        reason: reason || 'human_takeover',
+        settings,
+      });
+      if (!opCancel.confirmedCleanup) {
+        cleanupOk = false;
+        operatorCancelErrors = opCancel.errors;
+        cleanupError = cleanupError || opCancel.errors[0]?.detail || 'Operator task cancellation cleanup unconfirmed.';
+      }
+      return { stopOk, stopError, cleanupOk, cleanupError, operatorCancelErrors };
     } finally {
       if (runId === localCleanupRunSeq && stopOk && cleanupOk) {
         localCleanupConfirmed = true;
@@ -2360,6 +4450,75 @@ export function createDiveService({
     const active = args?.takeoverActive !== undefined ? Boolean(args.takeoverActive) : true;
     const reason = typeof args?.reason === 'string' && args.reason.trim() ? args.reason.trim() : null;
     const requestedTargetId = typeof args?.targetId === 'string' && args.targetId.trim() ? args.targetId.trim() : null;
+    const rtState = await resolveActiveDeviceRuntime({ signal });
+    if (rtState.active) {
+      let resolvedTargetKey = requestedTargetId ? canonicalizeTargetKey(requestedTargetId) : '';
+      if (!resolvedTargetKey) {
+        const snap = await deviceRuntimeAdapter.snapshot({ signal }).catch(() => null);
+        if (snap) recordRustSnapshot(snap);
+        resolvedTargetKey = snap?.selected || snap?.records?.[0]?.key || selectedTargetId || 'local:primary';
+      }
+      const actor = fromHumanPanel ? 'human' : 'agent';
+      const kind = fromHumanPanel ? (args?.kind === 'soft' ? 'soft' : 'manual_lock') : 'agent_pause';
+      const ownerId = resolveCallOwner(context, fromHumanPanel ? 'dive-preview' : 'kiki-dive');
+      try {
+        const transition = active
+          ? await deviceRuntimeAdapter.takeover({
+              target: resolvedTargetKey,
+              actor,
+              kind,
+              ownerId,
+              cause: reason,
+              signal,
+            })
+          : await deviceRuntimeAdapter.releaseTakeover({
+              target: resolvedTargetKey,
+              actor,
+              ownerId: fromHumanPanel ? null : ownerId,
+              cause: reason,
+              signal,
+            });
+        emergencyState.latched = Boolean(transition.emergency_latched);
+        emergencyState.epoch = Number(transition.emergency_epoch || emergencyState.epoch);
+        const ctrl = transition.control || null;
+        const effectiveActive = ctrl ? (ctrl.holder === 'human' || ctrl.kind === 'agent_pause') : active;
+        const controlledBy = ctrl?.holder === 'human' ? 'human' : (effectiveActive ? 'human' : 'agent');
+        broadcastStreamEvent({
+          type: 'takeover',
+          targetId: resolvedTargetKey,
+          takeoverActive: effectiveActive,
+          controlledBy,
+          acquiredBy: effectiveActive ? actor : null,
+          reason: ctrl?.cause ?? (effectiveActive ? reason : null),
+          control: ctrl,
+        });
+        return {
+          output: JSON.stringify({
+            ok: true,
+            driverBackend: 'cua-devices',
+            targetId: resolvedTargetKey,
+            takeoverActive: effectiveActive,
+            controlledBy,
+            acquiredBy: effectiveActive ? actor : null,
+            reason: ctrl?.cause ?? (effectiveActive ? reason : null),
+            epoch: Number(ctrl?.epoch ?? transition.revoked_epoch ?? 0),
+            ...(ctrl ? { control: ctrl } : {}),
+            transition,
+          }, null, 2),
+        };
+      } catch (err) {
+        const isUnknownDelivery = isUnknownDeliveryError(err);
+        return {
+          isError: true,
+          output: JSON.stringify(formatErrorPayload({
+            code: isUnknownDelivery ? 'delivery_unknown_after_send' : (err?.code || 'takeover_failed'),
+            targetId: resolvedTargetKey,
+            ...(isUnknownDelivery ? { remoteRequestSent: true, deliveryStatus: 'unknown' } : {}),
+            message: redactRuntimeMessage(err?.message || String(err)),
+          }), null, 2),
+        };
+      }
+    }
     const selectedLocalId = typeof selectedTargetId === 'string' && selectedTargetId.trim() ? selectedTargetId.trim() : '';
     const isLocalFastPath = requestedTargetId
       ? isLocalTargetId(requestedTargetId)
@@ -2395,6 +4554,7 @@ export function createDiveService({
         reason: 'retry_cleanup',
         targetId: targetIdForCleanup,
         signal,
+        settings: normalizeDiveSettings(context?.settings ?? activeSettings),
       });
       if (!retry.stopOk || !retry.cleanupOk || !localCleanupConfirmed) {
         lockCleanupState();
@@ -2408,6 +4568,7 @@ export function createDiveService({
             stopError: retry.stopError,
             cleanupOk: retry.cleanupOk,
             cleanupError: retry.cleanupError,
+            ...(retry.operatorCancelErrors?.length > 0 ? { operatorCancelErrors: retry.operatorCancelErrors } : {}),
             targetId: targetIdForCleanup,
             takeoverActive: true,
             controlledBy: 'human',
@@ -2602,6 +4763,17 @@ export function createDiveService({
               cleanupError = cleanupError || err?.message || String(err);
             }
           }
+          const opCancel = await cancelTrackedOperatorTasksForTakeover({
+            isLocal: true,
+            targetId: reportedTargetId,
+            reason: reason || 'agent_takeover',
+            settings,
+          });
+          if (!opCancel.confirmedCleanup) {
+            cleanupOk = false;
+            cleanupError = cleanupError || opCancel.errors[0]?.detail || 'Operator task cancellation cleanup unconfirmed.';
+            localCleanupConfirmed = false;
+          }
           if (!cleanupOk) {
             return {
               isError: true,
@@ -2610,7 +4782,9 @@ export function createDiveService({
                 localLocked: true,
                 stopOk: true,
                 cleanupOk: false,
+                cleanupConfirmed: false,
                 cleanupError,
+                ...(opCancel.errors.length > 0 ? { operatorCancelErrors: opCancel.errors } : {}),
                 targetId: reportedTargetId,
                 takeoverActive: true,
                 controlledBy: 'human',
@@ -2656,6 +4830,7 @@ export function createDiveService({
           reason: reason || 'human_takeover',
           targetId: reportedTargetId,
           signal,
+          settings,
         });
         if (!cleanup.stopOk || !cleanup.cleanupOk) {
           const code = !cleanup.stopOk ? 'takeover_stop_failed' : 'takeover_cleanup_failed';
@@ -2667,7 +4842,9 @@ export function createDiveService({
               stopOk: cleanup.stopOk,
               stopError: cleanup.stopError,
               cleanupOk: cleanup.cleanupOk,
+              cleanupConfirmed: false,
               cleanupError: cleanup.cleanupError,
+              ...(cleanup.operatorCancelErrors?.length > 0 ? { operatorCancelErrors: cleanup.operatorCancelErrors } : {}),
               targetId: reportedTargetId,
               takeoverActive: true,
               controlledBy: 'human',
@@ -2675,7 +4852,7 @@ export function createDiveService({
               reason,
               message: !cleanup.stopOk
                 ? `Human Takeover is locked locally on "${reportedTargetId}", but stopping the local driver failed: ${cleanup.stopError}`
-                : `Human Takeover is locked locally on "${reportedTargetId}", but releasing held inputs failed: ${cleanup.cleanupError}`,
+                : `Human Takeover is locked locally on "${reportedTargetId}", but releasing held inputs or cancelling active Operator tasks failed: ${cleanup.cleanupError}`,
             }), null, 2),
           };
         }
@@ -2834,6 +5011,29 @@ export function createDiveService({
           ledger.takeoverReason = reason || ledger.takeoverReason;
           ledger.takeoverUpdatedAtMs = Date.now();
           fastSummaryCache.at = 0;
+          const remoteAgentOpCancel = await cancelTrackedOperatorTasksForTakeover({
+            isLocal: false,
+            targetId: target.id,
+            reason: reason || 'agent_takeover',
+            settings: normalizeDiveSettings(context?.settings ?? activeSettings),
+          });
+          if (!remoteAgentOpCancel.confirmedCleanup) {
+            return {
+              isError: true,
+              output: JSON.stringify(formatErrorPayload({
+                code: 'takeover_cleanup_failed',
+                targetId: target.id,
+                takeoverActive: true,
+                controlledBy: 'human',
+                acquiredBy: ledger.acquiredBy,
+                cleanupOk: false,
+                cleanupConfirmed: false,
+                operatorCancelErrors: remoteAgentOpCancel.errors,
+                localLocked: isAnyLocalTakeoverActive(),
+                message: `Control is paused on "${target.id}", but cancelling active Operator tasks failed: ${remoteAgentOpCancel.errors[0]?.detail || 'cleanup unconfirmed'}`,
+              }), null, 2),
+            };
+          }
         } else {
           // currentlyHumanLocked was already checked above against live providerTakeoverActive.
           const wasAgentPaused = isAgentOwnedLock;
@@ -2919,6 +5119,34 @@ export function createDiveService({
         ledger.controlledBy = remoteRes?.controlledBy || (ledger.takeoverActive ? 'human' : 'agent');
         ledger.acquiredBy = ledger.takeoverActive ? 'human' : null;
         fastSummaryCache.at = 0;
+        if (active) {
+          const remotePanelOpCancel = await cancelTrackedOperatorTasksForTakeover({
+            isLocal: false,
+            targetId: target.id,
+            reason: reason || 'human_takeover',
+            settings: normalizeDiveSettings(context?.settings ?? activeSettings),
+          });
+          if (!remotePanelOpCancel.confirmedCleanup) {
+            ledger.takeoverActive = true;
+            ledger.controlledBy = 'human';
+            ledger.acquiredBy = 'human';
+            return {
+              isError: true,
+              output: JSON.stringify(formatErrorPayload({
+                code: 'takeover_cleanup_failed',
+                targetId: target.id,
+                takeoverActive: true,
+                controlledBy: 'human',
+                acquiredBy: 'human',
+                cleanupOk: false,
+                cleanupConfirmed: false,
+                operatorCancelErrors: remotePanelOpCancel.errors,
+                localLocked: isAnyLocalTakeoverActive(),
+                message: `Human Takeover is locked on "${target.id}", but cancelling active Operator tasks failed: ${remotePanelOpCancel.errors[0]?.detail || 'cleanup unconfirmed'}`,
+              }), null, 2),
+            };
+          }
+        }
       }
     } else if (active) {
       if (!fromHumanPanel) {
@@ -2935,7 +5163,17 @@ export function createDiveService({
         fastSummaryCache.at = 0;
         if (!liveCheck.stopped) {
           const releaseRes = await releaseInputsIfSupported(drv, { signal });
-          if (!releaseRes.ok) {
+          const opCancel = await cancelTrackedOperatorTasksForTakeover({
+            isLocal: true,
+            targetId: target.id,
+            reason: reason || 'agent_takeover',
+            settings: normalizeDiveSettings(context?.settings ?? activeSettings),
+          });
+          if (!opCancel.confirmedCleanup) {
+            localCleanupConfirmed = false;
+          }
+          if (!releaseRes.ok || !opCancel.confirmedCleanup) {
+            const errMsg = releaseRes.error || opCancel.errors[0]?.detail || 'cleanup unconfirmed';
             return {
               isError: true,
               output: JSON.stringify(formatErrorPayload({
@@ -2943,13 +5181,15 @@ export function createDiveService({
                 localLocked: isAnyLocalTakeoverActive(),
                 stopOk: true,
                 cleanupOk: false,
-                cleanupError: releaseRes.error,
+                cleanupConfirmed: false,
+                cleanupError: errMsg,
+                ...(opCancel.errors.length > 0 ? { operatorCancelErrors: opCancel.errors } : {}),
                 targetId: target.id,
                 takeoverActive: true,
                 controlledBy: 'human',
                 acquiredBy: ledger.acquiredBy,
                 reason,
-                message: `Control is paused on "${target.id}", but releasing held inputs failed: ${releaseRes.error}`,
+                message: `Control is paused on "${target.id}", but releasing held inputs failed: ${errMsg}`,
               }), null, 2),
             };
           }
@@ -2965,6 +5205,7 @@ export function createDiveService({
           reason: reason || 'human_takeover',
           targetId: target.id,
           signal,
+          settings: normalizeDiveSettings(context?.settings ?? activeSettings),
         });
         if (!cleanup.stopOk || !cleanup.cleanupOk) {
           return {
@@ -2975,7 +5216,9 @@ export function createDiveService({
               stopOk: cleanup.stopOk,
               stopError: cleanup.stopError,
               cleanupOk: cleanup.cleanupOk,
+              cleanupConfirmed: false,
               cleanupError: cleanup.cleanupError,
+              ...(cleanup.operatorCancelErrors?.length > 0 ? { operatorCancelErrors: cleanup.operatorCancelErrors } : {}),
               targetId: target.id,
               takeoverActive: true,
               controlledBy: 'human',
@@ -2983,7 +5226,7 @@ export function createDiveService({
               reason,
               message: !cleanup.stopOk
                 ? `Takeover locked on "${target.id}", but stopping the local driver failed: ${cleanup.stopError}`
-                : `Takeover locked on "${target.id}", but releasing held inputs failed: ${cleanup.cleanupError}`,
+                : `Takeover locked on "${target.id}", but releasing held inputs or cancelling active Operator tasks failed: ${cleanup.cleanupError}`,
             }), null, 2),
           };
         }
@@ -3040,11 +5283,148 @@ export function createDiveService({
 
   async function executeTargetsTool(args = {}, context = {}) {
     const action = args?.action || 'list';
+    const requestId = typeof args?.requestId === 'string' ? args.requestId.trim() : '';
+    const isMutatingTargetAction = ['pair', 'connect', 'disconnect', 'reconnect', 'forget', 'bind', 'open_client', 'select', 'takeover'].includes(action);
+    const rtState = isMutatingTargetAction && requestId
+      ? await resolveActiveDeviceRuntime({ signal: context?.signal })
+      : null;
+    if (requestId && isMutatingTargetAction && !rtState?.active) {
+      const owner = typeof context?.ownerId === 'string' && context.ownerId.trim()
+        ? context.ownerId.trim()
+        : (typeof context?.sessionId === 'string' && context.sessionId.trim() ? context.sessionId.trim() : 'agent');
+      const dedupKey = `${owner}:targets:${action}:${requestId}`;
+      const digest = createHash('sha256').update(JSON.stringify({
+        action,
+        targetId: args?.targetId ?? null,
+        takeoverActive: args?.takeoverActive ?? null,
+        address: args?.address ?? null,
+        sshHost: args?.sshHost ?? null,
+        sessionId: args?.sessionId ?? null,
+      })).digest('hex');
+      const existing = requestIdLedger.get(dedupKey);
+      if (existing) {
+        if (existing.digest !== digest) {
+          return {
+            isError: true,
+            output: JSON.stringify(formatErrorPayload({
+              code: 'call_id_payload_mismatch',
+              requestId,
+              message: `Duplicate requestId "${requestId}" supplied with mismatched dive_targets payload.`,
+            }), null, 2),
+          };
+        }
+        const settled = existing.promise ? await existing.promise : existing.result;
+        return markToolResultDeduplicated(settled, requestId);
+      }
+      const entry = { digest, promise: null, result: null };
+      const runPromise = (async () => {
+        try {
+          const res = await executeTargetsToolInternal(args, context);
+          if (!res?.isError) {
+            entry.result = res;
+          } else {
+            requestIdLedger.delete(dedupKey);
+          }
+          return res;
+        } catch (err) {
+          requestIdLedger.delete(dedupKey);
+          throw err;
+        } finally {
+          entry.promise = null;
+        }
+      })();
+      entry.promise = runPromise;
+      putRequestIdLedger(dedupKey, entry);
+      return runPromise;
+    }
+    return executeTargetsToolInternal(args, context);
+  }
+
+  async function executeTargetsToolInternal(args = {}, context = {}) {
+    const action = args?.action || 'list';
     const signal = context?.signal;
 
-    if (action === 'list') {
+    if (action === 'list' || action === 'refresh') {
+      const rtState = await resolveActiveDeviceRuntime({ signal, forceProbe: action === 'refresh' });
+      if (rtState.active) {
+        try {
+          if (action === 'refresh') {
+            await deviceRuntimeAdapter.lifecycle({
+              op: 'refresh',
+              target: args?.targetId || '',
+              owner: resolveCallOwner(context, 'kiki-dive'),
+              callId: resolveCallId(args?.requestId, 'refresh'),
+              signal,
+            });
+          }
+          const snap = await deviceRuntimeAdapter.snapshot({ signal });
+          const inv = recordRustSnapshot(snap);
+          return {
+            output: JSON.stringify({
+              ok: true,
+              driverBackend: 'cua-devices',
+              rustBridgeAvailable: true,
+              ...(getDeviceRuntimeDiagnostics() ? { deviceRuntime: getDeviceRuntimeDiagnostics() } : {}),
+              runtimeInstance: inv.runtimeInstance,
+              rev: inv.rev,
+              freshness: inv.freshness,
+              emergencyLatched: inv.emergencyLatched,
+              emergencyEpoch: inv.emergencyEpoch,
+              selectedTargetId: inv.selectedTargetId,
+              targets: inv.targets,
+              providers: [],
+            }, null, 2),
+          };
+        } catch (err) {
+          const isUnknownDelivery = isUnknownDeliveryError(err);
+          return {
+            isError: true,
+            output: JSON.stringify(formatErrorPayload({
+              code: isUnknownDelivery ? 'delivery_unknown_after_send' : (err?.code || `${action}_failed`),
+              action,
+              ...(args?.targetId ? { targetId: args.targetId } : {}),
+              ...(isUnknownDelivery ? { remoteRequestSent: true, deliveryStatus: 'unknown' } : {}),
+              message: redactRuntimeMessage(err?.message || String(err)),
+            }), null, 2),
+          };
+        }
+      }
+      const effectiveSettings = normalizeDiveSettings(context?.settings ?? activeSettings);
+      const runtimeDiag = getDeviceRuntimeDiagnostics();
+      if (action === 'list') {
+        // Strictly L0 instant read: 0 child_process spawns, 0 provider HTTP waits.
+        await ensureSelectionLoaded(context);
+        const selection = activeDriverSelection || resolveDriverSelection(effectiveSettings);
+        const activeBackend = activeDriverKind || selection.kind;
+        const rustBridgeAvailable = activeBackend === 'rust-bridge' || Boolean(selection?.probe?.found);
+        const hasCached = fastSummaryCache.value !== null;
+        const inv = hasCached ? overlayLiveLedger(fastSummaryCache.value) : emptyTargetsSnapshot(context);
+        const freshness = hasCached
+          ? ((Date.now() - fastSummaryCache.at < fastCacheTtlMs) ? 'fresh' : 'stale')
+          : 'cold';
+        return {
+          output: JSON.stringify({
+            ok: true,
+            driverBackend: activeBackend,
+            rustBridgeAvailable,
+            ...(runtimeDiag ? { deviceRuntime: runtimeDiag } : {}),
+            freshness,
+            emergencyLatched: emergencyState.latched,
+            emergencyEpoch: emergencyState.epoch,
+            selectedTargetId: inv.selectedTargetId,
+            virtualScreen: inv.virtualScreen,
+            targets: inv.targets.map(stripInternalTargetFields),
+            providers: inv.providers,
+          }, null, 2),
+        };
+      }
+      // Explicit refresh: actively probes local displays and live remote providers.
       fastSummaryCache.at = 0;
-      const inv = await collectAllTargets({ context, signal });
+      const inv = await collectAllTargets({
+        context,
+        signal,
+        fast: false,
+      });
       const activeBackend = getDriverBackend();
       const rustBridgeAvailable = activeBackend === 'rust-bridge' || Boolean(activeDriverSelection?.probe?.found);
       return {
@@ -3052,11 +5432,106 @@ export function createDiveService({
           ok: true,
           driverBackend: activeBackend,
           rustBridgeAvailable,
+          ...(runtimeDiag ? { deviceRuntime: runtimeDiag } : {}),
+          freshness: 'fresh',
+          emergencyLatched: emergencyState.latched,
+          emergencyEpoch: emergencyState.epoch,
           selectedTargetId: inv.selectedTargetId,
           virtualScreen: inv.virtualScreen,
           targets: inv.targets.map(stripInternalTargetFields),
           providers: inv.providers,
         }, null, 2),
+      };
+    }
+
+    if (['pair', 'connect', 'disconnect', 'reconnect', 'forget', 'bind', 'open_client'].includes(action)) {
+      const rtState = await resolveActiveDeviceRuntime({ signal, forceProbe: true });
+      if (rtState.active) {
+        const rawSecret = args?.password ?? args?.vncPassword ?? args?.pairingCode ?? args?.ticket ?? null;
+        const extraSecrets = typeof rawSecret === 'string' && rawSecret.length > 0 ? [rawSecret] : [];
+        try {
+          let credRef = typeof args?.credentialRef === 'string' && args.credentialRef.trim()
+            ? args.credentialRef.trim()
+            : null;
+          if (!credRef && typeof rawSecret === 'string' && rawSecret.length > 0) {
+            credRef = await deviceRuntimeAdapter.issueCredentialRef({
+              target: args?.targetId ? canonicalizeTargetKey(args.targetId) : '',
+              op: action,
+              sessionId: args?.sessionId || '',
+              secret: rawSecret,
+              signal,
+            });
+          }
+          const receipt = await deviceRuntimeAdapter.lifecycle({
+            target: args?.targetId ? canonicalizeTargetKey(args.targetId) : '',
+            op: action,
+            owner: resolveCallOwner(context, 'kiki-dive'),
+            callId: resolveCallId(args?.requestId, action),
+            address: args?.address || null,
+            sshHost: args?.sshHost || null,
+            credentialRef: credRef,
+            sessionId: args?.sessionId || null,
+            secrets: extraSecrets,
+            signal,
+          });
+          if (receipt && typeof receipt.error_message === 'string') {
+            receipt.error_message = redactRuntimeMessage(receipt.error_message, extraSecrets);
+          }
+          if (isLifecycleReceiptFailure(receipt)) {
+            return {
+              isError: true,
+              output: JSON.stringify(formatErrorPayload({
+                code: receipt.error_code || `lifecycle_${receipt.status}`,
+                status: receipt.status,
+                action,
+                targetId: receipt.target_key || args?.targetId || null,
+                message: redactRuntimeMessage(
+                  receipt.error_message || `Lifecycle "${action}" ended with status "${receipt.status}".`,
+                  extraSecrets,
+                ),
+                receipt,
+              }), null, 2),
+            };
+          }
+          return {
+            output: JSON.stringify({ ok: true, status: receipt.status, receipt }, null, 2),
+          };
+        } catch (err) {
+          const isUnknownDelivery = isUnknownDeliveryError(err);
+          return {
+            isError: true,
+            output: JSON.stringify(formatErrorPayload({
+              code: isUnknownDelivery ? 'delivery_unknown_after_send' : (err?.code || 'lifecycle_failed'),
+              action,
+              ...(args?.targetId ? { targetId: args.targetId } : {}),
+              ...(isUnknownDelivery ? { remoteRequestSent: true, deliveryStatus: 'unknown' } : {}),
+              message: redactRuntimeMessage(err?.message || String(err), extraSecrets),
+            }), null, 2),
+          };
+        } finally {
+          if (args && typeof args === 'object') {
+            for (const k of ['password', 'vncPassword', 'pairingCode', 'ticket', 'secret']) {
+              if (k in args) {
+                args[k] = '';
+                delete args[k];
+              }
+            }
+          }
+        }
+      }
+      const diag = getDeviceRuntimeDiagnostics();
+      const unavailableCode = deviceRuntimeAdapter?.isMounted?.() ? 'device_runtime_unavailable' : 'device_runtime_not_mounted';
+      return {
+        isError: true,
+        output: JSON.stringify(formatErrorPayload({
+          code: unavailableCode,
+          action,
+          ...(args?.targetId ? { targetId: args.targetId } : {}),
+          ...(diag ? { deviceRuntime: diag } : {}),
+          message: diag?.runtimeFile
+            ? `Lifecycle action "${action}" requires a running Rust cua-devices daemon (runtime discovery: ${diag.runtimeFile}).`
+            : `Lifecycle action "${action}" requires the mounted Wave 0 Rust cua-devices runtime sub-endpoint.`,
+        }), null, 2),
       };
     }
 
@@ -3069,6 +5544,52 @@ export function createDiveService({
             code: 'missing_target_id',
             message: 'select requires targetId',
           }), null, 2),
+        };
+      }
+      const rtState = await resolveActiveDeviceRuntime({ signal });
+      if (rtState.active) {
+        const canonical = canonicalizeTargetKey(targetId);
+        let receipt;
+        try {
+          receipt = await deviceRuntimeAdapter.lifecycle({
+            target: canonical,
+            op: 'select',
+            owner: resolveCallOwner(context, 'kiki-dive'),
+            callId: resolveCallId(args?.requestId, 'select'),
+            signal,
+          });
+        } catch (err) {
+          const isUnknownDelivery = isUnknownDeliveryError(err);
+          return {
+            isError: true,
+            output: JSON.stringify(formatErrorPayload({
+              code: isUnknownDelivery ? 'delivery_unknown_after_send' : (err?.code || 'select_failed'),
+              action: 'select',
+              targetId: canonical,
+              ...(isUnknownDelivery ? { remoteRequestSent: true, deliveryStatus: 'unknown' } : {}),
+              message: redactRuntimeMessage(err?.message || String(err)),
+            }), null, 2),
+          };
+        }
+        if (isLifecycleReceiptFailure(receipt)) {
+          if (typeof receipt.error_message === 'string') {
+            receipt.error_message = redactRuntimeMessage(receipt.error_message);
+          }
+          return {
+            isError: true,
+            output: JSON.stringify(formatErrorPayload({
+              code: receipt.error_code || `lifecycle_${receipt.status}`,
+              status: receipt.status,
+              targetId: canonical,
+              message: redactRuntimeMessage(receipt.error_message || `Select "${canonical}" ended with status "${receipt.status}".`),
+              receipt,
+            }), null, 2),
+          };
+        }
+        selectedTargetId = canonical;
+        broadcastStreamEvent({ type: 'selected', selectedTargetId: canonical });
+        return {
+          output: JSON.stringify({ ok: true, selectedTargetId: canonical, receipt }, null, 2),
         };
       }
       const fastSelect = Boolean(args?.fast);
@@ -3177,6 +5698,23 @@ export function createDiveService({
     const mh = explicitMaxHeight !== undefined && explicitMaxHeight > 0 ? explicitMaxHeight : 900;
     const normalizedFormat = explicitFormat || 'png';
     const clampedQuality = explicitQuality ?? 80;
+
+    const rtState = await resolveActiveDeviceRuntime({ signal });
+    if (rtState.active) {
+      return observeViaDeviceRuntime({
+        targetId,
+        maxWidth: mw,
+        maxHeight: mh,
+        zoom,
+        coordinateMode: mode,
+        overlay,
+        includeAccessibility,
+        format: normalizedFormat,
+        quality: clampedQuality,
+        signal,
+        recordObservation,
+      });
+    }
 
     const { target, ledger } = await resolveActiveTarget(targetId, {
       context,
@@ -3606,7 +6144,7 @@ export function createDiveService({
         isError: true,
         output: JSON.stringify(formatErrorPayload({
           code: err?.code || 'observe_failed',
-          message: err?.message || String(err),
+          message: redactRuntimeMessage(err?.message || String(err)),
           ...(err?.targetId || args?.targetId ? { targetId: err?.targetId || args?.targetId } : {}),
           ...(err?.frozenSelectedTargetId ? { frozenSelectedTargetId: err.frozenSelectedTargetId } : {}),
           ...(err?.takeoverActive ? { takeoverActive: true, controlledBy: err.controlledBy || 'human', ...(err.reason ? { reason: err.reason } : {}) } : {}),
@@ -3713,8 +6251,116 @@ export function createDiveService({
   }
 
   async function executeActTool(args = {}, context = {}) {
+    const requestId = typeof args?.requestId === 'string' ? args.requestId.trim() : '';
+    if (!requestId) {
+      return executeActToolInternal(args, context);
+    }
+    const owner = typeof context?.ownerId === 'string' && context.ownerId.trim()
+      ? context.ownerId.trim()
+      : (typeof context?.sessionId === 'string' && context.sessionId.trim() ? context.sessionId.trim() : 'agent');
+    const dedupKey = `${owner}:act:${requestId}`;
+    const digest = createHash('sha256').update(JSON.stringify({
+      targetId: args?.targetId ?? null,
+      coordinateMode: args?.coordinateMode || 'normalized_1000',
+      actions: Array.isArray(args?.actions) ? args.actions : [],
+      observeAfter: args?.observeAfter !== undefined ? Boolean(args.observeAfter) : true,
+    })).digest('hex');
+
+    const existing = requestIdLedger.get(dedupKey);
+    if (existing) {
+      if (existing.digest !== digest) {
+        return {
+          isError: true,
+          output: JSON.stringify(formatErrorPayload({
+            code: 'call_id_payload_mismatch',
+            requestId,
+            message: `Duplicate requestId "${requestId}" supplied with mismatched action payload.`,
+          }), null, 2),
+        };
+      }
+      const settled = existing.promise ? await existing.promise : existing.result;
+      return markToolResultDeduplicated(settled, requestId);
+    }
+
+    const entry = { digest, promise: null, result: null };
+    const runPromise = (async () => {
+      try {
+        const res = await executeActToolInternal(args, context);
+        const parsed = parseToolOutputSafe(res);
+        const preDispatchRefusal = Boolean(res?.isError)
+          && parsed?.remoteRequestSent !== true
+          && Number(parsed?.executed || 0) === 0
+          && ['invalid_actions', 'target_not_found', 'target_unavailable', 'human_takeover_active', 'emergency_stop_latched', 'background_strict_denied'].includes(parsed?.code);
+        if (preDispatchRefusal) {
+          requestIdLedger.delete(dedupKey);
+        } else {
+          entry.result = res;
+        }
+        return res;
+      } catch (err) {
+        if (err?.remoteRequestSent !== true) {
+          requestIdLedger.delete(dedupKey);
+        }
+        throw err;
+      } finally {
+        entry.promise = null;
+      }
+    })();
+    entry.promise = runPromise;
+    putRequestIdLedger(dedupKey, entry);
+    return runPromise;
+  }
+
+  async function executeActToolInternal(args = {}, context = {}) {
     const signal = context?.signal;
     const settings = normalizeDiveSettings(context?.settings ?? activeSettings);
+    const rtState = await resolveActiveDeviceRuntime({ signal });
+    if (rtState.active) {
+      const res = await actViaDeviceRuntime({
+        targetId: args?.targetId ?? null,
+        actions: Array.isArray(args?.actions) ? args.actions : [],
+        coordinateMode: args?.coordinateMode || 'normalized_1000',
+        zoomRelative: Boolean(args?.zoomRelative),
+        observeAfter: args?.observeAfter !== false,
+        observeOverlay: args?.observeOverlay || 'none',
+        observeMaxWidth: args?.observeMaxWidth,
+        observeMaxHeight: args?.observeMaxHeight,
+        settleMs: args?.settleMs,
+        rawOverrideHumanTakeover: args?.overrideHumanTakeover,
+        requestId: args?.requestId || '',
+        screenshotId: args?.screenshotId ?? null,
+        observationId: args?.observationId ?? null,
+        fromHumanPanel: false,
+        settings,
+        context,
+        signal,
+      });
+      if (!res.ok) {
+        return {
+          isError: true,
+          output: JSON.stringify(formatErrorPayload(res), null, 2),
+        };
+      }
+      if (res.withObservation && res.observation) {
+        return formatObservationToolOutput(res.observation, { actionResult: res.actionSummary }, context?.imageIn !== false);
+      }
+      return {
+        output: JSON.stringify(res, null, 2),
+      };
+    }
+    if (emergencyState.latched) {
+      return {
+        isError: true,
+        output: JSON.stringify(formatErrorPayload({
+          code: 'emergency_stop_latched',
+          emergencyLatched: true,
+          emergencyEpoch: emergencyState.epoch,
+          executed: 0,
+          results: [],
+          message: 'Action blocked: Emergency Stop is latched. Clear Emergency Stop explicitly before resuming automation.',
+        }), null, 2),
+      };
+    }
     await ensureLocalDriverForSettings(settings);
     const entryLocalTakeoverEpoch = localTakeoverEpoch;
     const entryLocalAbortSignal = localTakeoverAbortController.signal;
@@ -3731,12 +6377,22 @@ export function createDiveService({
     const quickTargetLooksLocal = quickRequestedTargetId
       ? isLocalTargetId(quickRequestedTargetId)
       : (!quickSelectedTargetId || isLocalTargetId(quickSelectedTargetId));
+    const hasMutatingActions = rawActions.some((action) => action?.kind !== 'wait' && action?.kind !== 'clipboard_get');
     let entryExpectedGeneration;
     let entryExpectedEpoch;
     if (quickTargetLooksLocal) {
       const quickTargetId = quickRequestedTargetId || quickSelectedTargetId || 'local:primary';
       if (!localCleanupConfirmed) {
         return localCleanupUnconfirmedActResult(quickTargetId);
+      }
+      if (hasMutatingActions) {
+        const opBusy = await checkActiveOperatorCollisionForTarget({
+          isLocal: true,
+          targetId: quickTargetId,
+          settings,
+          signal,
+        });
+        if (opBusy) return opBusy;
       }
       const activeLocalLedger = getActiveLocalTakeoverLedger();
       if (activeLocalLedger) {
@@ -3827,8 +6483,9 @@ export function createDiveService({
     const zoomRelative = Boolean(args?.zoomRelative);
     const observeAfter = args?.observeAfter !== undefined ? Boolean(args.observeAfter) : true;
     const settleMs = args?.settleMs === undefined ? undefined : Math.min(5000, Math.max(0, Math.round(Number(args.settleMs))));
-    // Agent tool calls may never silently bypass or clear a human-held takeover lock.
-    const overrideHumanTakeover = false;
+    const rawOverrideHumanTakeover = typeof args?.overrideHumanTakeover === 'boolean'
+      ? args.overrideHumanTakeover
+      : undefined;
 
     let target;
     let ledger;
@@ -3857,7 +6514,46 @@ export function createDiveService({
       return localCleanupUnconfirmedActResult(target.id);
     }
 
-    if (ledger.takeoverActive || (!target._provider && isAnyLocalTakeoverActive())) {
+    if (hasMutatingActions) {
+      const opBusy = await checkActiveOperatorCollisionForTarget({
+        isLocal: !target._provider,
+        targetId: target.id,
+        settings,
+        signal,
+      });
+      if (opBusy) return opBusy;
+    }
+
+    const isPhoneTarget = target.platform === 'android'
+      || target.kind === 'android_phone'
+      || target.kind === 'phone'
+      || String(target.id || '').startsWith('phone:');
+    const takeoverKind = ledger.takeoverKind
+      || target.control?.kind
+      || (ledger.acquiredBy === 'agent' ? 'agent_pause' : 'manual_lock');
+    const overridePolicy = resolveOverrideHumanTakeoverPolicy(rawOverrideHumanTakeover, {
+      isPhoneTarget,
+      takeoverKind,
+      emergencyLatched: emergencyState.latched,
+    });
+    const overrideHumanTakeover = overridePolicy.effective;
+
+    if (emergencyState.latched) {
+      return {
+        isError: true,
+        output: JSON.stringify(formatErrorPayload({
+          code: 'emergency_stop_latched',
+          targetId: target.id,
+          emergencyLatched: true,
+          emergencyEpoch: emergencyState.epoch,
+          executed: 0,
+          results: [],
+          message: 'Action blocked: Emergency Stop is latched.',
+        }), null, 2),
+      };
+    }
+
+    if ((ledger.takeoverActive && !overrideHumanTakeover) || (!target._provider && isAnyLocalTakeoverActive())) {
       const activeLedger = ledger.takeoverActive ? ledger : getActiveLocalTakeoverLedger();
       return {
         isError: true,
@@ -4097,11 +6793,13 @@ export function createDiveService({
         && ledger.lastObservation.providerScreenshotId.trim()
         ? ledger.lastObservation.providerScreenshotId.trim()
         : null;
+      const actRequestId = typeof args?.requestId === 'string' && args.requestId.trim() ? args.requestId.trim() : null;
       const remoteActBody = {
         targetId: target.id,
         coordinateMode: remapToTargetPx ? 'target_pixels' : coordinateMode,
         actions: wireActions,
         overrideHumanTakeover,
+        ...(actRequestId ? { requestId: actRequestId, call_id: actRequestId } : {}),
         ...(requestedObservationGuard && nativeRemoteScreenshotId
           ? { screenshotId: nativeRemoteScreenshotId }
           : {}),
@@ -5272,6 +7970,208 @@ export function createDiveService({
     const action = args?.action || 'list';
     const signal = context?.signal;
     const settings = normalizeDiveSettings(context?.settings ?? activeSettings);
+
+    const rtState = await resolveActiveDeviceRuntime({ signal });
+    if (rtState.active) {
+      if (action === 'list') {
+        try {
+          const entries = await deviceRuntimeAdapter.listWindows({
+            target: args?.targetId || null,
+            query: args?.query || null,
+            signal,
+          });
+          const windows = entries.map((w) => ({
+            hwnd: w.hwnd,
+            windowId: w.hwnd,
+            title: w.title,
+            processName: w.process_name,
+            bounds: w.bounds,
+            dpi: w.dpi,
+            elevatedUipi: w.elevated_uipi,
+            visible: w.visible,
+            metadataComplete: Boolean(w.bounds && w.title !== undefined),
+          }));
+          return {
+            output: JSON.stringify({
+              ok: true,
+              driverBackend: 'cua-devices',
+              count: windows.length,
+              metadataComplete: windows.every((w) => w.metadataComplete),
+              windows,
+            }, null, 2),
+          };
+        } catch (err) {
+          return {
+            isError: true,
+            output: JSON.stringify(formatErrorPayload({
+              code: err?.code || 'list_windows_failed',
+              action: 'list',
+              ...(args?.targetId ? { targetId: args.targetId } : {}),
+              message: redactRuntimeMessage(err?.message || String(err)),
+            }), null, 2),
+          };
+        }
+      }
+
+      const nativeWinTransport = Boolean(deviceRuntimeAdapter?.isNativeTransport?.());
+      if (nativeWinTransport || !emergencyState.latched) {
+        const freshSnap = await deviceRuntimeAdapter.snapshot({ signal }).catch(() => null);
+        if (freshSnap) recordRustSnapshot(freshSnap);
+      }
+      if (emergencyState.latched) {
+        return {
+          isError: true,
+          output: JSON.stringify(formatErrorPayload({
+            code: 'emergency_stop_latched',
+            action,
+            emergencyLatched: true,
+            emergencyEpoch: emergencyState.epoch,
+            ...(args?.targetId ? { targetId: args.targetId } : {}),
+            message: `Window ${action} blocked: Emergency Stop is latched.`,
+          }), null, 2),
+        };
+      }
+      const winTargetIsLocal = !args?.targetId || isLocalTargetId(args.targetId);
+      if ((action === 'focus' || action === 'restore') && winTargetIsLocal && settings.operationMode === 'background_strict') {
+        return {
+          isError: true,
+          output: JSON.stringify(formatErrorPayload({
+            code: 'background_strict_denied',
+            action,
+            ...(args?.targetId ? { targetId: args.targetId } : {}),
+            message: `Window ${action} denied: operationMode is background_strict on local desktop.`,
+          }), null, 2),
+        };
+      }
+      const rawHandle = args?.hwnd || args?.windowId || '';
+      if ((action === 'focus' || action === 'restore') && (!rawHandle || typeof rawHandle !== 'string' || !rawHandle.trim())) {
+        return {
+          isError: true,
+          output: JSON.stringify(formatErrorPayload({
+            code: 'missing_hwnd',
+            action,
+            message: `${action} requires hwnd or windowId.`,
+          }), null, 2),
+        };
+      }
+      if (['focus', 'restore', 'rescue'].includes(action) && typeof deviceRuntimeAdapter.windowAction === 'function') {
+        try {
+          const hwndTrimmed = typeof rawHandle === 'string' ? rawHandle.trim() : '';
+          const res = await deviceRuntimeAdapter.windowAction({
+            target: args?.targetId || selectedTargetId || null,
+            action,
+            windowId: hwndTrimmed,
+            signal,
+          });
+          if (res?.ok === false) {
+            return {
+              isError: true,
+              output: JSON.stringify(formatErrorPayload({
+                code: 'window_action_failed',
+                action,
+                windowId: hwndTrimmed,
+                result: res,
+                message: `Window "${action}" was rejected by the device runtime.`,
+              }), null, 2),
+            };
+          }
+          let pinnedTargetId = null;
+          let pinReceipt = null;
+          if (args?.pinTarget && hwndTrimmed) {
+            const candidatePinKey = `local:window:${hwndTrimmed}`;
+            try {
+              pinReceipt = await deviceRuntimeAdapter.lifecycle({
+                target: candidatePinKey,
+                op: 'bind',
+                owner: resolveCallOwner(context, 'kiki-dive'),
+                callId: resolveCallId(args?.requestId, 'pin-window'),
+                signal,
+              });
+              if (isLifecycleReceiptFailure(pinReceipt)) {
+                return {
+                  isError: true,
+                  output: JSON.stringify(formatErrorPayload({
+                    code: pinReceipt.error_code || `pin_target_${pinReceipt.status}`,
+                    action,
+                    windowId: hwndTrimmed,
+                    pinnedTargetId: candidatePinKey,
+                    pinReceipt,
+                    message: redactRuntimeMessage(
+                      pinReceipt.error_message || `Failed to bind window target "${candidatePinKey}" in Rust device catalog.`,
+                    ),
+                  }), null, 2),
+                };
+              }
+              pinnedTargetId = pinReceipt.target_key || candidatePinKey;
+            } catch (pinErr) {
+              const isUnknownDelivery = isUnknownDeliveryError(pinErr);
+              return {
+                isError: true,
+                output: JSON.stringify(formatErrorPayload({
+                  code: isUnknownDelivery ? 'delivery_unknown_after_send' : (pinErr?.code || 'pin_target_failed'),
+                  action,
+                  windowId: hwndTrimmed,
+                  pinnedTargetId: candidatePinKey,
+                  ...(isUnknownDelivery ? { remoteRequestSent: true, deliveryStatus: 'unknown' } : {}),
+                  message: redactRuntimeMessage(pinErr?.message || String(pinErr)),
+                }), null, 2),
+              };
+            }
+          }
+          return {
+            output: JSON.stringify({
+              ok: true,
+              driverBackend: 'cua-devices',
+              action,
+              ...(hwndTrimmed ? { windowId: hwndTrimmed, hwnd: hwndTrimmed } : {}),
+              ...(pinnedTargetId ? { pinnedTargetId } : {}),
+              ...(pinReceipt ? { pinReceipt } : {}),
+              result: res,
+            }, null, 2),
+          };
+        } catch (err) {
+          const isUnknownDelivery = isUnknownDeliveryError(err);
+          return {
+            isError: true,
+            output: JSON.stringify(formatErrorPayload({
+              code: isUnknownDelivery ? 'delivery_unknown_after_send' : (err?.code || 'window_action_failed'),
+              action,
+              ...(isUnknownDelivery ? { remoteRequestSent: true, deliveryStatus: 'unknown' } : {}),
+              ...(err?.capability ? { capability: err.capability } : {}),
+              ...(args?.targetId ? { targetId: args.targetId } : {}),
+              message: redactRuntimeMessage(err?.message || String(err)),
+            }), null, 2),
+          };
+        }
+      }
+      return {
+        isError: true,
+        output: JSON.stringify(formatErrorPayload({
+          code: 'unsupported_capability',
+          action,
+          capability: `window.${action}`,
+          ...(args?.targetId ? { targetId: args.targetId } : {}),
+          message: `Mounted cua-devices runtime does not support window action "${action}".`,
+        }), null, 2),
+      };
+    }
+
+    if (action !== 'list') {
+      if (emergencyState.latched) {
+        return {
+          isError: true,
+          output: JSON.stringify(formatErrorPayload({
+            code: 'emergency_stop_latched',
+            action,
+            emergencyLatched: true,
+            emergencyEpoch: emergencyState.epoch,
+            ...(args?.targetId ? { targetId: args.targetId } : {}),
+            message: `Window ${action} blocked: Emergency Stop is latched.`,
+          }), null, 2),
+        };
+      }
+    }
+
     await ensureLocalDriverForSettings(settings);
     const drv = getDriver();
     await ensureDriverCapabilitiesLoaded(drv, { signal });
@@ -5294,6 +8194,18 @@ export function createDiveService({
           ...(partialMetadata ? { partialMetadata: true } : {}),
           windows,
         }, null, 2),
+      };
+    }
+
+    if (action === 'rescue') {
+      return {
+        isError: true,
+        output: JSON.stringify(formatErrorPayload({
+          code: 'unsupported_capability',
+          action: 'rescue',
+          ...(args?.targetId ? { targetId: args.targetId } : {}),
+          message: 'Window rescue requires the mounted Wave 0 Rust cua-devices runtime or UU window adapter.',
+        }), null, 2),
       };
     }
 
@@ -5323,6 +8235,13 @@ export function createDiveService({
         }), null, 2),
       };
     }
+    const windowOpBusy = await checkActiveOperatorCollisionForTarget({
+      isLocal: true,
+      targetId: selectedTargetId || 'local:primary',
+      settings,
+      signal,
+    });
+    if (windowOpBusy) return windowOpBusy;
 
     const rawHandle = args?.hwnd || args?.windowId;
     if (!rawHandle || typeof rawHandle !== 'string' || !rawHandle.trim()) {
@@ -5459,24 +8378,382 @@ export function createDiveService({
     };
   }
 
+  function parsePanelActionBody(body) {
+    if (!body || typeof body !== 'object') {
+      return { error: 'Panel action payload must be an object.' };
+    }
+    if (body.inputEnvelope && typeof body.inputEnvelope === 'object') {
+      const env = body.inputEnvelope;
+      const rawKind = typeof env.kind === 'string' ? env.kind.trim() : '';
+      if (!rawKind) return { error: 'Missing kind in inputEnvelope.' };
+      const x = Number(env.norm1000X ?? env.normX ?? env.x);
+      const y = Number(env.norm1000Y ?? env.normY ?? env.y);
+      const hasXY = Number.isFinite(x) && Number.isFinite(y);
+      const softPreempt = Boolean(env.softPreempt);
+      if (rawKind === 'pointer_down') {
+        if (!hasXY) return { error: 'pointer_down requires finite coordinates.' };
+        return {
+          kind: 'mouse_down',
+          softPreempt,
+          isRelease: false,
+          envelope: env,
+          actions: [{ kind: 'mouse_down', x, y, button: env.button || 'left' }],
+        };
+      }
+      if (rawKind === 'pointer_move') {
+        if (!hasXY) return { error: 'pointer_move requires finite coordinates.' };
+        return {
+          kind: 'move',
+          softPreempt: false,
+          isRelease: false,
+          envelope: env,
+          actions: [{ kind: 'move', x, y }],
+        };
+      }
+      if (rawKind === 'pointer_up' || rawKind === 'pointer_cancel') {
+        return {
+          kind: 'mouse_up',
+          softPreempt: false,
+          isRelease: rawKind === 'pointer_cancel' || env.reason === 'target_switch_release',
+          reason: env.reason || rawKind,
+          envelope: env,
+          actions: [{ kind: 'mouse_up', ...(hasXY ? { x, y } : {}), button: env.button || 'left' }],
+        };
+      }
+      if (rawKind === 'wheel') {
+        return {
+          kind: 'scroll',
+          softPreempt: false,
+          isRelease: false,
+          envelope: env,
+          actions: [{
+            kind: 'scroll',
+            x: hasXY ? x : 500,
+            y: hasXY ? y : 500,
+            deltaX: Number(env.deltaX) || 0,
+            deltaY: Number(env.deltaY) || 0,
+          }],
+        };
+      }
+      if (rawKind === 'key_down') {
+        const keyVal = typeof env.key === 'string' && env.key ? env.key : String(env.code || '');
+        if (!keyVal) return { error: 'key_down requires key or code.' };
+        return {
+          kind: 'key_down',
+          softPreempt: false,
+          isRelease: false,
+          envelope: env,
+          actions: [{
+            kind: 'key_down',
+            key: keyVal,
+            code: env.code || keyVal,
+            ...(Array.isArray(env.modifiers) && env.modifiers.length > 0 ? { modifiers: env.modifiers } : {}),
+          }],
+        };
+      }
+      if (rawKind === 'key_up') {
+        const keyVal = typeof env.key === 'string' && env.key ? env.key : String(env.code || '');
+        if (!keyVal) return { error: 'key_up requires key or code.' };
+        return {
+          kind: 'key_up',
+          softPreempt: false,
+          isRelease: true,
+          reason: env.reason || 'key_up',
+          envelope: env,
+          actions: [{ kind: 'key_up', key: keyVal, code: env.code || keyVal }],
+        };
+      }
+      return { error: `Unsupported inputEnvelope kind: ${rawKind}` };
+    }
+
+    const src = (body.action && typeof body.action === 'object') ? body.action : body;
+    const kind = typeof src.kind === 'string' ? src.kind.trim() : '';
+    if (!kind) {
+      return { error: 'Missing required panel action kind.' };
+    }
+    if (kind === 'click') {
+      const x = Number(src.normX ?? src.norm1000X ?? src.x);
+      const y = Number(src.normY ?? src.norm1000Y ?? src.y);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        return { error: 'click requires finite coordinates.' };
+      }
+      return {
+        kind: 'click',
+        softPreempt: false,
+        isRelease: false,
+        actions: [{
+          kind: 'click',
+          x,
+          y,
+          button: src.button || 'left',
+          count: src.count || 1,
+          ...(Array.isArray(src.modifiers) && src.modifiers.length > 0 ? { modifiers: src.modifiers } : {}),
+        }],
+      };
+    }
+    if (kind === 'drag') {
+      return {
+        kind: 'drag',
+        softPreempt: false,
+        isRelease: false,
+        actions: [{
+          kind: 'drag',
+          startX: Number(src.startNormX ?? src.startX) || 0,
+          startY: Number(src.startNormY ?? src.startY) || 0,
+          endX: Number(src.endNormX ?? src.endX) || 0,
+          endY: Number(src.endNormY ?? src.endY) || 0,
+          button: src.button || 'left',
+          durationMs: src.durationMs || 180,
+        }],
+      };
+    }
+    if (kind === 'scroll') {
+      return {
+        kind: 'scroll',
+        softPreempt: false,
+        isRelease: false,
+        actions: [{
+          kind: 'scroll',
+          x: Number(src.normX ?? src.norm1000X ?? src.x ?? 500),
+          y: Number(src.normY ?? src.norm1000Y ?? src.y ?? 500),
+          deltaX: Number(src.deltaX) || 0,
+          deltaY: Number(src.deltaY) || 0,
+        }],
+      };
+    }
+    if (kind === 'key') {
+      return {
+        kind: 'key',
+        softPreempt: false,
+        isRelease: false,
+        actions: [{
+          kind: 'key',
+          ...(src.keys !== undefined ? { keys: src.keys } : { key: String(src.key || '') }),
+        }],
+      };
+    }
+    if (kind === 'paste') {
+      return {
+        kind: 'paste',
+        softPreempt: false,
+        isRelease: false,
+        actions: [{
+          kind: 'type',
+          text: String(src.text || ''),
+          mode: 'clipboard',
+          submit: Boolean(src.submit),
+        }],
+      };
+    }
+    if (kind === 'type') {
+      return {
+        kind: 'type',
+        softPreempt: false,
+        isRelease: false,
+        actions: [{
+          kind: 'type',
+          text: String(src.text || ''),
+          mode: src.mode || 'auto',
+          submit: Boolean(src.submit),
+        }],
+      };
+    }
+    if (kind === 'move') {
+      const x = Number(src.normX ?? src.norm1000X ?? src.x);
+      const y = Number(src.normY ?? src.norm1000Y ?? src.y);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        return { error: 'move requires finite coordinates.' };
+      }
+      return {
+        kind: 'move',
+        softPreempt: false,
+        isRelease: false,
+        actions: [{ kind: 'move', x, y }],
+      };
+    }
+    if (kind === 'mouse_down' || kind === 'mouse_up') {
+      const x = Number(src.normX ?? src.norm1000X ?? src.x);
+      const y = Number(src.normY ?? src.norm1000Y ?? src.y);
+      const hasXY = Number.isFinite(x) && Number.isFinite(y);
+      return {
+        kind,
+        softPreempt: false,
+        isRelease: kind === 'mouse_up',
+        actions: [{ kind, ...(hasXY ? { x, y } : {}), button: src.button || 'left' }],
+      };
+    }
+    if (kind === 'key_down' || kind === 'key_up') {
+      const keyVal = typeof src.key === 'string' && src.key ? src.key : String(src.code || '');
+      if (!keyVal) return { error: `${kind} requires key or code.` };
+      return {
+        kind,
+        softPreempt: false,
+        isRelease: kind === 'key_up',
+        actions: [{
+          kind,
+          key: keyVal,
+          code: src.code || keyVal,
+          ...(Array.isArray(src.modifiers) && src.modifiers.length > 0 ? { modifiers: src.modifiers } : {}),
+        }],
+      };
+    }
+    if (kind === 'rotate' || kind === 'wake' || kind === 'sleep') {
+      return {
+        kind,
+        softPreempt: false,
+        isRelease: false,
+        actions: [{ kind, ...(src.value !== undefined ? { value: src.value } : {}) }],
+      };
+    }
+    return { error: `Unsupported panel action kind: ${String(kind)}` };
+  }
+
   async function performPanelHumanAction(body = {}, context = {}, { fromHumanPanel = false } = {}) {
     const trustedHumanPanel = fromHumanPanel === true;
     const settings = normalizeDiveSettings(context?.settings ?? activeSettings);
-    const earlyRequestedTargetId = typeof body.targetId === 'string' && body.targetId.trim() ? body.targetId.trim() : null;
+    const parsedAction = parsePanelActionBody(body);
+    if (parsedAction.error) {
+      return {
+        ok: false,
+        code: 'invalid_action',
+        message: parsedAction.error,
+        targetId: body?.inputEnvelope?.targetId || body?.inputEnvelope?.targetKey || body?.targetId || selectedTargetId || null,
+        executed: 0,
+      };
+    }
+    const requestedTargetRaw = (typeof body.inputEnvelope?.targetId === 'string' && body.inputEnvelope.targetId.trim())
+      || (typeof body.inputEnvelope?.targetKey === 'string' && body.inputEnvelope.targetKey.trim())
+      || (typeof body.targetId === 'string' && body.targetId.trim())
+      || null;
+    const earlyRequestedTargetId = requestedTargetRaw;
     const earlySelectedTargetId = typeof selectedTargetId === 'string' && selectedTargetId.trim() ? selectedTargetId.trim() : '';
     const earlyTargetLooksLocal = earlyRequestedTargetId
       ? isLocalTargetId(earlyRequestedTargetId)
       : (!earlySelectedTargetId || isLocalTargetId(earlySelectedTargetId));
+    const rtState = await resolveActiveDeviceRuntime({ signal: context?.signal });
+    if (rtState.active) {
+      const targetModKey = canonicalizeTargetKey(earlyRequestedTargetId || earlySelectedTargetId || 'local:primary');
+      let rustActions = parsedAction.actions;
+      let isReleaseAction = Boolean(parsedAction.isRelease);
+
+      if (parsedAction.kind === 'key_down' && Array.isArray(parsedAction.actions) && parsedAction.actions.length === 1) {
+        const ka = parsedAction.actions[0];
+        const rawKeyVal = ka?.key;
+        const keyName = rawKeyVal === ' ' ? 'Space' : String(rawKeyVal || ka?.code || '').trim();
+        const lowKey = keyName.toLowerCase();
+        if (MODIFIER_KEY_NAMES.has(lowKey)) {
+          let state = panelPendingModifiers.get(targetModKey);
+          if (!state) {
+            state = { held: new Set(), used: false };
+            panelPendingModifiers.set(targetModKey, state);
+          }
+          state.held.add(canonicalModifierName(keyName));
+          return {
+            ok: true,
+            targetId: targetModKey,
+            driverBackend: 'cua-devices',
+            executed: 0,
+            modifierDeferred: true,
+          };
+        }
+        const state = panelPendingModifiers.get(targetModKey);
+        const combinedMods = [];
+        const seen = new Set();
+        const pushMod = (m) => {
+          const canon = canonicalModifierName(m);
+          if (canon && !seen.has(canon.toLowerCase())) {
+            seen.add(canon.toLowerCase());
+            combinedMods.push(canon);
+          }
+        };
+        if (state && state.held.size > 0) {
+          for (const m of state.held) pushMod(m);
+          state.used = true;
+        }
+        if (Array.isArray(ka?.modifiers)) {
+          for (const m of ka.modifiers) pushMod(m);
+        }
+        rustActions = [{ kind: 'key', keys: [...combinedMods, keyName] }];
+      } else if (parsedAction.kind === 'key_up' && Array.isArray(parsedAction.actions) && parsedAction.actions.length === 1) {
+        const ka = parsedAction.actions[0];
+        const rawKeyVal = ka?.key;
+        const keyName = rawKeyVal === ' ' ? 'Space' : String(rawKeyVal || ka?.code || '').trim();
+        const lowKey = keyName.toLowerCase();
+        const reason = String(parsedAction.reason || parsedAction.envelope?.reason || '').trim();
+        const isBulkRelease = reason === 'target_switch_release'
+          || reason === 'blur'
+          || reason === 'cancel'
+          || reason === 'pointer_cancel';
+        if (isBulkRelease) {
+          panelPendingModifiers.delete(targetModKey);
+          rustActions = [{ kind: 'release_all' }];
+          isReleaseAction = true;
+        } else if (MODIFIER_KEY_NAMES.has(lowKey)) {
+          const canon = canonicalModifierName(keyName);
+          const state = panelPendingModifiers.get(targetModKey);
+          const wasUsed = Boolean(state?.used);
+          if (state) {
+            state.held.delete(canon);
+            if (state.held.size === 0) panelPendingModifiers.delete(targetModKey);
+          }
+          if (wasUsed) {
+            return {
+              ok: true,
+              targetId: targetModKey,
+              driverBackend: 'cua-devices',
+              executed: 0,
+              released: true,
+            };
+          }
+          rustActions = [{ kind: 'key', keys: [canon] }];
+          isReleaseAction = false;
+        } else {
+          // Regular non-modifier key_up: the paired key_down already dispatched atomic ActionStep::Key.
+          return {
+            ok: true,
+            targetId: targetModKey,
+            driverBackend: 'cua-devices',
+            executed: 0,
+            released: true,
+          };
+        }
+      }
+
+      const res = await actViaDeviceRuntime({
+        targetId: earlyRequestedTargetId,
+        actions: rustActions,
+        coordinateMode: body?.inputEnvelope?.coordinateMode || body?.coordinateMode || 'normalized_1000',
+        observeAfter: false,
+        requestId: body?.requestId || body?.callId || '',
+        panelEnvelope: parsedAction.envelope || null,
+        isRelease: isReleaseAction,
+        fromHumanPanel: true,
+        settings,
+        context,
+        signal: context?.signal ?? null,
+      });
+      return res;
+    }
     if (earlyTargetLooksLocal && !localCleanupConfirmed) {
       const earlyTargetId = earlyRequestedTargetId || earlySelectedTargetId || 'local:primary';
       const earlyLedger = getLedgerEntry(canonicalLedgerKey(earlyTargetId, knownPrimaryMonitorId || 'local:monitor-0'));
       return localCleanupUnconfirmedResult(earlyTargetId, earlyLedger);
     }
+    if (emergencyState.latched) {
+      return {
+        ok: false,
+        code: 'emergency_stop_latched',
+        message: 'Panel input blocked while Emergency Stop is latched.',
+        targetId: earlyRequestedTargetId || earlySelectedTargetId || null,
+        emergencyLatched: true,
+        executed: 0,
+      };
+    }
     await ensureLocalDriverForSettings(settings);
     let target;
     let ledger;
     try {
-      ({ target, ledger } = await resolveActiveTarget(body.targetId, { context, signal: context?.signal ?? null }));
+      ({ target, ledger } = await resolveActiveTarget(requestedTargetRaw, { context, signal: context?.signal ?? null }));
     } catch (resolveError) {
       if (resolveError?.code === 'target_not_found'
         || resolveError?.code === 'target_unavailable'
@@ -5486,7 +8763,7 @@ export function createDiveService({
           ...formatErrorPayload({
             code: resolveError.code,
             message: resolveError.message,
-            targetId: resolveError.targetId || body.targetId || selectedTargetId || null,
+            targetId: resolveError.targetId || requestedTargetRaw || selectedTargetId || null,
             ...(resolveError.frozenSelectedTargetId ? { frozenSelectedTargetId: resolveError.frozenSelectedTargetId } : {}),
             executed: 0,
           }),
@@ -5507,70 +8784,8 @@ export function createDiveService({
       };
     }
 
-    const kind = body.kind || 'click';
-    let actions = [];
-    if (kind === 'click') {
-      actions = [{
-        kind: 'click',
-        x: Number(body.normX ?? body.x) || 0,
-        y: Number(body.normY ?? body.y) || 0,
-        button: body.button || 'left',
-        count: body.count || 1,
-        ...(Array.isArray(body.modifiers) && body.modifiers.length > 0 ? { modifiers: body.modifiers } : {}),
-      }];
-    } else if (kind === 'drag') {
-      actions = [{
-        kind: 'drag',
-        startX: Number(body.startNormX ?? body.startX) || 0,
-        startY: Number(body.startNormY ?? body.startY) || 0,
-        endX: Number(body.endNormX ?? body.endX) || 0,
-        endY: Number(body.endNormY ?? body.endY) || 0,
-        button: body.button || 'left',
-        durationMs: body.durationMs || 180,
-      }];
-    } else if (kind === 'scroll') {
-      actions = [{
-        kind: 'scroll',
-        x: Number(body.normX ?? body.x ?? 500),
-        y: Number(body.normY ?? body.y ?? 500),
-        deltaX: Number(body.deltaX) || 0,
-        deltaY: Number(body.deltaY) || 0,
-      }];
-    } else if (kind === 'key') {
-      actions = [{
-        kind: 'key',
-        ...(body.keys !== undefined ? { keys: body.keys } : { key: String(body.key || '') }),
-      }];
-    } else if (kind === 'paste') {
-      actions = [{
-        kind: 'type',
-        text: String(body.text || ''),
-        mode: 'clipboard',
-        submit: Boolean(body.submit),
-      }];
-    } else if (kind === 'type') {
-      actions = [{
-        kind: 'type',
-        text: String(body.text || ''),
-        mode: body.mode || 'auto',
-        submit: Boolean(body.submit),
-      }];
-    } else if (kind === 'move') {
-      actions = [{
-        kind: 'move',
-        x: Number(body.normX ?? body.x) || 0,
-        y: Number(body.normY ?? body.y) || 0,
-      }];
-    } else {
-      return {
-        ok: false,
-        code: 'invalid_action',
-        message: `Unsupported panel action kind: ${String(kind)}`,
-        targetId: target.id,
-        takeoverActive: ledger.takeoverActive,
-        controlledBy: ledger.controlledBy,
-      };
-    }
+    const kind = parsedAction.kind;
+    const actions = parsedAction.actions;
 
     if (!target._provider && !trustedHumanPanel && (ledger.takeoverActive || isAnyLocalTakeoverActive())) {
       return {
@@ -5588,13 +8803,18 @@ export function createDiveService({
       return localCleanupUnconfirmedResult(target.id, ledger);
     }
 
-    const needsHumanTakeoverUpgrade = !ledger.takeoverActive
-      || (trustedHumanPanel && (ledger.acquiredBy !== 'human' || (target._provider && !target.providerTakeoverActive)));
+    // For atomic soft takeover on remote/phone targets, submit takeover + first-DOWN in a single RPC
+    // instead of firing a separate pre-flight takeover RPC; and never engage takeover on a release event.
+    const atomicRemoteSoftPreempt = Boolean(target._provider && parsedAction.softPreempt);
+    const needsHumanTakeoverUpgrade = !parsedAction.isRelease
+      && !atomicRemoteSoftPreempt
+      && (!ledger.takeoverActive
+        || (trustedHumanPanel && (ledger.acquiredBy !== 'human' || (target._provider && !target.providerTakeoverActive))));
     if (needsHumanTakeoverUpgrade) {
       const takeoverRes = await applyTakeoverAction({
         targetId: target.id,
         takeoverActive: true,
-        reason: 'Interactive input from Dive Preview',
+        reason: parsedAction.softPreempt ? 'Soft touch takeover from Dive Preview' : 'Interactive input from Dive Preview',
       }, context, { fromHumanPanel: trustedHumanPanel });
       if (takeoverRes.isError) {
         const parsed = JSON.parse(takeoverRes.output);
@@ -5612,6 +8832,9 @@ export function createDiveService({
       if (!target._provider && !localCleanupConfirmed) {
         return localCleanupUnconfirmedResult(target.id, ledger);
       }
+      if (parsedAction.softPreempt) {
+        ledger.takeoverKind = 'soft';
+      }
     }
 
     const logicalSize = { width: target.dimensions.width, height: target.dimensions.height };
@@ -5626,12 +8849,29 @@ export function createDiveService({
     let panelPlanned = 0;
     let panelExecuted = 0;
     if (target._provider) {
+      const adaptedActions = adaptRemotePanelActions(actions, target);
+      if (adaptedActions.length === 0) {
+        return {
+          ok: true,
+          targetId: target.id,
+          executed: 0,
+          adaptedRelease: true,
+          takeoverActive: ledger.takeoverActive,
+          controlledBy: ledger.controlledBy,
+        };
+      }
       let remoteRes;
       const remotePanelBody = {
         targetId: target.id,
         coordinateMode: 'normalized_1000',
-        actions,
+        actions: adaptedActions,
         overrideHumanTakeover: trustedHumanPanel,
+        ...(parsedAction.softPreempt ? { softTakeover: true, takeoverKind: 'soft' } : {}),
+        ...(parsedAction.envelope ? {
+          subscriptionId: parsedAction.envelope.subscriptionId,
+          epoch: parsedAction.envelope.epoch,
+          geometryRev: parsedAction.envelope.geometryRev,
+        } : {}),
       };
       try {
         remoteRes = await actProviderTarget(
@@ -5673,6 +8913,24 @@ export function createDiveService({
           ...(remoteRes?.executed !== undefined ? { executed: remoteRes.executed } : {}),
           ...(Array.isArray(remoteRes?.results) ? { results: remoteRes.results } : {}),
         };
+      }
+      if (atomicRemoteSoftPreempt) {
+        ledger.takeoverActive = true;
+        ledger.controlledBy = 'human';
+        ledger.acquiredBy = 'human';
+        ledger.takeoverKind = 'soft';
+        ledger.takeoverReason = 'Soft touch takeover from Dive Preview';
+        ledger.takeoverUpdatedAtMs = Date.now();
+        broadcastStreamEvent({
+          type: 'takeover',
+          targetId: target.id,
+          takeoverActive: true,
+          controlledBy: 'human',
+          acquiredBy: 'human',
+          takeoverKind: 'soft',
+          reason: ledger.takeoverReason,
+          control: { holder: 'human', kind: 'soft', epoch: Number(ledger.takeoverEpoch || 0) },
+        });
       }
       const remotePanelResults = Array.isArray(remoteRes.results) ? remoteRes.results : [];
       const remotePanelDryRun = Boolean(remoteRes.dryRun);
@@ -5720,6 +8978,32 @@ export function createDiveService({
               count: act.count,
               modifiers: act.modifiers || [],
             }, writeOpts);
+          } else if (act.kind === 'mouse_down') {
+            if (typeof stepDrv.mouseDown === 'function') {
+              const pt = act.resolvedPoint;
+              stepRes = await stepDrv.mouseDown({
+                hasCoords: Boolean(pt),
+                screenX: pt?.screenX || 0,
+                screenY: pt?.screenY || 0,
+                button: act.button || 'left',
+              }, writeOpts);
+            } else {
+              stepRes = { ok: false, code: 'unsupported_capability', message: 'Local driver does not support mouse_down.' };
+            }
+          } else if (act.kind === 'mouse_up') {
+            if (typeof stepDrv.mouseUp === 'function') {
+              const pt = act.resolvedPoint;
+              stepRes = await stepDrv.mouseUp({
+                hasCoords: Boolean(pt),
+                screenX: pt?.screenX || 0,
+                screenY: pt?.screenY || 0,
+                button: act.button || 'left',
+              }, writeOpts);
+            } else if (parsedAction.isRelease && typeof stepDrv.releaseAllInputs === 'function') {
+              stepRes = await stepDrv.releaseAllInputs(writeOpts);
+            } else {
+              stepRes = { ok: false, code: 'unsupported_capability', message: 'Local driver does not support mouse_up.' };
+            }
           } else if (act.kind === 'drag') {
             stepRes = await stepDrv.mouseDrag({
               startX: act.resolvedStart.screenX,
@@ -5740,8 +9024,24 @@ export function createDiveService({
             stepRes = normalizeMoveDriverResult(await stepDrv.mouseMove(act.resolvedPoint.screenX, act.resolvedPoint.screenY, writeOpts));
           } else if (act.kind === 'key') {
             stepRes = await stepDrv.keyChord(act.keys !== undefined ? act.keys : act.key, writeOpts);
+          } else if (act.kind === 'key_down') {
+            if (typeof stepDrv.keyDown === 'function') {
+              stepRes = await stepDrv.keyDown(act.key, writeOpts);
+            } else {
+              stepRes = await stepDrv.keyChord(act.key, writeOpts);
+            }
+          } else if (act.kind === 'key_up') {
+            if (typeof stepDrv.keyUp === 'function') {
+              stepRes = await stepDrv.keyUp(act.key, writeOpts);
+            } else if (parsedAction.reason === 'target_switch_release' && typeof stepDrv.releaseAllInputs === 'function') {
+              stepRes = await stepDrv.releaseAllInputs(writeOpts);
+            } else {
+              stepRes = { ok: true };
+            }
           } else if (act.kind === 'type') {
             stepRes = await stepDrv.typeText({ text: act.text, mode: act.mode || 'auto', submit: act.submit }, writeOpts);
+          } else {
+            stepRes = { ok: false, code: 'unsupported_capability', message: `Local driver does not support panel action "${act.kind}".` };
           }
         } catch (stepError) {
           return {
@@ -5805,6 +9105,11 @@ export function createDiveService({
       targetId: target.id,
       takeoverActive: ledger.takeoverActive,
       controlledBy: ledger.controlledBy,
+      control: {
+        holder: ledger.takeoverActive ? 'human' : 'free',
+        kind: ledger.takeoverActive ? (ledger.takeoverKind || (ledger.acquiredBy === 'agent' ? 'agent_pause' : 'manual_lock')) : 'soft',
+        epoch: Number(ledger.takeoverEpoch || 0),
+      },
       lastAction: panelIsDryRunOnly ? null : ledger.lastAction,
       ...(panelPlanned > 0 ? { executed: panelExecuted, planned: panelPlanned, ...(panelExecuted === 0 ? { dryRun: true } : {}) } : {}),
     };
@@ -5825,6 +9130,67 @@ export function createDiveService({
     }
 
     if (action === 'state') {
+      const rtState = await resolveActiveDeviceRuntime({ signal: context?.signal });
+      if (rtState.active) {
+        let snap = await deviceRuntimeAdapter.snapshot({ signal: context?.signal });
+        let inv = recordRustSnapshot(snap);
+        const rawSettingsForPolicy = context?.settings ?? rawActiveSettings;
+        if (hasExplicitControlPolicyConfig(rawSettingsForPolicy)) {
+          const syncRes = await syncRustControlPolicyForSettings(activeSettings, {
+            rawSettings: rawSettingsForPolicy,
+            snap,
+            targetKey: inv.selectedTargetId || 'local:primary',
+            signal: context?.signal,
+          });
+          if (syncRes?.error) {
+            const isUnknownDelivery = isUnknownDeliveryError(syncRes.error);
+            return {
+              ok: false,
+              code: isUnknownDelivery ? 'delivery_unknown_after_send' : (syncRes.error?.code || 'control_policy_sync_failed'),
+              ...(isUnknownDelivery ? { deliveryStatus: 'unknown', remoteRequestSent: true } : {}),
+              message: redactRuntimeMessage(syncRes.error?.message || String(syncRes.error)),
+            };
+          }
+          if (syncRes?.synced) {
+            try {
+              snap = await deviceRuntimeAdapter.snapshot({ signal: context?.signal });
+              inv = recordRustSnapshot(snap);
+            } catch (refreshErr) {
+              const isUnknownDelivery = isUnknownDeliveryError(refreshErr);
+              return {
+                ok: false,
+                code: isUnknownDelivery ? 'delivery_unknown_after_send' : (refreshErr?.code || 'snapshot_refresh_failed'),
+                ...(isUnknownDelivery ? { deliveryStatus: 'unknown', remoteRequestSent: true } : {}),
+                message: redactRuntimeMessage(refreshErr?.message || String(refreshErr)),
+              };
+            }
+          }
+        }
+        const activeTarget = inv.targets.find((t) => t.id === inv.selectedTargetId) || null;
+        const caps = getAdapterNegotiatedCapabilities();
+        return {
+          ok: true,
+          snapshot: snap,
+          capabilities: {
+            emergencyStop: caps.emergencyStop,
+            lifecycle: caps.lifecycle,
+            windowRescue: caps.windowRescue,
+            transientCredentials: caps.transientCredentials,
+            screenV2: caps.screenV2,
+            watch: caps.watch,
+          },
+          ...(getDeviceRuntimeDiagnostics() ? { deviceRuntime: getDeviceRuntimeDiagnostics() } : {}),
+          emergencyLatched: emergencyState.latched,
+          emergencyEpoch: emergencyState.epoch,
+          selectedTargetId: inv.selectedTargetId,
+          targets: inv.targets,
+          providers: [],
+          takeoverActive: Boolean(activeTarget?.takeoverActive),
+          controlledBy: activeTarget?.controlledBy || 'agent',
+          driverBackend: 'cua-devices',
+          rustBridgeAvailable: true,
+        };
+      }
       const stateSettings = normalizeDiveSettings(context?.settings ?? activeSettings);
       const stateDriver = await ensureLocalDriverForSettings(stateSettings);
       const inv = await collectAllTargets({
@@ -5893,10 +9259,27 @@ export function createDiveService({
       }
       const coreStopped = CORE_STOPPED_STATES.has(coreSessionState);
       const takeoverActive = Boolean(ledger?.takeoverActive || coreStopped);
+      const liveInv = overlayLiveLedger(inv);
+      const strippedTargets = liveInv.targets.map(stripInternalTargetFields);
+      const snapshot = projectLegacyInventoryToSnapshot({
+        ...liveInv,
+        targets: strippedTargets,
+        emergencyLatched: emergencyState.latched,
+        emergencyEpoch: emergencyState.epoch,
+      });
       return {
         ok: true,
+        snapshot,
+        capabilities: {
+          emergencyStop: false,
+          lifecycle: false,
+          windowRescue: false,
+        },
+        ...(getDeviceRuntimeDiagnostics() ? { deviceRuntime: getDeviceRuntimeDiagnostics() } : {}),
+        emergencyLatched: emergencyState.latched,
+        emergencyEpoch: emergencyState.epoch,
         selectedTargetId: inv.selectedTargetId,
-        targets: overlayLiveLedger(inv).targets.map(stripInternalTargetFields),
+        targets: strippedTargets,
         providers: inv.providers,
         virtualScreen: inv.virtualScreen,
         takeoverActive,
@@ -5927,7 +9310,171 @@ export function createDiveService({
         reason: body.reason || (nextActive ? 'Locked from Dive Preview' : null),
         ...(body.retryCleanup === true ? { retryCleanup: true } : {}),
       }, context, { fromHumanPanel });
-      return JSON.parse(res.output);
+      const parsed = JSON.parse(res.output);
+      if (parsed && typeof parsed === 'object' && parsed.ok !== false) {
+        const ctrlKind = parsed.takeoverActive ? (body.kind === 'soft' ? 'soft' : 'manual_lock') : 'soft';
+        parsed.control = {
+          holder: parsed.takeoverActive ? 'human' : 'free',
+          kind: ctrlKind,
+          epoch: Number(parsed.epoch || 0),
+          cause: parsed.reason || null,
+        };
+      }
+      return parsed;
+    }
+
+    if (action === 'lifecycle') {
+      const transientCred = body.transientCredential && typeof body.transientCredential === 'object'
+        ? body.transientCredential
+        : null;
+      const rawSecret = transientCred?.password
+        ?? transientCred?.vncPassword
+        ?? transientCred?.pairingCode
+        ?? transientCred?.ticket
+        ?? body.password
+        ?? body.vncPassword
+        ?? body.pairingCode
+        ?? body.ticket
+        ?? null;
+      const extraSecrets = typeof rawSecret === 'string' && rawSecret.length > 0 ? [rawSecret] : [];
+      try {
+        const rtState = await resolveActiveDeviceRuntime({ signal: context?.signal, forceProbe: true });
+        if (!rtState.active) {
+          const diag = getDeviceRuntimeDiagnostics();
+          const unavailableCode = deviceRuntimeAdapter?.isMounted?.() ? 'device_runtime_unavailable' : 'device_runtime_not_mounted';
+          return {
+            ok: false,
+            code: unavailableCode,
+            op: body.op || null,
+            target: body.target || null,
+            ...(diag ? { deviceRuntime: diag } : {}),
+            message: diag?.runtimeFile
+              ? `Lifecycle operation "${String(body.op || '')}" requires a running Rust cua-devices daemon (runtime discovery: ${diag.runtimeFile}).`
+              : `Lifecycle operation "${String(body.op || '')}" requires the mounted Wave 0 Rust cua-devices runtime.`,
+          };
+        }
+        let credRef = typeof body.credentialRef === 'string' && body.credentialRef.trim()
+          ? body.credentialRef.trim()
+          : (typeof transientCred?.credentialRef === 'string' && transientCred.credentialRef.trim()
+            ? transientCred.credentialRef.trim()
+            : undefined);
+        if (!credRef && typeof rawSecret === 'string' && rawSecret.length > 0) {
+          credRef = await deviceRuntimeAdapter.issueCredentialRef({
+            target: body.target || '',
+            op: body.op || 'connect',
+            sessionId: body.sessionId || transientCred?.sessionId || '',
+            secret: rawSecret,
+            signal: context?.signal,
+          });
+        }
+        const receipt = await deviceRuntimeAdapter.lifecycle({
+          target: body.target || '',
+          op: body.op,
+          owner: resolveCallOwner(context, 'dive-preview'),
+          callId: resolveCallId(body.requestId || body.callId, 'panel'),
+          address: body.address || undefined,
+          sshHost: body.sshHost || undefined,
+          credentialRef: credRef,
+          sessionId: body.sessionId || undefined,
+          waitMs: body.waitMs,
+          secrets: extraSecrets,
+          signal: context?.signal,
+        });
+        if (receipt && typeof receipt.error_message === 'string') {
+          receipt.error_message = redactRuntimeMessage(receipt.error_message, extraSecrets);
+        }
+        const snap = await deviceRuntimeAdapter.snapshot({ signal: context?.signal }).catch(() => null);
+        if (snap) recordRustSnapshot(snap);
+        if (isLifecycleReceiptFailure(receipt)) {
+          return {
+            ok: false,
+            status: receipt.status,
+            code: receipt.error_code || `lifecycle_${receipt.status}`,
+            message: redactRuntimeMessage(
+              receipt.error_message || `Lifecycle "${String(body.op || '')}" ended with status "${receipt.status}".`,
+              extraSecrets,
+            ),
+            receipt,
+            ...(snap ? { snapshot: snap } : {}),
+          };
+        }
+        return { ok: true, status: receipt.status, receipt, ...(snap ? { snapshot: snap } : {}) };
+      } catch (err) {
+        const isUnknownDelivery = isUnknownDeliveryError(err);
+        return {
+          ok: false,
+          code: isUnknownDelivery ? 'delivery_unknown_after_send' : (err?.code || 'lifecycle_failed'),
+          ...(isUnknownDelivery ? { remoteRequestSent: true, deliveryStatus: 'unknown' } : {}),
+          message: redactRuntimeMessage(err?.message || 'Lifecycle operation failed.', extraSecrets),
+        };
+      } finally {
+        for (const holder of [rawBody, body, transientCred]) {
+          if (!holder || typeof holder !== 'object') continue;
+          for (const k of ['password', 'vncPassword', 'pairingCode', 'ticket', 'secret']) {
+            if (k in holder) {
+              holder[k] = '';
+              delete holder[k];
+            }
+          }
+        }
+      }
+    }
+
+    if (action === 'emergency_stop') {
+      const rtState = await resolveActiveDeviceRuntime({ signal: context?.signal, forceProbe: true });
+      const caps = getAdapterNegotiatedCapabilities();
+      if (!rtState.active || !caps.emergencyStop) {
+        return {
+          ok: false,
+          code: 'unsupported_capability',
+          emergencyStopSupported: false,
+          ...(getDeviceRuntimeDiagnostics() ? { deviceRuntime: getDeviceRuntimeDiagnostics() } : {}),
+          emergencyLatched: emergencyState.latched,
+          emergencyEpoch: emergencyState.epoch,
+          message: 'Emergency Stop requires a handshaked Wave 0 Rust cua-devices runtime with host token and emergency_stop capability.',
+        };
+      }
+      try {
+        const wantLatched = body.latched !== false;
+        const transition = wantLatched
+          ? await deviceRuntimeAdapter.emergencyStop({ reason: body.reason || 'panel_estop', signal: context?.signal })
+          : await deviceRuntimeAdapter.clearEmergencyStop({ actor: 'human', signal: context?.signal });
+        emergencyState.latched = Boolean(transition.emergency_latched);
+        emergencyState.epoch = Number(transition.emergency_epoch || 0);
+        emergencyState.reason = wantLatched ? (body.reason || 'panel_estop') : null;
+        broadcastStreamEvent({
+          type: 'stateChanged',
+          emergencyLatched: emergencyState.latched,
+          emergencyEpoch: emergencyState.epoch,
+        });
+        const snap = await deviceRuntimeAdapter.snapshot({ signal: context?.signal }).catch(() => null);
+        if (snap && Number(snap.emergency_epoch || 0) >= emergencyState.epoch) {
+          recordRustSnapshot(snap);
+        } else if (snap) {
+          recordRustSnapshot({
+            ...snap,
+            emergency_latched: emergencyState.latched,
+            emergency_epoch: emergencyState.epoch,
+          });
+        }
+        return {
+          ok: true,
+          emergencyLatched: emergencyState.latched,
+          emergencyEpoch: emergencyState.epoch,
+          transition,
+          ...(snap ? { snapshot: snap } : {}),
+        };
+      } catch (err) {
+        const isUnknownDelivery = isUnknownDeliveryError(err);
+        return {
+          ok: false,
+          code: isUnknownDelivery ? 'delivery_unknown_after_send' : (err?.code || 'emergency_stop_failed'),
+          ...(isUnknownDelivery
+            ? { remoteRequestSent: true, deliveryStatus: 'unknown' }
+            : { emergencyLatched: emergencyState.latched, emergencyEpoch: emergencyState.epoch }),
+          message: redactRuntimeMessage(err?.message || 'Emergency Stop transition failed.'),
+        };
+      }
     }
 
     if (action === 'frame') {
@@ -5958,6 +9505,21 @@ export function createDiveService({
             obs.logicalSize,
           )
         : null;
+      if (obs.providerId === 'cua-devices') {
+        return {
+          ok: true,
+          targetId: obs.targetId,
+          dataUrl: `data:${obs.mimeType || 'image/png'};base64,${obs.imageBase64}`,
+          imageSize: obs.imageSize,
+          logicalSize: obs.logicalSize,
+          cursorNorm,
+          foregroundWindow: obs.foregroundWindow,
+          takeoverActive: Boolean(obs.takeoverActive),
+          controlledBy: obs.controlledBy || 'agent',
+          lastAction: null,
+          capturedAtMs: obs.capturedAtMs,
+        };
+      }
       const inv = fastSummaryCache.value || await collectAllTargets({ context, fast: true });
       const ledger = getLedgerEntry(canonicalLedgerKey(obs.targetId, inv.primaryMonitorId));
       return {
@@ -6001,9 +9563,408 @@ export function createDiveService({
       throw new Error(`Unsupported Dive panel stream: ${String(stream)}`);
     }
     const body = args && typeof args === 'object' ? args : {};
+    const rtState = await resolveActiveDeviceRuntime({ signal: session.signal });
+    if (rtState.active && typeof deviceRuntimeAdapter.subscribeScreen === 'function' && deviceRuntimeAdapter.supportsScreenStream?.()) {
+      const snap = await deviceRuntimeAdapter.snapshot({ signal: session.signal });
+      recordRustSnapshot(snap);
+      let currentRecord = findSnapshotTargetRecord(snap, body.targetId || selectedTargetId || null);
+      if (!currentRecord) {
+        const err = new Error(body.targetId
+          ? `Target "${body.targetId}" was not found in the active Rust cua-devices catalog.`
+          : 'No targets are available in the active Rust cua-devices catalog.');
+        err.code = 'target_not_found';
+        throw err;
+      }
+
+      const baseOffer = encodeScreenOfferToRust({
+        offers: body.offers,
+        maxEdge: body.maxEdge ?? body.maxWidth ?? 1280,
+        fps: body.fps ?? 16,
+        bitrate: body.bitrate,
+        maxBufferedFrames: body.maxBufferedFrames,
+        maxBufferedBytes: body.maxBufferedBytes,
+      });
+
+      let closed = false;
+      let paused = false;
+      let subGeneration = 0;
+      let activeSubAbort = null;
+      let activeSubSessionAbortHandler = null;
+      let activeRustStream = null;
+      let currentTargetKey = currentRecord.key;
+      let currentEpoch = 0;
+
+      const teardownActiveSub = () => {
+        subGeneration += 1;
+        if (activeSubSessionAbortHandler && session.signal) {
+          try { session.signal.removeEventListener('abort', activeSubSessionAbortHandler); } catch {}
+          activeSubSessionAbortHandler = null;
+        }
+        if (activeSubAbort) {
+          try { activeSubAbort.abort(new Error('Subscription replaced or closed')); } catch {}
+          activeSubAbort = null;
+        }
+        if (activeRustStream) {
+          try { activeRustStream.close?.(); } catch {}
+          activeRustStream = null;
+        }
+      };
+
+      const dispatchTranslatedFrame = (translated) => {
+        if (closed || !translated) return;
+        if (translated.kind === 'binary') {
+          session.sendBinary(translated.bytes);
+          return;
+        }
+        if (translated.kind === 'control' && translated.message) {
+          if (translated.message.type === 'ready' && translated.message.epoch !== undefined) {
+            currentEpoch = Number(translated.message.epoch) >>> 0;
+          }
+          session.sendText(translated.message);
+        }
+      };
+
+      const pumpStreamLoop = async (rustStream, myGen, { readySeen = false } = {}) => {
+        let sawReady = Boolean(readySeen);
+        let sawTerminal = false;
+        try {
+          while (!closed && myGen === subGeneration && !session.signal?.aborted) {
+            const next = await rustStream.next();
+            if (next.done) {
+              if (!closed && !paused && myGen === subGeneration && !session.signal?.aborted && !sawTerminal) {
+                if (sawReady) {
+                  session.sendText({
+                    type: 'lost',
+                    targetId: currentTargetKey,
+                    targetKey: currentTargetKey,
+                    epoch: currentEpoch,
+                    reason: 'stream_eof',
+                    lastSeq: 0,
+                  });
+                } else {
+                  session.sendText({
+                    type: 'streamError',
+                    ok: false,
+                    targetId: currentTargetKey,
+                    epoch: currentEpoch,
+                    code: 'stream_closed_before_ready',
+                    message: 'Screen stream closed before emitting Ready frame.',
+                  });
+                }
+              }
+              break;
+            }
+            if (closed || myGen !== subGeneration) break;
+            if (next.value?.kind === 'control') {
+              const msgType = next.value.message?.type;
+              if (msgType === 'ready') sawReady = true;
+              if (msgType === 'lost' || msgType === 'closed') sawTerminal = true;
+            }
+            dispatchTranslatedFrame(next.value);
+          }
+        } catch (err) {
+          if (!closed && myGen === subGeneration && !session.signal?.aborted && !err?.aborted) {
+            session.sendText({
+              type: 'streamError',
+              ok: false,
+              targetId: currentTargetKey,
+              epoch: currentEpoch,
+              code: err?.code || 'screen_stream_error',
+              message: redactRuntimeMessage(err?.message || String(err)),
+            });
+          }
+        } finally {
+          if (activeRustStream === rustStream) {
+            try { rustStream.close?.(); } catch {}
+            activeRustStream = null;
+          }
+        }
+      };
+
+      const openRustSubscription = async (targetRecord, runtimeInstance, { awaitReady = false } = {}) => {
+        teardownActiveSub();
+        if (closed || session.signal?.aborted) return null;
+        const myGen = ++subGeneration;
+        const subAbort = new AbortController();
+        activeSubAbort = subAbort;
+        if (session.signal) {
+          const onSessionAbort = () => {
+            try { subAbort.abort(session.signal.reason || new Error('Session aborted')); } catch {}
+          };
+          activeSubSessionAbortHandler = onSessionAbort;
+          if (session.signal.aborted) {
+            onSessionAbort();
+          } else {
+            session.signal.addEventListener('abort', onSessionAbort, { once: true });
+          }
+        }
+
+        const binding = buildBindingFromTargetRecord(targetRecord, runtimeInstance);
+        const rustStream = deviceRuntimeAdapter.subscribeScreen({
+          binding,
+          offer: baseOffer,
+          signal: subAbort.signal,
+        });
+        activeRustStream = rustStream;
+
+        if (!awaitReady) {
+          void pumpStreamLoop(rustStream, myGen, { readySeen: false });
+          return null;
+        }
+
+        let readyMsg = null;
+        for (let step = 0; step < 8; step += 1) {
+          const next = await rustStream.next();
+          if (closed || myGen !== subGeneration) {
+            try { rustStream.close?.(); } catch {}
+            return null;
+          }
+          if (next.done) {
+            const err = new Error('Screen stream closed before emitting a Ready control frame.');
+            err.code = 'stream_closed_before_ready';
+            throw err;
+          }
+          if (next.value?.kind === 'control') {
+            const msgType = next.value.message?.type;
+            if (msgType === 'ready') {
+              readyMsg = next.value.message;
+              currentEpoch = Number(readyMsg.epoch || 0) >>> 0;
+              break;
+            }
+            if (msgType === 'lost' || msgType === 'closed') {
+              const err = new Error(`Screen stream terminated before Ready (${next.value.message?.reason || msgType}).`);
+              err.code = msgType === 'lost' ? 'stream_lost_before_ready' : 'stream_closed_before_ready';
+              throw err;
+            }
+            dispatchTranslatedFrame(next.value);
+          } else {
+            dispatchTranslatedFrame(next.value);
+          }
+        }
+        if (!readyMsg) {
+          const err = new Error('Screen stream did not emit a Ready control frame.');
+          err.code = 'stream_missing_ready';
+          throw err;
+        }
+        void pumpStreamLoop(rustStream, myGen, { readySeen: true });
+        return readyMsg;
+      };
+
+      const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        session.signal?.removeEventListener?.('abort', cleanup);
+        teardownActiveSub();
+        liveStreamSubscribers.delete(subscriber);
+      };
+
+      const subscriber = {
+        sendMeta(meta) {
+          if (closed) return;
+          session.sendText(meta);
+        },
+        nudgeFrame() {},
+        close: cleanup,
+      };
+      liveStreamSubscribers.add(subscriber);
+      session.signal?.addEventListener?.('abort', cleanup, { once: true });
+
+      let initialReadyMsg;
+      try {
+        initialReadyMsg = await openRustSubscription(currentRecord, snap.runtime_instance, { awaitReady: true });
+      } catch (err) {
+        cleanup();
+        throw err;
+      }
+
+      const geom = initialReadyMsg.geometry || (currentRecord.geometry
+        ? {
+            rev: Number(currentRecord.geometry.rev || 0) >>> 0,
+            source_px: currentRecord.geometry.source_px,
+            sourceWidth: currentRecord.geometry.source_px?.[0] ?? 0,
+            sourceHeight: currentRecord.geometry.source_px?.[1] ?? 0,
+            contentRect: currentRecord.geometry.content_rect || {
+              x: 0,
+              y: 0,
+              width: currentRecord.geometry.source_px?.[0] ?? 0,
+              height: currentRecord.geometry.source_px?.[1] ?? 0,
+            },
+            rotation: Number(currentRecord.geometry.rotation || 0),
+            dpi: Number(currentRecord.geometry.dpi || 1),
+          }
+        : null);
+      const ctrl = initialReadyMsg.control || currentRecord.control;
+
+      return {
+        result: {
+          protocol: 'dive.screen.v2',
+          headerFormat: 'dive.screen.v2',
+          subscriptionId: initialReadyMsg.subscriptionId,
+          targetId: initialReadyMsg.targetKey || currentTargetKey,
+          targetKey: initialReadyMsg.targetKey || currentTargetKey,
+          epoch: initialReadyMsg.epoch,
+          geometryRev: initialReadyMsg.geometryRev ?? (geom?.rev ?? 0),
+          actualCodec: initialReadyMsg.actualCodec,
+          geometry: geom,
+          control: ctrl,
+          width: geom?.sourceWidth || 0,
+          height: geom?.sourceHeight || 0,
+          scaleFactor: geom?.dpi || 1,
+          takeoverActive: Boolean(ctrl?.holder === 'human' || ctrl?.kind === 'agent_pause'),
+          controlledBy: ctrl?.holder === 'human' ? 'human' : 'agent',
+        },
+        onText(rawText) {
+          try {
+            const msg = typeof rawText === 'string' ? JSON.parse(rawText) : rawText;
+            if ((msg?.type === 'bind' || msg?.type === 'selectTarget') && typeof (msg.target || msg.targetId) === 'string') {
+              const nextKey = canonicalizeTargetKey(msg.target || msg.targetId);
+              if (!nextKey) return;
+              void (async () => {
+                try {
+                  const selReceipt = await deviceRuntimeAdapter.lifecycle({
+                    target: nextKey,
+                    op: 'select',
+                    owner: resolveCallOwner(context, 'dive-preview'),
+                    callId: resolveCallId('', 'panel-bind'),
+                    signal: session.signal,
+                  });
+                  if (isLifecycleReceiptFailure(selReceipt)) {
+                    if (!closed) {
+                      session.sendText({
+                        type: 'streamError',
+                        ok: false,
+                        targetId: nextKey,
+                        code: selReceipt.error_code || `lifecycle_${selReceipt.status}`,
+                        message: redactRuntimeMessage(
+                          selReceipt.error_message || `Selecting target "${nextKey}" failed (${selReceipt.status}).`,
+                        ),
+                      });
+                    }
+                    return;
+                  }
+                  const nextSnap = await deviceRuntimeAdapter.snapshot({ signal: session.signal });
+                  recordRustSnapshot(nextSnap);
+                  const nextRec = findSnapshotTargetRecord(nextSnap, nextKey);
+                  if (!nextRec) {
+                    if (!closed) {
+                      session.sendText({
+                        type: 'streamError',
+                        ok: false,
+                        targetId: nextKey,
+                        code: 'target_not_found',
+                        message: `Target "${nextKey}" was not found in the active Rust cua-devices catalog.`,
+                      });
+                    }
+                    return;
+                  }
+                  currentRecord = nextRec;
+                  currentTargetKey = nextRec.key;
+                  selectedTargetId = nextRec.key;
+                  if (!paused && !closed) {
+                    await openRustSubscription(nextRec, nextSnap.runtime_instance, { awaitReady: false });
+                  }
+                } catch (err) {
+                  if (!closed && !session.signal?.aborted) {
+                    session.sendText({
+                      type: 'streamError',
+                      ok: false,
+                      targetId: nextKey,
+                      code: err?.code || 'stream_bind_failed',
+                      message: redactRuntimeMessage(err?.message || String(err)),
+                    });
+                  }
+                }
+              })();
+            } else if (msg?.type === 'pause' || msg?.type === 'setPaused') {
+              const nextPaused = Boolean(msg.paused);
+              if (paused !== nextPaused) {
+                paused = nextPaused;
+                if (paused) {
+                  teardownActiveSub();
+                } else if (!closed) {
+                  void (async () => {
+                    const freshSnap = await deviceRuntimeAdapter.snapshot({ signal: session.signal }).catch(() => null);
+                    if (freshSnap) recordRustSnapshot(freshSnap);
+                    const rec = freshSnap ? (findSnapshotTargetRecord(freshSnap, currentTargetKey) || currentRecord) : currentRecord;
+                    const inst = freshSnap?.runtime_instance || snap.runtime_instance;
+                    if (!closed && !paused) {
+                      await openRustSubscription(rec, inst, { awaitReady: false });
+                    }
+                  })();
+                }
+              }
+            } else if (msg?.type === 'requestKeyframe' || msg?.type === 'nudgeFrame') {
+              if (!closed && !paused) {
+                void (async () => {
+                  const freshSnap = await deviceRuntimeAdapter.snapshot({ signal: session.signal }).catch(() => null);
+                  if (freshSnap) recordRustSnapshot(freshSnap);
+                  const rec = freshSnap ? (findSnapshotTargetRecord(freshSnap, currentTargetKey) || currentRecord) : currentRecord;
+                  const inst = freshSnap?.runtime_instance || snap.runtime_instance;
+                  if (!closed && !paused) {
+                    await openRustSubscription(rec, inst, { awaitReady: false });
+                  }
+                })();
+              }
+            } else if (msg?.type === 'close') {
+              cleanup();
+            } else if (msg?.type === 'humanAction') {
+              const { fromHumanPanel: _ignoredFlag, overrideHumanTakeover: _ignoredOverride, ...actionPayload } = msg;
+              const actionEpoch = currentEpoch;
+              const actionTargetId = currentTargetKey;
+              const actionKind = actionPayload.kind || 'click';
+              void performPanelHumanAction({ ...actionPayload, targetId: actionTargetId }, context, { fromHumanPanel: true })
+                .then((res) => {
+                  if (closed) return;
+                  if (res && res.ok === false) {
+                    session.sendText({
+                      type: 'actionError',
+                      ok: false,
+                      targetId: res.targetId || actionTargetId,
+                      epoch: actionEpoch,
+                      kind: actionKind,
+                      code: res.code || 'action_failed',
+                      message: redactRuntimeMessage(res.message || res.error || 'Input failed'),
+                      ...(res.executed !== undefined ? { executed: res.executed } : {}),
+                    });
+                  } else if (res && res.ok === true) {
+                    session.sendText({
+                      type: 'actionResult',
+                      ok: true,
+                      targetId: res.targetId || actionTargetId,
+                      epoch: actionEpoch,
+                      kind: actionKind,
+                    });
+                  }
+                })
+                .catch((err) => {
+                  if (!closed) {
+                    session.sendText({
+                      type: 'actionError',
+                      ok: false,
+                      targetId: actionTargetId,
+                      epoch: actionEpoch,
+                      kind: actionKind,
+                      code: err?.code || 'action_failed',
+                      message: redactRuntimeMessage(err?.message || 'Input failed'),
+                    });
+                  }
+                });
+            }
+          } catch {}
+        },
+        onClose() {
+          cleanup();
+        },
+      };
+    }
+
     let currentTargetId = body.targetId || selectedTargetId || 'local:primary';
-    const maxWidth = Math.min(2560, Math.max(480, Math.round(Number(body.maxWidth) || 1280)));
-    const intervalMs = Math.min(2000, Math.max(50, Math.round(1000 / (Number(body.fps) || 16))));
+    const maxWidth = Math.min(5120, Math.max(320, Math.round(Number(body.maxWidth) || 1280)));
+    const reqFps = Number(body.fps) || 16;
+    const intervalMs = Math.min(2000, Math.max(16, Math.round(1000 / Math.min(60, Math.max(1, reqFps)))));
+    const maxBufferedBytes = body.maxBufferedBytes !== undefined && Number.isFinite(Number(body.maxBufferedBytes))
+      ? Math.max(0, Math.round(Number(body.maxBufferedBytes)))
+      : Math.round(1.5 * 1024 * 1024);
 
     const { target, ledger } = await resolveActiveTarget(currentTargetId, {
       context,
@@ -6074,7 +10035,7 @@ export function createDiveService({
 
     async function pushFrameOnce() {
       if (closed || paused || inFlight || session.signal?.aborted) return;
-      if (typeof session.bufferedAmount === 'function' && session.bufferedAmount() > 1.5 * 1024 * 1024) {
+      if (maxBufferedBytes > 0 && typeof session.bufferedAmount === 'function' && session.bufferedAmount() > maxBufferedBytes) {
         scheduleNextFrame(intervalMs * 2);
         return;
       }
@@ -6181,9 +10142,19 @@ export function createDiveService({
           session.sendText({ ...frameMeta, unchanged: true });
           lastMetaSentAtMs = nowMs;
         }
-      } catch {
+      } catch (captureErr) {
         if (!captureAbort.signal.aborted && !session.signal?.aborted) {
           fastSummaryCache.at = 0;
+          if (!closed && frameTargetId === currentTargetId && targetEpoch === epochAtStart) {
+            session.sendText({
+              type: 'streamError',
+              ok: false,
+              targetId: frameTargetId,
+              epoch: epochAtStart,
+              code: captureErr?.code || 'capture_failed',
+              message: captureErr?.message || String(captureErr),
+            });
+          }
         }
       } finally {
         if (activeCaptureAbort === captureAbort) {
@@ -6214,7 +10185,7 @@ export function createDiveService({
       liveStreamSubscribers.delete(subscriber);
     };
 
-    function commitStreamTarget(nextId, requestedEpoch) {
+    function commitStreamTarget(nextId, requestedEpoch, resolvedTarget = null) {
       const nextEpoch = requestedEpoch !== null && requestedEpoch > targetEpoch
         ? requestedEpoch
         : ((targetEpoch + 1) >>> 0);
@@ -6234,6 +10205,31 @@ export function createDiveService({
         activeCaptureAbort = null;
       }
       inFlight = false;
+      if (!closed) {
+        const nextLedger = getLedgerEntry(canonicalLedgerKey(nextId, knownPrimaryMonitorId || 'local:monitor-0'));
+        const dims = resolvedTarget?.dimensions;
+        session.sendText({
+          type: 'bound',
+          targetId: nextId,
+          targetKey: nextId,
+          epoch: nextEpoch,
+          ...(dims?.width && dims?.height
+            ? {
+                geometry: {
+                  rev: 1,
+                  source_px: [dims.width, dims.height],
+                  sourceWidth: dims.width,
+                  sourceHeight: dims.height,
+                  contentRect: { x: 0, y: 0, width: dims.width, height: dims.height },
+                  rotation: 0,
+                },
+              }
+            : {}),
+          takeoverActive: Boolean(nextLedger?.takeoverActive),
+          controlledBy: nextLedger?.controlledBy || 'agent',
+          control: buildStreamControlSnapshot(resolvedTarget, nextLedger),
+        });
+      }
       if (!closed && !paused) {
         scheduleNextFrame(0);
       }
@@ -6254,6 +10250,7 @@ export function createDiveService({
         scaleFactor: target.dimensions.scaleFactor || 1,
         takeoverActive: ledger.takeoverActive,
         controlledBy: ledger.controlledBy,
+        control: buildStreamControlSnapshot(target, ledger),
       },
       onText(rawText) {
         try {
@@ -6276,7 +10273,7 @@ export function createDiveService({
               }
               selectTargetSeq += 1;
               selectionRevision += 1;
-              commitStreamTarget(nextId, requestedEpoch);
+              commitStreamTarget(nextId, requestedEpoch, cachedTarget);
             } else {
               selectionRevision += 1;
               const selectionRevisionAtStart = selectionRevision;
@@ -6320,7 +10317,7 @@ export function createDiveService({
                   });
                   return;
                 }
-                commitStreamTarget(nextTarget.id, requestedEpoch);
+                commitStreamTarget(nextTarget.id, requestedEpoch, nextTarget);
               })();
             }
           } else if (msg?.type === 'setPaused') {
@@ -6337,7 +10334,8 @@ export function createDiveService({
                 scheduleNextFrame(0);
               }
             }
-          } else if (msg?.type === 'nudgeFrame') {
+          } else if (msg?.type === 'nudgeFrame' || msg?.type === 'requestKeyframe') {
+            forceFrame = true;
             subscriber.nudgeFrame(currentTargetId);
           } else if (msg?.type === 'humanAction') {
             const { fromHumanPanel: _ignoredFlag, overrideHumanTakeover: _ignoredOverride, ...actionPayload } = msg;
@@ -6398,9 +10396,19 @@ export function createDiveService({
     if (appContext.settings) {
       rawActiveSettings = appContext.settings;
       activeSettings = normalizeDiveSettings(appContext.settings);
+      syncOperatorMcpPoolConfig(activeSettings);
     }
     await ensureLocalDriverForSettings(activeSettings);
     await ensureSelectionLoaded({ kikiHome: appContext.userHome ? path.join(appContext.userHome, '.kiki') : undefined });
+    if (deviceRuntimeAdapter?.isMounted?.()) {
+      const rt = await resolveActiveDeviceRuntime({ signal: appContext.signal }).catch(() => null);
+      if (rt?.active && hasExplicitControlPolicyConfig(appContext.settings)) {
+        await syncRustControlPolicyForSettings(activeSettings, {
+          rawSettings: appContext.settings,
+          signal: appContext.signal,
+        });
+      }
+    }
     appContext.signal?.addEventListener?.('abort', () => {
       void dispose();
     }, { once: true });
@@ -6408,10 +10416,26 @@ export function createDiveService({
   }
 
   async function dispose() {
-    for (const sub of liveStreamSubscribers) {
-      try { sub.sendMeta({ type: 'closing' }); } catch {}
+    for (const child of activeOperatorFollowChildren.keys()) {
+      // Gently close follow observer CLI processes only; never tree-kill a shared daemon.
+      try { child.kill(); } catch {}
+    }
+    activeOperatorFollowChildren.clear();
+    if (ownsOperatorMcpPool) {
+      await operatorMcpPool.dispose();
+    }
+    for (const sub of Array.from(liveStreamSubscribers)) {
+      try { sub.sendMeta?.({ type: 'closing' }); } catch {}
+      try { sub.close?.(); } catch {}
     }
     liveStreamSubscribers.clear();
+    rustLastFrameRefs.clear();
+    rustSnapshotCache.value = null;
+    rustSnapshotCache.raw = null;
+    rustSnapshotCache.at = 0;
+    rustSnapshotCache.runtimeInstance = null;
+    panelPendingModifiers.clear();
+    try { deviceRuntimeAdapter?.dispose?.(); } catch {}
     await disposeAutoFallbackDriver();
     if (driver) {
       const d = driver;
@@ -6422,7 +10446,771 @@ export function createDiveService({
     }
   }
 
+  function formatOperatorRequestErrorResult(requestError) {
+    const payload = {
+      ok: false,
+      error: (typeof requestError?.error === 'string' && requestError.error.trim()) ? requestError.error.trim() : 'operator_error',
+      detail: (typeof requestError?.detail === 'string' && requestError.detail.trim())
+        ? requestError.detail.trim()
+        : 'Operator request failed.',
+      ...(typeof requestError?.admitted === 'boolean' ? { admitted: requestError.admitted } : {}),
+      ...(requestError?.task_id ? { task_id: requestError.task_id } : {}),
+      ...(requestError?.submission_id ? { submission_id: requestError.submission_id } : {}),
+    };
+    return {
+      isError: true,
+      output: JSON.stringify(payload, null, 2),
+    };
+  }
+
+  async function runOperatorTargetPreChecks(scope, { settings, context, signal }) {
+    const rtState = await resolveActiveDeviceRuntime({ signal });
+    if (rtState.active) {
+      const snap = await deviceRuntimeAdapter.snapshot({ signal });
+      recordRustSnapshot(snap);
+      if (snap?.emergency_latched) {
+        return formatOperatorRequestErrorResult({
+          error: 'emergency_stop_latched',
+          detail: 'Operator task blocked: Emergency Stop is latched in the active Rust cua-devices runtime.',
+        });
+      }
+      if (scope.touchesLocal && scope.writesLocal) {
+        if (settings.operationMode === 'background_strict') {
+          return formatOperatorRequestErrorResult({
+            error: 'background_strict_denied',
+            detail: 'Operator task denied: operationMode is background_strict, so local desktop writes are disabled.',
+          });
+        }
+        const lockedLocal = (Array.isArray(snap?.records) ? snap.records : []).find(
+          (r) => (r.kind === 'local_display' || r.kind === 'local_window' || String(r.key || '').startsWith('local:'))
+            && (r.control?.holder === 'human' || r.control?.kind === 'agent_pause'),
+        );
+        if (lockedLocal) {
+          return formatOperatorRequestErrorResult({
+            error: 'human_takeover_active',
+            detail: lockedLocal.control?.cause
+              ? `Operator task blocked: local target "${lockedLocal.key}" is locked under Human Takeover (${lockedLocal.control.cause}).`
+              : `Operator task blocked: local target "${lockedLocal.key}" is locked under Human Takeover.`,
+          });
+        }
+      }
+      for (const remoteRef of scope.remoteTargets) {
+        if (!remoteRef.targetId || remoteRef.targetId.toLowerCase() === 'auto' || !remoteRef.writes) continue;
+        const rec = findSnapshotTargetRecord(snap, remoteRef.targetId);
+        if (rec && (rec.control?.holder === 'human' || rec.control?.kind === 'agent_pause')) {
+          return formatOperatorRequestErrorResult({
+            error: 'human_takeover_active',
+            detail: rec.control?.cause
+              ? `Operator task blocked: remote target "${rec.key}" is locked under Human Takeover (${rec.control.cause}).`
+              : `Operator task blocked: remote target "${rec.key}" is locked under Human Takeover.`,
+          });
+        }
+      }
+      return null;
+    }
+
+    if (scope.touchesLocal) {
+      if (!localCleanupConfirmed) {
+        return formatOperatorRequestErrorResult({
+          error: 'takeover_cleanup_unconfirmed',
+          detail: 'Operator task blocked: previous local stop/input-release cleanup is unconfirmed.',
+        });
+      }
+      if (scope.writesLocal && isAnyLocalTakeoverActive()) {
+        const lockedEntry = getActiveLocalTakeoverLedger();
+        return formatOperatorRequestErrorResult({
+          error: 'human_takeover_active',
+          detail: lockedEntry?.takeoverReason
+            ? `Operator task blocked: local desktop is locked under Human Takeover (${lockedEntry.takeoverReason}).`
+            : 'Operator task blocked: local desktop is currently locked under Human Takeover.',
+        });
+      }
+      if (scope.writesLocal && settings.operationMode === 'background_strict') {
+        return formatOperatorRequestErrorResult({
+          error: 'background_strict_denied',
+          detail: 'Operator task denied: operationMode is background_strict, so local desktop writes are disabled.',
+        });
+      }
+    }
+
+    for (const remoteRef of scope.remoteTargets) {
+      if (!remoteRef.targetId || remoteRef.targetId.toLowerCase() === 'auto' || !remoteRef.writes) continue;
+      const existingLedger = targetLedger.get(remoteRef.targetId);
+      if (existingLedger?.takeoverActive && existingLedger.acquiredBy === 'agent') {
+        return formatOperatorRequestErrorResult({
+          error: 'human_takeover_active',
+          detail: `Operator task blocked: remote target "${remoteRef.targetId}" is locked under Human Takeover.`,
+        });
+      }
+      let liveChecked = false;
+      try {
+        const remoteLookup = await resolveRemoteTarget(remoteRef.targetId, {
+          context,
+          signal,
+          fast: false,
+        });
+        if (remoteLookup?.target) {
+          liveChecked = true;
+          if (remoteLookup.target.providerTakeoverActive) {
+            const remoteLedger = getLedgerEntry(remoteRef.targetId);
+            remoteLedger.takeoverActive = true;
+            remoteLedger.controlledBy = 'human';
+            remoteLedger.acquiredBy = 'human';
+            return formatOperatorRequestErrorResult({
+              error: 'human_takeover_active',
+              detail: `Operator task blocked: remote target "${remoteRef.targetId}" is locked under Human Takeover on its provider.`,
+            });
+          }
+          if (existingLedger?.takeoverActive && existingLedger.acquiredBy !== 'agent') {
+            existingLedger.takeoverActive = false;
+            existingLedger.controlledBy = remoteLookup.target.controlledBy || 'agent';
+            existingLedger.acquiredBy = null;
+            existingLedger.takeoverReason = null;
+          }
+        }
+      } catch {
+        // Remote provider bus lookup is best-effort; fall back to local ledger when unavailable.
+      }
+      if (!liveChecked && existingLedger?.takeoverActive) {
+        return formatOperatorRequestErrorResult({
+          error: 'human_takeover_active',
+          detail: `Operator task blocked: remote target "${remoteRef.targetId}" is locked under Human Takeover.`,
+        });
+      }
+    }
+    return null;
+  }
+
+  async function executeOperatorContractRun({ contract, detach, taskId, configPath }, context = {}) {
+    const signal = context?.signal || null;
+    const settings = normalizeDiveSettings(context?.settings ?? activeSettings);
+    const scope = analyzeOperatorContractTargets(contract, { schemaVersion: 1 });
+    if (!scope.ok) {
+      return formatOperatorRequestErrorResult({ error: scope.error, detail: scope.detail });
+    }
+
+    // Per-contract target pre-checks (never substituting global selectedTargetId).
+    const preCheckErr = await runOperatorTargetPreChecks(scope, { settings, context, signal });
+    if (preCheckErr) return preCheckErr;
+
+    const effectiveEndpoint = resolveEffectiveIpcEndpoint();
+    const bridgeBin = activeDriverSelection?.binaryPath || settings.bridgeBinaryPath || '';
+    let resolveAdmissionSettled = () => {};
+    const admissionSettledPromise = new Promise((resolve) => {
+      resolveAdmissionSettled = resolve;
+    });
+    let trackedEntry = null;
+    let currentFollowChild = null;
+
+    const runRes = await runOperatorContract({
+      contract,
+      detach,
+      taskId,
+      configPath,
+      ipcEndpoint: effectiveEndpoint,
+      binaryPath: settings.cliBinaryPath,
+      bridgeBinaryPath: bridgeBin,
+      env,
+      hostPlatform: platform,
+      ...(homeDir !== undefined ? { homeDir } : {}),
+      ...(cliRepoRoot !== undefined ? { repoRoot: cliRepoRoot } : {}),
+      signal,
+      onTaskAdmitting: ({ taskId: admittedId, ipcEndpoint: usedEndpoint, binaryPath: usedBinaryPath }) => {
+        rememberTaskProtocol(usedEndpoint, admittedId, 1);
+        const mapKey = operatorTaskMapKey(usedEndpoint, admittedId);
+        trackedEntry = {
+          mapKey,
+          taskId: admittedId,
+          sessionId: '',
+          protocolVersion: 1,
+          hydratedFromDaemon: false,
+          state: 'admitting',
+          detached: Boolean(detach),
+          mode: contract.mode,
+          touchesLocal: scope.touchesLocal,
+          writesLocal: scope.writesLocal,
+          takeoverTouchKeys: new Set(scope.takeoverTouchKeys),
+          writeResourceKeys: new Set(scope.writeResourceKeys),
+          localTargetIds: new Set(scope.localTargetIds),
+          remoteTargetIds: new Set(scope.remoteTargets.map((r) => r.targetId)),
+          phoneTargetIds: new Set(scope.phoneTargets),
+          ipcEndpoint: usedEndpoint,
+          binaryPath: usedBinaryPath,
+          admissionSettledPromise,
+          preAdmissionFailed: false,
+          takeoverCancelRequested: false,
+          cancelInFlight: null,
+          followChild: null,
+          lastReceipt: null,
+          createdAtMs: Date.now(),
+          updatedAtMs: Date.now(),
+        };
+        activeOperatorTasks.set(mapKey, trackedEntry);
+      },
+      onTaskView: (view) => {
+        if (trackedEntry) {
+          updateTrackedOperatorTaskFromView(trackedEntry, view);
+        }
+        resolveAdmissionSettled();
+      },
+      onFollowChild: (child) => {
+        if (currentFollowChild) {
+          activeOperatorFollowChildren.delete(currentFollowChild);
+        }
+        currentFollowChild = child || null;
+        if (trackedEntry) {
+          trackedEntry.followChild = currentFollowChild;
+        }
+        if (currentFollowChild) {
+          activeOperatorFollowChildren.set(currentFollowChild, trackedEntry);
+        }
+      },
+      ...(resolveCliSpawnProcess() ? { spawnProcess: resolveCliSpawnProcess() } : {}),
+    });
+
+    if (currentFollowChild) {
+      activeOperatorFollowChildren.delete(currentFollowChild);
+      if (trackedEntry && trackedEntry.followChild === currentFollowChild) {
+        trackedEntry.followChild = null;
+      }
+      currentFollowChild = null;
+    }
+
+    if (trackedEntry) {
+      if (runRes.preAdmissionFailure || runRes.requestError?.admitted === false) {
+        trackedEntry.preAdmissionFailed = true;
+        deleteTrackedOperatorEntry(trackedEntry);
+      } else if (runRes.ok && runRes.kind === 'receipt') {
+        trackedEntry.state = 'finished';
+        trackedEntry.lastReceipt = runRes.payload;
+        deleteTrackedOperatorEntry(trackedEntry);
+      } else if (runRes.ok && runRes.kind === 'task_view') {
+        updateTrackedOperatorTaskFromView(trackedEntry, runRes.payload);
+      } else if (
+        runRes.requestError?.error === 'unknown_task'
+        || runRes.requestError?.error === 'task_finished'
+      ) {
+        deleteTrackedOperatorEntry(trackedEntry);
+      } else {
+        // No longer actively admitting or following; mark detached so subsequent collision checks can probe live status.
+        trackedEntry.detached = true;
+        if (trackedEntry.state === 'admitting') {
+          trackedEntry.state = 'unknown';
+        }
+      }
+      resolveAdmissionSettled();
+    }
+
+    if (!runRes.ok) {
+      return formatOperatorRequestErrorResult(runRes.requestError);
+    }
+
+    // If panel takeover arrived during admission of a detached task, ensure it settles via directional cancel.
+    if (runRes.kind === 'task_view' && runRes.payload.state !== 'finished' && trackedEntry?.takeoverCancelRequested) {
+      const settled = await cancelTrackedOperatorTask(trackedEntry, {
+        reason: trackedEntry.takeoverCancelReason || 'human_takeover',
+        settings,
+      });
+      if (settled.taskView) {
+        return {
+          output: JSON.stringify(settled.taskView, null, 2),
+        };
+      }
+    }
+
+    return {
+      output: JSON.stringify(runRes.payload, null, 2),
+    };
+  }
+
+  async function resolveSessionTargetScopeForV2Run(sessionId, { settings, effectiveEndpoint, configPath = '', bridgeBin, signal }) {
+    if (!sessionId) return { scope: null };
+    for (const entry of activeOperatorTasks.values()) {
+      if (entry.sessionId === sessionId) {
+        return { scope: buildScopeFromTrackedEntry(entry, { forceInteractiveWrites: true }) };
+      }
+    }
+    const cached = knownSessionTargetScopes.get(sessionId);
+    if (cached?.scope) {
+      return { scope: cloneOperatorScope(cached.scope, { forceInteractiveWrites: true }) };
+    }
+    const cachedSess = operatorSessionsCache.sessions.find((s) => s?.session_id === sessionId);
+    if (cachedSess) {
+      const built = buildScopeFromTargetSummary(cachedSess.target_summary, { writeDefault: true });
+      rememberSessionTargetScope(sessionId, built, cachedSess.target_summary);
+      return { scope: built };
+    }
+    // Cold cache miss (e.g. plugin reloaded before sync): look up session target from daemon before dispatching.
+    const probeRes = await runOperatorControlV2({
+      control: { op: 'status', session_id: sessionId },
+      ipcEndpoint: effectiveEndpoint,
+      configPath,
+      binaryPath: settings.cliBinaryPath || '',
+      bridgeBinaryPath: bridgeBin,
+      env,
+      hostPlatform: platform,
+      ...(homeDir !== undefined ? { homeDir } : {}),
+      ...(cliRepoRoot !== undefined ? { repoRoot: cliRepoRoot } : {}),
+      rpcTimeoutMs: 2_000,
+      signal,
+      mcpPool: resolveOperatorMcpPool(settings),
+      ...(resolveCliSpawnProcess() ? { spawnProcess: resolveCliSpawnProcess() } : {}),
+    });
+    if (!probeRes.ok) {
+      if (probeRes.requestError?.error === 'operator_v2_unsupported') {
+        return { unsupportedError: probeRes.requestError };
+      }
+      return { scope: null };
+    }
+    if (probeRes.payload?.session) {
+      const sess = probeRes.payload.session;
+      const built = buildScopeFromTargetSummary(sess.target_summary, { writeDefault: true });
+      rememberSessionTargetScope(sessionId, built, sess.target_summary);
+      if (sess.active_task_id) rememberTaskProtocol(effectiveEndpoint, sess.active_task_id, 2);
+      if (sess.head_task_id) rememberTaskProtocol(effectiveEndpoint, sess.head_task_id, 2);
+      return { scope: built, targetSummary: sess.target_summary || '' };
+    }
+    return { scope: null };
+  }
+
+  async function executeOperatorV2Run({ request, detach, taskId, configPath }, context = {}) {
+    const signal = context?.signal || null;
+    const settings = normalizeDiveSettings(context?.settings ?? activeSettings);
+    const effectiveEndpoint = resolveEffectiveIpcEndpoint();
+    const bridgeBin = activeDriverSelection?.binaryPath || settings.bridgeBinaryPath || '';
+
+    let scope = {
+      ok: true,
+      touchesLocal: false,
+      writesLocal: false,
+      localTargetIds: new Set(),
+      remoteTargets: [],
+      phoneTargets: new Set(),
+      takeoverTouchKeys: new Set(),
+      writeResourceKeys: new Set(),
+    };
+    let resolvedTargetSummary = '';
+
+    if (request.contract) {
+      scope = analyzeOperatorContractTargets(request.contract, { schemaVersion: request.contract.schema_version });
+      if (!scope.ok) {
+        return formatOperatorRequestErrorResult({ error: scope.error, detail: scope.detail });
+      }
+      const preCheckErr = await runOperatorTargetPreChecks(scope, { settings, context, signal });
+      if (preCheckErr) return preCheckErr;
+      resolvedTargetSummary = request.contract.target === null
+        ? 'pure_tools'
+        : (typeof request.contract.target === 'string' ? request.contract.target : '');
+    } else if (request.session_id) {
+      const resolved = await resolveSessionTargetScopeForV2Run(request.session_id, {
+        settings,
+        effectiveEndpoint,
+        configPath,
+        bridgeBin,
+        signal,
+      });
+      if (resolved.unsupportedError) {
+        return formatOperatorRequestErrorResult(resolved.unsupportedError);
+      }
+      if (resolved.scope) {
+        scope = resolved.scope;
+        resolvedTargetSummary = resolved.targetSummary || '';
+        const preCheckErr = await runOperatorTargetPreChecks(scope, { settings, context, signal });
+        if (preCheckErr) return preCheckErr;
+      }
+    }
+
+    let resolveAdmissionSettled = () => {};
+    const admissionSettledPromise = new Promise((resolve) => {
+      resolveAdmissionSettled = resolve;
+    });
+    let trackedEntry = null;
+    let currentFollowChild = null;
+    const isSteerOnly = Boolean(request.message) && request.delivery_mode === 'steer';
+
+    const configuredRpcTimeoutMs = resolveOperatorRpcTimeoutMs(settings);
+    const normalizedConfigPath = typeof configPath === 'string' ? configPath.trim() : '';
+
+    const runRes = await runOperatorV2({
+      request,
+      detach,
+      taskId,
+      configPath: normalizedConfigPath,
+      ipcEndpoint: effectiveEndpoint,
+      binaryPath: settings.cliBinaryPath,
+      bridgeBinaryPath: bridgeBin,
+      env,
+      hostPlatform: platform,
+      ...(homeDir !== undefined ? { homeDir } : {}),
+      ...(cliRepoRoot !== undefined ? { repoRoot: cliRepoRoot } : {}),
+      ...(configuredRpcTimeoutMs !== undefined ? { rpcTimeoutMs: configuredRpcTimeoutMs } : {}),
+      signal,
+      onTaskAdmitting: ({ taskId: admittedId, sessionId, submissionId, ipcEndpoint: usedEndpoint, binaryPath: usedBinaryPath }) => {
+        if (admittedId) rememberTaskProtocol(usedEndpoint, admittedId, 2);
+        if (isSteerOnly || !admittedId) return;
+        const mapKey = operatorTaskMapKey(usedEndpoint, admittedId);
+        trackedEntry = {
+          mapKey,
+          taskId: admittedId,
+          sessionId: sessionId || '',
+          submissionId: submissionId || '',
+          protocolVersion: 2,
+          hydratedFromDaemon: false,
+          state: 'admitting',
+          sessionState: 'running',
+          detached: Boolean(detach),
+          mode: request.contract?.mode || 'read_only',
+          engine: request.contract?.engine || '',
+          provider: request.contract?.provider || null,
+          model: request.contract?.model || '',
+          targetSummary: resolvedTargetSummary,
+          touchesLocal: scope.touchesLocal,
+          writesLocal: scope.writesLocal,
+          takeoverTouchKeys: new Set(scope.takeoverTouchKeys),
+          writeResourceKeys: new Set(scope.writeResourceKeys),
+          localTargetIds: new Set(scope.localTargetIds),
+          remoteTargetIds: new Set(scope.remoteTargets.map((r) => r.targetId)),
+          phoneTargetIds: new Set(scope.phoneTargets),
+          ipcEndpoint: usedEndpoint,
+          configPath: normalizedConfigPath,
+          binaryPath: usedBinaryPath,
+          admissionSettledPromise,
+          preAdmissionFailed: false,
+          takeoverCancelRequested: false,
+          cancelInFlight: null,
+          followChild: null,
+          lastReceipt: null,
+          createdAtMs: Date.now(),
+          updatedAtMs: Date.now(),
+        };
+        activeOperatorTasks.set(mapKey, trackedEntry);
+      },
+      onRunAck: (ack) => {
+        if (ack.task_id) rememberTaskProtocol(effectiveEndpoint, ack.task_id, 2);
+        if (ack.session_id) {
+          const ackScope = Array.isArray(ack.resources) && ack.resources.length > 0
+            ? buildScopeFromResources(ack.resources, { forceInteractiveWrites: false })
+            : scope;
+          rememberSessionTargetScope(ack.session_id, ackScope, resolvedTargetSummary);
+        }
+        if (trackedEntry) {
+          // If daemon assigned a different task_id, re-key cleanly.
+          if (ack.task_id && ack.task_id !== trackedEntry.taskId) {
+            deleteTrackedOperatorEntry(trackedEntry);
+            trackedEntry.taskId = ack.task_id;
+            trackedEntry.mapKey = operatorTaskMapKey(trackedEntry.ipcEndpoint, ack.task_id);
+            activeOperatorTasks.set(trackedEntry.mapKey, trackedEntry);
+          }
+          trackedEntry.sessionId = ack.session_id || trackedEntry.sessionId;
+          trackedEntry.submissionId = ack.submission_id || trackedEntry.submissionId;
+          trackedEntry.sessionState = ack.state || trackedEntry.sessionState;
+          if (ack.binding) {
+            trackedEntry.binding = ack.binding;
+            trackedEntry.engine = ack.binding.resolved?.engine || trackedEntry.engine;
+            trackedEntry.provider = ack.binding.resolved?.provider ?? trackedEntry.provider;
+            trackedEntry.model = ack.binding.resolved?.model || trackedEntry.model;
+          }
+          if (Array.isArray(ack.resources) && ack.resources.length > 0) {
+            syncTrackedEntryResourcesFromDaemon(trackedEntry, ack.resources);
+          }
+          if (ack.disposition === 'rejected') {
+            trackedEntry.preAdmissionFailed = true;
+            deleteTrackedOperatorEntry(trackedEntry);
+          } else if (ack.disposition === 'queued') {
+            trackedEntry.state = 'queued';
+            trackedEntry.detached = true;
+          } else if (ack.disposition === 'steered') {
+            deleteTrackedOperatorEntry(trackedEntry);
+          } else {
+            trackedEntry.state = ack.task_view?.state || 'running';
+          }
+          trackedEntry.updatedAtMs = Date.now();
+        }
+        resolveAdmissionSettled();
+      },
+      onTaskView: (view) => {
+        if (trackedEntry) {
+          updateTrackedOperatorTaskFromView(trackedEntry, view);
+        }
+        resolveAdmissionSettled();
+      },
+      onFollowChild: (child) => {
+        if (currentFollowChild) {
+          activeOperatorFollowChildren.delete(currentFollowChild);
+        }
+        currentFollowChild = child || null;
+        if (trackedEntry) {
+          trackedEntry.followChild = currentFollowChild;
+        }
+        if (currentFollowChild) {
+          activeOperatorFollowChildren.set(currentFollowChild, trackedEntry);
+        }
+      },
+      mcpPool: resolveOperatorMcpPool(settings),
+      ...(resolveCliSpawnProcess() ? { spawnProcess: resolveCliSpawnProcess() } : {}),
+    });
+
+    if (currentFollowChild) {
+      activeOperatorFollowChildren.delete(currentFollowChild);
+      if (trackedEntry && trackedEntry.followChild === currentFollowChild) {
+        trackedEntry.followChild = null;
+      }
+      currentFollowChild = null;
+    }
+
+    if (trackedEntry) {
+      if (runRes.preAdmissionFailure || runRes.requestError?.admitted === false) {
+        trackedEntry.preAdmissionFailed = true;
+        deleteTrackedOperatorEntry(trackedEntry);
+      } else if (runRes.ok && runRes.kind === 'receipt') {
+        trackedEntry.state = 'finished';
+        trackedEntry.lastReceipt = runRes.payload;
+        deleteTrackedOperatorEntry(trackedEntry);
+      } else if (runRes.ok && runRes.kind === 'run_ack') {
+        if (runRes.payload?.task_view?.state === 'finished') {
+          deleteTrackedOperatorEntry(trackedEntry);
+        }
+      } else if (
+        runRes.requestError?.error === 'unknown_task'
+        || runRes.requestError?.error === 'task_finished'
+      ) {
+        deleteTrackedOperatorEntry(trackedEntry);
+      } else {
+        trackedEntry.detached = true;
+        if (trackedEntry.state === 'admitting') {
+          trackedEntry.state = 'unknown';
+        }
+      }
+      resolveAdmissionSettled();
+    }
+
+    if (!runRes.ok) {
+      return formatOperatorRequestErrorResult(runRes.requestError);
+    }
+
+    // If panel takeover arrived during admission of a detached started v2 task, settle via directional cancel.
+    if (
+      runRes.kind === 'run_ack'
+      && runRes.payload?.disposition === 'started'
+      && runRes.payload?.task_view?.state !== 'finished'
+      && trackedEntry?.takeoverCancelRequested
+    ) {
+      const settled = await cancelTrackedOperatorTask(trackedEntry, {
+        reason: trackedEntry.takeoverCancelReason || 'human_takeover',
+        settings,
+      });
+      if (settled.cancelResponse) {
+        return {
+          output: JSON.stringify(settled.cancelResponse, null, 2),
+        };
+      }
+    }
+
+    return {
+      output: JSON.stringify(runRes.payload, null, 2),
+    };
+  }
+
+  function formatOperatorArtifactOutput(chunk, imageIn = true) {
+    const isSmallCompleteImage = imageIn !== false
+      && typeof chunk.mime === 'string'
+      && chunk.mime.toLowerCase().startsWith('image/')
+      && chunk.eof === true
+      && chunk.offset === 0
+      && typeof chunk.size === 'number'
+      && chunk.size <= MAX_ARTIFACT_INLINE_IMAGE_BYTES
+      && typeof chunk.data_base64 === 'string'
+      && chunk.data_base64.length > 0;
+
+    if (!isSmallCompleteImage) {
+      return {
+        output: JSON.stringify(chunk, null, 2),
+      };
+    }
+
+    const { data_base64: dataBase64, ...meta } = chunk;
+    return {
+      output: [
+        { type: 'text', text: JSON.stringify({ ...meta, image_attached: true }, null, 2) },
+        { type: 'image_url', imageUrl: { url: `data:${chunk.mime};base64,${dataBase64}` } },
+      ],
+    };
+  }
+
+  async function executeControlTool(args = {}, context = {}) {
+    const checked = validateOperatorControlArgs(args);
+    if (!checked.ok) {
+      return formatOperatorRequestErrorResult({ error: checked.error, detail: checked.detail });
+    }
+    const signal = context?.signal || null;
+    const settings = normalizeDiveSettings(context?.settings ?? activeSettings);
+    const taskIdForLookup = checked.control.task_id || '';
+    const tracked = taskIdForLookup ? findTrackedOperatorEntryByTaskId(taskIdForLookup) : null;
+    const effectiveEndpoint = tracked?.ipcEndpoint || resolveEffectiveIpcEndpoint();
+    const binaryPath = tracked?.binaryPath || settings.cliBinaryPath || '';
+    const bridgeBin = activeDriverSelection?.binaryPath || settings.bridgeBinaryPath || '';
+    const knownProto = taskIdForLookup ? getKnownTaskProtocol(effectiveEndpoint, taskIdForLookup) : null;
+
+    // OP2-PLUGIN-2: never assume unknown/finished/queued tasks are v1.
+    // Explicit v1 (after_seq/limit/steer) or explicitly tracked/known v1 -> v1.
+    // Otherwise (explicit v2, tracked/known v2, queued, finished, or post-reload unknown task) -> v2 first,
+    // falling back to v1 ONLY if protocolVersion === 'auto' AND task wasn't known v2 AND daemon/CLI reports operator_v2_unsupported.
+    const isExplicitOrKnownV1 = checked.protocolVersion === 1
+      || (checked.protocolVersion === 'auto' && (tracked?.protocolVersion === 1 || knownProto === 1));
+    const isKnownV2 = checked.protocolVersion === 2
+      || tracked?.protocolVersion === 2
+      || knownProto === 2;
+
+    let controlRes;
+    if (isExplicitOrKnownV1) {
+      controlRes = await runOperatorControl({
+        control: checked.control,
+        ipcEndpoint: effectiveEndpoint,
+        binaryPath,
+        bridgeBinaryPath: bridgeBin,
+        env,
+        hostPlatform: platform,
+        ...(homeDir !== undefined ? { homeDir } : {}),
+        ...(cliRepoRoot !== undefined ? { repoRoot: cliRepoRoot } : {}),
+        signal,
+        ...(resolveCliSpawnProcess() ? { spawnProcess: resolveCliSpawnProcess() } : {}),
+      });
+    } else {
+      const configuredRpcTimeoutMs = resolveOperatorRpcTimeoutMs(settings);
+      controlRes = await runOperatorControlV2({
+        control: checked.control,
+        ipcEndpoint: effectiveEndpoint,
+        configPath: tracked?.configPath || '',
+        binaryPath,
+        bridgeBinaryPath: bridgeBin,
+        env,
+        hostPlatform: platform,
+        ...(homeDir !== undefined ? { homeDir } : {}),
+        ...(cliRepoRoot !== undefined ? { repoRoot: cliRepoRoot } : {}),
+        ...(configuredRpcTimeoutMs !== undefined ? { rpcTimeoutMs: configuredRpcTimeoutMs } : {}),
+        signal,
+        mcpPool: resolveOperatorMcpPool(settings),
+        ...(resolveCliSpawnProcess() ? { spawnProcess: resolveCliSpawnProcess() } : {}),
+      });
+      if (
+        !controlRes.ok
+        && checked.protocolVersion === 'auto'
+        && !isKnownV2
+        && controlRes.requestError?.error === 'operator_v2_unsupported'
+      ) {
+        controlRes = await runOperatorControl({
+          control: checked.control,
+          ipcEndpoint: effectiveEndpoint,
+          binaryPath,
+          bridgeBinaryPath: bridgeBin,
+          env,
+          hostPlatform: platform,
+          ...(homeDir !== undefined ? { homeDir } : {}),
+          ...(cliRepoRoot !== undefined ? { repoRoot: cliRepoRoot } : {}),
+          signal,
+          ...(resolveCliSpawnProcess() ? { spawnProcess: resolveCliSpawnProcess() } : {}),
+        });
+      }
+    }
+
+    if (!controlRes.ok) {
+      if (
+        tracked
+        && (
+          controlRes.requestError?.error === 'unknown_task'
+          || controlRes.requestError?.error === 'task_finished'
+          || controlRes.requestError?.admitted === false
+        )
+      ) {
+        deleteTrackedOperatorEntry(tracked);
+      }
+      return formatOperatorRequestErrorResult(controlRes.requestError);
+    }
+
+    if (controlRes.kind === 'task_view' && tracked) {
+      updateTrackedOperatorTaskFromView(tracked, controlRes.payload);
+    } else if (controlRes.kind === 'status') {
+      if (controlRes.payload?.task && tracked) {
+        updateTrackedOperatorTaskFromView(tracked, controlRes.payload.task);
+      }
+      if (controlRes.payload?.session?.session_id) {
+        const s = controlRes.payload.session;
+        rememberSessionTargetScope(s.session_id, buildScopeFromTargetSummary(s.target_summary, { writeDefault: true }), s.target_summary);
+        if (s.active_task_id) rememberTaskProtocol(effectiveEndpoint, s.active_task_id, 2);
+        if (s.head_task_id) rememberTaskProtocol(effectiveEndpoint, s.head_task_id, 2);
+        for (const q of (Array.isArray(s.queued) ? s.queued : [])) {
+          if (q?.task_id) rememberTaskProtocol(effectiveEndpoint, q.task_id, 2);
+        }
+      }
+      if (Array.isArray(controlRes.payload?.active_sessions)) {
+        operatorSessionsCache.at = Date.now();
+        operatorSessionsCache.sessions = controlRes.payload.active_sessions;
+        operatorSessionsCache.endpoint = controlRes.ipcEndpoint || effectiveEndpoint;
+        operatorSessionsCache.syncedOnce = true;
+        reconcileHydratedSessions(controlRes.payload.active_sessions, {
+          endpoint: controlRes.ipcEndpoint || effectiveEndpoint,
+          binaryPath: controlRes.binaryPath || binaryPath,
+        });
+      }
+    } else if (controlRes.kind === 'list' && Array.isArray(controlRes.payload?.sessions)) {
+      for (const s of controlRes.payload.sessions) {
+        if (s?.session_id) {
+          rememberSessionTargetScope(s.session_id, buildScopeFromTargetSummary(s.target_summary, { writeDefault: true }), s.target_summary);
+          if (s.active_task_id) rememberTaskProtocol(effectiveEndpoint, s.active_task_id, 2);
+          if (s.head_task_id) rememberTaskProtocol(effectiveEndpoint, s.head_task_id, 2);
+          for (const q of (Array.isArray(s.queued) ? s.queued : [])) {
+            if (q?.task_id) rememberTaskProtocol(effectiveEndpoint, q.task_id, 2);
+          }
+        }
+      }
+    } else if (controlRes.kind === 'cancel') {
+      if (tracked) {
+        if (controlRes.payload?.state === 'finished') {
+          tracked.state = 'finished';
+          tracked.lastReceipt = controlRes.payload.receipt || null;
+          deleteTrackedOperatorEntry(tracked);
+        } else if (controlRes.payload?.state) {
+          tracked.state = controlRes.payload.state;
+        }
+      }
+      if (Array.isArray(controlRes.payload?.frozen_queued_tasks)) {
+        for (const frozenId of controlRes.payload.frozen_queued_tasks) {
+          const frozenEntry = findTrackedOperatorEntryByTaskId(frozenId, effectiveEndpoint);
+          if (frozenEntry) deleteTrackedOperatorEntry(frozenEntry);
+        }
+      }
+    } else if (controlRes.kind === 'wait' && Array.isArray(controlRes.payload?.ready)) {
+      for (const item of controlRes.payload.ready) {
+        if (item?.task_id && item.state === 'finished') {
+          const entry = findTrackedOperatorEntryByTaskId(item.task_id, effectiveEndpoint);
+          if (entry) {
+            entry.state = 'finished';
+            entry.lastReceipt = item.receipt || null;
+            deleteTrackedOperatorEntry(entry);
+          }
+        }
+      }
+    } else if (controlRes.kind === 'artifact') {
+      return formatOperatorArtifactOutput(controlRes.payload, context?.imageIn !== false);
+    }
+
+    return {
+      output: JSON.stringify(controlRes.payload, null, 2),
+    };
+  }
+
   async function executeRunTool(args = {}, context = {}) {
+    const parsedRun = validateDiveRunArgs(args);
+    if (!parsedRun.ok) {
+      return formatOperatorRequestErrorResult({ error: parsedRun.error, detail: parsedRun.detail });
+    }
+    if (parsedRun.branch === 'contract') {
+      return executeOperatorContractRun(parsedRun, context);
+    }
+    if (parsedRun.branch === 'operator_v2') {
+      return executeOperatorV2Run(parsedRun, context);
+    }
+
     const signal = context?.signal;
     const settings = normalizeDiveSettings(context?.settings ?? activeSettings);
     const executionTargetId = 'local:primary';
@@ -6435,6 +11223,14 @@ export function createDiveService({
     if (!localCleanupConfirmed) {
       return localCleanupUnconfirmedActResult(executionTargetId);
     }
+    const localOpBusy = await checkActiveOperatorCollisionForTarget({
+      isLocal: true,
+      targetId: executionTargetId,
+      settings,
+      signal,
+      skipColdSync: true,
+    });
+    if (localOpBusy) return localOpBusy;
     if (isAnyLocalTakeoverActive()) {
       const lockedEntry = getActiveLocalTakeoverLedger();
       return {
@@ -6620,18 +11416,22 @@ export function createDiveService({
   return {
     activate,
     dispose,
+    close: dispose,
     peekTargets,
+    peekOperatorContext,
+    syncActiveOperatorSessions,
     collectAllTargets,
     captureTargetObservation,
     switchLocalDriver,
     getLocalDriverBackend: getDriverBackend,
     executeTool(name, rawArgs, context) {
-      const args = sanitizeAgentToolArgs(rawArgs);
+      const args = sanitizeAgentToolArgs(rawArgs, name);
       if (name === 'dive_targets') return executeTargetsTool(args, context);
       if (name === 'dive_observe') return executeObserveTool(args, context);
       if (name === 'dive_act') return executeActTool(args, context);
       if (name === 'dive_windows') return executeWindowsTool(args, context);
       if (name === 'dive_run') return executeRunTool(args, context);
+      if (name === 'dive_control') return executeControlTool(args, context);
       return Promise.resolve({ isError: true, output: `Unknown Dive tool: ${String(name)}` });
     },
     handlePanelRequest,

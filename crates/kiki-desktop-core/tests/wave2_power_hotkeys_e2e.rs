@@ -1,4 +1,4 @@
-//! Falsifiable silent E2E contract tests for:
+//! Wave 2-A falsifiable silent E2E contract tests for:
 //! 1. Cold-start power-off zero-activity invariant + symmetric power-on proof (Daemon + DuplexGate)
 //! 2. Off-state hot `AudioApplyConfig` never re-opening `AudioDuplexGate` authorization
 //! 3. Four-dimensional orthogonality, stale `session_epoch` rejection, unconfirmed stop, idle takeover resume
@@ -1366,7 +1366,7 @@ async fn r2_a01_cross_generation_stale_session_id_is_rejected() {
         .active_session()
         .map(|s| s.session_id)
         .expect("gen3 active session registered");
-    // C05: Ordinary stop -> restart reuses `work_session_id` for seamless
+    // 63A §5.2 & C05: Ordinary stop -> restart reuses `work_session_id` for seamless
     // conversation continuity, while advancing `session_epoch` to isolate cross-generation prompts.
     assert_eq!(
         live_gen3_id, gen1_id,
@@ -1595,7 +1595,7 @@ async fn r2_a02_inflight_stop_waits_for_byok_never_returns_stale_on_and_honest_c
     );
     assert!(
         start_snap.error.is_none(),
-        "clean user-cancelled start MUST NOT flash a false error banner: {:?}",
+        "clean user-cancelled start MUST NOT flash a false error banner (63A §5.3): {:?}",
         start_snap.error
     );
 
@@ -2495,6 +2495,7 @@ async fn r2_closure_final_explicit_power_transition_failed_rolls_back_daemon_and
             audio: Some(mock_audio.clone()),
             overlay: Some(overlay),
             desktop: Some(Arc::new(FakeDesktop::new())),
+            ..Backends::default()
         },
     )
     .await
@@ -2877,7 +2878,7 @@ async fn r1_f03_user_cancelled_start_logs_info_not_warn_and_sanitizes_invalid_en
     );
     assert!(
         start_snap.error.is_none(),
-        "clean user-cancelled start must keep error=None so UI never flashes false error: {:?}",
+        "clean user-cancelled start must keep error=None so UI never flashes false error (63A §5.3): {:?}",
         start_snap.error
     );
     assert!(

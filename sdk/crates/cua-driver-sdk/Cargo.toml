@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Versioned C ABI and UniFFI shell for the Kiki Dive IPC-only driver SDK"
+description = "Versioned C ABI and UniFFI shell for the RustCUA IPC-only driver SDK"
 publish = false
 
 [lib]

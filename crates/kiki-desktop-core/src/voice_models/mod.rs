@@ -1,4 +1,4 @@
-//! Local voice hub: offline model catalog, resumable package downloader,
+//! Wave 3 local voice hub: offline model catalog, resumable package downloader,
 //! local GGUF/ONNX importer, and the model package manager.
 //!
 //! Gated behind the desktop crate's default `voice-hub` feature so

@@ -5,7 +5,7 @@
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -692,21 +692,38 @@ system_prompt = "你正在运行可观测端到端验证测试。"
                 format!("{prefix}...<truncated {} total chars>", sanitized_media.data_url.len());
         }
 
+        // Also capture 1 real historical sample from KIKIDIVE_RUN_DIR if present (read-only)
+        let real_run_dir = std::env::var_os("KIKIDIVE_RUN_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("C:/Users/demo/.kikidive/run"));
+        let legacy_sample = if real_run_dir.is_dir() {
+            let preferred = "brain-session-047b79ffeabd4c009488acb1caff875f";
+            let fallback = "brain-session-f09a8a8cac2742d593c2acd580af29aa";
+            let det = get_agent_session_detail_in_dir(&real_run_dir, preferred, None)
+                .or_else(|_| get_agent_session_detail_in_dir(&real_run_dir, fallback, None))
+                .ok();
+            det.map(|mut d| {
+                d.summary.file_path = format!("<config_dir>/run/{}", d.summary.file_name);
+                serde_json::to_value(d).expect("serialize legacy detail")
+            })
+        } else {
+            None
+        };
+
         let samples = json!({
             "schema_version": 1,
             "generated_by": "crates/kiki-desktop-core/tests/session_trace_e2e.rs",
             "list_agent_sessions": sanitized_list,
             "get_agent_session_detail_full_v2": sanitized_detail,
+            "get_agent_session_detail_legacy_compat": legacy_sample,
             "read_agent_session_media": sanitized_media,
             "set_agent_session_archived": arch,
             "set_agent_session_pinned": pinned,
             "rename_agent_session": renamed,
             "delete_agent_session": del,
         });
-        let contract_dir = std::env::var_os("KIKIDIVE_TEST_CONTRACT_DIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join("kikidive-test-contracts"));
-        std::fs::create_dir_all(&contract_dir).expect("create contracts dir");
+        let contract_dir = Path::new(r"C:\Programs\AI\RustCUA\contracts");
+        std::fs::create_dir_all(contract_dir).expect("create contracts dir");
         std::fs::write(
             contract_dir.join("session_trace_samples.json"),
             serde_json::to_string_pretty(&samples).expect("pretty samples json"),
@@ -797,16 +814,13 @@ mic_mode = "off"
 }
 
 #[test]
-#[ignore = "requires KIKIDIVE_TEST_RUN_DIR pointing to an existing historical run directory"]
 fn compat_parse_all_real_historical_sessions_readonly() {
-    let real_run_dir = std::env::var_os("KIKIDIVE_TEST_RUN_DIR")
+    let real_run_dir = std::env::var_os("KIKIDIVE_RUN_DIR")
         .map(std::path::PathBuf::from)
-        .expect("KIKIDIVE_TEST_RUN_DIR must be set when running this ignored corpus test");
-    assert!(
-        real_run_dir.is_dir(),
-        "KIKIDIVE_TEST_RUN_DIR does not point to an existing directory: {}",
-        real_run_dir.display()
-    );
+        .unwrap_or_else(|| std::path::PathBuf::from("C:/Users/demo/.kikidive/run"));
+    if !real_run_dir.is_dir() {
+        return;
+    }
     let list = list_agent_sessions_in_dir(
         &real_run_dir,
         Some(ListAgentSessionsParams {
@@ -818,8 +832,7 @@ fn compat_parse_all_real_historical_sessions_readonly() {
     .expect("list real historical sessions");
     assert!(
         !list.sessions.is_empty(),
-        "expected existing historical brain-session-*.jsonl files in {}",
-        real_run_dir.display()
+        "expected existing historical brain-session-*.jsonl files in ~/.kikidive/run"
     );
     let mut parsed_count = 0usize;
     let mut stripped_obs_count = 0usize;

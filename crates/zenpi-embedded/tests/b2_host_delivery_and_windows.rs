@@ -426,7 +426,7 @@ fn mixed_batch_rejects_final_in_both_orders_without_delivery_while_running_non_d
 }
 
 #[test]
-fn progress_artifact_failure_and_ambiguous_batches_obey_delivery_table() {
+fn progress_artifact_failure_and_ambiguous_batches_obey_63a_table() {
     let _env_guard = HOST_DELIVERY_ENV_LOCK.read().unwrap();
     let dir = tempdir().unwrap();
     std::fs::write(dir.path().join("data.txt"), "42").unwrap();

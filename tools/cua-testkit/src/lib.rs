@@ -1,4 +1,4 @@
-//! RustCUA independent verification testkit.
+//! RustCUA WU-1.1 independent verification testkit.
 //!
 //! - [`e2e`]: ported E2E contracts (`Platform`, `DisplayServer`, `DriverRoute`, ...) and the
 //!   sanitized [`e2e::ExperimentReport`] evidence record.
@@ -8,7 +8,7 @@
 //!   pairing) exercised by synthetic unit tests and by real fixture logs at runtime.
 //! - `bridge` (Windows only): testkit-owned adapters wiring the single `cua-a11y` provider into
 //!   the `deskdive` action backends and the WGC/DXGI capture-ladder extension.
-//! - `experiments` (Windows only): the four real-host discriminant experiments driven through
+//! - `experiments` (Windows only): the four WU-1.1 discriminant experiments driven through
 //!   `deskdive`, `cua-a11y`, and separate native Win32 fixture processes.
 
 pub mod e2e;

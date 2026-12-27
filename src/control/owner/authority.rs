@@ -1,4 +1,4 @@
-// Ported from upstream lymvista/DeskDive (src/control/owner/authority.rs:5-33)
+// Ported from donors/DeskDive/src/control/owner/authority.rs:5-33
 // Extended for client-bound, domain-scoped, service-instance-bound leases.
 
 use std::time::{Duration, Instant};

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-// Ported from upstream Handy (`src-tauri/build.rs`, MIT license, author: cjpais).
+// Ported from donors/Handy/src-tauri/build.rs:18-37,70-264
+// (author: cjpais, Handy v0.10.3 / snapshot da0efb5, MIT license).
 //
 // Stages transcribe-cpp's shared runtime libraries, loadable ggml backend
 // modules (CPU ISA variants + optional Vulkan/CUDA/ROCm), and optional VC++/OpenMP

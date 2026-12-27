@@ -1,4 +1,4 @@
-// Ported from upstream cua libs/cua-driver/rust/crates/cua-driver-core/src/capture_registry.rs
+// Ported from donors/cua/libs/cua-driver/rust/crates/cua-driver-core/src/capture_registry.rs
 // (commit b3a4fcebd8f089a362d06e4df4e1a5db95491189)
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
@@ -25,7 +25,7 @@
 //! runtime owner must call it from its maintenance/metrics path if no store or
 //! lookup traffic is occurring.
 //!
-//! Extensions: same-frame derived HD crops share one parent ticket and
+//! WU-2.1 extensions: same-frame derived HD crops share one parent ticket and
 //! are consumed atomically together so one action spends the whole frame
 //! family; passive reads, previews, and peeks never consume a ticket or extend
 //! its expiry; and per-target scene revisions invalidate stale frames and any

@@ -726,11 +726,12 @@ fn decode_tools_call(tool_name: &str, args: &Value) -> Result<DecodedIntent, Cod
 }
 
 // ===========================================================================
-// Native desktop functions: canonical schemas + tolerant ingress
-// normalization + compact model-facing receipt projections.
+// Native desktop functions: canonical schemas (63a §1.2) + tolerant ingress
+// normalization (63a §1.3/§3.1) + compact model-facing receipt projections
+// (63a §1.5).
 // ===========================================================================
 
-/// Canonical native desktop function names for BYOK desktop sessions.
+/// Canonical native desktop function names for Form B BYOK (63a §1.2).
 pub const NATIVE_DESKTOP_TOOL_NAMES: [&str; 11] = [
     "launch_app",
     "open_url",
@@ -773,7 +774,7 @@ fn native_element_properties() -> Value {
 }
 
 /// Canonical `{name, description, parameters}` declarations for the 11 native
-/// desktop functions, filtered strictly by negotiated capabilities.
+/// desktop functions (63a §1.2), filtered strictly by negotiated capabilities.
 ///
 /// Legacy alias spellings never appear in the model-visible schema; they are
 /// accepted only by the tolerant ingress decoders below.
@@ -1075,7 +1076,7 @@ pub fn native_desktop_declarations(
 // Tolerant native desktop ingress types
 // ---------------------------------------------------------------------------
 
-/// Coordinate unit resolved for one normalized point.
+/// Coordinate unit resolved for one normalized point (63a §1.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResolvedCoordUnit {
     Normalized1000,
@@ -1097,7 +1098,7 @@ impl ResolvedCoordUnit {
 }
 
 /// One normalized `desktop_act` step with coordinates resolved to both
-/// full-source norm1000 and physical desktop pixels.
+/// full-source norm1000 and physical desktop pixels (63a §1.3/§3.1).
 ///
 /// For `CoreAction::Drag`, `resolved_norm1000` and `resolved_physical` keep
 /// their original backward-compatible meaning of the drag start point, while
@@ -1144,7 +1145,7 @@ pub struct DecodedNativeActBatch {
 }
 
 /// Structured decode failure pointing at the exact step/field and carrying a
-/// valid retry example.
+/// valid retry example (63a §1.3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeBatchDecodeError {
     pub code: String,
@@ -1163,7 +1164,7 @@ impl std::fmt::Display for NativeBatchDecodeError {
 impl std::error::Error for NativeBatchDecodeError {}
 
 /// Half-open `0..1000` normalized rectangle in full-source thousandths
-/// (zoom / window-bounds area math).
+/// (63a §3.1 zoom / window-bounds area math).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Norm1000Rect {
     pub x: u16,
@@ -1221,7 +1222,7 @@ impl Norm1000Rect {
     }
 }
 
-/// Decoded native `desktop_observe` arguments.
+/// Decoded native `desktop_observe` arguments (63a §1.3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodedNativeObserve {
     pub monitor_id: Option<String>,
@@ -1278,7 +1279,7 @@ fn native_observe_example() -> Value {
 }
 
 // ---------------------------------------------------------------------------
-// Coordinate resolution
+// Coordinate resolution (63a §1.3/§3.1)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
@@ -3118,7 +3119,7 @@ fn decode_native_steps_value(
     Ok((steps, stroke_spans))
 }
 
-/// Tolerant native `desktop_act` decoder.
+/// Tolerant native `desktop_act` decoder (63a §1.3/§3.1).
 ///
 /// Every step is pre-parsed before returning: any failure yields
 /// `Err(NativeBatchDecodeError)` with a 0-based `failed_index`, so the caller
@@ -3454,7 +3455,7 @@ fn native_parse_legacy_roi(value: &Value) -> Result<Rect, NativeBatchDecodeError
     Ok(rect)
 }
 
-/// Tolerant native `desktop_observe` decoder.
+/// Tolerant native `desktop_observe` decoder (63a §1.3).
 ///
 /// Accepts canonical `zoom` (full-source 0..1000 half-open rect) or legacy
 /// `roi` (virtual-desktop physical rect) — never both; maps
@@ -3578,7 +3579,7 @@ pub fn decode_native_desktop_observe(args: &Value) -> Result<DecodedNativeObserv
 }
 
 // ---------------------------------------------------------------------------
-// Native direct desktop call decoding
+// Native direct desktop call decoding (63a §1.3)
 // ---------------------------------------------------------------------------
 
 fn native_direct_example(tool: &str) -> Value {
@@ -3785,7 +3786,7 @@ fn native_direct_u16_field(
     ))
 }
 
-/// Tolerant decoder for the nine native direct desktop functions
+/// Tolerant decoder for the nine native direct desktop functions (63a §1.3)
 /// returning the typed [`DesktopDirect`] request.
 pub fn decode_native_direct_call(tool_name: &str, args: &Value) -> Result<DesktopDirect, NativeBatchDecodeError> {
     let example = native_direct_example(tool_name);
@@ -4041,7 +4042,7 @@ pub fn decode_native_direct_call(tool_name: &str, args: &Value) -> Result<Deskto
 }
 
 // ---------------------------------------------------------------------------
-// Compact model-facing receipt projections
+// Compact model-facing receipt projections (63a §1.5)
 // ---------------------------------------------------------------------------
 
 fn native_mouse_button_str(button: MouseButton) -> &'static str {
@@ -4116,7 +4117,7 @@ fn native_compact_action_error_json(error: &DirectActionError) -> Value {
 }
 
 /// Projects one full [`DesktopDirectOutcome`] into the compact model-facing
-/// receipt: routine successes omit raw geometry (`bounds`), empty
+/// receipt (63a §1.5): routine successes omit raw geometry (`bounds`), empty
 /// lists and null optionals, while failures, partial execution, held inputs,
 /// cleanup, readback (including empty-string readback) and errors are kept.
 pub fn compact_direct_outcome_json(outcome: &DesktopDirectOutcome) -> Value {
@@ -4215,8 +4216,8 @@ pub fn compact_direct_outcome_json_with_source(
     Value::Object(object)
 }
 
-/// Projects a pre-parse batch failure into a compact model-facing receipt:
-/// `executed: 0`, `state: "not_executed"`, `effect: "refused"`,
+/// Projects a pre-parse batch failure into a compact model-facing receipt
+/// (63a §1.3/§1.5): `executed: 0`, `state: "not_executed"`, `effect: "refused"`,
 /// exact `failed_index`/field/hint with a valid retry example, plus current
 /// `held` inputs and any `cleanup` report.
 pub fn compact_batch_error_json(

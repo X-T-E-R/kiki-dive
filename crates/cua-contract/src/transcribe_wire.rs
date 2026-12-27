@@ -1,6 +1,6 @@
 //! Parent/worker wire protocol for `voice-transcribe.exe` (transcribe.cpp 0.6.0).
 //!
-//! Transplanted from upstream Handy (`Handy/src-tauri/src/engine_supervisor/protocol.rs`,
+//! Transplanted from Handy (`donors/Handy/src-tauri/src/engine_supervisor/protocol.rs`,
 //! commit `da0efb5`) with plain-data serde mirrors matching `transcribe-cpp-types 0.6.0`
 //! verbatim so the parent daemon and the desktop app NEVER link `transcribe-cpp-sys`.
 //!

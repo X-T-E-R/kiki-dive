@@ -183,6 +183,8 @@ pub(super) struct Owner {
     authority: authority::Authority,
     boundary: Arc<Mutex<SessionBoundary>>,
     browser_stop_hub: Arc<BrowserStopHub>,
+    lease_end_hook: Arc<Mutex<Option<Arc<dyn Fn(GrantId) + Send + Sync>>>>,
+    external_local_write_active: Arc<Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>>,
     idempotency: idempotency::IdempotencyLedger<ResultMsg>,
     active_job_applied: Arc<AtomicUsize>,
     active_job_in_flight: Arc<AtomicBool>,
@@ -364,6 +366,8 @@ impl Owner {
             ),
             boundary,
             browser_stop_hub,
+            lease_end_hook: Arc::new(Mutex::new(None)),
+            external_local_write_active: Arc::new(Mutex::new(None)),
             idempotency: idempotency::IdempotencyLedger::default(),
             active_job_applied: Arc::new(AtomicUsize::new(0)),
             active_job_in_flight: Arc::new(AtomicBool::new(false)),
@@ -455,6 +459,27 @@ impl Owner {
 
     pub(super) fn browser_stop_hub(&self) -> Arc<BrowserStopHub> {
         self.browser_stop_hub.clone()
+    }
+
+    pub(super) fn lease_end_hook(&self) -> Arc<Mutex<Option<Arc<dyn Fn(GrantId) + Send + Sync>>>> {
+        self.lease_end_hook.clone()
+    }
+
+    pub(super) fn external_local_write_active(
+        &self,
+    ) -> Arc<Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>> {
+        self.external_local_write_active.clone()
+    }
+
+    fn notify_lease_ended(&self, lease_id: GrantId) {
+        let hook = self
+            .lease_end_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cb) = hook {
+            cb(lease_id);
+        }
     }
 
     pub(super) fn sync_boundary(&self) {
@@ -1276,6 +1301,7 @@ impl Owner {
     async fn expire_due_lease(&mut self, now: std::time::Instant) {
         let mut expiry_cleaned = false;
         if let Some(expired_id) = self.authority.expire_lease_if_due(now) {
+            self.notify_lease_ended(expired_id);
             let pending_matches = self
                 .pending
                 .as_ref()
@@ -1323,6 +1349,7 @@ impl Owner {
         };
         match reclaimed {
             authority::DeadHolderReclaim::Active(dead_id) => {
+                self.notify_lease_ended(dead_id);
                 tracing::info!(?dead_id, "Reclaimed E1 lease after holder process exited");
                 let pending_lease_matches = self
                     .pending
@@ -1340,6 +1367,7 @@ impl Owner {
                 self.keep_listening(microphone).await;
             }
             authority::DeadHolderReclaim::Expired(dead_id) => {
+                self.notify_lease_ended(dead_id);
                 tracing::info!(?dead_id, "Releasing held inputs of expired lease after holder process exited");
                 if !expiry_cleaned
                     && let Err(error) = self.request_bounded_cleanup().await
@@ -2068,10 +2096,16 @@ impl Owner {
         if !self.review_ctrl {
             self.input_tracker.reset_review_ctrl();
         }
+        let external_write_active = self
+            .external_local_write_active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|probe| probe());
         // Physical events can queue while a local speech interruption drains.
         let running = self.status.state == Running
             || (matches!(self.status.state, Ready | Listening)
-                && self.authority.current_owner().is_some())
+                && (self.authority.current_owner().is_some() || external_write_active))
             || self.job.is_some() && self.pending.is_none()
             || (self.status.state == Listening
                 && self.takeover_until.is_some_and(|until| event.at <= until));
@@ -2110,6 +2144,20 @@ impl Owner {
                 let _ = self.interrupt(Paused).await;
             }
             PhysicalInputAction::Stop => {
+                struct EstopLatchReset(Arc<super::browser::BrowserStopHub>, bool);
+                impl Drop for EstopLatchReset {
+                    fn drop(&mut self) {
+                        if self.1 {
+                            self.0.set_estop_in_progress(false);
+                        }
+                    }
+                }
+                let is_estop_hotkey = hotkey == Some(GlobalHotkeyEvent::Estop);
+                if is_estop_hotkey {
+                    self.browser_stop_hub.set_estop_in_progress(true);
+                }
+                let _reset =
+                    EstopLatchReset(Arc::clone(&self.browser_stop_hub), is_estop_hotkey);
                 let _ = self.interrupt(Terminated).await;
             }
             PhysicalInputAction::ConfirmReview => {
@@ -2752,6 +2800,16 @@ impl Owner {
         steps: Vec<cua_contract::CoreAction>,
         reply: Destination,
     ) {
+        let pure_inplace_cleanup = !steps.is_empty()
+            && steps.iter().all(|step| {
+                matches!(
+                    step,
+                    cua_contract::CoreAction::KeyUp { .. }
+                        | cua_contract::CoreAction::MouseUp { target: None, .. }
+                        | cua_contract::CoreAction::ReleaseAll
+                        | cua_contract::CoreAction::WaitMs(_)
+                )
+            });
         if envelope.session_id != self.status.session_id
             || envelope.generation_id != self.status.generation_id
         {
@@ -2769,12 +2827,21 @@ impl Owner {
             self.respond(reply, Err(ControlError::Blocked(self.status.state)));
             return;
         }
-        let source_obs_id = match desktop_ops::validate_batch_envelope(&envelope) {
-            Ok(id) => id,
-            Err(msg) => {
+        let source_obs_id = if pure_inplace_cleanup {
+            if let Err(msg) = desktop_ops::validate_batch_envelope_header(&envelope) {
                 self.active_submit_lease = None;
                 self.respond(reply, Err(ControlError::InvalidRequest(msg)));
                 return;
+            }
+            envelope.observation_id.unwrap_or(0)
+        } else {
+            match desktop_ops::validate_batch_envelope(&envelope) {
+                Ok(id) => id,
+                Err(msg) => {
+                    self.active_submit_lease = None;
+                    self.respond(reply, Err(ControlError::InvalidRequest(msg)));
+                    return;
+                }
             }
         };
         let mut pending_idempotency = None;
@@ -2788,7 +2855,8 @@ impl Owner {
                 .as_ref()
                 .map(|token| token.lease_id)
                 .or(reply.grant.map(|g| g.id));
-            let fingerprint = idempotency::request_fingerprint(&(&steps, source_obs_id));
+            let fingerprint =
+                idempotency::request_fingerprint(&(&steps, envelope.observation_id));
             match self.idempotency.lookup(
                 &key,
                 &submit_holder,
@@ -2842,7 +2910,7 @@ impl Owner {
             self.respond(reply, Ok(nack));
             return;
         }
-        if Some(source_obs_id) != self.local_observation_id() {
+        if !pure_inplace_cleanup && Some(source_obs_id) != self.local_observation_id() {
             self.active_submit_lease = None;
             self.respond(reply, Ok(self.nack("Stale observation")));
             return;
@@ -3284,6 +3352,7 @@ impl Owner {
         }
         self.reset_active_job_progress();
         let mut work = self.work_for(&reply);
+        let local_obs_id = self.local_observation_id();
         self.active_job_cancel = Some(work.ctx.cancellation_token.clone());
         let instant = self.instant_turn;
         // The next review captures the result of a local key/text action anyway.
@@ -3334,6 +3403,60 @@ impl Owner {
                             | Action::ReleaseAll
                     )
                 );
+                let inplace_release = matches!(
+                    update,
+                    Update::Ready(
+                        Action::KeyUp { .. }
+                            | Action::MouseUp { target: None, .. }
+                            | Action::ReleaseAll
+                    )
+                );
+                let permitted_inplace_release = inplace_release
+                    && !work.ctx.execution_mode.is_stricter_than(if pin.is_some() {
+                        ExecutionMode::StepConfirm
+                    } else {
+                        ExecutionMode::Standard
+                    });
+                if permitted_inplace_release {
+                    if live_coexistence
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_background_strict()
+                        && !raw_desktop.supports_background_input()
+                    {
+                        return Err(ControlError::BackgroundStrictDenied);
+                    }
+                    let obs_id = work
+                        .last
+                        .as_ref()
+                        .map(|o| o.observation_id)
+                        .or(local_obs_id)
+                        .unwrap_or_default();
+                    let started_at = Instant::now();
+                    let receipt = match update {
+                        Update::Ready(Action::ReleaseAll) => {
+                            work.release_all().await?;
+                            Receipt {
+                                observation_id: obs_id,
+                                started_at,
+                                completed_at: Instant::now(),
+                            }
+                        }
+                        Update::Ready(Action::KeyUp { key }) => {
+                            work.apply_now(obs_id, crate::desktop::Primitive::KeyUp { key })
+                                .await?
+                        }
+                        Update::Ready(Action::MouseUp {
+                            target: None,
+                            button,
+                        }) => {
+                            work.apply_now(obs_id, crate::desktop::Primitive::Release { button })
+                                .await?
+                        }
+                        _ => unreachable!("matched inplace_release"),
+                    };
+                    return Ok(work::executed(receipt, None));
+                }
                 let mut before = if acts {
                     Some(work.before().await?)
                 } else {

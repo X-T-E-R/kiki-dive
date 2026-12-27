@@ -384,7 +384,7 @@ async fn display(
                     format!("{session} support"),
                     false,
                     reason,
-                    "cargo install --locked --features wayland --git https://github.com/X-T-E-R/kiki-dive",
+                    "cargo install --locked --features wayland --git https://github.com/lymvista/DeskDive",
                 );
                 return Ok(());
             }

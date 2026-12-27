@@ -1,7 +1,7 @@
 //! `key_ref`-only credential management with zero-leak `SecretValue` and sentinel scanner.
 //!
-//! Ported from `upstream lymvista/DeskDive (src/config/credentials.rs:1-278)` and
-//! `upstream lymvista/DeskDive (src/config/mod.rs:352-407)`, adapted for `cua-brain`.
+//! Ported from `donors/DeskDive/src/config/credentials.rs:1-278` and
+//! `donors/DeskDive/src/config/mod.rs:352-407`, adapted for `cua-brain`.
 //!
 //! Configuration files never store raw credentials. A [`KeyRef`] names either
 //! an environment variable or a private credential-file entry. Resolved values
@@ -24,7 +24,7 @@ pub const MAX_KEY_REF_LEN: usize = 128;
 
 /// Heuristic used by configuration validation to reject embedded credentials.
 ///
-/// Ported from `upstream lymvista/DeskDive (src/config/mod.rs:352-392)`.
+/// Ported from `donors/DeskDive/src/config/mod.rs:352-392`.
 pub fn contains_secret_literal(value: &str) -> bool {
     if value
         .split(|c: char| {

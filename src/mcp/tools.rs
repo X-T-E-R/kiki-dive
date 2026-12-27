@@ -1,7 +1,7 @@
 //! Tool schemas and implementations for the stdio MCP surface.
 //!
 //! Ported from src/mcp.rs:197-613; `sanitize_unsigned_integer_formats` is
-//! ported from upstream computer-use-linux src/server.rs:384-408 and the tool
+//! ported from donors/computer-use-linux/src/server.rs:384-408 and the tool
 //! result helpers live in `super::response`.
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -10,8 +10,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    control::{self, Action, ControlStatus, Envelope, Update},
-    daemon::GrantOwner,
+    control::{self, Action, ControlError, ControlStatus, Envelope, Update},
+    daemon::{
+        DaemonIpc, GrantOwner, IpcRequest, IpcResponse, JobRef, OperatorControl,
+        OperatorControlV2, OperatorControlV2Response, OperatorRunRequest, OperatorTaskContract,
+        RequestError, operator_control_tool_schema, operator_run_tool_schema,
+    },
     desktop::{CaptureRequest, Rect},
     host::{
         Assessment, Host, HostError, HostObservation, ObserveResult, ObserveToken, Rejection, ReviewId,
@@ -19,8 +23,9 @@ use crate::{
     },
     overlay::OverlayShape,
 };
+use uuid::Uuid;
 
-use super::response::{blocked, error, host_error, tool_result};
+use super::response::{blocked, control_error, error, host_error, structured_tool_result, tool_result};
 
 pub(crate) fn tools() -> Value {
     let number = json!({"type":"integer","minimum":0});
@@ -92,8 +97,295 @@ pub(crate) fn tools() -> Value {
     ])
 }
 
+pub(crate) fn operator_tools() -> Value {
+    json!([
+        {
+            "name": "operator_run",
+            "description": "Start a new Kiki Dive Operator session, continue an existing session (new contract or lightweight read-only message), queue/steer a running session, reply to paused_human/awaiting_input via reply_to, or hand off explicitly via handoff_from (never blocks the ordinary MCP queue).",
+            "inputSchema": operator_run_tool_schema()
+        },
+        {
+            "name": "operator_control",
+            "description": "Control and inspect Kiki Dive Operator sessions/tasks: op=discover, list, status, inspect, artifact (chunked + integrity sha256), wait (event-driven), steer (v1), or cancel.",
+            "inputSchema": operator_control_tool_schema()
+        }
+    ])
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OperatorRunArgs {
+    contract: OperatorTaskContract,
+    #[serde(default)]
+    task_id: Option<Uuid>,
+}
+
+fn is_v2_operator_run_args(args: &Value) -> bool {
+    let Some(obj) = args.as_object() else {
+        return false;
+    };
+    if obj.contains_key("session_id")
+        || obj.contains_key("submission_id")
+        || obj.contains_key("message")
+        || obj.contains_key("delivery_mode")
+        || obj.contains_key("expected_task_id")
+        || obj.contains_key("reply_to")
+        || obj.contains_key("handoff_from")
+    {
+        return true;
+    }
+    obj.get("contract")
+        .and_then(|c| c.get("schema_version"))
+        .and_then(Value::as_u64)
+        .is_some_and(|v| v >= 2)
+}
+
+fn is_v2_operator_control_args(args: &Value) -> bool {
+    let Some(obj) = args.as_object() else {
+        return false;
+    };
+    match obj.get("op").and_then(Value::as_str) {
+        Some("discover" | "list" | "inspect" | "artifact" | "wait" | "cancel") => true,
+        Some("status") => {
+            obj.contains_key("task_id")
+                || obj.contains_key("session_id")
+                || obj.contains_key("submission_id")
+                || obj.contains_key("active")
+        }
+        _ => false,
+    }
+}
+
+pub(crate) async fn call_operator_tool(
+    ipc: &dyn DaemonIpc,
+    name: &str,
+    args: Value,
+) -> Result<Value, Value> {
+    if !args.is_object() {
+        return Err(error(-32602, "Expected an arguments object"));
+    }
+    match name {
+        "operator_run" => {
+            if is_v2_operator_run_args(&args) {
+                let req: OperatorRunRequest = params(args)?;
+                if let Err(err) = req.validate() {
+                    return Err(error(-32602, err.to_string()));
+                }
+                let req_task_id = req.task_id;
+                let req_sub_id = req.submission_id;
+                let reply = ipc.request(IpcRequest::OperatorRunV2(req)).await;
+                return match reply {
+                    Ok(IpcResponse::OperatorRunV2(ack)) => {
+                        structured_tool_result(ack, None, Some(false))
+                    }
+                    Ok(IpcResponse::Busy { owner }) => {
+                        Err(control_error(ControlError::Busy(owner)))
+                    }
+                    Ok(IpcResponse::Error { code, message }) => {
+                        if matches!(
+                            code.as_str(),
+                            "invalid_contract"
+                                | "invalid_request"
+                                | "unsupported_target"
+                                | "unsupported_check"
+                        ) {
+                            return Err(error(-32602, format!("{code}: {message}")));
+                        }
+                        let mut req_err = RequestError::new(code, message).with_admitted(false);
+                        if let Some(tid) = req_task_id {
+                            req_err = req_err.with_task_id(tid);
+                        }
+                        if let Some(sid) = req_sub_id {
+                            req_err = req_err.with_submission_id(sid);
+                        }
+                        structured_tool_result(req_err, None, Some(true))
+                    }
+                    Ok(other) => {
+                        Err(error(-32000, format!("Unexpected daemon response: {other:?}")))
+                    }
+                    Err(io_err) => {
+                        let timed_out = io_err.kind() == std::io::ErrorKind::TimedOut;
+                        let code = if timed_out {
+                            "admission_unknown"
+                        } else {
+                            "operator_unavailable"
+                        };
+                        let mut req_err = RequestError::new(code, io_err.to_string());
+                        if let Some(tid) = req_task_id {
+                            req_err = req_err.with_task_id(tid);
+                        }
+                        if let Some(sid) = req_sub_id {
+                            req_err = req_err.with_submission_id(sid);
+                        }
+                        if !timed_out {
+                            req_err = req_err.with_admitted(false);
+                        }
+                        structured_tool_result(req_err, None, Some(true))
+                    }
+                };
+            }
+            let parsed: OperatorRunArgs = params(args)?;
+            if let Err(err) = parsed.contract.validate() {
+                return Err(error(-32602, err.to_string()));
+            }
+            let task_id = parsed.task_id.unwrap_or_else(Uuid::new_v4);
+            let reply = ipc
+                .request(IpcRequest::OperatorStart {
+                    task_id: JobRef(task_id),
+                    contract: parsed.contract,
+                })
+                .await;
+            match reply {
+                Ok(IpcResponse::OperatorTask(view)) => structured_tool_result(view, None, Some(false)),
+                Ok(IpcResponse::Busy { owner }) => Err(control_error(ControlError::Busy(owner))),
+                Ok(IpcResponse::Error { code, message }) => {
+                    if matches!(code.as_str(), "invalid_contract" | "invalid_request" | "unsupported_target" | "unsupported_check") {
+                        return Err(error(-32602, format!("{code}: {message}")));
+                    }
+                    let req_err = RequestError::new(code, message)
+                        .with_task_id(task_id)
+                        .with_admitted(false);
+                    structured_tool_result(req_err, None, Some(true))
+                }
+                Ok(other) => Err(error(-32000, format!("Unexpected daemon response: {other:?}"))),
+                Err(io_err) => {
+                    let timed_out = io_err.kind() == std::io::ErrorKind::TimedOut;
+                    let code = if timed_out {
+                        "admission_unknown"
+                    } else {
+                        "operator_unavailable"
+                    };
+                    let mut req_err =
+                        RequestError::new(code, io_err.to_string()).with_task_id(task_id);
+                    if !timed_out {
+                        req_err = req_err.with_admitted(false);
+                    }
+                    structured_tool_result(req_err, None, Some(true))
+                }
+            }
+        }
+        "operator_control" => {
+            if is_v2_operator_control_args(&args) {
+                let control: OperatorControlV2 = params(args)?;
+                if let Err(err) = control.validate() {
+                    return Err(error(-32602, err.to_string()));
+                }
+                let reply = ipc.request(IpcRequest::OperatorControlV2(control)).await;
+                return match reply {
+                    Ok(IpcResponse::OperatorControlV2(resp)) => match resp {
+                        OperatorControlV2Response::Discover(d) => {
+                            structured_tool_result(d, None, Some(false))
+                        }
+                        OperatorControlV2Response::List(l) => {
+                            structured_tool_result(l, None, Some(false))
+                        }
+                        OperatorControlV2Response::Status(s) => {
+                            structured_tool_result(s, None, Some(false))
+                        }
+                        OperatorControlV2Response::Inspect(i) => {
+                            structured_tool_result(i, None, Some(false))
+                        }
+                        OperatorControlV2Response::Wait(w) => {
+                            structured_tool_result(w, None, Some(false))
+                        }
+                        OperatorControlV2Response::Cancel(c) => {
+                            structured_tool_result(c, None, Some(false))
+                        }
+                        OperatorControlV2Response::Artifact(chunk) => {
+                            let inline_image = chunk.eof
+                                && chunk.offset == 0
+                                && chunk.mime.starts_with("image/")
+                                && chunk.size <= 4 * 1024 * 1024;
+                            let mut val = structured_tool_result(&chunk, None, Some(false))?;
+                            if inline_image
+                                && let Some(content) =
+                                    val.get_mut("content").and_then(Value::as_array_mut)
+                            {
+                                content.push(json!({
+                                    "type": "image",
+                                    "data": chunk.data_base64,
+                                    "mimeType": chunk.mime,
+                                }));
+                            }
+                            Ok(val)
+                        }
+                    },
+                    Ok(IpcResponse::Busy { owner }) => {
+                        Err(control_error(ControlError::Busy(owner)))
+                    }
+                    Ok(IpcResponse::Error { code, message }) => {
+                        if matches!(code.as_str(), "invalid_request" | "invalid_cursor") {
+                            return Err(error(-32602, format!("{code}: {message}")));
+                        }
+                        let req_err = RequestError::new(code, message);
+                        structured_tool_result(req_err, None, Some(true))
+                    }
+                    Ok(other) => {
+                        Err(error(-32000, format!("Unexpected daemon response: {other:?}")))
+                    }
+                    Err(io_err) => {
+                        let code = if io_err.kind() == std::io::ErrorKind::TimedOut {
+                            "wait_timeout"
+                        } else {
+                            "operator_unavailable"
+                        };
+                        let req_err = RequestError::new(code, io_err.to_string());
+                        structured_tool_result(req_err, None, Some(true))
+                    }
+                };
+            }
+            let control: OperatorControl = params(args)?;
+            if let Err(err) = control.validate() {
+                return Err(error(-32602, err.to_string()));
+            }
+            let task_id = control.task_id();
+            let submission_id = match &control {
+                OperatorControl::Steer { submission_id, .. } => *submission_id,
+                _ => None,
+            };
+            let reply = ipc.request(IpcRequest::OperatorControl(control)).await;
+            match reply {
+                Ok(IpcResponse::OperatorTask(view)) => structured_tool_result(view, None, Some(false)),
+                Ok(IpcResponse::OperatorSteered(ack)) => structured_tool_result(ack, None, Some(false)),
+                Ok(IpcResponse::OperatorDiscover(resp)) => structured_tool_result(resp, None, Some(false)),
+                Ok(IpcResponse::Busy { owner }) => Err(control_error(ControlError::Busy(owner))),
+                Ok(IpcResponse::Error { code, message }) => {
+                    if matches!(code.as_str(), "invalid_request" | "invalid_cursor") {
+                        return Err(error(-32602, format!("{code}: {message}")));
+                    }
+                    let mut req_err = RequestError::new(code, message);
+                    if let Some(tid) = task_id {
+                        req_err = req_err.with_task_id(tid);
+                    }
+                    if let Some(sid) = submission_id {
+                        req_err = req_err.with_submission_id(sid);
+                    }
+                    structured_tool_result(req_err, None, Some(true))
+                }
+                Ok(other) => Err(error(-32000, format!("Unexpected daemon response: {other:?}"))),
+                Err(io_err) => {
+                    let code = if io_err.kind() == std::io::ErrorKind::TimedOut {
+                        "steer_timeout"
+                    } else {
+                        "operator_unavailable"
+                    };
+                    let mut req_err = RequestError::new(code, io_err.to_string());
+                    if let Some(tid) = task_id {
+                        req_err = req_err.with_task_id(tid);
+                    }
+                    if let Some(sid) = submission_id {
+                        req_err = req_err.with_submission_id(sid);
+                    }
+                    structured_tool_result(req_err, None, Some(true))
+                }
+            }
+        }
+        _ => Err(error(-32602, "Unknown tool")),
+    }
+}
+
 /// Remove JSON Schema `format: uint*` annotations that MCP hosts reject
-/// (upstream computer-use-linux src/server.rs:384-408).
+/// (donor donors/computer-use-linux/src/server.rs:384-408).
 pub(crate) fn sanitize_unsigned_integer_formats(value: &mut Value) {
     let Value::Object(object) = value else {
         return;
@@ -179,6 +471,23 @@ fn envelope(status: &ControlStatus) -> Envelope {
 }
 
 pub(crate) async fn call(host: &dyn Host, request: Value, last: &mut Option<SentView>) -> Result<Value, Value> {
+    let shared = std::sync::Mutex::new(last.take());
+    let res = call_with_shared_view(host, request, &shared).await;
+    *last = shared.into_inner().unwrap_or_else(|e| e.into_inner());
+    res
+}
+
+/// Concurrent-safe MCP tool entry point backed by a short synchronous `Mutex`
+/// over the per-connection `SentView` (never held across `.await`).
+///
+/// Updates `last` monotonically by `observation_id` so concurrent independent
+/// `desktop_observe` calls never block one another and a late-finishing older
+/// observation never overwrites a newer view.
+pub(crate) async fn call_with_shared_view(
+    host: &dyn Host,
+    request: Value,
+    last: &std::sync::Mutex<Option<SentView>>,
+) -> Result<Value, Value> {
     let name = request["name"]
         .as_str()
         .ok_or_else(|| error(-32602, "Expected a tool name"))?;
@@ -212,7 +521,11 @@ pub(crate) async fn call(host: &dyn Host, request: Value, last: &mut Option<Sent
     }
     let implicit = || {
         let mut header = envelope(&status);
-        if let Some(view) = last.as_ref() {
+        let guard = last.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(view) = guard.as_ref()
+            && view.session_id == status.session_id
+            && view.generation_id == status.generation_id
+        {
             header.observation_id = Some(view.id);
         }
         header
@@ -224,17 +537,38 @@ pub(crate) async fn call(host: &dyn Host, request: Value, last: &mut Option<Sent
                 monitor_id: request.monitor_id.clone(),
                 max_size: request.max_size,
             };
-            let since = last
-                .as_ref()
-                .filter(|view| request.since_observation_id == Some(view.id) && status.observation_id == Some(view.id))
-                .and_then(|view| view.token.clone());
+            let since = {
+                let guard = last.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .as_ref()
+                    .filter(|view| {
+                        view.session_id == status.session_id
+                            && view.generation_id == status.generation_id
+                            && request.since_observation_id == Some(view.id)
+                            && status.observation_id == Some(view.id)
+                    })
+                    .and_then(|view| view.token.clone())
+            };
             let mut header = envelope(&status);
             return match host
                 .observe_since(capture, request.roi, since)
                 .await
                 .map_err(host_error)?
             {
-                ObserveResult::Full(obs) => screenshot_encoded(host, &status, header, obs, request, last).await,
+                ObserveResult::Full(obs) => {
+                    let (value, sent_view) =
+                        screenshot_encoded_detached(host, &status, header, obs, request).await?;
+                    let mut guard = last.lock().unwrap_or_else(|e| e.into_inner());
+                    let should_update = guard.as_ref().is_none_or(|prev| {
+                        (prev.session_id.as_str(), prev.generation_id)
+                            != (sent_view.session_id.as_str(), sent_view.generation_id)
+                            || sent_view.id >= prev.id
+                    });
+                    if should_update {
+                        *guard = Some(sent_view);
+                    }
+                    Ok(value)
+                }
                 ObserveResult::Unchanged { observation_id, .. } => {
                     let after = host.status().await.map_err(host_error)?;
                     if control::blocked(after.state)
@@ -243,8 +577,18 @@ pub(crate) async fn call(host: &dyn Host, request: Value, last: &mut Option<Sent
                     {
                         return Err(blocked(after.state));
                     }
-                    let view = last.as_mut().ok_or_else(|| error(-32603, "Missing comparison token"))?;
-                    view.id = observation_id;
+                    {
+                        let mut guard = last.lock().unwrap_or_else(|e| e.into_inner());
+                        let view = guard
+                            .as_mut()
+                            .ok_or_else(|| error(-32603, "Missing comparison token"))?;
+                        if view.session_id == after.session_id
+                            && view.generation_id == after.generation_id
+                            && observation_id >= view.id
+                        {
+                            view.id = observation_id;
+                        }
+                    }
                     header.observation_id = Some(observation_id);
                     Ok(tool_result(
                         json!({"status":"unchanged","observation_id":observation_id,"envelope":header}),
@@ -343,19 +687,21 @@ fn submission_result(outcome: SubmissionOutcome) -> Result<Value, Value> {
 
 /// One successfully returned viewport per transport. Never retain a screenshot
 /// or borrow the model's or a confirmation prompt's observation history.
+#[derive(Clone)]
 pub(crate) struct SentView {
     pub(crate) id: u64,
+    session_id: String,
+    generation_id: u64,
     token: Option<ObserveToken>,
 }
 
-async fn screenshot_encoded(
+async fn screenshot_encoded_detached(
     host: &dyn Host,
     before: &ControlStatus,
     mut header: Envelope,
     mut observation: HostObservation,
     request: Observe,
-    last: &mut Option<SentView>,
-) -> Result<Value, Value> {
+) -> Result<(Value, SentView), Value> {
     let id = observation.observation_id;
     let bounds = observation.bounds;
     let token = observation.take_observe_token();
@@ -378,7 +724,12 @@ async fn screenshot_encoded(
         return Err(blocked(after.state));
     }
     header.observation_id = Some(id);
-    *last = Some(SentView { id, token });
+    let sent_view = SentView {
+        id,
+        session_id: after.session_id,
+        generation_id: after.generation_id,
+        token,
+    };
     let meta = json!({
         "monitor_id": monitor_id,
         "max_size": request.max_size,
@@ -393,13 +744,16 @@ async fn screenshot_encoded(
         "envelope": header,
     });
     // Clients such as Codex CLI drop the sibling image if structuredContent is present.
-    Ok(json!({
-        "content": [
-            {"type": "text", "text": meta.to_string()},
-            {"type": "image", "mimeType": "image/jpeg", "data": data},
-        ],
-        "isError": false,
-    }))
+    Ok((
+        json!({
+            "content": [
+                {"type": "text", "text": meta.to_string()},
+                {"type": "image", "mimeType": "image/jpeg", "data": data},
+            ],
+            "isError": false,
+        }),
+        sent_view,
+    ))
 }
 
 #[cfg(test)]
@@ -626,5 +980,213 @@ mod tests {
         .expect_err("changed generation must discard the image");
         assert_eq!(error["code"], -32001);
         assert!(last.is_none(), "last_view must not be updated by a discarded frame");
+    }
+
+    struct EpochSwitchHost {
+        session_id: Mutex<String>,
+        generation_id: Mutex<u64>,
+        next_obs_id: Mutex<u64>,
+        submitted_envelopes: Mutex<Vec<Envelope>>,
+    }
+
+    impl EpochSwitchHost {
+        fn new(session_id: &str, generation_id: u64, next_obs_id: u64) -> Self {
+            Self {
+                session_id: Mutex::new(session_id.to_owned()),
+                generation_id: Mutex::new(generation_id),
+                next_obs_id: Mutex::new(next_obs_id),
+                submitted_envelopes: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Host for EpochSwitchHost {
+        fn status(&self) -> futures::future::BoxFuture<'_, Result<ControlStatus, HostError>> {
+            let status = ControlStatus {
+                state: SessionState::Ready,
+                session_id: self.session_id.lock().unwrap().clone(),
+                generation_id: *self.generation_id.lock().unwrap(),
+                scene_revision: 0,
+                observation_id: None,
+                next_seq: 1,
+                review_id: None,
+                execution_epoch: crate::control::ExecutionEpoch(1),
+                grant_owner: None,
+            };
+            Box::pin(async move { Ok(status) })
+        }
+
+        fn observe(
+            &self,
+            _request: CaptureRequest,
+            _roi: Option<Rect>,
+        ) -> futures::future::BoxFuture<'_, Result<HostObservation, HostError>> {
+            let obs_id = *self.next_obs_id.lock().unwrap();
+            Box::pin(async move {
+                Ok(HostObservation {
+                    observation_id: obs_id,
+                    bounds: Rect {
+                        x: 0,
+                        y: 0,
+                        width: 2,
+                        height: 2,
+                    },
+                    image: tiny_jpeg(),
+                    monitors: Vec::new(),
+                    active_window: None,
+                    pointer: None,
+                })
+            })
+        }
+
+        fn submit(
+            &self,
+            _owner: Option<GrantOwner>,
+            envelope: Envelope,
+            _update: Update,
+        ) -> futures::future::BoxFuture<'_, Result<SubmissionOutcome, HostError>> {
+            self.submitted_envelopes.lock().unwrap().push(envelope.clone());
+            Box::pin(async move {
+                Ok(SubmissionOutcome::Applied {
+                    receipt: crate::host::ExecutionReceipt {
+                        observation_id: envelope.observation_id.unwrap_or(0),
+                        queued_ms: 0,
+                        grounding_ms: None,
+                        execution_ms: 0,
+                    },
+                    verification: Assessment::NotRequested,
+                })
+            })
+        }
+
+        fn pause(&self) -> futures::future::BoxFuture<'_, Result<(), HostError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn resume(&self) -> futures::future::BoxFuture<'_, Result<(), HostError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn stop(&self) -> futures::future::BoxFuture<'_, Result<(), HostError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn reset_session(
+            &self,
+        ) -> futures::future::BoxFuture<'_, Result<crate::control::SessionResetOutcome, HostError>>
+        {
+            Box::pin(async { Err(HostError::Unavailable("reset unused".into())) })
+        }
+    }
+
+    #[tokio::test]
+    async fn sent_view_replaces_on_session_or_generation_change_and_implicit_checks_epoch() {
+        let host = EpochSwitchHost::new("session-old", 1, 10);
+        let shared = Mutex::new(None);
+
+        // 1. Seed `last` with id=10 on (session-old, gen=1).
+        call_with_shared_view(
+            &host,
+            json!({"name": "desktop_observe", "arguments": {}}),
+            &shared,
+        )
+        .await
+        .expect("initial observe");
+        assert_eq!(shared.lock().unwrap().as_ref().map(|v| v.id), Some(10));
+
+        // 2. Late older frame (id=5) in the SAME (session-old, gen=1) must NOT overwrite id=10.
+        *host.next_obs_id.lock().unwrap() = 5;
+        call_with_shared_view(
+            &host,
+            json!({"name": "desktop_observe", "arguments": {}}),
+            &shared,
+        )
+        .await
+        .expect("same-gen late observe");
+        assert_eq!(shared.lock().unwrap().as_ref().map(|v| v.id), Some(10));
+
+        // 3. Before observing in a new session, implicit envelope must NOT reuse stale id=10.
+        *host.session_id.lock().unwrap() = "session-new".into();
+        call_with_shared_view(
+            &host,
+            json!({"name": "desktop_act", "arguments": {"action": {"wait": {"secs": 0, "nanos": 1}}}}),
+            &shared,
+        )
+        .await
+        .expect("act before new-session observe");
+        assert_eq!(
+            host.submitted_envelopes.lock().unwrap().last().unwrap().observation_id,
+            None,
+            "implicit envelope must not inject stale observation_id from previous session"
+        );
+
+        // 4. New session restarts observation_id at 1 (<= prev 10): MUST replace `last` and feed implicit.
+        *host.next_obs_id.lock().unwrap() = 1;
+        call_with_shared_view(
+            &host,
+            json!({"name": "desktop_observe", "arguments": {}}),
+            &shared,
+        )
+        .await
+        .expect("new-session observe id=1");
+        assert_eq!(shared.lock().unwrap().as_ref().map(|v| v.id), Some(1));
+
+        call_with_shared_view(
+            &host,
+            json!({"name": "desktop_act", "arguments": {"action": {"wait": {"secs": 0, "nanos": 1}}}}),
+            &shared,
+        )
+        .await
+        .expect("act after new-session observe");
+        assert_eq!(
+            host.submitted_envelopes.lock().unwrap().last().unwrap().observation_id,
+            Some(1),
+            "implicit envelope must use new session's observation_id=1, not stale 10"
+        );
+
+        // 5. Same session with bumped generation_id also resets monotonic baseline (id=1 after id=10).
+        *host.next_obs_id.lock().unwrap() = 10;
+        call_with_shared_view(
+            &host,
+            json!({"name": "desktop_observe", "arguments": {}}),
+            &shared,
+        )
+        .await
+        .expect("observe id=10 in gen=1");
+        assert_eq!(shared.lock().unwrap().as_ref().map(|v| v.id), Some(10));
+
+        *host.generation_id.lock().unwrap() = 2;
+        *host.next_obs_id.lock().unwrap() = 1;
+        call_with_shared_view(
+            &host,
+            json!({"name": "desktop_observe", "arguments": {}}),
+            &shared,
+        )
+        .await
+        .expect("observe id=1 in gen=2");
+        assert_eq!(shared.lock().unwrap().as_ref().map(|v| v.id), Some(1));
+        call_with_shared_view(
+            &host,
+            json!({"name": "desktop_act", "arguments": {"action": {"wait": {"secs": 0, "nanos": 1}}}}),
+            &shared,
+        )
+        .await
+        .expect("act in gen=2");
+        assert_eq!(
+            host.submitted_envelopes.lock().unwrap().last().unwrap().observation_id,
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn v2_operator_control_routes_discover_and_status_with_task_id() {
+        assert!(is_v2_operator_control_args(&json!({"op": "discover"})));
+        assert!(is_v2_operator_control_args(&json!({"op": "status", "task_id": "00000000-0000-0000-0000-000000000001"})));
+        assert!(is_v2_operator_control_args(&json!({"op": "status", "session_id": "00000000-0000-0000-0000-000000000001"})));
+        assert!(is_v2_operator_control_args(&json!({"op": "status", "submission_id": "00000000-0000-0000-0000-000000000001"})));
+        assert!(is_v2_operator_control_args(&json!({"op": "status", "active": true})));
+        assert!(is_v2_operator_control_args(&json!({"op": "list"})));
+        assert!(!is_v2_operator_control_args(&json!({"op": "status"})));
+        assert!(!is_v2_operator_control_args(&json!({"op": "steer"})));
     }
 }

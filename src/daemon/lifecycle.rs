@@ -59,7 +59,7 @@ pub struct UplinkInfo {
     pub permission_pending: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SteerDelivery {
     Queued,
@@ -117,6 +117,42 @@ pub struct DaemonStatus {
     /// started with stay in force.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_error: Option<String>,
+    /// Advertised Operator protocol version when an `OperatorRunner` is mounted.
+    /// Remains `Some(1)` for strict v1 client compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_version: Option<u32>,
+    /// Supported Operator protocol versions (e.g. `[1, 2]`) when an `OperatorRunner` is mounted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operator_versions: Vec<u32>,
+    /// Additive Operator v2 capabilities advertised by this daemon instance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operator_capabilities: Vec<String>,
+    /// Canonical config file path currently owned by this daemon instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<String>,
+    /// Versioned `cua-devices` sub-endpoint address hosted by this same owner process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_ipc_endpoint: Option<String>,
+    /// Protocol version advertised by the mounted `cua-devices` sub-endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_protocol_version: Option<u32>,
+    /// Capabilities advertised by the mounted `cua-devices` sub-endpoint.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub device_capabilities: Vec<String>,
+    /// Stable runtime instance UUID shared between Form B daemon and `cua-devices`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_instance_id: Option<String>,
+}
+
+/// Metadata describing a mounted `cua-devices` sub-endpoint hosted inside the
+/// same owner process as [`crate::daemon::DaemonServer`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceIpcAdvertisedInfo {
+    pub endpoint: String,
+    pub protocol_version: u32,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    pub runtime_instance_id: String,
 }
 
 /// One setting that a hot apply did not put into force.
@@ -160,6 +196,7 @@ impl ConfigApplyIssue {
             "control.wake_words" => "语音唤醒",
             "control.max_session_micro_usd" => "单次任务费用上限",
             "control.model_timeout_secs" => "单次请求默认超时",
+            "control.operator_timeout_ms" => "Operator 默认总时限",
             "control.monitor_id" => "主视图显示器",
             "control.verify_roi" => "结果核对区域",
             "control.action_block_enabled" => "合并执行动作",

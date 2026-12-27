@@ -19,7 +19,7 @@ pub mod win32_host;
 
 pub use cursor::{CursorMotion, CursorPalette, render_cursor};
 pub use edge_glow::{breath_factor, feathered_edge_alpha, render_edge_glow, state_glow_rgb};
-pub use feedback::{HudOverlayEngine, save_pixmap_png};
+pub use feedback::{DirtyRect, HudOverlayEngine, RenderDamage, save_pixmap_png};
 pub use keystroke::{FeedbackPill, KeystrokeHud, PillKind, is_modifier_key};
 pub use refresh::{FramePacing, RefreshScheduler, detect_primary_monitor_hz};
 pub use ui_pack::{UiPackLoader, UiPackStyle};

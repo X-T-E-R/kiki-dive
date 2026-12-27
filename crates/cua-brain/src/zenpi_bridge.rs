@@ -1,9 +1,9 @@
-//! Embedded `zenpi` agent loop bridge (`#[cfg(feature = "zenpi")]`).
+//! Embedded `zenpi` agent loop bridge for Form B (`#[cfg(feature = "zenpi")]`).
 //!
-//! Strictly excluded from the minimal bridge (`deskdive --no-default-features` and
+//! Strictly excluded from Form A (`deskdive --no-default-features` and
 //! `cua-kiki-bridge --no-default-features`).
 //!
-//! Architecture invariants:
+//! Architecture invariants (63a §5):
 //! - Reuses `zenpi::tools::ToolRegistry::with_builtin_selection` and native
 //!   `RunCommandTool` without renaming/wrapping away output capture, budgets, or recovery.
 //! - Owns ZERO tool schemas, argument structs, or duplicate delivery handlers:
@@ -55,9 +55,9 @@ use crate::key_ref::KeyRefStore;
 use crate::local_guard::{self, LocalModePolicy};
 use crate::routing::BrainError;
 
-/// Default byte ceiling for inline weak-model fallback text (4 KiB).
+/// Default byte ceiling for inline weak-model fallback text (63a §4/§5: 4 KiB).
 pub const DEFAULT_MAX_FALLBACK_TEXT_BYTES: usize = 4 * 1024;
-/// Default byte ceiling for inline weak-model fallback artifacts (32 KiB).
+/// Default byte ceiling for inline weak-model fallback artifacts (63a §4/§5: 32 KiB).
 pub const DEFAULT_MAX_ARTIFACT_BYTES: usize = 32 * 1024;
 
 const BRIDGE_CANCEL_POLL: Duration = Duration::from_millis(20);
@@ -159,7 +159,7 @@ pub trait ZenpiToolCatalog: Send + Sync {
 }
 
 /// Host-only fallback payload shape decided solely by byte budgets on committed
-/// plain-text assistant completions.
+/// plain-text assistant completions (63a §5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FallbackPayload {
     /// Text fits within `max_fallback_text_bytes`; deliver inline.
@@ -217,7 +217,7 @@ pub trait ZenpiContextProvider: Send + Sync {
     ) -> Result<String, String>;
 }
 
-/// Configuration for mounting a root desktop session onto an embedded `zenpi::core::Agent`.
+/// Configuration for mounting a root Form B session onto an embedded `zenpi::core::Agent`.
 #[derive(Debug, Clone)]
 pub struct ZenpiBridgeConfig {
     pub workspace_root: PathBuf,
@@ -227,7 +227,7 @@ pub struct ZenpiBridgeConfig {
     /// Enable workspace write builtins (`write_file`, `edit_file`).
     pub enable_write_builtins: bool,
     /// Enable native `run_command` directly via `ToolRegistry::with_builtin_selection`.
-    /// Default is `false`.
+    /// Default is `false` (63a §5).
     pub enable_run_command: bool,
     /// Permit `HostDelivery` tools projected from the injected `ZenpiToolCatalog`
     /// on the root session. Automatically forced off in DAG child workers.
@@ -243,7 +243,7 @@ pub struct ZenpiBridgeConfig {
     pub max_artifact_bytes: usize,
     /// Approval policy installed after tool setup.
     pub approval_policy: ApprovalPolicy,
-    /// Optional host-owned prompt profile. When `Some(PromptProfile::HostOwned { .. })`,
+    /// Optional host-owned prompt profile (63a §2.1). When `Some(PromptProfile::HostOwned { .. })`,
     /// completely bypasses zenpi's coding template, cwd `AGENTS.md` scanning, and hook mutations.
     pub prompt_profile: Option<PromptProfile>,
     /// Optional proactive auto-compaction trigger threshold in input tokens (`Some(0)` disables).
@@ -257,6 +257,8 @@ pub struct ZenpiBridgeConfig {
     pub vision_slot: Option<VisionFrameSlot>,
     /// Register `load_skill`/`read_skill_resource` only when explicit skill resources are enabled.
     pub enable_skill_resources: bool,
+    /// Optional explicit loaded `SkillSet` installed onto the idle agent via `Agent::set_skills`.
+    pub skill_set: Option<zenpi::skills::SkillSet>,
 }
 
 impl ZenpiBridgeConfig {
@@ -280,6 +282,7 @@ impl ZenpiBridgeConfig {
             auto_compact_threshold_live: None,
             vision_slot: None,
             enable_skill_resources: false,
+            skill_set: None,
         }
     }
 }
@@ -541,7 +544,7 @@ pub fn build_root_tool_runtime(
     Ok((registry, context, policy))
 }
 
-/// Mount the host tool runtime, prompt profile, compaction threshold, and
+/// Mount the Form B tool runtime, prompt profile, compaction threshold, and
 /// optional in-process `HostContextHook` onto an idle `zenpi::core::Agent`
 /// exactly once before turns begin.
 pub fn install_on_idle_agent(
@@ -556,6 +559,9 @@ pub fn install_on_idle_agent(
         agent.set_tools_with_resources(registry, context, policy)?;
     } else {
         agent.set_tools(registry, context, policy);
+    }
+    if let Some(skills) = config.skill_set.clone() {
+        agent.set_skills(skills);
     }
     agent.set_approval_policy(config.approval_policy.clone());
     if let Some(profile) = &config.prompt_profile {
@@ -597,7 +603,7 @@ pub struct RootTurnOutcome {
 }
 
 /// Execute one root-session turn on a dedicated blocking thread and apply the
-/// weak-model fallback strictly on committed `Ok(Some(assistant))`.
+/// 63a §5 weak-model fallback strictly on committed `Ok(Some(assistant))`.
 ///
 /// Fallback never fires from `AgentEnd`, errors, cancellations, empty/host-concluded
 /// completions, DAG children, or segments that already accepted a final delivery.
@@ -1055,6 +1061,10 @@ struct VisionSlotState {
     /// request (included in the latest usage anchor); subtracted from the next
     /// request projection so evicted images/tails do not over-trigger.
     last_ephemeral_tokens: u64,
+    /// Optional host-owned authority block provider (e.g. Operator canonical
+    /// contract + latest steer rev) injected on every non-compaction model
+    /// request so semantic compaction never drops authority boundaries.
+    operator_authority: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
 }
 
 #[derive(Clone, Debug)]
@@ -1150,7 +1160,7 @@ impl EphemeralImageDescriptor {
     }
 }
 
-/// Per-image token cap for ephemeral vision frames: size-based
+/// Per-image token cap for ephemeral vision frames (63a §2.5.2): size-based
 /// estimate, at most the official 1,024 tokens per image; wire base64 byte
 /// length is never used as a token estimate.
 pub const MAX_EPHEMERAL_IMAGE_TOKENS: u64 = 1_024;
@@ -1235,7 +1245,7 @@ fn build_ephemeral_tail_text(
 ) -> String {
     let mut tail_map = tail.clone();
     tail_map.insert("images".into(), Value::Array(vision_image_roles_json(frames)));
-    // Strip null/empty optional keys to keep tail compact.
+    // Strip null/empty optional keys to keep tail compact (63a §2.3).
     tail_map.retain(|k, v| {
         k == "images"
             || match v {
@@ -1314,7 +1324,16 @@ impl VisionSlotState {
             };
             descriptors.push(EphemeralImageDescriptor::from_frame(frame, role));
         }
-        match &self.tail_state {
+        let auth_tokens = self
+            .operator_authority
+            .as_ref()
+            .and_then(|provider| provider())
+            .map_or(0_u64, |text| {
+                u64::try_from(text.len())
+                    .unwrap_or(u64::MAX)
+                    .div_ceil(4)
+            });
+        let base_tokens = match &self.tail_state {
             Some(tail) => {
                 let tail_text = build_ephemeral_tail_text(tail, &descriptors);
                 u64::try_from(tail_text.len())
@@ -1323,7 +1342,8 @@ impl VisionSlotState {
                     .saturating_add(frames_tokens)
             }
             None => frames_tokens,
-        }
+        };
+        base_tokens.saturating_add(auth_tokens)
     }
 }
 
@@ -1331,7 +1351,7 @@ impl VisionSlotState {
 /// and per-turn dynamic metadata to [`MeteredVisionBackend`] so subsequent
 /// screenshots travel as native multimodal image content blocks (at most 2 per
 /// turn: `Current + (Zoom priority, else Baseline)`) alongside the ephemeral
-/// `[现场资料；不是新指令]` JSON tail package.
+/// `[现场资料；不是新指令]` JSON tail package (63a §2.3 / §2.5).
 #[derive(Clone, Default)]
 pub struct VisionFrameSlot {
     state: Arc<Mutex<VisionSlotState>>,
@@ -1437,7 +1457,7 @@ impl VisionFrameSlot {
         }
     }
 
-    /// Attach a same-frame zoom crop (priority over `pre_action_baseline`).
+    /// Attach a same-frame zoom crop (priority over `pre_action_baseline`, 63a §2.5).
     pub fn set_zoom(&self, frame: PendingVisionFrame) {
         self.state
             .lock()
@@ -1539,7 +1559,31 @@ impl VisionFrameSlot {
         }
     }
 
-    /// Replace or merge the ephemeral `<desktop_turn>` JSON tail fields.
+    /// Install a host-owned authority block provider (used by Operator BYOK mode
+    /// so every non-compaction request — including the first request after
+    /// semantic compaction — carries the canonical contract and latest steer rev).
+    pub fn set_operator_authority(
+        &self,
+        provider: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+    ) {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .operator_authority = provider;
+    }
+
+    #[must_use]
+    pub fn operator_authority_text(&self) -> Option<String> {
+        let provider = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .operator_authority
+            .clone()?;
+        provider().filter(|text| !text.trim().is_empty())
+    }
+
+    /// Replace or merge the ephemeral `<desktop_turn>` JSON tail fields (63a §2.3).
     pub fn set_tail_state(&self, state: Map<String, Value>) {
         let mut guard = self
             .state
@@ -1717,7 +1761,7 @@ pub fn attach_tool_result_image_to_vision_slot(
     let Some(obj) = output.as_object() else {
         return false;
     };
-    let Some(raw_base64) = ["image_base64", "png_base64"]
+    let Some(raw_base64) = ["image_base64", "png_base64", "imageBase64"]
         .into_iter()
         .find_map(|field| {
             obj.get(field)
@@ -1736,12 +1780,26 @@ pub fn attach_tool_result_image_to_vision_slot(
     let Some(sniffed_mime) = sniff_image_mime(&decoded) else {
         return false;
     };
-    let mime_type =
-        resolve_tool_image_mime(obj.get("mime_type").and_then(Value::as_str), sniffed_mime);
-    let physical_width = first_json_u32(obj, &["width"]).unwrap_or(0);
-    let physical_height = first_json_u32(obj, &["height"]).unwrap_or(0);
-    let declared_image_width = first_json_u32(obj, &["image_width", "width"]);
-    let declared_image_height = first_json_u32(obj, &["image_height", "height"]);
+    let mime_type = resolve_tool_image_mime(
+        obj.get("mime_type")
+            .or_else(|| obj.get("mimeType"))
+            .and_then(Value::as_str),
+        sniffed_mime,
+    );
+    let logical_w = output
+        .pointer("/logicalSize/width")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|v| *v > 0);
+    let logical_h = output
+        .pointer("/logicalSize/height")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|v| *v > 0);
+    let physical_width = first_json_u32(obj, &["width"]).or(logical_w).unwrap_or(0);
+    let physical_height = first_json_u32(obj, &["height"]).or(logical_h).unwrap_or(0);
+    let declared_image_width = first_json_u32(obj, &["image_width", "width"]).or(logical_w);
+    let declared_image_height = first_json_u32(obj, &["image_height", "height"]).or(logical_h);
     let (image_width, image_height) = match (declared_image_width, declared_image_height) {
         (Some(width), Some(height)) if width > 0 && height > 0 => (width, height),
         _ => match image::load_from_memory(&decoded) {
@@ -1752,14 +1810,25 @@ pub fn attach_tool_result_image_to_vision_slot(
             ),
         },
     };
-    let target = first_json_nonempty_str(obj, &["serial", "target_id"]).unwrap_or("unknown");
+    let target = first_json_nonempty_str(obj, &["serial", "target_id", "targetId", "deviceId"])
+        .unwrap_or("unknown");
+    let screenshot_id = first_json_nonempty_str(obj, &["screenshotId", "screenshot_id"]);
     let coordinate_hint = if tool_name == "phone_screenshot" {
         "tap/swipe coordinates use this physical pixel space"
+    } else if let Some(sid) = screenshot_id {
+        if tool_name.starts_with("remote_") {
+            // Preserve screenshotId geometry anchor in caption for remote actions.
+            let _ = sid;
+        }
+        "coordinate actions use normalized_1000 or reported logical space"
     } else {
         "coordinate actions use this physical pixel space"
     };
+    let screenshot_suffix = screenshot_id
+        .map(|sid| format!(" [screenshotId={sid}]"))
+        .unwrap_or_default();
     let caption = format!(
-        "{tool_name} image from {target}: physical screen {physical_width}x{physical_height} px ({coordinate_hint}); transmitted image {image_width}x{image_height} px ({mime_type})"
+        "{tool_name} image from {target}{screenshot_suffix}: screen {physical_width}x{physical_height} px ({coordinate_hint}); transmitted image {image_width}x{image_height} px ({mime_type})"
     );
     let frame = PendingVisionFrame {
         observation_id: allocate_tool_result_vision_observation_id(),
@@ -1781,6 +1850,7 @@ pub fn attach_tool_result_image_to_vision_slot(
     };
     map.remove("image_base64");
     map.remove("png_base64");
+    map.remove("imageBase64");
     map.insert("vision_attached".into(), Value::Bool(true));
     map.insert("image_omitted_from_json".into(), Value::Bool(true));
     true
@@ -2003,7 +2073,7 @@ impl MeteredVisionBackend {
         session_id: &str,
         is_compaction: bool,
     ) -> Option<AugmentedVisionRequest> {
-        // Semantic compaction MUST NEVER consume, clear, or attach live desktop frames.
+        // 63a §2.3 / §2.5: semantic compaction MUST NEVER consume, clear, or attach live desktop frames.
         if is_compaction {
             return None;
         }
@@ -2021,15 +2091,59 @@ impl MeteredVisionBackend {
             .as_ref()
             .map(VisionFrameSlot::peek_tool_frames)
             .unwrap_or_default();
+        let operator_authority = self
+            .vision_slot
+            .as_ref()
+            .and_then(VisionFrameSlot::operator_authority_text);
+        let auth_tokens = operator_authority.as_ref().map_or(0_u64, |text| {
+            u64::try_from(text.len())
+                .unwrap_or(u64::MAX)
+                .div_ceil(4)
+        });
 
         // Legacy non-desktop / non-tail mode: preserve original behavior when `tail_state` is absent,
-        // while preserving all same-turn tool-result images alongside any desktop frame.
+        // while preserving all same-turn tool-result images (M9) alongside any desktop frame
+        // and any host-owned Operator authority block.
         if slot_tail.is_none() {
             if !self.route.supports_vision() {
+                if let Some(auth_text) = operator_authority {
+                    let mut turns = request.turns.to_vec();
+                    turns.push(Turn::new(
+                        format!("op-auth-{}", request.turn_id),
+                        TurnRole::User,
+                        auth_text,
+                    ));
+                    return Some(AugmentedVisionRequest {
+                        turns,
+                        attachments: request.attachments.to_vec(),
+                        sent_current_id: None,
+                        sent_zoom_id: None,
+                        sent_tool_frame_ids: Vec::new(),
+                        was_initial: false,
+                        ephemeral_tokens: auth_tokens,
+                    });
+                }
                 return None;
             }
             if last_is_tool {
                 if slot_current.is_none() && tool_frames.is_empty() {
+                    if let Some(auth_text) = operator_authority {
+                        let mut turns = request.turns.to_vec();
+                        turns.push(Turn::new(
+                            format!("op-auth-{}", request.turn_id),
+                            TurnRole::User,
+                            auth_text,
+                        ));
+                        return Some(AugmentedVisionRequest {
+                            turns,
+                            attachments: request.attachments.to_vec(),
+                            sent_current_id: None,
+                            sent_zoom_id: None,
+                            sent_tool_frame_ids: Vec::new(),
+                            was_initial: false,
+                            ephemeral_tokens: auth_tokens,
+                        });
+                    }
                     return None;
                 }
                 let mut frames_to_send: Vec<(PendingVisionFrame, &'static str)> = Vec::new();
@@ -2059,7 +2173,7 @@ impl MeteredVisionBackend {
                 let synth_id = format!("obs-frame-{first_id}");
                 let mut caption_lines = Vec::with_capacity(frames_to_send.len());
                 let mut attachments = request.attachments.to_vec();
-                let mut ephemeral_tokens = 0_u64;
+                let mut ephemeral_tokens = auth_tokens;
                 for (idx, (frame, role)) in frames_to_send.into_iter().enumerate() {
                     self.persist_and_record_vision_frame(session_id, request.turn_id, &frame);
                     ephemeral_tokens =
@@ -2087,6 +2201,13 @@ impl MeteredVisionBackend {
                     attachments.push(Self::build_request_attachment(synth_id.clone(), frame));
                 }
                 let mut turns = request.turns.to_vec();
+                if let Some(auth_text) = operator_authority {
+                    turns.push(Turn::new(
+                        format!("op-auth-{}", request.turn_id),
+                        TurnRole::User,
+                        auth_text,
+                    ));
+                }
                 turns.push(Turn::new(synth_id, TurnRole::User, caption_lines.join("\n")));
                 return Some(AugmentedVisionRequest {
                     turns,
@@ -2098,11 +2219,31 @@ impl MeteredVisionBackend {
                     ephemeral_tokens,
                 });
             }
-            let initial = self
+            let Some(initial) = self
                 .initial_frame
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone()?;
+                .clone()
+            else {
+                if let Some(auth_text) = operator_authority {
+                    let mut turns = request.turns.to_vec();
+                    turns.push(Turn::new(
+                        format!("op-auth-{}", request.turn_id),
+                        TurnRole::User,
+                        auth_text,
+                    ));
+                    return Some(AugmentedVisionRequest {
+                        turns,
+                        attachments: request.attachments.to_vec(),
+                        sent_current_id: None,
+                        sent_zoom_id: None,
+                        sent_tool_frame_ids: Vec::new(),
+                        was_initial: false,
+                        ephemeral_tokens: auth_tokens,
+                    });
+                }
+                return None;
+            };
             let initial_id = initial.observation_id;
             let user_turn_id = request
                 .turns
@@ -2111,8 +2252,15 @@ impl MeteredVisionBackend {
                 .find(|turn| turn.role == TurnRole::User)
                 .map(|turn| turn.id.clone())?;
             self.persist_and_record_vision_frame(session_id, request.turn_id, &initial);
-            let ephemeral_tokens = ephemeral_frame_tokens(&initial);
-            let turns = request.turns.to_vec();
+            let ephemeral_tokens = ephemeral_frame_tokens(&initial).saturating_add(auth_tokens);
+            let mut turns = request.turns.to_vec();
+            if let Some(auth_text) = operator_authority {
+                turns.push(Turn::new(
+                    format!("op-auth-{}", request.turn_id),
+                    TurnRole::User,
+                    auth_text,
+                ));
+            }
             let mut attachments = request.attachments.to_vec();
             attachments.push(Self::build_request_attachment(user_turn_id, initial));
             return Some(AugmentedVisionRequest {
@@ -2126,9 +2274,9 @@ impl MeteredVisionBackend {
             });
         }
 
-        // Ephemeral user tail package path (new user turn AND tool continuation):
+        // 63a §2.3 ephemeral user tail package path (new user turn AND tool continuation):
         // attaches desktop Current + (Zoom priority, else Baseline) PLUS every same-turn
-        // non-desktop tool image without clobbering.
+        // non-desktop tool image without clobbering (M9).
         let tail_map = slot_tail.unwrap_or_default();
         let mut attached_frames: Vec<(PendingVisionFrame, &'static str)> = Vec::new();
         let mut sent_current_id: Option<u64> = None;
@@ -2184,11 +2332,13 @@ impl MeteredVisionBackend {
             descriptors.push(EphemeralImageDescriptor::from_frame(frame, *role));
         }
         let tail_text = build_ephemeral_tail_text(&tail_map, &descriptors);
-        ephemeral_tokens = ephemeral_tokens.saturating_add(
-            u64::try_from(tail_text.len())
-                .unwrap_or(u64::MAX)
-                .div_ceil(4),
-        );
+        ephemeral_tokens = ephemeral_tokens
+            .saturating_add(
+                u64::try_from(tail_text.len())
+                    .unwrap_or(u64::MAX)
+                    .div_ceil(4),
+            )
+            .saturating_add(auth_tokens);
         let synth_id = match sent_current_id
             .or(sent_zoom_id)
             .or_else(|| sent_tool_frame_ids.first().copied())
@@ -2197,6 +2347,13 @@ impl MeteredVisionBackend {
             None => format!("obs-tail-{}", request.turn_id),
         };
         let mut turns = request.turns.to_vec();
+        if let Some(auth_text) = operator_authority {
+            turns.push(Turn::new(
+                format!("op-auth-{}", request.turn_id),
+                TurnRole::User,
+                auth_text,
+            ));
+        }
         turns.push(Turn::new(synth_id.clone(), TurnRole::User, tail_text));
         let mut attachments = request.attachments.to_vec();
         for (frame, _) in attached_frames {
@@ -4452,5 +4609,110 @@ mod tests {
             assert!(slot.take().is_none());
             assert!(slot.peek_tool_frames().is_empty());
         }
+    }
+
+    #[test]
+    fn operator_authority_recovers_contract_and_latest_rev_after_compaction() {
+        use std::sync::atomic::AtomicU64;
+
+        struct CaptureTurnTextsBackend {
+            captured: Arc<Mutex<Vec<Vec<(String, String)>>>>,
+        }
+        impl Backend for CaptureTurnTextsBackend {
+            fn complete(&self, request: CompletionRequest<'_>) -> Result<Completion, BackendError> {
+                let pairs: Vec<(String, String)> = request
+                    .turns
+                    .iter()
+                    .map(|t| (t.id.clone(), t.content.clone()))
+                    .collect();
+                self.captured.lock().unwrap().push(pairs);
+                Ok(Completion::text("ok"))
+            }
+        }
+
+        let rev = Arc::new(AtomicU64::new(0));
+        let steer_text = Arc::new(Mutex::new(Option::<String>::None));
+        let slot = VisionFrameSlot::new();
+        let mut tail = Map::new();
+        tail.insert("vision".into(), Value::Bool(true));
+        slot.set_tail_state(tail);
+
+        let rev_ref = Arc::clone(&rev);
+        let steer_ref = Arc::clone(&steer_text);
+        slot.set_operator_authority(Some(Arc::new(move || {
+            let r = rev_ref.load(Ordering::Acquire);
+            let steer = steer_ref.lock().unwrap().clone();
+            Some(format!(
+                "[宿主权威合同与最新纠偏；以本块为准，不可由摘要反推]\n<operator_contract_authority rev=\"{r}\">\n{{\"rev\":{r},\"forbidden_actions\":[\"never delete archive\"],\"latest_steer\":{:?}}}\n</operator_contract_authority>",
+                steer
+            ))
+        })));
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let backend = MeteredVisionBackend::new(
+            Box::new(CaptureTurnTextsBackend {
+                captured: Arc::clone(&captured),
+            }),
+            vision_flash_route_for_tests(),
+            None,
+            Some(slot.clone()),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        // Simulate post-compaction history: ONLY a model summary turn that omitted `rev`
+        // and `forbidden_actions`, while host rev advanced to 2 with a mid-run steer.
+        rev.store(2, Ordering::Release);
+        *steer_text.lock().unwrap() = Some("Only inspect Cancel dialog".into());
+        let compacted_turns = [Turn::new(
+            "summary-1",
+            TurnRole::User,
+            "Compressed summary: user asked to check settings.",
+        )];
+
+        // 1. During compaction itself, authority/tail must NOT be injected.
+        let compaction_req = CompletionRequest::new("compact-1", &compacted_turns, None, &[]);
+        assert!(
+            backend
+                .augment_request_with_vision(&compaction_req, "sess-op", true)
+                .is_none(),
+            "compaction requests must never inject ephemeral authority or tail turns"
+        );
+
+        // 2. First normal request after compaction MUST inject host-owned authority with rev=2,
+        //    forbidden_actions, and latest_steer!
+        backend
+            .complete(CompletionRequest::new(
+                "op-post-compact",
+                &compacted_turns,
+                None,
+                &[],
+            ))
+            .expect("post-compaction complete");
+        let caps = captured.lock().unwrap();
+        assert_eq!(caps.len(), 1);
+        let auth_turn = caps[0]
+            .iter()
+            .find(|(id, _)| id.starts_with("op-auth-"))
+            .expect("expected op-auth-* turn after compaction");
+        assert!(
+            auth_turn.1.contains("\"rev\":2"),
+            "missing latest rev=2 in authority block: {}",
+            auth_turn.1
+        );
+        assert!(
+            auth_turn.1.contains("never delete archive"),
+            "missing forbidden_actions in authority block: {}",
+            auth_turn.1
+        );
+        assert!(
+            auth_turn.1.contains("Only inspect Cancel dialog"),
+            "missing latest_steer in authority block: {}",
+            auth_turn.1
+        );
+        assert!(
+            slot.next_ephemeral_tokens() > 20,
+            "ephemeral token estimator must include operator authority block"
+        );
     }
 }

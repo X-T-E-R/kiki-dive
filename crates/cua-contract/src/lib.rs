@@ -4,6 +4,8 @@
 //! image, or async-runtime dependencies live here. Higher layers depend on
 //! these types instead of defining private copies.
 
+pub mod arbiter;
+pub mod atomic_file;
 pub mod authority;
 pub mod browser;
 pub mod coords;
@@ -21,6 +23,13 @@ pub mod transcribe_wire;
 #[cfg(feature = "delivery")]
 pub mod voice_hub;
 
+pub use arbiter::{
+    AcquiredDomainLease, ActorOrigin, ArbiterCancelToken, ArbiterError, ControlHolder, ControlKind,
+    ControlPolicy, ControlState, DomainAccess, DomainArbiter, DomainConflict, DomainReservation,
+    DomainRevocationEvent, PhysicalDomainKey, ReservationReceipt, RevokedGrantSummary,
+    UnifiedDomainArbiter, canonical_domains_for_target, canonicalize_target_key,
+    normalize_domain_reservations, strip_prefix_ascii_ci,
+};
 pub use authority::{ClientIdentity, ExecutionEpoch, GrantId, GrantOwner, InputDomain, LeaseToken, ProposalOrigin};
 pub use browser::{
     BROWSER_DEFAULT_TIMEOUT_MS, BROWSER_MAX_TIMEOUT_MS, BROWSER_MIN_TIMEOUT_MS, BrowserCall, BrowserReceipt,

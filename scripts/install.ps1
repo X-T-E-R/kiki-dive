@@ -1,35 +1,20 @@
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$version = if ($env:KIKIDIVE_VERSION) {
-    $env:KIKIDIVE_VERSION
-} elseif ($env:DESKDIVE_VERSION) {
-    $env:DESKDIVE_VERSION
-} else {
-    'latest'
-}
-$repo = 'https://github.com/X-T-E-R/kiki-dive'
-$baseUrl = if ($env:KIKIDIVE_BASE_URL) {
-    $env:KIKIDIVE_BASE_URL
-} elseif ($env:DESKDIVE_BASE_URL) {
-    $env:DESKDIVE_BASE_URL
-} else {
-    $null
-}
-$base = if ($baseUrl) {
-    $baseUrl.TrimEnd('/')
+$version = if ($env:DESKDIVE_VERSION) { $env:DESKDIVE_VERSION } else { 'latest' }
+$repo = 'https://github.com/lymvista/DeskDive'
+$base = if ($env:DESKDIVE_BASE_URL) {
+    $env:DESKDIVE_BASE_URL.TrimEnd('/')
 } elseif ($version -eq 'latest') {
     "$repo/releases/latest/download"
 } else {
     "$repo/releases/download/$version"
 }
-$bin = if ($env:KIKIDIVE_INSTALL_DIR) {
-    $env:KIKIDIVE_INSTALL_DIR
-} elseif ($env:DESKDIVE_INSTALL_DIR) {
+$bin = if ($env:DESKDIVE_INSTALL_DIR) {
     $env:DESKDIVE_INSTALL_DIR
 } else {
-    Join-Path $env:LOCALAPPDATA 'KikiDive\bin'
+    Join-Path $env:LOCALAPPDATA 'DeskDive\bin'
 }
-$asset = 'kikidive-x86_64-pc-windows-msvc.zip'
+$asset = 'deskdive-x86_64-pc-windows-msvc.zip'
 $bin = [IO.Directory]::CreateDirectory($bin).FullName
 $stage = [IO.Directory]::CreateDirectory((Join-Path $bin ([IO.Path]::GetRandomFileName()))).FullName
 try {
@@ -48,11 +33,11 @@ try {
 
     $unpacked = Join-Path $stage 'unpacked'
     Expand-Archive -LiteralPath $archive -DestinationPath $unpacked
-    $files = @(Get-ChildItem -LiteralPath $unpacked -Recurse -File -Filter 'kikidive.exe')
+    $files = @(Get-ChildItem -LiteralPath $unpacked -Recurse -File -Filter 'deskdive.exe')
     if ($files.Count -ne 1 -or $files[0].Length -eq 0) {
-        throw "Expected one kikidive.exe in $asset."
+        throw "Expected one deskdive.exe in $asset."
     }
-    $destination = Join-Path $bin 'kikidive.exe'
+    $destination = Join-Path $bin 'deskdive.exe'
     if ([IO.File]::Exists($destination)) {
         [IO.File]::Replace($files[0].FullName, $destination, (Join-Path $stage 'previous.exe'))
     } else {
@@ -67,5 +52,4 @@ if (($userPath -split ';') -notcontains $bin) {
     Write-Warning 'The install directory is not on your user PATH. For this session, run:'
     Write-Output ('$env:Path = ''' + $bin.Replace("'", "''") + ';'' + $env:Path')
 }
-Write-Output 'Next step: kikidive doctor'
-Write-Output "Desktop app (Windows x64): download kiki-dive-<version>-windows-x64.zip from $repo/releases"
+Write-Output 'Next step: deskdive doctor'

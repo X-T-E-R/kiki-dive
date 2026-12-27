@@ -70,12 +70,12 @@ async fn handle_targets(State(state): State<Arc<MockBusState>>, headers: HeaderM
         "ok": true,
         "targets": [
             {
-                "id": "uu:1000001",
+                "id": "uu:1516862",
                 "providerId": "kiki-uu-remote",
                 "provider": "uu-remote",
                 "transport": "uu-win32",
                 "kind": "remote-desktop",
-                "label": "workstation-demo-01",
+                "label": "dlp工控机",
                 "platform": "desktop",
                 "online": true,
                 "state": "active",
@@ -85,12 +85,12 @@ async fn handle_targets(State(state): State<Arc<MockBusState>>, headers: HeaderM
                 "capabilities": ["screenshot", "zoom", "click", "type", "key", "clipboard", "takeover"]
             },
             {
-                "id": "pve:pve-demo:103",
+                "id": "pve:pve-lab:103",
                 "providerId": "kiki-uu-remote",
                 "provider": "pve-qmp",
                 "transport": "pve-rfb",
                 "kind": "remote-desktop",
-                "label": "vm-demo-01",
+                "label": "demo-vm-xp",
                 "platform": "desktop",
                 "online": true,
                 "state": "active",
@@ -145,7 +145,7 @@ async fn handle_observe(
     let target_id = body
         .get("targetId")
         .and_then(Value::as_str)
-        .unwrap_or("uu:1000001");
+        .unwrap_or("uu:1516862");
     Json(json!({
         "ok": true,
         "targetId": target_id,
@@ -175,8 +175,8 @@ async fn handle_act(
     let target_id = body
         .get("targetId")
         .and_then(Value::as_str)
-        .unwrap_or("uu:1000001");
-    if target_id == "uu:1000001" && *state.takeover_uu.lock().unwrap() {
+        .unwrap_or("uu:1516862");
+    if target_id == "uu:1516862" && *state.takeover_uu.lock().unwrap() {
         return (
             StatusCode::CONFLICT,
             Json(json!({
@@ -185,7 +185,7 @@ async fn handle_act(
                 "targetId": target_id,
                 "takeoverActive": true,
                 "controlledBy": "human",
-                "message": "Human takeover active on uu:1000001"
+                "message": "Human takeover active on uu:1516862"
             })),
         )
             .into_response();
@@ -216,9 +216,9 @@ async fn handle_takeover(
     let target_id = body
         .get("targetId")
         .and_then(Value::as_str)
-        .unwrap_or("uu:1000001");
+        .unwrap_or("uu:1516862");
     let active = body.get("active").and_then(Value::as_bool).unwrap_or(true);
-    if target_id == "uu:1000001" {
+    if target_id == "uu:1516862" {
         *state.takeover_uu.lock().unwrap() = active;
     }
     Json(json!({
@@ -344,14 +344,14 @@ async fn bus_lease_discovery_auth_actions_takeover_and_zero_secret_leak() {
         .await
         .expect("list targets");
     assert_eq!(targets.len(), 3);
-    assert_eq!(targets[0].id, "uu:1000001");
-    assert_eq!(targets[1].id, "pve:pve-demo:103");
+    assert_eq!(targets[0].id, "uu:1516862");
+    assert_eq!(targets[1].id, "pve:pve-lab:103");
     assert_eq!(targets[2].id, "vnc:10.0.0.5:5900");
 
     // 3. Observe & Act via GuardedRemoteTarget<UuRemoteBusTarget>
     let uu_target = Arc::new(UuRemoteBusTarget::new(
         Arc::clone(&client),
-        "uu:1000001",
+        "uu:1516862",
         "uu-win32",
     ));
     let guarded = GuardedRemoteTarget::new(uu_target);
@@ -418,7 +418,7 @@ async fn bus_lease_discovery_auth_actions_takeover_and_zero_secret_leak() {
     let takeover = client
         .set_takeover(
             &UuTakeoverRequest {
-                target_id: "uu:1000001".to_owned(),
+                target_id: "uu:1516862".to_owned(),
                 active: true,
                 reason: Some("user clicked".to_owned()),
             },
@@ -444,7 +444,7 @@ async fn bus_lease_discovery_auth_actions_takeover_and_zero_secret_leak() {
     // Direct bus /v1/act also maps HTTP 409 human_takeover_active cleanly
     let direct_blocked = client
         .act(
-            &UuActRequest::new("uu:1000001", vec![json!({ "kind": "key", "key": "a" })]),
+            &UuActRequest::new("uu:1516862", vec![json!({ "kind": "key", "key": "a" })]),
             CancellationToken::new(),
         )
         .await
@@ -478,12 +478,12 @@ async fn bus_lease_discovery_auth_actions_takeover_and_zero_secret_leak() {
         .expect("fleet list");
     assert_eq!(listed["targets"].as_array().unwrap().len(), 3);
 
-    // Control pve target through fleet runner while uu:1000001 is in human takeover
+    // Control pve target through fleet runner while uu:1516862 is in human takeover
     let pve_act = fleet
         .invoke(
             REMOTE_ACTION_TOOL,
             json!({
-                "target_id": "pve:pve-demo:103",
+                "target_id": "pve:pve-lab:103",
                 "action": "click",
                 "x": 100,
                 "y": 200
@@ -500,7 +500,7 @@ async fn bus_lease_discovery_auth_actions_takeover_and_zero_secret_leak() {
         (json!({ "action": "scroll", "x": 5, "y": 6, "delta_y": 240 }), "scroll"),
     ] {
         let mut args = args;
-        args["target_id"] = json!("pve:pve-demo:103");
+        args["target_id"] = json!("pve:pve-lab:103");
         fleet
             .invoke(REMOTE_ACTION_TOOL, args, CancellationToken::new())
             .await
@@ -524,7 +524,7 @@ async fn bus_lease_discovery_auth_actions_takeover_and_zero_secret_leak() {
     let release = fleet
         .invoke(
             REMOTE_TAKEOVER_TOOL,
-            json!({ "target_id": "uu:1000001", "active": false }),
+            json!({ "target_id": "uu:1516862", "active": false }),
             CancellationToken::new(),
         )
         .await
@@ -536,7 +536,7 @@ async fn bus_lease_discovery_auth_actions_takeover_and_zero_secret_leak() {
     *state.fail_with_token_echo.lock().unwrap() = true;
     let err = client
         .observe(
-            &UuObserveRequest::for_target("uu:1000001"),
+            &UuObserveRequest::for_target("uu:1516862"),
             CancellationToken::new(),
         )
         .await

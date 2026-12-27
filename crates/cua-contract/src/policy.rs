@@ -1,5 +1,5 @@
-// Ported from upstream DeskDive src/control/mod.rs:40-66 (ExecutionMode, ActionPacing)
-// CoexistencePolicy is the RustCUA contract extension for user-first coexistence.
+// Ported from donors/DeskDive/src/control/mod.rs:40-66 (ExecutionMode, ActionPacing)
+// CoexistencePolicy is the RustCUA WU-0.1 contract extension for user-first coexistence.
 
 use serde::{Deserialize, Serialize};
 

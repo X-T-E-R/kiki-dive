@@ -1,0 +1,84 @@
+{
+  "emergency_epoch": 0,
+  "emergency_latched": false,
+  "freshness": "fresh",
+  "records": [
+    {
+      "aliases": [
+        "\\\\.\\DISPLAY1",
+        "local:monitor-0",
+        "local:desktop"
+      ],
+      "caps": {
+        "supported": [
+          "observe",
+          "stream",
+          "windows",
+          "input"
+        ],
+        "usable": [
+          "observe",
+          "stream",
+          "windows",
+          "input"
+        ]
+      },
+      "connection": {
+        "generation": 1,
+        "live_ref": "\\\\.\\DISPLAY1",
+        "phase": "ready",
+        "transport": "native-desktop"
+      },
+      "control": {
+        "epoch": 0,
+        "holder": "free",
+        "kind": "soft",
+        "policy": {
+          "auto_yield": false,
+          "deadband_px": 48,
+          "last_actor_wins": false
+        }
+      },
+      "endpoints": [],
+      "geometry": {
+        "content_rect": {
+          "height": 2160,
+          "width": 3840,
+          "x": 0,
+          "y": 0
+        },
+        "display_id": "\\\\.\\DISPLAY1",
+        "dpi": 2.0,
+        "logical_px": [
+          1920,
+          1080
+        ],
+        "origin_px": [
+          0,
+          0
+        ],
+        "rev": 1,
+        "rotation": 0,
+        "source_px": [
+          3840,
+          2160
+        ]
+      },
+      "input_domains": [
+        {
+          "kind": "local"
+        }
+      ],
+      "key": "local:primary",
+      "kind": "local_display",
+      "label": "Primary Display (3840x2160 @ 2.00x)",
+      "last_verified_at_ms": 1766800000000,
+      "origin": "system",
+      "presence": "online",
+      "revision": 1,
+      "saved": false
+    }
+  ],
+  "rev": 1,
+  "runtime_instance": "11111111-2222-4333-8444-555555555555"
+}

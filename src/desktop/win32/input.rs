@@ -278,7 +278,7 @@ pub(super) fn button(button: MouseButton, pressed: bool) -> Result<(), DesktopEr
 ///
 /// An emergency stop releases whatever is held **where the pointer is**: no
 /// pointer relocation to the drag origin (see the anti-pattern in
-/// upstream vercel-labs/agent-desktop `crates/windows/src/input/drag_state.rs:57-64`), no
+/// `donors/agent-desktop/crates/windows/src/input/drag_state.rs:57-64`), no
 /// `MOUSEEVENTF_MOVE` and no `MOUSEEVENTF_ABSOLUTE`. Only the matching
 /// `*UP` flag is set, with `dx = 0`, `dy = 0` and the own-input marker so the
 /// low-level watcher classifies the release as synthetic.

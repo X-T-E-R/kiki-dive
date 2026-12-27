@@ -10,7 +10,10 @@ pub mod input;
 mod launcher;
 pub mod uipi;
 
-pub use focus::{WindowFilterInput, window_state_label};
+pub use focus::{
+    Win32WindowSnapshot, WindowFilterInput, list_window_snapshots, parse_window_hwnd,
+    restore_window_by_id, window_state_label,
+};
 
 #[cfg(feature = "byok")]
 use std::sync::OnceLock;
@@ -336,6 +339,10 @@ impl Driver for Win32Desktop {
 
     fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError> {
         Dib::capture(bounds).map_err(backend)
+    }
+
+    fn captures_opaque_frames(&self) -> bool {
+        true
     }
 
     fn active_window(&self) -> Result<Option<WindowInfo>, DesktopError> {

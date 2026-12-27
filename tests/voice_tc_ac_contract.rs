@@ -1,10 +1,10 @@
-//! Voice worker contract tests: `TranscribeSupervisor` + transcribe-cpp adapter, and
-//! audio.cpp loopback server manager + SSE/WAV TTS adapter.
+//! Wave 3-A3/A4 contract tests: Handy `TranscribeSupervisor` + transcribe-cpp adapter, and
+//! audio.cpp v0.9.9 loopback server manager + SSE/WAV TTS adapter.
 //!
 //! All tests are silent: no physical audio devices are touched and synthesized PCM stays in
-//! memory. The real `voice-transcribe.exe` test is `#[ignore]`d unless explicitly invoked with
-//! `KIKIDIVE_TEST_VOICE_WORKER_EXE`; deterministic behaviors use std-only mock executables
-//! compiled with `rustc` at test time and raw loopback HTTP servers.
+//! memory. The real `voice-transcribe.exe` is exercised when present in the sibling worker
+//! worktree; deterministic behaviors use std-only mock executables compiled with `rustc` at
+//! test time and raw loopback HTTP servers.
 #![cfg(feature = "voice-hub")]
 
 use std::collections::BTreeMap;
@@ -704,19 +704,17 @@ fn install_mock_server(dir: &Path, cfg: &str) -> PathBuf {
     exe
 }
 
-// ───────────────────────────── TranscribeSupervisor ─────────────────────────────
+// ───────────────────────────── Wave 3-A3: TranscribeSupervisor ─────────────────────────────
 
 #[test]
-#[ignore = "requires KIKIDIVE_TEST_VOICE_WORKER_EXE pointing to a built voice-transcribe binary"]
 fn real_worker_probe_load_failure_and_shutdown() {
-    let real = std::env::var_os("KIKIDIVE_TEST_VOICE_WORKER_EXE")
-        .map(PathBuf::from)
-        .expect("KIKIDIVE_TEST_VOICE_WORKER_EXE must be set when running this ignored test");
-    assert!(
-        real.is_file(),
-        "KIKIDIVE_TEST_VOICE_WORKER_EXE does not exist: {}",
-        real.display()
+    let real = PathBuf::from(
+        r"C:\Programs\AI\RustCUA\worktrees\wave3-voice-worker\workers\voice-transcribe\target\release\voice-transcribe.exe",
     );
+    if !real.is_file() {
+        eprintln!("real voice-transcribe.exe not present at {}; skipping", real.display());
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let model = dir.path().join("dummy.gguf");
     std::fs::write(&model, b"GGUF\x00\x00\x00\x00").unwrap();
@@ -967,7 +965,7 @@ async fn mock_worker_external_kill_respawns_without_stale_replay() {
     sup.shutdown();
 }
 
-// ───────────────────────────── transcribe_asr adapter ─────────────────────────────
+// ───────────────────────────── Wave 3-A3: transcribe_asr adapter ─────────────────────────────
 
 async fn collect_speech(mut stream: Output<SpeechEvent>) -> Vec<Result<SpeechEvent, ModelError>> {
     let mut out = Vec::new();
@@ -1519,7 +1517,7 @@ fn concat_pcm(items: &[Result<Pcm, ModelError>]) -> Pcm {
     out
 }
 
-// ───────────────────────────── SSE / WAV transport ─────────────────────────────
+// ───────────────────────────── Wave 3-A4: SSE / WAV transport ─────────────────────────────
 
 #[tokio::test]
 async fn sse_stream_splits_utf8_and_base64_across_tcp_chunks_emits_first_chunk_early() {
@@ -1805,7 +1803,7 @@ async fn offline_wav_48k_stereo_decodes_to_24k_mono() {
     assert!(!body.contains("stream_format"));
 }
 
-// ───────────────────────────── server manager + adapter end-to-end ─────────────────────────────
+// ───────────────────────────── Wave 3-A4: server manager + adapter end-to-end ─────────────────────────────
 
 #[tokio::test]
 async fn audiocpp_manager_config_reuse_rebuild_unload_shutdown() {

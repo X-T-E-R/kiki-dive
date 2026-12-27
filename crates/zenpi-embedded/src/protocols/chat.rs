@@ -1007,7 +1007,7 @@ fn apply_chat_attachments(
                 .to_owned(),
             _ => String::new(),
         };
-        // Desktop observation user messages carry Current → Zoom /
+        // 63a §2.3: desktop observation user messages carry Current → Zoom /
         // Baseline images ahead of the trailing observation text block. The
         // fixed host markers distinguish observation frames from ordinary
         // user text, whose existing text-first order is preserved.

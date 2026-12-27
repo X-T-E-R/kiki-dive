@@ -1,4 +1,4 @@
-# Adapted from upstream trycua/cua (cua-driver-sdk/cbindgen.toml, MIT).
+# Ported from donors/cua/libs/cua-driver/rust/crates/cua-driver-sdk/cbindgen.toml:1-76
 language = "C"
 include_guard = "CUA_DRIVER_ABI_H"
 cpp_compat = true

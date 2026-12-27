@@ -22,6 +22,12 @@ impl IpcHost {
         Self { ipc }
     }
 
+    /// Underlying daemon IPC client sharing the same endpoint.
+    #[must_use]
+    pub fn ipc(&self) -> Arc<dyn DaemonIpc> {
+        Arc::clone(&self.ipc)
+    }
+
     /// Only an absent listener permits starting a standalone owner.
     pub async fn attach(ipc: Arc<dyn DaemonIpc>) -> Result<Option<Self>, HostError> {
         let host = Self::new(ipc);

@@ -1,6 +1,6 @@
-//! Sherpa-ONNX 2.0.4 offline TTS adapter (MeloTTS / Kokoro v1.1-zh / Piper).
+//! Sherpa-ONNX 2.0.4 offline TTS adapter (MeloTTS / Kokoro v1.1-zh / Piper, Wave 3-A2).
 //!
-//! Design reference: local voice hub §1.5, §5.2.
+//! Design anchors: `DESIGN_LOCAL_VOICE_HUB_63A.md` §1.5, §5.2.
 //!
 //! Core invariants owned here:
 //! - Recipe mapping is pure layout/option driven: MeloTTS (VITS + single lexicon file),

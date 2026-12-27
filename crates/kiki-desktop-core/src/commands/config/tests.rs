@@ -51,7 +51,7 @@ fn deskdive_toml_unified_and_legacy_config_toml_read_only_fallback() {
     assert_eq!(reloaded.control.coexistence.deadband_px, 12);
     assert_eq!(reloaded.ui.skydive_gateway.media_mode, SkydiveMediaMode::Direct);
 
-    // Full unified config round-trips through deskdive.toml.
+    // Full unified config (63A fields) round-trips through deskdive.toml.
     let dir2 = tempfile::tempdir().expect("tempdir2");
     let state2 = DesktopAppState::with_config_dir(dir2.path().to_path_buf());
     let source = r#"
@@ -111,12 +111,12 @@ bitrate_bps = 3000000
 intra_frame_period = 30
 quality_policy = "adaptive"
 "#;
-    fs::write(state2.config_path(), source).expect("write deskdive.toml");
+    fs::write(state2.config_path(), source).expect("write 63A deskdive.toml");
     let (cfg, legacy_fallback, load_err) = state2.load_config_checked();
     assert!(!legacy_fallback);
     assert!(
         load_err.is_none(),
-        "deskdive.toml must parse: {:?}",
+        "63A deskdive.toml must parse: {:?}",
         load_err
     );
     assert_eq!(format!("{:?}", cfg.control.default_engine), "Some(Skydive)");

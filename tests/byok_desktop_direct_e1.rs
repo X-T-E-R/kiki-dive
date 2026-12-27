@@ -1,7 +1,7 @@
 #![cfg(feature = "byok")]
-//! Deterministic E1 verification for `DesktopDirect`:
+//! Squad B E1 deterministic verification for `DesktopDirect`:
 //! pure frame/adaptive-settle/window-bounds logic, Win32 snapshot-token and
-//! cursor-composition helpers, and the real `DaemonServer::core_request`
+//! cursor-composition helpers, and the real Form B `DaemonServer::core_request`
 //! path against an in-memory `FakeDesktop` (zero GUI windows or real input).
 
 use std::sync::Arc;
@@ -681,7 +681,7 @@ mod win32_helpers {
 }
 
 // ---------------------------------------------------------------------------
-// Real DaemonServer::core_request end-to-end on FakeDesktop
+// Real Form B DaemonServer::core_request end-to-end on FakeDesktop
 // ---------------------------------------------------------------------------
 
 fn test_config(execution_mode: ExecutionMode) -> ControlConfig {

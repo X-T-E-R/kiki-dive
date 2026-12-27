@@ -1,0 +1,48 @@
+[package]
+name = "cua-devices"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Pure Rust device directory, unified physical input-domain arbitration, local 4K desktop adapter, dive.screen.v2 framing/subscription core, and versioned device IPC"
+license = "MIT OR Apache-2.0"
+
+[lints]
+workspace = true
+
+[features]
+default = ["desktop", "ipc"]
+desktop = ["dep:deskdive"]
+ipc = ["dep:deskdive"]
+wic-jpeg = ["desktop", "deskdive/wic-jpeg"]
+uu-window = ["dep:cua-devices-remote", "cua-devices-remote/uu-window", "dep:image"]
+rfb = ["dep:cua-devices-remote", "cua-devices-remote/rfb", "dep:image"]
+v42-cli = ["dep:cua-devices-remote", "cua-devices-remote/v42-cli", "dep:base64", "dep:image"]
+android = ["dep:cua-devices-android", "cua-devices-android/adb", "cua-devices-android/scrcpy-v4", "dep:image"]
+all-devices = ["desktop", "ipc", "uu-window", "rfb", "v42-cli", "android"]
+
+[dependencies]
+base64 = { version = "0.23", optional = true }
+cua-contract = { path = "../cua-contract" }
+cua-devices-android = { path = "../cua-devices-android", default-features = false, optional = true }
+cua-devices-remote = { path = "../cua-devices-remote", default-features = false, optional = true }
+cua-screen-wire = { path = "../cua-screen-wire" }
+deskdive = { path = "../..", default-features = false, optional = true }
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"], optional = true }
+parking_lot = "0.12"
+rmp-serde = "1"
+serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "io-util", "fs"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+toml_edit = "0.25"
+tracing = "0.1"
+uuid = { version = "1", features = ["v4", "serde"] }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "test-util"] }

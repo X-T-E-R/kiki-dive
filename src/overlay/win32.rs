@@ -701,6 +701,13 @@ impl Surfaces for Windows {
         Ok(self.confirm_card_capture_excluded())
     }
 
+    fn live_capture_exclusion_probe(&self) -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
+        let hwnds: Vec<isize> = self.active_hwnds().into_iter().map(|h| h as isize).collect();
+        Some(Arc::new(move || {
+            !hwnds.is_empty() && hwnds.iter().all(|&h| verify_capture_exclusion(h as HWND))
+        }))
+    }
+
     fn workspace(&self) -> Result<Rect, OverlayError> {
         self.pixels.workspace().map_err(backend)
     }
@@ -734,11 +741,25 @@ impl Surfaces for Windows {
         canvas: &Pixmap,
         workspace: Rect,
         visible: bool,
+        damage: Option<&[Rect]>,
     ) -> Result<(), OverlayError> {
+        if !visible && !self.visible {
+            // If the logical canvas cleared/changed while the window was already hidden,
+            // invalidate `canvas.bounds` so the next visible draw refreshes the reused DIB
+            // cleanly instead of exposing stale pre-hide pixels.
+            if damage.is_none_or(|d| !d.is_empty()) {
+                self.canvas.bounds = None;
+            }
+            return Ok(());
+        }
         if !self.excluded {
             self.refresh_capture_exclusion();
         }
-        self.canvas.draw(canvas, workspace, None)?;
+        if visible {
+            self.canvas.draw(canvas, workspace, damage)?;
+        } else if damage.is_none_or(|d| !d.is_empty()) {
+            self.canvas.draw(canvas, workspace, damage)?;
+        }
         self.set_visible(visible)?;
         if visible {
             super::hud_snapshot::update(

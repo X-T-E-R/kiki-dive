@@ -1,4 +1,4 @@
-//! Acceptance tests for the Skydive overlay primitives, the status-card
+//! WU-2.2 acceptance tests for the Skydive overlay primitives, the status-card
 //! occlusion dodge guard, and the opt-in loopback console server.
 
 use std::{

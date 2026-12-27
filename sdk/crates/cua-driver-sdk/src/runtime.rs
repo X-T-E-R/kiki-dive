@@ -1,4 +1,4 @@
-// Adapted from upstream trycua/cua (libs/cua-driver/rust/crates/cua-driver-sdk/src/{lib.rs,runtime.rs})
+// Adapted from donors/cua/libs/cua-driver/rust/crates/cua-driver-sdk/src/{lib.rs,runtime.rs}
 // IPC-only driver runtime for the RustCUA single-writer architecture. Every
 // operation crosses the E1 IPC boundary as `IpcWireEnvelope<CoreIpcRequest>`;
 // no platform desktop backend, input writer, or listener is linked.

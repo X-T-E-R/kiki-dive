@@ -1,6 +1,6 @@
 //! Resident lazy `VoiceRuntime` — single owner of local/custom voice execution per config dir.
 //!
-//! Strict invariants:
+//! Strict invariants (`DESIGN_LOCAL_VOICE_HUB_63A.md` §1.1, §2.4):
 //! - Construction reads ONLY config/receipt metadata: ZERO model loading, ZERO ORT sessions,
 //!   ZERO GPU worker probes, ZERO subprocesses, ZERO mic capture, ZERO network traffic.
 //! - Idle TTL counts strictly via monotonic `Instant` starting when the LAST active lease returns;
@@ -680,7 +680,7 @@ impl VoiceRuntime {
         snap
     }
 
-    /// Synchronize assistant power transitions (`Off` / `On`).
+    /// Synchronize Wave 2 assistant power transitions (`Off` / `On`).
     /// Turning `Off` immediately cancels in-flight voice work, tears down resident engines/subprocesses,
     /// releases cached persistent workers and package locks, and clears active bindings without losing
     /// `desired` user preferences. Turning `On` activates saved `desired` bindings lazily (`resident = false`).

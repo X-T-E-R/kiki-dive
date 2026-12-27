@@ -1217,12 +1217,41 @@ impl RemoteTargetAdapter for UuRemoteBusTarget {
 /// name collisions, routing every inspect/observe/action through [`GuardedRemoteTarget`].
 pub struct UuRemoteFleetRunner {
     providers: Vec<Arc<UuRemoteBusClient>>,
+    pinned_target_id: Option<String>,
+    expose_takeover: bool,
+    observe_only: bool,
 }
 
 impl UuRemoteFleetRunner {
     #[must_use]
     pub fn new(providers: Vec<Arc<UuRemoteBusClient>>) -> Self {
-        Self { providers }
+        Self {
+            providers,
+            pinned_target_id: None,
+            expose_takeover: true,
+            observe_only: false,
+        }
+    }
+
+    /// Pin this runner strictly to a single canonical remote target ID.
+    #[must_use]
+    pub fn with_pinned_target(mut self, target_id: impl Into<String>) -> Self {
+        self.pinned_target_id = Some(target_id.into());
+        self
+    }
+
+    /// Control whether `remote_takeover` is projected (Operator sets this to `false`).
+    #[must_use]
+    pub fn with_expose_takeover(mut self, expose: bool) -> Self {
+        self.expose_takeover = expose;
+        self
+    }
+
+    /// Restrict this runner to passive inspect/observe only (`observe` mode).
+    #[must_use]
+    pub fn with_observe_only(mut self, observe_only: bool) -> Self {
+        self.observe_only = observe_only;
+        self
     }
 
     async fn list_all_targets(
@@ -1233,6 +1262,11 @@ impl UuRemoteFleetRunner {
         for client in &self.providers {
             if let Ok(targets) = client.list_targets(cancel.clone()).await {
                 for target in targets {
+                    if let Some(pinned) = &self.pinned_target_id
+                        && target.id != *pinned
+                    {
+                        continue;
+                    }
                     out.push((Arc::clone(client), target));
                 }
             }
@@ -1245,11 +1279,28 @@ impl UuRemoteFleetRunner {
         requested_id: Option<&str>,
         cancel: CancellationToken,
     ) -> Result<(Arc<UuRemoteBusClient>, UuBusTargetRecord), TargetError> {
+        let effective_req = if let Some(pinned) = &self.pinned_target_id {
+            if let Some(req) = requested_id.map(str::trim).filter(|s| !s.is_empty()) {
+                let normalized_req = req.strip_prefix("remote:").unwrap_or(req);
+                if normalized_req != pinned {
+                    return Err(TargetError::Unauthorized {
+                        target_id: req.to_owned(),
+                        reason: format!(
+                            "remote target '{req}' is outside this task's pinned target '{pinned}'"
+                        ),
+                    });
+                }
+            }
+            Some(pinned.as_str())
+        } else {
+            requested_id.map(str::trim).filter(|s| !s.is_empty())
+        };
         let all = self.list_all_targets(cancel).await?;
-        if let Some(req) = requested_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(req) = effective_req {
+            let normalized_req = req.strip_prefix("remote:").unwrap_or(req);
             return all
                 .into_iter()
-                .find(|(_, t)| t.id == req)
+                .find(|(_, t)| t.id == req || t.id == normalized_req)
                 .ok_or_else(|| TargetError::NotFound {
                     target_id: req.to_owned(),
                 });
@@ -1270,7 +1321,7 @@ impl TargetToolRunner for UuRemoteFleetRunner {
             "target_id".to_owned(),
             json!({ "type": "string", "description": "Optional remote session id." }),
         );
-        vec![
+        let mut tools = vec![
             TargetToolDescriptor {
                 name: REMOTE_TARGETS_TOOL.to_owned(),
                 description: "List live remote computer sessions (UU Remote, Proxmox VM, VNC) published on the local kiki.cua.provider.v1 bus.".to_owned(),
@@ -1308,7 +1359,9 @@ impl TargetToolRunner for UuRemoteFleetRunner {
                 read_only: true,
                 target_kind: TargetKind::RemoteDesktop,
             },
-            TargetToolDescriptor {
+        ];
+        if !self.observe_only {
+            tools.push(TargetToolDescriptor {
                 name: REMOTE_ACTION_TOOL.to_owned(),
                 description: "Execute a control action on a remote computer session. Fails closed on human takeover or offline state without falling back to local desktop.".to_owned(),
                 parameters: json!({
@@ -1319,8 +1372,10 @@ impl TargetToolRunner for UuRemoteFleetRunner {
                 }),
                 read_only: false,
                 target_kind: TargetKind::RemoteDesktop,
-            },
-            TargetToolDescriptor {
+            });
+        }
+        if self.expose_takeover {
+            tools.push(TargetToolDescriptor {
                 name: REMOTE_TAKEOVER_TOOL.to_owned(),
                 description: "Hand a remote computer session over to the person using it. Only that person can end the takeover.".to_owned(),
                 parameters: json!({
@@ -1335,8 +1390,9 @@ impl TargetToolRunner for UuRemoteFleetRunner {
                 }),
                 read_only: false,
                 target_kind: TargetKind::RemoteDesktop,
-            },
-        ]
+            });
+        }
+        tools
     }
 
     fn invoke<'a>(
@@ -1400,6 +1456,15 @@ impl TargetToolRunner for UuRemoteFleetRunner {
                         .await
                 }
                 REMOTE_ACTION_TOOL => {
+                    if self.observe_only {
+                        return Err(TargetError::Unauthorized {
+                            target_id: self
+                                .pinned_target_id
+                                .clone()
+                                .unwrap_or_else(|| "remote".to_owned()),
+                            reason: "remote_action is disabled in observe-only mode".to_owned(),
+                        });
+                    }
                     let target_id = obj.get("target_id").and_then(Value::as_str);
                     let (client, record) = self.resolve_target(target_id, cancel.clone()).await?;
                     let provider_name = record
@@ -1419,6 +1484,15 @@ impl TargetToolRunner for UuRemoteFleetRunner {
                         .await
                 }
                 REMOTE_TAKEOVER_TOOL => {
+                    if !self.expose_takeover {
+                        return Err(TargetError::Unauthorized {
+                            target_id: self
+                                .pinned_target_id
+                                .clone()
+                                .unwrap_or_else(|| "remote".to_owned()),
+                            reason: "remote_takeover is not exposed in Operator mode".to_owned(),
+                        });
+                    }
                     let target_id = obj
                         .get("target_id")
                         .and_then(Value::as_str)

@@ -1,4 +1,5 @@
-//! Cross-engine unified assistant power layer (see the runtime UI contract §1).
+//! Cross-engine unified assistant power layer (`DESIGN_ASSISTANT_LIFECYCLE_63A.md` &
+//! `contracts/wave2_runtime_ui_contract.md` §1).
 //!
 //! Upgrades the desktop host's `ActiveEngineSession` lifecycle with a single
 //! authoritative power state machine shared by SkyDive and BYOK (`chat`).
@@ -130,7 +131,7 @@ impl From<SkydiveVideoConfig> for SentVideo {
     }
 }
 
-/// Persistent pointer to the active or stopped-resumable user conversation.
+/// Persistent pointer to the active or stopped-resumable user conversation (`63A §5.2`).
 /// Stored in session sidecar metadata (`sessions_meta.json`) without any API secrets.
 ///
 /// Each engine keeps a log of its own. The fields here are those of the engine
@@ -650,7 +651,7 @@ impl AssistantPowerController {
     /// engines can never run concurrently.
     ///
     /// Preserves the existing `work_session_id` if present (ordinary stop → restart resumes
-    /// the same conversation), only minting a fresh UUID on first start or
+    /// the same conversation per `63A §5.2`), only minting a fresh UUID on first start or
     /// after explicit `+ 新会话` (`rotate_work_session_to`).
     pub fn begin_start(&self, engine: AssistantEngineKind) -> (u64, CancellationToken, AssistantSnapshot) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -843,7 +844,7 @@ impl AssistantPowerController {
                 compute_capturing_mic(speech_listening, guard.snapshot.mic_mode, ptt_pressed);
             guard.active_cancel = Some(CancellationToken::new());
             // Never overwrite an already-selected conversation work_session_id during external
-            // daemon reconciliation.
+            // daemon reconciliation (`63A §5.2`).
             let work_id = *guard.work_session_id.get_or_insert_with(Uuid::new_v4);
             guard.daemon_speaking = speaking;
             guard.speaking = false;
@@ -967,7 +968,7 @@ impl AssistantPowerController {
 
     /// Completes an ordinary stop for `stop_epoch`.
     /// Preserves `work_session_id` and `active_pointer` so reopening continues the conversation
-    /// If `confirmed == false`, UI will NOT display "已关闭" (shows "关闭未确认").
+    /// (`63A §5.2`). If `confirmed == false`, UI will NOT display "已关闭" (shows "关闭未确认").
     pub fn finish_stop(
         &self,
         stop_epoch: u64,

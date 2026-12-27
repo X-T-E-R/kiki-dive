@@ -1,6 +1,6 @@
 # Embedded copy of weiyangzen/zenpi @ 4089754ff680e25547bb60c6efef5876fff92c45.
 # Upstream license: MIT + NO CLAUDE License (MITNC-1.0) — see LICENSE in this directory.
-# Local patch manifest (kept minimal for upstream alignment):
+# Local patch manifest (RustCUA Form B, kept minimal for future upstream PR):
 #   1. Package renamed to `zenpi-embedded` (library/binary crate name `zenpi` preserved),
 #      workspace-compatible `unicode-segmentation`, removed ignored member `[profile.release]`/`[patch.crates-io]`.
 #   2. Windows Job Object process-tree supervision + CREATE_NO_WINDOW (`src/tools.rs`, `src/win_process.rs`).

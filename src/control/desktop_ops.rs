@@ -1,8 +1,8 @@
 //! Deterministic `CoreAction -> Primitive` translation, flat batch validation
 //! and execution cursor, and shared `ObserveView` rendering used identically by
-//! both `CoreOwner` (minimal bridge) and `Owner` (full desktop runtime).
+//! Form A (`CoreOwner`) and Form B (`Owner`).
 //!
-//! Compiled unconditionally (never gated on `byok`) so the minimal bridge stays free of
+//! Compiled unconditionally (never gated on `byok`) so Form A stays free of
 //! model/recording/browser/vision dependencies.
 
 use std::{
@@ -29,7 +29,7 @@ use crate::{
 };
 
 /// Runs a desktop accessibility summary inside the Win32 snapshot scope when
-/// compiled for the Windows desktop runtime host, so returned tokens bind the session,
+/// compiled for the Windows Form B host, so returned tokens bind the session,
 /// generation, execution epoch, and observation.
 pub(crate) async fn accessibility_summary_with_scope(
     desktop: &Arc<dyn DesktopBackend>,
@@ -185,15 +185,22 @@ pub fn core_action_to_primitive(action: &CoreAction) -> Result<ResolvedCoreOp, S
     }
 }
 
-/// Validates batch envelope requirements: non-empty `command_id`, nonzero `seq`,
-/// and explicit nonzero `observation_id`.
-pub fn validate_batch_envelope(envelope: &Envelope) -> Result<u64, String> {
+/// Validates batch envelope header fields shared by all batches: non-empty
+/// `command_id` and nonzero `seq`.
+pub fn validate_batch_envelope_header(envelope: &Envelope) -> Result<(), String> {
     if envelope.command_id.trim().is_empty() {
         return Err("Batch submission requires a non-empty command_id".into());
     }
     if envelope.seq == 0 {
         return Err("Batch submission requires a non-zero seq".into());
     }
+    Ok(())
+}
+
+/// Validates batch envelope requirements: non-empty `command_id`, nonzero `seq`,
+/// and explicit nonzero `observation_id`.
+pub fn validate_batch_envelope(envelope: &Envelope) -> Result<u64, String> {
+    validate_batch_envelope_header(envelope)?;
     match envelope.observation_id {
         Some(id) if id > 0 => Ok(id),
         _ => Err("Batch submission requires an explicit non-zero observation_id".into()),
@@ -373,13 +380,14 @@ pub struct BatchExecParams {
     pub in_flight_applying: Arc<AtomicBool>,
 }
 
-/// Shared single-cursor batch executor used by both `CoreOwner` and `Owner`.
+/// Shared single-cursor batch executor used by both `CoreOwner` (Form A) and
+/// `Owner` (Form B).
 ///
 /// Guarantees:
 /// - Fixed `source_observation_id` for the whole batch;
 /// - Per-primitive cancellation, coexistence (`BackgroundStrict`), lease/epoch
 ///   (`check_authority`), and yield checks;
-/// - Optional per-step pre-dispatch guard (`before_step`, e.g. risk/focus check);
+/// - Optional per-step pre-dispatch guard (`before_step`, e.g. Form B risk/focus check);
 /// - Fail-fast tail truncation marking remaining steps `Skipped`;
 /// - In-place reverse-order cleanup on interruption or mid-batch input failure;
 /// - Accurate `BatchReceipt.held` readback from `desktop.held_inputs()`.
@@ -791,13 +799,15 @@ pub async fn build_derived_observation_view(
 
     let slot_frame = Arc::clone(&slot.frame);
     let slot_bounds = slot.bounds;
+    let known_opaque = desktop.captures_opaque_frames();
     let encode_fut = tokio::task::spawn_blocking(move || {
-        let (raster, resolved_roi) = crate::frame::render_view_raster_with_filter(
+        let (raster, resolved_roi) = crate::frame::render_view_raster_cow_with_filter(
             slot_frame.as_ref(),
             slot_bounds,
             Some(roi),
             max_size,
             resize_filter,
+            known_opaque,
         )
         .map_err(|e| ViewBuildError::Invalid(e.to_string()))?;
         let dims = raster.dimensions();
@@ -938,13 +948,15 @@ pub async fn build_fresh_observation_view_with_prefetched_ax(
     let jpeg_subsampling = req.jpeg_subsampling.unwrap_or_default();
     let png_compression = req.png_compression.unwrap_or_default();
     let png_filter = req.png_filter.unwrap_or_default();
+    let known_opaque = desktop.captures_opaque_frames();
     let encode_fut = tokio::task::spawn_blocking(move || {
-        let (raster, resolved_roi) = crate::frame::render_view_raster_with_filter(
+        let (raster, resolved_roi) = crate::frame::render_view_raster_cow_with_filter(
             source_frame.as_ref(),
             obs_bounds,
             roi,
             max_size,
             resize_filter,
+            known_opaque,
         )
         .map_err(|e| ViewBuildError::Invalid(e.to_string()))?;
         let dims = raster.dimensions();
@@ -989,6 +1001,119 @@ pub async fn build_fresh_observation_view_with_prefetched_ax(
     Ok((meta, image_bytes))
 }
 
+/// Builds a passive read-only observation view from a [`crate::desktop::PassiveRoiCapture`].
+///
+/// Preserves the full display/desktop `source_bounds` for coordinate mapping,
+/// encodes directly from the physically cropped ROI buffer without full-screen
+/// BitBlt or `SharedSourceFramePool` registration, and explicitly reports
+/// `same_frame_zoom_available = false` and `source_digest = None`.
+#[allow(clippy::too_many_arguments)]
+pub async fn build_passive_roi_observation_view_with_prefetched_ax(
+    desktop: &Arc<dyn DesktopBackend>,
+    capture: crate::desktop::PassiveRoiCapture,
+    req: &ObserveViewRequest,
+    session_id: String,
+    generation_id: u64,
+    execution_epoch: ExecutionEpoch,
+    scene_revision: u64,
+    prefetched_ax: Option<cua_contract::AxSummary>,
+) -> Result<(WireObservationMeta, Vec<u8>), ViewBuildError> {
+    let obs = capture.observation;
+    let captured_roi = capture.captured_roi;
+    let active_window_id = obs.active_window.as_ref().map(|w| w.id.clone());
+    let include_ax = req.include_accessibility;
+    let a11y_config = effective_a11y_config_for_request(req);
+    let matched_prefetched_ax = prefetched_ax.filter(|ax| {
+        ax.status != cua_contract::AxStatus::WindowChanged
+            && same_window_id(ax.window_id.as_deref(), active_window_id.as_deref())
+    });
+    let snapshot_scope = Some((
+        session_id.clone(),
+        generation_id,
+        execution_epoch,
+        Some(obs.observation_id),
+    ));
+    let ax_fut = async {
+        if !include_ax {
+            None
+        } else if let Some(ax) = matched_prefetched_ax {
+            Some(ax)
+        } else {
+            Some(
+                accessibility_summary_with_scope(
+                    desktop,
+                    active_window_id.as_deref(),
+                    a11y_config,
+                    snapshot_scope,
+                )
+                .await,
+            )
+        }
+    };
+
+    let source_frame = Arc::clone(&obs.frame);
+    let roi = req.roi.unwrap_or(captured_roi);
+    let max_size = req.capture.max_size;
+    let format = req.format;
+    let quality = req.quality;
+    let resize_filter = req.resize_filter.unwrap_or_default();
+    let jpeg_subsampling = req.jpeg_subsampling.unwrap_or_default();
+    let png_compression = req.png_compression.unwrap_or_default();
+    let png_filter = req.png_filter.unwrap_or_default();
+    let known_opaque = desktop.captures_opaque_frames();
+    let encode_fut = tokio::task::spawn_blocking(move || {
+        let (raster, resolved_roi) = crate::frame::render_view_raster_cow_with_filter(
+            source_frame.as_ref(),
+            captured_roi,
+            Some(roi),
+            max_size,
+            resize_filter,
+            known_opaque,
+        )
+        .map_err(|e| ViewBuildError::Invalid(e.to_string()))?;
+        let dims = raster.dimensions();
+        let pixel_hash = (format == cua_contract::ImageFormat::Png)
+            .then(|| crate::frame::sampled_pixel_hash(&raster));
+        let bytes = crate::frame::encode_image_view_with_options(
+            &raster,
+            format,
+            quality,
+            jpeg_subsampling,
+            png_compression,
+            png_filter,
+        )
+        .map_err(ViewBuildError::Encode)?;
+        Ok::<_, ViewBuildError>((bytes, dims, resolved_roi, pixel_hash))
+    });
+
+    let (accessibility, encode_res) = tokio::join!(ax_fut, encode_fut);
+    let (image_bytes, delivered_size, resolved_roi, sampled_pixel_hash) = encode_res
+        .map_err(|e| ViewBuildError::Encode(format!("view encode task aborted: {e}")))??;
+
+    let mut meta = build_wire_observation_meta(
+        obs.observation_id,
+        session_id,
+        generation_id,
+        execution_epoch,
+        scene_revision,
+        req.capture.monitor_id.clone(),
+        obs.bounds,
+        (obs.bounds.width, obs.bounds.height),
+        resolved_roi,
+        delivered_size,
+        format,
+        obs.monitors,
+        obs.active_window,
+        obs.pointer,
+        None,
+        false,
+        false,
+        accessibility,
+    );
+    meta.sampled_pixel_hash = sampled_pixel_hash;
+    Ok((meta, image_bytes))
+}
+
 /// Compares two OS window IDs, treating hex pointer formatting (`0x0000000000010204`)
 /// and canonical hex formatting (`0x10204`) as the same handle.
 fn same_window_id(a: Option<&str>, b: Option<&str>) -> bool {
@@ -1007,7 +1132,7 @@ fn same_window_id(a: Option<&str>, b: Option<&str>) -> bool {
     matches!((parse_hex(left), parse_hex(right)), (Some(l), Some(r)) if l == r)
 }
 
-/// Converts one non-batch [`CoreAction`] into the runtime's internal [`super::Update`]
+/// Converts one non-batch [`CoreAction`] into Form B's internal [`super::Update`]
 /// so legacy annotation/motor/review paths share a single ingress adapter.
 #[cfg(feature = "byok")]
 pub fn core_action_to_update(action: CoreAction) -> Result<super::Update, String> {
@@ -1035,7 +1160,7 @@ pub fn core_action_to_update(action: CoreAction) -> Result<super::Update, String
 }
 
 // ============================================================================
-// DesktopDirect execution
+// Form B DesktopDirect execution (63a §1.4 / §1.5 / §3.2 / §3.3)
 // ============================================================================
 #[cfg(feature = "byok")]
 mod direct {
@@ -1583,17 +1708,21 @@ mod direct {
         let png_compression = req.png_compression.unwrap_or_default();
         let png_filter = req.png_filter.unwrap_or_default();
         let source_frame = Arc::clone(&source.source_frame);
+        let known_opaque = desktop.captures_opaque_frames();
         let encode_fut = tokio::task::spawn_blocking(move || {
-            let (mut raster, resolved_roi) = crate::frame::render_view_raster_with_filter(
+            let (mut raster, resolved_roi) = crate::frame::render_view_raster_cow_with_filter(
                 source_frame.as_ref(),
                 obs_bounds,
                 roi,
                 max_size,
                 resize_filter,
+                known_opaque,
             )
             .map_err(|e| ViewBuildError::Invalid(e.to_string()))?;
             let pointer_visible = cursor.visible && point_in_rect(resolved_roi, cursor.x, cursor.y);
-            composite_overlay(&mut raster, resolved_roi, &cursor, cursor_mode);
+            if pointer_visible && cursor_mode != CursorCompositionMode::Off {
+                composite_overlay(raster.to_mut(), resolved_roi, &cursor, cursor_mode);
+            }
             let dims = raster.dimensions();
             let pixel_hash = (format == cua_contract::ImageFormat::Png)
                 .then(|| crate::frame::sampled_pixel_hash(&raster));

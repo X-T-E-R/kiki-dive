@@ -10,12 +10,13 @@ use std::time::Duration;
 use cua_contract::{
     BROWSER_DEFAULT_TIMEOUT_MS, BROWSER_MAX_TIMEOUT_MS, BROWSER_MIN_TIMEOUT_MS, BatchReceipt,
     BrowserCall, BrowserReceipt, BrowserRequest, CaptureRequest, ClientIdentity, CoexistencePolicy,
-    ControlStatus, CoreAction, CoreIpcRequest, CoreIpcResponse, Envelope, ExecutionReceipt,
+    ControlStatus, CoreAction, CoreIpcRequest, CoreIpcResponse, DesktopDirect,
+    DesktopDirectResponse, Envelope, ExecutionReceipt,
     GrantOwner, InputDomain, InstanceMetadata, IpcErrorCode, LeaseToken, MonitorInfo,
     ObservationMeta, ObserveViewRequest, PointerState, Rect, ResidentRouteInfo,
     ServiceCapabilities, StopReport, WindowInfo,
 };
-use deskdive::daemon::CoreLocalIpcClient;
+use deskdive::daemon::{CoreLocalIpcClient, DaemonIpc as _};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -186,6 +187,48 @@ impl E1Client {
             other => Err(E1ClientError::UnexpectedResponse(format!(
                 "expected ObservationView, got {other:?}"
             ))),
+        }
+    }
+
+    /// Truly passive observation view: never steals focus and never advances the
+    /// foreground writer's `observation_id` (Operator v2 `observe` mode).
+    pub async fn observe_view_passive(
+        &self,
+        request: ObserveViewRequest,
+    ) -> Result<(ObservationMeta, Vec<u8>), E1ClientError> {
+        let client = deskdive::daemon::LocalIpcClient::new(self.endpoint().to_path_buf());
+        match client
+            .request(deskdive::daemon::IpcRequest::ObserveViewPassive(request))
+            .await
+            .map_err(|err| E1ClientError::Transport(err.to_string()))?
+        {
+            deskdive::daemon::IpcResponse::ObservationView { meta, image } => Ok((meta, image)),
+            deskdive::daemon::IpcResponse::Error { message, .. } => Err(E1ClientError::Ipc {
+                code: IpcErrorCode::ControlUnavailable,
+                message,
+            }),
+            other => Err(E1ClientError::UnexpectedResponse(format!(
+                "expected ObservationView, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Enumerate visible top-level window titles via read-only E1 `DesktopDirect::ListWindows`.
+    /// Returns `None` when the backend does not support window enumeration (fail-closed -> `Unknown`),
+    /// and `Some(titles)` when complete enumeration succeeded.
+    pub async fn list_visible_window_titles(&self) -> Option<Vec<String>> {
+        let wire = CoreIpcRequest::DesktopDirect {
+            lease: None,
+            envelope: None,
+            request: DesktopDirect::ListWindows { query: None },
+        };
+        match self.send(wire).await {
+            Ok(CoreIpcResponse::DesktopDirect(DesktopDirectResponse::Outcome(outcome)))
+                if outcome.ok =>
+            {
+                Some(outcome.windows.into_iter().map(|w| w.title).collect())
+            }
+            _ => None,
         }
     }
 

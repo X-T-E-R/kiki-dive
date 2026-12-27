@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
-// Ported from upstream trycua/cua (libs/cua-driver/rust/crates/cua-perception/tests/protocol.rs:1-416)
+// Ported from donors/cua/libs/cua-driver/rust/crates/cua-perception/tests/protocol.rs:1-416
 // (commit b3a4fcebd8f089a362d06e4df4e1a5db95491189, MIT); local changes are
 // limited to panic-free fail-closed checks and standalone workspace metadata.
 

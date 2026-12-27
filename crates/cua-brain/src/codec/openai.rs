@@ -1,8 +1,8 @@
 //! OpenAI Responses API Computer Use dialect (`{"type":"computer"}` /
 //! `computer_call` with `actions[]` or single `action`).
 //!
-//! Donor reference: `upstream trycua/cua (libs/python/agent/cua_agent/loops/openai.py:18-135)`
-//! and `upstream trycua/cua (libs/python/agent/cua_agent/responses.py:93-232,564-595,720-840)`.
+//! Donor reference: `donors/cua/libs/python/agent/cua_agent/loops/openai.py:18-135`
+//! and `donors/cua/libs/python/agent/cua_agent/responses.py:93-232,564-595,720-840`.
 //! Coordinates in `computer_call` actions are screenshot frame pixels and are
 //! mapped through [`CoordMapper::frame_pixel_to_source_norm`].
 

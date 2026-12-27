@@ -1,6 +1,6 @@
 //! Status-card occlusion dodge guard.
 //!
-//! Ported from upstream zavora-ai/computer-use-mcp (`src/session/operator-control.ts:255-316`).
+//! Ported from `donors/zavora-cua-mcp/src/session/operator-control.ts:255-316`.
 //! The HUD/confirmation card is excluded from captures on Windows
 //! (`WDA_EXCLUDEFROMCAPTURE`), so an agent clicking what it sees in a
 //! screenshot could otherwise land on the invisible status card. Before any
@@ -100,7 +100,7 @@ where
     }
 }
 
-fn rect_covers_point(card: Rect, padding: i32, point: (i32, i32)) -> bool {
+pub(crate) fn rect_covers_point(card: Rect, padding: i32, point: (i32, i32)) -> bool {
     let pad = i64::from(padding.max(0));
     let left = i64::from(card.x) - pad;
     let top = i64::from(card.y) - pad;

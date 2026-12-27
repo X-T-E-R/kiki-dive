@@ -1,6 +1,6 @@
-//! Sherpa-ONNX 2.0.4 streaming & offline ASR adapter.
+//! Sherpa-ONNX 2.0.4 streaming & offline ASR adapter (Wave 3-A2).
 //!
-//! Design reference: local voice hub §1.4, §5.1–§5.2.
+//! Design anchors: `DESIGN_LOCAL_VOICE_HUB_63A.md` §1.4, §5.1–§5.2.
 //!
 //! Core invariants owned here:
 //! - `open_sherpa_asr` takes the controlled capture policy synchronously through

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Three-way icon-detection benchmark for RustCUA.
+"""Three-way icon-detection benchmark for RustCUA WU-2.1.
 
 Compares on the same small-icon / 4K canvas corpus:
   1. native_hd_zoom_baseline    - no model dependency; same-frame native crop plus

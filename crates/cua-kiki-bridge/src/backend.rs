@@ -1,11 +1,11 @@
-//! Unified model-free bridge backend: either the external `E1` core IPC service or an
+//! Unified Form A backend: either the external `E1` core IPC service or an
 //! in-process model-free `CoreControlHandle` + `DesktopBackend`.
 //!
 //! Both modes share the same `Authority`, `ExecutionEpoch`, `LeaseToken`
 //! validation and out-of-band `stop` semantics; `CoreAction` is the only
 //! mutation vocabulary so neither mode can bypass the execution owner.
 //!
-//! Ported from upstream DeskDive src/control/core_runtime.rs:33-357 (owner
+//! Ported from donors/DeskDive/src/control/core_runtime.rs:33-357 (owner
 //! handle surface) and src/mcp.rs:369-378 (implicit envelope construction).
 
 use std::{
@@ -62,7 +62,7 @@ impl BackendMode {
     }
 }
 
-/// Coexistence policy default required for the model-free bridge: preferred, no auto yield,
+/// Coexistence policy default required for Form A: preferred, no auto yield,
 /// 6 px deadband (auto-yield off makes the effective deadband 0).
 pub const DEFAULT_COEXISTENCE: CoexistencePolicy = CoexistencePolicy {
     operation_mode: OperationMode::Preferred,
@@ -470,7 +470,7 @@ impl Default for EmbeddedOptions {
 
 /// Model-free in-process owner used when no resident daemon is present or for
 /// isolated tests. Shares `Authority`, `ExecutionEpoch`, `LeaseToken` and the
-/// high-priority stop lane with the full desktop build through `CoreControlHandle`.
+/// high-priority stop lane with Form B through `CoreControlHandle`.
 pub struct EmbeddedBackend {
     control: CoreControlHandle,
     desktop: Arc<dyn DesktopBackend>,
@@ -1161,7 +1161,7 @@ impl BridgeBackend for EmbeddedBackend {
     fn clipboard_get(&self) -> BoxFuture<'_, Result<String, BridgeError>> {
         Box::pin(async move {
             Err(BridgeError::Unsupported(
-                "clipboard is not provided by the model-free DesktopBackend".into(),
+                "clipboard belongs to WinIO (WU-1.1); the model-free DesktopBackend has no clipboard API".into(),
             ))
         })
     }
@@ -1169,7 +1169,7 @@ impl BridgeBackend for EmbeddedBackend {
     fn clipboard_set(&self, _text: String) -> BoxFuture<'_, Result<(), BridgeError>> {
         Box::pin(async move {
             Err(BridgeError::Unsupported(
-                "clipboard is not provided by the model-free DesktopBackend".into(),
+                "clipboard belongs to WinIO (WU-1.1); the model-free DesktopBackend has no clipboard API".into(),
             ))
         })
     }

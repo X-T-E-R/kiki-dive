@@ -18,7 +18,7 @@
 //!   waiting behind any in-flight command, sleep, or confirmation dialog.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -997,6 +997,27 @@ pub struct UserTextFollowUp {
     pub reply: oneshot::Sender<Result<(), String>>,
 }
 
+/// Optional Operator-mode session guard (design §4):
+/// - enforces physical zero-input in `observe` mode;
+/// - blocks stale native/surface inputs while a steer revision (`task_rev > ack_rev`) is unacknowledged;
+/// - closes the session gracefully (`operator_completed`) once a terminal `send_user_message`
+///   (`continue_work: false`) has been accepted and its `tool.result.submit` sent.
+#[derive(Clone)]
+pub struct OperatorSessionGuard {
+    pub task_rev: Arc<AtomicU64>,
+    pub ack_rev: Arc<AtomicU64>,
+    pub observe_only: bool,
+    pub is_terminal_accepted: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl OperatorSessionGuard {
+    #[must_use]
+    pub fn blocks_input(&self) -> bool {
+        self.observe_only
+            || self.task_rev.load(Ordering::Acquire) > self.ack_rev.load(Ordering::Acquire)
+    }
+}
+
 /// Runtime options for [`run_decoupled_session`].
 #[derive(Clone)]
 pub struct DecoupledSessionConfig {
@@ -1033,6 +1054,8 @@ pub struct DecoupledSessionConfig {
     /// Optional live channel delivering user follow-up messages onto this active
     /// Skydive session's WebRTC data channel (`input.text.append`).
     pub user_text_rx: Option<Arc<tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<UserTextFollowUp>>>>>,
+    /// Optional Operator-mode guard (`None` for ordinary interactive SkyDive sessions).
+    pub operator_guard: Option<OperatorSessionGuard>,
 }
 
 impl std::fmt::Debug for DecoupledSessionConfig {
@@ -1052,6 +1075,7 @@ impl std::fmt::Debug for DecoupledSessionConfig {
             .field("desktop_capture_enabled", &self.desktop_capture_enabled)
             .field("has_video_source", &self.has_video_source)
             .field("has_user_text_rx", &self.user_text_rx.is_some())
+            .field("has_operator_guard", &self.operator_guard.is_some())
             .finish()
     }
 }
@@ -1074,6 +1098,7 @@ impl Default for DecoupledSessionConfig {
             desktop_capture_enabled: true,
             has_video_source: None,
             user_text_rx: None,
+            operator_guard: None,
         }
     }
 }
@@ -1283,6 +1308,7 @@ pub async fn run_decoupled_session(
     let exec_max_h = config.max_video_height;
     let exec_max_patch_budget = max_patch_budget;
     let exec_desktop_capture = video_capture_enabled;
+    let exec_operator_guard = config.operator_guard.clone();
 
     let exec_join = tokio::task::spawn_blocking(move || {
         let mut last_synced_baseline: Option<FrameBaseline> =
@@ -1303,6 +1329,7 @@ pub async fn run_decoupled_session(
         };
 
         let mut deferred = None;
+        let mut pre_close_cleanup_error: Option<String> = None;
         while let Some(work) = deferred.take().or_else(|| work_rx.blocking_recv()) {
             if exec_cancel.is_cancelled() {
                 break;
@@ -1335,6 +1362,27 @@ pub async fn run_decoupled_session(
                     dispatcher.set_focus_paused(reason);
                 }
                 SessionWork::OrderedToolCall { req, reply_tx } => {
+                    if let Some(ref guard) = exec_operator_guard
+                        && guard.blocks_input()
+                    {
+                        let _ = dispatcher.release_held_inputs_in_place();
+                        let (code, msg) = if guard.observe_only {
+                            (
+                                "observe_mode_no_input",
+                                "Operator observe mode forbids all device input.".to_owned(),
+                            )
+                        } else {
+                            (
+                                "steer_ack_required",
+                                format!(
+                                    "Input blocked until latest steering rev {} is acknowledged via send_user_message.",
+                                    guard.task_rev.load(Ordering::Acquire)
+                                ),
+                            )
+                        };
+                        let _ = reply_tx.send(SkydiveToolExecOutcome::failed(code, msg, false));
+                        continue;
+                    }
                     if !exec_tool_auth.is_authorized(&req.name) {
                         let _ = reply_tx.send(SkydiveToolExecOutcome::failed(
                             "tool_revoked",
@@ -1360,6 +1408,33 @@ pub async fn run_decoupled_session(
                     let _ = reply_tx.send(outcome);
                 }
                 SessionWork::TargetToolCall { req, reply_tx } => {
+                    if let Some(ref guard) = exec_operator_guard
+                        && guard.blocks_input()
+                        && req.name == "surface_manage"
+                        && req
+                            .arguments
+                            .get("op")
+                            .and_then(Value::as_str)
+                            .is_some_and(|op| op.eq_ignore_ascii_case("focus"))
+                    {
+                        let _ = dispatcher.release_held_inputs_in_place();
+                        let (code, msg) = if guard.observe_only {
+                            (
+                                "observe_mode_no_input",
+                                "Operator observe mode forbids changing input focus.".to_owned(),
+                            )
+                        } else {
+                            (
+                                "steer_ack_required",
+                                format!(
+                                    "Focus switch blocked until latest steering rev {} is acknowledged via send_user_message.",
+                                    guard.task_rev.load(Ordering::Acquire)
+                                ),
+                            )
+                        };
+                        let _ = reply_tx.send(SkydiveToolExecOutcome::failed(code, msg, false));
+                        continue;
+                    }
                     if let Some(ref f) = exec_freshness {
                         f.begin_dequeued_transition();
                     }
@@ -1632,6 +1707,23 @@ pub async fn run_decoupled_session(
                     ingress_media_epoch,
                     received_at,
                 } => {
+                    if let Some(ref guard) = exec_operator_guard
+                        && guard.blocks_input()
+                    {
+                        let _ = dispatcher.release_held_inputs_in_place();
+                        if let Some(ref rec) = exec_recorder {
+                            rec.record_event(
+                                "operator.input_blocked",
+                                json!({
+                                    "seq": seq,
+                                    "observe_only": guard.observe_only,
+                                    "task_rev": guard.task_rev.load(Ordering::Acquire),
+                                    "ack_rev": guard.ack_rev.load(Ordering::Acquire),
+                                }),
+                            );
+                        }
+                        continue;
+                    }
                     let dequeue_at = Instant::now();
                     // Drain only the already queued part of one held stroke. The first
                     // edge, transition or different baseline stays next in FIFO order.
@@ -1983,7 +2075,30 @@ pub async fn run_decoupled_session(
 
                     // Hangup or task.finish closes the session cleanly after ACK is sent.
                     if dispatcher.close_reason().is_some() {
-                        std::thread::sleep(Duration::from_millis(250));
+                        // Lift any still-held modifiers/buttons in place BEFORE drain and
+                        // close (`hangup` already released its own, so this is a zero-action
+                        // no-op when nothing remains held; never double-releases).
+                        if let Err(err) = dispatcher.release_held_inputs_in_place_checked() {
+                            tracing::warn!(%err, "Skydive pre-close in-place input release unconfirmed");
+                            if pre_close_cleanup_error.is_none() {
+                                pre_close_cleanup_error = Some(err);
+                            }
+                        }
+                        // Event-driven drain instead of a blind 250ms sleep: returns as
+                        // soon as transport confirms buffered messages drained (0ms when
+                        // already drained), and aborts immediately if peer closes the data
+                        // channel / transport or another stop source cancels the session.
+                        rt_handle.block_on(async {
+                            tokio::select! {
+                                biased;
+                                _ = exec_cancel.cancelled() => {}
+                                res = exec_transport.flush_before_close(Duration::from_millis(250)) => {
+                                    if let Err(err) = res {
+                                        tracing::debug!(%err, "Skydive pre-close transport flush failed (non-fatal)");
+                                    }
+                                }
+                            }
+                        });
                         set_close_reason(&exec_close_reason, "client_closed");
                         exec_cancel.cancel();
                         break;
@@ -1993,7 +2108,12 @@ pub async fn run_decoupled_session(
         }
         // Release any held inputs cleanly in place when executor exits and
         // surface unconfirmed final ReleaseAll errors back to the session caller.
-        let cleanup_res = dispatcher.release_held_inputs_in_place_checked();
+        let mut cleanup_res = dispatcher.release_held_inputs_in_place_checked();
+        if cleanup_res.is_ok()
+            && let Some(pre_close_err) = pre_close_cleanup_error
+        {
+            cleanup_res = Err(pre_close_err);
+        }
         (dispatcher, cleanup_res)
     });
 
@@ -2127,6 +2247,7 @@ pub async fn run_decoupled_session(
     let recv_tool_executor = tool_executor;
     let recv_tool_semaphore = Arc::clone(&tool_semaphore);
     let recv_tool_tasks = Arc::clone(&tool_tasks);
+    let recv_operator_guard = config.operator_guard.clone();
 
     let recv_task = tokio::spawn(async move {
         let mut engine = InboundProtocolEngine::new(initial_epoch)
@@ -2398,6 +2519,7 @@ pub async fn run_decoupled_session(
                                     let task_counters = Arc::clone(&recv_counters);
                                     let task_cancel = recv_cancel.clone();
                                     let task_close_reason = Arc::clone(&recv_close_reason);
+                                    let task_operator_guard = recv_operator_guard.clone();
 
                                     // B3-F3: For target-mutating tools, lock MediaFreshness and
                                     // enqueue `SessionWork::TargetToolCall` synchronously inside
@@ -2532,6 +2654,20 @@ pub async fn run_decoupled_session(
                                                 task_counters
                                                     .tool_results_sent
                                                     .fetch_add(1, Ordering::Relaxed);
+                                                // In Operator mode ONLY, accepting a terminal
+                                                // `send_user_message` (`continue_work: false`)
+                                                // ends the session gracefully after the tool
+                                                // result frame is transmitted.
+                                                if let Some(ref guard) = task_operator_guard
+                                                    && req.name == "send_user_message"
+                                                    && (guard.is_terminal_accepted)()
+                                                {
+                                                    set_close_reason(
+                                                        &task_close_reason,
+                                                        "operator_completed",
+                                                    );
+                                                    task_cancel.cancel();
+                                                }
                                             }
                                             Err(err) => {
                                                 task_tracker
@@ -2716,6 +2852,8 @@ pub async fn run_decoupled_session(
     let followup_transport = Arc::clone(&transport);
     let followup_recorder = recorder.clone();
     let followup_cancel = session_cancel.clone();
+    let followup_work_tx = work_tx.clone();
+    let followup_is_operator = config.operator_guard.is_some();
     let followup_task = tokio::spawn(async move {
         let Some(mut rx) = followup_rx else {
             return;
@@ -2729,6 +2867,10 @@ pub async fn run_decoupled_session(
                     None => break,
                 },
             };
+            if followup_is_operator {
+                // Immediately release any held inputs when an Operator steer arrives.
+                let _ = followup_work_tx.try_send(SessionWork::ReleaseHeldInputs);
+            }
             let frame = super::protocol::build_input_text_append_json(
                 &msg.text,
                 "user",
@@ -4544,5 +4686,626 @@ mod tests {
             }),
             "expected outbound input.text.append frame, got: {outbound:?}"
         );
+    }
+
+    mod p2_2_close {
+        use super::*;
+        use cua_contract::{CoreAction, ExecutionEpoch};
+        use crate::contracts::{E1ActionReceipt, E1ActionStatus};
+        use crate::skydive::SkydiveStateStore;
+        use crate::skydive::dispatcher::{DispatcherConfig, E1ControlSink, FailClosedConfirmation};
+        use crate::skydive::transport::{RtcTrackSelection, TransportFuture, TransportStats};
+
+        type ActionLog = Arc<Mutex<Vec<(CoreAction, Instant)>>>;
+
+        struct RecordingSink {
+            actions: ActionLog,
+        }
+
+        impl RecordingSink {
+            fn push(&self, action: CoreAction) {
+                let now = Instant::now();
+                match action {
+                    CoreAction::Batch { steps } => {
+                        for step in steps {
+                            self.push(step);
+                        }
+                    }
+                    other => self.actions.lock().unwrap().push((other, now)),
+                }
+            }
+        }
+
+        impl E1ControlSink for RecordingSink {
+            fn execute(&mut self, epoch: ExecutionEpoch, action: CoreAction) -> E1ActionReceipt {
+                self.push(action);
+                E1ActionReceipt {
+                    epoch,
+                    status: E1ActionStatus::Succeeded,
+                    code: None,
+                    detail: None,
+                    output: None,
+                    held_modifiers: Vec::new(),
+                }
+            }
+        }
+
+        struct NoopStop;
+        impl EmergencyStopPort for NoopStop {
+            fn emergency_stop(&self) -> SessionFuture<'_, Result<StopReport, String>> {
+                Box::pin(async {
+                    Ok(StopReport {
+                        latched_epoch: ExecutionEpoch(1),
+                        applied_prefix: 0,
+                        in_flight_unknown: false,
+                        cleanup_confirmed: true,
+                        cleanup_error: None,
+                    })
+                })
+            }
+        }
+
+        struct UnusedSource;
+        impl FrameSource for UnusedSource {
+            fn capture_baseline(
+                &self,
+                w: u32,
+                h: u32,
+            ) -> SessionFuture<'_, Result<CapturedVideoFrame, String>> {
+                Box::pin(async move {
+                    Err(format!("unexpected capture_baseline in headless close test ({w}x{h})"))
+                })
+            }
+            fn capture_passive(
+                &self,
+                w: u32,
+                h: u32,
+            ) -> SessionFuture<'_, Result<CapturedVideoFrame, String>> {
+                Box::pin(async move {
+                    Err(format!("unexpected capture_passive in headless close test ({w}x{h})"))
+                })
+            }
+        }
+
+        /// Transport without `flush_before_close` override: exercises the default
+        /// trait method and records independently observed outbound frames.
+        struct CloseTransport {
+            rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<TransportEvent>>,
+            sent: Mutex<Vec<(String, Instant)>>,
+            closed_at: Mutex<Option<Instant>>,
+            close_calls: AtomicUsize,
+        }
+
+        impl SkydiveRtcTransport for CloseTransport {
+            fn selection(&self) -> RtcTrackSelection {
+                RtcTrackSelection::NativeRust
+            }
+            fn create_offer(&self) -> TransportFuture<'_, String> {
+                Box::pin(async { Ok(String::new()) })
+            }
+            fn set_answer(&self, _sdp: String) -> TransportFuture<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+            fn send_event(&self, json: String) -> TransportFuture<'_, ()> {
+                Box::pin(async move {
+                    self.sent.lock().unwrap().push((json, Instant::now()));
+                    Ok(())
+                })
+            }
+            fn recv_event(&self) -> TransportFuture<'_, Option<TransportEvent>> {
+                Box::pin(async move { Ok(self.rx.lock().await.recv().await) })
+            }
+            fn push_video_rgb_or_i420(
+                &self,
+                _format: VideoPixelFormat,
+                _width: u32,
+                _height: u32,
+                _data: Vec<u8>,
+            ) -> TransportFuture<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+            fn push_audio_pcm16(&self, _samples: Vec<i16>) -> TransportFuture<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+            fn request_keyframe(&self) -> TransportFuture<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+            fn stats(&self) -> TransportFuture<'_, TransportStats> {
+                Box::pin(async { Ok(TransportStats::default()) })
+            }
+            fn close(&self) -> TransportFuture<'_, ()> {
+                Box::pin(async move {
+                    self.close_calls.fetch_add(1, Ordering::SeqCst);
+                    let mut guard = self.closed_at.lock().unwrap();
+                    if guard.is_none() {
+                        *guard = Some(Instant::now());
+                    }
+                    Ok(())
+                })
+            }
+        }
+
+        /// Wraps `CloseTransport` with a controllable `flush_before_close` that
+        /// simulates a non-zero transport drain duration (respecting `max_wait`).
+        struct DelayedFlushTransport {
+            inner: CloseTransport,
+            flush_delay: Duration,
+            flush_calls: AtomicUsize,
+            flush_entered_at: Mutex<Vec<Instant>>,
+            actions: ActionLog,
+            release_all_seen_at_flush_start: Mutex<Vec<usize>>,
+        }
+
+        impl SkydiveRtcTransport for DelayedFlushTransport {
+            fn selection(&self) -> RtcTrackSelection {
+                self.inner.selection()
+            }
+            fn create_offer(&self) -> TransportFuture<'_, String> {
+                self.inner.create_offer()
+            }
+            fn set_answer(&self, sdp: String) -> TransportFuture<'_, ()> {
+                self.inner.set_answer(sdp)
+            }
+            fn send_event(&self, json: String) -> TransportFuture<'_, ()> {
+                self.inner.send_event(json)
+            }
+            fn recv_event(&self) -> TransportFuture<'_, Option<TransportEvent>> {
+                self.inner.recv_event()
+            }
+            fn push_video_rgb_or_i420(
+                &self,
+                format: VideoPixelFormat,
+                width: u32,
+                height: u32,
+                data: Vec<u8>,
+            ) -> TransportFuture<'_, ()> {
+                self.inner
+                    .push_video_rgb_or_i420(format, width, height, data)
+            }
+            fn push_audio_pcm16(&self, samples: Vec<i16>) -> TransportFuture<'_, ()> {
+                self.inner.push_audio_pcm16(samples)
+            }
+            fn request_keyframe(&self) -> TransportFuture<'_, ()> {
+                self.inner.request_keyframe()
+            }
+            fn stats(&self) -> TransportFuture<'_, TransportStats> {
+                self.inner.stats()
+            }
+            fn flush_before_close(&self, max_wait: Duration) -> TransportFuture<'_, ()> {
+                self.flush_calls.fetch_add(1, Ordering::SeqCst);
+                self.flush_entered_at.lock().unwrap().push(Instant::now());
+                let release_all_seen = self
+                    .actions
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(a, _)| matches!(a, CoreAction::ReleaseAll))
+                    .count();
+                self.release_all_seen_at_flush_start
+                    .lock()
+                    .unwrap()
+                    .push(release_all_seen);
+                let delay = self.flush_delay.min(max_wait);
+                Box::pin(async move {
+                    tokio::time::sleep(delay).await;
+                    Ok(())
+                })
+            }
+            fn close(&self) -> TransportFuture<'_, ()> {
+                self.inner.close()
+            }
+        }
+
+        fn make_dispatcher(actions: ActionLog) -> SkydiveDispatcher {
+            let cfg = DispatcherConfig::new(
+                1280,
+                720,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1280,
+                    height: 720,
+                },
+            )
+            .with_stroke_settle_ms(0);
+            let dispatcher = SkydiveDispatcher::new(
+                cfg,
+                Box::new(RecordingSink { actions }),
+                Box::new(FailClosedConfirmation),
+            );
+            let store = SkydiveStateStore::open_in_memory().expect("open in-memory store");
+            dispatcher.with_state_store(Arc::new(Mutex::new(store)))
+        }
+
+        fn headless_config() -> DecoupledSessionConfig {
+            DecoupledSessionConfig {
+                desktop_capture_enabled: false,
+                has_video_source: Some(false),
+                media_freshness_max_age: None,
+                timeout: Some(Duration::from_secs(5)),
+                ..DecoupledSessionConfig::default()
+            }
+        }
+
+        fn send_session_created(tx: &mpsc::UnboundedSender<TransportEvent>) {
+            let created = json!({
+                "type": "session.created",
+                "session": {"computer": {"keyboard": {"keys": ["ctrl", "shift"]}}}
+            });
+            tx.send(TransportEvent::DataMessage(created.to_string()))
+                .expect("send session.created");
+        }
+
+        fn send_batch(
+            tx: &mpsc::UnboundedSender<TransportEvent>,
+            seq: u64,
+            command_id: &str,
+            command: Value,
+        ) {
+            let frame = json!({
+                "type": "computer.commands",
+                "batch_seq": seq,
+                "updates": [{"op": "ready", "command_id": command_id, "command": command}],
+            });
+            tx.send(TransportEvent::DataMessage(frame.to_string()))
+                .expect("send command batch");
+        }
+
+        async fn wait_for_ack(
+            sent: &Mutex<Vec<(String, Instant)>>,
+            command_id: &str,
+        ) -> (usize, Instant, Value) {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                {
+                    let guard = sent.lock().unwrap();
+                    for (idx, (raw, at)) in guard.iter().enumerate() {
+                        let Ok(v) = serde_json::from_str::<Value>(raw) else {
+                            continue;
+                        };
+                        if v.get("type").and_then(Value::as_str) != Some("computer.command.results")
+                        {
+                            continue;
+                        }
+                        if let Some(results) = v.get("results").and_then(Value::as_array)
+                            && let Some(item) = results.iter().find(|r| {
+                                r.get("command_id").and_then(Value::as_str) == Some(command_id)
+                            })
+                        {
+                            return (idx, *at, item.clone());
+                        }
+                    }
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for ACK of {command_id}"
+                );
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        fn assert_released_once_before_close(actions: &ActionLog, closed_at: Instant) {
+            let guard = actions.lock().unwrap();
+            let key_downs = guard
+                .iter()
+                .filter(|(a, _)| matches!(a, CoreAction::KeyDown { .. }))
+                .count();
+            let key_ups = guard
+                .iter()
+                .filter(|(a, _)| matches!(a, CoreAction::KeyUp { .. }))
+                .count();
+            let release_alls: Vec<Instant> = guard
+                .iter()
+                .filter(|(a, _)| matches!(a, CoreAction::ReleaseAll))
+                .map(|(_, t)| *t)
+                .collect();
+            assert!(key_downs >= 1, "Ctrl KeyDown must have been executed first");
+            assert_eq!(key_ups, 1, "held Ctrl must be lifted in place exactly once");
+            assert_eq!(
+                release_alls.len(),
+                1,
+                "catch-all ReleaseAll must run exactly once (no duplicate release)"
+            );
+            assert!(
+                release_alls[0] < closed_at,
+                "in-place release must complete before transport.close()"
+            );
+        }
+
+        async fn run_fast_close_case(label: &str, close_cmd: Value, expect_task_done: bool) {
+            let actions: ActionLog = Arc::new(Mutex::new(Vec::new()));
+            let dispatcher = make_dispatcher(Arc::clone(&actions));
+            let (tx, rx) = mpsc::unbounded_channel();
+            let transport = Arc::new(CloseTransport {
+                rx: tokio::sync::Mutex::new(rx),
+                sent: Mutex::new(Vec::new()),
+                closed_at: Mutex::new(None),
+                close_calls: AtomicUsize::new(0),
+            });
+
+            let session_transport: Arc<dyn SkydiveRtcTransport> = transport.clone();
+            let session_handle = tokio::spawn(run_decoupled_session(
+                session_transport,
+                dispatcher,
+                Arc::new(UnusedSource),
+                Arc::new(NoopStop),
+                Arc::new(ConfirmHub::new()),
+                None,
+                CancellationToken::new(),
+                headless_config(),
+            ));
+
+            send_session_created(&tx);
+            send_batch(
+                &tx,
+                1,
+                "cmd_hold",
+                json!({"type": "hold", "key": "Ctrl"}),
+            );
+            let (_, _, hold_item) = wait_for_ack(&transport.sent, "cmd_hold").await;
+            assert_eq!(
+                hold_item.get("status").and_then(Value::as_str),
+                Some("succeeded"),
+                "pre-close hold command must succeed"
+            );
+
+            let close_started = Instant::now();
+            send_batch(&tx, 2, "cmd_close", close_cmd);
+            let outcome = tokio::time::timeout(Duration::from_secs(3), session_handle)
+                .await
+                .expect("session finishes promptly without 250ms blind sleep")
+                .expect("session task join")
+                .expect("run_decoupled_session Ok");
+            let elapsed = close_started.elapsed();
+            eprintln!(
+                "P2-2 {label} close: total command-to-clean-return = {:.3} ms",
+                elapsed.as_secs_f64() * 1000.0
+            );
+
+            assert!(
+                elapsed < Duration::from_millis(50),
+                "timely-drain close must complete far faster than legacy 250ms sleep (<50ms target), took {:.3} ms",
+                elapsed.as_secs_f64() * 1000.0
+            );
+            assert_eq!(outcome.close_reason, "client_closed");
+            assert_eq!(outcome.commands_succeeded, 2);
+            assert_eq!(outcome.commands_failed, 0);
+            assert_eq!(outcome.result_frames_sent, 2);
+            assert_eq!(
+                outcome.stop_cleanup_error, None,
+                "in-place input cleanup must be confirmed"
+            );
+
+            // Independent peer-side verification of outbound frame order and ACK.
+            let (ack_idx, ack_at, close_item) =
+                wait_for_ack(&transport.sent, "cmd_close").await;
+            assert_eq!(
+                close_item.get("status").and_then(Value::as_str),
+                Some("succeeded")
+            );
+            if expect_task_done {
+                assert_eq!(
+                    close_item.pointer("/output/state").and_then(Value::as_str),
+                    Some("done"),
+                    "task.finish must persist Done state before ACK"
+                );
+            }
+            let sent_guard = transport.sent.lock().unwrap();
+            let closed_idx = sent_guard
+                .iter()
+                .position(|(raw, _)| {
+                    serde_json::from_str::<Value>(raw).is_ok_and(|v| {
+                        v.get("type").and_then(Value::as_str) == Some("session.closed")
+                    })
+                })
+                .expect("best-effort session.closed frame sent before close");
+            assert!(
+                ack_idx < closed_idx,
+                "final command ACK must be sent before session.closed"
+            );
+            drop(sent_guard);
+
+            let closed_at = transport
+                .closed_at
+                .lock()
+                .unwrap()
+                .expect("transport.close called");
+            assert_eq!(transport.close_calls.load(Ordering::SeqCst), 1);
+            assert!(
+                ack_at < closed_at,
+                "final command ACK reached transport before transport.close()"
+            );
+            assert_released_once_before_close(&actions, closed_at);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn p2_2_hangup_close_drains_without_250ms_sleep_and_delivers_ack() {
+            run_fast_close_case("hangup", json!({"type": "hangup"}), false).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn p2_2_task_finish_close_drains_without_250ms_sleep_and_delivers_ack() {
+            run_fast_close_case(
+                "task.finish",
+                json!({"type": "task.finish", "task_id": "task-p2-2"}),
+                true,
+            )
+            .await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn p2_2_nonzero_drain_is_awaited_after_ack_and_after_in_place_release() {
+            let actions: ActionLog = Arc::new(Mutex::new(Vec::new()));
+            let dispatcher = make_dispatcher(Arc::clone(&actions));
+            let (tx, rx) = mpsc::unbounded_channel();
+            let inner = CloseTransport {
+                rx: tokio::sync::Mutex::new(rx),
+                sent: Mutex::new(Vec::new()),
+                closed_at: Mutex::new(None),
+                close_calls: AtomicUsize::new(0),
+            };
+            let transport = Arc::new(DelayedFlushTransport {
+                inner,
+                flush_delay: Duration::from_millis(80),
+                flush_calls: AtomicUsize::new(0),
+                flush_entered_at: Mutex::new(Vec::new()),
+                actions: Arc::clone(&actions),
+                release_all_seen_at_flush_start: Mutex::new(Vec::new()),
+            });
+
+            let session_transport: Arc<dyn SkydiveRtcTransport> = transport.clone();
+            let session_handle = tokio::spawn(run_decoupled_session(
+                session_transport,
+                dispatcher,
+                Arc::new(UnusedSource),
+                Arc::new(NoopStop),
+                Arc::new(ConfirmHub::new()),
+                None,
+                CancellationToken::new(),
+                headless_config(),
+            ));
+
+            send_session_created(&tx);
+            send_batch(
+                &tx,
+                1,
+                "cmd_hold",
+                json!({"type": "hold", "key": "Ctrl"}),
+            );
+            let (_, _, hold_item) = wait_for_ack(&transport.inner.sent, "cmd_hold").await;
+            assert_eq!(hold_item.get("status").and_then(Value::as_str), Some("succeeded"));
+
+            let close_started = Instant::now();
+            send_batch(
+                &tx,
+                2,
+                "cmd_close",
+                json!({"type": "task.finish", "task_id": "task-drain"}),
+            );
+            let outcome = tokio::time::timeout(Duration::from_secs(3), session_handle)
+                .await
+                .expect("session finishes after drain")
+                .expect("session task join")
+                .expect("run_decoupled_session Ok");
+            let elapsed = close_started.elapsed();
+            eprintln!(
+                "P2-2 slow-drain positive control (80ms drain): total close = {:.3} ms",
+                elapsed.as_secs_f64() * 1000.0
+            );
+
+            assert_eq!(transport.flush_calls.load(Ordering::SeqCst), 1);
+            assert!(
+                elapsed >= Duration::from_millis(75),
+                "session must genuinely await non-empty drain instead of skipping it (took {:.3} ms)",
+                elapsed.as_secs_f64() * 1000.0
+            );
+            assert!(
+                elapsed < Duration::from_millis(200),
+                "80ms drain close must still beat legacy fixed 250ms sleep (took {:.3} ms)",
+                elapsed.as_secs_f64() * 1000.0
+            );
+            assert_eq!(outcome.close_reason, "client_closed");
+            assert_eq!(outcome.stop_cleanup_error, None);
+
+            let flush_at = transport.flush_entered_at.lock().unwrap()[0];
+            let (_, ack_at, _) = wait_for_ack(&transport.inner.sent, "cmd_close").await;
+            assert!(ack_at < flush_at, "final ACK must be sent before flush wait begins");
+            assert_eq!(
+                transport.release_all_seen_at_flush_start.lock().unwrap()[0],
+                1,
+                "in-place input release must complete before flush wait begins"
+            );
+
+            let closed_at = transport.inner.closed_at.lock().unwrap().expect("closed");
+            assert!(closed_at >= flush_at, "transport closes only after flush completes");
+            assert_released_once_before_close(&actions, closed_at);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn p2_2_peer_datachannel_close_aborts_pending_flush_immediately() {
+            let actions: ActionLog = Arc::new(Mutex::new(Vec::new()));
+            let dispatcher = make_dispatcher(Arc::clone(&actions));
+            let (tx, rx) = mpsc::unbounded_channel();
+            let inner = CloseTransport {
+                rx: tokio::sync::Mutex::new(rx),
+                sent: Mutex::new(Vec::new()),
+                closed_at: Mutex::new(None),
+                close_calls: AtomicUsize::new(0),
+            };
+            let transport = Arc::new(DelayedFlushTransport {
+                inner,
+                flush_delay: Duration::from_secs(5),
+                flush_calls: AtomicUsize::new(0),
+                flush_entered_at: Mutex::new(Vec::new()),
+                actions: Arc::clone(&actions),
+                release_all_seen_at_flush_start: Mutex::new(Vec::new()),
+            });
+
+            let session_transport: Arc<dyn SkydiveRtcTransport> = transport.clone();
+            let session_handle = tokio::spawn(run_decoupled_session(
+                session_transport,
+                dispatcher,
+                Arc::new(UnusedSource),
+                Arc::new(NoopStop),
+                Arc::new(ConfirmHub::new()),
+                None,
+                CancellationToken::new(),
+                headless_config(),
+            ));
+
+            send_session_created(&tx);
+            send_batch(
+                &tx,
+                1,
+                "cmd_hold",
+                json!({"type": "hold", "key": "Ctrl"}),
+            );
+            let (_, _, _) = wait_for_ack(&transport.inner.sent, "cmd_hold").await;
+
+            send_batch(
+                &tx,
+                2,
+                "cmd_close",
+                json!({"type": "task.finish", "task_id": "task-dc-close"}),
+            );
+
+            // Wait until executor has entered the pending flush wait.
+            let flush_wait_deadline = Instant::now() + Duration::from_secs(2);
+            while transport.flush_calls.load(Ordering::SeqCst) == 0 {
+                assert!(Instant::now() < flush_wait_deadline, "flush_before_close never entered");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+
+            let dc_closed_sent_at = Instant::now();
+            tx.send(TransportEvent::DataChannelClosed)
+                .expect("peer DataChannelClosed");
+
+            let outcome = tokio::time::timeout(Duration::from_secs(3), session_handle)
+                .await
+                .expect("session finishes on DataChannelClosed")
+                .expect("session task join")
+                .expect("run_decoupled_session Ok");
+            let abort_elapsed = dc_closed_sent_at.elapsed();
+            eprintln!(
+                "P2-2 peer DataChannelClosed during pending flush: abort-to-clean-return = {:.3} ms",
+                abort_elapsed.as_secs_f64() * 1000.0
+            );
+
+            assert!(
+                abort_elapsed < Duration::from_millis(100),
+                "DataChannelClosed must interrupt pending flush immediately, not ride out max_wait (took {:.3} ms)",
+                abort_elapsed.as_secs_f64() * 1000.0
+            );
+            assert_eq!(outcome.close_reason, "data_channel_closed");
+            assert_eq!(outcome.stop_cleanup_error, None);
+
+            let (_, ack_at, _) = wait_for_ack(&transport.inner.sent, "cmd_close").await;
+            assert!(
+                ack_at <= dc_closed_sent_at,
+                "final command ACK must be delivered before peer closed data channel"
+            );
+            let closed_at = transport.inner.closed_at.lock().unwrap().expect("closed");
+            assert_released_once_before_close(&actions, closed_at);
+        }
     }
 }

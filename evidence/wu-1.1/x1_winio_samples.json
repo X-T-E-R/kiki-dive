@@ -1,0 +1,111 @@
+{
+  "schema": "rustcua-wu11-provider-samples/v1",
+  "work_unit": "WU-1.1",
+  "unique_providers": [
+    "X1",
+    "WinIO"
+  ],
+  "x1_accessibility": {
+    "upstream_repo": "donors/xa11y",
+    "upstream_commit": "1d834b4f421bcc25d6fa1bf39f0c255d3d00612c",
+    "verbatim_import_commit": "2041942",
+    "crate_versions": {
+      "xa11y-core": "0.16.4",
+      "xa11y-windows": "0.16.4",
+      "xa11y-macos": "0.16.4",
+      "xa11y-linux": "0.16.4",
+      "cua-a11y": "0.1.0"
+    },
+    "windows_provider_invariants": {
+      "single_uia_instance": true,
+      "auto_set_focus": false,
+      "connection_timeout_ms": 2000,
+      "default_transaction_timeout_ms": 2000,
+      "fast_transaction_timeout_ms": 800,
+      "uipi_fail_closed_code": "uipi_elevated_window"
+    },
+    "real_host_identity_sample": {
+      "source_report": "evidence/wu-1.1/exp2_report.json",
+      "original_landing": "original",
+      "original_identity": "uia:81516:Some(134422400984514154):42.71178852",
+      "replacement_landing": "replacement",
+      "replacement_identity": "uia:81516:Some(134422400984514154):42.71244388",
+      "approval_continuity_result": "approval_invalidated_on_replacement",
+      "production_host_gate_rejected": true,
+      "production_driver_gate_rejected": true,
+      "rebuilt_text_after_refusal": "INITIAL_VALUE"
+    }
+  },
+  "winio_capture_and_delivery": {
+    "capture_ladder_order": [
+      "print_window_render_full_content",
+      "dwm_1px_inset_and_black_frame_check",
+      "wgc_hardware_or_warp",
+      "dxgi_desktop_duplication",
+      "screen_region_bitblt_with_occlusion_label"
+    ],
+    "real_host_capture_sample": {
+      "source_report": "evidence/wu-1.1/exp1_report.json",
+      "backend": "print_window",
+      "source_kind": "window",
+      "geometry_left": 3933,
+      "geometry_top": -628,
+      "width": 454,
+      "height": 196,
+      "non_black_ratio": 0.9778949024543738,
+      "png_artifact": "evidence/wu-1.1/exp1/winio_form_b_capture.png",
+      "png_bytes": 14779,
+      "mixed_dpi_and_negative_origin_live": true
+    },
+    "directed_delivery_samples": {
+      "background_strict_value_write": {
+        "label": "Win32.EM_REPLACESEL",
+        "mechanism": "semantic_api",
+        "outcome": "delivered_verified",
+        "foreground_changed": false,
+        "pointer_moved": false,
+        "clipboard_sequence_changed": false,
+        "concurrent_foreground_drag_timeline": "evidence/wu-1.1/exp1/foreground_a_timeline.jsonl",
+        "drag_down_tick_ms": 869048812,
+        "form_b_save_tick_ms": 869049546,
+        "drag_up_tick_ms": 869050796,
+        "max_sel_before_bg": 7,
+        "final_drag_sel_width": 21,
+        "all_timeline_fg_and_z_ok": true
+      },
+      "background_strict_button_click": {
+        "label": "Win32.WM_COMMAND_BN_CLICKED",
+        "mechanism": "semantic_api",
+        "outcome": "delivered_unverified",
+        "foreground_changed": false,
+        "pointer_moved": false,
+        "clipboard_sequence_changed": false,
+        "independent_readback_file": "evidence/wu-1.1/exp1/form_b_save.json"
+      },
+      "background_strict_treeless_canvas": {
+        "error_code": "policy_denied",
+        "withheld_mechanism": "SharedForeground.Click",
+        "withheld_effects": [
+          "focus_steal",
+          "pointer_move"
+        ],
+        "receiver_events": 0
+      },
+      "foreground_treeless_canvas": {
+        "label": "SharedForeground.Click",
+        "mechanism": "physical_synthetic",
+        "down_to_expected_px": 0.0,
+        "up_to_expected_px": 0.0,
+        "paired_click": true
+      },
+      "drag_cancel_in_place": {
+        "origin_screen": [230, 331],
+        "last_move_screen": [458, 331],
+        "up_screen": [458, 331],
+        "up_to_last_move_px": 0.0,
+        "up_to_origin_px": 228.0,
+        "left_button_down_after": false
+      }
+    }
+  }
+}

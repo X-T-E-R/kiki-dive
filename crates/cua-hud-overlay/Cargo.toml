@@ -3,7 +3,7 @@ name = "cua-hud-overlay"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Pure Rust adaptive native runtime feedback HUD (tiny-skia + cosmic-text, zero WebView)"
+description = "Pure Rust adaptive native runtime feedback HUD (tiny-skia + cosmic-text, zero WebView, never depended on by Form A)"
 license = "MIT OR Apache-2.0"
 
 [lints]

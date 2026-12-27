@@ -1,6 +1,7 @@
 //! Model catalog, capability tiers, tariffs, and session spend meter.
 //!
-//! Adapted from upstream DeskDive catalog definitions for `cua-brain`.
+//! Ported from `donors/DeskDive/src/models/catalog.rs:1-1362` and
+//! `donors/DeskDive/src/models/brain/mod.rs:115-141`, adapted for `cua-brain`.
 
 use std::{
     fmt,
@@ -28,7 +29,7 @@ use crate::{
     },
 };
 
-/// Default CPR Skydive gateway endpoint placeholder (must be configured to a live relay).
+/// Default CPR Skydive gateway endpoint from `SKYDIVE_ALIGNMENT_SPEC.md`.
 pub const DEFAULT_CPR_SKYDIVE_ENDPOINT: &str = "https://relay.example.invalid";
 /// Credential reference name for the CPR Skydive client key.
 pub const CPR_SKYDIVE_KEY_ENV: &str = "CPR_SKYDIVE_CLIENT_KEY";

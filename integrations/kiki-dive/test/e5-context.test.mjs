@@ -128,7 +128,7 @@ test('E5 cold toolContext stays silent on focus switches and surfaces takeover w
   }
 });
 
-test('E5 active toolContext exposes selected target and shared remote provider targets', async () => {
+test('E5 active toolContext exposes selected target and shared remote provider targets once catalog is ready', async () => {
   const workDir = await makeIsolatedTmpDir('e5-active');
   const busDir = path.join(workDir, 'providers');
   await mkdir(busDir, { recursive: true });
@@ -136,6 +136,8 @@ test('E5 active toolContext exposes selected target and shared remote provider t
   try {
     const { service, slots } = await makeService({ workDir });
 
+    // Warm catalog deterministically before asserting active 1-section projection
+    await service.executeTool('dive_targets', { action: 'refresh' }, {});
     const res = await slots['E5:prompt-context']({ toolContext: 'active' }, {});
     assert.equal(res.sections.length, 1);
     assert.equal(res.sections[0].id, 'dive-targets-context');
@@ -146,6 +148,41 @@ test('E5 active toolContext exposes selected target and shared remote provider t
     await service.dispose();
   } finally {
     await providerServer.close();
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('E5 active toolContext stays silent without literal null when bounded 200ms peek times out before catalog is ready', async () => {
+  const workDir = await makeIsolatedTmpDir('e5-active-slow');
+  const busDir = path.join(workDir, 'providers');
+  await mkdir(busDir, { recursive: true });
+  const slowServer = await createCuaProviderServer({
+    providerId: 'kiki-uu-remote',
+    displayName: 'Slow E5 Remote Provider',
+    busDir,
+    handlers: {
+      async listTargets() {
+        await new Promise((r) => setTimeout(r, 380));
+        return [{
+          id: 'uu:desk-slow',
+          providerId: 'kiki-uu-remote',
+          kind: 'remote-desktop',
+          label: 'Slow Remote Surface',
+          platform: 'desktop',
+          online: true,
+          dimensions: { width: 1920, height: 1080, scaleFactor: 1 },
+          capabilities: ['screenshot'],
+        }];
+      },
+    },
+  });
+  try {
+    const { service, slots } = await makeService({ workDir });
+    const unverifiedRes = await slots['E5:prompt-context']({ toolContext: 'active' }, {});
+    assert.deepEqual(unverifiedRes, { sections: [] }, 'Bounded 200ms timeout before first catalog snapshot must stay silent rather than emitting literal Selected target: null.');
+    await service.dispose();
+  } finally {
+    await slowServer.close();
     await rm(workDir, { recursive: true, force: true });
   }
 });

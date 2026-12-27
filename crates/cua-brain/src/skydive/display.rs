@@ -2,8 +2,8 @@
 //! (`MultiDisplayComposer`), and standard `list_displays` / `switch_display`
 //! Skydive tools.
 //!
-//! Ported from upstream `lucky-skydive` `Sources/DesktopCapture/{DisplaySelection.swift,MultiDisplayComposer.swift}`
-//! and aligned with the settings IA design:
+//! Ported from `donors/lucky-skydive/Sources/DesktopCapture/{DisplaySelection.swift,MultiDisplayComposer.swift}`
+//! and aligned with `SETTINGS_IA_REDESIGN_63A.md` §4.5:
 //! - Three strategies: `main_with_strip` (default), `primary_only`, `follow_pointer`.
 //! - Strict `allowed_monitor_ids` allowlist applies equally to the main viewport
 //!   and the bottom thumbnail strip.
@@ -12,11 +12,18 @@
 //! - Clicking inside the bottom thumbnail strip switches the local active display
 //!   without ever forwarding the click to desktop applications.
 
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use cua_contract::{ContentRect, MonitorInfo, Rect};
-use image::{Rgba, RgbaImage, imageops::FilterType};
+use fast_image_resize::{
+    FilterType as FirFilterType, PixelType as FirPixelType, ResizeAlg as FirResizeAlg,
+    ResizeOptions as FirResizeOptions, Resizer as FirResizer,
+    images::{Image as FirImage, ImageRef as FirImageRef},
+};
+use image::{Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -27,7 +34,7 @@ use super::surface::{
 };
 use super::tools::{SkydiveToolCallRequest, SkydiveToolExecOutcome, SkydiveToolExecutor};
 
-/// Multi-display streaming strategy.
+/// Multi-display streaming strategy (`SETTINGS_IA_REDESIGN_63A.md` §4.5).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DisplayStrategy {
@@ -548,17 +555,16 @@ impl MultiDisplayComposer {
         if layout.slots.is_empty() {
             return None;
         }
-        let fitted_primary = if primary_image.dimensions() == target_primary {
-            primary_image.clone()
+        let fitted_primary: Cow<'_, RgbaImage> = if primary_image.dimensions() == target_primary {
+            Cow::Borrowed(primary_image)
         } else {
-            image::imageops::resize(
+            Cow::Owned(resize_rgba_bilinear(
                 primary_image,
                 target_primary.0,
                 target_primary.1,
-                FilterType::Triangle,
-            )
+            ))
         };
-        Self::render_with_layout(&fitted_primary, &layout, thumbnails_by_id)
+        Self::render_with_layout(fitted_primary.as_ref(), &layout, thumbnails_by_id)
     }
 
     /// Produces a real composited RGBA image (`primary` on top + dark strip with
@@ -626,11 +632,12 @@ impl MultiDisplayComposer {
                         .map(|(_, v)| v)
                 })
             {
-                let scaled = if src_thumb.dimensions() == (r.width, r.height) {
-                    src_thumb.clone()
-                } else {
-                    image::imageops::resize(src_thumb, r.width, r.height, FilterType::Triangle)
-                };
+                let scaled: Cow<'_, RgbaImage> =
+                    if src_thumb.dimensions() == (r.width, r.height) {
+                        Cow::Borrowed(src_thumb)
+                    } else {
+                        Cow::Owned(resize_rgba_bilinear(src_thumb, r.width, r.height))
+                    };
                 for dy in 0..r.height {
                     for dx in 0..r.width {
                         let px = r.x + dx;
@@ -825,12 +832,7 @@ fn render_tile_content(
         let scaled_owned = if oriented.dimensions() == (c.width, c.height) {
             None
         } else {
-            Some(image::imageops::resize(
-                oriented,
-                c.width,
-                c.height,
-                FilterType::Triangle,
-            ))
+            Some(resize_rgba_bilinear(oriented, c.width, c.height))
         };
         let scaled: &RgbaImage = scaled_owned.as_ref().unwrap_or(oriented);
         let (cw, ch) = canvas.dimensions();
@@ -874,6 +876,79 @@ fn render_tile_content(
     fill_rect(canvas, c, fill);
     let badge = tile.status.badge_text().unwrap_or("NO SIGNAL");
     draw_center_badge(canvas, c, badge, Rgba([226, 232, 240, 255]));
+}
+
+thread_local! {
+    static THREAD_RESIZER: RefCell<FirResizer> = RefCell::new(FirResizer::new());
+}
+
+/// Matches `src/frame.rs` opaque scan so alpha premultiplication is skipped on
+/// fully opaque desktop frames while transparent pixels still resample cleanly.
+#[inline]
+fn is_fully_opaque_rgba(source: &RgbaImage) -> bool {
+    const ALPHA_MASK_U64: u64 = 0xff00_0000_ff00_0000;
+    let raw = source.as_raw();
+    let mut blocks = raw.chunks_exact(64);
+    for block in &mut blocks {
+        let w0 = u64::from_le_bytes(block[0..8].try_into().unwrap_or([0u8; 8]));
+        let w1 = u64::from_le_bytes(block[8..16].try_into().unwrap_or([0u8; 8]));
+        let w2 = u64::from_le_bytes(block[16..24].try_into().unwrap_or([0u8; 8]));
+        let w3 = u64::from_le_bytes(block[24..32].try_into().unwrap_or([0u8; 8]));
+        let w4 = u64::from_le_bytes(block[32..40].try_into().unwrap_or([0u8; 8]));
+        let w5 = u64::from_le_bytes(block[40..48].try_into().unwrap_or([0u8; 8]));
+        let w6 = u64::from_le_bytes(block[48..56].try_into().unwrap_or([0u8; 8]));
+        let w7 = u64::from_le_bytes(block[56..64].try_into().unwrap_or([0u8; 8]));
+        if ((w0 & w1 & w2 & w3 & w4 & w5 & w6 & w7) & ALPHA_MASK_U64) != ALPHA_MASK_U64 {
+            return false;
+        }
+    }
+    blocks.remainder().chunks_exact(4).all(|px| px[3] == 255)
+}
+
+/// SIMD `fast_image_resize` bilinear replacement for legacy
+/// `image::imageops::resize(..., FilterType::Triangle)`. Reuses a thread-local
+/// `Resizer` and skips alpha premultiplication only when the source is opaque.
+fn resize_rgba_bilinear(source: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImage {
+    if dst_w == 0 || dst_h == 0 {
+        return RgbaImage::new(dst_w, dst_h);
+    }
+    let (src_w, src_h) = source.dimensions();
+    if src_w == 0 || src_h == 0 {
+        return RgbaImage::new(dst_w, dst_h);
+    }
+    let fallback = |src: &RgbaImage| {
+        image::imageops::resize(
+            src,
+            dst_w,
+            dst_h,
+            image::imageops::FilterType::Triangle,
+        )
+    };
+    let Some(total_bytes) = (dst_w as usize)
+        .checked_mul(dst_h as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return fallback(source);
+    };
+    let mut dst_buf = vec![0u8; total_bytes];
+    let Ok(mut dst) = FirImage::from_slice_u8(dst_w, dst_h, &mut dst_buf, FirPixelType::U8x4) else {
+        return fallback(source);
+    };
+    let Ok(src_ref) = FirImageRef::new(src_w, src_h, source.as_raw(), FirPixelType::U8x4) else {
+        return fallback(source);
+    };
+    let opaque = is_fully_opaque_rgba(source);
+    let options = FirResizeOptions::new()
+        .resize_alg(FirResizeAlg::Convolution(FirFilterType::Bilinear))
+        .use_alpha(!opaque);
+    let resized = THREAD_RESIZER.with(|cell| {
+        let mut resizer = cell.borrow_mut();
+        resizer.resize(&src_ref, &mut dst, &options)
+    });
+    if resized.is_err() {
+        return fallback(source);
+    }
+    RgbaImage::from_raw(dst_w, dst_h, dst_buf).unwrap_or_else(|| fallback(source))
 }
 
 fn fill_rect(canvas: &mut RgbaImage, r: ContentRect, color: Rgba<u8>) {
@@ -1391,6 +1466,380 @@ mod tests {
         assert_eq!(
             *rendered_zh.get_pixel(content.x + content.width - 1, content.y + content.height - 1),
             content_color
+        );
+    }
+
+    fn quadrant_rgba(w: u32, h: u32, colors: [[u8; 4]; 4]) -> RgbaImage {
+        RgbaImage::from_fn(w, h, |x, y| {
+            let idx = (usize::from(y >= h / 2) * 2) + usize::from(x >= w / 2);
+            Rgba(colors[idx])
+        })
+    }
+
+    fn assert_rgb_close(actual: Rgba<u8>, expected: [u8; 4], tol: i32) {
+        for ch in 0..3 {
+            let a = i32::from(actual.0[ch]);
+            let e = i32::from(expected[ch]);
+            assert!(
+                (a - e).abs() <= tol,
+                "channel {ch} mismatch: got {:?}, expected {:?} (tol {tol})",
+                actual,
+                Rgba(expected)
+            );
+        }
+        assert_eq!(actual.0[3], 255, "expected opaque alpha in composite");
+    }
+
+    #[test]
+    fn p1_5a_fir_resize_bilinear_geometry_alpha_and_perf() {
+        let src = quadrant_rgba(
+            3840,
+            2160,
+            [
+                [220, 30, 30, 255],
+                [30, 200, 40, 255],
+                [30, 60, 220, 255],
+                [230, 230, 230, 255],
+            ],
+        );
+
+        // Warm thread-local resizer once, then compare same-input FIR vs legacy Triangle.
+        let warm = resize_rgba_bilinear(&src, 1600, 900);
+        assert_eq!(warm.dimensions(), (1600, 900));
+        std::hint::black_box(&warm);
+
+        let mut fir_times = Vec::new();
+        let mut tri_times = Vec::new();
+        for _ in 0..8 {
+            let t0 = std::time::Instant::now();
+            let fir_out = resize_rgba_bilinear(std::hint::black_box(&src), 1600, 900);
+            fir_times.push(t0.elapsed());
+            std::hint::black_box(&fir_out);
+
+            let t1 = std::time::Instant::now();
+            let tri_out = image::imageops::resize(
+                std::hint::black_box(&src),
+                1600,
+                900,
+                image::imageops::FilterType::Triangle,
+            );
+            tri_times.push(t1.elapsed());
+            std::hint::black_box(&tri_out);
+        }
+        fir_times.sort();
+        tri_times.sort();
+        let fir_p50 = fir_times[4];
+        let tri_p50 = tri_times[4];
+        eprintln!(
+            "P1-5a 4K(3840x2160)->1600x900 p50: FIR Bilinear = {:.3} ms, imageops Triangle = {:.3} ms",
+            fir_p50.as_secs_f64() * 1000.0,
+            tri_p50.as_secs_f64() * 1000.0
+        );
+
+        let fir_out = resize_rgba_bilinear(&src, 1600, 900);
+        let tri_out = image::imageops::resize(
+            &src,
+            1600,
+            900,
+            image::imageops::FilterType::Triangle,
+        );
+        assert_eq!(fir_out.dimensions(), (1600, 900));
+        assert!(!fir_out.as_raw().is_empty());
+
+        // Quadrant centers preserve orientation and source colors.
+        assert_rgb_close(*fir_out.get_pixel(400, 225), [220, 30, 30, 255], 2);
+        assert_rgb_close(*fir_out.get_pixel(1200, 225), [30, 200, 40, 255], 2);
+        assert_rgb_close(*fir_out.get_pixel(400, 675), [30, 60, 220, 255], 2);
+        assert_rgb_close(*fir_out.get_pixel(1200, 675), [230, 230, 230, 255], 2);
+
+        let mut abs_sum = 0u64;
+        for (a, b) in fir_out.as_raw().chunks_exact(4).zip(tri_out.as_raw().chunks_exact(4)) {
+            for ch in 0..3 {
+                abs_sum += u64::from(a[ch].abs_diff(b[ch]));
+            }
+        }
+        let mae = abs_sum as f64 / (1600.0 * 900.0 * 3.0);
+        assert!(
+            mae < 5.0,
+            "FIR bilinear should stay visually/structurally close to Triangle, MAE={mae}"
+        );
+
+        // Opaque fast-path detection across both 64B blocks and non-multiple tails.
+        let mut small = RgbaImage::from_pixel(13, 7, Rgba([10, 20, 30, 255]));
+        assert!(is_fully_opaque_rgba(&small));
+        small.put_pixel(12, 6, Rgba([10, 20, 30, 254]));
+        assert!(!is_fully_opaque_rgba(&small));
+
+        // Transparent RGBA: alpha channel is preserved and premultiplied so RGB
+        // from fully transparent pixels does not bleed into opaque regions.
+        let alpha_src = RgbaImage::from_fn(80, 40, |x, _y| {
+            if x < 40 {
+                Rgba([250, 10, 10, 0])
+            } else {
+                Rgba([10, 20, 250, 255])
+            }
+        });
+        assert!(!is_fully_opaque_rgba(&alpha_src));
+        let scaled_alpha = resize_rgba_bilinear(&alpha_src, 37, 23);
+        assert_eq!(scaled_alpha.dimensions(), (37, 23));
+        let transparent_px = scaled_alpha.get_pixel(3, 11);
+        assert!(transparent_px.0[3] < 20, "expected near-zero alpha, got {transparent_px:?}");
+        let opaque_px = scaled_alpha.get_pixel(33, 11);
+        assert!(opaque_px.0[3] > 235, "expected near-opaque alpha, got {opaque_px:?}");
+        assert!(
+            opaque_px.0[2] > 230,
+            "opaque blue must not be contaminated by transparent red: {opaque_px:?}"
+        );
+
+        let zero_w = resize_rgba_bilinear(&src, 0, 12);
+        assert_eq!(zero_w.dimensions(), (0, 12));
+    }
+
+    #[test]
+    fn p1_5a_compose_rgba_within_and_render_with_layout_fir_geometry() {
+        let monitors = sample_monitors();
+        let max_composite = (1600, 1000);
+        let max_patch_budget = Some(5000);
+        let (target_primary, expected_layout) = MultiDisplayComposer::compute_layout_within(
+            max_composite,
+            (3840, 2160),
+            &monitors,
+            &monitors[0].id,
+            Some(&monitors[1].id),
+            max_patch_budget,
+        );
+        assert_ne!((3840, 2160), target_primary, "test must exercise primary resize branch");
+        assert_eq!(expected_layout.slots.len(), 3);
+
+        let primary_4k = quadrant_rgba(
+            3840,
+            2160,
+            [
+                [220, 30, 30, 255],
+                [30, 200, 40, 255],
+                [30, 60, 220, 255],
+                [230, 230, 230, 255],
+            ],
+        );
+        let thumb_colors = [
+            [200, 100, 50, 255],
+            [50, 160, 120, 255],
+            [120, 90, 200, 255],
+        ];
+        let mut thumbs_by_id = HashMap::new();
+        for (idx, disp) in monitors.iter().enumerate() {
+            // Non-slot size exercises thumbnail FIR resize branch.
+            thumbs_by_id.insert(
+                disp.id.clone(),
+                RgbaImage::from_pixel(640, 480, Rgba(thumb_colors[idx])),
+            );
+        }
+
+        let (canvas, layout) = MultiDisplayComposer::compose_rgba_within(
+            &primary_4k,
+            &monitors[0],
+            &monitors,
+            &thumbs_by_id,
+            Some(&monitors[1].id),
+            max_composite,
+            max_patch_budget,
+        )
+        .expect("composite produced");
+
+        assert_eq!(canvas.dimensions(), layout.composite_size);
+        assert!(layout.composite_size.0 <= max_composite.0);
+        assert!(layout.composite_size.1 <= max_composite.1);
+        assert_eq!(layout.primary_viewport_size, target_primary);
+        assert_eq!(layout.slots.len(), 3);
+        assert!(layout.slots[1].has_mouse_pointer);
+
+        // Primary viewport preserves quadrant geometry after 4K downscale.
+        let pw = layout.primary_viewport_size.0;
+        let ph = layout.primary_viewport_size.1;
+        assert_rgb_close(*canvas.get_pixel(pw / 4, ph / 4), [220, 30, 30, 255], 2);
+        assert_rgb_close(*canvas.get_pixel(pw * 3 / 4, ph / 4), [30, 200, 40, 255], 2);
+        assert_rgb_close(*canvas.get_pixel(pw / 4, ph * 3 / 4), [30, 60, 220, 255], 2);
+        assert_rgb_close(*canvas.get_pixel(pw * 3 / 4, ph * 3 / 4), [230, 230, 230, 255], 2);
+
+        // Separator line remains at y == primary_height when strip is present.
+        if ph < canvas.height() {
+            assert_eq!(
+                *canvas.get_pixel(pw / 2, ph),
+                Rgba([58, 66, 82, 255]),
+                "separator line position must match layout geometry"
+            );
+        }
+
+        // Thumbnail interiors contain resized per-monitor colors, not placeholders.
+        for (idx, slot) in layout.slots.iter().enumerate() {
+            let r = slot.thumbnail_rect;
+            assert!(r.width >= 4 && r.height >= 4);
+            let center = canvas.get_pixel(r.x + r.width / 2, r.y + r.height / 2);
+            assert_rgb_close(*center, thumb_colors[idx], 2);
+            assert_ne!(
+                layout.slots[idx].thumbnail_rect.width, 0,
+                "slot rect non-empty"
+            );
+        }
+
+        // Same-size primary hits Cow::Borrowed (zero clone) and matches direct render.
+        let primary_exact = RgbaImage::from_pixel(pw, ph, Rgba([77, 88, 99, 255]));
+        let (canvas_borrowed, layout_borrowed) = MultiDisplayComposer::compose_rgba_within(
+            &primary_exact,
+            &monitors[0],
+            &monitors,
+            &thumbs_by_id,
+            Some(&monitors[1].id),
+            max_composite,
+            max_patch_budget,
+        )
+        .expect("composite borrowed");
+        assert_eq!(layout_borrowed.primary_viewport_size, target_primary);
+        assert_eq!(pw, target_primary.0);
+        assert_eq!(ph, target_primary.1);
+        assert_rgb_close(*canvas_borrowed.get_pixel(pw / 2, ph / 2), [77, 88, 99, 255], 0);
+
+        let direct = MultiDisplayComposer::render_with_layout(
+            &primary_exact,
+            &layout,
+            &thumbs_by_id,
+        )
+        .expect("direct render");
+        assert_eq!(canvas_borrowed, direct.0);
+    }
+
+    #[test]
+    fn p1_5a_render_tile_content_fir_scaling_rotation_and_stale_geometry() {
+        use super::super::surface::{
+            ControlDomain, HitRole, SceneCompileOptions, SourceGeometry, SurfaceId, SurfaceKind,
+            SurfaceLayoutKind, TileBinding, TileId, TileLayoutInput, TileStatus, ViewTransform,
+            compile_scene_map_checked,
+        };
+
+        let make_input = || TileLayoutInput {
+            tile: TileId::new("A"),
+            label: "A".to_owned(),
+            kind: SurfaceKind::LocalDesktop,
+            binding: TileBinding {
+                surface: SurfaceId::new("display:primary"),
+                domain: ControlDomain::new("local:desktop"),
+                incarnation: 1,
+                geometry_rev: 1,
+            },
+            role: HitRole::Direct,
+            status: TileStatus::Live,
+            transform: ViewTransform::new(SourceGeometry::full_screen(1000, 700)),
+            z: 0,
+            custom_rect: None,
+            header_px: Some(20),
+        };
+
+        let mut opts = SceneCompileOptions::new((480, 360));
+        opts.layout = SurfaceLayoutKind::Single;
+        opts.border_px = 2;
+        let scene = compile_scene_map_checked(&[make_input()], &opts).expect("scene");
+        let tile = scene.tiles[0].clone();
+        let c = tile.content;
+        assert!(c.width >= 40 && c.height >= 40);
+        assert_ne!((c.width, c.height), (1000, 700));
+
+        let src = quadrant_rgba(
+            1000,
+            700,
+            [
+                [210, 20, 20, 255],
+                [20, 200, 30, 255],
+                [20, 40, 210, 255],
+                [235, 235, 235, 255],
+            ],
+        );
+
+        let mut canvas = RgbaImage::from_pixel(scene.canvas.0, scene.canvas.1, Rgba([1, 2, 3, 255]));
+        render_tile_content(
+            &mut canvas,
+            &tile,
+            Some(&MosaicTileRenderInput {
+                image: Some(&src),
+                status_note: None,
+            }),
+        );
+        assert_eq!(canvas.dimensions(), (scene.canvas.0, scene.canvas.1));
+        assert_rgb_close(*canvas.get_pixel(c.x + c.width / 4, c.y + c.height / 4), [210, 20, 20, 255], 2);
+        assert_rgb_close(*canvas.get_pixel(c.x + c.width * 3 / 4, c.y + c.height / 4), [20, 200, 30, 255], 2);
+        assert_rgb_close(*canvas.get_pixel(c.x + c.width / 4, c.y + c.height * 3 / 4), [20, 40, 210, 255], 2);
+        assert_rgb_close(
+            *canvas.get_pixel(c.x + c.width * 3 / 4, c.y + c.height * 3 / 4),
+            [235, 235, 235, 255],
+            2,
+        );
+
+        // Rotation path: compare against rotated reference geometry before resize.
+        let mut rot_tile = tile.clone();
+        rot_tile.transform.source.rotation = SurfaceRotation::Deg90;
+        let rotated_ref = image::imageops::rotate90(&src);
+        let mut rot_canvas =
+            RgbaImage::from_pixel(scene.canvas.0, scene.canvas.1, Rgba([1, 2, 3, 255]));
+        render_tile_content(
+            &mut rot_canvas,
+            &rot_tile,
+            Some(&MosaicTileRenderInput {
+                image: Some(&src),
+                status_note: None,
+            }),
+        );
+        let rw = rotated_ref.width();
+        let rh = rotated_ref.height();
+        assert_rgb_close(
+            *rot_canvas.get_pixel(c.x + c.width / 4, c.y + c.height / 4),
+            rotated_ref.get_pixel(rw / 4, rh / 4).0,
+            2,
+        );
+        assert_rgb_close(
+            *rot_canvas.get_pixel(c.x + c.width * 3 / 4, c.y + c.height / 4),
+            rotated_ref.get_pixel(rw * 3 / 4, rh / 4).0,
+            2,
+        );
+        assert_rgb_close(
+            *rot_canvas.get_pixel(c.x + c.width / 4, c.y + c.height * 3 / 4),
+            rotated_ref.get_pixel(rw / 4, rh * 3 / 4).0,
+            2,
+        );
+
+        // Same-size borrow path (no resize allocation) and stale dimming path.
+        let exact_src = RgbaImage::from_pixel(c.width, c.height, Rgba([11, 123, 231, 255]));
+        let mut exact_canvas =
+            RgbaImage::from_pixel(scene.canvas.0, scene.canvas.1, Rgba([1, 2, 3, 255]));
+        render_tile_content(
+            &mut exact_canvas,
+            &tile,
+            Some(&MosaicTileRenderInput {
+                image: Some(&exact_src),
+                status_note: None,
+            }),
+        );
+        assert_rgb_close(
+            *exact_canvas.get_pixel(c.x + c.width / 4, c.y + c.height / 4),
+            [11, 123, 231, 255],
+            0,
+        );
+
+        let mut stale_tile = tile.clone();
+        stale_tile.status = TileStatus::Stale;
+        let mut stale_canvas =
+            RgbaImage::from_pixel(scene.canvas.0, scene.canvas.1, Rgba([1, 2, 3, 255]));
+        render_tile_content(
+            &mut stale_canvas,
+            &stale_tile,
+            Some(&MosaicTileRenderInput {
+                image: Some(&exact_src),
+                status_note: None,
+            }),
+        );
+        let live_px = exact_canvas.get_pixel(c.x + 3, c.y + 3);
+        let stale_px = stale_canvas.get_pixel(c.x + 3, c.y + 3);
+        assert!(
+            stale_px.0[2] < live_px.0[2],
+            "stale content must be dimmed: live={live_px:?}, stale={stale_px:?}"
         );
     }
 }

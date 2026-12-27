@@ -1,0 +1,238 @@
+{
+  "case_id": "wu11-exp2-saved-ref-replacement-approval-invalidated",
+  "host_os": "windows",
+  "started_utc": "2026-12-20T11:34:58Z",
+  "status": "pass",
+  "inputs": {
+    "approval_token": "consent-exp2-v1",
+    "experiment": "saved-ref replacement landing and approval continuity invalidation",
+    "rebuild_message": "WM_APP + 10 destroys and recreates the EDIT control"
+  },
+  "independent_readback": {
+    "approval_continuity_on_replacement": {
+      "error": {
+        "message": "approval invalidated on replacement: the retained element was destroyed and the ref re-landed on a capture-proof replacement; an approval saved for the original element does not carry over",
+        "variant": "approval_invalidated_on_replacement"
+      },
+      "landing": "replacement",
+      "ok": false
+    },
+    "first_resolution": {
+      "element": {
+        "automation_id": null,
+        "bounds": null,
+        "class_name": null,
+        "handle": 13,
+        "name": "Payload:",
+        "pid": 81516,
+        "role": "TextField",
+        "value": null
+      },
+      "identity": "uia:81516:Some(134422400984514154):42.71178852",
+      "landing": "original"
+    },
+    "foreground_after": "0x30d70",
+    "foreground_before": "0x30d70",
+    "form_b_ready": {
+      "button_hwnd": 4857876,
+      "edit_hwnd": 71178852,
+      "hwnd": 25104950,
+      "pid": 81516
+    },
+    "production_driver_gate_rejected": true,
+    "production_host_gate_rejected": true,
+    "rebuild": {
+      "new_edit_hwnd": 71244388,
+      "old_edit_hwnd": 71178852,
+      "rebuild_count": 1
+    },
+    "rebuilt_text_after_refusal": "INITIAL_VALUE",
+    "saved_ref": {
+      "approval_token": "consent-exp2-v1",
+      "automation_id": "1001",
+      "capture_proof_unique": true,
+      "class_name": "Edit",
+      "element_handle": 13,
+      "match_count": 1,
+      "name": "Payload:",
+      "non_role_field_count": 3,
+      "pid": 81516,
+      "retained_identity": "uia:81516:Some(134422400984514154):42.71178852",
+      "role": "TextField",
+      "window_hwnd": "0x17f1236"
+    },
+    "second_element_native_hwnd": "0x43f1a64",
+    "second_element_native_hwnd_error": null,
+    "second_resolution": {
+      "element": {
+        "automation_id": "1001",
+        "bounds": {
+          "height": 28,
+          "width": 390,
+          "x": 309,
+          "y": 282
+        },
+        "class_name": "Edit",
+        "handle": 34,
+        "name": "Payload:",
+        "pid": 81516,
+        "role": "TextField",
+        "value": "INITIAL_VALUE"
+      },
+      "identity": "uia:81516:Some(134422400984514154):42.71244388",
+      "landing": "replacement"
+    }
+  },
+  "assertions": [
+    {
+      "name": "saved_ref_capture_proof_unique",
+      "passed": true,
+      "expected": {
+        "capture_proof_unique": true,
+        "match_count": 1
+      },
+      "observed": {
+        "capture_proof_unique": true,
+        "match_count": 1
+      }
+    },
+    {
+      "name": "saved_ref_has_retained_identity",
+      "passed": true,
+      "expected": true,
+      "observed": true
+    },
+    {
+      "name": "saved_ref_records_stable_fields",
+      "passed": true,
+      "expected": "non_role_field_count >= 1",
+      "observed": {
+        "automation_id": "1001",
+        "class_name": "Edit",
+        "name": "Payload:",
+        "non_role_field_count": 3
+      }
+    },
+    {
+      "name": "first_resolution_lands_on_original",
+      "passed": true,
+      "expected": "original with retained identity",
+      "observed": {
+        "element": {
+          "automation_id": null,
+          "bounds": null,
+          "class_name": null,
+          "handle": 13,
+          "name": "Payload:",
+          "pid": 81516,
+          "role": "TextField",
+          "value": null
+        },
+        "identity": "uia:81516:Some(134422400984514154):42.71178852",
+        "landing": "original"
+      }
+    },
+    {
+      "name": "first_resolution_approval_continuity_allowed",
+      "passed": true,
+      "expected": true,
+      "observed": true
+    },
+    {
+      "name": "rebuild_message_delivered",
+      "passed": true,
+      "expected": "ok",
+      "observed": {
+        "error": null,
+        "result": 0
+      }
+    },
+    {
+      "name": "rebuild_replaced_edit_window",
+      "passed": true,
+      "expected": {
+        "new_edit_hwnd": "different non-zero handle",
+        "old_edit_hwnd": "0x43e1a64",
+        "rebuild_count": 1
+      },
+      "observed": {
+        "new_edit_hwnd": 71244388,
+        "old_edit_hwnd": 71178852,
+        "rebuild_count": 1
+      }
+    },
+    {
+      "name": "second_resolution_lands_on_replacement_with_new_identity",
+      "passed": true,
+      "expected": "replacement with a new identity",
+      "observed": {
+        "element": {
+          "automation_id": "1001",
+          "bounds": {
+            "height": 28,
+            "width": 390,
+            "x": 309,
+            "y": 282
+          },
+          "class_name": "Edit",
+          "handle": 34,
+          "name": "Payload:",
+          "pid": 81516,
+          "role": "TextField",
+          "value": "INITIAL_VALUE"
+        },
+        "identity": "uia:81516:Some(134422400984514154):42.71244388",
+        "landing": "replacement"
+      }
+    },
+    {
+      "name": "replacement_element_points_at_rebuilt_edit_window",
+      "passed": true,
+      "expected": "0x43f1a64",
+      "observed": {
+        "error": null,
+        "native_hwnd": "0x43f1a64"
+      }
+    },
+    {
+      "name": "replacement_invalidates_saved_approval",
+      "passed": true,
+      "expected": "ApprovalInvalidatedOnReplacement",
+      "observed": {
+        "error": {
+          "message": "approval invalidated on replacement: the retained element was destroyed and the ref re-landed on a capture-proof replacement; an approval saved for the original element does not carry over",
+          "variant": "approval_invalidated_on_replacement"
+        },
+        "landing": "replacement",
+        "ok": false
+      }
+    },
+    {
+      "name": "production_resolve_for_action_blocks_replacement_approval",
+      "passed": true,
+      "expected": "Err(ApprovalInvalidatedOnReplacement)",
+      "observed": {
+        "error": {
+          "message": "approval invalidated on replacement: the retained element was destroyed and the ref re-landed on a capture-proof replacement; an approval saved for the original element does not carry over",
+          "variant": "approval_invalidated_on_replacement"
+        },
+        "ok": false
+      }
+    },
+    {
+      "name": "production_authorized_target_blocks_replacement_approval",
+      "passed": true,
+      "expected": "Err(PermissionDenied)",
+      "observed": true
+    },
+    {
+      "name": "rebuilt_edit_remained_untouched_after_refusal",
+      "passed": true,
+      "expected": "INITIAL_VALUE",
+      "observed": "INITIAL_VALUE"
+    }
+  ],
+  "artifacts": [
+    "exp2/form_b_rebuild_state.json"
+  ]
+}

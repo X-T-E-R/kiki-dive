@@ -1,4 +1,4 @@
-//! V1 Discriminating Acceptance Experiment for same-frame 4K HD local zoom.
+//! WU-2.1 V1 Discriminating Acceptance Experiment (EXECUTION_PLAN.md:129).
 //!
 //! Exercises a real 4K (3840x2160) treeless canvas with:
 //! 1. Full-resolution parent capture F7 ("SAVE" button at (1920, 1080)) and two
@@ -14,9 +14,10 @@
 //!    coordinate remap, and worker-absent native zoom independence.
 //!
 //! Saves inspectable 4K and HD crop PNGs plus a structured JSON report under
-//! a temporary directory created per test run.
+//! `evidence/wu-2.1/`.
 
 use std::io::Cursor;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -264,10 +265,14 @@ fn sha256_hex(bytes: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn evidence_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../evidence/wu-2.1")
+}
+
 #[tokio::test]
 async fn v1_4k_treeless_canvas_discriminating_experiment() {
-    let evidence_temp = tempfile::tempdir().expect("create temp directory for canvas experiment");
-    let evidence = evidence_temp.path().to_path_buf();
+    let evidence = evidence_dir();
+    std::fs::create_dir_all(&evidence).expect("create evidence/wu-2.1 directory");
 
     // 1. Render real 4K (3840x2160) F7 ("SAVE") and F8 ("DELETE") frames.
     let f7_full = render_4k_canvas(CanvasState::F7Save);
@@ -335,7 +340,7 @@ async fn v1_4k_treeless_canvas_discriminating_experiment() {
         pid: 4242,
         window_id: 9001,
     };
-    let binding = service.binding("canvas-4k-session", 1).expect("binding");
+    let binding = service.binding("wu21-4k-canvas", 1).expect("binding");
     let native_4k = NativeActionDimensions::new(CANVAS_W, CANVAS_H).expect("4k dims");
 
     let f7_id = service
@@ -345,7 +350,7 @@ async fn v1_4k_treeless_canvas_discriminating_experiment() {
             encoded_dimensions: EncodedScreenshotDimensions::new(CANVAS_W, CANVAS_H).unwrap(),
             native_action_dimensions: native_4k,
             screenshot_to_action: ScreenshotToActionTransform::identity(),
-            session_id: Arc::from("canvas-4k-session"),
+            session_id: Arc::from("wu21-4k-canvas"),
             session_generation: 1,
             scene_revision: 7,
             parent_capture_id: None,
@@ -367,7 +372,7 @@ async fn v1_4k_treeless_canvas_discriminating_experiment() {
             encoded_dimensions: EncodedScreenshotDimensions::new(crop_a_rect.2, crop_a_rect.3).unwrap(),
             native_action_dimensions: native_4k,
             screenshot_to_action: transform_a,
-            session_id: Arc::from("canvas-4k-session"),
+            session_id: Arc::from("wu21-4k-canvas"),
             session_generation: 1,
             scene_revision: 7,
         })
@@ -381,7 +386,7 @@ async fn v1_4k_treeless_canvas_discriminating_experiment() {
             encoded_dimensions: EncodedScreenshotDimensions::new(crop_b_rect.2, crop_b_rect.3).unwrap(),
             native_action_dimensions: native_4k,
             screenshot_to_action: transform_b,
-            session_id: Arc::from("canvas-4k-session"),
+            session_id: Arc::from("wu21-4k-canvas"),
             session_generation: 1,
             scene_revision: 7,
         })
@@ -482,7 +487,7 @@ async fn v1_4k_treeless_canvas_discriminating_experiment() {
             encoded_dimensions: EncodedScreenshotDimensions::new(CANVAS_W, CANVAS_H).unwrap(),
             native_action_dimensions: native_4k,
             screenshot_to_action: ScreenshotToActionTransform::identity(),
-            session_id: Arc::from("canvas-4k-session"),
+            session_id: Arc::from("wu21-4k-canvas"),
             session_generation: 1,
             scene_revision: 7,
             parent_capture_id: None,
@@ -496,7 +501,7 @@ async fn v1_4k_treeless_canvas_discriminating_experiment() {
             encoded_dimensions: EncodedScreenshotDimensions::new(crop_a_rect.2, crop_a_rect.3).unwrap(),
             native_action_dimensions: native_4k,
             screenshot_to_action: transform_a,
-            session_id: Arc::from("canvas-4k-session"),
+            session_id: Arc::from("wu21-4k-canvas"),
             session_generation: 1,
             scene_revision: 7,
         })
@@ -510,7 +515,7 @@ async fn v1_4k_treeless_canvas_discriminating_experiment() {
             encoded_dimensions: EncodedScreenshotDimensions::new(CANVAS_W, CANVAS_H).unwrap(),
             native_action_dimensions: native_4k,
             screenshot_to_action: ScreenshotToActionTransform::identity(),
-            session_id: Arc::from("canvas-4k-session"),
+            session_id: Arc::from("wu21-4k-canvas"),
             session_generation: 1,
             scene_revision: 8,
             parent_capture_id: None,
@@ -582,7 +587,7 @@ async fn v1_4k_treeless_canvas_discriminating_experiment() {
             encoded_dimensions: EncodedScreenshotDimensions::new(crop_a_rect.2, crop_a_rect.3).unwrap(),
             native_action_dimensions: native_4k,
             screenshot_to_action: transform_a,
-            session_id: Arc::from("canvas-4k-session"),
+            session_id: Arc::from("wu21-4k-canvas"),
             session_generation: 1,
             scene_revision: 8,
         })
@@ -711,7 +716,7 @@ async fn v1_4k_treeless_canvas_discriminating_experiment() {
 
     // 10. Persist machine-readable V1 experiment evidence report.
     let report = json!({
-        "experiment": "v1_4k_canvas_zoom",
+        "work_unit": "WU-2.1",
         "deliverable": "V1",
         "canvas_dimensions": { "width": CANVAS_W, "height": CANVAS_H },
         "primary_button_bounds": { "x": BTN_X, "y": BTN_Y, "width": BTN_W, "height": BTN_H, "center": [BTN_CENTER_X, BTN_CENTER_Y] },

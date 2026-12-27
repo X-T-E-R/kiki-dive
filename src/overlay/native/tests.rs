@@ -754,6 +754,7 @@ async fn dropped_committed_presentation_stays_claimed_until_dismissal() {
 
 fn show(hud: &mut Hud<TestSurfaces>, state: PillState) {
     hud.request(Command::Present(
+        0,
         scene(state),
         Some(HudContext {
             generation_id: 7,
@@ -808,7 +809,7 @@ async fn pointer_motion_does_not_paint_a_cursor_and_ripple_restores_the_guide() 
             height: 100,
         },
     });
-    hud.request(Command::Present(s, Some(HudContext::default())))
+    hud.request(Command::Present(0, s, Some(HudContext::default())))
         .unwrap();
     let base = hud.windows.canvas.clone().unwrap();
     hud.windows.pointer = Some((-265, 200));
@@ -944,7 +945,7 @@ fn explicit_review_reticle_is_static_even_without_compositing() {
         }),
         ..Default::default()
     };
-    hud.request(Command::Present(review, Some(context)))
+    hud.request(Command::Present(0, review, Some(context)))
         .unwrap();
     let canvas = hud.windows.canvas.as_ref().unwrap();
     assert_eq!(canvas.pixel(190, 231).unwrap().alpha(), 0);
@@ -1061,7 +1062,7 @@ fn audit_restore_retries_a_deferred_draw_failure() {
 async fn audit_plain_present_is_static_and_discards_live_impacts() {
     let mut hud = live_hud();
     hud.windows.pointer = Some((-124, 220));
-    hud.request(Command::Present(scene(PillState::Running), None))
+    hud.request(Command::Present(0, scene(PillState::Running), None))
         .unwrap();
     tokio::time::advance(FRAME).await;
     hud.poll().unwrap();
@@ -1079,6 +1080,7 @@ async fn audit_interrupt_discards_pending_and_rendered_impacts() {
     assert!(hud.animation.active());
     feedback(&hud, 7, 2, HudCueKind::Shortcut("Ctrl+A".into()));
     hud.request(Command::Present(
+        0,
         scene(PillState::Listening),
         Some(HudContext {
             generation_id: 8,
@@ -1165,6 +1167,7 @@ async fn finished_instant_shortcut_survives_only_until_its_original_deadline() {
     show(&mut hud, PillState::Running);
     feedback(&hud, 7, 1, HudCueKind::Shortcut("Ctrl+A".into()));
     hud.request(Command::Finish(
+        0,
         scene(PillState::Ready),
         HudContext {
             generation_id: 8,
@@ -1217,11 +1220,12 @@ fn physical_annotation_targets_stay_fixed_as_labels_scale() {
             ..SCREEN
         });
         hud.request(Command::Present(
+            0,
             scene(PillState::Ready),
             Some(HudContext::default()),
         ))
         .unwrap();
-        hud.request(Command::Present(s.clone(), Some(HudContext::default())))
+        hud.request(Command::Present(0, s.clone(), Some(HudContext::default())))
             .unwrap();
         let canvas = hud.windows.canvas.as_ref().unwrap();
         assert!(canvas.pixel(112, 120).unwrap().alpha() > 0);
@@ -2082,7 +2086,7 @@ fn trusted_drag_tracks_dpi_without_scaling_screen_coordinates() {
             height: 40,
         },
     });
-    hud.request(Command::Present(review, Some(context)))
+    hud.request(Command::Present(0, review, Some(context)))
         .unwrap();
     for scale in [1, 2] {
         if scale == 2 {
@@ -2284,7 +2288,7 @@ async fn listening_replay_preserves_ordinals_across_refresh_then_restores_guide(
             height: 40,
         },
     });
-    let refresh = || Command::Present(scene.clone(), Some(HudContext::default()));
+    let refresh = || Command::Present(0, scene.clone(), Some(HudContext::default()));
     hud.request(refresh()).unwrap();
     let step = HistoryStep {
         version: HistoryVersion::V1,
@@ -2518,6 +2522,11 @@ struct SharedSurfaceState {
     editing: bool,
     targets: Vec<(i32, i32)>,
     seen: Vec<bool>,
+    draw_delay: Duration,
+    capture_excluded: bool,
+    damage_log: Vec<Option<Vec<Rect>>>,
+    last_pill_bounds: Option<Rect>,
+    on_draw_enter: Option<Arc<dyn Fn(FaceKind, Rect) + Send + Sync>>,
 }
 
 #[derive(Clone)]
@@ -2546,6 +2555,7 @@ impl SharedSurface {
     }
 
     fn with_monitor(mut self, bounds: Rect) -> Self {
+        self.state.lock().unwrap().workspace = Some(bounds);
         self.monitors = vec![crate::desktop::MonitorInfo {
             id: "shared".into(),
             bounds,
@@ -2554,6 +2564,32 @@ impl SharedSurface {
             work_area: None,
         }];
         self
+    }
+
+    fn with_draw_delay(self, delay: Duration) -> Self {
+        self.state.lock().unwrap().draw_delay = delay;
+        self
+    }
+
+    fn with_capture_excluded(self, excluded: bool) -> Self {
+        self.state.lock().unwrap().capture_excluded = excluded;
+        self
+    }
+
+    fn set_capture_excluded(&self, excluded: bool) {
+        self.state.lock().unwrap().capture_excluded = excluded;
+    }
+
+    fn visible(&self) -> bool {
+        self.state.lock().unwrap().visible
+    }
+
+    fn uploads(&self) -> usize {
+        self.state.lock().unwrap().uploads
+    }
+
+    fn damage_log(&self) -> Vec<Option<Vec<Rect>>> {
+        self.state.lock().unwrap().damage_log.clone()
     }
 
     fn set_targets(&self, targets: Vec<(i32, i32)>) {
@@ -2578,6 +2614,14 @@ impl SharedSurface {
     fn fail_next_draw(&self) {
         self.state.lock().unwrap().fail_draw = true;
     }
+
+    fn set_on_draw_enter(&self, hook: Option<Arc<dyn Fn(FaceKind, Rect) + Send + Sync>>) {
+        self.state.lock().unwrap().on_draw_enter = hook;
+    }
+
+    fn last_pill_bounds(&self) -> Option<Rect> {
+        self.state.lock().unwrap().last_pill_bounds
+    }
 }
 
 impl Surfaces for SharedSurface {
@@ -2590,6 +2634,16 @@ impl Surfaces for SharedSurface {
     fn supports_transient_canvas(&self) -> bool {
         self.transient
     }
+    fn supports_confirmation(&self) -> bool {
+        true
+    }
+    fn capture_excluded(&self) -> ResultOf<bool> {
+        Ok(self.state.lock().unwrap().capture_excluded)
+    }
+    fn live_capture_exclusion_probe(&self) -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
+        let state = Arc::clone(&self.state);
+        Some(Arc::new(move || state.lock().unwrap().capture_excluded))
+    }
     fn displays(&self) -> ResultOf<Vec<crate::desktop::MonitorInfo>> {
         Ok(self.monitors.clone())
     }
@@ -2597,11 +2651,23 @@ impl Surfaces for SharedSurface {
         Ok(self.state.lock().unwrap().workspace.unwrap_or(SCREEN))
     }
     fn draw_update(&mut self, update: DrawUpdate<'_>) -> ResultOf<()> {
+        let (delay, hook) = {
+            let state = self.state.lock().unwrap();
+            (state.draw_delay, state.on_draw_enter.clone())
+        };
+        if let Some(hook) = hook {
+            hook(update.face, update.pill_bounds);
+        }
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
         let mut state = self.state.lock().unwrap();
         if std::mem::take(&mut state.fail_draw) {
             return Err(OverlayError::Backend("injected draw failure".into()));
         }
         state.uploads += 1;
+        state.last_pill_bounds = Some(update.pill_bounds);
+        state.damage_log.push(update.damage.map(|d| d.to_vec()));
         if let Some(canvas) = update.canvas {
             for index in 0..state.targets.len() {
                 let (x, y) = state.targets[index];
@@ -2621,12 +2687,18 @@ impl Surfaces for SharedSurface {
         canvas: &Pixmap,
         workspace: Rect,
         visible: bool,
+        damage: Option<&[Rect]>,
     ) -> ResultOf<()> {
+        let delay = self.state.lock().unwrap().draw_delay;
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
         let mut state = self.state.lock().unwrap();
         if std::mem::take(&mut state.fail_draw) {
             return Err(OverlayError::Backend("injected draw failure".into()));
         }
         state.uploads += 1;
+        state.damage_log.push(damage.map(|d| d.to_vec()));
         state.workspace = Some(workspace);
         state.canvas = Some(canvas.clone());
         state.visible = visible;
@@ -2985,14 +3057,15 @@ async fn r2_h03_unified_standalone_hud_never_busy_waits_zero_ns_after_shortcut_i
             presentation: HudPresentation::None,
         },
     );
-    assert!(present.as_mut().now_or_never().is_none());
-    let mut handled_present = 0usize;
+    present
+        .as_mut()
+        .now_or_never()
+        .expect("normal present_hud must be non-blocking")
+        .expect("Present acknowledged");
     while let Ok((cmd, ack)) = rx.try_recv() {
         ack(hud.request(cmd));
-        handled_present += 1;
     }
-    assert!(handled_present >= 1, "expected queued Present command");
-    present.await.expect("Present acknowledged");
+    hud.poll().unwrap();
     assert_eq!(
         hud.scene.as_ref().map(|s| s.pill.clone()),
         Some(PillState::Running)
@@ -3033,14 +3106,15 @@ async fn r2_h03_unified_standalone_hud_never_busy_waits_zero_ns_after_shortcut_i
             presentation: HudPresentation::None,
         },
     );
-    assert!(finish.as_mut().now_or_never().is_none());
-    let mut handled_finish = 0usize;
+    finish
+        .as_mut()
+        .now_or_never()
+        .expect("normal finish_hud must be non-blocking")
+        .expect("Finish acknowledged");
     while let Ok((cmd, ack)) = rx.try_recv() {
         ack(hud.request(cmd));
-        handled_finish += 1;
     }
-    assert!(handled_finish >= 1, "expected queued Finish command");
-    finish.await.expect("Finish acknowledged");
+    hud.poll().unwrap();
     assert_eq!(
         hud.scene.as_ref().map(|s| s.pill.clone()),
         Some(PillState::Ready)
@@ -3200,4 +3274,1127 @@ async fn preview_borrows_the_canvas_and_gives_it_back() {
     overlay.end_feedback_preview();
     overlay.runtime_event(event(FEEDBACK_PREVIEW_SESSION, click(0.8, 0.5)));
     settles_at("the session's pointer again", (true, false)).await;
+}
+
+#[cfg(feature = "byok")]
+#[tokio::test]
+async fn control_plane_never_blocks_on_150ms_slow_renderer_in_full_hud_and_feedback_only() {
+    // Falsifiable decoupling proof: with a 150ms/frame slow renderer, 30 consecutive
+    // normal present_hud calls would take >= 4500ms if coupled synchronously, but must
+    // return in milliseconds under Latest-Wins mailbox decoupling in BOTH full HUD and
+    // feedback_only modes, while present_trusted retains its strict synchronous barrier.
+    for feedback_only in [false, true] {
+        let surface = SharedSurface::new(true)
+            .with_draw_delay(Duration::from_millis(150))
+            .with_capture_excluded(true);
+        let handle = surface.clone();
+        let mut opts = HudOptions::default();
+        opts.feedback_only = feedback_only;
+        opts.initial_feedback = Some(cua_contract::InputFeedbackConfig::default());
+        let overlay = NativeOverlay::start_with_hub(move || Ok(surface), opts, None).unwrap();
+
+        // Trigger a slow render in flight so the render thread is actively busy.
+        overlay.runtime_event(cua_contract::RuntimeEvent {
+            seq: 1,
+            ts_ms: 10,
+            session_id: "s-slow".into(),
+            monitor_id: None,
+            payload: cua_contract::RuntimeEventPayload::PointerButton {
+                point: NormPoint { x: 0.5, y: 0.5 },
+                button: crate::desktop::MouseButton::Left,
+                phase: cua_contract::PointerButtonPhase::Click,
+                count: 1,
+            },
+        });
+
+        let started = Instant::now();
+        for rev in 1u64..=30 {
+            let mut s = scene(PillState::Running);
+            s.revision = rev;
+            overlay
+                .present_hud(
+                    s,
+                    HudContext {
+                        generation_id: 1,
+                        command: None,
+                        presentation: HudPresentation::None,
+                    },
+                )
+                .await
+                .expect("normal present_hud must succeed");
+        }
+        overlay
+            .finish_hud(
+                scene(PillState::Ready),
+                HudContext {
+                    generation_id: 1,
+                    command: None,
+                    presentation: HudPresentation::None,
+                },
+            )
+            .await
+            .expect("normal finish_hud must succeed");
+        let burst_elapsed = started.elapsed();
+        assert!(
+            burst_elapsed < Duration::from_millis(80),
+            "feedback_only={feedback_only}: 30 present_hud + finish_hud blocked for {burst_elapsed:?} behind 150ms renderer"
+        );
+
+        // With CaptureStrategy::Native (WDA_EXCLUDEFROMCAPTURE confirmed), hide/restore
+        // must also bypass the slow render queue.
+        let hide_started = Instant::now();
+        overlay.hide_for_capture().await.unwrap();
+        overlay.restore_after_capture().await.unwrap();
+        assert!(
+            hide_started.elapsed() < Duration::from_millis(50),
+            "feedback_only={feedback_only}: hide/restore under Native exclusion blocked for {:?}",
+            hide_started.elapsed()
+        );
+
+        if !feedback_only {
+            // Confirm coalescing: render thread settles to the latest state in far fewer
+            // than 30 uploads.
+            let settle_deadline = Instant::now() + Duration::from_secs(2);
+            while handle.uploads() == 0 && Instant::now() < settle_deadline {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(
+                handle.uploads() >= 1 && handle.uploads() <= 10,
+                "expected latest-wins coalescing (<10 uploads for 31 updates), got {}",
+                handle.uploads()
+            );
+
+            // Strict security barrier: present_trusted MUST wait synchronously for the
+            // slow renderer to draw and commit the trusted card.
+            let trusted_started = Instant::now();
+            let PillState::Reviewing(prompt) = review_state() else {
+                unreachable!()
+            };
+            let uploads_before_trusted = handle.uploads();
+            overlay
+                .present_trusted(
+                    scene(PillState::Reviewing(prompt.clone())),
+                    HudContext::default(),
+                    TrustedPresentation::DesktopReview {
+                        prompt,
+                        preview: None,
+                    },
+                )
+                .await
+                .expect("present_trusted must succeed");
+            let trusted_elapsed = trusted_started.elapsed();
+            assert!(
+                trusted_elapsed >= Duration::from_millis(120),
+                "present_trusted must stay synchronous barrier (>=120ms on 150ms renderer), took {trusted_elapsed:?}"
+            );
+            assert!(
+                handle.uploads() > uploads_before_trusted,
+                "trusted presentation must have uploaded before synchronous barrier returns"
+            );
+            assert!(
+                overlay.active_trusted().is_some(),
+                "trusted presentation must be committed upon synchronous barrier return"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "byok")]
+#[test]
+fn feedback_only_4k_burst_coalesces_by_frame_pacing_and_uploads_partial_dirty_rects() {
+    let screen_4k = Rect {
+        x: 0,
+        y: 0,
+        width: 3840,
+        height: 2160,
+    };
+    let surface = SharedSurface::new(true).with_monitor(screen_4k);
+    let handle = surface.clone();
+    let mut opts = HudOptions::default();
+    opts.feedback_only = true;
+    opts.initial_feedback = Some(cua_contract::InputFeedbackConfig {
+        refresh_mode: cua_contract::RefreshMode::Fixed { hz: 60 },
+        edge_glow: false,
+        ..cua_contract::InputFeedbackConfig::default()
+    });
+    let shared = Shared::default();
+    let mut hud = Hud::with_options(surface, Events::default(), opts, shared.clone());
+
+    let push_move = |seq: u64, x: f64, y: f64| {
+        shared
+            .runtime_events
+            .lock()
+            .unwrap()
+            .push_back(cua_contract::RuntimeEvent {
+                seq,
+                ts_ms: seq,
+                session_id: "s-4k".into(),
+                monitor_id: None,
+                payload: cua_contract::RuntimeEventPayload::PointerMove {
+                    point: NormPoint { x, y },
+                    vx: 0.0,
+                    vy: 0.0,
+                    semantic: cua_contract::CursorSemantic::Arrow,
+                },
+            });
+    };
+
+    // Frame 1 at (0.1, 0.1): initial allocation uploads once.
+    push_move(1, 0.1, 0.1);
+    let t0 = Instant::now();
+    hud.step_and_render_feedback_only(t0).unwrap();
+    assert_eq!(handle.uploads(), 1);
+
+    // Burst 29 pointer moves within 5ms (< 16.6ms 60Hz interval): MUST coalesce to 0 extra uploads!
+    for i in 2..=30 {
+        push_move(i, 0.1 + (i as f64) * 0.02, 0.5);
+        hud.step_and_render_feedback_only(t0 + Duration::from_micros(i * 150))
+            .unwrap();
+    }
+    assert_eq!(
+        handle.uploads(),
+        1,
+        "burst of 29 events inside one 60Hz interval must coalesce without redrawing"
+    );
+
+    // Advance past 60Hz interval (20ms): emits 1 incremental dirty-rect frame covering old + new cursor/pill!
+    let t1 = t0 + Duration::from_millis(20);
+    hud.step_and_render_feedback_only(t1).unwrap();
+    assert_eq!(handle.uploads(), 2);
+
+    let log = handle.damage_log();
+    let second_damage = log[1]
+        .as_ref()
+        .expect("second 4K frame must carry incremental damage rects, not full-screen None");
+    assert!(!second_damage.is_empty());
+    let dirty_pixels: u64 = second_damage
+        .iter()
+        .map(|r| u64::from(r.width) * u64::from(r.height))
+        .sum();
+    let full_4k_pixels = 3840u64 * 2160u64;
+    assert!(
+        dirty_pixels * 10 < full_4k_pixels,
+        "incremental 4K damage ({dirty_pixels} px) must be << 10% of 4K ({full_4k_pixels} px)"
+    );
+
+    // Verify no ghost pixels remain at the old (0.1, 0.1) cursor location on the 4K canvas.
+    let canvas = handle.canvas_snapshot().expect("4K canvas present");
+    let old_x = (0.1 * 3839.0) as i32;
+    let old_y = (0.1 * 2159.0) as i32;
+    assert!(
+        !alpha_near(&canvas, old_x, old_y, 6),
+        "old cursor position ({old_x}, {old_y}) must be cleanly cleared by partial rect clear"
+    );
+}
+
+#[tokio::test]
+async fn r1_02_wda_loss_falls_back_to_sync_hide_and_full_hud_reports_diagnostics() {
+    let surface = SharedSurface::new(true).with_capture_excluded(true);
+    let handle = surface.clone();
+    let overlay = NativeOverlay::start_with_hub(
+        move || Ok(surface),
+        HudOptions::default(),
+        None,
+    )
+    .unwrap();
+
+    // Full HUD mode must initialize hud_diagnostics immediately at startup.
+    assert_eq!(
+        overlay.hud_diagnostics(),
+        Some((1.0, CaptureStrategy::Native)),
+        "full HUD mode must report real initial hud_diagnostics"
+    );
+
+    overlay.present(scene(PillState::Running)).await.unwrap();
+    assert!(handle.visible());
+
+    // While WDA exclusion is live, hide_for_capture takes the non-blocking fast path.
+    overlay.hide_for_capture().await.unwrap();
+    assert!(handle.visible());
+    overlay.restore_after_capture().await.unwrap();
+    assert!(handle.visible());
+
+    // Live WDA exclusion drops mid-session: diagnostics reflect Hide immediately, and
+    // hide_for_capture MUST fall back to synchronous Hide so HUD is hidden during capture.
+    handle.set_capture_excluded(false);
+    assert_eq!(
+        overlay.hud_diagnostics(),
+        Some((1.0, CaptureStrategy::Hide)),
+        "live WDA loss must reflect Hide in hud_diagnostics"
+    );
+    overlay.hide_for_capture().await.unwrap();
+    assert!(
+        !handle.visible(),
+        "HUD must be synchronously hidden when live WDA exclusion is lost"
+    );
+
+    // WDA exclusion recovers before static Restore: both Restore and subsequent hide_for_capture
+    // must report Native again and take the non-blocking fast path without extra uploads.
+    handle.set_capture_excluded(true);
+    let uploads_before_restore = handle.uploads();
+    overlay.restore_after_capture().await.unwrap();
+    assert!(
+        handle.visible(),
+        "HUD must restore cleanly after synchronous Hide"
+    );
+    assert_eq!(
+        overlay.hud_diagnostics(),
+        Some((1.0, CaptureStrategy::Native)),
+        "WDA recovery before Restore must sync hud_diagnostics back to Native"
+    );
+
+    overlay.hide_for_capture().await.unwrap();
+    assert!(
+        handle.visible(),
+        "recovered WDA must resume non-blocking Native capture fast path"
+    );
+    assert_eq!(
+        overlay.hud_diagnostics(),
+        Some((1.0, CaptureStrategy::Native)),
+        "Native fast path after recovery must keep hud_diagnostics at Native"
+    );
+    assert_eq!(handle.uploads(), uploads_before_restore);
+    overlay.restore_after_capture().await.unwrap();
+    assert!(handle.visible());
+}
+
+#[tokio::test]
+async fn r1_03_presentation_seq_barrier_cancel_reopen_and_clear_trusted_isolation() {
+    // Part 1: Queued synchronous Reviewing card must never overwrite a newer non-blocking
+    // Terminated scene even when poll() consumes latest_hud before the queued command runs.
+    let (overlay, mut hud, rx) = queued_hud();
+    let PillState::Reviewing(prompt) = review_state() else {
+        unreachable!()
+    };
+    let mut queued_review = overlay.present_hud(
+        scene(PillState::Reviewing(prompt)),
+        HudContext {
+            generation_id: 1,
+            command: None,
+            presentation: HudPresentation::None,
+        },
+    );
+    assert!(queued_review.as_mut().now_or_never().is_none());
+
+    overlay.invalidate_feedback(1);
+    overlay
+        .present_hud(
+            scene(PillState::Terminated),
+            HudContext {
+                generation_id: 2,
+                command: None,
+                presentation: HudPresentation::None,
+            },
+        )
+        .await
+        .expect("non-blocking Terminated present_hud must succeed");
+
+    // Simulate worker loop: poll() runs before draining queued commands from rx.
+    hud.poll().unwrap();
+    assert_eq!(hud.scene.as_ref().map(|s| &s.pill), Some(&PillState::Terminated));
+
+    while let Ok((cmd, ack)) = rx.try_recv() {
+        ack(hud.request(cmd));
+    }
+    queued_review.await.unwrap();
+    hud.poll().unwrap();
+    assert_eq!(
+        hud.scene.as_ref().map(|s| &s.pill),
+        Some(&PillState::Terminated),
+        "stale queued Reviewing command must not overwrite newer Terminated state"
+    );
+    assert!(overlay.active_trusted().is_none());
+
+    // Part 2: Cancel active trusted card via non-blocking present_hud(Ready), then
+    // immediately reopen a new trusted card before any render runs — must NOT fail busy.
+    let (overlay, mut hud, rx) = queued_hud();
+    let mut first = exclusive_request(&overlay, false);
+    assert!(first.as_mut().now_or_never().is_none());
+    let (cmd, ack) = rx.try_recv().unwrap();
+    ack(hud.request(cmd));
+    first.await.unwrap();
+    assert!(overlay.active_trusted().is_some());
+
+    overlay
+        .present_hud(scene(PillState::Ready), HudContext::default())
+        .await
+        .expect("non-blocking cancel must succeed");
+
+    let mut reopen = exclusive_request(&overlay, false);
+    assert!(
+        reopen.as_mut().now_or_never().is_none(),
+        "immediate reopen after cancel must reserve slot instead of returning 'Presentation slot is busy'"
+    );
+    while let Ok((cmd, ack)) = rx.try_recv() {
+        ack(hud.request(cmd));
+    }
+    reopen.await.unwrap();
+    assert!(overlay.active_trusted().is_some());
+
+    // Part 3: Mismatched clear_trusted(wrong_id) must never discard a newer non-blocking
+    // latest_hud update.
+    let (overlay, mut hud, rx) = queued_hud();
+    let mut first = exclusive_request(&overlay, false);
+    assert!(first.as_mut().now_or_never().is_none());
+    let (cmd, ack) = rx.try_recv().unwrap();
+    ack(hud.request(cmd));
+    first.await.unwrap();
+
+    overlay
+        .present_hud(scene(PillState::Running), HudContext::default())
+        .await
+        .unwrap();
+    let mut wrong_clear = overlay.clear_trusted(999_999);
+    assert!(wrong_clear.as_mut().now_or_never().is_none());
+    while let Ok((cmd, ack)) = rx.try_recv() {
+        ack(hud.request(cmd));
+    }
+    wrong_clear.await.unwrap();
+    hud.poll().unwrap();
+    assert_eq!(
+        hud.scene.as_ref().map(|s| &s.pill),
+        Some(&PillState::Running),
+        "mismatched clear_trusted must preserve concurrent non-blocking latest_hud"
+    );
+}
+
+#[cfg(feature = "byok")]
+#[test]
+fn r1_04_4k_shaped_text_damage_clears_to_zero_pixels_and_hidden_dib_has_no_residue() {
+    // Part 1: Real 3840x2160 HudOverlayEngine pixel-exact check across short, wide ASCII,
+    // annotation label, and Chinese browser step text.
+    let mut pm = Pixmap::new(3840, 2160).expect("4K pixmap");
+    let count_nonzero = |p: &Pixmap| -> usize {
+        p.pixels().iter().filter(|px| px.alpha() > 0).count()
+    };
+
+    let cases: Vec<(&str, cua_contract::RuntimeEventPayload)> = vec![
+        (
+            "short",
+            cua_contract::RuntimeEventPayload::Text {
+                preview: Some("Hello".into()),
+                char_count: 5,
+                masked: false,
+                anchor_norm: None,
+                app_name: None,
+            },
+        ),
+        (
+            "wide_27",
+            cua_contract::RuntimeEventPayload::Text {
+                preview: Some("WWW MMM WWW MMM WWW MMM WWW".into()),
+                char_count: 27,
+                masked: false,
+                anchor_norm: None,
+                app_name: None,
+            },
+        ),
+        (
+            "annotation_label",
+            cua_contract::RuntimeEventPayload::AnnotationDraw {
+                command: serde_json::json!({
+                    "kind": "label",
+                    "at": { "x": 0.3, "y": 0.3 },
+                    "label": "WWW MMM WWW 标注超长标签测试"
+                }),
+            },
+        ),
+        (
+            "browser_cn",
+            cua_contract::RuntimeEventPayload::BrowserStep {
+                op: "navigate".into(),
+                summary: "打开目标页面并核验列表状态与按钮位置".into(),
+            },
+        ),
+    ];
+
+    for (name, payload) in cases {
+        pm.data_mut().fill(0);
+        let mut engine = cua_hud_overlay::HudOverlayEngine::new(cua_contract::InputFeedbackConfig {
+            edge_glow: false,
+            reduced_motion: true,
+            ..cua_contract::InputFeedbackConfig::default()
+        });
+        engine.ingest_event(
+            &cua_contract::RuntimeEvent {
+                seq: 1,
+                ts_ms: 1,
+                session_id: "s-r1-04".into(),
+                monitor_id: None,
+                payload,
+            },
+            3840,
+            2160,
+        );
+        let dmg = engine.render_into_with_damage(&mut pm);
+        let total = count_nonzero(&pm);
+        assert!(total > 0, "case {name}: expected visible pixels");
+        let rects = dirty_rects_to_canvas(&dmg.rects);
+        clear_pixmap_rects(&mut pm, &rects);
+        let remaining = count_nonzero(&pm);
+        assert_eq!(
+            remaining, 0,
+            "case {name}: clearing damage rects {rects:?} left {remaining} residual pixels out of {total}"
+        );
+    }
+
+    // Part 2: Hidden DIB reuse test (A shown -> Hide -> A retires -> Restore -> distant B shown).
+    // Simulates Win32 Layer::draw partial DIB copy + double-hidden early return.
+    struct DibReuseSurface {
+        workspace: Rect,
+        dib: Pixmap,
+        visible: bool,
+    }
+    impl Surfaces for DibReuseSurface {
+        fn displays(&self) -> ResultOf<Vec<crate::desktop::MonitorInfo>> {
+            Ok(vec![crate::desktop::MonitorInfo {
+                id: "dib".into(),
+                bounds: self.workspace,
+                scale_factor: 1.0,
+                primary: true,
+                work_area: None,
+            }])
+        }
+        fn workspace(&self) -> ResultOf<Rect> {
+            Ok(self.workspace)
+        }
+        fn draw(
+            &mut self,
+            _: Option<&Pixmap>,
+            _: &Pixmap,
+            _: Rect,
+            _: Rect,
+        ) -> ResultOf<()> {
+            Ok(())
+        }
+        fn draw_feedback_canvas(
+            &mut self,
+            canvas: &Pixmap,
+            _: Rect,
+            visible: bool,
+            damage: Option<&[Rect]>,
+        ) -> ResultOf<()> {
+            if !visible && !self.visible {
+                // Intentionally mirrors Win32 double-hidden early return (no DIB copy).
+                return Ok(());
+            }
+            let w = self.workspace.width as usize;
+            match damage {
+                None => self.dib.data_mut().copy_from_slice(canvas.data()),
+                Some(rects) => {
+                    for r in rects {
+                        let x0 = (r.x.max(0) as usize).min(w);
+                        let y0 = (r.y.max(0) as usize).min(self.workspace.height as usize);
+                        let x1 = ((r.x.max(0) as usize) + r.width as usize).min(w);
+                        let y1 = ((r.y.max(0) as usize) + r.height as usize)
+                            .min(self.workspace.height as usize);
+                        for y in y0..y1 {
+                            let row = (y * w + x0) * 4..(y * w + x1) * 4;
+                            self.dib.data_mut()[row.clone()].copy_from_slice(&canvas.data()[row]);
+                        }
+                    }
+                }
+            }
+            self.visible = visible;
+            Ok(())
+        }
+        fn set_visible(&mut self, visible: bool) -> ResultOf<()> {
+            self.visible = visible;
+            Ok(())
+        }
+        fn set_editing(&mut self, _: bool) -> ResultOf<()> {
+            Ok(())
+        }
+        fn poll(&mut self) -> ResultOf<Vec<UiInput>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let ws = Rect {
+        x: 0,
+        y: 0,
+        width: 1280,
+        height: 720,
+    };
+    let dib_surface = DibReuseSurface {
+        workspace: ws,
+        dib: Pixmap::new(1280, 720).unwrap(),
+        visible: false,
+    };
+    let mut opts = HudOptions::default();
+    opts.feedback_only = true;
+    opts.initial_feedback = Some(cua_contract::InputFeedbackConfig {
+        refresh_mode: cua_contract::RefreshMode::Fixed { hz: 60 },
+        edge_glow: false,
+        ..cua_contract::InputFeedbackConfig::default()
+    });
+    let shared = Shared::default();
+    let mut hud = Hud::with_options(dib_surface, Events::default(), opts, shared.clone());
+
+    let push_click = |seq: u64, x: f64, y: f64| {
+        shared
+            .runtime_events
+            .lock()
+            .unwrap()
+            .push_back(cua_contract::RuntimeEvent {
+                seq,
+                ts_ms: seq,
+                session_id: "s-dib".into(),
+                monitor_id: None,
+                payload: cua_contract::RuntimeEventPayload::PointerButton {
+                    point: NormPoint { x, y },
+                    button: crate::desktop::MouseButton::Left,
+                    phase: cua_contract::PointerButtonPhase::Click,
+                    count: 1,
+                },
+            });
+    };
+
+    // 1. Show feedback A at top-left (0.1, 0.1).
+    let t0 = Instant::now();
+    push_click(1, 0.1, 0.1);
+    hud.step_and_render_feedback_only(t0).unwrap();
+    let ax = (0.1 * 1279.0) as i32;
+    let ay = (0.1 * 719.0) as i32;
+    assert!(alpha_near(&hud.windows.dib, ax, ay, 16), "DIB must show A");
+
+    // 2. Hide (WDA unavailable), retire A while hidden, then Restore.
+    hud.hide().unwrap();
+    assert!(!hud.windows.visible);
+    shared.minimum_generation.store(2, Ordering::Release);
+    hud.session_engine().clear_all();
+    hud.restore().unwrap();
+
+    // 3. Distant feedback B at bottom-right (0.85, 0.85) must NOT resurrect stale A pixels.
+    let t1 = t0 + Duration::from_millis(50);
+    push_click(2, 0.85, 0.85);
+    hud.step_and_render_feedback_only(t1).unwrap();
+    let bx = (0.85 * 1279.0) as i32;
+    let by = (0.85 * 719.0) as i32;
+    assert!(alpha_near(&hud.windows.dib, bx, by, 16), "DIB must show B");
+    assert!(
+        !alpha_near(&hud.windows.dib, ax, ay, 16),
+        "stale feedback A pixels must not reappear in reused DIB after Hide->Retire->Restore->B"
+    );
+}
+
+#[tokio::test]
+async fn r1_non_colliding_dodge_fast_path_and_colliding_sync_barrier() {
+    let surface = SharedSurface::new(true)
+        .with_draw_delay(Duration::from_millis(150))
+        .with_capture_excluded(true);
+    let overlay = NativeOverlay::start_with_hub(
+        move || Ok(surface),
+        HudOptions::default(),
+        None,
+    )
+    .unwrap();
+
+    // Establish initial visible card bounds.
+    overlay.present(scene(PillState::Ready)).await.unwrap();
+    let initial_card = overlay
+        .hud_window_bounds()
+        .expect("visible HUD card must publish hud_window_bounds");
+
+    // Trigger a slow render in flight on the render thread.
+    overlay
+        .present_hud(
+            scene(PillState::Running),
+            HudContext {
+                generation_id: 1,
+                command: None,
+                presentation: HudPresentation::None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Far-away non-colliding target must bypass the 150ms render thread (<50ms).
+    let far_point = (initial_card.x + 20, initial_card.y + 450);
+    assert!(!dodge::rect_covers_point(
+        initial_card,
+        dodge::STATUS_CARD_PADDING_PX,
+        far_point
+    ));
+    let far_started = Instant::now();
+    overlay.dodge_points(vec![far_point]).await.unwrap();
+    let far_elapsed = far_started.elapsed();
+    assert!(
+        far_elapsed < Duration::from_millis(50),
+        "non-colliding dodge_points must not wait on slow renderer (<50ms), took {far_elapsed:?}"
+    );
+
+    // Colliding target inside the card MUST still synchronously relocate the card.
+    let colliding_point = (
+        initial_card.x + (initial_card.width as i32) / 2,
+        initial_card.y + (initial_card.height as i32) / 2,
+    );
+    overlay.dodge_points(vec![colliding_point]).await.unwrap();
+    let moved_card = overlay
+        .hud_window_bounds()
+        .expect("card bounds after dodge");
+    assert!(
+        !dodge::rect_covers_point(moved_card, dodge::STATUS_CARD_PADDING_PX, colliding_point),
+        "colliding dodge_points must move card {moved_card:?} clear of {colliding_point:?}"
+    );
+}
+
+#[cfg(feature = "byok")]
+#[tokio::test]
+async fn r2_r1_03_cancel_review_during_slow_trusted_draw_allows_immediate_next_confirmation() {
+    use cua_contract::{
+        ClientIdentity, CoexistencePolicy, CoreAction, Envelope, ExecutionMode, GrantOwner,
+        InputDomain, MouseButton, NormPoint, OperationMode, Target,
+    };
+    use crate::control::{ActionPacing, ControlConfig, ResultMsg, SessionState, start_control};
+    use crate::desktop::{CaptureRequest, FakeDesktop, MonitorInfo};
+
+    let surface = SharedSurface::new(true)
+        .with_draw_delay(Duration::from_millis(150))
+        .with_capture_excluded(true);
+    let handle = surface.clone();
+    let overlay = Arc::new(
+        NativeOverlay::start_with_hub(move || Ok(surface), HudOptions::default(), None).unwrap(),
+    );
+    let desktop = Arc::new(
+        FakeDesktop::with_monitors(vec![MonitorInfo {
+            id: "primary".into(),
+            bounds: SCREEN,
+            scale_factor: 1.0,
+            primary: true,
+            work_area: None,
+        }])
+        .expect("fake desktop"),
+    );
+    let config = ControlConfig {
+        execution_mode: ExecutionMode::StepConfirm,
+        motion_trail: false,
+        pacing: ActionPacing::Fast,
+        coexistence: CoexistencePolicy {
+            operation_mode: OperationMode::Preferred,
+            auto_yield: false,
+            deadband_px: 6,
+        },
+        ..ControlConfig::default()
+    };
+    let models =
+        crate::models::routing::build_models(&Default::default()).expect("default local models");
+    let control = start_control(config, desktop.clone(), overlay.clone(), None, models)
+        .await
+        .expect("start control");
+
+    let observation = control
+        .observe(CaptureRequest::default())
+        .await
+        .expect("observe");
+    let lease = control
+        .acquire_lease(
+            ClientIdentity::new("r2-r1-03", GrantOwner::Cli, Some(std::process::id())),
+            InputDomain::local_desktop(),
+            Some(Duration::from_secs(30)),
+        )
+        .await
+        .expect("lease call")
+        .expect("lease granted");
+
+    let (trusted_entered_tx, trusted_entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let entered_tx = Arc::new(Mutex::new(Some(trusted_entered_tx)));
+    handle.set_on_draw_enter(Some(Arc::new(move |face, _| {
+        if face == FaceKind::Trusted {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+        }
+    })));
+
+    let status1 = control.status().await.expect("status1");
+    let env1 = Envelope {
+        session_id: status1.session_id.clone(),
+        generation_id: status1.generation_id,
+        scene_revision: status1.scene_revision,
+        observation_id: Some(observation.observation_id),
+        seq: status1.next_seq,
+        command_id: "r2-r1-03-batch-1".into(),
+    };
+    let click = CoreAction::Batch {
+        steps: vec![CoreAction::Click {
+            target: Target::Point(NormPoint { x: 0.5, y: 0.5 }),
+            button: MouseButton::Left,
+            count: 1,
+        }],
+    };
+    let batch1 = tokio::spawn({
+        let control = control.clone();
+        let lease = lease.clone();
+        let click = click.clone();
+        async move { control.submit_core_with_lease(lease, env1, click).await }
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), trusted_entered_rx)
+        .await
+        .expect("first trusted card must enter draw_update")
+        .expect("entered channel");
+
+    // Watch for the ordinary Ready (FaceKind::Pill) frame to begin drawing right after
+    // the cancelled Trusted frame finishes: at that exact instant (the R2 counterexample
+    // window), active_trusted() MUST stay None instead of resurrecting old ID 1.
+    let (ready_entered_tx, ready_entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let ready_tx = Arc::new(Mutex::new(Some(ready_entered_tx)));
+    let (second_entered_tx, second_entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let second_tx = Arc::new(Mutex::new(Some(second_entered_tx)));
+    handle.set_on_draw_enter(Some(Arc::new(move |face, _| {
+        if face == FaceKind::Pill {
+            if let Some(tx) = ready_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+        } else if face == FaceKind::Trusted {
+            if let Some(tx) = second_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+        }
+    })));
+
+    // Cancel review while the first trusted card is still mid-draw (150ms sleep).
+    let review_id1 = control
+        .status()
+        .await
+        .expect("status during review1")
+        .review_id
+        .expect("first review_id must be active");
+    control.cancel_review(review_id1).await.expect("cancel_review");
+    let batch1_res = tokio::time::timeout(Duration::from_secs(3), batch1)
+        .await
+        .expect("batch1 join")
+        .expect("batch1 task")
+        .expect("batch1 result");
+    match batch1_res {
+        ResultMsg::Batch(receipt) => {
+            assert_eq!(
+                receipt.items[0].code.as_deref(),
+                Some("confirmation_cancelled"),
+                "first batch must be cancelled: {receipt:?}"
+            );
+        }
+        other => panic!("expected cancelled Batch receipt, got {other:?}"),
+    }
+
+    // Wait until the receiver has started drawing the ordinary Ready frame (after the first
+    // slow Trusted draw returned) — active_trusted() must NEVER resurrect old ID 1.
+    tokio::time::timeout(Duration::from_secs(3), ready_entered_rx)
+        .await
+        .expect("ordinary Ready frame must begin drawing after cancel")
+        .expect("ready entered channel");
+    assert!(
+        overlay.active_trusted().is_none(),
+        "cancelled mid-draw trusted card must never write back into active_trusted"
+    );
+
+    // Submit the second confirmation batch right while Ready is drawing: it must reach a
+    // valid second trusted card and NEVER fail with confirmation_unavailable / Paused.
+    let status2 = control.status().await.expect("status2");
+    assert_eq!(status2.state, SessionState::Ready);
+    let env2 = Envelope {
+        session_id: status2.session_id.clone(),
+        generation_id: status2.generation_id,
+        scene_revision: status2.scene_revision,
+        observation_id: Some(observation.observation_id),
+        seq: status2.next_seq,
+        command_id: "r2-r1-03-batch-2".into(),
+    };
+    let batch2 = tokio::spawn({
+        let control = control.clone();
+        let lease = lease.clone();
+        async move { control.submit_core_with_lease(lease, env2, click).await }
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), second_entered_rx)
+        .await
+        .expect("second confirmation must reach FaceKind::Trusted draw_update")
+        .expect("second entered channel");
+
+    // Wait for second trusted card draw to finish and verify Owner is Reviewing (not Paused).
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(trusted) = overlay.active_trusted() {
+            assert!(trusted.presentation_id() >= 2);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "second trusted card never became active"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let status_reviewing = control.status().await.expect("status reviewing");
+    assert_eq!(
+        status_reviewing.state,
+        SessionState::Reviewing,
+        "session must stay Reviewing on second confirmation, not Paused"
+    );
+
+    let review_id2 = status_reviewing
+        .review_id
+        .expect("second review_id must be active");
+    control.cancel_review(review_id2).await.expect("cleanup cancel");
+    let _ = tokio::time::timeout(Duration::from_secs(3), batch2).await;
+}
+
+#[tokio::test]
+async fn r2_d1_cold_first_frame_far_dodge_is_non_blocking_and_colliding_syncs() {
+    // Part 1: Cold start (no prior present(Ready) warm-up) with 150ms slow surface.
+    // First non-blocking present_hud(Running) + far point (-310, 470) must return < 50ms.
+    let surface = SharedSurface::new(true)
+        .with_draw_delay(Duration::from_millis(150))
+        .with_capture_excluded(true);
+    let overlay =
+        NativeOverlay::start_with_hub(move || Ok(surface), HudOptions::default(), None).unwrap();
+
+    assert!(overlay.hud_window_bounds().is_none());
+    overlay
+        .present_hud(
+            scene(PillState::Running),
+            HudContext {
+                generation_id: 1,
+                command: None,
+                presentation: HudPresentation::None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let far_point = (-310, 470);
+    let started = Instant::now();
+    overlay.dodge_points(vec![far_point]).await.unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "cold first-frame non-colliding dodge_points must not wait on slow render (<50ms), took {elapsed:?}"
+    );
+
+    // Part 2: Fresh cold start where worker has already taken latest_hud and is mid-draw
+    // (latest_hud empty, hud_bounds still None): colliding point (-160, 40) MUST wait and dodge.
+    let surface2 = SharedSurface::new(true)
+        .with_draw_delay(Duration::from_millis(150))
+        .with_capture_excluded(true);
+    let handle2 = surface2.clone();
+    let (draw_entered_tx, draw_entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let entered_tx = Arc::new(Mutex::new(Some(draw_entered_tx)));
+    handle2.set_on_draw_enter(Some(Arc::new(move |_, _| {
+        if let Some(tx) = entered_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+    })));
+    let overlay2 =
+        NativeOverlay::start_with_hub(move || Ok(surface2), HudOptions::default(), None).unwrap();
+
+    overlay2
+        .present_hud(
+            scene(PillState::Running),
+            HudContext {
+                generation_id: 1,
+                command: None,
+                presentation: HudPresentation::None,
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), draw_entered_rx)
+        .await
+        .expect("cold draw entered")
+        .expect("entered channel");
+    assert!(
+        overlay2.hud_window_bounds().is_none(),
+        "hud_bounds must still be None while first frame is mid-draw"
+    );
+
+    let colliding_point = (-160, 40);
+    overlay2.dodge_points(vec![colliding_point]).await.unwrap();
+    let moved_card = handle2
+        .last_pill_bounds()
+        .expect("receiver surface must have drawn relocated card");
+    assert!(
+        !dodge::rect_covers_point(moved_card, dodge::STATUS_CARD_PADDING_PX, colliding_point),
+        "cold mid-draw colliding point must synchronously dodge card {moved_card:?} clear of {colliding_point:?}"
+    );
+}
+
+#[tokio::test]
+async fn r2_d2_static_hide_restore_restores_hud_bounds_and_dodges_center_click() {
+    let surface = SharedSurface::new(true).with_capture_excluded(false);
+    let handle = surface.clone();
+    let overlay =
+        NativeOverlay::start_with_hub(move || Ok(surface), HudOptions::default(), None).unwrap();
+
+    overlay.present(scene(PillState::Ready)).await.unwrap();
+    let initial_card = overlay
+        .hud_window_bounds()
+        .expect("initial visible card bounds");
+    let center = (
+        initial_card.x + (initial_card.width as i32) / 2,
+        initial_card.y + (initial_card.height as i32) / 2,
+    );
+    let uploads_before_hide = handle.uploads();
+
+    overlay.hide_for_capture().await.unwrap();
+    assert!(!handle.visible());
+    assert!(overlay.hud_window_bounds().is_none());
+
+    // Static Restore remaps without repainting, and MUST restore hud_window_bounds.
+    overlay.restore_after_capture().await.unwrap();
+    assert!(handle.visible());
+    assert_eq!(handle.uploads(), uploads_before_hide);
+    assert_eq!(
+        overlay.hud_window_bounds(),
+        Some(initial_card),
+        "static Restore must restore hud_window_bounds"
+    );
+
+    // Target inside restored card center MUST trigger a real dodge relocation.
+    overlay.dodge_points(vec![center]).await.unwrap();
+    assert!(
+        handle.uploads() > uploads_before_hide,
+        "dodge on restored visible card must trigger real move upload"
+    );
+    let moved_card = handle
+        .last_pill_bounds()
+        .expect("moved card bounds at receiver");
+    assert!(
+        !dodge::rect_covers_point(moved_card, dodge::STATUS_CARD_PADDING_PX, center),
+        "restored card {moved_card:?} must clear center target {center:?}"
+    );
+}
+
+#[tokio::test]
+async fn r2_d3_companion_inflight_anchor_change_blocks_target_corner_and_dodges() {
+    let monitor = Rect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    };
+    let surface = SharedSurface::new(true)
+        .with_monitor(monitor)
+        .with_draw_delay(Duration::from_millis(150))
+        .with_capture_excluded(true);
+    let handle = surface.clone();
+    let overlay = NativeOverlay::start_with_hub(
+        move || Ok(surface),
+        HudOptions {
+            style: HudStyle::Companion,
+            anchor: HudAnchor::BottomRight,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+
+    // Present live Ready scene in Companion mode at BottomRight (1824, 984, 96, 96).
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let ready_slot = Arc::new(Mutex::new(Some(ready_tx)));
+    handle.set_on_draw_enter(Some(Arc::new(move |face, _| {
+        if face == FaceKind::Companion {
+            if let Some(tx) = ready_slot.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+        }
+    })));
+    overlay
+        .present_hud(
+            Scene {
+                revision: 1,
+                bounds: monitor,
+                shapes: vec![],
+                pill: PillState::Ready,
+            },
+            HudContext::default(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), ready_rx)
+        .await
+        .expect("initial companion draw entered")
+        .expect("ready channel");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let initial_card = loop {
+        if let Some(bounds) = overlay.hud_window_bounds() {
+            break bounds;
+        }
+        assert!(Instant::now() < deadline, "companion bounds never published");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(
+        initial_card,
+        Rect {
+            x: 1824,
+            y: 984,
+            width: 96,
+            height: 96,
+        }
+    );
+
+    // Move anchor to TopLeft and wait until the new TopLeft frame is mid-draw.
+    let (anchor_tx, anchor_rx) = tokio::sync::oneshot::channel::<()>();
+    let anchor_slot = Arc::new(Mutex::new(Some(anchor_tx)));
+    handle.set_on_draw_enter(Some(Arc::new(move |_, bounds| {
+        if bounds.x == 0 && bounds.y == 0 {
+            if let Some(tx) = anchor_slot.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+        }
+    })));
+    overlay.set_hud_anchor(HudAnchor::TopLeft);
+    tokio::time::timeout(Duration::from_secs(2), anchor_rx)
+        .await
+        .expect("TopLeft anchor draw entered")
+        .expect("anchor channel");
+
+    let uploads_before_dodge = handle.uploads();
+    assert_eq!(
+        uploads_before_dodge, 1,
+        "only the initial BottomRight frame should have completed before the in-flight TopLeft draw"
+    );
+
+    // Far point away from both old BottomRight and new TopLeft stays non-blocking (<50ms).
+    let far_started = Instant::now();
+    overlay.dodge_points(vec![(960, 540)]).await.unwrap();
+    assert!(
+        far_started.elapsed() < Duration::from_millis(50),
+        "point far from both old and new anchors must remain non-blocking"
+    );
+
+    // Point (40, 40) inside the in-flight TopLeft destination MUST NOT slip through; it must
+    // synchronize through the TopLeft frame and relocate Companion clear of (40, 40) BEFORE
+    // returning.
+    overlay.dodge_points(vec![(40, 40)]).await.unwrap();
+    let uploads_after_dodge = handle.uploads();
+    assert!(
+        uploads_after_dodge >= uploads_before_dodge + 2,
+        "colliding dodge_points must complete both the in-flight TopLeft upload and the dodge relocation before returning (before={uploads_before_dodge}, after={uploads_after_dodge})"
+    );
+    let immediate_card = handle
+        .last_pill_bounds()
+        .expect("companion bounds after dodge");
+    assert_ne!(
+        immediate_card, initial_card,
+        "dodge_points must not read back the stale pre-anchor BottomRight bounds {initial_card:?}"
+    );
+    assert!(
+        !dodge::rect_covers_point(immediate_card, dodge::STATUS_CARD_PADDING_PX, (40, 40)),
+        "in-flight anchor change to TopLeft must dodge target (40, 40) before return, card at {immediate_card:?}"
+    );
+
+    // Drain any remaining worker queue work and verify the settled card stays clear of (40, 40)
+    // and never reverts to the stale BottomRight initial position.
+    overlay.request(Command::Wake).await.unwrap();
+    let settled_card = handle
+        .last_pill_bounds()
+        .expect("settled companion bounds after queue drain");
+    assert_ne!(
+        settled_card, initial_card,
+        "settled card must reflect the relocated post-anchor corner, not stale {initial_card:?}"
+    );
+    assert!(
+        !dodge::rect_covers_point(settled_card, dodge::STATUS_CARD_PADDING_PX, (40, 40)),
+        "after draining all in-flight draws, card {settled_card:?} must remain clear of (40, 40)"
+    );
 }

@@ -2,7 +2,7 @@
 //! transport and the optional `rmcp` adapter.
 //!
 //! Ported from src/mcp.rs:142-144,324-367 (error/control/host mapping and
-//! tool_result) and upstream agent-sh/computer-use-linux (`src/server.rs:5959-5983`)
+//! tool_result) and donors/computer-use-linux/src/server.rs:5959-5983
 //! (`structured_tool_result`: image block first, JSON report as text and as
 //! `structured_content`).
 
@@ -75,7 +75,7 @@ pub(crate) struct ImageBlock {
 }
 
 /// Assemble a structured tool result following the donor contract
-/// (upstream agent-sh/computer-use-linux `src/server.rs:5959-5983`): the screenshot, when
+/// (donors/computer-use-linux/src/server.rs:5959-5983): the screenshot, when
 /// present, is a structured image block first, then the JSON report as text
 /// and as `structuredContent`. Inlining base64 in the JSON made hosts treat a
 /// 100KB+ image as plain text tokens.

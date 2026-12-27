@@ -907,57 +907,58 @@ impl CommandResult {
     }
 }
 
-// Collapse physical sides only on the wire. Mac aliases follow
-// lucky-skydive/Sources/SkydiveTransceiver/PromptMetadata.swift:115-135.
-fn modifier_family(key: &str) -> Option<&'static str> {
+// Collapse physical sides and platform aliases to the canonical lowercase wire modifier
+// spelling (`ctrl`, `option`, `shift`, `cmd`, `fn`) for `computer.command.results.held_modifiers`.
+// Live traces (`p1_final_trace.jsonl:712/719`, `skydive_phone.jsonl:86/97`,
+// `skydive_trace_ps.jsonl:63/68`) show `/realtime/sd` rejecting `"alt"`, `"win"`, and
+// uppercase `"Ctrl"` with `invalid_event` even on `platform: "windows"`; this projection
+// removes those observed rejected spellings and aligns with the donor modifier enum.
+fn wire_modifier_name(key: &str) -> Option<&'static str> {
     match super::dispatcher::canonical_held_key(key.trim()) {
         "Ctrl" | "RCtrl" | "⌃" => Some("ctrl"),
-        "Alt" | "RAlt" | "⌥" => Some("alt"),
+        "Alt" | "RAlt" | "⌥" => Some("option"),
         "Shift" | "RShift" | "⇧" => Some("shift"),
-        "Win" | "RWin" | "⌘" => Some("meta"),
+        "Win" | "RWin" | "⌘" => Some("cmd"),
         other => match other.to_ascii_lowercase().as_str() {
-            "command" | "cmd" => Some("meta"),
-            "option" | "opt" => Some("alt"),
+            "command" | "cmd" | "super" | "meta" | "win" => Some("cmd"),
+            "option" | "opt" | "alt" => Some("option"),
+            "control" | "ctrl" => Some("ctrl"),
+            "shift" => Some("shift"),
             "function" | "fn" => Some("fn"),
-            "caps" | "capslock" => Some("capslock"),
             _ => None,
         },
     }
 }
 
-/// Logical modifier spellings confirmed by the current computer profile.
+/// Canonical wire modifier set confirmed by the current computer profile.
 #[derive(Debug)]
-pub struct ModifierNames(HashMap<&'static str, String>);
+pub struct ModifierNames(HashSet<&'static str>);
 
 impl ModifierNames {
     pub(super) fn negotiate(platform: &str, keys: &[String]) -> Self {
         let defaults = platform_keys(platform);
-        let mut names = HashMap::new();
-        let add = |key: &str| {
-            let key = key.trim();
-            if let Some(family) = modifier_family(key) {
-                if defaults.contains(&key) {
-                    names.insert(family, key.to_owned());
-                } else {
-                    names.entry(family).or_insert_with(|| key.to_owned());
-                }
-            }
-        };
-        if keys.is_empty() {
-            defaults.iter().copied().for_each(add);
+        let mut enabled = HashSet::new();
+        let source: Vec<&str> = if keys.is_empty() {
+            defaults.to_vec()
         } else {
-            keys.iter().map(String::as_str).for_each(add);
+            keys.iter().map(String::as_str).collect()
+        };
+        for key in source {
+            if let Some(canonical) = wire_modifier_name(key) {
+                enabled.insert(canonical);
+            }
         }
-        Self(names)
+        Self(enabled)
     }
 
     pub(super) fn project(&self, held: &[String]) -> Vec<String> {
         let mut modifiers = Vec::new();
         for key in held {
-            if let Some(name) = modifier_family(key).and_then(|family| self.0.get(family))
-                && !modifiers.contains(name)
+            if let Some(name) = wire_modifier_name(key)
+                && self.0.contains(name)
+                && !modifiers.iter().any(|existing| existing == name)
             {
-                modifiers.push(name.clone());
+                modifiers.push(name.to_owned());
             }
         }
         modifiers
@@ -973,10 +974,14 @@ impl Default for ModifierNames {
 /// Builds a `computer.command.results` data-channel frame with the held
 /// modifier ledger attached.
 ///
-/// Ported from `OpenDive/src/input/protocol.rs:140-170` (MIT) + `freefall/src/protocol.rs:1234` (MIT):
+/// Aligned to live `/realtime/sd` validation (`p2_trace.jsonl:339,462,470,500,504`
+/// and `freefall/src/protocol.rs:1224-1234`):
 /// - `timestamp` is emitted ONLY on `succeeded` results;
-/// - `code` is emitted ONLY on `failed` / `interrupted` results (omitted on `skipped`);
-/// - `output` is emitted when present (e.g. confirm -> `{"review":"elapsed"}`, canvas.list -> `{"canvases":[...]}`);
+/// - wire `status` is strictly `"succeeded"` or `"failed"` (local `Skipped` /
+///   `Interrupted` results serialize as `"failed"` with their structured `code`,
+///   avoiding upstream `invalid_event` rejections on bare `"skipped"` entries);
+/// - `output` is emitted when present (e.g. confirm -> `{"review":"elapsed"}`,
+///   canvas.list -> `{"canvases":[...]}`);
 /// - `message` is local-only and NEVER emitted on the wire.
 #[must_use]
 pub fn build_command_results_json(results: &[CommandResult], held_modifiers: &[String]) -> String {
@@ -989,17 +994,26 @@ pub(super) fn build_result_frame(results: &[CommandResult], modifiers: &[String]
         .map(|result| {
             let mut obj = Map::new();
             obj.insert("command_id".to_owned(), json!(result.command_id));
-            obj.insert("status".to_owned(), json!(result.status.as_str()));
-            if result.status == CommandStatus::Succeeded {
-                if let Some(timestamp) = result.timestamp {
-                    obj.insert("timestamp".to_owned(), json!(timestamp));
+            match result.status {
+                CommandStatus::Succeeded => {
+                    obj.insert("status".to_owned(), json!("succeeded"));
+                    if let Some(timestamp) = result.timestamp {
+                        obj.insert("timestamp".to_owned(), json!(timestamp));
+                    }
                 }
-            }
-            if matches!(
-                result.status,
-                CommandStatus::Failed | CommandStatus::Interrupted
-            ) {
-                if let Some(code) = &result.code {
+                CommandStatus::Failed => {
+                    obj.insert("status".to_owned(), json!("failed"));
+                    let code = result.code.as_deref().unwrap_or("execution_failed");
+                    obj.insert("code".to_owned(), json!(code));
+                }
+                CommandStatus::Skipped => {
+                    obj.insert("status".to_owned(), json!("failed"));
+                    let code = result.code.as_deref().unwrap_or("skipped");
+                    obj.insert("code".to_owned(), json!(code));
+                }
+                CommandStatus::Interrupted => {
+                    obj.insert("status".to_owned(), json!("failed"));
+                    let code = result.code.as_deref().unwrap_or("interrupted");
                     obj.insert("code".to_owned(), json!(code));
                 }
             }
@@ -2453,7 +2467,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn held_modifier_projection_follows_confirmed_keys_then_platform_defaults() {
+    fn held_modifier_projection_normalizes_to_wire_enum_for_confirmed_families() {
         use crate::skydive::{InboundAction, InboundProtocolEngine};
 
         let held = [
@@ -2462,11 +2476,11 @@ mod tests {
         .map(str::to_owned);
         for (platform, keys, expected) in [
             ("macos", json!([]), json!(["ctrl", "option", "shift", "cmd", "fn"])),
-            ("windows", Value::Null, json!(["ctrl", "alt", "shift", "win"])),
-            ("macos", json!(["win", "alt", "a"]), json!(["alt", "win"])),
-            ("windows", json!(["cmd", "opt"]), json!(["opt", "cmd"])),
+            ("windows", Value::Null, json!(["ctrl", "option", "shift", "cmd"])),
+            ("windows", json!(["alt", "ctrl", "shift", "win"]), json!(["ctrl", "option", "shift", "cmd"])),
+            ("macos", json!(["win", "alt", "a"]), json!(["option", "cmd"])),
+            ("windows", json!(["cmd", "opt"]), json!(["option", "cmd"])),
             ("macos", json!(["win", "cmd", "fn"]), json!(["cmd", "fn"])),
-            ("windows", json!(["cmd", "win"]), json!(["win"])),
             ("windows", json!(["a", "tab"]), json!([])),
         ] {
             let raw = json!({
@@ -2481,6 +2495,33 @@ mod tests {
             };
             assert_eq!(json!(names.project(&held)), expected);
         }
+    }
+
+    #[test]
+    fn command_results_wire_never_emits_rejected_alt_win_or_bare_skipped() {
+        let results = vec![
+            CommandResult::failed("cmd_1", "invalid_coordinates"),
+            CommandResult::skipped("cmd_2", "prior_command_failed"),
+            CommandResult::interrupted("cmd_3", "interrupted"),
+        ];
+        let raw = build_command_results_json(
+            &results,
+            &["Ctrl".into(), "Alt".into(), "Win".into(), "Shift".into()],
+        );
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            parsed["held_modifiers"],
+            json!(["ctrl", "option", "cmd", "shift"]),
+            "wire held_modifiers must normalize Windows alt/win to option/cmd"
+        );
+        let items = parsed["results"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["status"], "failed");
+        assert_eq!(items[0]["code"], "invalid_coordinates");
+        assert_eq!(items[1]["status"], "failed");
+        assert_eq!(items[1]["code"], "prior_command_failed");
+        assert_eq!(items[2]["status"], "failed");
+        assert_eq!(items[2]["code"], "interrupted");
     }
 
     #[test]

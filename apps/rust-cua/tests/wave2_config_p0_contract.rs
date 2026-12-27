@@ -1,4 +1,4 @@
-//! Configuration and runtime contract tests.
+//! Wave 2-A configuration and runtime contract tests.
 //!
 //! Covers: `SessionRetentionPolicy` defaults/TOML round-trip, UI-legal
 //! cross-page values validating together (no cascade bombs), bearer word vs

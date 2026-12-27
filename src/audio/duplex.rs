@@ -1,6 +1,6 @@
 //! Unified anti-self-excitation voice/system-audio duplex gate (`AudioDuplexGate`).
 //!
-//! Implements the duplex-gate contract (section 4):
+//! Strictly implements `USER_MESSAGE_AND_TOOL_MAPPING_63A.md` §4 (lines 166–190):
 //! - Before the first audible TTS sample is submitted, closes mic and system
 //!   loopback egress, increments `tx_generation`, flushes residual/unclean
 //!   preroll, asks every active uplink to drain and send `audio_clear`, and
@@ -723,7 +723,7 @@ impl AudioDuplexGate {
     /// Acquire the pre-speech anti-self-excitation gate before submitting any
     /// non-silent audio sample to the playback device.
     ///
-    /// Order enforced verbatim from the duplex-gate contract:
+    /// Order enforced verbatim from 63a §4:
     /// 1. Check PTT / near-end human speech / mute / E-stop.
     /// 2. Close mic & system-audio raw egress, increment `tx_generation`, clear
     ///    unclean preroll & selector hold.

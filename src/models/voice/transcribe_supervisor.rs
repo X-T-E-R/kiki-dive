@@ -1,6 +1,6 @@
-//! Handy `EngineSupervisor` parent-side supervisor for `voice-transcribe.exe`.
+//! Handy `EngineSupervisor` parent-side supervisor for `voice-transcribe.exe` (owned by W3).
 //!
-//! Ported from upstream Handy (`Handy/src-tauri/src/engine_supervisor/supervisor.rs`,
+//! Ported from Handy (`donors/Handy/src-tauri/src/engine_supervisor/supervisor.rs`,
 //! author: cjpais, v0.10.3 / snapshot `da0efb5`, MIT license), adapted to Kiki Dive:
 //! - The parent NEVER links `transcribe-cpp-sys`; it speaks the shared plain-data
 //!   wire protocol in `cua_contract::transcribe_wire`.

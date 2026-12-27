@@ -1,6 +1,6 @@
 //! Gemini Live setup, media and function-response framing.
 //!
-//! Ported from `upstream lymvista/DeskDive (src/models/brain/gemini_live.rs)`, without the
+//! Ported from `donors/DeskDive/src/models/brain/gemini_live.rs`, without the
 //! socket driver: this module owns endpoint normalization and wire messages.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};

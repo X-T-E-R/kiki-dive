@@ -1,5 +1,5 @@
 //! Dynamic 7-item system tray icon, tooltip, and menu synchronized with `AssistantSnapshot`
-//! and authoritative capsule visibility.
+//! and authoritative capsule visibility (`63A §5.4`).
 //!
 //! The UI owns the native tray: it shows what [`derive_tray`] says and sends
 //! menu choices to [`run_tray_action`].
@@ -135,7 +135,7 @@ pub fn tray_takeover_label(snapshot: &AssistantSnapshot) -> (&'static str, bool)
     }
 }
 
-/// Pure, deterministic 7-item tray menu specification.
+/// Pure, deterministic 7-item tray menu specification (`63A §5.4`).
 #[must_use]
 pub fn build_tray_menu_spec(
     snapshot: &AssistantSnapshot,

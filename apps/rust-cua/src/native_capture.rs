@@ -1,13 +1,13 @@
-//! Low-latency Windows native video capture for full desktop Skydive streaming.
+//! Low-latency Windows native video capture for Form B Skydive streaming.
 //!
-//! Architecture aligned with the Skydive latency audit and upstream `obs-studio`
-//! (`plugins/win-capture/duplicator-monitor-capture.c`,
-//! `libobs-winrt/winrt-capture.cpp`),
+//! Architecture aligned with `SKYDIVE_LATENCY_AUDIT_63A.md` §4–5,
+//! `donors/obs-studio/plugins/win-capture/duplicator-monitor-capture.c`,
+//! `donors/obs-studio/libobs-winrt/winrt-capture.cpp`,
 //! `freefall/src/backend/win_capture.rs`, and `OpenDive/src/media/capture.rs`:
 //! - Authoritative baseline observation (`observation_id`, display `bounds`,
 //!   and geometry re-binding) stays exclusively on E1 (`CoreIpcRequest::Observe`).
 //! - Passive video streaming bypasses E1 JPEG/MessagePack/Named-Pipe IPC on
-//!   the full desktop build and uses a persistent capture pipeline:
+//!   Windows Form B and uses a persistent capture pipeline:
 //!   1. **DXGI Desktop Duplication** (`windows-capture::DxgiDuplicationApi`) with
 //!      persistent D3D11 device + reusable `StagingTexture`, `AcquireNextFrame(0)`
 //!      non-blocking poll, `AccessLost` auto-recreate, and cached Win32 cursor sprite.
@@ -2955,9 +2955,13 @@ impl FocusController for Win32WindowFocusHost {
     }
 }
 
+const DEFAULT_MONITOR_REFRESH_TTL: Duration = Duration::from_millis(500);
+
 struct DisplayRuntimeState {
     policy: DisplayPolicy,
     monitors: Vec<MonitorInfo>,
+    monitors_refreshed_at: Option<Instant>,
+    monitor_refresh_ttl: Duration,
     active_monitor_id: Option<String>,
     active_bounds: Rect,
     max_patch_budget: Option<u64>,
@@ -2966,7 +2970,7 @@ struct DisplayRuntimeState {
     last_window_key: Option<(usize, Rect)>,
 }
 
-/// Hybrid full-build `FrameSource` + `DisplayController`:
+/// Hybrid Form B `FrameSource` + `DisplayController`:
 /// - Supports `desktop` (`primary_only`, `main_with_strip` within configured max
 ///   dimensions and patch budget, and `follow_pointer` via atomic transitions)
 ///   and Windows single-app / single-window WGC focus mode (constant-resolution
@@ -3000,6 +3004,8 @@ impl HybridSkydiveFrameSource {
             display_state: Arc::new(Mutex::new(DisplayRuntimeState {
                 policy: DisplayPolicy::default(),
                 monitors: Vec::new(),
+                monitors_refreshed_at: None,
+                monitor_refresh_ttl: DEFAULT_MONITOR_REFRESH_TTL,
                 active_monitor_id: monitor_id.clone(),
                 active_bounds: initial_bounds,
                 max_patch_budget: Some(DEFAULT_VIDEO_PATCH_BUDGET),
@@ -3040,6 +3046,8 @@ impl HybridSkydiveFrameSource {
             e1,
             display_state: Arc::new(Mutex::new(DisplayRuntimeState {
                 policy,
+                monitors_refreshed_at: (!monitors.is_empty()).then(Instant::now),
+                monitor_refresh_ttl: DEFAULT_MONITOR_REFRESH_TTL,
                 monitors,
                 active_monitor_id: active_id.clone(),
                 active_bounds: initial_bounds,
@@ -3071,6 +3079,17 @@ impl HybridSkydiveFrameSource {
     pub fn with_max_patch_budget(self, budget: Option<u64>) -> Self {
         if let Ok(mut guard) = self.display_state.lock() {
             guard.max_patch_budget = budget;
+        }
+        self
+    }
+
+    /// Configures how long passive capture may reuse a verified E1 `ListMonitors` snapshot
+    /// on live OS displays (where `verify_live_monitor` already checks OS monitor presence
+    /// per tick with zero IPC). `Duration::ZERO` refreshes every tick.
+    #[must_use]
+    pub fn with_monitor_refresh_ttl(self, ttl: Duration) -> Self {
+        if let Ok(mut guard) = self.display_state.lock() {
+            guard.monitor_refresh_ttl = ttl;
         }
         self
     }
@@ -3134,6 +3153,11 @@ impl HybridSkydiveFrameSource {
                 .display_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.monitors_refreshed_at = if monitors.is_empty() {
+                None
+            } else {
+                Some(Instant::now())
+            };
             guard.monitors = monitors;
             resolve_authorized_displays(&guard.monitors, &guard.policy)
                 .into_iter()
@@ -3145,6 +3169,51 @@ impl HybridSkydiveFrameSource {
             pipelines.retain(|id, _| authorized_ids.contains(id));
         }
         let _ = authorized_ids;
+    }
+
+    fn invalidate_monitor_cache(&self) {
+        if let Ok(mut guard) = self.display_state.lock() {
+            guard.monitors_refreshed_at = None;
+        }
+    }
+
+    fn can_reuse_cached_monitors(&self) -> bool {
+        let guard = self
+            .display_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.monitor_refresh_ttl.is_zero() || guard.monitors.is_empty() {
+            return false;
+        }
+        let Some(refreshed_at) = guard.monitors_refreshed_at else {
+            return false;
+        };
+        if refreshed_at.elapsed() >= guard.monitor_refresh_ttl {
+            return false;
+        }
+        // On Windows, real OS displays (`\\.\DISPLAY*`) are verified on every tick via
+        // local Win32 `verify_live_monitor()` (zero IPC), so E1 `ListMonitors` can be
+        // safely throttled by TTL without delaying hot-unplug detection. Synthetic/fake
+        // displays (such as B3-F8 unplug tests) continue querying E1 directly.
+        #[cfg(windows)]
+        {
+            let Some(active_id) = guard.active_monitor_id.as_deref() else {
+                return false;
+            };
+            if !active_id.starts_with(r"\\.\") {
+                return false;
+            }
+            if guard.policy.strategy == DisplayStrategy::MainWithStrip {
+                let authorized = resolve_authorized_displays(&guard.monitors, &guard.policy);
+                return !authorized.is_empty()
+                    && authorized.iter().all(|m| m.id.starts_with(r"\\.\"));
+            }
+            true
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
     }
 
     fn snapshot_display_target(
@@ -3855,11 +3924,15 @@ impl FrameSource for HybridSkydiveFrameSource {
                 }
             }
 
-            // B3-F8: Always re-verify authoritative E1 display topology on EVERY passive
-            // capture tick before grabbing pixels from native DXGI/WGC/GDI or E1.
-            // If topology cannot be verified or the active authorized monitor vanished,
-            // pause immediately (`DisplayDisconnected`) with 0 frames pushed.
-            if self.refresh_live_monitors_from_e1().await.is_err() {
+            // B3-F8: Verify authoritative display topology before grabbing pixels.
+            // On live Windows OS displays (`\\.\DISPLAY*`), native capture calls
+            // `win_impl::verify_live_monitor()` on every tick with zero IPC, so E1
+            // `ListMonitors` can be throttled by `monitor_refresh_ttl` (default 500ms)
+            // instead of hammering Named Pipe IPC at 15fps. Synthetic/non-OS displays
+            // and expired/invalidated snapshots always refresh immediately from E1.
+            if !self.can_reuse_cached_monitors()
+                && self.refresh_live_monitors_from_e1().await.is_err()
+            {
                 return Ok(CapturedVideoFrame::paused(
                     FocusPauseReason::DisplayDisconnected,
                 ));
@@ -3934,15 +4007,18 @@ impl FrameSource for HybridSkydiveFrameSource {
                         if err.contains("authorized_display_unplugged")
                             && chosen_id.starts_with(r"\\.\") =>
                     {
+                        self.invalidate_monitor_cache();
                         // B3-F8: Real OS monitor disappeared between ListMonitors and capture.
                         return Ok(CapturedVideoFrame::paused(
                             FocusPauseReason::DisplayDisconnected,
                         ));
                     }
                     Err(err) if err.contains("authorized_display_geometry_changed") => {
+                        self.invalidate_monitor_cache();
                         return Ok(CapturedVideoFrame::target_transition(None));
                     }
                     Err(err) => {
+                        self.invalidate_monitor_cache();
                         tracing::debug!(%err, "Native Windows passive capture unavailable; using verified E1 ObservePassive");
                     }
                 }
@@ -4761,5 +4837,117 @@ mod tests {
         );
         assert!(achieved_fps >= 15.0, "expected >= 15 FPS, got {achieved_fps:.2}");
         assert!(active_fps >= 15.0, "expected active >= 15 FPS, got {active_fps:.2}");
+    }
+
+    #[test]
+    fn monitor_cache_ttl_throttles_real_os_displays_but_never_synthetic_or_invalidated() {
+        let cap = HybridSkydiveFrameSource::new(
+            E1Client::new(std::path::PathBuf::from(
+                r"\\.\pipe\rustcua-nonexistent-cache-test",
+            )),
+            Some("primary".to_owned()),
+            Rect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            Duration::from_millis(33),
+        );
+        // Synthetic monitor ID (such as FakeDesktop in B3-F8 unplug tests) must never reuse cache.
+        cap.update_monitors(vec![MonitorInfo {
+            id: "primary".to_owned(),
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            scale_factor: 1.0,
+            primary: true,
+            work_area: None,
+        }]);
+        assert!(
+            !cap.can_reuse_cached_monitors(),
+            "synthetic monitor ids must bypass ListMonitors TTL cache for B3-F8 unplug immediacy"
+        );
+
+        #[cfg(windows)]
+        {
+            let os_cap = HybridSkydiveFrameSource::new(
+                E1Client::new(std::path::PathBuf::from(
+                    r"\\.\pipe\rustcua-nonexistent-cache-test-os",
+                )),
+                Some(r"\\.\DISPLAY1".to_owned()),
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 3840,
+                    height: 2160,
+                },
+                Duration::from_millis(33),
+            );
+            os_cap.update_monitors(vec![MonitorInfo {
+                id: r"\\.\DISPLAY1".to_owned(),
+                bounds: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 3840,
+                    height: 2160,
+                },
+                scale_factor: 1.5,
+                primary: true,
+                work_area: None,
+            }]);
+            assert!(
+                os_cap.can_reuse_cached_monitors(),
+                "real OS monitor should reuse cached topology inside TTL"
+            );
+
+            os_cap.invalidate_monitor_cache();
+            assert!(
+                !os_cap.can_reuse_cached_monitors(),
+                "explicit invalidation (e.g. after capture error) must immediately force E1 ListMonitors"
+            );
+
+            // Re-populate and verify empty topology clears cache.
+            os_cap.update_monitors(vec![MonitorInfo {
+                id: r"\\.\DISPLAY1".to_owned(),
+                bounds: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 3840,
+                    height: 2160,
+                },
+                scale_factor: 1.5,
+                primary: true,
+                work_area: None,
+            }]);
+            assert!(os_cap.can_reuse_cached_monitors());
+            os_cap.update_monitors(Vec::new());
+            assert!(
+                !os_cap.can_reuse_cached_monitors(),
+                "empty monitor list must never be cached"
+            );
+
+            // TTL=0 disables caching completely.
+            let uncached = os_cap.with_monitor_refresh_ttl(Duration::ZERO);
+            uncached.update_monitors(vec![MonitorInfo {
+                id: r"\\.\DISPLAY1".to_owned(),
+                bounds: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 3840,
+                    height: 2160,
+                },
+                scale_factor: 1.5,
+                primary: true,
+                work_area: None,
+            }]);
+            assert!(
+                !uncached.can_reuse_cached_monitors(),
+                "Duration::ZERO TTL must disable ListMonitors caching"
+            );
+        }
     }
 }

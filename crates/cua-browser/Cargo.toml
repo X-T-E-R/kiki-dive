@@ -3,7 +3,7 @@ name = "cua-browser"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Thin Ego Lite CLI launcher for Kiki Dive (ego.v1)"
+description = "Thin Ego Lite CLI launcher for RustCUA (ego.v1)"
 license = "MIT OR Apache-2.0"
 
 [lints]

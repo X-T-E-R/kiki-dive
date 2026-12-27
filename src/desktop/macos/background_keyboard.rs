@@ -1,5 +1,5 @@
-// Ported from upstream vercel-labs/agent-desktop (crates/macos/src/actions/background_keyboard.rs:1-74)
-// Ported from upstream vercel-labs/agent-desktop (crates/macos/src/input/keyboard/keyboard_event.rs:8-12,41-92,219-260)
+// Ported from donors/agent-desktop/crates/macos/src/actions/background_keyboard.rs:1-74
+// Ported from donors/agent-desktop/crates/macos/src/input/keyboard/keyboard_event.rs:8-12,41-92,219-260
 
 //! Keyboard input for an element that already holds its application's
 //! keyboard focus. The key events go to the application's process only: the

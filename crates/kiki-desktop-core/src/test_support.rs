@@ -300,6 +300,8 @@ pub(crate) fn chat_result(summary: &str) -> rust_cua::brain_run::BrainRunResult 
         model: model.clone(),
         local_only: false,
         completed: true,
+        verified: false,
+        verification_evidence: Vec::new(),
         hit_round_limit: false,
         summary: summary.to_owned(),
         actions_planned: 0,

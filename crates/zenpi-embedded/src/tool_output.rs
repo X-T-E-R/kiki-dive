@@ -4,6 +4,15 @@
 #[path = "tool_output/redaction.rs"]
 mod redaction;
 
+/// Redact arbitrary text/log bytes from stream start using zenpi's credential
+/// redactor so secrets spanning chunk boundaries never leak across offset reads.
+pub fn redact_bytes_stream(raw: &[u8]) -> Vec<u8> {
+    let mut redactor = redaction::OutputRedactor::default();
+    let mut out = redactor.feed(raw);
+    out.extend_from_slice(&redactor.finish(true));
+    out
+}
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, VecDeque};

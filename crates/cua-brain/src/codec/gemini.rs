@@ -1,6 +1,6 @@
 //! Gemini Computer Use dialect (`computerUse`, `ENVIRONMENT_BROWSER`).
 //!
-//! Donor reference: `upstream trycua/cua (libs/python/agent/cua_agent/loops/gemini.py:348-353,574-659,805-827)`.
+//! Donor reference: `donors/cua/libs/python/agent/cua_agent/loops/gemini.py:348-353,574-659,805-827`.
 //! Coordinates are normalized to `[0, 1000]` relative to the delivered view and
 //! always pass through [`CoordMapper::norm1000_to_source_norm`]; missing
 //! coordinates are hard errors and never default to `(0, 0)` or the center.

@@ -1,4 +1,4 @@
-//! Resident `UserMessageDeliveryService` for the full desktop build.
+//! Resident Form B `UserMessageDeliveryService` (`USER_MESSAGE_AND_TOOL_MAPPING_63A.md` §2–§4).
 //!
 //! Architecture:
 //! - Linearization point is the local SQLite commit (`DeliveryStore::admit`),
@@ -150,7 +150,7 @@ pub struct EntrySnapshot {
 }
 
 /// Direct submission request usable both from `DeliveryPort` (in-process) and
-/// from full-build local IPC (`IpcRequest::DeliverySubmit`).
+/// from Form B local IPC (`IpcRequest::DeliverySubmit`).
 #[derive(Clone, Debug)]
 pub struct DeliverySubmitRequest {
     pub session_id: String,
@@ -284,7 +284,7 @@ impl Default for CoordinatorState {
 pub type AudioBackendFactory =
     Arc<dyn Fn() -> Result<Arc<dyn AudioBackend>, String> + Send + Sync>;
 
-/// Resident user-message delivery & TTS scheduler for the full desktop build.
+/// Resident Form B user-message delivery & TTS scheduler.
 pub struct UserMessageDeliveryService {
     store: DeliveryStore,
     event_hub: RuntimeEventHub,

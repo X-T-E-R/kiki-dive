@@ -13,7 +13,8 @@ use fast_image_resize::{
     ResizeOptions as FirResizeOptions, Resizer as FirResizer,
     images::{CroppedImage as FirCroppedImage, Image as FirImage, ImageRef as FirImageRef},
 };
-use image::{RgbaImage, imageops};
+pub use image::RgbaImage;
+use image::imageops;
 use thiserror::Error;
 use xxhash_rust::xxh3::{xxh3_64, xxh3_128};
 
@@ -876,7 +877,7 @@ fn validate_source_dimensions(frame: &RgbaImage, bounds: Rect) -> Result<(), Sou
     Ok(())
 }
 
-fn validate_roi(bounds: Rect, roi: Rect) -> Result<(), SourceFrameError> {
+pub(crate) fn validate_roi(bounds: Rect, roi: Rect) -> Result<(), SourceFrameError> {
     if roi.width == 0 || roi.height == 0 {
         return Err(SourceFrameError::InvalidRoi { bounds, roi });
     }
@@ -1062,6 +1063,20 @@ pub fn resize_rgba_cropped(
     dst_h: u32,
     filter: ResizeFilter,
 ) -> Result<RgbaImage, String> {
+    resize_rgba_cropped_with_opacity(source, crop, dst_w, dst_h, filter, false)
+}
+
+/// Same as [`resize_rgba_cropped`], with an explicit `known_opaque` hint so
+/// guaranteed-opaque desktop capture sources (such as Win32 GDI `Dib::capture`)
+/// skip scanning all pixels for alpha transparency.
+pub fn resize_rgba_cropped_with_opacity(
+    source: &RgbaImage,
+    crop: Option<(u32, u32, u32, u32)>,
+    dst_w: u32,
+    dst_h: u32,
+    filter: ResizeFilter,
+    known_opaque: bool,
+) -> Result<RgbaImage, String> {
     if dst_w == 0 || dst_h == 0 {
         return Err(format!("invalid target resize dimensions {dst_w}x{dst_h}"));
     }
@@ -1076,7 +1091,7 @@ pub fn resize_rgba_cropped(
     let mut dst_buf = vec![0u8; total_bytes];
     let mut dst = FirImage::from_slice_u8(dst_w, dst_h, &mut dst_buf, FirPixelType::U8x4)
         .map_err(|e| format!("fast_image_resize dst error: {e}"))?;
-    let opaque = is_fully_opaque_rgba_region(source, crop);
+    let opaque = known_opaque || is_fully_opaque_rgba_region(source, crop);
     let options = FirResizeOptions::new()
         .resize_alg(FirResizeAlg::Convolution(fir_filter_type(filter)))
         .use_alpha(!opaque);
@@ -1117,6 +1132,16 @@ pub fn fit_rgba_inside(
     max_size: Option<(u32, u32)>,
     filter: ResizeFilter,
 ) -> Result<Option<RgbaImage>, String> {
+    fit_rgba_inside_with_opacity(source, max_size, filter, false)
+}
+
+/// Same as [`fit_rgba_inside`] with a `known_opaque` fast-path hint.
+pub fn fit_rgba_inside_with_opacity(
+    source: &RgbaImage,
+    max_size: Option<(u32, u32)>,
+    filter: ResizeFilter,
+    known_opaque: bool,
+) -> Result<Option<RgbaImage>, String> {
     let Some((mw, mh)) = max_size else {
         return Ok(None);
     };
@@ -1130,7 +1155,7 @@ pub fn fit_rgba_inside(
     let scale = (f64::from(mw) / f64::from(w)).min(f64::from(mh) / f64::from(h));
     let out_w = (f64::from(w) * scale).round().max(1.0) as u32;
     let out_h = (f64::from(h) * scale).round().max(1.0) as u32;
-    resize_rgba(source, out_w, out_h, filter).map(Some)
+    resize_rgba_cropped_with_opacity(source, None, out_w, out_h, filter, known_opaque).map(Some)
 }
 
 /// Sampled FNV-1a 64-bit pixel digest matching `win32-native` and `cua-kiki-bridge`.
@@ -1193,6 +1218,28 @@ pub fn render_view_raster_with_filter(
     max_size: Option<(u32, u32)>,
     filter: ResizeFilter,
 ) -> Result<(RgbaImage, Rect), SourceFrameError> {
+    let (raster, resolved_roi) = render_view_raster_cow_with_filter(
+        source_frame,
+        source_bounds,
+        roi,
+        max_size,
+        filter,
+        false,
+    )?;
+    Ok((raster.into_owned(), resolved_roi))
+}
+
+/// Zero-clone variant of [`render_view_raster_with_filter`]: returns
+/// [`std::borrow::Cow::Borrowed`] when the full source frame is delivered without
+/// cropping or downscaling, avoiding a 31.6 MiB 4K `RgbaImage::clone()`.
+pub fn render_view_raster_cow_with_filter<'a>(
+    source_frame: &'a RgbaImage,
+    source_bounds: Rect,
+    roi: Option<Rect>,
+    max_size: Option<(u32, u32)>,
+    filter: ResizeFilter,
+    known_opaque: bool,
+) -> Result<(std::borrow::Cow<'a, RgbaImage>, Rect), SourceFrameError> {
     let roi = roi.unwrap_or(source_bounds);
     validate_roi(source_bounds, roi)?;
     if let Some((mw, mh)) = max_size
@@ -1244,14 +1291,16 @@ pub fn render_view_raster_with_filter(
             let width = (f64::from(cw) * scale).round().max(1.0) as u32;
             let height = (f64::from(ch) * scale).round().max(1.0) as u32;
             let crop_opt = (!is_full_frame).then_some((crop_x, crop_y, cw, ch));
-            resize_rgba_cropped(source_frame, crop_opt, width, height, filter)
-                .map_err(SourceFrameError::ResizeFailed)?
+            std::borrow::Cow::Owned(
+                resize_rgba_cropped_with_opacity(source_frame, crop_opt, width, height, filter, known_opaque)
+                    .map_err(SourceFrameError::ResizeFailed)?,
+            )
         }
         _ => {
             if is_full_frame {
-                source_frame.clone()
+                std::borrow::Cow::Borrowed(source_frame)
             } else {
-                imageops::crop_imm(source_frame, crop_x, crop_y, cw, ch).to_image()
+                std::borrow::Cow::Owned(imageops::crop_imm(source_frame, crop_x, crop_y, cw, ch).to_image())
             }
         }
     };
@@ -1294,9 +1343,272 @@ pub fn encode_png_rgba(
     Ok(out)
 }
 
-/// Encode an RGBA image to JPEG using SIMD `jpeg-encoder` with configurable
-/// quality (`1..=100`) and chroma subsampling (`S444` default preserves UI text).
-pub fn encode_jpeg_rgba(
+#[cfg(all(windows, feature = "wic-jpeg"))]
+mod wic_jpeg {
+    use std::cell::RefCell;
+    use std::mem::ManuallyDrop;
+
+    use cua_contract::{JPEG_QUALITY_MAX, JPEG_QUALITY_MIN, JpegSubsampling};
+    use image::RgbaImage;
+    use windows::Win32::Foundation::{HGLOBAL, RPC_E_CHANGED_MODE};
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR,
+        IWICImagingFactory, WICBitmapEncoderNoCache, WICJpegYCrCbSubsampling420,
+        WICJpegYCrCbSubsampling444,
+    };
+    use windows::Win32::System::Com::StructuredStorage::{
+        CreateStreamOnHGlobal, GetHGlobalFromStream, PROPBAG2,
+    };
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        STREAM_SEEK_CUR,
+    };
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    use windows::Win32::System::Variant::{
+        VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_R4, VT_UI1,
+    };
+    use windows::core::PWSTR;
+
+    /// Cap retained thread-local 24bpp BGR scratch capacity at 96 MiB so multi-monitor
+    /// virtual desktops (e.g. 6400x3200 = 58.6 MiB BGR) reuse scratch without per-frame
+    /// page-fault churn while still bounding extreme allocations.
+    const MAX_RETAINED_BGR_BYTES: usize = 96 * 1024 * 1024;
+
+    struct WicThreadState {
+        factory: Option<IWICImagingFactory>,
+        bgr_scratch: Vec<u8>,
+    }
+
+    impl WicThreadState {
+        const fn new() -> Self {
+            Self {
+                factory: None,
+                bgr_scratch: Vec::new(),
+            }
+        }
+
+        fn factory(&mut self) -> Result<&IWICImagingFactory, String> {
+            if self.factory.is_none() {
+                // SAFETY: CoInitializeEx initializes COM for this thread; RPC_E_CHANGED_MODE
+                // means COM is already initialized in another apartment and usable for WIC.
+                let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                if hr.is_err() && hr != RPC_E_CHANGED_MODE {
+                    return Err(format!("WIC CoInitializeEx failed: {hr}"));
+                }
+                // SAFETY: CLSID_WICImagingFactory is a standard in-proc COM class.
+                let factory: IWICImagingFactory = unsafe {
+                    CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                }
+                .map_err(|e| format!("WIC factory creation failed: {e}"))?;
+                self.factory = Some(factory);
+            }
+            self.factory
+                .as_ref()
+                .ok_or_else(|| "WIC factory unavailable".to_owned())
+        }
+    }
+
+    thread_local! {
+        static WIC_STATE: RefCell<WicThreadState> = const { RefCell::new(WicThreadState::new()) };
+    }
+
+    struct GlobalLockGuard(HGLOBAL);
+    impl Drop for GlobalLockGuard {
+        fn drop(&mut self) {
+            // SAFETY: self.0 was locked by GlobalLock immediately before constructing this guard.
+            let _ = unsafe { GlobalUnlock(self.0) };
+        }
+    }
+
+    fn variant_f32(value: f32) -> VARIANT {
+        VARIANT {
+            Anonymous: VARIANT_0 {
+                Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                    vt: VT_R4,
+                    wReserved1: 0,
+                    wReserved2: 0,
+                    wReserved3: 0,
+                    Anonymous: VARIANT_0_0_0 { fltVal: value },
+                }),
+            },
+        }
+    }
+
+    fn variant_u8(value: u8) -> VARIANT {
+        VARIANT {
+            Anonymous: VARIANT_0 {
+                Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                    vt: VT_UI1,
+                    wReserved1: 0,
+                    wReserved2: 0,
+                    wReserved3: 0,
+                    Anonymous: VARIANT_0_0_0 { bVal: value },
+                }),
+            },
+        }
+    }
+
+    fn rgba_to_bgr24_into(rgba: &[u8], out: &mut Vec<u8>) {
+        let pixels = rgba.as_chunks::<4>().0;
+        let bgr_len = pixels.len() * 3;
+        out.clear();
+        out.reserve(bgr_len);
+        {
+            let spare = &mut out.spare_capacity_mut()[..bgr_len];
+            for (dst, px) in spare.as_chunks_mut::<3>().0.iter_mut().zip(pixels) {
+                dst[0].write(px[2]);
+                dst[1].write(px[1]);
+                dst[2].write(px[0]);
+            }
+        }
+        // SAFETY: `spare` covers all `bgr_len` bytes and every 3-byte pixel was written above.
+        unsafe { out.set_len(bgr_len) };
+    }
+
+    pub(crate) fn encode_jpeg_rgba_wic(
+        image: &RgbaImage,
+        quality: u8,
+        subsampling: JpegSubsampling,
+    ) -> Result<Vec<u8>, String> {
+        let (w, h) = image.dimensions();
+        if w == 0 || h == 0 {
+            return Err(format!("invalid JPEG dimensions {w}x{h}"));
+        }
+        let stride = w
+            .checked_mul(3)
+            .ok_or_else(|| format!("JPEG stride overflow for width {w}"))?;
+        let q = quality.clamp(JPEG_QUALITY_MIN, JPEG_QUALITY_MAX);
+        let q_f32 = f32::from(q) / 100.0;
+        let sub_val = match subsampling {
+            JpegSubsampling::S444 => WICJpegYCrCbSubsampling444.0 as u8,
+            JpegSubsampling::S420 => WICJpegYCrCbSubsampling420.0 as u8,
+        };
+
+        WIC_STATE.with(|cell| {
+            let mut state = cell.borrow_mut();
+            let result = (|| -> Result<Vec<u8>, String> {
+                let factory = state.factory()?.clone();
+
+                // SAFETY: CreateStreamOnHGlobal(null, true) allocates a growable memory stream
+                // owned by the returned IStream and freed automatically when the stream drops.
+                let stream = match unsafe { CreateStreamOnHGlobal(HGLOBAL::default(), true) } {
+                    Ok(stream) => stream,
+                    Err(e) => {
+                        state.factory = None;
+                        return Err(format!("WIC CreateStreamOnHGlobal failed: {e}"));
+                    }
+                };
+                // SAFETY: GUID_ContainerFormatJpeg is a valid static GUID and factory is live.
+                let encoder = match unsafe {
+                    factory.CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null())
+                } {
+                    Ok(encoder) => encoder,
+                    Err(e) => {
+                        state.factory = None;
+                        return Err(format!("WIC CreateEncoder(JPEG) failed: {e}"));
+                    }
+                };
+                // SAFETY: stream is a valid writable IStream.
+                unsafe { encoder.Initialize(&stream, WICBitmapEncoderNoCache) }
+                    .map_err(|e| format!("WIC encoder.Initialize failed: {e}"))?;
+
+                let mut frame_opt = None;
+                let mut bag_opt = None;
+                // SAFETY: out pointers receive newly created WIC frame encoder and property bag.
+                unsafe { encoder.CreateNewFrame(&mut frame_opt, &mut bag_opt) }
+                    .map_err(|e| format!("WIC CreateNewFrame failed: {e}"))?;
+                let frame = frame_opt.ok_or_else(|| "WIC CreateNewFrame returned null frame".to_owned())?;
+                let bag = bag_opt.ok_or_else(|| "WIC CreateNewFrame returned null property bag".to_owned())?;
+
+                // UTF-16 NUL-terminated encoder property names matching wincodec.h.
+                let mut name_quality: Vec<u16> = "ImageQuality\0".encode_utf16().collect();
+                let mut name_subsampling: Vec<u16> =
+                    "JpegYCrCbSubsampling\0".encode_utf16().collect();
+                let props = [
+                    PROPBAG2 {
+                        pstrName: PWSTR(name_quality.as_mut_ptr()),
+                        ..Default::default()
+                    },
+                    PROPBAG2 {
+                        pstrName: PWSTR(name_subsampling.as_mut_ptr()),
+                        ..Default::default()
+                    },
+                ];
+                let values = [variant_f32(q_f32), variant_u8(sub_val)];
+                // SAFETY: `props` and `values` both have length 2 and stay alive across `Write`.
+                unsafe { bag.Write(2, props.as_ptr(), values.as_ptr()) }
+                    .map_err(|e| format!("WIC property bag Write failed: {e}"))?;
+
+                // SAFETY: `bag` is the property bag returned by `CreateNewFrame`.
+                unsafe { frame.Initialize(&bag) }
+                    .map_err(|e| format!("WIC frame.Initialize failed: {e}"))?;
+                // SAFETY: dimensions are validated non-zero.
+                unsafe { frame.SetSize(w, h) }
+                    .map_err(|e| format!("WIC frame.SetSize failed: {e}"))?;
+
+                let mut fmt = GUID_WICPixelFormat24bppBGR;
+                // SAFETY: `fmt` points to a valid writable GUID.
+                unsafe { frame.SetPixelFormat(&mut fmt) }
+                    .map_err(|e| format!("WIC frame.SetPixelFormat failed: {e}"))?;
+                if fmt != GUID_WICPixelFormat24bppBGR {
+                    return Err("WIC JPEG encoder rejected 24bppBGR pixel format".to_owned());
+                }
+
+                rgba_to_bgr24_into(image.as_raw(), &mut state.bgr_scratch);
+                // SAFETY: `state.bgr_scratch` has exact length `h * stride` in 24bpp BGR order.
+                unsafe { frame.WritePixels(h, stride, &state.bgr_scratch) }
+                    .map_err(|e| format!("WIC frame.WritePixels failed: {e}"))?;
+                // SAFETY: all `h` scanlines were written.
+                unsafe { frame.Commit() }
+                    .map_err(|e| format!("WIC frame.Commit failed: {e}"))?;
+                // SAFETY: frame committed; flush JPEG container to `stream`.
+                unsafe { encoder.Commit() }
+                    .map_err(|e| format!("WIC encoder.Commit failed: {e}"))?;
+
+                let mut pos: u64 = 0;
+                // SAFETY: Seeking 0 from STREAM_SEEK_CUR reads the exact written byte count.
+                unsafe { stream.Seek(0, STREAM_SEEK_CUR, Some(&mut pos)) }
+                    .map_err(|e| format!("WIC stream.Seek failed: {e}"))?;
+                let written_len = usize::try_from(pos)
+                    .map_err(|_| format!("WIC encoded size {pos} overflows usize"))?;
+                if written_len < 4 {
+                    return Err(format!("WIC encoded JPEG too short ({written_len} bytes)"));
+                }
+
+                // SAFETY: `stream` was created via `CreateStreamOnHGlobal`.
+                let hglobal = unsafe { GetHGlobalFromStream(&stream) }
+                    .map_err(|e| format!("WIC GetHGlobalFromStream failed: {e}"))?;
+                // SAFETY: `hglobal` is live while `stream` is alive.
+                let alloc_len = unsafe { GlobalSize(hglobal) };
+                if written_len > alloc_len {
+                    return Err(format!(
+                        "WIC written length {written_len} exceeds HGLOBAL allocation {alloc_len}"
+                    ));
+                }
+                // SAFETY: `hglobal` is valid; guard guarantees `GlobalUnlock` runs on every exit.
+                let ptr = unsafe { GlobalLock(hglobal) };
+                if ptr.is_null() {
+                    return Err("WIC GlobalLock returned null".to_owned());
+                }
+                let _unlock = GlobalLockGuard(hglobal);
+                // SAFETY: `ptr` is valid for `written_len <= alloc_len` bytes while locked.
+                let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), written_len) };
+                if slice[0] != 0xFF || slice[1] != 0xD8 {
+                    return Err("WIC output missing JPEG SOI marker".to_owned());
+                }
+                Ok(slice.to_vec())
+            })();
+
+            if state.bgr_scratch.capacity() > MAX_RETAINED_BGR_BYTES {
+                state.bgr_scratch = Vec::new();
+            }
+            result
+        })
+    }
+}
+
+/// Software SIMD `jpeg-encoder` fallback shared across all platforms and Form A.
+pub(crate) fn encode_jpeg_rgba_software(
     image: &RgbaImage,
     quality: u8,
     subsampling: JpegSubsampling,
@@ -1317,6 +1629,29 @@ pub fn encode_jpeg_rgba(
         .encode(image.as_raw(), w, h, jpeg_encoder::ColorType::Rgba)
         .map_err(|e| format!("JPEG encode failed: {e}"))?;
     Ok(out)
+}
+
+/// Encode an RGBA image to JPEG with configurable quality (`1..=100`) and chroma
+/// subsampling (`S444` default preserves UI text).
+///
+/// On Windows Form B builds (`feature = "wic-jpeg"`), prefers native OS WIC
+/// hardware/system JPEG encoding with thread-local factory reuse and seamlessly
+/// falls back to SIMD `jpeg-encoder` if COM/WIC is unavailable.
+pub fn encode_jpeg_rgba(
+    image: &RgbaImage,
+    quality: u8,
+    subsampling: JpegSubsampling,
+) -> Result<Vec<u8>, String> {
+    #[cfg(all(windows, feature = "wic-jpeg"))]
+    {
+        match wic_jpeg::encode_jpeg_rgba_wic(image, quality, subsampling) {
+            Ok(bytes) => return Ok(bytes),
+            Err(err) => {
+                tracing::debug!(%err, "WIC JPEG encode failed; falling back to software jpeg-encoder");
+            }
+        }
+    }
+    encode_jpeg_rgba_software(image, quality, subsampling)
 }
 
 /// Encode an RGBA view raster to JPEG or PNG for wire delivery with configurable options.
@@ -2400,5 +2735,161 @@ mod tests {
         let expected_first = (total - SOURCE_POOL_MAX_SLOTS - SOURCE_POOL_EVICTED_LIMIT + 1) as u64;
         assert_eq!(pool.evicted_ids().first().copied(), Some(expected_first));
         assert_eq!(pool.len(), SOURCE_POOL_MAX_SLOTS);
+    }
+
+    #[test]
+    fn render_view_raster_cow_borrows_without_clone_when_uncropped_and_unscaled() {
+        let bounds = Rect {
+            x: 0,
+            y: 0,
+            width: 64,
+            height: 48,
+        };
+        let frame = RgbaImage::from_pixel(64, 48, Rgba([12, 34, 56, 255]));
+        let (cow, resolved) = render_view_raster_cow_with_filter(
+            &frame,
+            bounds,
+            None,
+            None,
+            ResizeFilter::FastBilinear,
+            true,
+        )
+        .expect("full frame cow");
+        assert_eq!(resolved, bounds);
+        assert!(
+            matches!(cow, std::borrow::Cow::Borrowed(_)),
+            "uncropped unscaled view must borrow source_frame without cloning"
+        );
+        assert_eq!(cow.as_raw().as_ptr(), frame.as_raw().as_ptr());
+
+        let roi = Rect {
+            x: 8,
+            y: 4,
+            width: 16,
+            height: 12,
+        };
+        let (cropped, resolved_roi) = render_view_raster_cow_with_filter(
+            &frame,
+            bounds,
+            Some(roi),
+            None,
+            ResizeFilter::FastBilinear,
+            true,
+        )
+        .expect("cropped cow");
+        assert_eq!(resolved_roi, roi);
+        assert!(matches!(cropped, std::borrow::Cow::Owned(_)));
+        assert_eq!(cropped.dimensions(), (16, 12));
+
+        let (scaled, _) = render_view_raster_cow_with_filter(
+            &frame,
+            bounds,
+            None,
+            Some((32, 24)),
+            ResizeFilter::FastBilinear,
+            true,
+        )
+        .expect("scaled cow");
+        assert!(matches!(scaled, std::borrow::Cow::Owned(_)));
+        assert_eq!(scaled.dimensions(), (32, 24));
+    }
+
+    fn synthetic_ui_rgba(width: u32, height: u32) -> RgbaImage {
+        let mut img = RgbaImage::new(width, height);
+        for y in 0..height {
+            for x in 0..width {
+                let r = ((x * 255) / width.max(1)) as u8;
+                let g = ((y * 255) / height.max(1)) as u8;
+                let b = (((x ^ y) * 3) & 0xFF) as u8;
+                img.put_pixel(x, y, Rgba([r, g, b, 255]));
+            }
+        }
+        img
+    }
+
+    fn rgb_mae(a: &RgbaImage, b: &RgbaImage) -> f64 {
+        assert_eq!(a.dimensions(), b.dimensions());
+        let mut sum: u64 = 0;
+        let mut channels: u64 = 0;
+        for (pa, pb) in a.pixels().zip(b.pixels()) {
+            for c in 0..3 {
+                sum += u64::from(pa[c].abs_diff(pb[c]));
+                channels += 1;
+            }
+        }
+        sum as f64 / channels.max(1) as f64
+    }
+
+    #[test]
+    fn jpeg_encoder_roundtrips_s444_s420_and_quality_bounds() {
+        let src = synthetic_ui_rgba(320, 240);
+        for subsampling in [JpegSubsampling::S444, JpegSubsampling::S420] {
+            for quality in [1u8, 85u8, 100u8] {
+                let encoded =
+                    encode_jpeg_rgba(&src, quality, subsampling).expect("encode_jpeg_rgba");
+                assert!(encoded.len() >= 4, "JPEG output must be non-empty");
+                assert_eq!(&encoded[..2], &[0xFF, 0xD8], "missing JPEG SOI marker");
+                assert_eq!(
+                    &encoded[encoded.len() - 2..],
+                    &[0xFF, 0xD9],
+                    "missing JPEG EOI marker"
+                );
+                let decoded = image::load_from_memory_with_format(&encoded, image::ImageFormat::Jpeg)
+                    .expect("independent JPEG decode")
+                    .to_rgba8();
+                assert_eq!(decoded.dimensions(), src.dimensions());
+                if quality >= 85 {
+                    let mae = rgb_mae(&src, &decoded);
+                    let limit = match subsampling {
+                        JpegSubsampling::S444 => 3.5,
+                        JpegSubsampling::S420 => 8.0,
+                    };
+                    assert!(
+                        mae < limit,
+                        "unexpectedly high RGB MAE {mae:.3} (limit {limit}) for {subsampling:?} q={quality}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(all(windows, feature = "wic-jpeg"))]
+    #[test]
+    fn wic_jpeg_direct_matches_quality_and_subsampling_contract() {
+        let src = synthetic_ui_rgba(640, 480);
+        for subsampling in [JpegSubsampling::S444, JpegSubsampling::S420] {
+            let wic_bytes = wic_jpeg::encode_jpeg_rgba_wic(&src, 85, subsampling)
+                .expect("WIC JPEG encode must succeed on Windows");
+            assert_eq!(&wic_bytes[..2], &[0xFF, 0xD8]);
+            assert_eq!(&wic_bytes[wic_bytes.len() - 2..], &[0xFF, 0xD9]);
+            let wic_decoded =
+                image::load_from_memory_with_format(&wic_bytes, image::ImageFormat::Jpeg)
+                    .expect("decode WIC JPEG")
+                    .to_rgba8();
+            assert_eq!(wic_decoded.dimensions(), src.dimensions());
+
+            let sw_bytes = encode_jpeg_rgba_software(&src, 85, subsampling)
+                .expect("software JPEG encode");
+            let sw_decoded =
+                image::load_from_memory_with_format(&sw_bytes, image::ImageFormat::Jpeg)
+                    .expect("decode software JPEG")
+                    .to_rgba8();
+
+            let wic_mae = rgb_mae(&src, &wic_decoded);
+            let sw_mae = rgb_mae(&src, &sw_decoded);
+            assert!(
+                (wic_mae - sw_mae).abs() < 1.5,
+                "WIC MAE {wic_mae:.3} diverged from software MAE {sw_mae:.3} for {subsampling:?}"
+            );
+        }
+        // S444 retains full chroma and should produce larger output than S420 on rich color gradients.
+        let s444 = wic_jpeg::encode_jpeg_rgba_wic(&src, 85, JpegSubsampling::S444).unwrap();
+        let s420 = wic_jpeg::encode_jpeg_rgba_wic(&src, 85, JpegSubsampling::S420).unwrap();
+        assert!(
+            s444.len() > s420.len(),
+            "expected S444 ({}) > S420 ({}) on chroma gradient",
+            s444.len(),
+            s420.len()
+        );
     }
 }

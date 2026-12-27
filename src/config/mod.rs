@@ -226,7 +226,7 @@ impl Default for SessionRetentionPolicy {
     }
 }
 
-/// `[voice]` configuration section (optional; omitted from TOML when default).
+/// Wave 3 `[voice]` configuration section (optional; omitted from TOML when default).
 ///
 /// Stores non-secret selection bindings, residency TTLs, and references (`spec_ref`)
 /// to private versioned custom provider definitions stored in `EnvFileStore`.
@@ -582,6 +582,10 @@ pub enum DefaultEngine {
     Chat,
 }
 
+/// Default total wall-clock budget for Operator tasks (15 minutes).
+/// `0` in contract or config selects the automatic finite default without clamping explicit larger values.
+pub const DEFAULT_OPERATOR_TIMEOUT_MS: u64 = 900_000;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ControlSettings {
@@ -598,6 +602,8 @@ pub struct ControlSettings {
     pub min_speech_ms: u64,
     pub max_session_micro_usd: Option<u64>,
     pub model_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_timeout_ms: Option<u64>,
     pub monitor_id: Option<String>,
     pub verify_roi: Option<Rect>,
     pub action_block_enabled: bool,
@@ -620,12 +626,41 @@ impl Default for ControlSettings {
             min_speech_ms: 100,
             max_session_micro_usd: None,
             model_timeout_secs: None,
+            operator_timeout_ms: None,
             monitor_id: None,
             verify_roi: None,
             action_block_enabled: false,
             x11_repeat_key_gap_ms: None,
             speech_eot: None,
         }
+    }
+}
+
+impl ControlSettings {
+    /// Resolve the monotonic task timeout in milliseconds for an Operator task.
+    ///
+    /// Precedence (design §2.5 + configurable override):
+    /// 1. Explicit positive `contract_timeout_ms` (never clamped to 600s).
+    /// 2. Explicit positive engine-level task timeout (e.g. SkyDive `timeout_secs * 1000`).
+    /// 3. Configured `control.operator_timeout_ms` (`Some(0)` disables artificial wall-clock cap;
+    ///    `Some(ms)` uses that cap).
+    /// 4. Fallback `DEFAULT_OPERATOR_TIMEOUT_MS` (900_000 ms).
+    #[must_use]
+    pub fn effective_operator_timeout_ms(
+        &self,
+        contract_timeout_ms: Option<u64>,
+        engine_timeout_ms: Option<u64>,
+    ) -> u64 {
+        if let Some(ms) = contract_timeout_ms.filter(|&ms| ms > 0) {
+            return ms;
+        }
+        if let Some(ms) = engine_timeout_ms.filter(|&ms| ms > 0) {
+            return ms;
+        }
+        if let Some(ms) = self.operator_timeout_ms {
+            return ms;
+        }
+        DEFAULT_OPERATOR_TIMEOUT_MS
     }
 }
 
@@ -840,7 +875,7 @@ impl Default for SkydiveVideoSettings {
     }
 }
 
-/// Structured SkyDive runtime preferences persisted in `deskdive.toml`.
+/// Structured SkyDive runtime preferences persisted in `deskdive.toml` (63A §4.1/4.5/4.9).
 /// Raw tokens and API keys are never persisted here; only non-secret references.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -909,7 +944,7 @@ impl Default for SkydiveSettings {
     }
 }
 
-/// Least-privilege tool policy for the embedded general-chat engine.
+/// Least-privilege tool policy for the embedded general-chat engine (63A §4.6).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChatToolsSettings {
@@ -1825,7 +1860,7 @@ impl AppConfig {
                 .validate()
                 .map_err(|error| FieldIssue::nested_at(["providers", name], error.to_string()))?;
         }
-        // Validate brain fallback order: known providers, no duplicates or self-reference.
+        // Validate brain fallback order (63A §4.2): known providers, no duplicates or self-reference.
         {
             let mut seen = std::collections::BTreeSet::new();
             let primary = self.routing.brain.provider();
@@ -1849,7 +1884,7 @@ impl AppConfig {
                 }
             }
         }
-        // Validate assist slots.
+        // Validate assist slots (63A §4.3).
         for (slot_name, slot) in [
             ("assist.vision", self.assist.vision.as_ref()),
             ("assist.ocr", self.assist.ocr.as_ref()),
@@ -1865,7 +1900,7 @@ impl AppConfig {
                 }
             }
         }
-        // Validate SkyDive settings.
+        // Validate SkyDive settings (63A §4.1/4.5).
         for (field, has_secret) in [
             ("skydive.model", looks_secret(&self.skydive.model)),
             (
@@ -1949,7 +1984,7 @@ impl AppConfig {
                 return Err(FieldIssue::new("skydive.video.fps", "must be 0 (auto) or at most 240", "需为 0（自动）或不超过 240"));
             }
         }
-        // Validate chat settings.
+        // Validate chat settings (63A §4.2/4.6).
         if prose_has_secret(&self.chat.system_prompt) {
             return Err(FieldIssue::new("chat.system_prompt", "remove literal credentials from settings", "疑似包含密钥，请移除"));
         }
@@ -1962,7 +1997,7 @@ impl AppConfig {
         {
             return Err(FieldIssue::new("chat.tools.workspace_root", "invalid or secret-bearing path", "路径无效或疑似包含密钥"));
         }
-        // Validate targets & tools settings.
+        // Validate targets & tools settings (63A §4.6).
         for (id, dev) in &self.targets.devices {
             if id.trim().is_empty() {
                 return Err(FieldIssue::new("targets.devices", "invalid target device id", "设备标识不能为空"));
@@ -2709,16 +2744,21 @@ hz = 500
     }
 
     #[test]
-    fn default_config_has_empty_skydive_gateway_base_url() {
+    fn default_config_contains_zero_private_domains() {
         let cfg = AppConfig::default();
         assert!(cfg.ui.skydive_gateway.base_url.is_empty());
         let serialized = toml::to_string(&cfg).expect("serialize default config");
-        let reparsed = AppConfig::from_toml_str(&serialized).expect("reparse default config");
-        assert!(reparsed.ui.skydive_gateway.base_url.is_empty());
+        let lower = serialized.to_ascii_lowercase();
+        for forbidden in ["zjuam.art", "kaimu-pdm-xp", "dev-winsrv", "assistant-pve"] {
+            assert!(
+                !lower.contains(forbidden),
+                "default AppConfig must not contain private identifier {forbidden}"
+            );
+        }
     }
 
     #[test]
-    fn extended_config_fields_roundtrip_and_control_config_maps_coexistence() {
+    fn pack_d_63a_fields_roundtrip_and_control_config_maps_coexistence() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("deskdive.toml");
         let source = r#"
@@ -2822,7 +2862,7 @@ credential_ref = "DOCS_MCP_TOKEN"
 allowed_tools = ["search_docs"]
 "#;
         fs::write(&path, source).expect("write deskdive.toml");
-        let cfg = AppConfig::from_file(&path).expect("parse extended deskdive.toml");
+        let cfg = AppConfig::from_file(&path).expect("parse 63A deskdive.toml");
         assert_eq!(cfg.control.default_engine, Some(DefaultEngine::Skydive));
         assert_eq!(cfg.ui.skydive_gateway.media_mode, SkydiveMediaMode::Direct);
         assert_eq!(cfg.routing.brain_fallbacks.len(), 1);
@@ -2840,7 +2880,7 @@ allowed_tools = ["search_docs"]
         assert!(!cfg.chat.tools.enable_run_command);
         assert!(cfg.chat.tools.enable_host_delivery);
 
-        // Verify ControlConfig faithfully maps coexistence & deadband_px.
+        // Verify ControlConfig faithfully maps coexistence & deadband_px (63A §4.4 fix).
         let ctrl = ControlConfig::from(&cfg);
         assert_eq!(ctrl.coexistence.operation_mode, OperationMode::BackgroundStrict);
         assert!(ctrl.coexistence.auto_yield);
@@ -2848,8 +2888,8 @@ allowed_tools = ["search_docs"]
         assert!((ctrl.deadband_px - 12.0).abs() < f64::EPSILON);
 
         // Round-trip through TOML serialization without loss.
-        let serialized = toml::to_string_pretty(&cfg).expect("serialize extended config");
-        let reparsed = AppConfig::from_toml_str(&serialized).expect("reparse extended config");
+        let serialized = toml::to_string_pretty(&cfg).expect("serialize 63A config");
+        let reparsed = AppConfig::from_toml_str(&serialized).expect("reparse 63A config");
         assert_eq!(reparsed, cfg);
         assert!(!dir.path().join("config.toml").exists());
     }

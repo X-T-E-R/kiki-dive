@@ -1,6 +1,6 @@
 //! Public checks send no credentials. Only --auth opens authenticated realtime sessions.
 //!
-//! Ported from upstream DeskDive `src/doctor.rs` for the single-binary crate.
+//! Ported from `donors/DeskDive/src/doctor.rs` for the single-binary crate.
 //! Linux probing uses the shared session decision and does not scan X11
 //! extensions from a second dependency.
 

@@ -2,17 +2,15 @@
 
 //! Live CPR L2 contract test (explicitly `#[ignore]`).
 //!
-//! Run only with an authorized relay endpoint, key, and relay IP:
-//! `CPR_L2_BASE_URL=https://... CPR_L2_KEY_PATH=/path/to/key CPR_L2_RELAY_IP=<ip> cargo test --manifest-path crates/cua-brain/Cargo.toml --features skydive-client --test skydive_l2_live -- --ignored --nocapture`
+//! Run only with an authorized test key:
+//! `cargo test --manifest-path crates/cua-brain/Cargo.toml --features skydive-client --test skydive_l2_live -- --ignored --nocapture`
 //!
-//! Optional `CPR_L2_RELAY_PORT_MIN` / `CPR_L2_RELAY_PORT_MAX` override the
-//! expected relay candidate port range (defaults to `40000..=40031`).
-//! The credential is read from `CPR_L2_KEY_PATH` (defaulting to
-//! `skydive-l2-test.key` in the current directory) and is never
-//! printed, logged, or embedded in errors. Missing/unreadable/empty key input
-//! fails the ignored test instead of reporting a false pass. Desktop control is
-//! replaced by a recording mock E1 sink; the RTC media track defaults to the
-//! isolated credential-free worker process.
+//! The credential is read from `KIKI_SKYDIVE_L2_KEY_PATH` (or legacy
+//! `CPR_L2_KEY_PATH`), defaulting to `$HOME/.kiki/secrets/skydive-l2-test.key`,
+//! and is never printed, logged, or embedded in errors. Missing/unreadable/empty
+//! key input fails the ignored test instead of reporting a false pass. Desktop
+//! control is replaced by a recording mock E1 sink; the RTC media track defaults
+//! to the isolated credential-free worker process.
 //!
 //! This test is a network-loopback contract over a synthetic RGB picture and a
 //! recording E1 sink. It verifies P2/P3/P4, P1 direct/relay signaling, media
@@ -39,15 +37,18 @@ use cua_brain::skydive::transport::{
 use cua_brain::skydive::{BootstrapRequest, SkydiveClient, SkydiveError};
 use cua_contract::{CoreAction, ExecutionEpoch, Rect};
 
-const DEFAULT_L2_KEY_PATH: &str = "skydive-l2-test.key";
+const DEFAULT_L2_KEY_REL_PATH: &str = ".kiki/secrets/skydive-l2-test.key";
 const LIVE_WINDOW: Duration = Duration::from_secs(120);
-const DEFAULT_RELAY_IP: &str = "203.0.113.10";
+const RELAY_IP: &str = "34.168.67.51";
 
-fn configured_relay_ip() -> String {
-    std::env::var("CPR_L2_RELAY_IP")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_RELAY_IP.to_owned())
+fn default_l2_key_path() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .map_or_else(
+            || PathBuf::from("$HOME").join(DEFAULT_L2_KEY_REL_PATH),
+            |home| home.join(DEFAULT_L2_KEY_REL_PATH),
+        )
 }
 
 /// Loads the L2 credential strictly: missing, unreadable, or empty input is a
@@ -55,14 +56,15 @@ fn configured_relay_ip() -> String {
 fn load_l2_key_strict(path: Option<&Path>) -> Result<String, String> {
     let resolved = match path {
         Some(explicit) => explicit.to_path_buf(),
-        None => std::env::var("CPR_L2_KEY_PATH")
+        None => std::env::var("KIKI_SKYDIVE_L2_KEY_PATH")
+            .or_else(|_| std::env::var("CPR_L2_KEY_PATH"))
             .ok()
             .filter(|value| !value.trim().is_empty())
-            .map_or_else(|| PathBuf::from(DEFAULT_L2_KEY_PATH), PathBuf::from),
+            .map_or_else(default_l2_key_path, PathBuf::from),
     };
     let raw = std::fs::read_to_string(&resolved).map_err(|err| {
         format!(
-            "L2 credential file {} is unavailable ({:?}); set CPR_L2_KEY_PATH to an authorized key file",
+            "L2 credential file {} is unavailable ({:?}); set KIKI_SKYDIVE_L2_KEY_PATH to an authorized key file",
             resolved.display(),
             err.kind()
         )
@@ -108,29 +110,16 @@ fn truthy_env(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn configured_relay_port_range() -> (u32, u32) {
-    let min = std::env::var("CPR_L2_RELAY_PORT_MIN")
-        .ok()
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .unwrap_or(40000);
-    let max = std::env::var("CPR_L2_RELAY_PORT_MAX")
-        .ok()
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .unwrap_or(40031);
-    (min, max.max(min))
-}
-
-fn extract_relay_candidate_ports(sdp: &str, relay_ip: &str) -> Vec<u32> {
-    let (min_port, max_port) = configured_relay_port_range();
+fn extract_relay_candidate_ports(sdp: &str) -> Vec<u32> {
     let mut ports = Vec::new();
     for line in sdp.lines() {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("a=candidate:") {
             let parts: Vec<&str> = rest.split_whitespace().collect();
             if parts.len() >= 6
-                && parts[4] == relay_ip
+                && parts[4] == RELAY_IP
                 && let Ok(port) = parts[5].parse::<u32>()
-                && (min_port..=max_port).contains(&port)
+                && (40000..=40031).contains(&port)
             {
                 ports.push(port);
             }
@@ -139,13 +128,13 @@ fn extract_relay_candidate_ports(sdp: &str, relay_ip: &str) -> Vec<u32> {
     ports
 }
 
-fn sdp_matches_relay_endpoint(sdp: &str, relay_ip: &str) -> bool {
+fn sdp_matches_relay_endpoint(sdp: &str) -> bool {
     let has_c_line = sdp.lines().any(|line| {
         line.trim()
             .strip_prefix("c=IN IP4 ")
-            .is_some_and(|rest| rest.trim_start().starts_with(relay_ip))
+            .is_some_and(|rest| rest.trim_start().starts_with(RELAY_IP))
     });
-    let ports = extract_relay_candidate_ports(sdp, relay_ip);
+    let ports = extract_relay_candidate_ports(sdp);
     !ports.is_empty() && (has_c_line || !ports.is_empty())
 }
 
@@ -511,14 +500,13 @@ async fn skydive_l2_live_contract() -> Result<(), Box<dyn std::error::Error>> {
             .with_session_created_timeout(Duration::from_secs(15));
         match relay_client.connect(&relay_request).await {
             Ok(outcome) => {
-                let relay_ip = configured_relay_ip();
-                let relay_ports = extract_relay_candidate_ports(&outcome.answer_sdp, &relay_ip);
+                let relay_ports = extract_relay_candidate_ports(&outcome.answer_sdp);
                 eprintln!(
-                    "[L2] P1 cpr_relay: http_status={} session_id_len={} echoed_media_mode={:?} relay_ip={relay_ip} relay_ports={relay_ports:?} relay_sdp_match={} platform={:?} keys={}",
+                    "[L2] P1 cpr_relay: http_status={} session_id_len={} echoed_media_mode={:?} relay_ip={RELAY_IP} relay_ports={relay_ports:?} relay_sdp_match={} platform={:?} keys={}",
                     outcome.http_status,
                     outcome.session_id.len(),
                     outcome.echoed_media_mode,
-                    sdp_matches_relay_endpoint(&outcome.answer_sdp, &relay_ip),
+                    sdp_matches_relay_endpoint(&outcome.answer_sdp),
                     outcome.created.platform,
                     outcome.created.keys.len()
                 );
@@ -530,8 +518,8 @@ async fn skydive_l2_live_contract() -> Result<(), Box<dyn std::error::Error>> {
                     "P1 cpr_relay must echo x-cpr-skydive-media-mode: cpr_relay"
                 );
                 assert!(
-                    sdp_matches_relay_endpoint(&outcome.answer_sdp, &relay_ip),
-                    "P1 cpr_relay answer SDP must carry {relay_ip} with a candidate port in 40000..=40031"
+                    sdp_matches_relay_endpoint(&outcome.answer_sdp),
+                    "P1 cpr_relay answer SDP must carry {RELAY_IP} with a candidate port in 40000..=40031"
                 );
                 assert!(
                     outcome.created.platform.is_some() || !outcome.created.keys.is_empty(),

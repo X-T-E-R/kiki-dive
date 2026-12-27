@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproducible verification for the Kiki Dive C ABI + UniFFI SDK workspace.
+# Reproducible verification for the WU-1.2 RustCUA C ABI + UniFFI SDK workspace.
 # Runs: header generation + --check, fmt check, clippy, workspace tests,
 #       real C consumer compile/link, offline C smoke, live C smoke against a
 #       loopback Named Pipe / UDS E1 stub, and UniFFI Python binding generation.

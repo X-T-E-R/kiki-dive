@@ -1082,7 +1082,7 @@ test('B5, B6, B17: screenshotId/observationId geometry guard, out-of-bounds inva
   }
 });
 
-test('B9, B10, B11, B14, B15, B18: windows 13 fields & error normalization, monitor aliases, key invalid_input, clipboard formats, and 5-tool schema contract', async () => {
+test('B9, B10, B11, B14, B15, B18: windows 13 fields & error normalization, monitor aliases, key invalid_input, clipboard formats, and 6-tool schema contract', async () => {
   const workDir = await makeTmpDir('b9-b18');
   const drv = createMockDriver({
     listWindows() {
@@ -1208,8 +1208,8 @@ test('B9, B10, B11, B14, B15, B18: windows 13 fields & error normalization, moni
     assert.equal(clipItem.hasText, false);
     assert.deepEqual(clipItem.formats, ['PNG', 'CF_DIB']);
 
-    // B18: strictly 5 tools, schema exposes screenshotId/observationId, reasoningEffort, and double/right click docs
-    assert.deepEqual(DIVE_TOOLS.map((t) => t.name), ['dive_targets', 'dive_observe', 'dive_act', 'dive_windows', 'dive_run']);
+    // B18: strictly 6 tools, schema exposes screenshotId/observationId, reasoningEffort, contract/control schemas, and double/right click docs
+    assert.deepEqual(DIVE_TOOLS.map((t) => t.name), ['dive_targets', 'dive_observe', 'dive_act', 'dive_windows', 'dive_run', 'dive_control']);
     const actTool = DIVE_TOOLS.find((t) => t.name === 'dive_act');
     assert.ok(actTool.parameters.properties.screenshotId);
     assert.ok(actTool.parameters.properties.observationId);

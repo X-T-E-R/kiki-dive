@@ -305,7 +305,7 @@ fn point_xy(value: &Value) -> Option<(f64, f64)> {
 }
 
 /// Formats normalized `desktop_act` target coordinates `[0,1]` as percentages
-/// (matching the frontend fallback convention).
+/// (matching the Wave 2 frontend fallback convention).
 fn format_norm_point_zh(x: f64, y: f64) -> String {
     if (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) {
         format!("({:.0}%, {:.0}%)", x * 100.0, y * 100.0)
@@ -582,7 +582,7 @@ fn summarize_file_action_zh(prefix: &str, arguments: &Value) -> String {
 }
 
 /// Produces a concise, natural Chinese action summary (`summaryZh`) for any
-/// tool call, used directly by the timeline UI.
+/// tool call, used directly by the Wave 2 timeline UI.
 pub(crate) fn summarize_tool_call_zh(tool_name: &str, arguments: &Value) -> String {
     let trimmed = tool_name.trim();
     let lower = trimmed.to_ascii_lowercase();

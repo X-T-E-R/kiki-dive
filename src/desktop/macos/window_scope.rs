@@ -1,4 +1,4 @@
-// Ported from upstream trycua/cua (libs/cua-driver/rust/crates/platform-macos/src/ax/window_scope.rs:1-449)
+// Ported from donors/cua/libs/cua-driver/rust/crates/platform-macos/src/ax/window_scope.rs:1-449
 
 //! Pure decision logic for scoping an AX walk to one requested CGWindowID.
 //!

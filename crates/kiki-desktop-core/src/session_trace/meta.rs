@@ -30,7 +30,7 @@ pub(super) struct SessionsMetaStore {
     pub(super) version: u32,
     #[serde(default)]
     pub(super) sessions: BTreeMap<String, SessionSidecarMeta>,
-    /// Persistent pointer to the active or stopped-resumable conversation.
+    /// Persistent pointer to the active or stopped-resumable conversation (`63A §5.2`).
     /// Protects the conversation's real log header ID and media directory from auto-retention
     /// until the user starts `+ 新会话` or manually deletes that session.
     #[serde(default, skip_serializing_if = "Option::is_none")]

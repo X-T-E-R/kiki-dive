@@ -1,9 +1,9 @@
-//! Falsifiable regression tests for the shell runtime geometry contract:
+//! Falsifiable regression tests for Pack C / 63A §5.1 shell runtime geometry:
 //! - Three-state zero-clip transparent capsule frames (Orb 52/68, Bar 280x44/296x60, Card 404x(152..520)/420x(h+16))
 //! - Single-owner `SHADOW_PAD = 8` (never double-padded; ceil physical rounding at 150% / 225% DPI)
 //! - Expand-from-anchor growth direction (down near top, up near bottom) without overwriting orb anchor
 //! - Physical-pixel mixed-DPI monitor selection and clamping (P1-03)
-//! - Explicit JSON `"position": null` on `CapsuleStateEvent` + verified hide readback (P1-01)
+//! - Explicit JSON `"position": null` on `CapsuleStateEvent` + verified hide readback (P1-01, 63A §5.1)
 
 use kiki_desktop_core::capsule::{
     CapsuleStateEvent,
@@ -214,8 +214,8 @@ fn p1_03_off_screen_drags_fall_back_to_nearest_monitor_by_physical_distance() {
 }
 
 #[test]
-fn zero_clip_three_state_dimensions_and_dpi_ceil_match_contract() {
-    // Visible sizes + single-owner SHADOW_PAD = 8 on each side.
+fn zero_clip_three_state_dimensions_and_dpi_ceil_match_63a_contract() {
+    // 63A §5.1 visible sizes + single-owner SHADOW_PAD = 8 on each side.
     assert_eq!(SHADOW_PAD, 8.0);
     assert_eq!(ORB_VISIBLE_SIZE, (52.0, 52.0));
     assert_eq!(ORB_SIZE, (68.0, 68.0));

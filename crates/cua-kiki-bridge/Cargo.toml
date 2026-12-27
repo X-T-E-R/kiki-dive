@@ -3,7 +3,7 @@ name = "cua-kiki-bridge"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Thin model-free desktop driver bridge and keyless stdio MCP server for Kiki Dive"
+description = "Thin model-free Form A Kiki CUA driver bridge and keyless stdio MCP server"
 license = "MIT OR Apache-2.0"
 
 [[bin]]
@@ -13,7 +13,7 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
-# Minimal desktop bridge dependency set: no model/BYOK, recording,
+# Form A dependency set is deliberately minimal: no model/BYOK, recording,
 # audio, TUI, HTTP, CLI-parser or browser crates (check_architecture.py A2).
 [dependencies]
 base64 = "0.23"

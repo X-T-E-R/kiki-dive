@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Ported from upstream Handy/src-tauri/src/memory.rs:1-57
+// Ported from donors/Handy/src-tauri/src/memory.rs:1-57
 // (author: cjpais, Handy v0.10.3 / snapshot da0efb5, MIT license).
 //
 //! glibc allocator tuning (Linux GNU only).

@@ -1,6 +1,6 @@
-//! Full single binary for RustCUA.
+//! Form B single binary for RustCUA.
 //!
-//! Ported from upstream DeskDive `src/main.rs`, `doctor.rs`, `headless.rs` and
+//! Ported from `donors/DeskDive/src/main.rs`, `doctor.rs`, `headless.rs` and
 //! `interactive.rs`. Every client command reaches the single E1 service on the
 //! local IPC endpoint. Local launch and attach share one route: either attach
 //! to the resident service or start it first. No client command creates a
@@ -91,7 +91,7 @@ fn parse_feedback_cause(value: &str) -> Result<FeedbackCause, &'static str> {
     version,
     color = clap::ColorChoice::Never,
     about = "Control your desktop and browser from one local service.",
-    after_help = "EXAMPLES\n  kikidive run --prompt \"Summarize the active window\"\n  kikidive mcp --print-config\n  kikidive history list\n  kikidive doctor"
+    after_help = "EXAMPLES\n  rust-cua run --prompt \"Summarize the active window\"\n  rust-cua mcp --print-config\n  rust-cua history list\n  rust-cua doctor"
 )]
 pub struct Cli {
     /// Emit one machine-readable JSON result.
@@ -175,6 +175,105 @@ pub enum Command {
         #[command(subcommand)]
         action: WindowsAction,
     },
+    /// Delegate and control bounded Kiki Dive Operator tasks.
+    Operator {
+        #[command(subcommand)]
+        action: OperatorAction,
+    },
+}
+
+#[derive(Clone, Subcommand)]
+pub enum OperatorAction {
+    /// Submit a JSON OperatorTaskContract (v1) or OperatorRunRequest envelope (v2) from a UTF-8 file or stdin (`-` / `--stdin`).
+    Run {
+        /// Path to the UTF-8 contract/envelope JSON file, or `-` to read from stdin.
+        #[arg(long, value_name = "PATH|-")]
+        task: Option<String>,
+        /// Read UTF-8 contract or Operator v2 run envelope JSON from stdin (equivalent to `--task -`).
+        #[arg(long)]
+        stdin: bool,
+        /// Optional pre-allocated UUID for recovery across disconnects.
+        #[arg(long, value_name = "UUID")]
+        task_id: Option<Uuid>,
+        /// Return immediately with an ack/TaskView handle instead of waiting for terminal receipt.
+        #[arg(long)]
+        detach: bool,
+    },
+    /// Execute any Operator v2 control op (`discover|list|status|inspect|artifact|wait|cancel`) from JSON stdin or file.
+    Control {
+        /// Read UTF-8 OperatorControlV2 JSON from stdin.
+        #[arg(long)]
+        stdin: bool,
+        /// Optional path to a UTF-8 OperatorControlV2 JSON file, or `-` to read from stdin.
+        #[arg(long, value_name = "PATH|-")]
+        input: Option<String>,
+    },
+    /// Query progress events, session state, active sessions (`--active`), or receipt for an Operator task.
+    Status {
+        /// Task UUID returned by `operator run` (optional when `--active`, `--session-id`, or `--submission-id` is set).
+        task_id: Option<Uuid>,
+        /// List all active (running / paused_human / awaiting_input) Operator sessions for plugin state recovery.
+        #[arg(long)]
+        active: bool,
+        /// Optional logical Operator v2 session UUID.
+        #[arg(long, value_name = "UUID")]
+        session_id: Option<Uuid>,
+        /// Optional submission UUID to query delivery/idempotency status.
+        #[arg(long, value_name = "UUID")]
+        submission_id: Option<Uuid>,
+        /// Return events with `seq > after_seq`.
+        #[arg(long, default_value_t = 0)]
+        after_seq: u64,
+        /// Maximum number of events per page.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Stream NDJSON TaskView updates until finished (mutually exclusive with --json).
+        #[arg(long)]
+        follow: bool,
+    },
+    /// Send an in-scope steering correction to a running Operator task.
+    Steer {
+        /// Task UUID returned by `operator run`.
+        task_id: Uuid,
+        /// Non-empty steering text.
+        #[arg(long)]
+        text: String,
+        /// Optional idempotency UUID for this steer submission.
+        #[arg(long, value_name = "UUID")]
+        submission_id: Option<Uuid>,
+    },
+    /// Request graceful cancellation of a running Operator task.
+    Cancel {
+        /// Task UUID returned by `operator run`.
+        task_id: Uuid,
+    },
+    /// Discover available engines, models, targets, software tools, or v2 schema topics.
+    Discover {
+        /// Drill-down scope (summary|models|targets|tools|schema).
+        #[arg(long, default_value = "summary")]
+        scope: String,
+        /// Optional schema topic when `--scope schema`.
+        #[arg(long)]
+        topic: Option<String>,
+        /// Optional engine filter (auto|byok|skydive).
+        #[arg(long)]
+        engine: Option<String>,
+        /// Optional provider filter (also required when `--refresh` is set).
+        #[arg(long)]
+        provider: Option<String>,
+        /// Optional target filter.
+        #[arg(long)]
+        target: Option<String>,
+        /// Actively probe one configured BYOK provider's live `/models` endpoint.
+        #[arg(long)]
+        refresh: bool,
+        /// Pagination cursor from a previous discover response.
+        #[arg(long)]
+        cursor: Option<String>,
+        /// Maximum entries per page.
+        #[arg(long)]
+        limit: Option<usize>,
+    },
 }
 
 #[derive(Clone, clap::Args)]
@@ -225,6 +324,12 @@ pub struct McpArgs {
     /// Print a local stdio server configuration and exit.
     #[arg(long)]
     pub print_config: bool,
+    /// Start the resident daemon in headless mode when auto-launching.
+    #[arg(long)]
+    pub headless: bool,
+    /// Attach only to an already-running resident daemon; fail with service_unavailable if offline.
+    #[arg(long)]
+    pub no_auto_launch: bool,
 }
 
 #[derive(Clone, clap::Args)]
@@ -293,9 +398,9 @@ pub enum SkydiveAction {
     Status,
     /// Query the CPR account usage snapshot (or the local model usage ledger).
     Usage {
-        /// CPR gateway base URL (defaults to ui.skydive_gateway.base_url in config).
-        #[arg(long)]
-        endpoint: Option<String>,
+        /// CPR gateway base URL.
+        #[arg(long, default_value = SKYDIVE_DEFAULT_ENDPOINT)]
+        endpoint: String,
         /// Read the local model usage ledger instead of the CPR usage endpoint.
         #[arg(long)]
         local_ledger: bool,
@@ -305,15 +410,15 @@ pub enum SkydiveAction {
     },
     /// Resolve the primary TBO selection.
     Tbo {
-        /// CPR gateway base URL (defaults to ui.skydive_gateway.base_url in config).
-        #[arg(long)]
-        endpoint: Option<String>,
+        /// CPR gateway base URL.
+        #[arg(long, default_value = SKYDIVE_DEFAULT_ENDPOINT)]
+        endpoint: String,
     },
     /// Submit feedback through the CPR feedback endpoint.
     Feedback {
-        /// CPR gateway base URL (defaults to ui.skydive_gateway.base_url in config).
-        #[arg(long)]
-        endpoint: Option<String>,
+        /// CPR gateway base URL.
+        #[arg(long, default_value = SKYDIVE_DEFAULT_ENDPOINT)]
+        endpoint: String,
         /// Feedback cause.
         #[arg(long, value_parser = parse_feedback_cause)]
         cause: FeedbackCause,
@@ -476,14 +581,6 @@ fn management_app_config(cli: &Cli) -> Result<(PathBuf, AppConfig), Error> {
     Ok((path, app))
 }
 
-fn resolve_skydive_relay_target(
-    cli: &Cli,
-    explicit: Option<&str>,
-) -> Result<skydive_cli::SkydiveRelayTarget, Error> {
-    let app = app_config(cli)?;
-    skydive_cli::SkydiveRelayTarget::resolve(&app, explicit)
-}
-
 fn output_locale(cli: &Cli) -> Locale {
     if cli.json {
         return Locale::En;
@@ -510,14 +607,15 @@ async fn launch_resident(
     hud: HudOptions,
     config_path: PathBuf,
     headless: bool,
-) -> Result<DaemonServer, Error> {
-    crate::resident_daemon::launch_resident_daemon(
+) -> Result<(DaemonServer, Arc<cua_devices::DeviceRuntime>), Error> {
+    crate::resident_daemon::launch_resident_daemon_with_device_runtime(
         app,
         hud,
         None,
         config_path,
         headless,
         false,
+        crate::resident_daemon::Backends::default(),
     )
     .await
 }
@@ -1200,9 +1298,7 @@ async fn run_skydive(cli: &Cli, action: SkydiveAction) -> Result<(), Error> {
                 print_result_localized(&value, cli.json, output_locale(cli))?;
                 return Ok(());
             }
-            let target = resolve_skydive_relay_target(cli, endpoint.as_deref())?;
-            let usage = skydive_cli::fetch_wham_usage(&target).await?;
-            let endpoint = target.endpoint();
+            let usage = skydive_cli::fetch_wham_usage(&endpoint).await?;
             if cli.json {
                 print_result_localized(&json!({"endpoint": endpoint, "usage": usage}), true, Locale::En)?;
             } else {
@@ -1221,8 +1317,7 @@ async fn run_skydive(cli: &Cli, action: SkydiveAction) -> Result<(), Error> {
             Ok(())
         }
         SkydiveAction::Tbo { endpoint } => {
-            let target = resolve_skydive_relay_target(cli, endpoint.as_deref())?;
-            let primary = skydive_cli::fetch_primary_dot(&target).await?;
+            let primary = skydive_cli::fetch_primary_dot(&endpoint).await?;
             if cli.json {
                 print_result_localized(&json!({"primary_dot": primary}), true, Locale::En)?;
             } else if primary.available {
@@ -1251,9 +1346,8 @@ async fn run_skydive(cli: &Cli, action: SkydiveAction) -> Result<(), Error> {
             session_id,
             share_email,
         } => {
-            let target = resolve_skydive_relay_target(cli, endpoint.as_deref())?;
             let receipt = skydive_cli::submit_feedback(
-                &target,
+                &endpoint,
                 cause,
                 &description,
                 share_email,
@@ -1313,6 +1407,7 @@ async fn run_skydive(cli: &Cli, action: SkydiveAction) -> Result<(), Error> {
                     gop,
                     surface_plan,
                     surfaces,
+                    ..SkydiveConnectCliOverrides::default()
                 },
             )
             .await?;
@@ -1655,16 +1750,20 @@ fn print_prompt_result(cli: &Cli, outcome: &brain_run::BrainRunOutcome) -> Resul
     Ok(())
 }
 
-/// Apply single-run CLI overrides (`--provider`, `--model`, `--reasoning-effort`)
-/// to an in-memory copy of `AppConfig` without touching `deskdive.toml` on disk.
-pub(crate) fn apply_run_overrides(
+/// Side-effect-free BYOK route override kernel shared by `run` CLI overrides and
+/// Operator v2 binding resolution (never writes `deskdive.toml`).
+pub(crate) fn apply_byok_route_overrides(
     app: &deskdive::config::AppConfig,
-    args: &RunArgs,
+    provider: Option<&str>,
+    model: Option<&str>,
+    reasoning_effort: Option<&str>,
+    disable_fallbacks: bool,
 ) -> Result<deskdive::config::AppConfig, Error> {
     let mut overridden = app.clone();
-    if let Some(provider_id) = args
-        .provider
-        .as_deref()
+    if disable_fallbacks {
+        overridden.routing.brain_fallbacks.clear();
+    }
+    if let Some(provider_id) = provider
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
@@ -1679,9 +1778,7 @@ pub(crate) fn apply_run_overrides(
         overridden.routing.brain = cua_brain::routing::RoleRoute::Named(provider_id.to_owned());
     }
     let target_provider_id = overridden.routing.brain.provider().to_owned();
-    if let Some(model_name) = args
-        .model
-        .as_deref()
+    if let Some(model_name) = model
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
@@ -1707,9 +1804,7 @@ pub(crate) fn apply_run_overrides(
             };
         }
     }
-    if let Some(raw_effort) = args
-        .reasoning_effort
-        .as_deref()
+    if let Some(raw_effort) = reasoning_effort
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
@@ -1742,6 +1837,21 @@ pub(crate) fn apply_run_overrides(
         }
     }
     Ok(overridden)
+}
+
+/// Apply single-run CLI overrides (`--provider`, `--model`, `--reasoning-effort`)
+/// to an in-memory copy of `AppConfig` without touching `deskdive.toml` on disk.
+pub(crate) fn apply_run_overrides(
+    app: &deskdive::config::AppConfig,
+    args: &RunArgs,
+) -> Result<deskdive::config::AppConfig, Error> {
+    apply_byok_route_overrides(
+        app,
+        args.provider.as_deref(),
+        args.model.as_deref(),
+        args.reasoning_effort.as_deref(),
+        false,
+    )
 }
 
 fn has_explicit_route_override(args: &RunArgs) -> bool {
@@ -1965,13 +2075,43 @@ async fn execute(cli: Cli) -> Result<(), Error> {
                 DaemonAction::Run { headless } => {
                     let (config_path, app) = management_app_config(&cli)?;
                     let hud = cli.hud_options(&app);
-                    let server = launch_resident(app, hud, config_path, headless).await?;
-                    match deskdive::daemon::run_server_until_signal(
-                        ipc_endpoint(&cli),
-                        server,
+                    let (server, device_runtime) =
+                        launch_resident(app, hud, config_path.clone(), headless).await?;
+                    let main_endpoint = ipc_endpoint(&cli);
+                    let device_endpoint = cua_devices::device_endpoint_for_main(&main_endpoint);
+                    // Generate a process-local trusted host token so untrusted external IPC
+                    // clients cannot impersonate Human/System takeover or emergency-stop clears,
+                    // while trusted local host UIs discover it via `run/device-ipc.runtime.json`
+                    // (0o600 on Unix, never written to `deskdive.toml`, stdout, or logs).
+                    let host_control_token = uuid::Uuid::new_v4().to_string();
+                    let device_server = cua_devices::DeviceIpcServer::new(
+                        device_endpoint.clone(),
+                        Arc::clone(&device_runtime),
+                        server.cancellation_token(),
                     )
-                    .await?
-                    {
+                    .with_host_control_token(host_control_token.clone());
+                    server.set_device_ipc_info(deskdive::daemon::DeviceIpcAdvertisedInfo {
+                        endpoint: device_endpoint.to_string_lossy().into_owned(),
+                        protocol_version: cua_devices::DEVICE_IPC_PROTOCOL_VERSION,
+                        capabilities: device_server.capabilities(),
+                        runtime_instance_id: device_runtime.runtime_instance().to_string(),
+                    });
+                    server.set_device_capabilities_provider(device_server.capabilities_provider());
+                    let device_ipc_task = device_server.spawn()?;
+                    let _runtime_file_guard =
+                        crate::device_runtime_file::DeviceRuntimeFileGuard::write_for_config(
+                            &config_path,
+                            &device_endpoint,
+                            device_runtime.runtime_instance(),
+                            &host_control_token,
+                        )?;
+                    let run_res =
+                        deskdive::daemon::run_server_until_signal(main_endpoint, server.clone())
+                            .await;
+                    server.cancellation_token().cancel();
+                    let _ = device_ipc_task.await;
+                    drop(_runtime_file_guard);
+                    match run_res? {
                         Some(ShutdownSignal::SigInt) => Err(Box::new(CodedError::status(
                             ExitStatusCode::SigInt,
                             false,
@@ -2058,12 +2198,47 @@ async fn execute(cli: Cli) -> Result<(), Error> {
             Ok(())
         }
         Command::Run(args) => run_command(&cli, args).await,
+        Command::Operator { action } => Box::pin(operator_command(&cli, action)).await,
         Command::Mcp(args) => {
             if args.print_config {
                 return print_mcp_config(&cli);
             }
             let _ = management_app_config(&cli)?;
-            let host = ensure_e1_service(&cli, false).await?;
+            let endpoint = ipc_endpoint(&cli);
+            let host = if args.no_auto_launch {
+                let status = resident_status(&endpoint).await.map_err(|err| -> Error {
+                    Box::new(CodedError::with_detail(
+                        ExitStatusCode::Unavailable,
+                        "service_unavailable",
+                        format!("service_unavailable: {err}"),
+                        true,
+                    ))
+                })?;
+                check_operator_config_identity_with_json(&cli, false, &status)?;
+                IpcHost::attach(Arc::new(LocalIpcClient::new(endpoint)))
+                    .await?
+                    .ok_or_else(|| -> Error {
+                        Box::new(CodedError::with_detail(
+                            ExitStatusCode::Unavailable,
+                            "service_unavailable",
+                            "service_unavailable: The local service did not answer the status probe.",
+                            true,
+                        ))
+                    })?
+            } else {
+                if cli.config.is_some()
+                    && let Ok(status) = resident_status(&endpoint).await
+                {
+                    check_operator_config_identity_with_json(&cli, false, &status)?;
+                }
+                let host = ensure_e1_service(&cli, args.headless).await?;
+                if cli.config.is_some()
+                    && let Ok(status) = resident_status(&endpoint).await
+                {
+                    check_operator_config_identity_with_json(&cli, false, &status)?;
+                }
+                host
+            };
             tracing::info!("MCP ready over the resident rust-cua service");
             let work = async {
                 mcp::serve_stdio_over_ipc(&host)
@@ -2076,6 +2251,1298 @@ async fn execute(cli: Cli) -> Result<(), Error> {
                     signal?;
                     Err(interrupted())
                 }
+            }
+        }
+    }
+}
+
+fn operator_error_exit(code: &str) -> ExitStatusCode {
+    match code {
+        "invalid_contract"
+        | "invalid_request"
+        | "invalid_cursor"
+        | "invalid_usage"
+        | "unsupported_target"
+        | "unsupported_check"
+        | "invalid_surface_plan"
+        | "incompatible_selection"
+        | "ambiguous_model"
+        | "capability_disabled"
+        | "budget_unsupported"
+        | "skill_not_found"
+        | "local_only_blocked"
+        | "handoff_source_not_found" => ExitStatusCode::Usage,
+        "config_mismatch"
+        | "model_route_unconfigured"
+        | "provider_not_found"
+        | "provider_invalid"
+        | "model_not_found"
+        | "missing_credential" => ExitStatusCode::Config,
+        "operator_unavailable"
+        | "operator_v2_unsupported"
+        | "engine_unavailable"
+        | "service_unavailable"
+        | "store_unavailable"
+        | "artifact_unavailable" => ExitStatusCode::Unavailable,
+        "busy"
+        | "desktop_busy"
+        | "resource_busy"
+        | "session_busy"
+        | "task_exists"
+        | "task_running"
+        | "id_conflict"
+        | "task_finished"
+        | "task_cancelling"
+        | "unknown_task"
+        | "task_not_found"
+        | "session_not_found"
+        | "handoff_required"
+        | "reply_to_required"
+        | "stale_reply_to"
+        | "turn_changed"
+        | "model_switch_failed"
+        | "artifact_not_found"
+        | "artifact_task_mismatch"
+        | "artifact_expired"
+        | "artifact_integrity_mismatch"
+        | "resume_unavailable"
+        | "steer_rejected" => ExitStatusCode::Blocked,
+        _ => ExitStatusCode::Runtime,
+    }
+}
+
+fn emit_operator_request_error_with_json(
+    json_stdout: bool,
+    exit: ExitStatusCode,
+    mut err: deskdive::daemon::RequestError,
+) -> Error {
+    err.detail = redact_text(&err.detail);
+    if json_stdout {
+        if let Ok(line) = serde_json::to_string(&err) {
+            let mut stdout = io::stdout().lock();
+            let _ = writeln!(stdout, "{line}");
+            let _ = stdout.flush();
+        }
+    }
+    eprintln!("operator: {}: {}", err.error, err.detail);
+    Box::new(CodedError::status(exit, false))
+}
+
+fn emit_operator_request_error(
+    cli: &Cli,
+    exit: ExitStatusCode,
+    err: deskdive::daemon::RequestError,
+) -> Error {
+    emit_operator_request_error_with_json(cli.json, exit, err)
+}
+
+fn check_operator_config_identity_with_json(
+    cli: &Cli,
+    json_stdout: bool,
+    status: &deskdive::daemon::DaemonStatus,
+) -> Result<(), Error> {
+    let Some(ref explicit_cfg) = cli.config else {
+        return Ok(());
+    };
+    let Some(ref resident_cfg) = status.config_path else {
+        return Ok(());
+    };
+    let requested_norm = std::fs::canonicalize(explicit_cfg).unwrap_or_else(|_| {
+        if explicit_cfg.is_absolute() {
+            explicit_cfg.clone()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(explicit_cfg))
+                .unwrap_or_else(|_| explicit_cfg.clone())
+        }
+    });
+    let resident_path = PathBuf::from(resident_cfg);
+    let resident_norm = std::fs::canonicalize(&resident_path).unwrap_or(resident_path);
+    if requested_norm != resident_norm {
+        return Err(emit_operator_request_error_with_json(
+            json_stdout,
+            ExitStatusCode::Config,
+            deskdive::daemon::RequestError::new(
+                "config_mismatch",
+                format!(
+                    "explicit --config '{}' does not match resident daemon config '{}'",
+                    requested_norm.display(),
+                    resident_norm.display()
+                ),
+            )
+            .with_admitted(false),
+        ));
+    }
+    Ok(())
+}
+
+fn check_operator_capability_with_json(
+    json_stdout: bool,
+    status: &deskdive::daemon::DaemonStatus,
+    require_v2: bool,
+) -> Result<(), Error> {
+    if status.operator_version != Some(deskdive::daemon::OPERATOR_PROTOCOL_VERSION) {
+        return Err(emit_operator_request_error_with_json(
+            json_stdout,
+            ExitStatusCode::Unavailable,
+            deskdive::daemon::RequestError::new(
+                "operator_unavailable",
+                "connected resident service does not advertise Operator protocol v1",
+            )
+            .with_admitted(false),
+        ));
+    }
+    if require_v2 && !status.operator_versions.contains(&2) {
+        return Err(emit_operator_request_error_with_json(
+            json_stdout,
+            ExitStatusCode::Unavailable,
+            deskdive::daemon::RequestError::new(
+                "operator_v2_unsupported",
+                "connected resident service does not advertise Operator protocol v2",
+            )
+            .with_admitted(false),
+        ));
+    }
+    Ok(())
+}
+
+/// Single-hop Operator IPC transport helper:
+/// - When `--config` is NOT specified (the common hot path), sends the business `IpcRequest`
+///   directly in ONE named-pipe roundtrip without a redundant `resident_status` pre-flight.
+/// - Only queries `resident_status` when `--config` identity must be verified, when the first
+///   request hits a transport error (e.g. daemon offline -> optional cold launch for local/session
+///   follow-ups, or v1-only daemon closing on v2 frames), or when a v1-only daemon rejects a v2
+///   frame with `protocol_mismatch`.
+#[allow(clippy::too_many_arguments)]
+fn send_operator_ipc<'a>(
+    cli: &'a Cli,
+    endpoint: &'a Path,
+    request: IpcRequest,
+    json_stdout: bool,
+    require_v2: bool,
+    auto_launch: bool,
+    offline_error_code: &'a str,
+    offline_error_detail: &'a str,
+    transport_error_code: &'a str,
+    transport_error_exit: ExitStatusCode,
+    transport_error_admitted_false: bool,
+    task_id_hint: Option<Uuid>,
+    submission_id_hint: Option<Uuid>,
+) -> futures::future::BoxFuture<'a, Result<IpcResponse, Error>> {
+    Box::pin(async move {
+    use deskdive::daemon::RequestError;
+
+    let decorate = |mut err: RequestError| -> RequestError {
+        if let Some(tid) = task_id_hint {
+            err = err.with_task_id(tid);
+        }
+        if let Some(sid) = submission_id_hint {
+            err = err.with_submission_id(sid);
+        }
+        err
+    };
+
+    // Only pre-check `resident_status` when explicit `--config` identity must be verified.
+    if cli.config.is_some() {
+        let status = match resident_status(endpoint).await {
+            Ok(st) => st,
+            Err(_) if auto_launch => {
+                let _ = ensure_e1_service(cli, true).await.map_err(|err| {
+                    emit_operator_request_error_with_json(
+                        json_stdout,
+                        ExitStatusCode::Unavailable,
+                        decorate(RequestError::new("service_unavailable", err.to_string()).with_admitted(false)),
+                    )
+                })?;
+                resident_status(endpoint).await.map_err(|err| {
+                    emit_operator_request_error_with_json(
+                        json_stdout,
+                        ExitStatusCode::Unavailable,
+                        decorate(RequestError::new("service_unavailable", err.to_string()).with_admitted(false)),
+                    )
+                })?
+            }
+            Err(_) => {
+                return Err(emit_operator_request_error_with_json(
+                    json_stdout,
+                    ExitStatusCode::Unavailable,
+                    decorate(RequestError::new(offline_error_code, offline_error_detail).with_admitted(false)),
+                ));
+            }
+        };
+        check_operator_capability_with_json(json_stdout, &status, require_v2)?;
+        check_operator_config_identity_with_json(cli, json_stdout, &status)?;
+    }
+
+    let client = LocalIpcClient::new(endpoint.to_path_buf());
+    match client.request(request.clone()).await {
+        Ok(IpcResponse::Error { ref code, .. })
+            if require_v2
+                && matches!(
+                    code.as_str(),
+                    "protocol_mismatch" | "unknown_request" | "unsupported_request"
+                ) =>
+        {
+            if let Ok(status) = resident_status(endpoint).await {
+                check_operator_capability_with_json(json_stdout, &status, true)?;
+            }
+            Err(emit_operator_request_error_with_json(
+                json_stdout,
+                ExitStatusCode::Unavailable,
+                decorate(
+                    RequestError::new(
+                        "operator_v2_unsupported",
+                        "connected resident service does not support Operator protocol v2",
+                    )
+                    .with_admitted(false),
+                ),
+            ))
+        }
+        Ok(resp) => Ok(resp),
+        Err(io_err) => {
+            // Probe resident_status ONCE on transport failure to distinguish:
+            // (a) daemon online but missing v1/v2 operator capability,
+            // (b) daemon offline (auto-launch when permitted), or
+            // (c) mid-flight transport drop.
+            match resident_status(endpoint).await {
+                Ok(status) => {
+                    check_operator_capability_with_json(json_stdout, &status, require_v2)?;
+                    let mut req_err = decorate(RequestError::new(
+                        transport_error_code,
+                        format!("{io_err}"),
+                    ));
+                    if transport_error_admitted_false {
+                        req_err = req_err.with_admitted(false);
+                    }
+                    Err(emit_operator_request_error_with_json(
+                        json_stdout,
+                        transport_error_exit,
+                        req_err,
+                    ))
+                }
+                Err(_) if auto_launch => {
+                    let _ = ensure_e1_service(cli, true).await.map_err(|err| {
+                        emit_operator_request_error_with_json(
+                            json_stdout,
+                            ExitStatusCode::Unavailable,
+                            decorate(
+                                RequestError::new("service_unavailable", err.to_string())
+                                    .with_admitted(false),
+                            ),
+                        )
+                    })?;
+                    let status = resident_status(endpoint).await.map_err(|err| {
+                        emit_operator_request_error_with_json(
+                            json_stdout,
+                            ExitStatusCode::Unavailable,
+                            decorate(
+                                RequestError::new("service_unavailable", err.to_string())
+                                    .with_admitted(false),
+                            ),
+                        )
+                    })?;
+                    check_operator_capability_with_json(json_stdout, &status, require_v2)?;
+                    match client.request(request).await {
+                        Ok(resp) => Ok(resp),
+                        Err(retry_err) => {
+                            let mut req_err = decorate(RequestError::new(
+                                transport_error_code,
+                                format!("{retry_err}"),
+                            ));
+                            if transport_error_admitted_false {
+                                req_err = req_err.with_admitted(false);
+                            }
+                            Err(emit_operator_request_error_with_json(
+                                json_stdout,
+                                transport_error_exit,
+                                req_err,
+                            ))
+                        }
+                    }
+                }
+                Err(_) => Err(emit_operator_request_error_with_json(
+                    json_stdout,
+                    ExitStatusCode::Unavailable,
+                    decorate(
+                        RequestError::new(offline_error_code, offline_error_detail)
+                            .with_admitted(false),
+                    ),
+                )),
+            }
+        }
+    }
+    })
+}
+
+fn contract_needs_local_desktop(contract: &deskdive::daemon::OperatorTaskContract) -> bool {
+    contract.uses_local_desktop()
+}
+
+fn print_operator_json_line<T: serde::Serialize>(value: &T) -> Result<(), Error> {
+    let line = serde_json::to_string(value)?;
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "{line}")?;
+    stdout.flush()?;
+    Ok(())
+}
+
+async fn operator_command(cli: &Cli, action: OperatorAction) -> Result<(), Error> {
+    use deskdive::daemon::{
+        JobRef, OperatorControl, OperatorControlV2, OperatorControlV2Response, OperatorRunRequest,
+        OperatorStatus, OperatorTaskContract, RequestError, SubmissionDisposition, TaskState,
+    };
+    use io::Read as _;
+
+    let endpoint = ipc_endpoint(cli);
+    match action {
+        OperatorAction::Run {
+            task,
+            stdin,
+            task_id,
+            detach,
+        } => {
+            let source = match (task.as_deref(), stdin) {
+                (Some(_), true) => {
+                    return Err(emit_operator_request_error(
+                        cli,
+                        ExitStatusCode::Usage,
+                        RequestError::new("invalid_usage", "use either --task or --stdin, not both")
+                            .with_admitted(false),
+                    ));
+                }
+                (None, true) => "-",
+                (Some(path), false) => path,
+                (None, false) => {
+                    return Err(emit_operator_request_error(
+                        cli,
+                        ExitStatusCode::Usage,
+                        RequestError::new(
+                            "invalid_usage",
+                            "operator run requires --task <PATH|-> or --stdin",
+                        )
+                        .with_admitted(false),
+                    ));
+                }
+            };
+            let raw_json = if source == "-" {
+                let mut buf = String::new();
+                io::stdin().read_to_string(&mut buf).map_err(|err| {
+                    emit_operator_request_error(
+                        cli,
+                        ExitStatusCode::Usage,
+                        RequestError::new(
+                            "invalid_contract",
+                            format!("failed to read task payload from stdin: {err}"),
+                        )
+                        .with_admitted(false),
+                    )
+                })?;
+                buf
+            } else {
+                std::fs::read_to_string(source).map_err(|err| {
+                    emit_operator_request_error(
+                        cli,
+                        ExitStatusCode::Usage,
+                        RequestError::new(
+                            "invalid_contract",
+                            format!("failed to read task file '{source}': {err}"),
+                        )
+                        .with_admitted(false),
+                    )
+                })?
+            };
+
+            let raw_val: serde_json::Value = serde_json::from_str(&raw_json).map_err(|err| {
+                emit_operator_request_error(
+                    cli,
+                    ExitStatusCode::Usage,
+                    RequestError::new(
+                        "invalid_contract",
+                        format!("invalid Operator JSON payload: {err}"),
+                    )
+                    .with_admitted(false),
+                )
+            })?;
+            let is_v2_envelope = raw_val.as_object().is_some_and(|obj| {
+                obj.contains_key("contract")
+                    || obj.contains_key("session_id")
+                    || obj.contains_key("submission_id")
+                    || obj.contains_key("message")
+                    || obj.contains_key("delivery_mode")
+                    || obj.contains_key("expected_task_id")
+                    || obj.contains_key("reply_to")
+                    || obj.contains_key("handoff_from")
+            });
+
+            if is_v2_envelope {
+                let mut req: OperatorRunRequest =
+                    serde_json::from_value(raw_val).map_err(|err| {
+                        emit_operator_request_error(
+                            cli,
+                            ExitStatusCode::Usage,
+                            RequestError::new(
+                                "invalid_request",
+                                format!("invalid OperatorRunRequest JSON: {err}"),
+                            )
+                            .with_admitted(false),
+                        )
+                    })?;
+                if req.task_id.is_none() {
+                    req.task_id = task_id;
+                }
+                if let Err(verr) = req.validate() {
+                    return Err(emit_operator_request_error(
+                        cli,
+                        operator_error_exit(verr.code),
+                        RequestError::new(verr.code, verr.detail).with_admitted(false),
+                    ));
+                }
+                // Auto-start resident service when targeting local desktop OR continuing a
+                // persisted session `{ session_id, message }` while the daemon is cold/offline.
+                let auto_launch = req
+                    .contract
+                    .as_ref()
+                    .map_or(true, contract_needs_local_desktop);
+                let req_task_id = req.task_id;
+                let req_sub_id = req.submission_id;
+                let resp = send_operator_ipc(
+                    cli,
+                    &endpoint,
+                    IpcRequest::OperatorRunV2(req),
+                    cli.json,
+                    true,
+                    auto_launch,
+                    "operator_unavailable",
+                    "no attachable resident Operator service found",
+                    "admission_unknown",
+                    ExitStatusCode::Runtime,
+                    false,
+                    req_task_id,
+                    req_sub_id,
+                )
+                .await?;
+                let client = LocalIpcClient::new(endpoint.clone());
+                let ack = match resp {
+                    IpcResponse::OperatorRunV2(ack) => ack,
+                    IpcResponse::Busy { owner } => {
+                        return Err(emit_operator_request_error(
+                            cli,
+                            ExitStatusCode::Blocked,
+                            RequestError::new(
+                                "busy",
+                                format!("resident service is busy (owner: {owner:?})"),
+                            )
+                            .with_admitted(false),
+                        ));
+                    }
+                    IpcResponse::Error { code, message } => {
+                        return Err(emit_operator_request_error(
+                            cli,
+                            operator_error_exit(&code),
+                            RequestError::new(code, message).with_admitted(false),
+                        ));
+                    }
+                    _ => {
+                        return Err(emit_operator_request_error(
+                            cli,
+                            ExitStatusCode::Runtime,
+                            RequestError::new(
+                                "admission_unknown",
+                                "unexpected response while running v2 operator request",
+                            ),
+                        ));
+                    }
+                };
+
+                if detach || ack.disposition != SubmissionDisposition::Started {
+                    print_operator_json_line(&ack)?;
+                    return Ok(());
+                }
+
+                // Event-driven wait for started v2 turn via watch_operator (zero sleep polling).
+                let assigned_task_id = ack.task_id;
+                let after_seq = ack.task_view.as_ref().map_or(0, |v| v.next_cursor);
+                let receipt = if let Some(r) = ack.task_view.and_then(|v| v.receipt) {
+                    r
+                } else {
+                    let mut rx = client
+                        .watch_operator(JobRef(assigned_task_id), after_seq, None)
+                        .await
+                        .map_err(|err| {
+                            emit_operator_request_error(
+                                cli,
+                                ExitStatusCode::Runtime,
+                                RequestError::new(
+                                    "watch_failed",
+                                    format!("failed to follow operator task progress: {err}"),
+                                )
+                                .with_task_id(assigned_task_id),
+                            )
+                        })?;
+                    let mut final_receipt = None;
+                    loop {
+                        tokio::select! {
+                            biased;
+                            sig = tokio::signal::ctrl_c() => {
+                                let _ = sig;
+                                let _ = LocalIpcClient::new(endpoint.clone())
+                                    .request(IpcRequest::OperatorControlV2(OperatorControlV2::Cancel {
+                                        task_id: assigned_task_id,
+                                    }))
+                                    .await;
+                                return Err(interrupted());
+                            }
+                            item = rx.recv() => {
+                                match item {
+                                    Some(Ok(view)) => {
+                                        if view.state == TaskState::Finished {
+                                            final_receipt = view.receipt;
+                                            if view.next_cursor >= view.last_seq {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Some(Err((code, msg))) => {
+                                        return Err(emit_operator_request_error(
+                                            cli,
+                                            operator_error_exit(&code),
+                                            RequestError::new(code, msg).with_task_id(assigned_task_id),
+                                        ));
+                                    }
+                                    None => break,
+                                }
+                            }
+                        }
+                    }
+                    final_receipt.ok_or_else(|| {
+                        emit_operator_request_error(
+                            cli,
+                            ExitStatusCode::Runtime,
+                            RequestError::new(
+                                "watch_disconnected",
+                                "operator watch stream ended before terminal receipt arrived",
+                            )
+                            .with_task_id(assigned_task_id),
+                        )
+                    })?
+                };
+                print_operator_json_line(&receipt)?;
+                return match receipt.status {
+                    OperatorStatus::Completed => Ok(()),
+                    OperatorStatus::Blocked
+                    | OperatorStatus::NeedsHuman
+                    | OperatorStatus::Cancelled => {
+                        Err(Box::new(CodedError::status(ExitStatusCode::Blocked, false)))
+                    }
+                    OperatorStatus::Failed => {
+                        Err(Box::new(CodedError::status(ExitStatusCode::Runtime, false)))
+                    }
+                };
+            }
+
+            let contract: OperatorTaskContract =
+                serde_json::from_value(raw_val).map_err(|err| {
+                    emit_operator_request_error(
+                        cli,
+                        ExitStatusCode::Usage,
+                        RequestError::new(
+                            "invalid_contract",
+                            format!("invalid OperatorTaskContract JSON: {err}"),
+                        )
+                        .with_admitted(false),
+                    )
+                })?;
+            if let Err(verr) = contract.validate() {
+                return Err(emit_operator_request_error(
+                    cli,
+                    operator_error_exit(verr.code),
+                    RequestError::new(verr.code, verr.detail).with_admitted(false),
+                ));
+            }
+
+            let assigned_task_id = task_id.unwrap_or_else(Uuid::new_v4);
+            let needs_local = contract_needs_local_desktop(&contract);
+            let resp = send_operator_ipc(
+                cli,
+                &endpoint,
+                IpcRequest::OperatorStart {
+                    task_id: JobRef(assigned_task_id),
+                    contract,
+                },
+                cli.json,
+                false,
+                needs_local,
+                "operator_unavailable",
+                "no attachable resident Operator service found for non-local target",
+                "admission_unknown",
+                ExitStatusCode::Runtime,
+                false,
+                Some(assigned_task_id),
+                None,
+            )
+            .await?;
+            let client = LocalIpcClient::new(endpoint.clone());
+            let initial_view = match resp {
+                IpcResponse::OperatorTask(view) => view,
+                IpcResponse::Busy { owner } => {
+                    return Err(emit_operator_request_error(
+                        cli,
+                        ExitStatusCode::Blocked,
+                        RequestError::new(
+                            "busy",
+                            format!("resident service is busy (owner: {owner:?})"),
+                        )
+                        .with_task_id(assigned_task_id)
+                        .with_admitted(false),
+                    ));
+                }
+                IpcResponse::Error { code, message } => {
+                    return Err(emit_operator_request_error(
+                        cli,
+                        operator_error_exit(&code),
+                        RequestError::new(code, message)
+                            .with_task_id(assigned_task_id)
+                            .with_admitted(false),
+                    ));
+                }
+                _ => {
+                    return Err(emit_operator_request_error(
+                        cli,
+                        ExitStatusCode::Runtime,
+                        RequestError::new(
+                            "admission_unknown",
+                            "unexpected response while starting operator task",
+                        )
+                        .with_task_id(assigned_task_id),
+                    ));
+                }
+            };
+
+            if detach {
+                print_operator_json_line(&initial_view)?;
+                return Ok(());
+            }
+
+            let receipt = if let Some(r) = initial_view.receipt {
+                r
+            } else {
+                let mut rx = client
+                    .watch_operator(JobRef(assigned_task_id), initial_view.next_cursor, None)
+                    .await
+                    .map_err(|err| {
+                        emit_operator_request_error(
+                            cli,
+                            ExitStatusCode::Runtime,
+                            RequestError::new(
+                                "watch_failed",
+                                format!("failed to follow operator task progress: {err}"),
+                            )
+                            .with_task_id(assigned_task_id),
+                        )
+                    })?;
+                let mut final_receipt = None;
+                loop {
+                    tokio::select! {
+                        biased;
+                        sig = tokio::signal::ctrl_c() => {
+                            let _ = sig;
+                            let _ = LocalIpcClient::new(endpoint.clone())
+                                .request(IpcRequest::OperatorControl(OperatorControl::Cancel {
+                                    task_id: assigned_task_id,
+                                }))
+                                .await;
+                            return Err(interrupted());
+                        }
+                        item = rx.recv() => {
+                            match item {
+                                Some(Ok(view)) => {
+                                    if view.state == TaskState::Finished {
+                                        final_receipt = view.receipt;
+                                        if view.next_cursor >= view.last_seq {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Some(Err((code, msg))) => {
+                                    return Err(emit_operator_request_error(
+                                        cli,
+                                        operator_error_exit(&code),
+                                        RequestError::new(code, msg).with_task_id(assigned_task_id),
+                                    ));
+                                }
+                                None => break,
+                            }
+                        }
+                    }
+                }
+                final_receipt.ok_or_else(|| {
+                    emit_operator_request_error(
+                        cli,
+                        ExitStatusCode::Runtime,
+                        RequestError::new(
+                            "watch_disconnected",
+                            "operator watch stream ended before terminal receipt arrived",
+                        )
+                        .with_task_id(assigned_task_id),
+                    )
+                })?
+            };
+
+            print_operator_json_line(&receipt)?;
+            match receipt.status {
+                OperatorStatus::Completed => Ok(()),
+                OperatorStatus::Blocked
+                | OperatorStatus::NeedsHuman
+                | OperatorStatus::Cancelled => {
+                    Err(Box::new(CodedError::status(ExitStatusCode::Blocked, false)))
+                }
+                OperatorStatus::Failed => {
+                    Err(Box::new(CodedError::status(ExitStatusCode::Runtime, false)))
+                }
+            }
+        }
+        OperatorAction::Control { stdin, input } => {
+            let source = match (input.as_deref(), stdin) {
+                (Some(_), true) => {
+                    return Err(emit_operator_request_error(
+                        cli,
+                        ExitStatusCode::Usage,
+                        RequestError::new("invalid_usage", "use either --input or --stdin, not both")
+                            .with_admitted(false),
+                    ));
+                }
+                (Some(path), false) => path,
+                (None, _) => "-",
+            };
+            let raw_json = if source == "-" {
+                let mut buf = String::new();
+                io::stdin().read_to_string(&mut buf).map_err(|err| {
+                    emit_operator_request_error(
+                        cli,
+                        ExitStatusCode::Usage,
+                        RequestError::new(
+                            "invalid_request",
+                            format!("failed to read operator control JSON from stdin: {err}"),
+                        )
+                        .with_admitted(false),
+                    )
+                })?;
+                buf
+            } else {
+                std::fs::read_to_string(source).map_err(|err| {
+                    emit_operator_request_error(
+                        cli,
+                        ExitStatusCode::Usage,
+                        RequestError::new(
+                            "invalid_request",
+                            format!("failed to read operator control file '{source}': {err}"),
+                        )
+                        .with_admitted(false),
+                    )
+                })?
+            };
+            let ctrl: OperatorControlV2 = serde_json::from_str(&raw_json).map_err(|err| {
+                emit_operator_request_error(
+                    cli,
+                    ExitStatusCode::Usage,
+                    RequestError::new(
+                        "invalid_request",
+                        format!("invalid OperatorControlV2 JSON: {err}"),
+                    )
+                    .with_admitted(false),
+                )
+            })?;
+            if let Err(verr) = ctrl.validate() {
+                return Err(emit_operator_request_error(
+                    cli,
+                    operator_error_exit(verr.code),
+                    RequestError::new(verr.code, verr.detail).with_admitted(false),
+                ));
+            }
+            let resp = send_operator_ipc(
+                cli,
+                &endpoint,
+                IpcRequest::OperatorControlV2(ctrl),
+                cli.json,
+                true,
+                false,
+                "service_unavailable",
+                "could not reach resident Operator service",
+                "service_unavailable",
+                ExitStatusCode::Unavailable,
+                true,
+                None,
+                None,
+            )
+            .await?;
+            match resp {
+                IpcResponse::OperatorControlV2(resp) => match resp {
+                    OperatorControlV2Response::Discover(d) => print_operator_json_line(&d),
+                    OperatorControlV2Response::List(l) => print_operator_json_line(&l),
+                    OperatorControlV2Response::Status(s) => print_operator_json_line(&s),
+                    OperatorControlV2Response::Inspect(i) => print_operator_json_line(&i),
+                    OperatorControlV2Response::Artifact(a) => print_operator_json_line(&a),
+                    OperatorControlV2Response::Wait(w) => print_operator_json_line(&w),
+                    OperatorControlV2Response::Cancel(c) => print_operator_json_line(&c),
+                },
+                IpcResponse::Busy { owner } => Err(emit_operator_request_error(
+                    cli,
+                    ExitStatusCode::Blocked,
+                    RequestError::new(
+                        "busy",
+                        format!("resident service is busy (owner: {owner:?})"),
+                    )
+                    .with_admitted(false),
+                )),
+                IpcResponse::Error { code, message } => Err(emit_operator_request_error(
+                    cli,
+                    operator_error_exit(&code),
+                    RequestError::new(code, message).with_admitted(false),
+                )),
+                _ => Err(emit_operator_request_error(
+                    cli,
+                    ExitStatusCode::Runtime,
+                    RequestError::new("service_unavailable", "unexpected operator control response")
+                        .with_admitted(false),
+                )),
+            }
+        }
+        OperatorAction::Status {
+            task_id,
+            active,
+            session_id,
+            submission_id,
+            after_seq,
+            limit,
+            follow,
+        } => {
+            if active || session_id.is_some() || submission_id.is_some() {
+                if follow {
+                    return Err(emit_operator_request_error(
+                        cli,
+                        ExitStatusCode::Usage,
+                        RequestError::new(
+                            "invalid_usage",
+                            "--follow requires a single task_id without --active/--session-id/--submission-id",
+                        )
+                        .with_admitted(false),
+                    ));
+                }
+                let ctrl = OperatorControlV2::Status {
+                    session_id,
+                    task_id,
+                    submission_id,
+                    active,
+                    after_seq: Some(after_seq),
+                    limit,
+                };
+                if let Err(verr) = ctrl.validate() {
+                    return Err(emit_operator_request_error(
+                        cli,
+                        operator_error_exit(verr.code),
+                        RequestError::new(verr.code, verr.detail).with_admitted(false),
+                    ));
+                }
+                let resp = send_operator_ipc(
+                    cli,
+                    &endpoint,
+                    IpcRequest::OperatorControlV2(ctrl),
+                    cli.json,
+                    true,
+                    false,
+                    "service_unavailable",
+                    "could not reach resident Operator service",
+                    "service_unavailable",
+                    ExitStatusCode::Unavailable,
+                    true,
+                    task_id,
+                    submission_id,
+                )
+                .await?;
+                return match resp {
+                    IpcResponse::OperatorControlV2(OperatorControlV2Response::Status(s)) => {
+                        print_operator_json_line(&s)
+                    }
+                    IpcResponse::Error { code, message } => Err(emit_operator_request_error(
+                        cli,
+                        operator_error_exit(&code),
+                        RequestError::new(code, message).with_admitted(false),
+                    )),
+                    _ => Err(emit_operator_request_error(
+                        cli,
+                        ExitStatusCode::Runtime,
+                        RequestError::new(
+                            "service_unavailable",
+                            "unexpected operator v2 status response",
+                        )
+                        .with_admitted(false),
+                    )),
+                };
+            }
+            let Some(task_id) = task_id else {
+                return Err(emit_operator_request_error(
+                    cli,
+                    ExitStatusCode::Usage,
+                    RequestError::new(
+                        "invalid_usage",
+                        "operator status requires <TASK_ID>, --active, --session-id, or --submission-id",
+                    )
+                    .with_admitted(false),
+                ));
+            };
+            // `--follow` always emits NDJSON on stdout and is compatible with global `--json`.
+            let json_stdout = cli.json || follow;
+            let ctrl = OperatorControl::Status {
+                task_id,
+                after_seq: Some(after_seq),
+                limit,
+            };
+            if let Err(verr) = ctrl.validate() {
+                return Err(emit_operator_request_error_with_json(
+                    json_stdout,
+                    operator_error_exit(verr.code),
+                    RequestError::new(verr.code, verr.detail)
+                        .with_task_id(task_id)
+                        .with_admitted(false),
+                ));
+            }
+            if follow {
+                if cli.config.is_some() {
+                    let status = resident_status(&endpoint).await.map_err(|err| {
+                        emit_operator_request_error_with_json(
+                            true,
+                            ExitStatusCode::Unavailable,
+                            RequestError::new("service_unavailable", err.to_string())
+                                .with_task_id(task_id)
+                                .with_admitted(false),
+                        )
+                    })?;
+                    check_operator_capability_with_json(true, &status, false)?;
+                    check_operator_config_identity_with_json(cli, true, &status)?;
+                }
+                let client = LocalIpcClient::new(endpoint.clone());
+                let mut rx = client
+                    .watch_operator(JobRef(task_id), after_seq, limit)
+                    .await
+                    .map_err(|err| {
+                        emit_operator_request_error_with_json(
+                            true,
+                            ExitStatusCode::Unavailable,
+                            RequestError::new("service_unavailable", err.to_string())
+                                .with_task_id(task_id)
+                                .with_admitted(false),
+                        )
+                    })?;
+                let mut seen_terminal = false;
+                loop {
+                    tokio::select! {
+                        biased;
+                        sig = tokio::signal::ctrl_c() => {
+                            let _ = sig;
+                            // Disconnecting follow only stops observing; never cancels the task.
+                            return Err(interrupted());
+                        }
+                        item = rx.recv() => {
+                            match item {
+                                Some(Ok(view)) => {
+                                    let done = view.state == TaskState::Finished
+                                        && view.next_cursor >= view.last_seq;
+                                    print_operator_json_line(&view)?;
+                                    if done {
+                                        seen_terminal = true;
+                                        break;
+                                    }
+                                }
+                                Some(Err((code, msg))) => {
+                                    return Err(emit_operator_request_error_with_json(
+                                        true,
+                                        operator_error_exit(&code),
+                                        RequestError::new(code, msg)
+                                            .with_task_id(task_id)
+                                            .with_admitted(false),
+                                    ));
+                                }
+                                None => break,
+                            }
+                        }
+                    }
+                }
+                if !seen_terminal {
+                    return Err(emit_operator_request_error_with_json(
+                        true,
+                        ExitStatusCode::Runtime,
+                        RequestError::new(
+                            "watch_disconnected",
+                            "operator watch stream ended before terminal receipt arrived",
+                        )
+                        .with_task_id(task_id),
+                    ));
+                }
+                return Ok(());
+            }
+
+            let resp = send_operator_ipc(
+                cli,
+                &endpoint,
+                IpcRequest::OperatorControl(ctrl),
+                cli.json,
+                false,
+                false,
+                "service_unavailable",
+                "could not reach resident Operator service",
+                "service_unavailable",
+                ExitStatusCode::Unavailable,
+                true,
+                Some(task_id),
+                None,
+            )
+            .await?;
+            match resp {
+                IpcResponse::OperatorTask(view) => {
+                    print_operator_json_line(&view)?;
+                    Ok(())
+                }
+                IpcResponse::Busy { owner } => Err(emit_operator_request_error(
+                    cli,
+                    ExitStatusCode::Blocked,
+                    RequestError::new(
+                        "busy",
+                        format!("resident service is busy (owner: {owner:?})"),
+                    )
+                    .with_task_id(task_id)
+                    .with_admitted(false),
+                )),
+                IpcResponse::Error { code, message } => Err(emit_operator_request_error(
+                    cli,
+                    operator_error_exit(&code),
+                    RequestError::new(code, message)
+                        .with_task_id(task_id)
+                        .with_admitted(false),
+                )),
+                _ => Err(emit_operator_request_error(
+                    cli,
+                    ExitStatusCode::Runtime,
+                    RequestError::new("service_unavailable", "unexpected operator status response")
+                        .with_task_id(task_id)
+                        .with_admitted(false),
+                )),
+            }
+        }
+        OperatorAction::Steer {
+            task_id,
+            text,
+            submission_id,
+        } => {
+            let sid = submission_id.unwrap_or_else(Uuid::new_v4);
+            let ctrl = OperatorControl::Steer {
+                task_id,
+                text,
+                submission_id: Some(sid),
+            };
+            if let Err(verr) = ctrl.validate() {
+                return Err(emit_operator_request_error(
+                    cli,
+                    operator_error_exit(verr.code),
+                    RequestError::new(verr.code, verr.detail)
+                        .with_task_id(task_id)
+                        .with_submission_id(sid)
+                        .with_admitted(false),
+                ));
+            }
+            let resp = send_operator_ipc(
+                cli,
+                &endpoint,
+                IpcRequest::OperatorControl(ctrl),
+                cli.json,
+                false,
+                false,
+                "service_unavailable",
+                "could not reach resident Operator service",
+                "steer_unknown",
+                ExitStatusCode::Runtime,
+                false,
+                Some(task_id),
+                Some(sid),
+            )
+            .await?;
+            match resp {
+                IpcResponse::OperatorSteered(ack) => {
+                    print_operator_json_line(&ack)?;
+                    Ok(())
+                }
+                IpcResponse::Busy { owner } => Err(emit_operator_request_error(
+                    cli,
+                    ExitStatusCode::Blocked,
+                    RequestError::new(
+                        "busy",
+                        format!("resident service is busy (owner: {owner:?})"),
+                    )
+                    .with_task_id(task_id)
+                    .with_submission_id(sid)
+                    .with_admitted(false),
+                )),
+                IpcResponse::Error { code, message } => Err(emit_operator_request_error(
+                    cli,
+                    operator_error_exit(&code),
+                    RequestError::new(code, message)
+                        .with_task_id(task_id)
+                        .with_submission_id(sid)
+                        .with_admitted(false),
+                )),
+                _ => Err(emit_operator_request_error(
+                    cli,
+                    ExitStatusCode::Runtime,
+                    RequestError::new("steer_unknown", "unexpected operator steer response")
+                        .with_task_id(task_id)
+                        .with_submission_id(sid),
+                )),
+            }
+        }
+        OperatorAction::Cancel { task_id } => {
+            let resp = send_operator_ipc(
+                cli,
+                &endpoint,
+                IpcRequest::OperatorControl(OperatorControl::Cancel { task_id }),
+                cli.json,
+                false,
+                false,
+                "service_unavailable",
+                "could not reach resident Operator service",
+                "service_unavailable",
+                ExitStatusCode::Unavailable,
+                true,
+                Some(task_id),
+                None,
+            )
+            .await?;
+            match resp {
+                IpcResponse::OperatorTask(view) => {
+                    print_operator_json_line(&view)?;
+                    Ok(())
+                }
+                IpcResponse::Busy { owner } => Err(emit_operator_request_error(
+                    cli,
+                    ExitStatusCode::Blocked,
+                    RequestError::new(
+                        "busy",
+                        format!("resident service is busy (owner: {owner:?})"),
+                    )
+                    .with_task_id(task_id)
+                    .with_admitted(false),
+                )),
+                IpcResponse::Error { code, message } => Err(emit_operator_request_error(
+                    cli,
+                    operator_error_exit(&code),
+                    RequestError::new(code, message)
+                        .with_task_id(task_id)
+                        .with_admitted(false),
+                )),
+                _ => Err(emit_operator_request_error(
+                    cli,
+                    ExitStatusCode::Runtime,
+                    RequestError::new("service_unavailable", "unexpected operator cancel response")
+                        .with_task_id(task_id)
+                        .with_admitted(false),
+                )),
+            }
+        }
+        OperatorAction::Discover {
+            scope,
+            topic,
+            engine,
+            provider,
+            target,
+            refresh,
+            cursor,
+            limit,
+        } => {
+            use deskdive::daemon::{DiscoverScope, OperatorEnginePreference};
+            let parsed_scope = match scope.trim().to_ascii_lowercase().as_str() {
+                "summary" => DiscoverScope::Summary,
+                "models" => DiscoverScope::Models,
+                "targets" => DiscoverScope::Targets,
+                "tools" => DiscoverScope::Tools,
+                "schema" => DiscoverScope::Schema,
+                other => {
+                    return Err(emit_operator_request_error(
+                        cli,
+                        ExitStatusCode::Usage,
+                        RequestError::new(
+                            "invalid_request",
+                            format!("unsupported discover scope '{other}'; expected summary|models|targets|tools|schema"),
+                        )
+                        .with_admitted(false),
+                    ));
+                }
+            };
+            let parsed_engine = match engine.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                None => None,
+                Some(raw) if raw.eq_ignore_ascii_case("auto") => Some(OperatorEnginePreference::Auto),
+                Some(raw) if raw.eq_ignore_ascii_case("byok") => Some(OperatorEnginePreference::Byok),
+                Some(raw) if raw.eq_ignore_ascii_case("skydive") => {
+                    Some(OperatorEnginePreference::Skydive)
+                }
+                Some(other) => {
+                    return Err(emit_operator_request_error(
+                        cli,
+                        ExitStatusCode::Usage,
+                        RequestError::new(
+                            "invalid_request",
+                            format!("unsupported engine filter '{other}'; expected auto|byok|skydive"),
+                        )
+                        .with_admitted(false),
+                    ));
+                }
+            };
+            let ctrl = OperatorControl::Discover {
+                scope: parsed_scope,
+                topic,
+                engine: parsed_engine,
+                provider,
+                target,
+                refresh,
+                cursor,
+                limit,
+            };
+            if let Err(verr) = ctrl.validate() {
+                return Err(emit_operator_request_error(
+                    cli,
+                    operator_error_exit(verr.code),
+                    RequestError::new(verr.code, verr.detail).with_admitted(false),
+                ));
+            }
+            let resp = send_operator_ipc(
+                cli,
+                &endpoint,
+                IpcRequest::OperatorControl(ctrl),
+                cli.json,
+                false,
+                false,
+                "service_unavailable",
+                "could not reach resident Operator service",
+                "service_unavailable",
+                ExitStatusCode::Unavailable,
+                true,
+                None,
+                None,
+            )
+            .await?;
+            match resp {
+                IpcResponse::OperatorDiscover(resp) => {
+                    print_operator_json_line(&resp)?;
+                    Ok(())
+                }
+                IpcResponse::Error { code, message } => Err(emit_operator_request_error(
+                    cli,
+                    operator_error_exit(&code),
+                    RequestError::new(code, message).with_admitted(false),
+                )),
+                _ => Err(emit_operator_request_error(
+                    cli,
+                    ExitStatusCode::Runtime,
+                    RequestError::new("service_unavailable", "unexpected operator discover response")
+                        .with_admitted(false),
+                )),
             }
         }
     }
@@ -2343,6 +3810,8 @@ brain = "ds_flash"
             model: "deepseek-flash".into(),
             local_only: false,
             completed: true,
+            verified: false,
+            verification_evidence: Vec::new(),
             hit_round_limit: false,
             summary: "Done".into(),
             actions_planned: 2,

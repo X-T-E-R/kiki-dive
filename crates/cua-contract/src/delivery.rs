@@ -1,9 +1,9 @@
-//! Full-build user-message delivery, TTS, audio-input, and duplex-gate contracts.
+//! Form B user-message delivery, TTS, audio-input, and duplex-gate contracts.
 //!
-//! Strictly gated behind the default-off `delivery` feature so the model-free bridge
+//! Strictly gated behind the default-off `delivery` feature so Form A
 //! (`cua-kiki-bridge` and `deskdive --no-default-features`) stays zero-polluted.
 //! All enums, defaults, four-layer resolution rules, and hard validation bounds
-//! follow the user-message delivery contract §2–§4 verbatim.
+//! follow `USER_MESSAGE_AND_TOOL_MAPPING_63A.md` §2–§4 verbatim.
 
 use std::collections::BTreeMap;
 
@@ -1214,7 +1214,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_match_delivery_spec() {
+    fn defaults_match_63a_section_4() {
         let resolved =
             resolve_delivery_with_sources(None, &BTreeMap::new(), None, None, false).unwrap();
         let d = &resolved.effective;
@@ -1529,7 +1529,7 @@ mod tests {
     }
 
     #[test]
-    fn user_message_window_json_matches_wire_shape() {
+    fn user_message_window_json_matches_63a_section_3_wire_shape() {
         let window = UserMessageWindow {
             items: vec![
                 UserMessageItem::Progress {

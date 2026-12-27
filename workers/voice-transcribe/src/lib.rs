@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Ported from upstream Handy/src-tauri/src/engine_supervisor/mod.rs:1-53
+// Ported from donors/Handy/src-tauri/src/engine_supervisor/mod.rs:1-53
 // (author: cjpais, Handy v0.10.3 / snapshot da0efb5, MIT license).
 
 //! Standalone resident `transcribe.cpp` ASR worker crate for Kiki Dive.

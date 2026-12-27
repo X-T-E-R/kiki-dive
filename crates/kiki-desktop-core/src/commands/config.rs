@@ -37,7 +37,7 @@ use crate::{
 
 pub(super) const CONFIG_FILE_NAME: &str = "deskdive.toml";
 
-/// Default token budget for `[chat].auto_compact_tokens` (250k default, `0` = disabled),
+/// Default token budget for `[chat].auto_compact_tokens` (`63A §2.5`: 250k default, `0` = disabled),
 /// unified with the single source of truth `deskdive::config::DEFAULT_AUTO_COMPACT_TOKENS`.
 pub const DEFAULT_CHAT_AUTO_COMPACT_TOKENS: u64 = DEFAULT_AUTO_COMPACT_TOKENS;
 

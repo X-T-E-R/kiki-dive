@@ -1,8 +1,8 @@
 //! VLM tool dialects: Qwen-VL computer use and UI-TARS 2.
 //!
-//! Donor references: `upstream trycua/cua (libs/python/agent/cua_agent/loops/generic_vlm.py:30-100,120-260)`
+//! Donor references: `donors/cua/libs/python/agent/cua_agent/loops/generic_vlm.py:30-100,120-260`
 //! (Qwen `computer` tool schema, 0..1000 normalized grid and `<tool_call>`
-//! text tags) and `upstream trycua/cua (libs/python/agent/cua_agent/loops/uitars2.py:40-330,373-520,650-800)`
+//! text tags) and `donors/cua/libs/python/agent/cua_agent/loops/uitars2.py:40-330,373-520,650-800`
 //! (UI-TARS `<seed:tool_call>` XML blocks, `<point>x y</point>` coordinates and
 //! action semantics). Every coordinate is required and validated inside
 //! `[0, 1000]`; there is no `1024x768` fallback and no clamping of out-of-range

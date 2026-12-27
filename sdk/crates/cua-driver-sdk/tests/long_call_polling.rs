@@ -157,7 +157,7 @@ async fn transient_disconnect_only_requeries_the_same_command_id() {
             queries.lock().unwrap().push((requested_id, bounded_wait));
             match attempts.fetch_add(1, Ordering::SeqCst) {
                 0 => Err(DriverError::RuntimeUnavailable {
-                    endpoint: "\\\\.\\pipe\\cua-sdk-long-call-stub".to_owned(),
+                    endpoint: "\\\\.\\pipe\\cua-wu12-long-call-stub".to_owned(),
                     reason: "simulated transient disconnect".to_owned(),
                 }),
                 1 => Ok(LongCallPollOutcome::Pending {
@@ -220,7 +220,7 @@ async fn reconnect_retry_exhaustion_returns_pending_with_the_same_command_id() {
         attempts_clone.fetch_add(1, Ordering::SeqCst);
         async {
             Err::<LongCallPollOutcome<String>, DriverError>(DriverError::RuntimeUnavailable {
-                endpoint: "\\\\.\\pipe\\cua-sdk-long-call-stub".to_owned(),
+                endpoint: "\\\\.\\pipe\\cua-wu12-long-call-stub".to_owned(),
                 reason: "still offline".to_owned(),
             })
         }

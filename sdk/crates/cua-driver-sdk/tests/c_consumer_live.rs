@@ -139,7 +139,7 @@ mod server {
 
     impl LiveServer {
         pub async fn start() -> Self {
-            let endpoint = format!(r"\\.\pipe\cua-sdk-c-live-{}", Uuid::new_v4());
+            let endpoint = format!(r"\\.\pipe\cua-wu12-c-live-{}", Uuid::new_v4());
             let state = Arc::new(StubState::new());
             let first = ServerOptions::new()
                 .first_pipe_instance(true)
@@ -202,7 +202,7 @@ mod server {
 
     impl LiveServer {
         pub async fn start() -> Self {
-            let path = std::env::temp_dir().join(format!("cua-sdk-c-live-{}.sock", Uuid::new_v4()));
+            let path = std::env::temp_dir().join(format!("cua-wu12-c-live-{}.sock", Uuid::new_v4()));
             let listener = UnixListener::bind(&path).unwrap();
             let endpoint = path.to_string_lossy().into_owned();
             let state = Arc::new(StubState::new());

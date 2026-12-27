@@ -1,4 +1,4 @@
-// Ported from upstream vercel-labs/agent-desktop (crates/core/src/actions/delivery_chain.rs:11-47)
+// Ported from donors/agent-desktop/crates/core/src/actions/delivery_chain.rs:11-47
 //!
 //! The one engine that runs an action's mechanisms in order until one of them
 //! settles the action.

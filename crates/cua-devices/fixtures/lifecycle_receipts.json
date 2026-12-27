@@ -1,0 +1,230 @@
+{
+  "cancelled": {
+    "coalesced": false,
+    "deduplicated": false,
+    "error_code": "cancelled",
+    "error_message": "caller cancelled lifecycle wait",
+    "op": "connect",
+    "operation_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    "record": {
+      "aliases": [],
+      "caps": {
+        "supported": [
+          "observe",
+          "input"
+        ],
+        "usable": []
+      },
+      "connection": {
+        "generation": 2,
+        "phase": "connecting",
+        "transport": "mock-rfb"
+      },
+      "control": {
+        "epoch": 0,
+        "holder": "free",
+        "kind": "soft",
+        "policy": {
+          "auto_yield": false,
+          "deadband_px": 48,
+          "last_actor_wins": false
+        }
+      },
+      "endpoints": [],
+      "geometry": {
+        "content_rect": {
+          "height": 768,
+          "width": 1024,
+          "x": 0,
+          "y": 0
+        },
+        "dpi": 1.0,
+        "logical_px": [
+          1024,
+          768
+        ],
+        "origin_px": [
+          0,
+          0
+        ],
+        "rev": 1,
+        "rotation": 0,
+        "source_px": [
+          1024,
+          768
+        ]
+      },
+      "input_domains": [
+        {
+          "id": "pve:pve-lab:103",
+          "kind": "remote"
+        }
+      ],
+      "key": "pve:pve-lab:103",
+      "kind": "pve_vm",
+      "label": "pve:pve-lab:103",
+      "last_verified_at_ms": 1766800000000,
+      "origin": "discovered",
+      "presence": "online",
+      "revision": 3,
+      "saved": false
+    },
+    "status": "cancelled",
+    "target_key": "pve:pve-lab:103"
+  },
+  "disconnected": {
+    "coalesced": false,
+    "deduplicated": false,
+    "op": "disconnect",
+    "operation_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    "record": {
+      "aliases": [],
+      "caps": {
+        "supported": [
+          "observe",
+          "input"
+        ],
+        "usable": []
+      },
+      "connection": {
+        "generation": 2,
+        "phase": "detached",
+        "reason": "disconnected",
+        "transport": "mock-rfb"
+      },
+      "control": {
+        "epoch": 0,
+        "holder": "free",
+        "kind": "soft",
+        "policy": {
+          "auto_yield": false,
+          "deadband_px": 48,
+          "last_actor_wins": false
+        }
+      },
+      "endpoints": [],
+      "geometry": {
+        "content_rect": {
+          "height": 768,
+          "width": 1024,
+          "x": 0,
+          "y": 0
+        },
+        "dpi": 1.0,
+        "logical_px": [
+          1024,
+          768
+        ],
+        "origin_px": [
+          0,
+          0
+        ],
+        "rev": 1,
+        "rotation": 0,
+        "source_px": [
+          1024,
+          768
+        ]
+      },
+      "input_domains": [
+        {
+          "id": "pve:pve-lab:103",
+          "kind": "remote"
+        }
+      ],
+      "key": "pve:pve-lab:103",
+      "kind": "pve_vm",
+      "label": "pve:pve-lab:103",
+      "last_verified_at_ms": 1766800000000,
+      "origin": "discovered",
+      "presence": "online",
+      "revision": 2,
+      "saved": false
+    },
+    "status": "ready",
+    "target_key": "pve:pve-lab:103"
+  },
+  "pending": {
+    "coalesced": false,
+    "deduplicated": false,
+    "op": "connect",
+    "operation_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    "status": "pending",
+    "target_key": "pve:pve-lab:103"
+  },
+  "ready": {
+    "coalesced": true,
+    "deduplicated": false,
+    "op": "connect",
+    "operation_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    "record": {
+      "aliases": [],
+      "caps": {
+        "supported": [
+          "observe",
+          "input"
+        ],
+        "usable": [
+          "observe",
+          "input"
+        ]
+      },
+      "connection": {
+        "generation": 1,
+        "live_ref": "pve:pve-lab:103",
+        "phase": "ready",
+        "transport": "mock-rfb"
+      },
+      "control": {
+        "epoch": 0,
+        "holder": "free",
+        "kind": "soft",
+        "policy": {
+          "auto_yield": false,
+          "deadband_px": 48,
+          "last_actor_wins": false
+        }
+      },
+      "endpoints": [],
+      "geometry": {
+        "content_rect": {
+          "height": 768,
+          "width": 1024,
+          "x": 0,
+          "y": 0
+        },
+        "dpi": 1.0,
+        "logical_px": [
+          1024,
+          768
+        ],
+        "origin_px": [
+          0,
+          0
+        ],
+        "rev": 1,
+        "rotation": 0,
+        "source_px": [
+          1024,
+          768
+        ]
+      },
+      "input_domains": [
+        {
+          "id": "pve:pve-lab:103",
+          "kind": "remote"
+        }
+      ],
+      "key": "pve:pve-lab:103",
+      "kind": "pve_vm",
+      "label": "pve:pve-lab:103",
+      "last_verified_at_ms": 1766800000000,
+      "origin": "discovered",
+      "presence": "online",
+      "revision": 1,
+      "saved": false
+    },
+    "status": "ready",
+    "target_key": "pve:pve-lab:103"
+  }
+}

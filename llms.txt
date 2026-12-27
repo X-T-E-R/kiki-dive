@@ -1,30 +1,31 @@
-# Kiki Dive
+# DeskDive
 
-> Kiki Dive is a next-generation open-source Computer Use Agent (CUA) and OpenAI Skydive alternative built to control anything with a screen: Windows 4K desktops, logged-in browsers, Android phones, remote machines/VMs, and external MCP tools in one engine.
+> Open-source native Rust desktop control for Linux (X11 and Wayland), macOS, and Windows. Single ~14–18 MB binary (`MIT OR Apache-2.0`). Supports any AI model across 5 swappable roles, zero-CUDA offline defaults, physical takeover pause (`5.57–10.63 ms p50` on Apple M4), local `Confirm` gating unreachable via MCP, a 4-view terminal console (`deskdive ui`), an 18-command `--json` CLI, one-command `deskdive connect` for Claude Code/Codex/OpenCode/Cursor, and local ACP uplinks.
 
-The desktop app is available as a pre-release source snapshot. The Windows x64 ZIP ships with tagged releases. Project: X-T-E-R/kiki-dive. The desktop shell uses Native Shell (NSH) with no Electron or WebView2 runtime. Windows x64 is the primary target (~43 MB ZIP bundling companion speech libraries and `bin/voice-transcribe.exe`; desktop UI labels are currently in Chinese). macOS Apple Silicon is a preview `.app` bundle (~36 MB, ad-hoc signed; launch and rendering verified, no Windows-style on-screen input HUD yet). Linux retains X11/Wayland support in core crates and CLI without a packaged GUI bundle.
+## Quick Start & Agent Setup
 
-Targets (`crates/cua-targets/src/lib.rs`): `LocalDesktop`, `EgoBrowser` (signed-in Ego Chromium), `AndroidPhone` (official `adb` screenshot/tap/swipe/text/keyevent), `RemoteDesktop` and `IsolatedSeat` (shared `kiki.cua.provider.v1` bus for remote hosts, NetEase UU Remote, and Proxmox/VNC VMs with structured refusals on `HumanTakeover`/`Offline`/`Unauthorized`/`ViewOnly` and zero local fallback), and `ExternalMcp` (`rmcp` stdio + Streamable HTTP/SSE client).
+- [Agent Setup Skill (`SKILL.md`)](https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md): Non-destructive install, `deskdive doctor --json`, and `deskdive connect <claude-code|codex|opencode|cursor>`
+- [Install (Linux/macOS)](https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.sh) · [Install (Windows)](https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.ps1)
+- [Example Config (`version = 1`)](https://raw.githubusercontent.com/lymvista/DeskDive/main/deskdive.example.toml): Shared provider template plus DeepSeek, Gemini 4 Live, Qwen Omni Realtime, OpenAI-compatible, Anthropic, Ollama, Whisper, Dexter, and VLX examples
+- [Full AI Context Reference (`llms-full.txt`)](https://lymvista.github.io/DeskDive/llms-full.txt): Self-contained DeskDive v0.4.0 specification, comparison table, verified metrics, and FAQ
 
-Live HUD & Control: Direct execution is the default. On Windows, click-through overlays render a spring-driven dart cursor, motion trail, click ripples, keystroke bubbles, and floating assistant card while requesting `WDA_EXCLUDEFROMCAPTURE` so model observation frames stay clean (subject to OS support and capture path). Includes continuous point-sequence `stroke` drawing. `Alt+T` toggles same-turn human takeover and handback; optional mouse-movement pause (`auto_yield`) is off by default with configurable threshold; double-tap `Esc` or `Ctrl+Alt+Shift+Backspace` triggers hardware emergency stop.
+## Core Guides
 
-Models & Voice: Bring-your-own-model General Chat supports DeepSeek, OpenAI, Anthropic, Gemini, Ollama, and custom OpenAI-compatible endpoints (choose a vision- and tool-capable model; the model router treats `deepseek-v4-pro` as text-only). The optional SkyDive realtime WebRTC video/audio route is configured independently — a chat API key does not grant OpenAI Skydive access. Local speech runtime (`voice-transcribe`, `sherpa-onnx`/`piper`) ships in the Windows bundle with speech models downloaded on demand.
+- [Repository & Releases](https://github.com/lymvista/DeskDive) · [Homepage](https://lymvista.github.io/DeskDive/) · [简体中文主页](https://lymvista.github.io/DeskDive/zh/)
+- [Architecture & Extension Guide](https://github.com/lymvista/DeskDive/blob/main/docs/architecture.md): Four-layer design across entry points, resident daemon IPC, 5-role routing, and 4 OS backends
+- [Configuration Guide](https://github.com/lymvista/DeskDive/blob/main/docs/configuration.md): 5-role TOML schema `v1`, stdin-only `0600` credentials, execution modes, and automatic `v0.3` compatibility
+- [CLI, TUI & Local ACP Guide](https://github.com/lymvista/DeskDive/blob/main/docs/cli-and-tui.md): All 18 `--json` commands, `deskdive ui` console, 6 MCP tools, and local ACP uplinks
+- [macOS Guide](https://github.com/lymvista/DeskDive/blob/main/docs/macos.md) · [Linux Wayland & X11 Guide](https://github.com/lymvista/DeskDive/blob/main/docs/wayland.md)
 
-## Documentation & Entry Points
+## Comparisons & Use Cases
 
-- [Website & Interactive Playground](https://x-t-e-r.github.io/kiki-dive/): Multi-screen playground (Desktop 4K stroke, Logged-in Browser, Android Live, Remote Provider Bus) with live Human HUD vs Model Vision toggle and `Alt+T` interactive takeover.
-- [Interactive Documentation (English)](https://x-t-e-r.github.io/kiki-dive/docs/): Overview, Quick Start, 6 Targets, Live HUD & Handoff, Models & Voice, 12 CLI Subcommands, 6 MCP Tools, Configuration & Matrix.
-- [Interactive Documentation (Chinese)](https://x-t-e-r.github.io/kiki-dive/zh/docs/): Full Chinese technical reference.
-- [Kiki Dive vs OpenAI Skydive](https://x-t-e-r.github.io/kiki-dive/openai-skydive-alternative/): Side-by-side comparison covering BYOK, multi-screen targets, bidirectional MCP, and control ownership.
-- [Releases & Source Build](https://github.com/X-T-E-R/kiki-dive/releases): Package Windows desktop with `scripts/package-desktop.ps1` or build standalone CLI with `cargo build --locked --no-default-features --release -p rust-cua --bin kikidive`.
+- [DeskDive vs OpenAI Skydive](https://lymvista.github.io/DeskDive/openai-skydive-alternative/): Cross-platform, any-model open-source alternative to macOS-only ChatGPT Pro Skydive
+- [Skydive Cost Math](https://lymvista.github.io/DeskDive/skydive-cost-math/): Subscription quota math vs local OS checks, fast local capture, and swappable model routing
+- [Local-First & Offline Setup](https://lymvista.github.io/DeskDive/local-first/): Zero-CUDA defaults and offline Ollama + local Whisper workflows
+- [EEA / UK / Switzerland Availability](https://lymvista.github.io/DeskDive/openai-skydive-alternative-eu-uk/): Cross-platform option without regional personal Pro restrictions
 
-## CLI & MCP Reference
+## Engineering Notes & Benchmarks
 
-- Standalone `kikidive` CLI (`apps/rust-cua/src/cli_entry.rs`) exposes 12 subcommands: `run`, `daemon`, `mcp`, `history`, `doctor`, `bench`, `skydive`, `console`, `targets`, `observe`, `act`, and `windows`.
-- `kikidive mcp` serves 6 local desktop tools over stdio JSON-RPC (`src/mcp/tools.rs`): `desktop_observe`, `desktop_act`, `overlay_annotate`, `session_status`, `session_resume` (read-only state check; does not clear a human pause), and `session_stop`.
-- Configuration lives in `~/.kikidive/deskdive.toml`; secrets live in environment variables or `~/.kikidive/env` and are never written into TOML or redacted diagnostics.
-
-## License & Upstream
-
-- Core crates and desktop app: dual-licensed `MIT OR Apache-2.0`. Embedded `crates/zenpi-embedded`: `MITNC-1.0`. `vendor/nsh`: `Apache-2.0`.
-- Built upon [DeskDive](https://github.com/lymvista/DeskDive) and [Native Shell (`nsh`)](https://github.com/longbridge/nsh).
+- [v0.4.0 Architecture, Upgrade & Next Steps](https://lymvista.github.io/DeskDive/notes/v0-4-architecture/): Re-architecture rationale, inline SVG diagram, `v0.3` migration, verified 4-platform measurements, and roadmap (6 languages)
+- [Benchmarks & Verification Scope](https://github.com/lymvista/DeskDive/blob/main/docs/benchmarks.md): Full binary sizes, X11/Wayland/macOS/Windows numbers, Decider suite, and detailed platform notes
+- [v0.3.0 Protocol Notes](https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/) · [Third-Party Notices](https://raw.githubusercontent.com/lymvista/DeskDive/main/NOTICE)

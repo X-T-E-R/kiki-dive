@@ -1,9 +1,19 @@
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { REASONING_EFFORTS } from './definitions.mjs';
+import {
+  OPERATOR_MAX_SAFE_INT,
+  REASONING_EFFORTS,
+  isUuidString,
+  validateOperatorControlArgs,
+  validateOperatorTaskContract,
+} from './definitions.mjs';
+import { createOperatorMcpPool } from './operator-mcp-client.mjs';
+
+export { createOperatorMcpPool };
 
 const LIB_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(LIB_DIR, '..', '..', '..');
@@ -12,6 +22,68 @@ const MIN_CLI_TIMEOUT_MS = 1_000;
 const MAX_CLI_TIMEOUT_MS = 600_000;
 const MAX_STDOUT_BYTES = 2 * 1024 * 1024;
 const MAX_STDERR_BYTES = 64 * 1024;
+const DEFAULT_OPERATOR_RPC_TIMEOUT_MS = 30_000;
+const DEFAULT_OPERATOR_CANCEL_WAIT_MS = 10_000;
+const MAX_OPERATOR_STDOUT_BYTES = 16 * 1024 * 1024;
+const MAX_OPERATOR_STDERR_TAIL_BYTES = 4 * 1024;
+const OPERATOR_RECEIPT_STATUSES = new Set(['completed', 'needs_human', 'blocked', 'cancelled', 'failed']);
+const OPERATOR_TASK_STATES = new Set(['running', 'cancelling', 'finished']);
+const OPERATOR_SESSION_STATES = new Set(['idle', 'running', 'paused_human', 'awaiting_input']);
+const OPERATOR_DISPOSITIONS = new Set(['started', 'queued', 'steered', 'rejected']);
+const OPERATOR_SUBMISSION_DELIVERIES = new Set(['stored', 'forwarded', 'applied', 'unknown', 'rejected']);
+const OPERATOR_DISCOVER_SCOPE_SET = new Set(['summary', 'models', 'targets', 'tools', 'schema']);
+const OPERATOR_STEER_DELIVERIES = new Set(['queued', 'forwarded']);
+const OLD_CLI_V2_UNSUPPORTED_RE = /\b(unrecognized subcommand|unexpected argument|unknown (?:option|flag|subcommand)|invalid subcommand|wasn't expected)\b/i;
+const DAEMON_V2_UNSUPPORTED_DETAIL_RE = /\b(unknown variant\s+`?(?:operator_run_v2|operator_control_v2|OperatorRunV2|OperatorControlV2)|unsupported_protocol_version|does not support operator(?: protocol)? v2|operator_v2_unsupported)\b/i;
+const OPERATOR_PRE_ADMISSION_ERRORS = new Set([
+  'invalid_input',
+  'invalid_request',
+  'invalid_usage',
+  'invalid_contract',
+  'invalid_surface_plan',
+  'incompatible_selection',
+  'unsupported_check',
+  'unsupported_target',
+  'unsupported_version',
+  'unsupported_protocol_version',
+  'operator_v2_unsupported',
+  'cli_binary_not_found',
+  'cli_spawn_failed',
+  'service_unavailable',
+  'operator_unavailable',
+  'config_mismatch',
+  'model_route_unconfigured',
+  'engine_unavailable',
+  'budget_unsupported',
+  'busy',
+  'desktop_busy',
+  'target_busy',
+  'human_takeover_active',
+  'background_strict_denied',
+  'task_exists',
+  'task_running',
+  'id_conflict',
+  'session_not_found',
+  'handoff_required',
+  'reply_to_required',
+  'stale_reply_to',
+  'turn_changed',
+  'model_switch_failed',
+  'artifact_not_found',
+  'artifact_task_mismatch',
+  'artifact_expired',
+  'artifact_integrity_mismatch',
+  'steer_rejected',
+  'unknown_task',
+  'task_finished',
+  'task_cancelling',
+  'resume_not_found',
+  'resume_unavailable',
+  'resume_incomplete',
+  'resume_target_mismatch',
+  'config',
+  'usage',
+]);
 
 export const DIVE_CLI_BINARY_NAMES = Object.freeze(['kikidive', 'rust-cua']);
 export const VALID_REASONING_EFFORTS = Object.freeze([...REASONING_EFFORTS]);
@@ -713,4 +785,2778 @@ export async function runDiveCli({
       });
     });
   });
+}
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isNonNegativeSafeInt(value) {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= OPERATOR_MAX_SAFE_INT;
+}
+
+export function resolveOperatorIpcEndpoint({ ipcEndpoint = '', env = process.env } = {}) {
+  if (typeof ipcEndpoint === 'string' && ipcEndpoint.trim()) {
+    return ipcEndpoint.trim();
+  }
+  if (typeof env?.RUSTCUA_IPC_ENDPOINT === 'string' && env.RUSTCUA_IPC_ENDPOINT.trim()) {
+    return env.RUSTCUA_IPC_ENDPOINT.trim();
+  }
+  return '';
+}
+
+export function resolveOperatorCliBinary({
+  binaryPath = '',
+  bridgeBinaryPath = '',
+  env = process.env,
+  hostPlatform = process.platform,
+  homeDir = os.homedir(),
+  repoRoot = REPO_ROOT,
+  exists = existsSync,
+  stat = statSync,
+} = {}) {
+  let probe = probeDiveCliBinary({
+    binaryPath,
+    env,
+    hostPlatform,
+    homeDir,
+    repoRoot,
+    exists,
+    stat,
+  });
+
+  if (!probe.found && typeof bridgeBinaryPath === 'string' && bridgeBinaryPath.trim()) {
+    const bridgeDir = path.dirname(bridgeBinaryPath.trim());
+    for (const name of platformBinaryNames(hostPlatform)) {
+      const sibling = path.join(bridgeDir, name);
+      if (isRegularFile(sibling, { exists, stat })) {
+        probe = {
+          found: true,
+          path: sibling,
+          source: 'bridge-sibling',
+          searched: [...probe.searched, sibling],
+        };
+        break;
+      }
+    }
+  }
+  return probe;
+}
+
+export function buildOperatorRunArgs({
+  taskId,
+  configPath = '',
+  ipcEndpoint = '',
+} = {}) {
+  if (!isUuidString(taskId)) {
+    const err = new Error('Operator run requires a valid UUID taskId.');
+    err.code = 'invalid_input';
+    throw err;
+  }
+  const args = ['--json'];
+  if (typeof configPath === 'string' && configPath.trim()) {
+    args.push('--config', configPath.trim());
+  }
+  if (typeof ipcEndpoint === 'string' && ipcEndpoint.trim()) {
+    args.push('--ipc-endpoint', ipcEndpoint.trim());
+  }
+  args.push('operator', 'run', '--task', '-', '--task-id', taskId.trim(), '--detach');
+  return args;
+}
+
+export function buildOperatorFollowArgs({
+  taskId,
+  afterSeq = 0,
+  ipcEndpoint = '',
+} = {}) {
+  if (!isUuidString(taskId)) {
+    const err = new Error('Operator follow requires a valid UUID taskId.');
+    err.code = 'invalid_input';
+    throw err;
+  }
+  const seq = isNonNegativeSafeInt(afterSeq) ? afterSeq : 0;
+  const args = [];
+  if (typeof ipcEndpoint === 'string' && ipcEndpoint.trim()) {
+    args.push('--ipc-endpoint', ipcEndpoint.trim());
+  }
+  args.push('operator', 'status', taskId.trim(), '--after-seq', String(seq), '--follow');
+  return args;
+}
+
+export function buildOperatorControlArgs({
+  control,
+  ipcEndpoint = '',
+} = {}) {
+  const checked = validateOperatorControlArgs(control);
+  if (!checked.ok) {
+    const err = new Error(checked.detail);
+    err.code = checked.error;
+    throw err;
+  }
+  const valid = checked.control;
+  const args = ['--json'];
+  if (typeof ipcEndpoint === 'string' && ipcEndpoint.trim()) {
+    args.push('--ipc-endpoint', ipcEndpoint.trim());
+  }
+  if (valid.op === 'status') {
+    args.push('operator', 'status', valid.task_id, '--after-seq', String(valid.after_seq ?? 0));
+    if (valid.limit !== undefined) {
+      args.push('--limit', String(valid.limit));
+    }
+    return args;
+  }
+  if (valid.op === 'steer') {
+    args.push('operator', 'steer', valid.task_id, `--text=${valid.text}`);
+    if (valid.submission_id) {
+      args.push('--submission-id', valid.submission_id);
+    }
+    return args;
+  }
+  args.push('operator', 'cancel', valid.task_id);
+  return args;
+}
+
+export function buildOperatorRunV2Args({
+  taskId = '',
+  configPath = '',
+  ipcEndpoint = '',
+  detach = true,
+} = {}) {
+  const args = ['--json'];
+  if (typeof configPath === 'string' && configPath.trim()) {
+    args.push('--config', configPath.trim());
+  }
+  if (typeof ipcEndpoint === 'string' && ipcEndpoint.trim()) {
+    args.push('--ipc-endpoint', ipcEndpoint.trim());
+  }
+  args.push('operator', 'run', '--stdin');
+  if (isUuidString(taskId)) {
+    args.push('--task-id', taskId.trim());
+  }
+  if (detach) {
+    args.push('--detach');
+  }
+  return args;
+}
+
+export function buildOperatorControlV2Args({
+  ipcEndpoint = '',
+  configPath = '',
+} = {}) {
+  const args = ['--json'];
+  if (typeof ipcEndpoint === 'string' && ipcEndpoint.trim()) {
+    args.push('--ipc-endpoint', ipcEndpoint.trim());
+  }
+  if (typeof configPath === 'string' && configPath.trim()) {
+    args.push('--config', configPath.trim());
+  }
+  args.push('operator', 'control', '--stdin');
+  return args;
+}
+
+export function buildOperatorActiveStatusArgs({
+  ipcEndpoint = '',
+  configPath = '',
+} = {}) {
+  const args = ['--json'];
+  if (typeof ipcEndpoint === 'string' && ipcEndpoint.trim()) {
+    args.push('--ipc-endpoint', ipcEndpoint.trim());
+  }
+  if (typeof configPath === 'string' && configPath.trim()) {
+    args.push('--config', configPath.trim());
+  }
+  args.push('operator', 'status', '--active');
+  return args;
+}
+
+export function parseStrictOperatorJson(rawText) {
+  const trimmed = typeof rawText === 'string' ? rawText.trim() : '';
+  if (!trimmed) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return isPlainObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function isValidOperatorRequestError(obj) {
+  return isPlainObject(obj)
+    && obj.ok === false
+    && typeof obj.error === 'string'
+    && obj.error.trim().length > 0;
+}
+
+export function redactOperatorDiagnosticText(rawText) {
+  if (typeof rawText !== 'string' || !rawText) return '';
+  let text = rawText;
+  // Scrub URL userinfo passwords: scheme://user:pass@host -> scheme://user:[REDACTED]@host
+  text = text.replace(/([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:)([^/\s@]+)(@)/gi, '$1[REDACTED]$3');
+  // Scrub Bearer / Basic authorization tokens
+  text = text.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 [REDACTED]');
+  // Scrub known API key prefixes
+  text = text.replace(/\b(?:sk-(?:proj-|ant-|live-|test-)?|gsk_|xai-|ghp_|gho_|github_pat_|AIza)[A-Za-z0-9._-]{8,}\b/g, '[REDACTED]');
+  // Scrub key=value / key: value secret pairs
+  text = text.replace(
+    /(\b(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd|token|x-api-key|x-kiki-human-panel-token)\b\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}"']+)/gi,
+    '$1[REDACTED]',
+  );
+  // Scrub query-string secrets
+  text = text.replace(
+    /([?&](?:api_key|apikey|key|token|access_token|refresh_token|secret|password)=)[^&#\s]+/gi,
+    '$1[REDACTED]',
+  );
+  return text.trim();
+}
+
+function createBoundedStderrTail(maxBytes = MAX_OPERATOR_STDERR_TAIL_BYTES) {
+  let tailBuf = Buffer.alloc(0);
+  return {
+    append(chunk) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (buf.length === 0) return;
+      if (buf.length >= maxBytes) {
+        tailBuf = Buffer.from(buf.subarray(buf.length - maxBytes));
+        return;
+      }
+      const combined = tailBuf.length > 0 ? Buffer.concat([tailBuf, buf]) : buf;
+      tailBuf = combined.length > maxBytes
+        ? Buffer.from(combined.subarray(combined.length - maxBytes))
+        : combined;
+    },
+    toRedactedString() {
+      if (tailBuf.length === 0) return '';
+      // Skip any leading UTF-8 continuation bytes (10xxxxxx) if the head was sliced mid-codepoint.
+      let start = 0;
+      while (start < tailBuf.length && (tailBuf[start] & 0xc0) === 0x80) {
+        start += 1;
+      }
+      const decoded = tailBuf.subarray(start).toString('utf8').replace(/\s+/g, ' ').trim();
+      return redactOperatorDiagnosticText(decoded);
+    },
+  };
+}
+
+export function normalizeOperatorRequestError(obj, { fallbackTaskId = '', fallbackSubmissionId = '' } = {}) {
+  const errorCode = isValidOperatorRequestError(obj) ? obj.error.trim() : 'operator_cli_failed';
+  const detail = (typeof obj?.detail === 'string' && obj.detail.trim())
+    ? obj.detail.trim()
+    : ((typeof obj?.message === 'string' && obj.message.trim())
+        ? obj.message.trim()
+        : errorCode);
+  const taskId = isUuidString(obj?.task_id)
+    ? obj.task_id.trim()
+    : (isUuidString(fallbackTaskId) ? fallbackTaskId.trim() : '');
+  const submissionId = isUuidString(obj?.submission_id)
+    ? obj.submission_id.trim()
+    : (isUuidString(fallbackSubmissionId) ? fallbackSubmissionId.trim() : '');
+  return {
+    ok: false,
+    error: errorCode,
+    detail,
+    ...(typeof obj?.admitted === 'boolean' ? { admitted: obj.admitted } : {}),
+    ...(taskId ? { task_id: taskId } : {}),
+    ...(submissionId ? { submission_id: submissionId } : {}),
+  };
+}
+
+function isPreAdmissionRequestError(parsedObj, normalizedErr) {
+  if (parsedObj?.admitted === false || normalizedErr?.admitted === false) return true;
+  if (parsedObj?.admitted === true || normalizedErr?.admitted === true) return false;
+  return OPERATOR_PRE_ADMISSION_ERRORS.has(normalizedErr?.error);
+}
+
+export function isValidOperatorReceipt(obj) {
+  if (!isPlainObject(obj)) return false;
+  if (obj.schema_version !== 1 && obj.schema_version !== 2) return false;
+  if (!isUuidString(obj.task_id)) return false;
+  if (obj.session_id !== null && typeof obj.session_id !== 'string') return false;
+  if (obj.engine !== 'byok' && obj.engine !== 'skydive') return false;
+  if (!Array.isArray(obj.targets)) return false;
+  if (!isNonNegativeSafeInt(obj.rev)) return false;
+  if (!OPERATOR_RECEIPT_STATUSES.has(obj.status)) return false;
+  if (typeof obj.completed !== 'boolean' || typeof obj.verified !== 'boolean') return false;
+  if (typeof obj.summary !== 'string' || !/\S/.test(obj.summary)) return false;
+  if (!Array.isArray(obj.verification_evidence)) return false;
+  if (obj.blocker !== null) {
+    if (!isPlainObject(obj.blocker) || typeof obj.blocker.code !== 'string' || !obj.blocker.code.trim()) {
+      return false;
+    }
+  }
+  if (!Array.isArray(obj.artifacts) || !Array.isArray(obj.side_finds) || !Array.isArray(obj.warnings)) {
+    return false;
+  }
+  if (!isNonNegativeSafeInt(obj.actions_planned) || !isNonNegativeSafeInt(obj.actions_executed)) {
+    return false;
+  }
+  if (obj.cost_micro_usd !== null && !isNonNegativeSafeInt(obj.cost_micro_usd)) {
+    return false;
+  }
+  if (!isNonNegativeSafeInt(obj.elapsed_ms)) return false;
+  return true;
+}
+
+export function isValidOperatorTaskView(obj) {
+  if (!isPlainObject(obj)) return false;
+  if (!isUuidString(obj.task_id)) return false;
+  if (!OPERATOR_TASK_STATES.has(obj.state)) return false;
+  if (!isNonNegativeSafeInt(obj.rev)) return false;
+  if (!Array.isArray(obj.events)) return false;
+  if (!isNonNegativeSafeInt(obj.next_cursor) || !isNonNegativeSafeInt(obj.last_seq)) return false;
+  if (typeof obj.gap !== 'boolean') return false;
+  if (obj.state === 'finished') {
+    return isValidOperatorReceipt(obj.receipt);
+  }
+  return obj.receipt === null;
+}
+
+export function isValidOperatorSteerAck(obj) {
+  if (!isPlainObject(obj)) return false;
+  if (!isUuidString(obj.task_id) || !isUuidString(obj.submission_id)) return false;
+  if (!isNonNegativeSafeInt(obj.rev)) return false;
+  if (!OPERATOR_STEER_DELIVERIES.has(obj.delivery)) return false;
+  return true;
+}
+
+export function isValidOperatorRunAck(obj) {
+  if (!isPlainObject(obj)) return false;
+  if (!isUuidString(obj.session_id) || !isUuidString(obj.task_id) || !isUuidString(obj.submission_id)) return false;
+  if (!OPERATOR_DISPOSITIONS.has(obj.disposition)) return false;
+  if (!OPERATOR_SUBMISSION_DELIVERIES.has(obj.delivery)) return false;
+  if (!OPERATOR_SESSION_STATES.has(obj.state)) return false;
+  if (obj.rev !== undefined && obj.rev !== null && !isNonNegativeSafeInt(obj.rev)) return false;
+  if (obj.resources !== undefined && !Array.isArray(obj.resources)) return false;
+  if (obj.task_view !== undefined && obj.task_view !== null && !isValidOperatorTaskView(obj.task_view)) return false;
+  return true;
+}
+
+export function isValidDiscoverResponse(obj) {
+  if (!isPlainObject(obj)) return false;
+  if (!isNonNegativeSafeInt(obj.protocol_version)) return false;
+  if (!Array.isArray(obj.supported_versions)) return false;
+  if (!OPERATOR_DISCOVER_SCOPE_SET.has(obj.scope)) return false;
+  return true;
+}
+
+export function isValidOperatorSessionListPage(obj) {
+  if (!isPlainObject(obj)) return false;
+  if (!Array.isArray(obj.sessions)) return false;
+  if (typeof obj.has_more !== 'boolean') return false;
+  if (!isNonNegativeSafeInt(obj.total)) return false;
+  return true;
+}
+
+export function isValidOperatorStatusResponse(obj) {
+  if (!isPlainObject(obj)) return false;
+  if (obj.ok === false && typeof obj.error === 'string') return false;
+  // Note: Rust OperatorStatusResponse uses skip_serializing_if on all fields, so empty active_sessions serializes as {}.
+  const allowedKeys = new Set(['session', 'task', 'submission', 'active_sessions']);
+  for (const key of Object.keys(obj)) {
+    if (!allowedKeys.has(key)) return false;
+  }
+  if (obj.active_sessions !== undefined && !Array.isArray(obj.active_sessions)) return false;
+  if (obj.task !== undefined && obj.task !== null && !isValidOperatorTaskView(obj.task)) return false;
+  if (obj.session !== undefined && obj.session !== null && !isPlainObject(obj.session)) return false;
+  if (obj.submission !== undefined && obj.submission !== null && !isPlainObject(obj.submission)) return false;
+  return true;
+}
+
+export function isValidOperatorInspectPage(obj) {
+  if (!isPlainObject(obj)) return false;
+  if (!isUuidString(obj.session_id)) return false;
+  if (!Array.isArray(obj.events)) return false;
+  if (typeof obj.has_more !== 'boolean') return false;
+  if (!isPlainObject(obj.coverage)) return false;
+  if (!isNonNegativeSafeInt(obj.coverage.earliest_seq) || !isNonNegativeSafeInt(obj.coverage.latest_seq)) return false;
+  if (typeof obj.coverage.gap !== 'boolean') return false;
+  return true;
+}
+
+export function isValidOperatorArtifactChunk(obj) {
+  if (!isPlainObject(obj)) return false;
+  if (!isUuidString(obj.task_id)) return false;
+  if (typeof obj.artifact_id !== 'string' || !obj.artifact_id.trim()) return false;
+  if (typeof obj.mime !== 'string' || !obj.mime.trim()) return false;
+  if (!isNonNegativeSafeInt(obj.size) || !isNonNegativeSafeInt(obj.offset) || !isNonNegativeSafeInt(obj.next_offset)) return false;
+  if (typeof obj.eof !== 'boolean') return false;
+  if (typeof obj.sha256 !== 'string' || !obj.sha256.trim()) return false;
+  if (typeof obj.data_base64 !== 'string') return false;
+  return true;
+}
+
+export function isValidOperatorWaitResponse(obj) {
+  if (!isPlainObject(obj)) return false;
+  if (!Array.isArray(obj.ready) || !Array.isArray(obj.pending)) return false;
+  if (typeof obj.timed_out !== 'boolean') return false;
+  return true;
+}
+
+export function isValidOperatorCancelResponse(obj) {
+  if (!isPlainObject(obj)) return false;
+  if (!isUuidString(obj.task_id)) return false;
+  if (!OPERATOR_TASK_STATES.has(obj.state)) return false;
+  if (obj.frozen_queued_tasks !== undefined && !Array.isArray(obj.frozen_queued_tasks)) return false;
+  if (obj.receipt !== undefined && obj.receipt !== null && !isValidOperatorReceipt(obj.receipt)) return false;
+  return true;
+}
+
+function matchOperatorControlV2Payload(op, parsed) {
+  if (op === 'discover' && isValidDiscoverResponse(parsed)) return { kind: 'discover', payload: parsed };
+  if (op === 'list' && isValidOperatorSessionListPage(parsed)) return { kind: 'list', payload: parsed };
+  if (op === 'status' && isValidOperatorStatusResponse(parsed)) return { kind: 'status', payload: parsed };
+  if (op === 'inspect' && isValidOperatorInspectPage(parsed)) return { kind: 'inspect', payload: parsed };
+  if (op === 'artifact' && isValidOperatorArtifactChunk(parsed)) return { kind: 'artifact', payload: parsed };
+  if (op === 'wait' && isValidOperatorWaitResponse(parsed)) return { kind: 'wait', payload: parsed };
+  if (op === 'cancel' && isValidOperatorCancelResponse(parsed)) return { kind: 'cancel', payload: parsed };
+  return null;
+}
+
+function makeOperatorV2UnsupportedError({ detail = '', fallbackTaskId = '', fallbackSubmissionId = '' } = {}) {
+  return {
+    ok: false,
+    error: 'operator_v2_unsupported',
+    detail: detail || 'Connected kikidive / rust-cua binary or resident daemon does not support Operator protocol v2. Upgrade kikidive / rust-cua; legacy prompt fallback is disabled.',
+    admitted: false,
+    ...(isUuidString(fallbackTaskId) ? { task_id: fallbackTaskId.trim() } : {}),
+    ...(isUuidString(fallbackSubmissionId) ? { submission_id: fallbackSubmissionId.trim() } : {}),
+  };
+}
+
+function makeOperatorMissingBinaryError(fallbackTaskId = '') {
+  return {
+    ok: false,
+    error: 'cli_binary_not_found',
+    detail: 'Kiki Dive CLI binary (kikidive / rust-cua) is not installed on this machine. Set cliBinaryPath in plugin settings, set KIKI_DIVE_CLI_BIN, or place kikidive / rust-cua in PATH or ~/.kikidive/bin.',
+    ...(isUuidString(fallbackTaskId) ? { task_id: fallbackTaskId.trim() } : {}),
+  };
+}
+
+const OPERATOR_MCP_READ_RETRYABLE_OPS = new Set(['discover', 'list', 'status', 'inspect', 'artifact']);
+const OPERATOR_V2_UNSUPPORTED_ERROR_CODES = new Set([
+  'operator_v2_unsupported',
+  'unsupported_version',
+  'unsupported_protocol_version',
+  'protocol_mismatch',
+  'unknown_request',
+  'unsupported_request',
+]);
+const OPERATOR_MCP_JSONRPC_CODE_RE = /^([a-z][a-z0-9_]+):\s*(.+)$/i;
+
+function resolveOperatorBinaryFast({
+  mcpPool = null,
+  binaryPath = '',
+  bridgeBinaryPath = '',
+  ipcEndpoint = '',
+  configPath = '',
+  env = process.env,
+  hostPlatform = process.platform,
+  homeDir = os.homedir(),
+  repoRoot = REPO_ROOT,
+  exists = existsSync,
+  stat = statSync,
+} = {}) {
+  const cachedPath = mcpPool?.resolveCachedLiveBinary?.({
+    binaryPath,
+    bridgeBinaryPath,
+    ipcEndpoint,
+    configPath,
+    hostPlatform,
+  });
+  if (cachedPath) {
+    return { found: true, path: cachedPath, source: 'mcp-live-cache', searched: [cachedPath] };
+  }
+  const probe = resolveOperatorCliBinary({
+    binaryPath,
+    bridgeBinaryPath,
+    env,
+    hostPlatform,
+    homeDir,
+    repoRoot,
+    exists,
+    stat,
+  });
+  if (probe.found && mcpPool?.rememberResolvedBinary) {
+    mcpPool.rememberResolvedBinary({
+      binaryPath,
+      bridgeBinaryPath,
+      ipcEndpoint,
+      configPath,
+      resolvedPath: probe.path,
+    });
+  }
+  return probe;
+}
+
+function isV2UnsupportedError(code, detail) {
+  return OPERATOR_V2_UNSUPPORTED_ERROR_CODES.has(code)
+    || DAEMON_V2_UNSUPPORTED_DETAIL_RE.test(String(detail || ''));
+}
+
+function extractMcpToolPayload(result, { toolName, op = '' } = {}) {
+  let payload = isPlainObject(result?.structuredContent) ? result.structuredContent : null;
+  const content = Array.isArray(result?.content) ? result.content : [];
+  if (!payload) {
+    for (const item of content) {
+      if (item?.type === 'text' && typeof item.text === 'string') {
+        const parsed = parseStrictOperatorJson(item.text);
+        if (parsed) {
+          payload = parsed;
+          break;
+        }
+      }
+    }
+  }
+  if (
+    toolName === 'operator_control'
+    && op === 'artifact'
+    && isPlainObject(payload)
+    && (typeof payload.data_base64 !== 'string' || payload.data_base64.length === 0)
+  ) {
+    const imgBlock = content.find((item) => item?.type === 'image' && typeof item.data === 'string' && item.data.length > 0);
+    if (imgBlock) {
+      payload = {
+        ...payload,
+        data_base64: imgBlock.data,
+        ...(typeof payload.mime !== 'string' || !payload.mime.trim()
+          ? { mime: typeof imgBlock.mimeType === 'string' && imgBlock.mimeType.trim() ? imgBlock.mimeType.trim() : 'image/png' }
+          : {}),
+      };
+    }
+  }
+  return payload;
+}
+
+function isLocalOperatorTargetRef(target) {
+  const trimmed = typeof target === 'string' ? target.trim() : '';
+  if (!trimmed) return true;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'local:desktop' || lower === 'local:primary') return true;
+  if (lower.startsWith('local:monitor-')) {
+    const idx = lower.slice('local:monitor-'.length);
+    return idx.length > 0 && /^\d+$/.test(idx);
+  }
+  return false;
+}
+
+function isLocalOperatorSurfaceRef(tileRef) {
+  const trimmed = typeof tileRef === 'string' ? tileRef.trim() : '';
+  if (trimmed.length <= 'display:'.length) return false;
+  if (!trimmed.toLowerCase().startsWith('display:')) return false;
+  return trimmed.slice('display:'.length).trim().length > 0;
+}
+
+export function operatorRunRequiresAutoLaunch(request) {
+  const contract = request?.contract;
+  if (!isPlainObject(contract)) {
+    // Continuing a persisted session { session_id, message } mirrors cli_entry.rs:2631-2634.
+    return true;
+  }
+  if (isPlainObject(contract.surfaces) && Array.isArray(contract.surfaces.tiles)) {
+    return contract.surfaces.tiles.some((tile) => isLocalOperatorSurfaceRef(tile?.ref ?? tile?.tile_ref));
+  }
+  if (contract.target === null) {
+    return false;
+  }
+  if (typeof contract.target === 'string') {
+    return isLocalOperatorTargetRef(contract.target);
+  }
+  return true;
+}
+
+async function execOperatorV2ViaMcp({
+  mcpPool,
+  binaryPath,
+  ipcEndpoint = '',
+  configPath = '',
+  headless = true,
+  autoLaunch = false,
+  env = process.env,
+  hostPlatform = process.platform,
+  spawnProcess = spawn,
+  toolName,
+  args,
+  timeoutMs = DEFAULT_OPERATOR_RPC_TIMEOUT_MS,
+  timeoutErrorCode = 'operator_rpc_timeout',
+  fallbackTaskId = '',
+  fallbackSubmissionId = '',
+  acceptRunAck = false,
+  acceptCustom = null,
+  signal = null,
+  abortable = true,
+  abortErrorCode = 'caller_cancelled',
+  abortDetail = 'Operator MCP request was cancelled by caller signal.',
+  isWriteOp = false,
+  retryOnDisconnect = false,
+}) {
+  if (!mcpPool || typeof mcpPool.callTool !== 'function') {
+    return { fallbackToCli: true };
+  }
+
+  const callRes = await mcpPool.callTool({
+    binaryPath,
+    ipcEndpoint,
+    configPath,
+    headless,
+    autoLaunch,
+    env,
+    hostPlatform,
+    spawnProcess,
+    toolName,
+    args,
+    timeoutMs,
+    signal,
+    abortable,
+    abortErrorCode,
+    abortDetail,
+    timeoutErrorCode,
+    retryOnDisconnect: !isWriteOp && retryOnDisconnect,
+  });
+
+  if (callRes.fallbackToCli) {
+    return { fallbackToCli: true };
+  }
+
+  if (!callRes.ok) {
+    const err = callRes.error;
+    if (err?.abortedBeforeSend) {
+      return {
+        ok: false,
+        abortedBeforeSpawn: true,
+        preAdmissionFailure: true,
+        requestError: {
+          ok: false,
+          error: abortErrorCode,
+          detail: abortDetail,
+          admitted: false,
+          ...(isUuidString(fallbackTaskId) ? { task_id: fallbackTaskId.trim() } : {}),
+          ...(isUuidString(fallbackSubmissionId) ? { submission_id: fallbackSubmissionId.trim() } : {}),
+        },
+      };
+    }
+    if (err?.aborted) {
+      return {
+        ok: false,
+        aborted: true,
+        requestError: {
+          ok: false,
+          error: abortErrorCode,
+          detail: abortDetail,
+          ...(isUuidString(fallbackTaskId) ? { task_id: fallbackTaskId.trim() } : {}),
+          ...(isUuidString(fallbackSubmissionId) ? { submission_id: fallbackSubmissionId.trim() } : {}),
+        },
+      };
+    }
+    if (err?.timedOut) {
+      if (err?.preStartFailure && !err?.written) {
+        return {
+          ok: false,
+          timedOut: true,
+          transportError: true,
+          preAdmissionFailure: true,
+          requestError: {
+            ok: false,
+            error: 'service_unavailable',
+            detail: redactOperatorDiagnosticText(err.message || `Persistent rust-cua MCP boot timed out before dispatching ${toolName}.`),
+            admitted: false,
+            ...(isUuidString(fallbackTaskId) ? { task_id: fallbackTaskId.trim() } : {}),
+            ...(isUuidString(fallbackSubmissionId) ? { submission_id: fallbackSubmissionId.trim() } : {}),
+          },
+        };
+      }
+      return {
+        ok: false,
+        timedOut: true,
+        transportError: true,
+        requestError: {
+          ok: false,
+          error: timeoutErrorCode,
+          detail: redactOperatorDiagnosticText(err.message || `Operator MCP request timed out after ${timeoutMs}ms.`),
+          ...(isUuidString(fallbackTaskId) ? { task_id: fallbackTaskId.trim() } : {}),
+          ...(isUuidString(fallbackSubmissionId) ? { submission_id: fallbackSubmissionId.trim() } : {}),
+        },
+      };
+    }
+    if (err?.isJsonRpcError) {
+      const msg = redactOperatorDiagnosticText(err.message || 'MCP JSON-RPC error');
+      if (err.rpcCode === -32602 && /\bunknown tool\b/i.test(msg)) {
+        return {
+          ok: false,
+          preAdmissionFailure: true,
+          requestError: makeOperatorV2UnsupportedError({
+            detail: `Connected kikidive / rust-cua MCP server does not expose ${toolName} (${msg}). Upgrade kikidive / rust-cua; legacy prompt fallback is disabled.`,
+            fallbackTaskId,
+            fallbackSubmissionId,
+          }),
+        };
+      }
+      if (err.rpcCode === -32002) {
+        return {
+          ok: false,
+          preAdmissionFailure: true,
+          requestError: {
+            ok: false,
+            error: 'busy',
+            detail: msg,
+            admitted: false,
+            ...(isUuidString(fallbackTaskId) ? { task_id: fallbackTaskId.trim() } : {}),
+            ...(isUuidString(fallbackSubmissionId) ? { submission_id: fallbackSubmissionId.trim() } : {}),
+          },
+        };
+      }
+      let mappedCode = err.rpcCode === -32602 ? 'invalid_request' : 'operator_rpc_error';
+      let mappedDetail = msg;
+      const prefixMatch = msg.match(OPERATOR_MCP_JSONRPC_CODE_RE);
+      if (prefixMatch && OPERATOR_PRE_ADMISSION_ERRORS.has(prefixMatch[1])) {
+        mappedCode = prefixMatch[1];
+        mappedDetail = prefixMatch[2].trim();
+      }
+      if (isV2UnsupportedError(mappedCode, mappedDetail)) {
+        return {
+          ok: false,
+          preAdmissionFailure: true,
+          requestError: makeOperatorV2UnsupportedError({
+            detail: mappedDetail,
+            fallbackTaskId,
+            fallbackSubmissionId,
+          }),
+        };
+      }
+      return {
+        ok: false,
+        preAdmissionFailure: true,
+        requestError: {
+          ok: false,
+          error: mappedCode,
+          detail: mappedDetail,
+          admitted: false,
+          ...(isUuidString(fallbackTaskId) ? { task_id: fallbackTaskId.trim() } : {}),
+          ...(isUuidString(fallbackSubmissionId) ? { submission_id: fallbackSubmissionId.trim() } : {}),
+        },
+      };
+    }
+
+    const detail = redactOperatorDiagnosticText(err?.message || 'Persistent rust-cua MCP connection disconnected.');
+    if (isWriteOp && err?.written) {
+      // Never blindly re-send an uncertain mutating request; surface uncertain admission status so caller checks status.
+      return {
+        ok: false,
+        transportError: true,
+        preAdmissionFailure: false,
+        requestError: {
+          ok: false,
+          error: toolName === 'operator_run' ? 'admission_unknown' : 'operator_rpc_disconnected',
+          detail: `${detail} Request was already dispatched and was NOT automatically re-sent; inspect status before retrying.`,
+          ...(isUuidString(fallbackTaskId) ? { task_id: fallbackTaskId.trim() } : {}),
+          ...(isUuidString(fallbackSubmissionId) ? { submission_id: fallbackSubmissionId.trim() } : {}),
+        },
+      };
+    }
+
+    return {
+      ok: false,
+      transportError: true,
+      preAdmissionFailure: !err?.written,
+      requestError: {
+        ok: false,
+        error: err?.code === 'cli_spawn_failed' ? 'cli_spawn_failed' : 'service_unavailable',
+        detail,
+        admitted: false,
+        ...(isUuidString(fallbackTaskId) ? { task_id: fallbackTaskId.trim() } : {}),
+        ...(isUuidString(fallbackSubmissionId) ? { submission_id: fallbackSubmissionId.trim() } : {}),
+      },
+    };
+  }
+
+  const payload = extractMcpToolPayload(callRes.result, { toolName, op: args?.op || '' });
+  if (callRes.result?.isError === true || isValidOperatorRequestError(payload)) {
+    const reqErr = normalizeOperatorRequestError(payload, { fallbackTaskId, fallbackSubmissionId });
+    if (isV2UnsupportedError(reqErr.error, reqErr.detail)) {
+      return {
+        ok: false,
+        preAdmissionFailure: true,
+        requestError: makeOperatorV2UnsupportedError({
+          detail: reqErr.detail,
+          fallbackTaskId,
+          fallbackSubmissionId,
+        }),
+      };
+    }
+    const preAdmission = isPreAdmissionRequestError(payload, reqErr);
+    if (reqErr.admitted === undefined && preAdmission) {
+      reqErr.admitted = false;
+    }
+    return {
+      ok: false,
+      preAdmissionFailure: preAdmission,
+      requestError: reqErr,
+    };
+  }
+
+  if (typeof acceptCustom === 'function' && payload !== null) {
+    const matched = acceptCustom(payload);
+    if (matched) {
+      return { ok: true, kind: matched.kind, payload: matched.payload, viaMcp: true };
+    }
+  }
+  if (acceptRunAck && isValidOperatorRunAck(payload)) {
+    return { ok: true, kind: 'run_ack', payload, viaMcp: true };
+  }
+
+  return {
+    ok: false,
+    requestError: {
+      ok: false,
+      error: 'invalid_cli_output',
+      detail: 'Persistent rust-cua MCP server returned an invalid Operator v2 JSON payload.',
+      ...(isUuidString(fallbackTaskId) ? { task_id: fallbackTaskId.trim() } : {}),
+      ...(isUuidString(fallbackSubmissionId) ? { submission_id: fallbackSubmissionId.trim() } : {}),
+    },
+  };
+}
+
+function gentleStopSingleCliChild(child) {
+  if (!child) return;
+  // Never tree-kill (taskkill /T) Operator CLI children so a shared resident daemon is never killed.
+  try { child.kill(); } catch {}
+}
+
+function execOperatorSingleJson({
+  binaryPath,
+  argv,
+  stdinBytes = null,
+  env = process.env,
+  timeoutMs = DEFAULT_OPERATOR_RPC_TIMEOUT_MS,
+  timeoutErrorCode = 'operator_rpc_timeout',
+  fallbackTaskId = '',
+  fallbackSubmissionId = '',
+  acceptTaskView = false,
+  acceptReceipt = false,
+  acceptSteerAck = false,
+  acceptRunAck = false,
+  acceptCustom = null,
+  isV2 = false,
+  signal = null,
+  abortKillsChild = false,
+  abortErrorCode = 'caller_cancelled',
+  abortDetail = 'Operator CLI request was cancelled by caller signal.',
+  spawnProcess = spawn,
+}) {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve({
+        ok: false,
+        abortedBeforeSpawn: true,
+        requestError: {
+          ok: false,
+          error: abortErrorCode,
+          detail: abortDetail,
+          ...(isUuidString(fallbackTaskId) ? { task_id: fallbackTaskId.trim() } : {}),
+          ...(isUuidString(fallbackSubmissionId) ? { submission_id: fallbackSubmissionId.trim() } : {}),
+        },
+      });
+      return;
+    }
+
+    let child;
+    try {
+      child = spawnProcess(binaryPath, argv, {
+        stdio: [stdinBytes ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+        shell: false,
+        env,
+      });
+    } catch (spawnErr) {
+      resolve({
+        ok: false,
+        preAdmissionFailure: true,
+        requestError: {
+          ok: false,
+          error: 'cli_spawn_failed',
+          detail: `Failed to spawn ${binaryPath}: ${spawnErr?.message || String(spawnErr)}`,
+          ...(isUuidString(fallbackTaskId) ? { task_id: fallbackTaskId.trim() } : {}),
+          ...(isUuidString(fallbackSubmissionId) ? { submission_id: fallbackSubmissionId.trim() } : {}),
+        },
+      });
+      return;
+    }
+
+    if (!child) {
+      resolve({
+        ok: false,
+        preAdmissionFailure: true,
+        requestError: {
+          ok: false,
+          error: 'cli_spawn_failed',
+          detail: `Failed to spawn ${binaryPath}: process handle unavailable.`,
+          ...(isUuidString(fallbackTaskId) ? { task_id: fallbackTaskId.trim() } : {}),
+          ...(isUuidString(fallbackSubmissionId) ? { submission_id: fallbackSubmissionId.trim() } : {}),
+        },
+      });
+      return;
+    }
+
+    let settled = false;
+    let timedOut = false;
+    let aborted = false;
+    let stdoutOverflow = false;
+    let stdoutTotalBytes = 0;
+    const stdoutChunks = [];
+    const stderrTail = createBoundedStderrTail();
+
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve(res);
+    };
+
+    const onAbort = () => {
+      aborted = true;
+      if (abortKillsChild) {
+        gentleStopSingleCliChild(child);
+      }
+    };
+
+    const effectiveTimeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+      ? Math.round(Number(timeoutMs))
+      : DEFAULT_OPERATOR_RPC_TIMEOUT_MS;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      gentleStopSingleCliChild(child);
+    }, effectiveTimeoutMs);
+    timer.unref?.();
+
+    if (signal && abortKillsChild) {
+      if (signal.aborted) {
+        onAbort();
+      } else {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+    }
+
+    if (stdinBytes && child.stdin) {
+      child.stdin.on('error', () => {});
+      try {
+        child.stdin.end(stdinBytes);
+      } catch {}
+    }
+
+    child.stdout?.on('data', (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (stdoutTotalBytes + buf.length <= MAX_OPERATOR_STDOUT_BYTES) {
+        stdoutChunks.push(buf);
+        stdoutTotalBytes += buf.length;
+      } else {
+        stdoutOverflow = true;
+      }
+    });
+
+    // Keep bounded stderr tail for non-JSON crash diagnostics only; never parse JSON from stderr.
+    child.stderr?.on('data', (chunk) => {
+      stderrTail.append(chunk);
+    });
+
+    child.once('error', (err) => {
+      finish({
+        ok: false,
+        preAdmissionFailure: true,
+        requestError: {
+          ok: false,
+          error: 'cli_spawn_failed',
+          detail: `Failed to execute ${binaryPath}: ${err?.message || String(err)}`,
+          ...(isUuidString(fallbackTaskId) ? { task_id: fallbackTaskId.trim() } : {}),
+          ...(isUuidString(fallbackSubmissionId) ? { submission_id: fallbackSubmissionId.trim() } : {}),
+        },
+      });
+    });
+
+    child.once('close', (exitCode) => {
+      if (timedOut) {
+        finish({
+          ok: false,
+          timedOut: true,
+          transportError: true,
+          exitCode,
+          requestError: {
+            ok: false,
+            error: timeoutErrorCode,
+            detail: `Operator CLI RPC timed out after ${effectiveTimeoutMs}ms.`,
+            ...(isUuidString(fallbackTaskId) ? { task_id: fallbackTaskId.trim() } : {}),
+            ...(isUuidString(fallbackSubmissionId) ? { submission_id: fallbackSubmissionId.trim() } : {}),
+          },
+        });
+        return;
+      }
+      if (aborted && abortKillsChild) {
+        finish({
+          ok: false,
+          aborted: true,
+          exitCode,
+          requestError: {
+            ok: false,
+            error: abortErrorCode,
+            detail: abortDetail,
+            ...(isUuidString(fallbackTaskId) ? { task_id: fallbackTaskId.trim() } : {}),
+            ...(isUuidString(fallbackSubmissionId) ? { submission_id: fallbackSubmissionId.trim() } : {}),
+          },
+        });
+        return;
+      }
+      if (stdoutOverflow) {
+        finish({
+          ok: false,
+          exitCode,
+          requestError: {
+            ok: false,
+            error: 'response_too_large',
+            detail: 'Operator CLI output exceeded the maximum allowed buffer size.',
+            ...(isUuidString(fallbackTaskId) ? { task_id: fallbackTaskId.trim() } : {}),
+            ...(isUuidString(fallbackSubmissionId) ? { submission_id: fallbackSubmissionId.trim() } : {}),
+          },
+        });
+        return;
+      }
+
+      const stdoutText = Buffer.concat(stdoutChunks, stdoutTotalBytes).toString('utf8');
+      const parsed = parseStrictOperatorJson(stdoutText);
+
+      // Always inspect valid structured protocol responses first, even on non-zero business exits (e.g. exit 5).
+      if (isValidOperatorRequestError(parsed)) {
+        const reqErr = normalizeOperatorRequestError(parsed, { fallbackTaskId, fallbackSubmissionId });
+        if (
+          isV2
+          && (
+            reqErr.error === 'operator_v2_unsupported'
+            || reqErr.error === 'unsupported_version'
+            || reqErr.error === 'unsupported_protocol_version'
+            || DAEMON_V2_UNSUPPORTED_DETAIL_RE.test(reqErr.detail)
+          )
+        ) {
+          finish({
+            ok: false,
+            exitCode,
+            preAdmissionFailure: true,
+            requestError: makeOperatorV2UnsupportedError({
+              detail: reqErr.detail,
+              fallbackTaskId,
+              fallbackSubmissionId,
+            }),
+          });
+          return;
+        }
+        finish({
+          ok: false,
+          exitCode,
+          preAdmissionFailure: isPreAdmissionRequestError(parsed, reqErr),
+          requestError: reqErr,
+        });
+        return;
+      }
+      if (typeof acceptCustom === 'function' && parsed !== null) {
+        const matched = acceptCustom(parsed);
+        if (matched) {
+          finish({ ok: true, kind: matched.kind, payload: matched.payload, exitCode });
+          return;
+        }
+      }
+      if (acceptRunAck && isValidOperatorRunAck(parsed)) {
+        finish({ ok: true, kind: 'run_ack', payload: parsed, exitCode });
+        return;
+      }
+      if (acceptReceipt && isValidOperatorReceipt(parsed)) {
+        finish({ ok: true, kind: 'receipt', payload: parsed, exitCode });
+        return;
+      }
+      if (acceptTaskView && isValidOperatorTaskView(parsed)) {
+        finish({ ok: true, kind: 'task_view', payload: parsed, exitCode });
+        return;
+      }
+      if (acceptSteerAck && isValidOperatorSteerAck(parsed)) {
+        finish({ ok: true, kind: 'steer_ack', payload: parsed, exitCode });
+        return;
+      }
+
+      if (exitCode !== 0) {
+        const redactedStderr = stderrTail.toRedactedString();
+        if (
+          isV2
+          && (OLD_CLI_V2_UNSUPPORTED_RE.test(redactedStderr) || DAEMON_V2_UNSUPPORTED_DETAIL_RE.test(redactedStderr))
+        ) {
+          finish({
+            ok: false,
+            exitCode,
+            preAdmissionFailure: true,
+            requestError: makeOperatorV2UnsupportedError({
+              detail: `Connected kikidive / rust-cua binary does not support Operator protocol v2 (${redactedStderr}). Upgrade kikidive / rust-cua; legacy prompt fallback is disabled.`,
+              fallbackTaskId,
+              fallbackSubmissionId,
+            }),
+          });
+          return;
+        }
+        finish({
+          ok: false,
+          exitCode,
+          transportError: true,
+          requestError: {
+            ok: false,
+            error: 'operator_cli_failed',
+            detail: redactedStderr
+              ? `Kiki Dive CLI exited with code ${String(exitCode)} without a valid Operator protocol response. stderr: ${redactedStderr}`
+              : `Kiki Dive CLI exited with code ${String(exitCode)} without a valid Operator protocol response.`,
+            ...(isUuidString(fallbackTaskId) ? { task_id: fallbackTaskId.trim() } : {}),
+            ...(isUuidString(fallbackSubmissionId) ? { submission_id: fallbackSubmissionId.trim() } : {}),
+          },
+        });
+        return;
+      }
+
+      finish({
+        ok: false,
+        exitCode: 0,
+        requestError: {
+          ok: false,
+          error: 'invalid_cli_output',
+          detail: 'Kiki Dive CLI exited 0 without a valid Operator protocol JSON payload.',
+          ...(isUuidString(fallbackTaskId) ? { task_id: fallbackTaskId.trim() } : {}),
+          ...(isUuidString(fallbackSubmissionId) ? { submission_id: fallbackSubmissionId.trim() } : {}),
+        },
+      });
+    });
+  });
+}
+
+function followOperatorTask({
+  binaryPath,
+  taskId,
+  afterSeq = 0,
+  ipcEndpoint = '',
+  env = process.env,
+  signal = null,
+  cancelWaitMs = DEFAULT_OPERATOR_CANCEL_WAIT_MS,
+  maxWaitMs = 0,
+  onTaskView = null,
+  sendDirectionalCancel = null,
+  onFollowChild = null,
+  spawnProcess = spawn,
+}) {
+  return new Promise((resolve) => {
+    const argv = buildOperatorFollowArgs({ taskId, afterSeq, ipcEndpoint });
+    let child;
+    try {
+      child = spawnProcess(binaryPath, argv, {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+        shell: false,
+        env,
+      });
+    } catch (spawnErr) {
+      resolve({
+        ok: false,
+        requestError: {
+          ok: false,
+          error: 'cli_spawn_failed',
+          detail: `Failed to spawn ${binaryPath} for operator status --follow: ${spawnErr?.message || String(spawnErr)}`,
+          task_id: taskId,
+        },
+      });
+      return;
+    }
+    if (!child) {
+      resolve({
+        ok: false,
+        requestError: {
+          ok: false,
+          error: 'cli_spawn_failed',
+          detail: `Failed to spawn ${binaryPath} for operator status --follow: process handle unavailable.`,
+          task_id: taskId,
+        },
+      });
+      return;
+    }
+
+    onFollowChild?.(child);
+
+    let settled = false;
+    let pendingBuf = Buffer.alloc(0);
+    const stderrTail = createBoundedStderrTail();
+    let parseFailed = false;
+    let lineOverflow = false;
+    let timedOut = false;
+    let lastTaskView = null;
+    let terminalReceipt = null;
+    let protocolError = null;
+    let abortCancelTriggered = false;
+    let abortCancelReceipt = null;
+    let abortCancelError = null;
+    let cancelDrainTimer = null;
+    let maxWaitTimer = null;
+
+    const cleanupTimers = () => {
+      if (cancelDrainTimer) {
+        clearTimeout(cancelDrainTimer);
+        cancelDrainTimer = null;
+      }
+      if (maxWaitTimer) {
+        clearTimeout(maxWaitTimer);
+        maxWaitTimer = null;
+      }
+      signal?.removeEventListener?.('abort', onAbort);
+    };
+
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      cleanupTimers();
+      onFollowChild?.(null);
+      resolve(res);
+    };
+
+    const handleParsedLine = (lineText) => {
+      if (!lineText || parseFailed || lineOverflow) return;
+      const parsed = parseStrictOperatorJson(lineText);
+      if (!parsed) {
+        parseFailed = true;
+        gentleStopSingleCliChild(child);
+        return;
+      }
+      if (isValidOperatorRequestError(parsed)) {
+        protocolError = normalizeOperatorRequestError(parsed, { fallbackTaskId: taskId });
+        return;
+      }
+      if (isValidOperatorTaskView(parsed)) {
+        lastTaskView = parsed;
+        try { onTaskView?.(parsed); } catch {}
+        if (parsed.state === 'finished' && isValidOperatorReceipt(parsed.receipt)) {
+          terminalReceipt = parsed.receipt;
+        }
+        return;
+      }
+      if (isValidOperatorReceipt(parsed)) {
+        terminalReceipt = parsed;
+        return;
+      }
+      parseFailed = true;
+      gentleStopSingleCliChild(child);
+    };
+
+    const onAbort = () => {
+      if (abortCancelTriggered || settled) return;
+      abortCancelTriggered = true;
+      const waitBudget = Number.isFinite(Number(cancelWaitMs)) && Number(cancelWaitMs) > 0
+        ? Math.round(Number(cancelWaitMs))
+        : DEFAULT_OPERATOR_CANCEL_WAIT_MS;
+      cancelDrainTimer = setTimeout(() => {
+        gentleStopSingleCliChild(child);
+      }, waitBudget);
+      cancelDrainTimer.unref?.();
+
+      if (typeof sendDirectionalCancel === 'function') {
+        void Promise.resolve(sendDirectionalCancel())
+          .then((cancelRes) => {
+            if (settled) return;
+            if (cancelRes?.ok && cancelRes.kind === 'task_view' && cancelRes.payload) {
+              try { onTaskView?.(cancelRes.payload); } catch {}
+              if (cancelRes.payload.state === 'finished' && isValidOperatorReceipt(cancelRes.payload.receipt)) {
+                abortCancelReceipt = cancelRes.payload.receipt;
+                gentleStopSingleCliChild(child);
+              }
+            } else if (cancelRes?.ok && cancelRes.kind === 'cancel' && cancelRes.payload) {
+              if (cancelRes.payload.state === 'finished' && isValidOperatorReceipt(cancelRes.payload.receipt)) {
+                abortCancelReceipt = cancelRes.payload.receipt;
+                gentleStopSingleCliChild(child);
+              }
+            } else if (cancelRes && !cancelRes.ok && cancelRes.requestError) {
+              abortCancelError = cancelRes.requestError;
+            }
+          })
+          .catch((err) => {
+            if (!settled) {
+              abortCancelError = {
+                ok: false,
+                error: 'cancel_failed',
+                detail: err?.message || String(err),
+                task_id: taskId,
+              };
+            }
+          });
+      } else {
+        gentleStopSingleCliChild(child);
+      }
+    };
+
+    if (Number.isFinite(Number(maxWaitMs)) && Number(maxWaitMs) > 0) {
+      maxWaitTimer = setTimeout(() => {
+        timedOut = true;
+        gentleStopSingleCliChild(child);
+      }, Math.round(Number(maxWaitMs)));
+      maxWaitTimer.unref?.();
+    }
+
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+      } else {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+    }
+
+    child.stdout?.on('data', (chunk) => {
+      if (parseFailed || lineOverflow) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      pendingBuf = pendingBuf.length > 0 ? Buffer.concat([pendingBuf, buf]) : buf;
+      if (pendingBuf.length > MAX_OPERATOR_STDOUT_BYTES) {
+        lineOverflow = true;
+        pendingBuf = Buffer.alloc(0);
+        gentleStopSingleCliChild(child);
+        return;
+      }
+      let nlIdx;
+      while ((nlIdx = pendingBuf.indexOf(0x0a)) !== -1) {
+        let lineBuf = pendingBuf.subarray(0, nlIdx);
+        if (lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === 0x0d) {
+          lineBuf = lineBuf.subarray(0, lineBuf.length - 1);
+        }
+        pendingBuf = pendingBuf.subarray(nlIdx + 1);
+        const lineText = lineBuf.toString('utf8').trim();
+        if (lineText) {
+          handleParsedLine(lineText);
+          if (parseFailed) break;
+        }
+      }
+    });
+
+    // Keep bounded stderr tail for non-JSON crash diagnostics only; never parse JSON from stderr.
+    child.stderr?.on('data', (chunk) => {
+      stderrTail.append(chunk);
+    });
+
+    child.once('error', (err) => {
+      finish({
+        ok: false,
+        requestError: {
+          ok: false,
+          error: 'cli_spawn_failed',
+          detail: `Operator follow process error: ${err?.message || String(err)}`,
+          task_id: taskId,
+        },
+      });
+    });
+
+    child.once('close', (exitCode) => {
+      if (!parseFailed && !lineOverflow && pendingBuf.length > 0) {
+        const trailing = pendingBuf.toString('utf8').trim();
+        pendingBuf = Buffer.alloc(0);
+        if (trailing) {
+          handleParsedLine(trailing);
+        }
+      }
+
+      if (lineOverflow) {
+        finish({
+          ok: false,
+          exitCode,
+          requestError: {
+            ok: false,
+            error: 'response_too_large',
+            detail: 'Operator follow NDJSON line exceeded the maximum allowed buffer size.',
+            task_id: taskId,
+          },
+        });
+        return;
+      }
+
+      if (parseFailed) {
+        finish({
+          ok: false,
+          exitCode,
+          requestError: {
+            ok: false,
+            error: 'invalid_cli_output',
+            detail: 'Operator follow stream emitted invalid protocol JSON.',
+            task_id: taskId,
+          },
+        });
+        return;
+      }
+
+      if (terminalReceipt) {
+        finish({
+          ok: true,
+          kind: 'receipt',
+          payload: terminalReceipt,
+          taskView: lastTaskView,
+          exitCode,
+        });
+        return;
+      }
+
+      if (abortCancelReceipt) {
+        finish({
+          ok: true,
+          kind: 'receipt',
+          payload: abortCancelReceipt,
+          taskView: lastTaskView,
+          exitCode,
+        });
+        return;
+      }
+
+      if (protocolError) {
+        finish({
+          ok: false,
+          exitCode,
+          preAdmissionFailure: protocolError.admitted === false,
+          requestError: protocolError,
+        });
+        return;
+      }
+
+      if (timedOut) {
+        finish({
+          ok: false,
+          timedOut: true,
+          exitCode,
+          requestError: {
+            ok: false,
+            error: 'cancel_cleanup_unconfirmed',
+            detail: 'Timed out waiting for Operator task to reach finished state.',
+            task_id: taskId,
+          },
+        });
+        return;
+      }
+
+      if (abortCancelTriggered) {
+        finish({
+          ok: false,
+          aborted: true,
+          exitCode,
+          requestError: abortCancelError || {
+            ok: false,
+            error: 'caller_cancelled',
+            detail: 'Operator task cancellation was requested; check status with task_id to confirm terminal state.',
+            task_id: taskId,
+          },
+        });
+        return;
+      }
+
+      const redactedStderr = exitCode !== 0 ? stderrTail.toRedactedString() : '';
+      finish({
+        ok: false,
+        exitCode,
+        requestError: {
+          ok: false,
+          error: exitCode === 0 ? 'invalid_cli_output' : 'operator_cli_failed',
+          detail: redactedStderr
+            ? `Operator follow stream exited with code ${String(exitCode)} before a terminal OperatorReceipt was received. stderr: ${redactedStderr}`
+            : 'Operator follow stream closed before a terminal OperatorReceipt was received.',
+          task_id: taskId,
+        },
+      });
+    });
+  });
+}
+
+export async function runOperatorControl({
+  control,
+  ipcEndpoint = '',
+  binaryPath = '',
+  bridgeBinaryPath = '',
+  env = process.env,
+  hostPlatform = process.platform,
+  homeDir = os.homedir(),
+  repoRoot = REPO_ROOT,
+  rpcTimeoutMs = DEFAULT_OPERATOR_RPC_TIMEOUT_MS,
+  signal = null,
+  spawnProcess = spawn,
+  exists = existsSync,
+  stat = statSync,
+} = {}) {
+  const checked = validateOperatorControlArgs(control);
+  if (!checked.ok) {
+    return {
+      ok: false,
+      requestError: { ok: false, error: checked.error, detail: checked.detail },
+    };
+  }
+  const validControl = checked.control;
+  const probe = resolveOperatorCliBinary({
+    binaryPath,
+    bridgeBinaryPath,
+    env,
+    hostPlatform,
+    homeDir,
+    repoRoot,
+    exists,
+    stat,
+  });
+  if (!probe.found) {
+    return {
+      ok: false,
+      requestError: makeOperatorMissingBinaryError(validControl.task_id),
+    };
+  }
+
+  const effectiveEndpoint = resolveOperatorIpcEndpoint({ ipcEndpoint, env });
+  const argv = buildOperatorControlArgs({ control: validControl, ipcEndpoint: effectiveEndpoint });
+  const isSteer = validControl.op === 'steer';
+  const res = await execOperatorSingleJson({
+    binaryPath: probe.path,
+    argv,
+    env,
+    timeoutMs: rpcTimeoutMs,
+    timeoutErrorCode: isSteer ? 'steer_timeout' : 'operator_rpc_timeout',
+    fallbackTaskId: validControl.task_id,
+    fallbackSubmissionId: validControl.submission_id || '',
+    acceptTaskView: !isSteer,
+    acceptSteerAck: isSteer,
+    signal,
+    abortKillsChild: validControl.op === 'status',
+    spawnProcess,
+  });
+
+  return {
+    ...res,
+    binaryPath: probe.path,
+    ipcEndpoint: effectiveEndpoint,
+  };
+}
+
+export async function cancelOperatorTaskUntilSettled({
+  taskId,
+  protocolVersion = 1,
+  ipcEndpoint = '',
+  configPath = '',
+  binaryPath = '',
+  bridgeBinaryPath = '',
+  env = process.env,
+  hostPlatform = process.platform,
+  homeDir = os.homedir(),
+  repoRoot = REPO_ROOT,
+  rpcTimeoutMs = DEFAULT_OPERATOR_RPC_TIMEOUT_MS,
+  cancelWaitMs = DEFAULT_OPERATOR_CANCEL_WAIT_MS,
+  onTaskView = null,
+  mcpPool = null,
+  spawnProcess = spawn,
+  exists = existsSync,
+  stat = statSync,
+} = {}) {
+  const cancelRes = protocolVersion === 2
+    ? await runOperatorControlV2({
+        control: { op: 'cancel', task_id: taskId },
+        ipcEndpoint,
+        configPath,
+        binaryPath,
+        bridgeBinaryPath,
+        env,
+        hostPlatform,
+        homeDir,
+        repoRoot,
+        rpcTimeoutMs,
+        mcpPool,
+        spawnProcess,
+        exists,
+        stat,
+      })
+    : await runOperatorControl({
+        control: { op: 'cancel', task_id: taskId },
+        ipcEndpoint,
+        binaryPath,
+        bridgeBinaryPath,
+        env,
+        hostPlatform,
+        homeDir,
+        repoRoot,
+        rpcTimeoutMs,
+        spawnProcess,
+        exists,
+        stat,
+      });
+
+  if (!cancelRes.ok) {
+    const errCode = cancelRes.requestError?.error;
+    if (errCode === 'unknown_task' || errCode === 'task_finished') {
+      return {
+        ok: true,
+        alreadyGone: true,
+        confirmedCleanup: true,
+        requestError: cancelRes.requestError,
+      };
+    }
+    return {
+      ok: false,
+      confirmedCleanup: false,
+      requestError: cancelRes.requestError,
+    };
+  }
+
+  const payload = cancelRes.payload;
+  if (cancelRes.kind === 'task_view') {
+    try { onTaskView?.(payload); } catch {}
+  }
+
+  if (payload.state === 'finished' && isValidOperatorReceipt(payload.receipt)) {
+    const cleanupUnconfirmed = payload.receipt.blocker?.code === 'cleanup_unconfirmed';
+    return {
+      ok: !cleanupUnconfirmed,
+      confirmedCleanup: !cleanupUnconfirmed,
+      ...(cancelRes.kind === 'task_view' ? { taskView: payload } : { cancelResponse: payload }),
+      receipt: payload.receipt,
+      ...(cleanupUnconfirmed
+        ? {
+            requestError: {
+              ok: false,
+              error: 'cleanup_unconfirmed',
+              detail: payload.receipt.blocker?.detail || 'Operator task ended with unconfirmed input cleanup.',
+              task_id: taskId,
+            },
+          }
+        : {}),
+    };
+  }
+
+  // v2 cancel on a queued (unstarted) task finishes cleanly without a receipt.
+  if (cancelRes.kind === 'cancel' && payload.state === 'finished') {
+    return {
+      ok: true,
+      confirmedCleanup: true,
+      cancelResponse: payload,
+      receipt: payload.receipt || null,
+    };
+  }
+
+  if (protocolVersion === 2 && cancelRes.viaMcp && mcpPool) {
+    const waitRes = await runOperatorControlV2({
+      control: { op: 'wait', tasks: [taskId], wait_ms: Math.max(0, Math.round(Number(cancelWaitMs) || DEFAULT_OPERATOR_CANCEL_WAIT_MS)) },
+      ipcEndpoint: cancelRes.ipcEndpoint,
+      configPath,
+      binaryPath: cancelRes.binaryPath,
+      bridgeBinaryPath,
+      env,
+      hostPlatform,
+      homeDir,
+      repoRoot,
+      rpcTimeoutMs,
+      mcpPool,
+      spawnProcess,
+      exists,
+      stat,
+    });
+    if (waitRes.ok && waitRes.kind === 'wait') {
+      const readyItem = (waitRes.payload.ready || []).find((item) => item?.task_id === taskId);
+      if (readyItem && isValidOperatorReceipt(readyItem.receipt)) {
+        const cleanupUnconfirmed = readyItem.receipt.blocker?.code === 'cleanup_unconfirmed';
+        return {
+          ok: !cleanupUnconfirmed,
+          confirmedCleanup: !cleanupUnconfirmed,
+          cancelResponse: payload,
+          receipt: readyItem.receipt,
+          ...(cleanupUnconfirmed
+            ? {
+                requestError: {
+                  ok: false,
+                  error: 'cleanup_unconfirmed',
+                  detail: readyItem.receipt.blocker?.detail || 'Operator task ended with unconfirmed input cleanup.',
+                  task_id: taskId,
+                },
+              }
+            : {}),
+        };
+      }
+      if (readyItem && readyItem.state === 'finished') {
+        return {
+          ok: true,
+          confirmedCleanup: true,
+          cancelResponse: payload,
+          receipt: null,
+        };
+      }
+    }
+    return {
+      ok: false,
+      confirmedCleanup: false,
+      requestError: waitRes.requestError || {
+        ok: false,
+        error: 'cancel_cleanup_unconfirmed',
+        detail: 'Operator task cancellation did not reach a confirmed finished state.',
+        task_id: taskId,
+      },
+    };
+  }
+
+  const followRes = await followOperatorTask({
+    binaryPath: cancelRes.binaryPath,
+    taskId,
+    afterSeq: typeof payload.next_cursor === 'number' ? payload.next_cursor : 0,
+    ipcEndpoint: cancelRes.ipcEndpoint,
+    env,
+    maxWaitMs: cancelWaitMs,
+    onTaskView,
+    spawnProcess,
+  });
+
+  if (followRes.ok && followRes.kind === 'receipt' && isValidOperatorReceipt(followRes.payload)) {
+    const cleanupUnconfirmed = followRes.payload.blocker?.code === 'cleanup_unconfirmed';
+    return {
+      ok: !cleanupUnconfirmed,
+      confirmedCleanup: !cleanupUnconfirmed,
+      taskView: followRes.taskView || (cancelRes.kind === 'task_view'
+        ? {
+            ...payload,
+            state: 'finished',
+            receipt: followRes.payload,
+          }
+        : null),
+      receipt: followRes.payload,
+      ...(cleanupUnconfirmed
+        ? {
+            requestError: {
+              ok: false,
+              error: 'cleanup_unconfirmed',
+              detail: followRes.payload.blocker?.detail || 'Operator task ended with unconfirmed input cleanup.',
+              task_id: taskId,
+            },
+          }
+        : {}),
+    };
+  }
+
+  return {
+    ok: false,
+    confirmedCleanup: false,
+    requestError: followRes.requestError || {
+      ok: false,
+      error: 'cancel_cleanup_unconfirmed',
+      detail: 'Operator task cancellation did not reach a confirmed finished state.',
+      task_id: taskId,
+    },
+  };
+}
+
+export async function runOperatorContract({
+  contract,
+  detach = false,
+  taskId = '',
+  configPath = '',
+  ipcEndpoint = '',
+  binaryPath = '',
+  bridgeBinaryPath = '',
+  env = process.env,
+  hostPlatform = process.platform,
+  homeDir = os.homedir(),
+  repoRoot = REPO_ROOT,
+  rpcTimeoutMs = DEFAULT_OPERATOR_RPC_TIMEOUT_MS,
+  cancelWaitMs = DEFAULT_OPERATOR_CANCEL_WAIT_MS,
+  signal = null,
+  onTaskAdmitting = null,
+  onTaskView = null,
+  onFollowChild = null,
+  spawnProcess = spawn,
+  exists = existsSync,
+  stat = statSync,
+} = {}) {
+  const checked = validateOperatorTaskContract(contract);
+  if (!checked.ok) {
+    return {
+      ok: false,
+      preAdmissionFailure: true,
+      requestError: { ok: false, error: checked.error, detail: checked.detail },
+    };
+  }
+
+  const effectiveTaskId = (typeof taskId === 'string' && taskId.trim())
+    ? taskId.trim()
+    : randomUUID();
+  if (!isUuidString(effectiveTaskId)) {
+    return {
+      ok: false,
+      preAdmissionFailure: true,
+      requestError: { ok: false, error: 'invalid_input', detail: 'taskId must be a valid UUID string.' },
+    };
+  }
+
+  // If caller signal is already aborted before dispatch, do not spawn the CLI at all.
+  if (signal?.aborted) {
+    return {
+      ok: false,
+      abortedBeforeSpawn: true,
+      preAdmissionFailure: true,
+      requestError: {
+        ok: false,
+        error: 'caller_cancelled',
+        detail: 'Operator task was cancelled before dispatch.',
+      },
+    };
+  }
+
+  const probe = resolveOperatorCliBinary({
+    binaryPath,
+    bridgeBinaryPath,
+    env,
+    hostPlatform,
+    homeDir,
+    repoRoot,
+    exists,
+    stat,
+  });
+  if (!probe.found) {
+    return {
+      ok: false,
+      preAdmissionFailure: true,
+      requestError: makeOperatorMissingBinaryError(),
+    };
+  }
+
+  const effectiveEndpoint = resolveOperatorIpcEndpoint({ ipcEndpoint, env });
+  const runArgv = buildOperatorRunArgs({
+    taskId: effectiveTaskId,
+    configPath,
+    ipcEndpoint: effectiveEndpoint,
+  });
+  const stdinBytes = Buffer.from(JSON.stringify(checked.value), 'utf8');
+
+  let abortRequestedDuringAdmission = false;
+  const onAdmissionAbort = () => {
+    abortRequestedDuringAdmission = true;
+  };
+  if (signal) {
+    signal.addEventListener('abort', onAdmissionAbort, { once: true });
+  }
+
+  onTaskAdmitting?.({
+    taskId: effectiveTaskId,
+    ipcEndpoint: effectiveEndpoint,
+    binaryPath: probe.path,
+  });
+
+  let admissionRes;
+  try {
+    admissionRes = await execOperatorSingleJson({
+      binaryPath: probe.path,
+      argv: runArgv,
+      stdinBytes,
+      env,
+      timeoutMs: rpcTimeoutMs,
+      timeoutErrorCode: 'admission_unknown',
+      fallbackTaskId: effectiveTaskId,
+      acceptTaskView: true,
+      acceptReceipt: !detach,
+      signal: null, // Never kill the admission CLI mid-RPC; let ACK arrive or time out cleanly.
+      abortKillsChild: false,
+      spawnProcess,
+    });
+  } finally {
+    signal?.removeEventListener?.('abort', onAdmissionAbort);
+  }
+
+  if (!admissionRes.ok) {
+    if ((abortRequestedDuringAdmission || signal?.aborted) && !admissionRes.preAdmissionFailure) {
+      // Admission state is uncertain while caller cancelled: attempt directional cancel on the pre-allocated task_id.
+      const settledCancel = await cancelOperatorTaskUntilSettled({
+        taskId: effectiveTaskId,
+        ipcEndpoint: effectiveEndpoint,
+        binaryPath: probe.path,
+        env,
+        hostPlatform,
+        homeDir,
+        repoRoot,
+        rpcTimeoutMs,
+        cancelWaitMs,
+        onTaskView,
+        spawnProcess,
+        exists,
+        stat,
+      });
+      if (settledCancel.receipt) {
+        return detach && settledCancel.taskView
+          ? { ok: true, kind: 'task_view', payload: settledCancel.taskView, taskId: effectiveTaskId, ipcEndpoint: effectiveEndpoint, binaryPath: probe.path }
+          : { ok: true, kind: 'receipt', payload: settledCancel.receipt, taskId: effectiveTaskId, ipcEndpoint: effectiveEndpoint, binaryPath: probe.path };
+      }
+    }
+    return {
+      ok: false,
+      preAdmissionFailure: Boolean(admissionRes.preAdmissionFailure),
+      taskId: effectiveTaskId,
+      ipcEndpoint: effectiveEndpoint,
+      binaryPath: probe.path,
+      requestError: admissionRes.requestError,
+    };
+  }
+
+  if (admissionRes.kind === 'receipt') {
+    return {
+      ok: true,
+      kind: 'receipt',
+      payload: admissionRes.payload,
+      taskId: effectiveTaskId,
+      ipcEndpoint: effectiveEndpoint,
+      binaryPath: probe.path,
+    };
+  }
+
+  const admittedView = admissionRes.payload;
+  try { onTaskView?.(admittedView); } catch {}
+
+  if (admittedView.state === 'finished' && isValidOperatorReceipt(admittedView.receipt)) {
+    return detach
+      ? { ok: true, kind: 'task_view', payload: admittedView, taskId: effectiveTaskId, ipcEndpoint: effectiveEndpoint, binaryPath: probe.path }
+      : { ok: true, kind: 'receipt', payload: admittedView.receipt, taskId: effectiveTaskId, ipcEndpoint: effectiveEndpoint, binaryPath: probe.path };
+  }
+
+  // If caller aborted while waiting for admission ACK, now send directional cancel to the admitted task_id.
+  if (abortRequestedDuringAdmission || signal?.aborted) {
+    const settledCancel = await cancelOperatorTaskUntilSettled({
+      taskId: effectiveTaskId,
+      ipcEndpoint: effectiveEndpoint,
+      binaryPath: probe.path,
+      env,
+      hostPlatform,
+      homeDir,
+      repoRoot,
+      rpcTimeoutMs,
+      cancelWaitMs,
+      onTaskView,
+      spawnProcess,
+      exists,
+      stat,
+    });
+    if (settledCancel.receipt) {
+      return detach && settledCancel.taskView
+        ? { ok: true, kind: 'task_view', payload: settledCancel.taskView, taskId: effectiveTaskId, ipcEndpoint: effectiveEndpoint, binaryPath: probe.path }
+        : { ok: true, kind: 'receipt', payload: settledCancel.receipt, taskId: effectiveTaskId, ipcEndpoint: effectiveEndpoint, binaryPath: probe.path };
+    }
+    return {
+      ok: false,
+      taskId: effectiveTaskId,
+      ipcEndpoint: effectiveEndpoint,
+      binaryPath: probe.path,
+      requestError: settledCancel.requestError || {
+        ok: false,
+        error: 'caller_cancelled',
+        detail: 'Operator task cancellation was requested after admission; inspect task_id for terminal state.',
+        task_id: effectiveTaskId,
+      },
+    };
+  }
+
+  if (detach) {
+    return {
+      ok: true,
+      kind: 'task_view',
+      payload: admittedView,
+      taskId: effectiveTaskId,
+      ipcEndpoint: effectiveEndpoint,
+      binaryPath: probe.path,
+    };
+  }
+
+  const followRes = await followOperatorTask({
+    binaryPath: probe.path,
+    taskId: effectiveTaskId,
+    afterSeq: admittedView.next_cursor,
+    ipcEndpoint: effectiveEndpoint,
+    env,
+    signal,
+    cancelWaitMs,
+    onTaskView,
+    onFollowChild,
+    sendDirectionalCancel: () => runOperatorControl({
+      control: { op: 'cancel', task_id: effectiveTaskId },
+      ipcEndpoint: effectiveEndpoint,
+      binaryPath: probe.path,
+      env,
+      hostPlatform,
+      homeDir,
+      repoRoot,
+      rpcTimeoutMs,
+      spawnProcess,
+      exists,
+      stat,
+    }),
+    spawnProcess,
+  });
+
+  return {
+    ...followRes,
+    taskId: effectiveTaskId,
+    ipcEndpoint: effectiveEndpoint,
+    binaryPath: probe.path,
+  };
+}
+
+export async function runOperatorV2({
+  request,
+  detach = false,
+  taskId = '',
+  configPath = '',
+  ipcEndpoint = '',
+  binaryPath = '',
+  bridgeBinaryPath = '',
+  env = process.env,
+  hostPlatform = process.platform,
+  homeDir = os.homedir(),
+  repoRoot = REPO_ROOT,
+  rpcTimeoutMs = DEFAULT_OPERATOR_RPC_TIMEOUT_MS,
+  cancelWaitMs = DEFAULT_OPERATOR_CANCEL_WAIT_MS,
+  signal = null,
+  onTaskAdmitting = null,
+  onRunAck = null,
+  onTaskView = null,
+  onFollowChild = null,
+  mcpPool = null,
+  spawnProcess = spawn,
+  exists = existsSync,
+  stat = statSync,
+} = {}) {
+  if (!isPlainObject(request)) {
+    return {
+      ok: false,
+      preAdmissionFailure: true,
+      requestError: { ok: false, error: 'invalid_input', detail: 'Operator v2 request must be a JSON object.', admitted: false },
+    };
+  }
+
+  const effectiveSubmissionId = isUuidString(request.submission_id)
+    ? request.submission_id.trim()
+    : randomUUID();
+  const isSteerMessage = Boolean(request.message) && request.delivery_mode === 'steer';
+  const explicitTaskId = isUuidString(taskId)
+    ? taskId.trim()
+    : (isUuidString(request.task_id) ? request.task_id.trim() : '');
+  const effectiveTaskId = explicitTaskId || (isSteerMessage ? '' : randomUUID());
+
+  if (signal?.aborted) {
+    return {
+      ok: false,
+      abortedBeforeSpawn: true,
+      preAdmissionFailure: true,
+      requestError: {
+        ok: false,
+        error: 'caller_cancelled',
+        detail: 'Operator v2 request was cancelled before dispatch.',
+        admitted: false,
+        submission_id: effectiveSubmissionId,
+        ...(effectiveTaskId ? { task_id: effectiveTaskId } : {}),
+      },
+    };
+  }
+
+  const effectiveEndpoint = resolveOperatorIpcEndpoint({ ipcEndpoint, env });
+  const probe = resolveOperatorBinaryFast({
+    mcpPool,
+    binaryPath,
+    bridgeBinaryPath,
+    ipcEndpoint: effectiveEndpoint,
+    configPath,
+    env,
+    hostPlatform,
+    homeDir,
+    repoRoot,
+    exists,
+    stat,
+  });
+  if (!probe.found) {
+    return {
+      ok: false,
+      preAdmissionFailure: true,
+      requestError: {
+        ...makeOperatorMissingBinaryError(effectiveTaskId),
+        admitted: false,
+        submission_id: effectiveSubmissionId,
+      },
+    };
+  }
+
+  const wireRequest = {
+    ...request,
+    submission_id: effectiveSubmissionId,
+    ...(effectiveTaskId ? { task_id: effectiveTaskId } : {}),
+  };
+  const runArgv = buildOperatorRunV2Args({
+    taskId: effectiveTaskId,
+    configPath,
+    ipcEndpoint: effectiveEndpoint,
+    detach: true,
+  });
+  const stdinBytes = Buffer.from(JSON.stringify(wireRequest), 'utf8');
+
+  let abortRequestedDuringAdmission = false;
+  const onAdmissionAbort = () => {
+    abortRequestedDuringAdmission = true;
+  };
+  if (signal) {
+    signal.addEventListener('abort', onAdmissionAbort, { once: true });
+  }
+
+  onTaskAdmitting?.({
+    taskId: effectiveTaskId,
+    sessionId: request.session_id || '',
+    submissionId: effectiveSubmissionId,
+    ipcEndpoint: effectiveEndpoint,
+    binaryPath: probe.path,
+  });
+
+  let admissionRes;
+  try {
+    const mcpRes = mcpPool
+      ? await execOperatorV2ViaMcp({
+          mcpPool,
+          binaryPath: probe.path,
+          ipcEndpoint: effectiveEndpoint,
+          configPath,
+          headless: true,
+          autoLaunch: operatorRunRequiresAutoLaunch(wireRequest),
+          env,
+          hostPlatform,
+          spawnProcess,
+          toolName: 'operator_run',
+          args: wireRequest,
+          timeoutMs: rpcTimeoutMs,
+          timeoutErrorCode: 'admission_unknown',
+          fallbackTaskId: effectiveTaskId,
+          fallbackSubmissionId: effectiveSubmissionId,
+          acceptRunAck: true,
+          signal: null, // Let admission ACK complete or time out so we never lose track of a submitted turn.
+          abortable: false,
+          isWriteOp: true,
+          retryOnDisconnect: false,
+        })
+      : { fallbackToCli: true };
+
+    if (!mcpRes.fallbackToCli) {
+      admissionRes = mcpRes;
+    } else {
+      admissionRes = await execOperatorSingleJson({
+        binaryPath: probe.path,
+        argv: runArgv,
+        stdinBytes,
+        env,
+        timeoutMs: rpcTimeoutMs,
+        timeoutErrorCode: 'admission_unknown',
+        fallbackTaskId: effectiveTaskId,
+        fallbackSubmissionId: effectiveSubmissionId,
+        acceptRunAck: true,
+        acceptReceipt: !detach,
+        isV2: true,
+        signal: null, // Let admission ACK complete or time out so we never lose track of a submitted turn.
+        abortKillsChild: false,
+        spawnProcess,
+      });
+    }
+  } finally {
+    signal?.removeEventListener?.('abort', onAdmissionAbort);
+  }
+
+  if (!admissionRes.ok) {
+    if ((abortRequestedDuringAdmission || signal?.aborted) && !admissionRes.preAdmissionFailure && effectiveTaskId) {
+      const settledCancel = await cancelOperatorTaskUntilSettled({
+        taskId: effectiveTaskId,
+        protocolVersion: 2,
+        ipcEndpoint: effectiveEndpoint,
+        configPath,
+        binaryPath: probe.path,
+        env,
+        hostPlatform,
+        homeDir,
+        repoRoot,
+        rpcTimeoutMs,
+        cancelWaitMs,
+        onTaskView,
+        mcpPool,
+        spawnProcess,
+        exists,
+        stat,
+      });
+      if (settledCancel.receipt) {
+        return {
+          ok: true,
+          kind: 'receipt',
+          payload: settledCancel.receipt,
+          taskId: effectiveTaskId,
+          submissionId: effectiveSubmissionId,
+          ipcEndpoint: effectiveEndpoint,
+          binaryPath: probe.path,
+        };
+      }
+    }
+    return {
+      ok: false,
+      preAdmissionFailure: Boolean(admissionRes.preAdmissionFailure),
+      taskId: effectiveTaskId,
+      submissionId: effectiveSubmissionId,
+      ipcEndpoint: effectiveEndpoint,
+      binaryPath: probe.path,
+      requestError: admissionRes.requestError,
+    };
+  }
+
+  if (admissionRes.kind === 'receipt') {
+    return {
+      ok: true,
+      kind: 'receipt',
+      payload: admissionRes.payload,
+      taskId: admissionRes.payload.task_id || effectiveTaskId,
+      sessionId: admissionRes.payload.session_id || request.session_id || '',
+      submissionId: effectiveSubmissionId,
+      ipcEndpoint: effectiveEndpoint,
+      binaryPath: probe.path,
+    };
+  }
+
+  const ack = admissionRes.payload;
+  const admittedTaskId = ack.task_id || effectiveTaskId;
+  try { onRunAck?.(ack); } catch {}
+  if (ack.task_view) {
+    try { onTaskView?.(ack.task_view); } catch {}
+  }
+
+  // Non-started dispositions (queued / steered / rejected) or detach=true return OperatorRunAck immediately.
+  if (detach || ack.disposition !== 'started') {
+    return {
+      ok: true,
+      kind: 'run_ack',
+      payload: ack,
+      sessionId: ack.session_id,
+      taskId: admittedTaskId,
+      submissionId: ack.submission_id,
+      ipcEndpoint: effectiveEndpoint,
+      binaryPath: probe.path,
+    };
+  }
+
+  if (ack.task_view?.state === 'finished' && isValidOperatorReceipt(ack.task_view.receipt)) {
+    return {
+      ok: true,
+      kind: 'receipt',
+      payload: ack.task_view.receipt,
+      ack,
+      sessionId: ack.session_id,
+      taskId: admittedTaskId,
+      submissionId: ack.submission_id,
+      ipcEndpoint: effectiveEndpoint,
+      binaryPath: probe.path,
+    };
+  }
+
+  if (abortRequestedDuringAdmission || signal?.aborted) {
+    const settledCancel = await cancelOperatorTaskUntilSettled({
+      taskId: admittedTaskId,
+      protocolVersion: 2,
+      ipcEndpoint: effectiveEndpoint,
+      configPath,
+      binaryPath: probe.path,
+      env,
+      hostPlatform,
+      homeDir,
+      repoRoot,
+      rpcTimeoutMs,
+      cancelWaitMs,
+      onTaskView,
+      mcpPool,
+      spawnProcess,
+      exists,
+      stat,
+    });
+    if (settledCancel.receipt) {
+      return {
+        ok: true,
+        kind: 'receipt',
+        payload: settledCancel.receipt,
+        ack,
+        sessionId: ack.session_id,
+        taskId: admittedTaskId,
+        submissionId: ack.submission_id,
+        ipcEndpoint: effectiveEndpoint,
+        binaryPath: probe.path,
+      };
+    }
+    return {
+      ok: false,
+      sessionId: ack.session_id,
+      taskId: admittedTaskId,
+      submissionId: ack.submission_id,
+      ipcEndpoint: effectiveEndpoint,
+      binaryPath: probe.path,
+      requestError: settledCancel.requestError || {
+        ok: false,
+        error: 'caller_cancelled',
+        detail: 'Operator v2 task cancellation was requested after admission; inspect task_id for terminal state.',
+        task_id: admittedTaskId,
+        submission_id: ack.submission_id,
+      },
+    };
+  }
+
+  if (admissionRes.viaMcp && mcpPool) {
+    while (true) {
+      if (signal?.aborted) {
+        const settledCancel = await cancelOperatorTaskUntilSettled({
+          taskId: admittedTaskId,
+          protocolVersion: 2,
+          ipcEndpoint: effectiveEndpoint,
+          configPath,
+          binaryPath: probe.path,
+          bridgeBinaryPath,
+          env,
+          hostPlatform,
+          homeDir,
+          repoRoot,
+          rpcTimeoutMs,
+          cancelWaitMs,
+          onTaskView,
+          mcpPool,
+          spawnProcess,
+          exists,
+          stat,
+        });
+        if (settledCancel.receipt) {
+          return {
+            ok: true,
+            kind: 'receipt',
+            payload: settledCancel.receipt,
+            ack,
+            sessionId: ack.session_id,
+            taskId: admittedTaskId,
+            submissionId: ack.submission_id,
+            ipcEndpoint: effectiveEndpoint,
+            binaryPath: probe.path,
+          };
+        }
+        return {
+          ok: false,
+          aborted: true,
+          ack,
+          sessionId: ack.session_id,
+          taskId: admittedTaskId,
+          submissionId: ack.submission_id,
+          ipcEndpoint: effectiveEndpoint,
+          binaryPath: probe.path,
+          requestError: settledCancel.requestError || {
+            ok: false,
+            error: 'caller_cancelled',
+            detail: 'Operator v2 task cancellation was requested; inspect task_id for terminal state.',
+            task_id: admittedTaskId,
+            submission_id: ack.submission_id,
+          },
+        };
+      }
+
+      const waitRes = await runOperatorControlV2({
+        control: { op: 'wait', tasks: [admittedTaskId], wait_ms: 30_000 },
+        ipcEndpoint: effectiveEndpoint,
+        configPath,
+        binaryPath: probe.path,
+        bridgeBinaryPath,
+        env,
+        hostPlatform,
+        homeDir,
+        repoRoot,
+        rpcTimeoutMs,
+        signal,
+        mcpPool,
+        spawnProcess,
+        exists,
+        stat,
+      });
+
+      if (waitRes.aborted || signal?.aborted) {
+        continue;
+      }
+      if (!waitRes.ok) {
+        return {
+          ok: false,
+          ack,
+          sessionId: ack.session_id,
+          taskId: admittedTaskId,
+          submissionId: ack.submission_id,
+          ipcEndpoint: effectiveEndpoint,
+          binaryPath: probe.path,
+          requestError: waitRes.requestError,
+        };
+      }
+
+      const readyItem = (waitRes.payload.ready || []).find((item) => item?.task_id === admittedTaskId);
+      if (readyItem) {
+        if (isValidOperatorReceipt(readyItem.receipt)) {
+          return {
+            ok: true,
+            kind: 'receipt',
+            payload: readyItem.receipt,
+            ack,
+            sessionId: ack.session_id,
+            taskId: admittedTaskId,
+            submissionId: ack.submission_id,
+            ipcEndpoint: effectiveEndpoint,
+            binaryPath: probe.path,
+          };
+        }
+        return {
+          ok: false,
+          ack,
+          sessionId: ack.session_id,
+          taskId: admittedTaskId,
+          submissionId: ack.submission_id,
+          ipcEndpoint: effectiveEndpoint,
+          binaryPath: probe.path,
+          requestError: {
+            ok: false,
+            error: 'invalid_cli_output',
+            detail: 'Operator v2 task finished without a valid OperatorReceipt.',
+            task_id: admittedTaskId,
+            submission_id: ack.submission_id,
+          },
+        };
+      }
+
+      const stillPending = (waitRes.payload.pending || []).some((item) => item?.task_id === admittedTaskId);
+      if (!stillPending) {
+        const statusRes = await runOperatorControlV2({
+          control: { op: 'status', task_id: admittedTaskId },
+          ipcEndpoint: effectiveEndpoint,
+          configPath,
+          binaryPath: probe.path,
+          bridgeBinaryPath,
+          env,
+          hostPlatform,
+          homeDir,
+          repoRoot,
+          rpcTimeoutMs,
+          signal,
+          mcpPool,
+          spawnProcess,
+          exists,
+          stat,
+        });
+        if (statusRes.ok && statusRes.payload?.task?.state === 'finished' && isValidOperatorReceipt(statusRes.payload.task.receipt)) {
+          return {
+            ok: true,
+            kind: 'receipt',
+            payload: statusRes.payload.task.receipt,
+            ack,
+            sessionId: ack.session_id,
+            taskId: admittedTaskId,
+            submissionId: ack.submission_id,
+            ipcEndpoint: effectiveEndpoint,
+            binaryPath: probe.path,
+          };
+        }
+        return {
+          ok: false,
+          ack,
+          sessionId: ack.session_id,
+          taskId: admittedTaskId,
+          submissionId: ack.submission_id,
+          ipcEndpoint: effectiveEndpoint,
+          binaryPath: probe.path,
+          requestError: statusRes.requestError || {
+            ok: false,
+            error: 'unknown_task',
+            detail: 'Operator v2 task disappeared before a terminal receipt arrived.',
+            task_id: admittedTaskId,
+            submission_id: ack.submission_id,
+          },
+        };
+      }
+    }
+  }
+
+  const followRes = await followOperatorTask({
+    binaryPath: probe.path,
+    taskId: admittedTaskId,
+    afterSeq: typeof ack.task_view?.next_cursor === 'number' ? ack.task_view.next_cursor : 0,
+    ipcEndpoint: effectiveEndpoint,
+    env,
+    signal,
+    cancelWaitMs,
+    onTaskView,
+    onFollowChild,
+    sendDirectionalCancel: () => runOperatorControlV2({
+      control: { op: 'cancel', task_id: admittedTaskId },
+      ipcEndpoint: effectiveEndpoint,
+      configPath,
+      binaryPath: probe.path,
+      env,
+      hostPlatform,
+      homeDir,
+      repoRoot,
+      rpcTimeoutMs,
+      mcpPool,
+      spawnProcess,
+      exists,
+      stat,
+    }),
+    spawnProcess,
+  });
+
+  return {
+    ...followRes,
+    ack,
+    sessionId: ack.session_id,
+    taskId: admittedTaskId,
+    submissionId: ack.submission_id,
+    ipcEndpoint: effectiveEndpoint,
+    binaryPath: probe.path,
+  };
+}
+
+export async function runOperatorControlV2({
+  control,
+  ipcEndpoint = '',
+  configPath = '',
+  binaryPath = '',
+  bridgeBinaryPath = '',
+  env = process.env,
+  hostPlatform = process.platform,
+  homeDir = os.homedir(),
+  repoRoot = REPO_ROOT,
+  rpcTimeoutMs = DEFAULT_OPERATOR_RPC_TIMEOUT_MS,
+  signal = null,
+  mcpPool = null,
+  spawnProcess = spawn,
+  exists = existsSync,
+  stat = statSync,
+} = {}) {
+  const checked = validateOperatorControlArgs(control);
+  if (!checked.ok) {
+    return {
+      ok: false,
+      preAdmissionFailure: true,
+      requestError: { ok: false, error: checked.error, detail: checked.detail, admitted: false },
+    };
+  }
+  const validControl = { ...checked.control };
+  if (validControl.op === 'steer') {
+    return {
+      ok: false,
+      preAdmissionFailure: true,
+      requestError: { ok: false, error: 'invalid_input', detail: 'op="steer" is v1-only; use dive_run({session_id, message, delivery_mode:"steer"}) in v2.', admitted: false },
+    };
+  }
+  // For v2 status by task_id without explicit after_seq, omit after_seq unless caller asked for one.
+  if (validControl.op === 'status' && control.after_seq === undefined) {
+    delete validControl.after_seq;
+  }
+
+  const effectiveEndpoint = resolveOperatorIpcEndpoint({ ipcEndpoint, env });
+  const effectiveConfigPath = typeof configPath === 'string' ? configPath.trim() : '';
+  const probe = resolveOperatorBinaryFast({
+    mcpPool,
+    binaryPath,
+    bridgeBinaryPath,
+    ipcEndpoint: effectiveEndpoint,
+    configPath: effectiveConfigPath,
+    env,
+    hostPlatform,
+    homeDir,
+    repoRoot,
+    exists,
+    stat,
+  });
+  if (!probe.found) {
+    return {
+      ok: false,
+      preAdmissionFailure: true,
+      requestError: {
+        ...makeOperatorMissingBinaryError(validControl.task_id || ''),
+        admitted: false,
+      },
+    };
+  }
+
+  const isWait = validControl.op === 'wait';
+  const isCancel = validControl.op === 'cancel';
+  const effectiveTimeoutMs = isWait
+    ? Math.max(rpcTimeoutMs, (Number(validControl.wait_ms) || 0) + 15_000)
+    : rpcTimeoutMs;
+
+  if (mcpPool) {
+    const mcpRes = await execOperatorV2ViaMcp({
+      mcpPool,
+      binaryPath: probe.path,
+      ipcEndpoint: effectiveEndpoint,
+      configPath: effectiveConfigPath,
+      headless: true,
+      autoLaunch: false,
+      env,
+      hostPlatform,
+      spawnProcess,
+      toolName: 'operator_control',
+      args: validControl,
+      timeoutMs: effectiveTimeoutMs,
+      timeoutErrorCode: isWait ? 'wait_timeout' : 'operator_rpc_timeout',
+      fallbackTaskId: validControl.task_id || '',
+      fallbackSubmissionId: validControl.submission_id || '',
+      acceptCustom: (parsed) => matchOperatorControlV2Payload(validControl.op, parsed),
+      signal,
+      abortable: !isCancel,
+      abortErrorCode: isWait ? 'wait_cancelled' : 'caller_cancelled',
+      abortDetail: isWait
+        ? 'Wait cancelled by caller; background Operator tasks continue running.'
+        : 'Operator control request was cancelled by caller signal.',
+      isWriteOp: isCancel,
+      retryOnDisconnect: OPERATOR_MCP_READ_RETRYABLE_OPS.has(validControl.op),
+    });
+    if (!mcpRes.fallbackToCli) {
+      return {
+        ...mcpRes,
+        binaryPath: probe.path,
+        ipcEndpoint: effectiveEndpoint,
+      };
+    }
+  }
+
+  const argv = buildOperatorControlV2Args({ ipcEndpoint: effectiveEndpoint, configPath: effectiveConfigPath });
+  const stdinBytes = Buffer.from(JSON.stringify(validControl), 'utf8');
+
+  const res = await execOperatorSingleJson({
+    binaryPath: probe.path,
+    argv,
+    stdinBytes,
+    env,
+    timeoutMs: effectiveTimeoutMs,
+    timeoutErrorCode: isWait ? 'wait_timeout' : 'operator_rpc_timeout',
+    fallbackTaskId: validControl.task_id || '',
+    fallbackSubmissionId: validControl.submission_id || '',
+    acceptCustom: (parsed) => matchOperatorControlV2Payload(validControl.op, parsed),
+    isV2: true,
+    signal,
+    // Read-only ops and wait can stop only the local CLI client without touching any background task; cancel must not be aborted mid-flight.
+    abortKillsChild: validControl.op !== 'cancel',
+    abortErrorCode: isWait ? 'wait_cancelled' : 'caller_cancelled',
+    abortDetail: isWait
+      ? 'Wait cancelled by caller; background Operator tasks continue running.'
+      : 'Operator control request was cancelled by caller signal.',
+    spawnProcess,
+  });
+
+  return {
+    ...res,
+    binaryPath: probe.path,
+    ipcEndpoint: effectiveEndpoint,
+  };
+}
+
+export async function queryActiveOperatorSessions({
+  ipcEndpoint = '',
+  configPath = '',
+  binaryPath = '',
+  bridgeBinaryPath = '',
+  env = process.env,
+  hostPlatform = process.platform,
+  homeDir = os.homedir(),
+  repoRoot = REPO_ROOT,
+  rpcTimeoutMs = 2_000,
+  signal = null,
+  mcpPool = null,
+  spawnProcess = spawn,
+  exists = existsSync,
+  stat = statSync,
+} = {}) {
+  const effectiveEndpoint = resolveOperatorIpcEndpoint({ ipcEndpoint, env });
+  const effectiveConfigPath = typeof configPath === 'string' ? configPath.trim() : '';
+  const probe = resolveOperatorBinaryFast({
+    mcpPool,
+    binaryPath,
+    bridgeBinaryPath,
+    ipcEndpoint: effectiveEndpoint,
+    configPath: effectiveConfigPath,
+    env,
+    hostPlatform,
+    homeDir,
+    repoRoot,
+    exists,
+    stat,
+  });
+  if (!probe.found) {
+    return {
+      ok: false,
+      binaryFound: false,
+      activeSessions: [],
+      requestError: makeOperatorMissingBinaryError(),
+    };
+  }
+
+  let res = null;
+  if (
+    mcpPool
+    && typeof mcpPool.hasLiveConnection === 'function'
+    && mcpPool.hasLiveConnection({
+      binaryPath: probe.path,
+      ipcEndpoint: effectiveEndpoint,
+      configPath: effectiveConfigPath,
+      hostPlatform,
+    })
+  ) {
+    const mcpRes = await execOperatorV2ViaMcp({
+      mcpPool,
+      binaryPath: probe.path,
+      ipcEndpoint: effectiveEndpoint,
+      configPath: effectiveConfigPath,
+      headless: true,
+      autoLaunch: false,
+      env,
+      hostPlatform,
+      spawnProcess,
+      toolName: 'operator_control',
+      args: { op: 'status', active: true },
+      timeoutMs: rpcTimeoutMs,
+      timeoutErrorCode: 'operator_status_timeout',
+      acceptCustom: (parsed) => (
+        isValidOperatorStatusResponse(parsed)
+          ? { kind: 'status', payload: parsed }
+          : null
+      ),
+      signal,
+      abortable: true,
+      isWriteOp: false,
+      retryOnDisconnect: false,
+    });
+    if (!mcpRes.fallbackToCli) {
+      res = mcpRes;
+    }
+  }
+
+  if (!res) {
+    const argv = buildOperatorActiveStatusArgs({ ipcEndpoint: effectiveEndpoint, configPath: effectiveConfigPath });
+    res = await execOperatorSingleJson({
+      binaryPath: probe.path,
+      argv,
+      env,
+      timeoutMs: rpcTimeoutMs,
+      timeoutErrorCode: 'operator_status_timeout',
+      acceptCustom: (parsed) => (
+        isValidOperatorStatusResponse(parsed)
+          ? { kind: 'status', payload: parsed }
+          : null
+      ),
+      isV2: true,
+      signal,
+      abortKillsChild: true,
+      spawnProcess,
+    });
+  }
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      binaryFound: true,
+      binaryPath: probe.path,
+      ipcEndpoint: effectiveEndpoint,
+      activeSessions: [],
+      requestError: res.requestError,
+    };
+  }
+
+  const activeSessions = Array.isArray(res.payload?.active_sessions) ? res.payload.active_sessions : [];
+  return {
+    ok: true,
+    binaryFound: true,
+    binaryPath: probe.path,
+    ipcEndpoint: effectiveEndpoint,
+    activeSessions,
+    payload: res.payload,
+  };
 }

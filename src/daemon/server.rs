@@ -31,6 +31,7 @@ use tokio_util::sync::CancellationToken;
 
 mod hints;
 mod jobs;
+mod operator_v2;
 use hints::Hints;
 use jobs::Job;
 
@@ -70,7 +71,23 @@ struct Resident {
     instance: InstanceMetadata,
     routes: BTreeMap<String, (UplinkKind, Arc<dyn UplinkAdaptor>)>,
     job: Mutex<Option<Job>>,
+    operators: Mutex<jobs::OperatorJobs>,
     progress: std::sync::Mutex<VecDeque<jobs::JobProgress>>,
+    operator_runner: Option<Arc<dyn OperatorRunner>>,
+    operator_store: std::sync::Mutex<Option<Result<Arc<OperatorStore>, String>>>,
+    operator_notify: watch::Sender<u64>,
+    operator_session_locks: std::sync::Mutex<std::collections::HashMap<uuid::Uuid, Arc<Mutex<()>>>>,
+    domain_arbiter: Arc<dyn cua_contract::DomainArbiter>,
+    core_lease_domains: Arc<std::sync::Mutex<std::collections::HashMap<cua_contract::GrantId, jobs::DomainGrantGuard>>>,
+    on_config_applied: std::sync::Mutex<Option<Arc<dyn Fn(&AppConfig) + Send + Sync>>>,
+    on_coexistence_changed:
+        std::sync::Mutex<Option<Arc<dyn Fn(crate::control::CoexistencePolicy) + Send + Sync>>>,
+    on_host_session_state: std::sync::Mutex<Option<Arc<dyn Fn(SessionState) + Send + Sync>>>,
+    on_host_resume: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    device_ipc_info: std::sync::Mutex<Option<DeviceIpcAdvertisedInfo>>,
+    device_capabilities_provider:
+        std::sync::Mutex<Option<Arc<dyn Fn() -> Vec<String> + Send + Sync>>>,
+    ipc_endpoint: std::sync::Mutex<Option<PathBuf>>,
     desktop: Option<Arc<dyn DesktopBackend>>,
     tray: Arc<dyn crate::tray::TrayHost>,
     recording: Option<RecordingController>,
@@ -327,7 +344,21 @@ impl DaemonServer {
             },
             routes,
             job: Mutex::new(None),
+            operators: Mutex::new(jobs::OperatorJobs::default()),
             progress: Default::default(),
+            operator_runner: None,
+            operator_store: std::sync::Mutex::new(None),
+            operator_notify: watch::channel(0u64).0,
+            operator_session_locks: Default::default(),
+            domain_arbiter: Arc::new(cua_contract::UnifiedDomainArbiter::new()),
+            core_lease_domains: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            on_config_applied: std::sync::Mutex::new(None),
+            on_coexistence_changed: std::sync::Mutex::new(None),
+            on_host_session_state: std::sync::Mutex::new(None),
+            on_host_resume: std::sync::Mutex::new(None),
+            device_ipc_info: std::sync::Mutex::new(None),
+            device_capabilities_provider: std::sync::Mutex::new(None),
+            ipc_endpoint: std::sync::Mutex::new(None),
             desktop,
             tray: tray.unwrap_or_else(|| Arc::new(crate::tray::NoopTrayHost)),
             recording: None,
@@ -357,7 +388,292 @@ impl DaemonServer {
         if let Err(reason) = server.apply_ui_pack(app.ui.plugins.active_ui_pack.as_deref()) {
             tracing::warn!(%reason, "UI pack not in use");
         }
+        server.wire_control_domain_hooks();
         Ok(server)
+    }
+
+    /// Attach the Form B Operator task runner before cloning/sharing the server.
+    /// Also initializes the single-writer SQLite Operator v2 session index under
+    /// `<config_dir>/run/operator/index.sqlite3` and runs crash recovery immediately.
+    pub fn with_operator(mut self, runner: Arc<dyn OperatorRunner>) -> Self {
+        let resident =
+            Arc::get_mut(&mut self.0).expect("attach operator runner before sharing the server");
+        let config_dir = resident
+            .config
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| resident.root.clone());
+        let store = match OperatorStore::open_for_config_dir(&config_dir) {
+            Ok(store) => Ok(Arc::new(store)),
+            Err(err) => {
+                tracing::warn!(
+                    code = err.code,
+                    detail = %err.message,
+                    config_dir = %config_dir.display(),
+                    "failed to open operator sqlite index"
+                );
+                Err(format!("{}: {}", err.code, err.message))
+            }
+        };
+        resident.operator_runner = Some(runner);
+        *resident
+            .operator_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(store);
+        self
+    }
+
+    /// Release the SQLite operator index and its single-writer [`DesktopClaim`] lock on shutdown.
+    pub fn release_operator_store(&self) {
+        let _ = self
+            .0
+            .operator_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+
+    pub(crate) fn operator_store(&self) -> Result<Arc<OperatorStore>, (String, String)> {
+        let guard = self
+            .0
+            .operator_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(Ok(store)) => Ok(Arc::clone(store)),
+            Some(Err(msg)) => {
+                let (code, detail) = msg
+                    .split_once(": ")
+                    .unwrap_or(("store_unavailable", msg.as_str()));
+                Err((code.to_owned(), detail.to_owned()))
+            }
+            None => Err((
+                "operator_unavailable".to_owned(),
+                "Operator store is not mounted on this daemon instance".to_owned(),
+            )),
+        }
+    }
+
+    pub(crate) fn operator_session_lock(&self, session_id: uuid::Uuid) -> Arc<Mutex<()>> {
+        let mut guard = self
+            .0
+            .operator_session_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            guard
+                .entry(session_id)
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    /// Attach a shared [`cua_contract::DomainArbiter`] (such as `cua-devices`'s
+    /// `UnifiedDomainArbiter`) before cloning/sharing the server so Form B
+    /// Operator/Uplink and `DeviceRuntime` share one physical write authority.
+    pub fn with_domain_arbiter(
+        mut self,
+        arbiter: Arc<dyn cua_contract::DomainArbiter>,
+    ) -> Self {
+        Arc::get_mut(&mut self.0)
+            .expect("attach domain arbiter before sharing the server")
+            .domain_arbiter = arbiter;
+        self.wire_control_domain_hooks();
+        self
+    }
+
+    fn wire_control_domain_hooks(&self) {
+        let lease_domains = Arc::clone(&self.0.core_lease_domains);
+        self.control().set_on_lease_ended(Arc::new(move |lease_id| {
+            let removed = lease_domains
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&lease_id);
+            drop(removed);
+        }));
+        let arbiter = Arc::clone(&self.0.domain_arbiter);
+        self.control()
+            .set_external_local_write_active(Arc::new(move || {
+                arbiter.has_active_write(&cua_contract::PhysicalDomainKey::Local)
+            }));
+    }
+
+    #[must_use]
+    pub fn domain_arbiter(&self) -> Arc<dyn cua_contract::DomainArbiter> {
+        Arc::clone(&self.0.domain_arbiter)
+    }
+
+    /// Subscribe the daemon to high-priority revocation events (human takeover /
+    /// emergency stop) from the mounted [`cua_contract::DomainArbiter`] using a
+    /// weak back-reference. Call after all `.with_*` builder methods complete.
+    pub fn install_domain_revocation_hook(&self) {
+        let weak = Arc::downgrade(&self.0);
+        let handle = tokio::runtime::Handle::try_current().ok();
+        self.0
+            .domain_arbiter
+            .subscribe_revocations(Arc::new(move |event| {
+                let Some(resident) = weak.upgrade() else {
+                    return;
+                };
+                let server = DaemonServer(resident);
+                let trigger = async move {
+                    server.cancel_revoked_domains_nonblocking(event).await;
+                };
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(trigger);
+                } else if let Some(rt) = &handle {
+                    rt.spawn(trigger);
+                }
+            }));
+    }
+
+    /// Advertise the mounted `cua-devices` sub-endpoint on [`DaemonStatus`].
+    pub fn set_device_ipc_info(&self, info: DeviceIpcAdvertisedInfo) {
+        *self
+            .0
+            .device_ipc_info
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(info);
+    }
+
+    /// Register a live callback that returns the currently effective device
+    /// IPC capabilities on every `DaemonStatus` query so hot-reloads (e.g.
+    /// `Standard -> StepConfirm/DryRun`) immediately reflect on main status (F01).
+    pub fn set_device_capabilities_provider(
+        &self,
+        provider: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    ) {
+        *self
+            .0
+            .device_capabilities_provider
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(provider);
+    }
+
+    pub(super) async fn try_acquire_domain_with_reclaim(
+        &self,
+        owner_id: &str,
+        reservations: &[cua_contract::DomainReservation],
+    ) -> Result<cua_contract::ReservationReceipt, Vec<cua_contract::DomainConflict>> {
+        match self.0.domain_arbiter.try_acquire(owner_id, reservations) {
+            Ok(receipt) => Ok(receipt),
+            Err(conflicts) if conflicts.iter().any(|c| c.holder_id.starts_with("core:")) => {
+                // Lazily trigger Owner's dead-holder reclamation (zero polling) so an
+                // exited TTL-less Core lease peer frees its shared guard immediately.
+                let _ = self.control().status().await;
+                self.0.domain_arbiter.try_acquire(owner_id, reservations)
+            }
+            Err(conflicts) => Err(conflicts),
+        }
+    }
+
+    #[must_use]
+    pub fn device_ipc_info(&self) -> Option<DeviceIpcAdvertisedInfo> {
+        self.0
+            .device_ipc_info
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Register a callback invoked whenever `apply_config` applies updated
+    /// host settings (`control.coexistence`, `execution_mode`, `[targets.devices]`).
+    pub fn set_on_config_applied(&self, hook: Arc<dyn Fn(&AppConfig) + Send + Sync>) {
+        *self
+            .0
+            .on_config_applied
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    /// Register a callback invoked whenever `CoreIpcRequest::UpdateCoexistence`
+    /// changes live coexistence policy directly.
+    pub fn set_on_coexistence_changed(
+        &self,
+        hook: Arc<dyn Fn(crate::control::CoexistencePolicy) + Send + Sync>,
+    ) {
+        *self
+            .0
+            .on_coexistence_changed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    /// Register a callback invoked when the Core control session transitions
+    /// (e.g. real hotkey takeover -> `Paused`, real emergency stop -> `Terminated`).
+    pub fn set_on_host_session_state(&self, hook: Arc<dyn Fn(SessionState) + Send + Sync>) {
+        *self
+            .0
+            .on_host_session_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    /// Register a callback invoked synchronously when the trusted host control
+    /// surface executes `Resume` (symmetrically clears host-session soft pause
+    /// and clears latched emergency stop via trusted host authority).
+    pub fn set_on_host_resume(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .0
+            .on_host_resume
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    fn notify_host_session_state(&self, state: SessionState) {
+        let hook = self
+            .0
+            .on_host_session_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook(state);
+        }
+    }
+
+    fn notify_host_resume(&self) {
+        let hook = self
+            .0
+            .on_host_resume
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    pub(crate) fn set_ipc_endpoint(&self, endpoint: PathBuf) {
+        let mut guard = self
+            .0
+            .ipc_endpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(endpoint);
+    }
+
+    pub(crate) fn ipc_endpoint(&self) -> PathBuf {
+        self.0
+            .ipc_endpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(default_ipc_endpoint)
+    }
+
+    pub(crate) fn subscribe_operator_updates(&self) -> watch::Receiver<u64> {
+        self.0.operator_notify.subscribe()
+    }
+
+    pub(crate) fn notify_operator_update(&self) {
+        self.0
+            .operator_notify
+            .send_modify(|rev| *rev = rev.wrapping_add(1));
+    }
+
+    #[must_use]
+    pub fn has_operator(&self) -> bool {
+        self.0.operator_runner.is_some()
     }
 
     #[cfg(feature = "voice-hub")]
@@ -816,12 +1132,19 @@ impl DaemonServer {
                 crate::daemon::watch::WatchState::LocalOnly
                     | crate::daemon::watch::WatchState::Unavailable
             );
-        let active_jobs = self
+        let uplink_jobs = self
             .0
             .job
             .try_lock()
             .map(|g| usize::from(g.is_some()))
             .unwrap_or(0);
+        let operator_jobs = self
+            .0
+            .operators
+            .try_lock()
+            .map(|g| g.active.len())
+            .unwrap_or(0);
+        let active_jobs = uplink_jobs + operator_jobs;
         IpcResponse::AssistantPowerState {
             active,
             session_authorized,
@@ -1419,9 +1742,29 @@ impl DaemonServer {
                     }
                     change = changes.recv() => match change {
                         Ok(crate::control::SessionEvent::State(state)) => {
-                            if matches!(state, SessionState::Paused | SessionState::Terminated)
-                                && let Err(e) = server.cancel_active(None).await {
-                                tracing::error!(?e, "Failed to cancel active uplink");
+                            let host_state_hook = server
+                                .0
+                                .on_host_session_state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            if let Some(hook) = host_state_hook {
+                                hook(state);
+                            }
+                            let res = match state {
+                                SessionState::Paused => {
+                                    // Local human takeover only cancels tasks touching Local;
+                                    // parallel phone/remote tasks keep running undisturbed.
+                                    Some(server.cancel_local_with_reason(OperatorCancelReason::HumanTakeover).await)
+                                }
+                                SessionState::Terminated => {
+                                    // Emergency stop halts everything across all devices.
+                                    Some(server.cancel_all_with_reason(OperatorCancelReason::EmergencyStop).await)
+                                }
+                                _ => None,
+                            };
+                            if let Some(Err(e)) = res {
+                                tracing::error!(?e, "Failed to cancel active job");
                             }
                             server.refresh_panel().await;
                         }
@@ -1499,15 +1842,19 @@ impl DaemonServer {
         };
         // A job releases its grant before unlocking the job slot.
         let job = self.0.job.lock().await;
+        let operators = self.0.operators.lock().await;
+        let active_operator_count = operators.active.len();
+        drop(operators);
         let session = self.0.host.status().await?;
         let grant_owner = session.grant_owner;
+        let has_operator = self.0.operator_runner.is_some();
         Ok(DaemonStatus {
             session,
             grant_owner,
             settings: self.0.settings.borrow().clone(),
             active_route: self.route().name.clone(),
-            active_jobs: usize::from(job.is_some()),
-            permission_pending: job.as_ref().is_some_and(|j| j.pending.is_some()),
+            active_jobs: usize::from(job.is_some()) + active_operator_count,
+            permission_pending: job.as_ref().is_some_and(Job::has_pending_permission),
             instance: Some(self.instance().clone()),
             recording: self
                 .0
@@ -1520,6 +1867,48 @@ impl DaemonServer {
                 .map_or_else(Default::default, |a| a.voice_device_state()),
             config_issues,
             config_error,
+            operator_version: has_operator.then_some(OPERATOR_PROTOCOL_VERSION),
+            operator_versions: if has_operator {
+                OPERATOR_SUPPORTED_VERSIONS.to_vec()
+            } else {
+                Vec::new()
+            },
+            operator_capabilities: if has_operator {
+                vec![
+                    "discover".into(),
+                    "concurrent_resources".into(),
+                    "byok_cross_target".into(),
+                    "v2_predicates".into(),
+                    "sessions".into(),
+                    "queue_steer".into(),
+                    "paused_human".into(),
+                    "inspect".into(),
+                    "chunked_artifacts".into(),
+                    "wait".into(),
+                    "nonblocking_mcp".into(),
+                ]
+            } else {
+                Vec::new()
+            },
+            config_path: Some(self.0.config.to_string_lossy().into_owned()),
+            device_ipc_endpoint: self.device_ipc_info().map(|i| i.endpoint),
+            device_protocol_version: self.device_ipc_info().map(|i| i.protocol_version),
+            device_capabilities: {
+                let provider = self
+                    .0
+                    .device_capabilities_provider
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(p) = provider {
+                    p()
+                } else {
+                    self.device_ipc_info()
+                        .map(|i| i.capabilities)
+                        .unwrap_or_default()
+                }
+            },
+            runtime_instance_id: self.device_ipc_info().map(|i| i.runtime_instance_id),
         })
     }
     async fn refresh_panel(&self) {
@@ -1580,14 +1969,25 @@ impl DaemonServer {
         // Synchronous 0 ms revocation + lock-free mute BEFORE E1 Stop (never await audio flush here).
         self.revoke_active_delivery_sessions(true);
         let stopped = self.control().stop().await;
-        // Avoid waiting on the business job mutex when no uplink job exists.
-        if let Ok(current) = self.0.job.try_lock()
-            && current.is_none()
-        {
+        // Avoid waiting on the business job mutex when neither uplink nor operator jobs exist.
+        let no_uplink = self
+            .0
+            .job
+            .try_lock()
+            .map(|g| g.is_none())
+            .unwrap_or(false);
+        let no_ops = self
+            .0
+            .operators
+            .try_lock()
+            .map(|g| g.active.is_empty())
+            .unwrap_or(false);
+        if no_uplink && no_ops {
             self.0.overlay.cancel_visual_replay();
             return stopped.map_err(Into::into);
         }
-        self.cancel_active(None).await?;
+        self.cancel_all_with_reason(OperatorCancelReason::EmergencyStop)
+            .await?;
         self.0.overlay.cancel_visual_replay();
         stopped.map_err(Into::into)
     }
@@ -1755,30 +2155,133 @@ impl DaemonServer {
                 lease,
                 envelope,
                 request,
-            } => match control.desktop_direct(lease, envelope, request).await {
-                Ok(response) => CoreIpcResponse::DesktopDirect(response),
-                Err(error) => form_b_control_error_to_core(error),
-            },
+            } => {
+                // Single physical write authority: mutating DesktopDirect calls MUST
+                // either ride on a lease already admitted into `domain_arbiter` or
+                // acquire a transient `Local` write guard from `domain_arbiter`.
+                let _transient_guard = if crate::control::desktop_ops::direct_is_mutating(&request) {
+                    let already_admitted = lease.as_ref().is_some_and(|l| {
+                        self.0
+                            .core_lease_domains
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .contains_key(&l.lease_id)
+                    });
+                    if !already_admitted {
+                        let holder = match lease.as_ref() {
+                            Some(l) => format!("core-direct:{}", l.holder.client_id),
+                            None => "core-direct:anonymous".to_owned(),
+                        };
+                        match self
+                            .try_acquire_domain_with_reclaim(
+                                &holder,
+                                &[cua_contract::DomainReservation::write(
+                                    cua_contract::PhysicalDomainKey::Local,
+                                )],
+                            )
+                            .await
+                        {
+                            Ok(receipt) => Some(jobs::DomainGrantGuard::new(
+                                receipt.grant_id,
+                                holder,
+                                vec![cua_contract::PhysicalDomainKey::Local],
+                                Arc::clone(&self.0.domain_arbiter),
+                            )),
+                            Err(_) => {
+                                return CoreIpcResponse::Busy {
+                                    owner: GrantOwner::Cli,
+                                };
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                match control.desktop_direct(lease, envelope, request).await {
+                    Ok(response) => CoreIpcResponse::DesktopDirect(response),
+                    Err(error) => form_b_control_error_to_core(error),
+                }
+            }
             CoreIpcRequest::AcquireLease {
                 holder,
                 domain,
                 ttl_ms,
-            } => match control
-                .acquire_lease_with_peer_pid(
-                    holder,
-                    domain,
-                    ttl_ms.map(std::time::Duration::from_millis),
-                    peer_pid,
-                )
-                .await
-            {
-                Ok(Ok(lease)) => CoreIpcResponse::LeaseGranted(lease),
-                Ok(Err(owner)) => CoreIpcResponse::Busy { owner },
-                Err(error) => form_b_control_error_to_core(error),
-            },
+            } => {
+                // Single physical write authority: reserve physical domain(s) in the
+                // shared `DomainArbiter` BEFORE granting a Core lease.
+                let write_domains = cua_contract::canonical_domains_for_target(domain.as_str());
+                let reservations: Vec<cua_contract::DomainReservation> = if write_domains.is_empty()
+                {
+                    vec![cua_contract::DomainReservation::write(
+                        cua_contract::PhysicalDomainKey::Local,
+                    )]
+                } else {
+                    write_domains
+                        .iter()
+                        .cloned()
+                        .map(cua_contract::DomainReservation::write)
+                        .collect()
+                };
+                let effective_domains: Vec<cua_contract::PhysicalDomainKey> = reservations
+                    .iter()
+                    .map(|r| r.key.clone())
+                    .collect();
+                let arbiter_holder = format!("core:{}", holder.client_id);
+                let domain_receipt = match self
+                    .try_acquire_domain_with_reclaim(&arbiter_holder, &reservations)
+                    .await
+                {
+                    Ok(receipt) => receipt,
+                    Err(_) => {
+                        return CoreIpcResponse::Busy {
+                            owner: GrantOwner::Cli,
+                        };
+                    }
+                };
+                let domain_guard = jobs::DomainGrantGuard::new(
+                    domain_receipt.grant_id,
+                    arbiter_holder,
+                    effective_domains,
+                    Arc::clone(&self.0.domain_arbiter),
+                );
+                match control
+                    .acquire_lease_with_peer_pid(
+                        holder,
+                        domain,
+                        ttl_ms.map(std::time::Duration::from_millis),
+                        peer_pid,
+                    )
+                    .await
+                {
+                    Ok(Ok(lease)) => {
+                        self.0
+                            .core_lease_domains
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(lease.lease_id, domain_guard);
+                        CoreIpcResponse::LeaseGranted(lease)
+                    }
+                    Ok(Err(owner)) => CoreIpcResponse::Busy { owner },
+                    Err(error) => form_b_control_error_to_core(error),
+                }
+            }
             CoreIpcRequest::ReleaseLease { lease_id, holder } => {
+                // F01: Validate and release in Core FIRST. Only remove/drop the shared
+                // physical domain guard when Core genuinely released the lease (never on
+                // holder_mismatch or lease_invalid).
                 match control.release_lease(lease_id, holder).await {
-                    Ok(true) => CoreIpcResponse::LeaseReleased,
+                    Ok(true) => {
+                        let released_domain = self
+                            .0
+                            .core_lease_domains
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&lease_id);
+                        drop(released_domain);
+                        CoreIpcResponse::LeaseReleased
+                    }
                     Ok(false) => CoreIpcResponse::Error {
                         code: IpcErrorCode::LeaseInvalid,
                         message: "Lease is not active or was already released".into(),
@@ -1790,7 +2293,23 @@ impl DaemonServer {
                 lease,
                 envelope,
                 action,
-            } => match control.submit_core_with_lease(lease, envelope, action).await {
+            } => {
+                if !matches!(action, cua_contract::CoreAction::Stop) {
+                    let still_valid = self
+                        .0
+                        .core_lease_domains
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains_key(&lease.lease_id);
+                    if !still_valid {
+                        return CoreIpcResponse::Error {
+                            code: IpcErrorCode::LeaseInvalid,
+                            message: "Lease is not active or was revoked by shared domain arbiter"
+                                .into(),
+                        };
+                    }
+                }
+                match control.submit_core_with_lease(lease, envelope, action).await {
                 Ok(crate::control::ResultMsg::Executed { receipt, timings }) => {
                     CoreIpcResponse::Submitted {
                         receipt: ExecutionReceipt {
@@ -1854,7 +2373,8 @@ impl DaemonServer {
                     message,
                 },
                 Err(error) => form_b_control_error_to_core(error),
-            },
+            }
+            }
             CoreIpcRequest::CancelActive { lease } => match control.cancel_active(lease).await {
                 Ok((cancelled, cleanup_confirmed)) => CoreIpcResponse::ActiveCancelled {
                     cancelled,
@@ -1892,6 +2412,7 @@ impl DaemonServer {
                         delivery
                             .resume_host_authority(self.control().browser_stop_hub().snapshot().epoch);
                     }
+                    self.notify_host_resume();
                     self.refresh_panel().await;
                     CoreIpcResponse::Accepted
                 }
@@ -1910,7 +2431,18 @@ impl DaemonServer {
             },
             CoreIpcRequest::UpdateCoexistence(policy) => {
                 match control.set_coexistence_policy(policy).await {
-                    Ok(_) => CoreIpcResponse::Accepted,
+                    Ok(effective) => {
+                        if let Some(hook) = self
+                            .0
+                            .on_coexistence_changed
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone()
+                        {
+                            hook(effective);
+                        }
+                        CoreIpcResponse::Accepted
+                    }
                     Err(error) => form_b_control_error_to_core(error),
                 }
             }
@@ -1984,7 +2516,11 @@ impl DaemonServer {
             }
             Pause => {
                 control.pause().await?;
-                self.cancel_active(None).await?;
+                self.notify_host_session_state(SessionState::Paused);
+                // Local pause / human takeover cancels only tasks touching Local;
+                // parallel phone/remote tasks continue undisturbed.
+                self.cancel_local_with_reason(OperatorCancelReason::HumanTakeover)
+                    .await?;
             }
             Resume => {
                 control.resume().await?;
@@ -1992,12 +2528,13 @@ impl DaemonServer {
                     delivery
                         .resume_host_authority(self.control().browser_stop_hub().snapshot().epoch);
                 }
+                self.notify_host_resume();
             }
             Stop => self.stop().await?,
             Shutdown => return Ok(IpcResponse::Accepted),
             ResetSession => {
                 let job = self.0.job.lock().await;
-                if job.as_ref().is_some_and(|j| j.pending.is_some()) {
+                if job.as_ref().is_some_and(Job::has_pending_permission) {
                     return Ok(IpcResponse::Reset(
                         SessionResetOutcome::AgentPermissionActive,
                     ));
@@ -2017,8 +2554,14 @@ impl DaemonServer {
                         );
                     }
                     if let Some(id) = active {
-                        self.cancel_active(Some(id)).await?;
+                        self.cancel_active_with_reason(
+                            Some(id),
+                            OperatorCancelReason::SessionStopped,
+                        )
+                        .await?;
                     }
+                    self.cancel_local_with_reason(OperatorCancelReason::SessionStopped)
+                        .await?;
                 }
                 self.refresh_panel().await;
                 return Ok(IpcResponse::Reset(outcome));
@@ -2058,7 +2601,18 @@ impl DaemonServer {
                 after_seq,
                 limit,
             } => return self.progress(job_ref, after_seq, limit),
-            UplinkCancel { job_ref } => self.cancel_active(Some(job_ref)).await?,
+            UplinkCancel { job_ref } => self.cancel_active_uplink(job_ref).await?,
+            OperatorStart { task_id, contract } => {
+                return self.operator_start(task_id, contract).await;
+            }
+            OperatorControl(control) => return self.operator_control(control).await,
+            OperatorWatch { .. } => return Err(Failure::Invalid("streaming_only")),
+            OperatorRunV2(req) => return self.operator_run_v2(req).await,
+            OperatorControlV2(control) => return self.operator_control_v2(control).await,
+            ObserveViewPassive(req) => {
+                let (meta, image) = control.observe_view_passive(req).await?;
+                return Ok(IpcResponse::ObservationView { meta, image });
+            }
             RecordStart | RecordStop | RecordStatus => {
                 if matches!(request, RecordStart | RecordStatus) {
                     // The recorder takes its options from the file at this moment.
@@ -2878,20 +3432,26 @@ impl DaemonServer {
             // mid-hold can never leave the gate permanently stuck open.
             delivery.duplex_gate().ptt_release();
         }
-        report.record(
+        let coexistence_applied = report.record(
             "control.coexistence",
             control
                 .set_coexistence_policy(app.control.coexistence)
                 .await
                 .map_err(control_reason),
         );
+        let effective_coexistence = if coexistence_applied {
+            app.control.coexistence
+        } else {
+            before.control.coexistence
+        };
+        let mut effective_app = app.clone();
         let hearing = control.set_speech_input(app.into()).await;
         let hears_as_saved = report.record("control.wake_words", hearing.map_err(control_reason));
 
         let mut claim = self.0.updates.lock().await;
         let old = self.0.settings.borrow().clone();
         let mut next = old.clone();
-        let mode = app.control.execution_mode;
+        let mode = effective_app.control.execution_mode;
         let switched = async {
             if mode != old.mode {
                 let entering = claim_for_mode(old.mode, mode)?;
@@ -2903,6 +3463,21 @@ impl DaemonServer {
         .await;
         if report.record("control.execution_mode", switched) {
             next.mode = mode;
+        }
+        // F01: Sync ONLY the host's genuinely active execution mode & coexistence
+        // policy to `cua-devices` AFTER OS claim acquisition & mode switch settle.
+        // If `DryRun -> Standard` failed because the OS lock is held externally,
+        // `next.mode` stays `DryRun` and `cua-devices` remains read-only.
+        effective_app.control.execution_mode = next.mode;
+        effective_app.control.coexistence = effective_coexistence;
+        let config_hook = self
+            .0
+            .on_config_applied
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(hook) = config_hook {
+            hook(&effective_app);
         }
         let paced = control.set_pacing(app.control.pacing).await;
         if report.record("control.pacing", paced.map_err(control_reason)) {

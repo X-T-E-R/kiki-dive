@@ -97,21 +97,11 @@ pub(crate) fn io_reason(kind: io::ErrorKind) -> String {
 }
 
 pub(super) fn sibling(path: &Path, suffix: impl AsRef<std::ffi::OsStr>) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(".");
-    name.push(suffix);
-    PathBuf::from(name)
+    crate::atomic_file::sibling(path, suffix)
 }
 
 pub(super) fn lock(path: &Path) -> io::Result<File> {
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(sibling(path, "lock"))?;
-    lock.lock()?;
-    Ok(lock)
+    crate::atomic_file::lock_path(path)
 }
 
 pub(super) fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {

@@ -1,6 +1,6 @@
 //! Terminal loop attached to the resident E1 service.
 //!
-//! Ported from upstream DeskDive `src/interactive.rs`. The legacy local
+//! Ported from `donors/DeskDive/src/interactive.rs`. The legacy local
 //! `ControlHandle` loop is intentionally gone: the single binary either
 //! attaches to the resident service or starts it first, never owns a second
 //! writable desktop session in the console process.

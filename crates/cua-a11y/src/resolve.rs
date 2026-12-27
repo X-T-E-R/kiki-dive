@@ -1,4 +1,4 @@
-// Ported from upstream vercel-labs/agent-desktop (crates/core/src/refs/resolve_saved_ref.rs:28-78)
+// Ported from donors/agent-desktop/crates/core/src/refs/resolve_saved_ref.rs:28-78
 //!
 //! Saved-ref resolution with explicit landing provenance.
 //!

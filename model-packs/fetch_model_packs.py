@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fetch and verify Kiki Dive Model Packs from model-packs/artifacts.lock.json.
+"""Fetch and verify RustCUA Model Packs from model-packs/artifacts.lock.json.
 
 Pure Python standard library. Every artifact is verified byte-for-byte against
 its pinned SHA-256 and size before it lands in the destination directory. A
@@ -30,7 +30,7 @@ from typing import Any, Iterable
 
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 CHUNK_BYTES = 1024 * 1024
-USER_AGENT = "kikidive-model-pack-fetcher/1"
+USER_AGENT = "rustcua-model-pack-fetcher/1"
 
 # Required metadata for every pack in schema v2.
 PACK_REQUIRED_FIELDS = (
@@ -390,7 +390,7 @@ def _fetch_one(artifact: dict[str, Any], dest: Path, target: str, dry_run: bool)
 
 def list_packs(lock: dict[str, Any], target: str) -> str:
     lines = [
-        f"Kiki Dive Model Packs (lock schema v{lock['schema_version']}, host target {target})",
+        f"RustCUA Model Packs (lock schema v{lock['schema_version']}, host target {target})",
         "",
     ]
     for pack in lock["model_packs"]:
@@ -426,7 +426,7 @@ def list_packs(lock: dict[str, Any], target: str) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Fetch and SHA-256 verify Kiki Dive Model Packs from model-packs/artifacts.lock.json"
+        description="Fetch and SHA-256 verify RustCUA Model Packs from model-packs/artifacts.lock.json"
     )
     parser.add_argument(
         "--lock",

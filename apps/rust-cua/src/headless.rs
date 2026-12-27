@@ -1,6 +1,6 @@
 //! Conversation and MCP discovery without an X server. No simulated screen or input.
 //!
-//! Ported from upstream DeskDive `src/headless.rs` for the single-binary crate.
+//! Ported from `donors/DeskDive/src/headless.rs` for the single-binary crate.
 use deskdive::desktop::{
     Capabilities, CaptureRequest, DesktopBackend, DesktopError, InputEvent, Observation, Primitive,
     Receipt,

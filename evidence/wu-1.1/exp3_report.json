@@ -1,0 +1,404 @@
+{
+  "case_id": "wu11-exp3-treeless-canvas-strict-vs-foreground-click",
+  "host_os": "windows",
+  "started_utc": "2026-12-20T11:34:59Z",
+  "status": "pass",
+  "inputs": {
+    "click_point": "canvas client center",
+    "experiment": "tree-less canvas: background_strict PolicyDenied with zero side effects, then foreground dual-corroborated click",
+    "foreground_operation_mode": "foreground",
+    "strict_operation_mode": "background_strict"
+  },
+  "independent_readback": {
+    "canvas": {
+      "center_client": [
+        267,
+        154
+      ],
+      "center_screen": [
+        480,
+        392
+      ],
+      "ready": {
+        "hwnd": 21177080,
+        "pid": 93344,
+        "rect": {
+          "height": 309,
+          "left": 213,
+          "top": 238,
+          "width": 534
+        }
+      },
+      "root_element": {
+        "automation_id": null,
+        "bounds": {
+          "height": 380,
+          "width": 560,
+          "x": 200,
+          "y": 180
+        },
+        "class_name": "CuaTestkitFixtureWnd",
+        "handle": 51,
+        "name": "WU11 Canvas B",
+        "pid": 93344,
+        "role": "Window",
+        "value": null
+      }
+    },
+    "click_analysis": {
+      "down": {
+        "x": 480,
+        "y": 392
+      },
+      "down_count": 1,
+      "down_to_expected_px": 0.0,
+      "has_paired_click": true,
+      "up": {
+        "x": 480,
+        "y": 392
+      },
+      "up_count": 1,
+      "up_to_down_px": 0.0,
+      "up_to_expected_px": 0.0
+    },
+    "clipboard_sequence_before": 8205,
+    "cursor_after_strict": [
+      335,
+      120
+    ],
+    "cursor_before": [
+      335,
+      120
+    ],
+    "events_after_foreground": [
+      {
+        "client_x": 267,
+        "client_y": 154,
+        "msg": "WM_MOUSEMOVE",
+        "screen_x": 480,
+        "screen_y": 392,
+        "tick_ms": 869052531
+      },
+      {
+        "client_x": 267,
+        "client_y": 154,
+        "msg": "WM_LBUTTONDOWN",
+        "screen_x": 480,
+        "screen_y": 392,
+        "tick_ms": 869052531
+      },
+      {
+        "client_x": 267,
+        "client_y": 154,
+        "msg": "WM_LBUTTONUP",
+        "screen_x": 480,
+        "screen_y": 392,
+        "tick_ms": 869052531
+      }
+    ],
+    "events_after_strict": [],
+    "foreground_a_after": {
+      "activate_count": 2,
+      "edit_hwnd": 4203514,
+      "foreground_hwnd": 21177080,
+      "hwnd": 25170486,
+      "kill_focus_count": 1,
+      "sel_end": 25,
+      "sel_start": 5,
+      "text": "USER_FOREGROUND_SELECTION_LINE_1\r\nKEEP_ME_INTACT",
+      "tick_ms": 869052531
+    },
+    "foreground_a_before": {
+      "activate_count": 1,
+      "edit_hwnd": 4203514,
+      "foreground_hwnd": 25170486,
+      "hwnd": 25170486,
+      "kill_focus_count": 0,
+      "sel_end": 25,
+      "sel_start": 5,
+      "text": "USER_FOREGROUND_SELECTION_LINE_1\r\nKEEP_ME_INTACT",
+      "tick_ms": 869051953
+    },
+    "foreground_after_foreground_click": "0x14322f8",
+    "foreground_after_strict": "0x1801236",
+    "foreground_before_strict": "0x1801236",
+    "foreground_delivery": {
+      "ok": true,
+      "steps": [
+        {
+          "label": "SharedForeground.Click",
+          "mechanism": "physical_synthetic",
+          "outcome": "delivered_unverified"
+        }
+      ]
+    },
+    "strict_click_analysis": {
+      "down": null,
+      "down_count": 0,
+      "down_to_expected_px": null,
+      "has_paired_click": false,
+      "up": null,
+      "up_count": 0,
+      "up_to_down_px": null,
+      "up_to_expected_px": null
+    },
+    "strict_delivery": {
+      "error": {
+        "code": "policy_denied",
+        "delivery": "not_delivered",
+        "details": {
+          "foreground_effect": true,
+          "mechanisms": [
+            "SharedForeground.Click"
+          ],
+          "operation_mode": "background_strict",
+          "steps_tried": [],
+          "withheld_mechanisms": [
+            {
+              "effects": [
+                "focus_steal",
+                "pointer_move"
+              ],
+              "label": "SharedForeground.Click"
+            }
+          ]
+        },
+        "message": "SharedForeground.Click requires shared-desktop effects that the interaction policy does not allow",
+        "suggestion": "Switch operation_mode to preferred or foreground to authorise the withheld mechanisms"
+      },
+      "ok": false
+    }
+  },
+  "assertions": [
+    {
+      "name": "foreground_a_engaged",
+      "passed": true,
+      "expected": true,
+      "observed": {
+        "foreground_hwnd": "0x1801236"
+      }
+    },
+    {
+      "name": "foreground_a_initial_selection",
+      "passed": true,
+      "expected": [
+        5,
+        25
+      ],
+      "observed": [
+        5,
+        25
+      ]
+    },
+    {
+      "name": "canvas_launch_kept_foreground_a",
+      "passed": true,
+      "expected": "0x1801236",
+      "observed": {
+        "foreground_hwnd": "0x1801236"
+      }
+    },
+    {
+      "name": "click_point_inside_canvas_client",
+      "passed": true,
+      "expected": "inside",
+      "observed": {
+        "center_client": [
+          267,
+          154
+        ],
+        "center_screen": [
+          480,
+          392
+        ],
+        "rect": {
+          "height": 309,
+          "left": 213,
+          "top": 238,
+          "width": 534
+        }
+      }
+    },
+    {
+      "name": "background_strict_canvas_click_policy_denied",
+      "passed": true,
+      "expected": {
+        "code": "policy_denied"
+      },
+      "observed": {
+        "error": {
+          "code": "policy_denied",
+          "delivery": "not_delivered",
+          "details": {
+            "foreground_effect": true,
+            "mechanisms": [
+              "SharedForeground.Click"
+            ],
+            "operation_mode": "background_strict",
+            "steps_tried": [],
+            "withheld_mechanisms": [
+              {
+                "effects": [
+                  "focus_steal",
+                  "pointer_move"
+                ],
+                "label": "SharedForeground.Click"
+              }
+            ]
+          },
+          "message": "SharedForeground.Click requires shared-desktop effects that the interaction policy does not allow",
+          "suggestion": "Switch operation_mode to preferred or foreground to authorise the withheld mechanisms"
+        },
+        "ok": false
+      }
+    },
+    {
+      "name": "background_strict_canvas_click_delivered_zero_clicks",
+      "passed": true,
+      "expected": {
+        "down_count": 0,
+        "up_count": 0
+      },
+      "observed": {
+        "down": null,
+        "down_count": 0,
+        "down_to_expected_px": null,
+        "has_paired_click": false,
+        "up": null,
+        "up_count": 0,
+        "up_to_down_px": null,
+        "up_to_expected_px": null
+      }
+    },
+    {
+      "name": "background_strict_canvas_click_did_not_move_pointer",
+      "passed": true,
+      "expected": [
+        335,
+        120
+      ],
+      "observed": [
+        335,
+        120
+      ]
+    },
+    {
+      "name": "background_strict_canvas_click_preserved_foreground",
+      "passed": true,
+      "expected": "0x1801236",
+      "observed": {
+        "foreground_hwnd": "0x1801236"
+      }
+    },
+    {
+      "name": "background_strict_canvas_click_preserved_clipboard",
+      "passed": true,
+      "expected": 8205,
+      "observed": 8205
+    },
+    {
+      "name": "canvas_foreground_engaged",
+      "passed": true,
+      "expected": true,
+      "observed": {
+        "foreground_hwnd": "0x14322f8"
+      }
+    },
+    {
+      "name": "foreground_canvas_click_delivered",
+      "passed": true,
+      "expected": "ok",
+      "observed": {
+        "ok": true,
+        "steps": [
+          {
+            "label": "SharedForeground.Click",
+            "mechanism": "physical_synthetic",
+            "outcome": "delivered_unverified"
+          }
+        ]
+      }
+    },
+    {
+      "name": "foreground_canvas_click_used_shared_foreground_rung",
+      "passed": true,
+      "expected": "SharedForeground.Click",
+      "observed": [
+        "SharedForeground.Click"
+      ]
+    },
+    {
+      "name": "canvas_received_paired_down_up_click",
+      "passed": true,
+      "expected": {
+        "down_count": ">=1",
+        "has_paired_click": true,
+        "up_count": ">=1"
+      },
+      "observed": {
+        "down": {
+          "x": 480,
+          "y": 392
+        },
+        "down_count": 1,
+        "down_to_expected_px": 0.0,
+        "has_paired_click": true,
+        "up": {
+          "x": 480,
+          "y": 392
+        },
+        "up_count": 1,
+        "up_to_down_px": 0.0,
+        "up_to_expected_px": 0.0
+      }
+    },
+    {
+      "name": "click_down_near_expected_point",
+      "passed": true,
+      "expected": "<= 3 px",
+      "observed": 0.0
+    },
+    {
+      "name": "click_up_near_expected_point",
+      "passed": true,
+      "expected": "<= 3 px",
+      "observed": 0.0
+    },
+    {
+      "name": "click_up_within_4px_of_down",
+      "passed": true,
+      "expected": "<= 4 px",
+      "observed": 0.0
+    },
+    {
+      "name": "canvas_event_screen_client_offsets_consistent",
+      "passed": true,
+      "expected": "screen - client == rect origin",
+      "observed": {
+        "events": 3,
+        "rect": {
+          "height": 309,
+          "left": 213,
+          "top": 238,
+          "width": 534
+        }
+      }
+    },
+    {
+      "name": "click_landed_inside_canvas_at_client_center",
+      "passed": true,
+      "expected": [
+        267,
+        154
+      ],
+      "observed": [
+        267,
+        154
+      ]
+    }
+  ],
+  "artifacts": [
+    "exp3/foreground_a_state.json",
+    "exp3/canvas_events.jsonl"
+  ]
+}

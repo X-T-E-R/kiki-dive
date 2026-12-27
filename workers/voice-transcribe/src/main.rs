@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Entrypoint for Kiki Dive's standalone resident `voice-transcribe` worker.
-// Vulkan implicit-layer guard ported from upstream Handy/src-tauri/src/main.rs:17-26
+// Vulkan implicit-layer guard ported from donors/Handy/src-tauri/src/main.rs:17-26
 // (author: cjpais, Handy v0.10.3 / snapshot da0efb5, MIT license).
 
 use std::ffi::OsString;

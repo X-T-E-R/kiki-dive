@@ -1,4 +1,4 @@
-//! Full single binary entrypoint (`kikidive`), sharing the exact same CLI as `rust-cua`.
+//! Form B single binary entrypoint (`kikidive`), sharing the exact same CLI as `rust-cua`.
 
 use std::process::ExitCode;
 

@@ -1,7 +1,8 @@
 //! CPR Skydive control-plane HTTP client (P1–P4).
 //!
 //! Ported from `OpenDive/src/net/signaling.rs` (MIT) for the IPv4-forced,
-//! proxy-fallback route plan, and adapted to the CPR gateway HTTP contract:
+//! proxy-fallback route plan, then rewritten to the strict CPR gateway contract
+//! at `https://relay.example.invalid`:
 //!
 //! - P1 `POST /realtime/sd`: queryless, `X-CPR-Skydive-Media-Mode`
 //!   (`direct` | `cpr_relay`), 10 MiB request cap, 2 MiB 201 cap, exact
@@ -25,7 +26,7 @@ use serde_json::Value;
 use thiserror::Error;
 use url::Url;
 
-/// Default CPR Skydive gateway base URL placeholder (configure your relay endpoint).
+/// Default CPR Skydive gateway base URL.
 pub const DEFAULT_BASE_URL: &str = "https://relay.example.invalid";
 /// Required prefix of the official Skydive User-Agent.
 pub const SKYDIVE_USER_AGENT_PREFIX: &str = "Skydive/1.0 (";

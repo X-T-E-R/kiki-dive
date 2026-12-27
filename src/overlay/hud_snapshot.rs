@@ -49,6 +49,18 @@ pub fn current() -> Option<Arc<HudSnapshot>> {
     SNAPSHOT.lock().unwrap().clone()
 }
 
+fn copy_layer_into(target: &mut Option<(Rect, Pixmap)>, bounds: Rect, image: &Pixmap) {
+    if let Some((dst_bounds, dst_pixmap)) = target.as_mut()
+        && dst_pixmap.width() == image.width()
+        && dst_pixmap.height() == image.height()
+    {
+        *dst_bounds = bounds;
+        dst_pixmap.data_mut().copy_from_slice(image.data());
+        return;
+    }
+    *target = Some((bounds, image.clone()));
+}
+
 pub fn update(
     workspace: Rect,
     excluded: bool,
@@ -57,32 +69,55 @@ pub fn update(
     clear_panel: bool,
     canvas: Option<(Rect, &Pixmap)>,
 ) {
-    let mut slot = SNAPSHOT.lock().unwrap();
     OVERLAY_EXCLUDED.store(i8::from(excluded), Ordering::Release);
     if !RECORDING_ACTIVE.load(Ordering::Acquire) {
         return;
     }
-    let mut next = slot.as_deref().cloned().unwrap_or(HudSnapshot {
+    let mut slot = SNAPSHOT.lock().unwrap();
+    if !RECORDING_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    if let Some(existing) = slot.as_mut()
+        && let Some(mut_snap) = Arc::get_mut(existing)
+    {
+        mut_snap.workspace = workspace;
+        mut_snap.excluded = excluded;
+        if let Some((bounds, image)) = pill {
+            copy_layer_into(&mut mut_snap.pill, bounds, image);
+        }
+        if clear_panel {
+            mut_snap.panel = None;
+        } else if let Some((bounds, image)) = panel {
+            copy_layer_into(&mut mut_snap.panel, bounds, image);
+        }
+        if let Some((bounds, image)) = canvas {
+            copy_layer_into(&mut mut_snap.canvas, bounds, image);
+        }
+        return;
+    }
+    let prev = slot.as_deref();
+    let next_pill = match pill {
+        Some((bounds, image)) => Some((bounds, image.clone())),
+        None => prev.and_then(|s| s.pill.clone()),
+    };
+    let next_panel = if clear_panel {
+        None
+    } else if let Some((bounds, image)) = panel {
+        Some((bounds, image.clone()))
+    } else {
+        prev.and_then(|s| s.panel.clone())
+    };
+    let next_canvas = match canvas {
+        Some((bounds, image)) => Some((bounds, image.clone())),
+        None => prev.and_then(|s| s.canvas.clone()),
+    };
+    *slot = Some(Arc::new(HudSnapshot {
         workspace,
         excluded,
-        pill: None,
-        panel: None,
-        canvas: None,
-    });
-    next.workspace = workspace;
-    next.excluded = excluded;
-    if let Some((bounds, image)) = pill {
-        next.pill = Some((bounds, image.clone()));
-    }
-    if clear_panel {
-        next.panel = None;
-    } else if let Some((bounds, image)) = panel {
-        next.panel = Some((bounds, image.clone()));
-    }
-    if let Some((bounds, image)) = canvas {
-        next.canvas = Some((bounds, image.clone()));
-    }
-    *slot = Some(Arc::new(next));
+        pill: next_pill,
+        panel: next_panel,
+        canvas: next_canvas,
+    }));
 }
 
 pub fn clear() {
