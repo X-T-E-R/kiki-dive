@@ -350,13 +350,42 @@ async fn worker_binary_produces_h264_opus_sctp_offer()
 #[test]
 fn worker_event_json_round_trips() {
     use cua_brain::skydive::transport::native_worker::WorkerEvent;
-    use cua_brain::skydive::transport::TransportStats;
+    use cua_brain::skydive::transport::{
+        RtcHandshakeDiagnostics, SdpCandidateCounts, TransportStats,
+    };
 
     let events = [
         WorkerEvent::Offer {
             sdp: "v=0\r\n".to_owned(),
         },
         WorkerEvent::IceState("connected".to_owned()),
+        WorkerEvent::HandshakeState(RtcHandshakeDiagnostics {
+            ice_connection_state: "checking".to_owned(),
+            peer_connection_state: "connecting".to_owned(),
+            dtls_state: "new".to_owned(),
+            sctp_state: "connecting".to_owned(),
+            data_channel_ready_state: "connecting".to_owned(),
+            ice_selected_pair: false,
+            offer_candidates: Some(SdpCandidateCounts {
+                total: 6,
+                host: 6,
+                udp: 6,
+                ipv4: 6,
+                host_udp_v4: 6,
+                ..SdpCandidateCounts::default()
+            }),
+            answer_candidates: Some(SdpCandidateCounts {
+                total: 1,
+                host: 1,
+                udp: 1,
+                ipv4: 1,
+                host_udp_v4: 1,
+                ..SdpCandidateCounts::default()
+            }),
+            first_inbound_event_type: Some("session.created".to_owned()),
+            last_stage: "waiting_session_created".to_owned(),
+            elapsed_ms: 412,
+        }),
         WorkerEvent::DataChannelOpen,
         WorkerEvent::DataChannelClosed,
         WorkerEvent::DataMessage(json!({"type":"session.created"}).to_string()),

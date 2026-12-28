@@ -27,9 +27,9 @@ pub use ipc::{DaemonIpc, IpcRequest, IpcResponse, LocalIpcClient, spawn_ipc_serv
 pub use lifecycle::InstanceMetadata;
 #[cfg(feature = "byok")]
 pub use lifecycle::{
-    ConfigApplyIssue, ConfigApplyReport, DaemonStatus, DeviceIpcAdvertisedInfo, RuntimeSettings,
-    RuntimeSettingsPatch, SteerDelivery, SteerReceipt, UplinkInfo, UplinkProgressEntry,
-    UplinkProgressPage,
+    ConfigApplyIssue, ConfigApplyReport, DaemonStatus, DeviceIpcAdvertisedInfo, HostIdentityInfo,
+    RuntimeSettings, RuntimeSettingsPatch, SteerDelivery, SteerReceipt, UplinkInfo,
+    UplinkProgressEntry, UplinkProgressPage,
 };
 #[cfg(feature = "byok")]
 pub use operator::{

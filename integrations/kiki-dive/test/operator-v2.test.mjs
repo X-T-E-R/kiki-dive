@@ -12,6 +12,8 @@ import { deflateSync } from 'node:zlib';
 import { register } from '../entry.mjs';
 import { definitions, normalizeDiveSettings, validateDiveRunArgs, validateOperatorControlArgs } from '../lib/definitions.mjs';
 import { operatorRunRequiresAutoLaunch } from '../lib/dive-cli.mjs';
+import { createNativeDeviceIpcTransport } from '../lib/device-ipc-transport.mjs';
+import { createDeviceRuntimeAdapter } from '../lib/device-runtime-adapter.mjs';
 import { createDiveService } from '../lib/dive-service.mjs';
 import { buildOperatorMcpArgs } from '../lib/operator-mcp-client.mjs';
 import { createCuaProviderServer } from '../lib/provider-bus.mjs';
@@ -1324,6 +1326,7 @@ test(
       ...process.env,
       HOME: workDir,
       USERPROFILE: workDir,
+      LOCALAPPDATA: path.join(workDir, 'local-appdata'),
       KIKIDIVE_HOME: workDir,
       RUSTCUA_IPC_ENDPOINT: pipeName,
       KIKI_CUA_BUS_DIR: path.join(workDir, 'bus'),
@@ -1795,6 +1798,7 @@ test(
       ...process.env,
       HOME: workDir,
       USERPROFILE: workDir,
+      LOCALAPPDATA: path.join(workDir, 'local-appdata'),
       KIKIDIVE_HOME: workDir,
       DESKDIVE_HOME: workDir,
       DESKDIVE_CONFIG: cfgPath,
@@ -1803,14 +1807,19 @@ test(
       DESKDIVE_NO_TRAY: '1',
       KIKI_CUA_BUS_DIR: path.join(workDir, 'bus'),
     };
+    const offlineIsolatedEnv = {
+      ...isolatedEnv,
+      LOCALAPPDATA: path.join(workDir, 'local-appdata-offline'),
+      RUSTCUA_IPC_ENDPOINT: offlinePipeName,
+    };
 
     const ctx = { settings: { cliBinaryPath: realRustCuaReleaseBin } };
 
-    // 7.0 Cold offline read-only control MUST return service_unavailable (admitted:false) and NEVER auto-launch a daemon!
+    // 7.0 Cold offline dive_control(list) auto-launches the headless resident daemon via `daemon start --json` and succeeds.
     const offlineService = createDiveService({
       localDriver: createFakeLocalDriver(),
       bridgeIpcEndpoint: offlinePipeName,
-      env: { ...isolatedEnv, RUSTCUA_IPC_ENDPOINT: offlinePipeName },
+      env: offlineIsolatedEnv,
       homeDir: workDir,
       cliRepoRoot: path.join(workDir, 'empty-repo'),
       dataDir: path.join(workDir, 'state-offline'),
@@ -1856,22 +1865,29 @@ test(
 
     try {
       const offlineList = await offlineService.executeTool('dive_control', { op: 'list' }, ctx);
-      assert.equal(offlineList.isError, true, 'Offline read-only list must fail with service_unavailable');
+      assert.equal(Boolean(offlineList.isError), false, `Cold dive_control(list) must auto-launch daemon and succeed: ${offlineList.output}`);
       const offlineBody = JSON.parse(offlineList.output);
-      assert.equal(offlineBody.error, 'service_unavailable');
-      assert.equal(offlineBody.admitted, false);
-      // Confirm no daemon was auto-launched on offlinePipeName
+      assert.ok(Array.isArray(offlineBody.sessions), 'Auto-launched dive_control(list) must return sessions array');
+      // Confirm daemon is running on offlinePipeName, then stop it cleanly before the warm benchmark
       let offlineDaemonRunning = false;
       try {
         execFileSync(realRustCuaReleaseBin, ['--json', '--ipc-endpoint', offlinePipeName, 'daemon', 'status'], {
-          env: { ...isolatedEnv, RUSTCUA_IPC_ENDPOINT: offlinePipeName },
+          env: offlineIsolatedEnv,
           windowsHide: true,
           encoding: 'utf8',
           timeout: 2000,
         });
         offlineDaemonRunning = true;
       } catch {}
-      assert.equal(offlineDaemonRunning, false, 'Offline dive_control(list) MUST NOT auto-launch a resident daemon');
+      assert.equal(offlineDaemonRunning, true, 'Cold dive_control(list) must auto-launch a resident daemon on offlinePipeName');
+      try {
+        execFileSync(realRustCuaReleaseBin, ['--json', '--ipc-endpoint', offlinePipeName, 'daemon', 'stop'], {
+          env: offlineIsolatedEnv,
+          windowsHide: true,
+          encoding: 'utf8',
+          timeout: 3000,
+        });
+      } catch {}
       await offlineService.dispose();
 
       daemon = spawn(realRustCuaReleaseBin, ['--ipc-endpoint', pipeName, '--config', cfgPath, 'daemon', 'run', '--headless'], {
@@ -2177,6 +2193,13 @@ test(
       await cliBaselineService.dispose();
       mockServer.closeAllConnections?.();
       mockServer.close();
+      try {
+        execFileSync(realRustCuaReleaseBin, ['--json', '--ipc-endpoint', offlinePipeName, 'daemon', 'stop'], {
+          env: offlineIsolatedEnv,
+          windowsHide: true,
+          timeout: 3000,
+        });
+      } catch {}
       if (daemon) {
         try {
           execFileSync(realRustCuaReleaseBin, ['--json', '--ipc-endpoint', pipeName, 'daemon', 'stop'], {
@@ -2593,11 +2616,14 @@ test('10. PERF-SEAM-1 & settings: --headless/--no-auto-launch policy, full-lifec
     operatorMcpBootTimeoutMs: 4200,
     operatorMcpRpcTimeoutMs: 9100,
     operatorMcpShutdownGraceMs: 250,
+    cliTargetsTimeoutMs: 14000,
   });
   assert.equal(normSettings.operatorMcpIdleTimeoutMs, 0);
   assert.equal(normSettings.operatorMcpBootTimeoutMs, 4200);
   assert.equal(normSettings.operatorMcpRpcTimeoutMs, 9100);
   assert.equal(normSettings.operatorMcpShutdownGraceMs, 250);
+  assert.equal(normSettings.cliTargetsTimeoutMs, 14000);
+  assert.equal(normalizeDiveSettings({ cliTargetsTimeoutMs: 0 }).cliTargetsTimeoutMs, 0);
 
   const workDir = await makeIsolatedTmpDir('p0-4-seam-contract');
   const binDir = path.join(workDir, 'bin');
@@ -2608,7 +2634,7 @@ test('10. PERF-SEAM-1 & settings: --headless/--no-auto-launch policy, full-lifec
   const logPath = path.join(workDir, 'seam-log.json');
   const modePath = path.join(workDir, 'seam-mode.json');
   await writeFile(logPath, JSON.stringify({ spawns: [], calls: [] }, null, 2), 'utf8');
-  await writeFile(modePath, JSON.stringify({ daemonOnline: false }, null, 2), 'utf8');
+  await writeFile(modePath, JSON.stringify({ daemonOnline: false, daemonStartFails: true }, null, 2), 'utf8');
 
   const seamServerScript = path.join(workDir, 'seam-mcp.mjs');
   await writeFile(seamServerScript, `
@@ -2625,6 +2651,19 @@ const log0 = readJson(logPath);
 log0.spawns.push(argv);
 writeJson(logPath, log0);
 
+if (argv.includes('daemon') && argv.includes('start')) {
+  const mode = readJson(modePath);
+  setTimeout(() => {
+    if (mode.daemonStartFails) {
+      process.stdout.write(JSON.stringify({ ok: false, error: 'daemon_start_failed', detail: 'simulated daemon start failure' }) + '\\n');
+      process.exit(1);
+    }
+    mode.daemonOnline = true;
+    writeJson(modePath, mode);
+    process.stdout.write(JSON.stringify({ ok: true, running: true }) + '\\n');
+    process.exit(0);
+  }, 40);
+} else {
 const allowAutoLaunch = !argv.includes('--no-auto-launch');
 const taskId = '40000000-0000-4000-8000-000000000004';
 const sessionId = '50000000-0000-4000-8000-000000000005';
@@ -2736,6 +2775,19 @@ rl.on('line', (line) => {
       return;
     }
 
+    if (name === 'operator_control' && args?.op === 'discover') {
+      const discResp = {
+        protocol_version: 2,
+        supported_versions: [1, 2],
+        scope: args.scope || 'summary',
+        engines: [],
+        target_counts: { local: 1, phone: 0, remote: 0 },
+        has_more: false,
+      };
+      reply({ jsonrpc: '2.0', id: req.id, result: { isError: false, structuredContent: discResp, content: [{ type: 'text', text: JSON.stringify(discResp) }] } });
+      return;
+    }
+
     if (name === 'operator_control' && args?.op === 'list') {
       const page = { sessions: [], has_more: false, total: 0 };
       reply({ jsonrpc: '2.0', id: req.id, result: { isError: false, structuredContent: page, content: [{ type: 'text', text: JSON.stringify(page) }] } });
@@ -2743,6 +2795,7 @@ rl.on('line', (line) => {
     }
   }
 });
+}
 `, 'utf8');
 
   const customConfigPath = path.join(workDir, 'custom-deskdive.toml');
@@ -2766,25 +2819,42 @@ rl.on('line', (line) => {
   });
 
   try {
-    // 10b. Offline dive_control(list) spawns with --headless --no-auto-launch and returns service_unavailable (admitted:false)
+    // 10b. Cold offline dive_control(list): attempts `daemon start --json` once; when daemon start fails,
+    //      returns service_unavailable (admitted:false) with explicit `kikidive daemon start --json` remediation guidance.
     const offList = await service.executeTool('dive_control', { op: 'list' }, {});
     assert.equal(offList.isError, true);
-    assert.equal(JSON.parse(offList.output).error, 'service_unavailable');
-    assert.equal(JSON.parse(offList.output).admitted, false);
+    const offListBody = JSON.parse(offList.output);
+    assert.equal(offListBody.error, 'service_unavailable');
+    assert.equal(offListBody.admitted, false);
+    assert.match(offListBody.detail || '', /kikidive daemon start --json/);
     const logAfterOffList = JSON.parse(await readFile(logPath, 'utf8'));
-    assert.equal(logAfterOffList.spawns.length, 1);
-    assert.ok(logAfterOffList.spawns[0].includes('--headless'));
-    assert.ok(logAfterOffList.spawns[0].includes('--no-auto-launch'));
+    const mcpSpawnsAfterOffList = logAfterOffList.spawns.filter((argv) => argv.includes('mcp'));
+    const daemonStartSpawnsAfterOffList = logAfterOffList.spawns.filter((argv) => argv.includes('daemon') && argv.includes('start'));
+    assert.equal(mcpSpawnsAfterOffList.length, 1);
+    assert.ok(mcpSpawnsAfterOffList[0].includes('--headless'));
+    assert.ok(mcpSpawnsAfterOffList[0].includes('--no-auto-launch'));
+    assert.equal(daemonStartSpawnsAfterOffList.length, 1, 'Cold service_unavailable must attempt one daemon start --json');
+    assert.ok(daemonStartSpawnsAfterOffList[0].includes('--json'));
 
-    // 10c. Non-local dive_run (target: null) also uses --headless --no-auto-launch and never steals daemon auto-launch
-    const pureToolsOff = await service.executeTool('dive_run', {
-      contract: makeV2Contract({ target: null, tools: ['workspace'] }),
-      detach: true,
-    }, {});
-    assert.equal(pureToolsOff.isError, true);
-    assert.equal(JSON.parse(pureToolsOff.output).error, 'service_unavailable');
-    const logAfterPureTools = JSON.parse(await readFile(logPath, 'utf8'));
-    assert.equal(logAfterPureTools.spawns.length, 1, 'Non-local dive_run must reuse existing --no-auto-launch connection without upgrading');
+    // 10c. When daemon start succeeds, concurrent cold dive_control(discover) + dive_control(list)
+    //      deduplicate into a single-flight `daemon start --json` spawn and BOTH succeed on automatic retry!
+    await writeFile(modePath, JSON.stringify({ daemonOnline: false, daemonStartFails: false }, null, 2), 'utf8');
+    const [coldDiscover, coldList] = await Promise.all([
+      service.executeTool('dive_control', { op: 'discover', scope: 'summary' }, {}),
+      service.executeTool('dive_control', { op: 'list' }, {}),
+    ]);
+    assert.equal(Boolean(coldDiscover.isError), false, coldDiscover.output);
+    assert.equal(Boolean(coldList.isError), false, coldList.output);
+    const logAfterAutoStart = JSON.parse(await readFile(logPath, 'utf8'));
+    const daemonStartSpawnsAfterConcurrent = logAfterAutoStart.spawns.filter((argv) => argv.includes('daemon') && argv.includes('start'));
+    assert.equal(
+      daemonStartSpawnsAfterConcurrent.length,
+      2,
+      `Concurrent cold calls must share a single-flight daemon start (1 from 10b + 1 shared here), got ${JSON.stringify(daemonStartSpawnsAfterConcurrent)}`,
+    );
+
+    // Reset daemonOnline=false for 10d configPath test
+    await writeFile(modePath, JSON.stringify({ daemonOnline: false, daemonStartFails: false }, null, 2), 'utf8');
 
     // 10d. Full-lifecycle dive_run with explicit configPath + detach=false:
     //      spawns ONCE with --config <customConfigPath> mcp --headless (NO --no-auto-launch),
@@ -2798,14 +2868,15 @@ rl.on('line', (line) => {
     assert.equal(JSON.parse(runWithCfg.output).status, 'completed');
 
     const logAfterCfgRun = JSON.parse(await readFile(logPath, 'utf8'));
-    const cfgSpawns = logAfterCfgRun.spawns.filter((argv) => argv.includes(customConfigPath));
+    const cfgSpawns = logAfterCfgRun.spawns.filter((argv) => argv.includes(customConfigPath) && argv.includes('mcp'));
     assert.equal(cfgSpawns.length, 1, `Expected 1 MCP spawn for configPath across run+wait, got ${JSON.stringify(logAfterCfgRun.spawns)}`);
     assert.ok(cfgSpawns[0].includes('--config'));
     assert.ok(cfgSpawns[0].includes('--headless'));
     assert.equal(cfgSpawns[0].includes('--no-auto-launch'), false, 'Local desktop dive_run must allow headless auto-launch');
 
     // Verify no extra configPath-less MCP process was spawned for the internal wait!
-    assert.equal(logAfterCfgRun.spawns.length, 2, `Internal wait must NOT split into a 3rd config-less MCP process: ${JSON.stringify(logAfterCfgRun.spawns)}`);
+    const allMcpSpawnsAfterCfg = logAfterCfgRun.spawns.filter((argv) => argv.includes('mcp'));
+    assert.equal(allMcpSpawnsAfterCfg.length, 2, `Internal wait must NOT split into a 3rd config-less MCP process: ${JSON.stringify(allMcpSpawnsAfterCfg)}`);
 
     // 10e. dive_control({ op: 'status', task_id }) sends clean { op: 'status', task_id } WITHOUT active:false hack!
     const statusClean = await service.executeTool('dive_control', {
@@ -2837,6 +2908,1122 @@ rl.on('line', (line) => {
     );
   } finally {
     await service.dispose();
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('11. Cold dive_targets(list|refresh) surfaces online phone:<serial> from CLI targets list, and cold phone dive_run auto-launches daemon once', async () => {
+  const workDir = await makeIsolatedTmpDir('phone-cold-discovery');
+  const binDir = path.join(workDir, 'bin');
+  await mkdir(binDir, { recursive: true });
+  const fakeCliPath = path.join(binDir, process.platform === 'win32' ? 'kikidive.exe' : 'kikidive');
+  await writeFile(fakeCliPath, '#!/bin/sh\n', 'utf8');
+
+  const statePath = path.join(workDir, 'state.json');
+  await writeFile(statePath, JSON.stringify({ daemonOnline: false, daemonStartCount: 0, targetListCount: 0 }), 'utf8');
+
+  const fakeCliScript = path.join(workDir, 'fake-kikidive.mjs');
+  await writeFile(fakeCliScript, `
+import fs from 'node:fs';
+const statePath = process.env.PHONE_TEST_STATE;
+const argv = process.argv.slice(2);
+const readState = () => JSON.parse(fs.readFileSync(statePath, 'utf8'));
+const writeState = (s) => fs.writeFileSync(statePath, JSON.stringify(s), 'utf8');
+
+if (argv.includes('targets') && argv.includes('list')) {
+  const s = readState();
+  s.targetListCount += 1;
+  writeState(s);
+  process.stdout.write(JSON.stringify({
+    ok: true,
+    selected_target: 'local:primary',
+    targets: [
+      { id: 'local:primary', kind: 'local_display', label: 'Primary', online: true },
+      { id: 'phone:demo_phone_01', kind: 'android_phone', provider: 'android-adb', label: 'Pixel_9 (demo_phone_01)', serial: 'demo_phone_01', model: 'Pixel_9', online: true },
+    ],
+  }) + '\\n');
+  process.exit(0);
+}
+
+if (argv.includes('daemon') && argv.includes('start')) {
+  const s = readState();
+  s.daemonStartCount += 1;
+  s.daemonOnline = true;
+  writeState(s);
+  process.stdout.write(JSON.stringify({ ok: true, running: true }) + '\\n');
+  process.exit(0);
+}
+
+if (argv.includes('operator') && argv.includes('run')) {
+  const s = readState();
+  if (!s.daemonOnline) {
+    process.stdout.write(JSON.stringify({ ok: false, error: 'service_unavailable', detail: 'daemon offline', admitted: false }) + '\\n');
+    process.exit(4);
+  }
+  const ack = {
+    session_id: '70000000-0000-4000-8000-000000000007',
+    task_id: '80000000-0000-4000-8000-000000000008',
+    submission_id: '90000000-0000-4000-8000-000000000009',
+    disposition: 'started',
+    delivery: 'applied',
+    state: 'running',
+    rev: 0,
+    resources: ['phone:demo_phone_01'],
+    task_view: {
+      task_id: '80000000-0000-4000-8000-000000000008',
+      state: 'running',
+      rev: 0,
+      events: [],
+      next_cursor: 0,
+      last_seq: 0,
+      gap: false,
+      receipt: null,
+    },
+  };
+  process.stdout.write(JSON.stringify(ack) + '\\n');
+  process.exit(0);
+}
+
+process.stdout.write(JSON.stringify({ ok: false, error: 'unsupported_args', argv }) + '\\n');
+process.exit(2);
+`, 'utf8');
+
+  // Mounted real native DeviceRuntimeAdapter with a nonexistent runtime file (exact entry.mjs cold state)
+  const offlineMountedAdapter = createDeviceRuntimeAdapter({
+    transport: createNativeDeviceIpcTransport({
+      runtimeFile: path.join(workDir, 'nonexistent-device-runtime.json'),
+    }),
+    clientName: 'kiki-dive',
+  });
+
+  const service = createDiveService({
+    localDriver: createFakeLocalDriver(),
+    deviceRuntimeAdapter: offlineMountedAdapter,
+    bridgeIpcEndpoint: 'ipc-phone-cold-test',
+    env: { KIKI_CUA_BUS_DIR: path.join(workDir, 'bus'), PATH: binDir },
+    homeDir: path.join(workDir, 'home'),
+    cliRepoRoot: path.join(workDir, 'repo'),
+    dataDir: path.join(workDir, 'data'),
+    operatorMcpMode: 'cli',
+    cliSpawnProcess: (_exe, args, opts) => spawn(process.execPath, [fakeCliScript, ...args], {
+      ...opts,
+      shell: false,
+      env: { ...opts?.env, PHONE_TEST_STATE: statePath },
+    }),
+  });
+
+  try {
+    // 11a. UX-05: Cold dive_targets(list) MUST be L0 (zero CLI spawns when adapter is offline & uncached)
+    const spawnLogPath = path.join(workDir, 'spawn-count.txt');
+    const listResCold = await service.executeTool('dive_targets', { action: 'list' }, { settings: { cliBinaryPath: fakeCliPath } });
+    assert.equal(Boolean(listResCold.isError), false, listResCold.output);
+    const listBodyCold = JSON.parse(listResCold.output);
+    assert.equal(
+      listBodyCold.targets.some((t) => t.id === 'phone:demo_phone_01'),
+      false,
+      'Cold dive_targets(list) must NOT spawn CLI targets list on L0 read',
+    );
+    const stateAfterList = JSON.parse(await readFile(statePath, 'utf8'));
+    assert.equal(stateAfterList.daemonStartCount, 0, 'Cold list must never start daemon');
+
+    // 11b. Cold dive_targets(refresh) actively probes CLI targets list and caches phone:demo_phone_01 WITHOUT fabricating 5 static capabilities
+    const refreshRes = await service.executeTool('dive_targets', { action: 'refresh' }, { settings: { cliBinaryPath: fakeCliPath } });
+    assert.equal(Boolean(refreshRes.isError), false, refreshRes.output);
+    const refreshBody = JSON.parse(refreshRes.output);
+    const refreshPhone = refreshBody.targets.find((t) => t.id === 'phone:demo_phone_01' && t.kind === 'android_phone');
+    assert.ok(
+      refreshPhone,
+      `Cold dive_targets(refresh) must surface phone:demo_phone_01, got: ${JSON.stringify(refreshBody.targets)}`,
+    );
+    assert.equal(refreshPhone.serial, 'demo_phone_01');
+    assert.equal(refreshPhone.online, true);
+    assert.deepEqual(
+      refreshPhone.capabilities,
+      [],
+      'UX-06: CLI Android phone normalization must NOT fabricate hardcoded 5-item capabilities when CLI did not report them',
+    );
+
+    // 11c. Subsequent dive_targets(list) reads the refreshed phone from cache without spawning daemon
+    const listResCached = await service.executeTool('dive_targets', { action: 'list' }, { settings: { cliBinaryPath: fakeCliPath } });
+    assert.equal(Boolean(listResCached.isError), false, listResCached.output);
+    const listBodyCached = JSON.parse(listResCached.output);
+    assert.ok(
+      listBodyCached.targets.some((t) => t.id === 'phone:demo_phone_01'),
+      'Cached phone must appear in subsequent dive_targets(list)',
+    );
+
+    // 11d. Cold dive_run targeting phone:demo_phone_01 auto-launches daemon via `daemon start --json` and retries successfully
+    const runRes = await service.executeTool('dive_run', {
+      contract: makeV2Contract({ target: 'phone:demo_phone_01' }),
+      detach: true,
+    }, { settings: { cliBinaryPath: fakeCliPath } });
+    assert.equal(Boolean(runRes.isError), false, runRes.output);
+    const runBody = JSON.parse(runRes.output);
+    assert.equal(runBody.task_id, '80000000-0000-4000-8000-000000000008');
+    const finalState = JSON.parse(await readFile(statePath, 'utf8'));
+    assert.equal(finalState.daemonStartCount, 1, 'Cold phone dive_run must auto-launch daemon exactly once');
+    void spawnLogPath;
+  } finally {
+    await service.dispose();
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('12. R4 5-way error classification: offline, old v2 IPC (-32602 tool not found), v1-only, current v2, and genuine -32602 bad params', async () => {
+  const workDir = await makeIsolatedTmpDir('r4-five-way');
+  const binDir = path.join(workDir, 'bin');
+  await mkdir(binDir, { recursive: true });
+  const fakeCliPath = path.join(binDir, process.platform === 'win32' ? 'kikidive.exe' : 'kikidive');
+  await writeFile(fakeCliPath, '#!/bin/sh\n', 'utf8');
+
+  const modePath = path.join(workDir, 'mode.txt');
+  await writeFile(modePath, 'old_no_operator', 'utf8');
+
+  const fakeMcpScript = path.join(workDir, 'fake-r4-mcp.mjs');
+  await writeFile(fakeMcpScript, `
+import fs from 'node:fs';
+import readline from 'node:readline';
+
+const mode = fs.readFileSync(process.env.R4_MODE_FILE, 'utf8').trim();
+const argv = process.argv.slice(2);
+
+if (argv.includes('daemon') && argv.includes('status')) {
+  if (mode === 'offline') {
+    process.stdout.write(JSON.stringify({ ok: false, error: 'service_unavailable' }) + '\\n');
+    process.exit(4);
+  }
+  if (mode === 'old_no_operator') {
+    process.stdout.write(JSON.stringify({
+      status: {
+        instance: { pid: 38700, protocol_version: 2 },
+        host_kind: 'desktop_gui',
+        host_exe: 'C:\\\\Users\\\\tester\\\\.kikidive\\\\bin\\\\kiki-dive.exe',
+        build_version: '0.1.0',
+        operator_versions: [],
+      },
+    }) + '\\n');
+    process.exit(0);
+  }
+  if (mode === 'v1_only') {
+    process.stdout.write(JSON.stringify({
+      status: {
+        instance: { pid: 38701, protocol_version: 2 },
+        host_kind: 'cli_daemon',
+        operator_version: 1,
+        operator_versions: [1],
+      },
+    }) + '\\n');
+    process.exit(0);
+  }
+  process.stdout.write(JSON.stringify({
+    status: {
+      instance: { pid: 38702, protocol_version: 2 },
+      host_kind: 'cli_daemon',
+      operator_version: 1,
+      operator_versions: [1, 2],
+    },
+  }) + '\\n');
+  process.exit(0);
+}
+
+if (argv.includes('operator')) {
+  if (mode === 'offline') {
+    process.stdout.write(JSON.stringify({ ok: false, error: 'service_unavailable', detail: 'resident daemon offline', admitted: false }) + '\\n');
+    process.exit(4);
+  }
+}
+
+if (argv.includes('mcp')) {
+  if (mode === 'offline') {
+    process.stderr.write('service_unavailable: resident daemon offline\\n');
+    process.exit(4);
+  }
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+  rl.on('line', (line) => {
+    if (!line.trim()) return;
+    const req = JSON.parse(line);
+    if (req.method === 'initialize') {
+      send({
+        jsonrpc: '2.0',
+        id: req.id,
+        result: {
+          protocolVersion: '2025-06-18',
+          capabilities: { tools: {} },
+          serverInfo: { name: 'deskdive', version: '0.4.1' },
+        },
+      });
+      return;
+    }
+    if (req.method === 'notifications/initialized') return;
+    if (req.method === 'tools/call') {
+      const currentMode = fs.readFileSync(process.env.R4_MODE_FILE, 'utf8').trim();
+      const toolName = req.params?.name;
+      if (currentMode === 'old_no_operator') {
+        send({
+          jsonrpc: '2.0',
+          id: req.id,
+          error: { code: -32602, message: \`tool not found: \${toolName}\` },
+        });
+        return;
+      }
+      if (currentMode === 'v1_only') {
+        send({
+          jsonrpc: '2.0',
+          id: req.id,
+          result: {
+            isError: true,
+            structuredContent: {
+              ok: false,
+              error: 'operator_v2_unsupported',
+              detail: 'connected resident service only advertises Operator v1',
+              admitted: false,
+            },
+            content: [{ type: 'text', text: JSON.stringify({ ok: false, error: 'operator_v2_unsupported', admitted: false }) }],
+          },
+        });
+        return;
+      }
+      if (currentMode === 'bad_params') {
+        send({
+          jsonrpc: '2.0',
+          id: req.id,
+          error: { code: -32602, message: "missing field 'goal' in contract" },
+        });
+        return;
+      }
+      if (currentMode === 'v2_ok') {
+        const discover = {
+          protocol_version: 2,
+          supported_versions: [1, 2],
+          scope: 'summary',
+          engines: [],
+          target_counts: { local: 1 },
+          tool_groups: [],
+          next_examples: [],
+        };
+        send({
+          jsonrpc: '2.0',
+          id: req.id,
+          result: {
+            isError: false,
+            structuredContent: discover,
+            content: [{ type: 'text', text: JSON.stringify(discover) }],
+          },
+        });
+        return;
+      }
+    }
+  });
+}
+`, 'utf8');
+
+  const runCase = async (mode, toolName, args) => {
+    await writeFile(modePath, mode, 'utf8');
+    const svc = createDiveService({
+      localDriver: createFakeLocalDriver(),
+      bridgeIpcEndpoint: `ipc-r4-${mode}`,
+      env: { KIKI_CUA_BUS_DIR: path.join(workDir, 'bus'), PATH: binDir },
+      homeDir: path.join(workDir, 'home'),
+      cliRepoRoot: path.join(workDir, 'repo'),
+      dataDir: path.join(workDir, 'data'),
+      operatorMcpMode: 'mcp',
+      cliSpawnProcess: (_exe, spawnArgs, opts) => spawn(process.execPath, [fakeMcpScript, ...spawnArgs], {
+        ...opts,
+        shell: false,
+        env: { ...opts?.env, R4_MODE_FILE: modePath },
+      }),
+    });
+    try {
+      const res = await svc.executeTool(toolName, args, { settings: { cliBinaryPath: fakeCliPath } });
+      return { isError: Boolean(res.isError), body: JSON.parse(res.output) };
+    } finally {
+      await svc.dispose();
+    }
+  };
+
+  try {
+    // 1. Offline service -> service_unavailable, admitted: false
+    const offline = await runCase('offline', 'dive_control', { op: 'discover' });
+    assert.equal(offline.isError, true);
+    assert.equal(offline.body.error, 'service_unavailable');
+    assert.equal(offline.body.admitted, false);
+
+    // 2. Old v2 IPC host missing Operator (rmcp -32602 "tool not found") -> operator_unavailable + host hint!
+    const oldHost = await runCase('old_no_operator', 'dive_control', { op: 'discover' });
+    assert.equal(oldHost.isError, true);
+    assert.equal(oldHost.body.error, 'operator_unavailable');
+    assert.equal(oldHost.body.admitted, false);
+    assert.match(oldHost.body.detail, /desktop_gui/);
+    assert.match(oldHost.body.detail, /38700/);
+
+    // 3. v1-only Operator host -> operator_v2_unsupported, admitted: false
+    const v1Only = await runCase('v1_only', 'dive_control', { op: 'list' });
+    assert.equal(v1Only.isError, true);
+    assert.equal(v1Only.body.error, 'operator_v2_unsupported');
+    assert.equal(v1Only.body.admitted, false);
+
+    // 4. Current v2 host -> normal success
+    const v2Ok = await runCase('v2_ok', 'dive_control', { op: 'discover' });
+    assert.equal(v2Ok.isError, false);
+    assert.equal(v2Ok.body.protocol_version, 2);
+
+    // 5. Real malformed -32602 parameter error -> stays invalid_request, NEVER operator_unavailable/v2_unsupported
+    const badParams = await runCase('bad_params', 'dive_control', { op: 'discover' });
+    assert.equal(badParams.isError, true);
+    assert.equal(badParams.body.error, 'invalid_request');
+    assert.equal(badParams.body.admitted, false);
+    assert.match(badParams.body.detail, /missing field 'goal'/);
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('13. UX-05+UX-06: passive active/takeover pre-check passes --no-auto-launch without cold-starting daemon, stderr preserves root cause/URL/path verbatim, and CLI target errors surface discoveryWarnings', async () => {
+  const workDir = await makeIsolatedTmpDir('ux05-06-passive');
+  const binDir = path.join(workDir, 'bin');
+  await mkdir(binDir, { recursive: true });
+  const fakeCliPath = path.join(binDir, process.platform === 'win32' ? 'kikidive.exe' : 'kikidive');
+  await writeFile(fakeCliPath, '#!/bin/sh\n', 'utf8');
+
+  const logPath = path.join(workDir, 'cli-log.json');
+  await writeFile(logPath, '[]', 'utf8');
+  const fakeCliScript = path.join(workDir, 'fake-ux05-cli.mjs');
+  await writeFile(fakeCliScript, `
+import fs from 'node:fs';
+const argv = process.argv.slice(2);
+const log = JSON.parse(fs.readFileSync(process.env.UX05_LOG, 'utf8'));
+log.push(argv);
+fs.writeFileSync(process.env.UX05_LOG, JSON.stringify(log), 'utf8');
+
+if (argv.includes('targets') && argv.includes('list')) {
+  process.stderr.write('line1: adb connect failed for https://gw.example.test/api?token=raw-diag-123 at C:\\\\Users\\\\dev\\\\adb.exe\\nline2: detail-a\\nline3: detail-b\\nline4: detail-c\\nline5: detail-d\\n');
+  process.exit(5);
+}
+if (argv.includes('operator') && argv.includes('status') && argv.includes('--active')) {
+  process.stdout.write(JSON.stringify({ ok: false, error: 'service_unavailable', detail: 'daemon offline', admitted: false }) + '\\n');
+  process.exit(4);
+}
+process.stdout.write(JSON.stringify({ ok: true }) + '\\n');
+process.exit(0);
+`, 'utf8');
+
+  const service = createDiveService({
+    localDriver: createFakeLocalDriver(),
+    bridgeIpcEndpoint: 'ipc-ux05-passive',
+    env: { KIKI_CUA_BUS_DIR: path.join(workDir, 'bus'), PATH: binDir },
+    homeDir: path.join(workDir, 'home'),
+    cliRepoRoot: path.join(workDir, 'repo'),
+    dataDir: path.join(workDir, 'data'),
+    operatorMcpMode: 'cli',
+    cliSpawnProcess: (_exe, args, opts) => spawn(process.execPath, [fakeCliScript, ...args], {
+      ...opts,
+      shell: false,
+      env: { ...opts?.env, UX05_LOG: logPath },
+    }),
+  });
+
+  try {
+    // 1. Passive syncActiveOperatorSessions (used by E5 prompt-context & takeover pre-check) must pass --no-auto-launch and never spawn daemon start
+    const syncRes = await service.syncActiveOperatorSessions({ settings: { cliBinaryPath: fakeCliPath } });
+    assert.equal(syncRes.ok, false);
+    assert.equal(syncRes.activeSessions.length, 0);
+
+    // 2. Refresh surfaces discoveryWarnings with verbatim line 1 root cause, URL query, and path (no tail-3 drop or [redacted])
+    const refreshRes = await service.executeTool('dive_targets', { action: 'refresh' }, { settings: { cliBinaryPath: fakeCliPath } });
+    assert.equal(Boolean(refreshRes.isError), false, refreshRes.output);
+    const refreshBody = JSON.parse(refreshRes.output);
+    assert.ok(Array.isArray(refreshBody.discoveryWarnings) && refreshBody.discoveryWarnings.length >= 1, 'UX-06: CLI target discovery failure must emit discoveryWarnings');
+    const warnText = refreshBody.discoveryWarnings.map((w) => (typeof w === 'string' ? w : `${w.source || ''} ${w.code || ''} ${w.message || ''}`)).join(' ');
+    assert.match(warnText, /line1: adb connect failed/, 'UX-06: must keep line 1 root cause (no .slice(-3) truncation)');
+    assert.match(warnText, /https:\/\/gw\.example\.test\/api\?token=raw-diag-123/, 'UX-06: must NOT mechanically redact diagnostic URL/query');
+    assert.match(warnText, /C:\\Users\\dev\\adb\.exe/, 'UX-06: must NOT strip diagnostic file paths');
+
+    const invocations = JSON.parse(await readFile(logPath, 'utf8'));
+    assert.equal(
+      invocations.some((argv) => argv.includes('daemon') && argv.includes('start')),
+      false,
+      'UX-05: passive active/refresh must NEVER spawn daemon start',
+    );
+    const activeCall = invocations.find((argv) => argv.includes('operator') && argv.includes('--active'));
+    assert.ok(activeCall, 'expected operator status --active invocation');
+    assert.ok(activeCall.includes('--no-auto-launch'), `UX-05: passive operator status --active must include --no-auto-launch, got: ${JSON.stringify(activeCall)}`);
+  } finally {
+    await service.dispose();
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('14. UX-02: warm persistent MCP session recovers cleanly once when resident daemon exits mid-session', async () => {
+  const workDir = await makeIsolatedTmpDir('ux02-warm-mcp-exit');
+  const binDir = path.join(workDir, 'bin');
+  await mkdir(binDir, { recursive: true });
+  const fakeCliPath = path.join(binDir, process.platform === 'win32' ? 'kikidive.exe' : 'kikidive');
+  await writeFile(fakeCliPath, '#!/bin/sh\n', 'utf8');
+
+  const statePath = path.join(workDir, 'daemon-state.json');
+  await writeFile(statePath, JSON.stringify({ daemonOnline: true, daemonStartCount: 0, mcpStartCount: 0 }), 'utf8');
+
+  const fakeMcpScript = path.join(workDir, 'fake-ux02-mcp.mjs');
+  await writeFile(fakeMcpScript, `
+import fs from 'node:fs';
+import readline from 'node:readline';
+
+const statePath = process.env.UX02_STATE;
+const readState = () => JSON.parse(fs.readFileSync(statePath, 'utf8'));
+const writeState = (s) => fs.writeFileSync(statePath, JSON.stringify(s), 'utf8');
+const argv = process.argv.slice(2);
+
+if (argv.includes('daemon') && argv.includes('start')) {
+  const s = readState();
+  s.daemonOnline = true;
+  s.daemonStartCount += 1;
+  writeState(s);
+  process.stdout.write(JSON.stringify({ ok: true, running: true }) + '\\n');
+  process.exit(0);
+}
+
+if (argv.includes('mcp')) {
+  const s0 = readState();
+  s0.mcpStartCount += 1;
+  writeState(s0);
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+  rl.on('line', (line) => {
+    if (!line.trim()) return;
+    const req = JSON.parse(line);
+    if (req.method === 'initialize') {
+      send({
+        jsonrpc: '2.0',
+        id: req.id,
+        result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'deskdive', version: '0.4.1' } },
+      });
+      return;
+    }
+    if (req.method === 'notifications/initialized') return;
+    if (req.method === 'tools/call') {
+      const s = readState();
+      if (!s.daemonOnline) {
+        const errPayload = { ok: false, error: 'service_unavailable', detail: 'daemon exited mid-session', admitted: false };
+        send({
+          jsonrpc: '2.0',
+          id: req.id,
+          result: { isError: true, structuredContent: errPayload, content: [{ type: 'text', text: JSON.stringify(errPayload) }] },
+        });
+        return;
+      }
+      const discover = {
+        protocol_version: 2,
+        supported_versions: [1, 2],
+        scope: 'summary',
+        engines: [],
+        target_counts: { local: 1 },
+        tool_groups: [],
+        next_examples: [],
+      };
+      send({
+        jsonrpc: '2.0',
+        id: req.id,
+        result: { isError: false, structuredContent: discover, content: [{ type: 'text', text: JSON.stringify(discover) }] },
+      });
+    }
+  });
+}
+`, 'utf8');
+
+  const svc = createDiveService({
+    localDriver: createFakeLocalDriver(),
+    bridgeIpcEndpoint: 'ipc-ux02-warm',
+    env: { KIKI_CUA_BUS_DIR: path.join(workDir, 'bus'), PATH: binDir },
+    homeDir: path.join(workDir, 'home'),
+    cliRepoRoot: path.join(workDir, 'repo'),
+    dataDir: path.join(workDir, 'data'),
+    operatorMcpMode: 'mcp',
+    cliSpawnProcess: (_exe, args, opts) => spawn(process.execPath, [fakeMcpScript, ...args], {
+      ...opts,
+      shell: false,
+      env: { ...opts?.env, UX02_STATE: statePath },
+    }),
+  });
+
+  try {
+    // 1. Warm up persistent MCP session
+    const first = await svc.executeTool('dive_control', { op: 'discover' }, { settings: { cliBinaryPath: fakeCliPath } });
+    assert.equal(Boolean(first.isError), false, first.output);
+
+    // 2. Resident daemon exits while persistent MCP child is still alive!
+    const stMid = JSON.parse(await readFile(statePath, 'utf8'));
+    stMid.daemonOnline = false;
+    await writeFile(statePath, JSON.stringify(stMid), 'utf8');
+
+    // 3. Next call sees `service_unavailable` (not `operator_unavailable`), auto-launches daemon once, and succeeds!
+    const recovered = await svc.executeTool('dive_control', { op: 'discover' }, { settings: { cliBinaryPath: fakeCliPath } });
+    assert.equal(Boolean(recovered.isError), false, recovered.output);
+    const finalState = JSON.parse(await readFile(statePath, 'utf8'));
+    assert.equal(finalState.daemonStartCount, 1, 'UX-02: warm MCP daemon-exit must trigger exactly 1 daemon start recovery');
+  } finally {
+    await svc.dispose();
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('15. Cold concurrent discover + list enter real MCP mode, fall back to --no-auto-launch CLI, coalesce 1 daemon start, and recover via warm MCP', async () => {
+  const workDir = await makeIsolatedTmpDir('cold-concurrent-mcp-sf');
+  const binDir = path.join(workDir, 'bin');
+  await mkdir(binDir, { recursive: true });
+  const fakeCliPath = path.join(binDir, process.platform === 'win32' ? 'kikidive.exe' : 'kikidive');
+  await writeFile(fakeCliPath, '#!/bin/sh\n', 'utf8');
+
+  const readyMarkerPath = path.join(workDir, 'daemon-online.flag');
+  const fakeCliScript = path.join(workDir, 'fake-cold-mcp-cli.mjs');
+  await writeFile(fakeCliScript, `
+import fs from 'node:fs';
+import readline from 'node:readline';
+
+const readyMarker = process.env.COLD_SF_READY_MARKER;
+const isDaemonOnline = () => fs.existsSync(readyMarker);
+const argv = process.argv.slice(2);
+
+if (argv.includes('daemon') && argv.includes('start')) {
+  // Simulate slow startup so concurrent callers genuinely overlap inside single-flight wait.
+  await new Promise((r) => setTimeout(r, 120));
+  fs.writeFileSync(readyMarker, 'online\\n', 'utf8');
+  process.stdout.write(JSON.stringify({ pid: 42424 }) + '\\n');
+  process.exit(0);
+}
+
+if (argv.includes('mcp')) {
+  if (!isDaemonOnline()) {
+    // Cold resident daemon offline -> MCP exits immediately so dive-cli falls back to CLI with --no-auto-launch.
+    process.stderr.write('service_unavailable: resident daemon offline\\n');
+    process.exit(4);
+  }
+  // Warm MCP stdio JSON-RPC 2.0 server once resident daemon is online.
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+  rl.on('line', (line) => {
+    if (!line.trim()) return;
+    const req = JSON.parse(line);
+    if (req.method === 'initialize') {
+      send({
+        jsonrpc: '2.0',
+        id: req.id,
+        result: {
+          protocolVersion: '2025-06-18',
+          capabilities: { tools: {} },
+          serverInfo: { name: 'deskdive', version: '0.4.1' },
+        },
+      });
+      return;
+    }
+    if (req.method === 'notifications/initialized') return;
+    if (req.method === 'tools/call') {
+      const args = req.params?.arguments || {};
+      const payload = args.op === 'list'
+        ? { sessions: [], has_more: false, total: 0 }
+        : {
+            protocol_version: 2,
+            supported_versions: [1, 2],
+            scope: args.scope || 'summary',
+            engines: [{ engine: 'byok', available: true, reasons: [], models: [] }],
+            targets: [{ id: 'local:primary', kind: 'local-display', online: true }],
+            tools: [],
+            active_sessions: [],
+          };
+      send({
+        jsonrpc: '2.0',
+        id: req.id,
+        result: {
+          isError: false,
+          structuredContent: payload,
+          content: [{ type: 'text', text: JSON.stringify(payload) }],
+        },
+      });
+    }
+  });
+} else if (argv.includes('operator') && argv.includes('control')) {
+  const chunks = [];
+  for await (const chunk of process.stdin) chunks.push(chunk);
+  const ctrl = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  const hasNoAutoLaunch = argv.includes('--no-auto-launch');
+  if (!isDaemonOnline()) {
+    if (!hasNoAutoLaunch) {
+      // Missing --no-auto-launch would trigger concurrent CLI auto-launch collision on Windows.
+      process.stdout.write(JSON.stringify({
+        ok: false,
+        error: 'store_locked',
+        detail: 'concurrent daemon cold-start collision (os error 5)',
+        admitted: false,
+      }) + '\\n');
+      process.exit(1);
+    }
+    process.stdout.write(JSON.stringify({
+      ok: false,
+      error: 'service_unavailable',
+      detail: 'could not reach resident Operator service',
+      admitted: false,
+    }) + '\\n');
+    process.exit(4);
+  }
+  const payload = ctrl.op === 'list'
+    ? { sessions: [], has_more: false, total: 0 }
+    : {
+        protocol_version: 2,
+        supported_versions: [1, 2],
+        scope: ctrl.scope || 'summary',
+        engines: [{ engine: 'byok', available: true, reasons: [], models: [] }],
+        targets: [{ id: 'local:primary', kind: 'local-display', online: true }],
+        tools: [],
+        active_sessions: [],
+      };
+  process.stdout.write(JSON.stringify(payload) + '\\n');
+  process.exit(0);
+} else {
+  process.exit(2);
+}
+`, 'utf8');
+
+  // Observe every real spawned process argv and warm MCP JSON-RPC responses directly from the parent.
+  const spawnEvents = [];
+  let daemonStartSeen = false;
+  let warmMcpInitializeReplies = 0;
+  const warmMcpToolReplies = [];
+
+  const svc = createDiveService({
+    localDriver: createFakeLocalDriver(),
+    bridgeIpcEndpoint: 'ipc-cold-sf-15',
+    env: { KIKI_CUA_BUS_DIR: path.join(workDir, 'bus'), PATH: binDir },
+    homeDir: path.join(workDir, 'home'),
+    cliRepoRoot: path.join(workDir, 'repo'),
+    dataDir: path.join(workDir, 'data'),
+    operatorMcpMode: 'mcp',
+    cliSpawnProcess: (_bin, args, opts) => {
+      const argv = [...args];
+      const isDaemonStart = argv.includes('daemon') && argv.includes('start');
+      const isMcp = argv.includes('mcp');
+      const isControl = argv.includes('operator') && argv.includes('control');
+      const afterStart = daemonStartSeen;
+      if (isDaemonStart) daemonStartSeen = true;
+      spawnEvents.push({ argv, isDaemonStart, isMcp, isControl, afterStart });
+
+      const child = spawn(process.execPath, [fakeCliScript, ...args], {
+        ...opts,
+        shell: false,
+        env: { ...opts?.env, COLD_SF_READY_MARKER: readyMarkerPath },
+      });
+
+      if (isMcp && afterStart && child.stdout) {
+        let buf = '';
+        child.stdout.on('data', (chunk) => {
+          buf += chunk.toString('utf8');
+          let nl;
+          while ((nl = buf.indexOf('\n')) !== -1) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            if (!line) continue;
+            try {
+              const msg = JSON.parse(line);
+              if (msg?.result?.protocolVersion) {
+                warmMcpInitializeReplies += 1;
+              } else if (msg?.result && msg.result.isError === false && msg.result.structuredContent) {
+                warmMcpToolReplies.push(msg.result.structuredContent);
+              }
+            } catch {}
+          }
+        });
+      }
+      return child;
+    },
+  });
+
+  try {
+    const [discoverRes, listRes] = await Promise.all([
+      svc.executeTool('dive_control', { op: 'discover', scope: 'summary' }, { settings: { cliBinaryPath: fakeCliPath } }),
+      svc.executeTool('dive_control', { op: 'list' }, { settings: { cliBinaryPath: fakeCliPath } }),
+    ]);
+    assert.equal(Boolean(discoverRes.isError), false, discoverRes.output);
+    assert.equal(Boolean(listRes.isError), false, listRes.output);
+    assert.equal(JSON.parse(discoverRes.output).protocol_version, 2);
+    assert.deepEqual(JSON.parse(listRes.output).sessions, []);
+
+    const mcpSpawns = spawnEvents.filter((e) => e.isMcp);
+    const preStartControlSpawns = spawnEvents.filter((e) => e.isControl && !e.afterStart);
+    const postStartControlSpawns = spawnEvents.filter((e) => e.isControl && e.afterStart);
+    const daemonStartSpawns = spawnEvents.filter((e) => e.isDaemonStart);
+
+    assert.equal(
+      mcpSpawns.length,
+      2,
+      `Expected exactly 1 cold failed MCP boot + 1 warm recovered MCP session, observed: ${JSON.stringify(spawnEvents)}`,
+    );
+    assert.equal(
+      preStartControlSpawns.length,
+      2,
+      `Expected 2 cold CLI fallback spawns (discover + list) before daemon start, observed: ${JSON.stringify(spawnEvents)}`,
+    );
+    assert.ok(
+      preStartControlSpawns.every((e) => e.argv.includes('--no-auto-launch')),
+      `Every CLI fallback operator control spawn must pass --no-auto-launch, got: ${JSON.stringify(preStartControlSpawns)}`,
+    );
+    assert.equal(
+      daemonStartSpawns.length,
+      1,
+      `Concurrent cold discover+list must coalesce into exactly 1 daemon start, observed: ${JSON.stringify(daemonStartSpawns)}`,
+    );
+    assert.equal(
+      postStartControlSpawns.length,
+      0,
+      `Recovered discover+list must be served by warm MCP with zero post-start CLI fallback spawns, got: ${JSON.stringify(postStartControlSpawns)}`,
+    );
+    assert.equal(
+      warmMcpInitializeReplies,
+      1,
+      `Warm MCP child must complete JSON-RPC initialize handshake once, got ${warmMcpInitializeReplies}`,
+    );
+    assert.equal(
+      warmMcpToolReplies.length,
+      2,
+      `Warm MCP child must answer both recovered tools/call requests, got: ${JSON.stringify(warmMcpToolReplies)}`,
+    );
+    assert.ok(
+      warmMcpToolReplies.some((r) => r.protocol_version === 2) && warmMcpToolReplies.some((r) => Array.isArray(r.sessions)),
+      `Warm MCP replies must cover both discover and list payloads, got: ${JSON.stringify(warmMcpToolReplies)}`,
+    );
+  } finally {
+    await svc.dispose();
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('16. Cold dive_targets(refresh) discovers online phone:<serial> on bridge ECONNREFUSED, preserves selected secondary monitor until recovery, and still falls back when monitor is genuinely removed', async () => {
+  const workDir = await makeIsolatedTmpDir('cold-refresh-phone-ms01');
+  const binDir = path.join(workDir, 'bin');
+  const dataDir = path.join(workDir, 'data');
+  await mkdir(binDir, { recursive: true });
+  const fakeCliPath = path.join(binDir, process.platform === 'win32' ? 'kikidive.exe' : 'kikidive');
+  await writeFile(fakeCliPath, '#!/bin/sh\n', 'utf8');
+
+  const fakeTargetsCli = path.join(workDir, 'fake-phone-targets.mjs');
+  await writeFile(fakeTargetsCli, `
+const argv = process.argv.slice(2);
+if (argv.includes('targets') && argv.includes('list')) {
+  process.stdout.write(JSON.stringify({
+    ok: true,
+    selected_target: 'local:primary',
+    targets: [
+      {
+        id: 'phone:SER-COLD-1',
+        kind: 'android_phone',
+        provider: 'android-adb',
+        label: 'Pixel Cold (SER-COLD-1)',
+        serial: 'SER-COLD-1',
+        online: true,
+        capabilities: ['observe', 'act'],
+      },
+    ],
+  }) + '\\n');
+  process.exit(0);
+}
+process.exit(1);
+`, 'utf8');
+
+  const twoMonitors = [
+    {
+      id: 'local:monitor-0',
+      monitorId: 'DISPLAY1',
+      label: 'DISPLAY1',
+      primary: true,
+      bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+      scaleFactor: 1,
+    },
+    {
+      id: 'local:monitor-1',
+      monitorId: 'DISPLAY2',
+      label: 'DISPLAY2',
+      primary: false,
+      bounds: { x: 1920, y: -355, width: 2560, height: 1440 },
+      scaleFactor: 1,
+    },
+  ];
+  const capturedCalls = [];
+  let bridgeMode = 'two_monitors';
+
+  const makeDriver = () => ({
+    ...createFakeLocalDriver(),
+    listMonitors: async () => {
+      if (bridgeMode === 'econnrefused') {
+        const err = new Error('connect ECONNREFUSED 127.0.0.1:41999 (desktop bridge not connected)');
+        err.code = 'ECONNREFUSED';
+        throw err;
+      }
+      const monitors = bridgeMode === 'single_monitor' ? [twoMonitors[0]] : twoMonitors;
+      return {
+        monitors,
+        virtualScreen: { x: 0, y: -355, width: 4480, height: 1440 },
+        cursor: { x: 200, y: 200 },
+      };
+    },
+    capture: async (params) => {
+      capturedCalls.push(params);
+      return createFakeLocalDriver().capture(params);
+    },
+  });
+
+  const sharedOpts = {
+    bridgeIpcEndpoint: 'ipc-cold-phone-refresh-16',
+    env: { KIKI_CUA_BUS_DIR: path.join(workDir, 'bus'), PATH: binDir },
+    homeDir: path.join(workDir, 'home'),
+    cliRepoRoot: path.join(workDir, 'repo'),
+    dataDir,
+    cliSpawnProcess: (_bin, args, opts) => spawn(process.execPath, [fakeTargetsCli, ...args], {
+      ...opts,
+      shell: false,
+    }),
+  };
+
+  // 1. Select secondary display DISPLAY2 (local:monitor-1) and persist to disk.
+  const svc1 = createDiveService({ ...sharedOpts, localDriver: makeDriver() });
+  try {
+    const selRes = await svc1.executeTool(
+      'dive_targets',
+      { action: 'select', targetId: 'local:monitor-1' },
+      { settings: { cliBinaryPath: fakeCliPath } },
+    );
+    assert.equal(Boolean(selRes.isError), false, selRes.output);
+    assert.equal(JSON.parse(selRes.output).selectedTargetId, 'local:monitor-1');
+  } finally {
+    await svc1.dispose();
+  }
+
+  // 2. Recreate service with bridge down (ECONNREFUSED): refresh must keep phone discovery AND retain local:monitor-1.
+  bridgeMode = 'econnrefused';
+  const svc2 = createDiveService({ ...sharedOpts, localDriver: makeDriver() });
+  try {
+    const refreshRes = await svc2.executeTool(
+      'dive_targets',
+      { action: 'refresh' },
+      { settings: { cliBinaryPath: fakeCliPath } },
+    );
+    assert.equal(Boolean(refreshRes.isError), false, refreshRes.output);
+    const body = JSON.parse(refreshRes.output);
+    assert.equal(body.ok, true);
+    assert.equal(
+      body.selectedTargetId,
+      'local:monitor-1',
+      'MS-01: local bridge enumeration failure must preserve persisted secondary display selection',
+    );
+    const phone = (body.targets || []).find((t) => t.id === 'phone:SER-COLD-1');
+    assert.ok(phone && phone.online === true, `Expected online phone:SER-COLD-1, got: ${JSON.stringify(body.targets)}`);
+    assert.ok(
+      Array.isArray(body.discoveryWarnings) && body.discoveryWarnings.some((w) => w.stage === 'local_desktop_targets' && /ECONNREFUSED/.test(`${w.code} ${w.message}`)),
+      `Expected local_desktop_targets ECONNREFUSED warning, got: ${JSON.stringify(body.discoveryWarnings)}`,
+    );
+
+    // 3. Bridge recovers: implicit dive_observe (no explicit targetId) must still capture DISPLAY2 (1920, -355), not DISPLAY1.
+    bridgeMode = 'two_monitors';
+    capturedCalls.length = 0;
+    const obsRes = await svc2.executeTool(
+      'dive_observe',
+      {},
+      { settings: { cliBinaryPath: fakeCliPath } },
+    );
+    assert.equal(Boolean(obsRes.isError), false, obsRes.output);
+    assert.equal(capturedCalls.length, 1);
+    assert.equal(capturedCalls[0].monitorId, 'local:monitor-1');
+    assert.equal(capturedCalls[0].originX, 1920);
+    assert.equal(capturedCalls[0].originY, -355);
+
+    // 4. Bridge is healthy and DISPLAY2 is genuinely unplugged: refresh must fall back to local:primary as before.
+    bridgeMode = 'single_monitor';
+    const unplugRes = await svc2.executeTool(
+      'dive_targets',
+      { action: 'refresh' },
+      { settings: { cliBinaryPath: fakeCliPath } },
+    );
+    assert.equal(Boolean(unplugRes.isError), false, unplugRes.output);
+    assert.equal(
+      JSON.parse(unplugRes.output).selectedTargetId,
+      'local:primary',
+      'Healthy enumeration confirming monitor removal must fall back to local:primary',
+    );
+  } finally {
+    await svc2.dispose();
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('17. MS-05: aborting dive_targets(refresh) during phone CLI probe after bridge ECONNREFUSED throws AbortError and preserves prior cached inventory', async () => {
+  const workDir = await makeIsolatedTmpDir('cold-refresh-abort-ms05');
+  const binDir = path.join(workDir, 'bin');
+  await mkdir(binDir, { recursive: true });
+  const fakeCliPath = path.join(binDir, process.platform === 'win32' ? 'kikidive.exe' : 'kikidive');
+  await writeFile(fakeCliPath, '#!/bin/sh\n', 'utf8');
+
+  const slowModeFlag = path.join(workDir, 'hang-targets.flag');
+  const startedFlag = path.join(workDir, 'targets-started.flag');
+  const fakeTargetsCli = path.join(workDir, 'fake-abortable-targets.mjs');
+  await writeFile(fakeTargetsCli, `
+import fs from 'node:fs';
+const argv = process.argv.slice(2);
+if (argv.includes('targets') && argv.includes('list')) {
+  if (fs.existsSync(process.env.MS05_HANG_FLAG)) {
+    fs.appendFileSync(process.env.MS05_STARTED_FLAG, String(process.pid) + '\\n', 'utf8');
+    setInterval(() => {}, 10_000);
+  } else {
+    process.stdout.write(JSON.stringify({
+      ok: true,
+      selected_target: 'local:primary',
+      targets: [
+        {
+          id: 'phone:SER-PREV-1',
+          kind: 'android_phone',
+          provider: 'android-adb',
+          label: 'Pixel Prev (SER-PREV-1)',
+          serial: 'SER-PREV-1',
+          online: true,
+          capabilities: ['observe', 'act'],
+        },
+      ],
+    }) + '\\n');
+    process.exit(0);
+  }
+} else {
+  process.exit(1);
+}
+`, 'utf8');
+
+  let failBridge = false;
+  const localDriver = {
+    ...createFakeLocalDriver(),
+    listMonitors: async () => {
+      if (failBridge) {
+        const err = new Error('connect ECONNREFUSED 127.0.0.1:41999');
+        err.code = 'ECONNREFUSED';
+        throw err;
+      }
+      return createFakeLocalDriver().listMonitors();
+    },
+  };
+
+  const svc = createDiveService({
+    localDriver,
+    bridgeIpcEndpoint: 'ipc-ms05-abort-17',
+    env: { KIKI_CUA_BUS_DIR: path.join(workDir, 'bus'), PATH: binDir },
+    homeDir: path.join(workDir, 'home'),
+    cliRepoRoot: path.join(workDir, 'repo'),
+    dataDir: path.join(workDir, 'data'),
+    cliSpawnProcess: (_bin, args, opts) => spawn(process.execPath, [fakeTargetsCli, ...args], {
+      ...opts,
+      shell: false,
+      env: { ...opts?.env, MS05_HANG_FLAG: slowModeFlag, MS05_STARTED_FLAG: startedFlag },
+    }),
+  });
+
+  try {
+    // 1. Seed prior healthy inventory with phone:SER-PREV-1.
+    const initialRes = await svc.executeTool(
+      'dive_targets',
+      { action: 'refresh' },
+      { settings: { cliBinaryPath: fakeCliPath } },
+    );
+    assert.equal(Boolean(initialRes.isError), false, initialRes.output);
+    const initialBody = JSON.parse(initialRes.output);
+    assert.ok(initialBody.targets.some((t) => t.id === 'phone:SER-PREV-1'));
+
+    // 2. Now bridge refuses connection and targets list hangs; abort caller while phone CLI probe is running.
+    failBridge = true;
+    await writeFile(slowModeFlag, '1\n', 'utf8');
+    const ac = new AbortController();
+    const refreshPromise = svc.executeTool(
+      'dive_targets',
+      { action: 'refresh' },
+      { signal: ac.signal, settings: { cliBinaryPath: fakeCliPath } },
+    );
+    // Wait until the real child process for `targets list` has started, then abort.
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      try {
+        await readFile(startedFlag, 'utf8');
+        break;
+      } catch {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+    }
+    ac.abort();
+
+    await assert.rejects(
+      refreshPromise,
+      (err) => err?.name === 'AbortError' || err?.code === 'ABORT_ERR',
+      'MS-05: aborted phone discovery during refresh must reject with AbortError, not return ok:true empty snapshot',
+    );
+
+    // 3. Prior cached inventory (including phone:SER-PREV-1 and freshness) must remain intact.
+    const listRes = await svc.executeTool(
+      'dive_targets',
+      { action: 'list' },
+      { settings: { cliBinaryPath: fakeCliPath } },
+    );
+    assert.equal(Boolean(listRes.isError), false, listRes.output);
+    const listBody = JSON.parse(listRes.output);
+    assert.equal(listBody.freshness, 'fresh');
+    assert.ok(
+      listBody.targets.some((t) => t.id === 'phone:SER-PREV-1'),
+      `MS-05: prior cached phone inventory must not be overwritten by aborted refresh, got: ${JSON.stringify(listBody)}`,
+    );
+
+    // 4. Overlapping 2-way concurrent refreshes sharing one AbortController must both reject with
+    //    AbortError AND leave prior cache freshness strictly 'fresh' (never clobbered to stale/0).
+    await rm(startedFlag, { force: true });
+    const ac2 = new AbortController();
+    const overlapA = svc.executeTool(
+      'dive_targets',
+      { action: 'refresh' },
+      { signal: ac2.signal, settings: { cliBinaryPath: fakeCliPath } },
+    );
+    const overlapB = svc.executeTool(
+      'dive_targets',
+      { action: 'refresh' },
+      { signal: ac2.signal, settings: { cliBinaryPath: fakeCliPath } },
+    );
+    const deadline2 = Date.now() + 5_000;
+    while (Date.now() < deadline2) {
+      try {
+        const lines = (await readFile(startedFlag, 'utf8')).trim().split(/\r?\n/).filter(Boolean);
+        if (lines.length >= 2) break;
+      } catch {}
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    ac2.abort();
+
+    await assert.rejects(
+      overlapA,
+      (err) => err?.name === 'AbortError' || err?.code === 'ABORT_ERR',
+      'MS-05 overlap A must reject with AbortError',
+    );
+    await assert.rejects(
+      overlapB,
+      (err) => err?.name === 'AbortError' || err?.code === 'ABORT_ERR',
+      'MS-05 overlap B must reject with AbortError',
+    );
+
+    const listAfterOverlap = await svc.executeTool(
+      'dive_targets',
+      { action: 'list' },
+      { settings: { cliBinaryPath: fakeCliPath } },
+    );
+    assert.equal(Boolean(listAfterOverlap.isError), false, listAfterOverlap.output);
+    const overlapBody = JSON.parse(listAfterOverlap.output);
+    assert.equal(
+      overlapBody.freshness,
+      'fresh',
+      `MS-05: overlapping aborted refreshes must preserve cache freshness='fresh', got: ${JSON.stringify(overlapBody)}`,
+    );
+    assert.ok(
+      overlapBody.targets.some((t) => t.id === 'phone:SER-PREV-1'),
+      `MS-05: overlapping aborted refreshes must preserve cached phone inventory, got: ${JSON.stringify(overlapBody)}`,
+    );
+  } finally {
+    await svc.dispose();
     await rm(workDir, { recursive: true, force: true });
   }
 });

@@ -330,7 +330,7 @@ test('manifest, sync-manifest --check, 6-tool compact surface, settings defaults
 
   const manifest = JSON.parse(await readFile(path.join(pluginRoot, 'kimi.plugin.json'), 'utf8'));
   assert.equal(manifest.name, 'kiki-dive');
-  assert.equal(manifest.version, '0.1.0');
+  assert.equal(manifest.version, '0.2.0');
   assert.equal(manifest.license, 'MIT');
   assert.equal(manifest.icon, './icon.svg');
   assert.deepEqual(manifest.skills, ['./skills']);

@@ -674,6 +674,31 @@ struct Hub {
     cancel_hook: CancelHook,
 }
 
+fn status_supports_operator(status: &crate::daemon::DaemonStatus) -> bool {
+    status.operator_version == Some(OPERATOR_PROTOCOL_VERSION) || !status.operator_versions.is_empty()
+}
+
+fn format_host_identity_hint(status: &crate::daemon::DaemonStatus) -> String {
+    let mut parts = Vec::new();
+    if let Some(kind) = status.host_kind.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(format!("host_kind={kind}"));
+    }
+    if let Some(inst) = status.instance.as_ref() {
+        parts.push(format!("pid={}", inst.pid));
+    }
+    if let Some(ver) = status.build_version.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(format!("version={ver}"));
+    }
+    if let Some(exe) = status.host_exe.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(format!("exe={exe}"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join(", "))
+    }
+}
+
 impl Hub {
     fn new(
         host: Arc<dyn Host>,
@@ -692,16 +717,45 @@ impl Hub {
     }
 
     async fn refresh_operator_capability(&self) -> bool {
+        self.refresh_operator_capability_with_detail().await.0
+    }
+
+    async fn refresh_operator_capability_with_detail(&self) -> (bool, Option<String>) {
         let Some(ipc) = &self.operator_ipc else {
             self.operator_enabled.store(false, Ordering::Release);
-            return false;
+            return (false, None);
         };
-        let advertised = matches!(
-            ipc.status().await,
-            Ok(IpcResponse::Status(status)) if status.operator_version == Some(OPERATOR_PROTOCOL_VERSION)
-        );
-        self.operator_enabled.store(advertised, Ordering::Release);
-        advertised
+        match ipc.status().await {
+            Ok(IpcResponse::Status(status)) => {
+                let advertised = status_supports_operator(&status);
+                self.operator_enabled.store(advertised, Ordering::Release);
+                if advertised {
+                    (true, None)
+                } else {
+                    let hint = format_host_identity_hint(&status);
+                    (
+                        false,
+                        Some(format!(
+                            "operator_unavailable: connected resident service{hint} does not advertise Operator protocol; upgrade and restart the running host"
+                        )),
+                    )
+                }
+            }
+            Ok(_) => {
+                self.operator_enabled.store(false, Ordering::Release);
+                (
+                    false,
+                    Some("service_unavailable: unexpected resident daemon status response".to_owned()),
+                )
+            }
+            Err(err) => {
+                self.operator_enabled.store(false, Ordering::Release);
+                (
+                    false,
+                    Some(format!("service_unavailable: resident daemon unreachable ({err})")),
+                )
+            }
+        }
     }
 
     fn handle_cancelled(&self, request_id: Option<RequestId>, command_id: Option<Value>) {
@@ -1199,7 +1253,10 @@ impl ServerHandler for DeskdiveMcp {
             if matches!(name.as_str(), "operator_run" | "operator_control")
                 && !self.hub.operator_enabled.load(Ordering::Acquire)
             {
-                self.hub.refresh_operator_capability().await;
+                let (enabled, detail) = self.hub.refresh_operator_capability_with_detail().await;
+                if !enabled && let Some(msg) = detail {
+                    return Err(error_data_from_json(crate::mcp::response::error(-32602, msg)));
+                }
             }
             let router = self.mcp_tool_router();
             let call = ToolCallContext::new(self, request, context);
@@ -1250,7 +1307,10 @@ impl ServerHandler for DeskdiveMcp {
             if matches!(name.as_str(), "operator_run" | "operator_control")
                 && !self.hub.operator_enabled.load(Ordering::Acquire)
             {
-                self.hub.refresh_operator_capability().await;
+                let (enabled, detail) = self.hub.refresh_operator_capability_with_detail().await;
+                if !enabled && let Some(msg) = detail {
+                    return Err(error_data_from_json(crate::mcp::response::error(-32602, msg)));
+                }
             }
             let router = self.mcp_tool_router();
             let call = ToolCallContext::new(self, request, context);
@@ -1434,7 +1494,7 @@ where
     let operator_enabled = if let Some(ref ipc) = operator_ipc {
         matches!(
             ipc.status().await,
-            Ok(IpcResponse::Status(status)) if status.operator_version == Some(OPERATOR_PROTOCOL_VERSION)
+            Ok(IpcResponse::Status(status)) if status_supports_operator(&status)
         )
     } else {
         false
@@ -2125,5 +2185,364 @@ mod tests {
         );
 
         shutdown(lines, writer, task).await;
+    }
+
+    #[tokio::test]
+    async fn r4_mcp_operator_error_classification_separates_old_host_v1_only_and_malformed_params() {
+        use crate::daemon::{DaemonStatus, IpcRequest, InstanceMetadata, OperatorSessionListPage};
+
+        struct MockOperatorIpc {
+            status: DaemonStatus,
+            reply_error_code: Option<&'static str>,
+        }
+
+        impl DaemonIpc for MockOperatorIpc {
+            fn request(&self, request: IpcRequest) -> BoxFuture<'_, std::io::Result<IpcResponse>> {
+                let status = self.status.clone();
+                let reply_error_code = self.reply_error_code;
+                Box::pin(async move {
+                    match request {
+                        IpcRequest::Status | IpcRequest::StatusCurrent => {
+                            Ok(IpcResponse::Status(status))
+                        }
+                        _ => {
+                            if let Some(code) = reply_error_code {
+                                Ok(IpcResponse::Error {
+                                    code: code.to_owned(),
+                                    message: "IPC protocol v2 required or incompatible request frame".to_owned(),
+                                })
+                            } else {
+                                Ok(IpcResponse::OperatorControlV2(
+                                    crate::daemon::OperatorControlV2Response::List(
+                                        OperatorSessionListPage {
+                                            sessions: Vec::new(),
+                                            next_cursor: None,
+                                            has_more: false,
+                                            total: 0,
+                                        },
+                                    ),
+                                ))
+                            }
+                        }
+                    }
+                })
+            }
+        }
+
+        let base_session = TestHost::new(SessionState::Ready)
+            .status()
+            .await
+            .expect("base session status");
+        let make_status = |op_ver: Option<u32>, op_vers: Vec<u32>| DaemonStatus {
+            session: base_session.clone(),
+            grant_owner: None,
+            settings: Default::default(),
+            active_route: None,
+            active_jobs: 0,
+            permission_pending: false,
+            instance: Some(InstanceMetadata {
+                pid: 38700,
+                nonce: uuid::Uuid::from_u128(2),
+                protocol_version: 2,
+            }),
+            recording: Default::default(),
+            watch: Default::default(),
+            voice_device: Default::default(),
+            config_issues: Vec::new(),
+            config_error: None,
+            operator_version: op_ver,
+            operator_versions: op_vers,
+            operator_capabilities: Vec::new(),
+            config_path: None,
+            device_ipc_endpoint: None,
+            device_protocol_version: None,
+            device_capabilities: Vec::new(),
+            runtime_instance_id: None,
+            host_kind: Some("desktop_gui".into()),
+            host_exe: Some(r"C:\Users\tester\.kikidive\bin\kiki-dive.exe".into()),
+            build_version: Some("0.1.0".into()),
+        };
+
+        let run_mcp_call = |ipc: Arc<dyn DaemonIpc>, call_args: Value| async move {
+            let (client_end, server_end) = tokio::io::duplex(256 * 1024);
+            let (client_read, mut client_write) = tokio::io::split(client_end);
+            let (server_read, server_write) = tokio::io::split(server_end);
+            let host = Arc::new(TestHost::new(SessionState::Ready));
+            let task = tokio::spawn(serve_bridged(
+                host,
+                Some(ipc),
+                CancelHook::noop(),
+                server_read,
+                server_write,
+            ));
+            let mut lines = BufReader::new(client_read).lines();
+            let parsed = request(
+                &mut client_write,
+                &mut lines,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "operator_control",
+                        "arguments": call_args
+                    }
+                }),
+            )
+            .await;
+            shutdown(lines, client_write, task).await;
+            parsed
+        };
+
+        // 1. Old v2 IPC host with NO Operator -> explicit `operator_unavailable` with host metadata, NOT bare `tool not found`
+        let old_resp = run_mcp_call(
+            Arc::new(MockOperatorIpc {
+                status: make_status(None, vec![]),
+                reply_error_code: Some("protocol_mismatch"),
+            }),
+            json!({"op": "discover", "scope": "summary"}),
+        )
+        .await;
+        assert_eq!(old_resp["error"]["code"], -32602);
+        let old_msg = old_resp["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            old_msg.starts_with("operator_unavailable:"),
+            "expected operator_unavailable prefix, got: {old_msg}"
+        );
+        assert!(old_msg.contains("host_kind=desktop_gui") && old_msg.contains("pid=38700"));
+
+        // 2. v1-only Operator host receiving v2 `list` -> `operator_v2_unsupported` + `admitted: false`
+        let v1_resp = run_mcp_call(
+            Arc::new(MockOperatorIpc {
+                status: make_status(Some(1), vec![1]),
+                reply_error_code: Some("protocol_mismatch"),
+            }),
+            json!({"op": "list"}),
+        )
+        .await;
+        assert_eq!(v1_resp["result"]["isError"], true);
+        let sc = &v1_resp["result"]["structuredContent"];
+        assert_eq!(sc["error"], "operator_v2_unsupported");
+        assert_eq!(sc["admitted"], false);
+
+        // 3. Current v2 host receiving genuinely malformed params -> -32602 parameter error (NOT operator_unavailable)
+        let bad_resp = run_mcp_call(
+            Arc::new(MockOperatorIpc {
+                status: make_status(Some(1), vec![1, 2]),
+                reply_error_code: None,
+            }),
+            json!({"op": "list", "limit": "not_a_number"}),
+        )
+        .await;
+        assert_eq!(bad_resp["error"]["code"], -32602);
+        let bad_msg = bad_resp["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            !bad_msg.contains("operator_unavailable") && !bad_msg.contains("operator_v2_unsupported"),
+            "malformed parameters must stay invalid params, got: {bad_msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn hot_mcp_daemon_exit_returns_service_unavailable_and_write_disconnect_returns_admission_unknown() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use crate::daemon::{DaemonIpc, DaemonStatus, IpcRequest, IpcResponse};
+
+        struct ExitingDaemonIpc {
+            online: AtomicBool,
+            broken_pipe_on_write: AtomicBool,
+            status: DaemonStatus,
+        }
+
+        impl DaemonIpc for ExitingDaemonIpc {
+            fn request(
+                &self,
+                req: IpcRequest,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<IpcResponse>> + Send + '_>>
+            {
+                Box::pin(async move {
+                    if !self.online.load(Ordering::SeqCst) {
+                        if self.broken_pipe_on_write.load(Ordering::SeqCst)
+                            && matches!(
+                                req,
+                                IpcRequest::OperatorStart { .. } | IpcRequest::OperatorRunV2 { .. }
+                            )
+                        {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::BrokenPipe,
+                                "pipe closed after write",
+                            ));
+                        }
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "resident daemon pipe gone after exit",
+                        ));
+                    }
+                    match req {
+                        IpcRequest::Status | IpcRequest::StatusCurrent => {
+                            Ok(IpcResponse::Status(self.status.clone()))
+                        }
+                        _ => Ok(IpcResponse::Error {
+                            code: "ok".into(),
+                            message: "unexpected".into(),
+                        }),
+                    }
+                })
+            }
+        }
+
+        let online_status = DaemonStatus {
+            session: ControlStatus {
+                state: SessionState::Ready,
+                session_id: "test-session".into(),
+                generation_id: 1,
+                scene_revision: 0,
+                observation_id: None,
+                next_seq: 1,
+                review_id: None,
+                execution_epoch: ExecutionEpoch(1),
+                grant_owner: None,
+            },
+            grant_owner: None,
+            settings: Default::default(),
+            active_route: None,
+            active_jobs: 0,
+            permission_pending: false,
+            instance: Some(crate::daemon::InstanceMetadata {
+                pid: 41001,
+                nonce: uuid::Uuid::from_u128(9),
+                protocol_version: 2,
+            }),
+            recording: Default::default(),
+            watch: Default::default(),
+            voice_device: Default::default(),
+            config_issues: Vec::new(),
+            config_error: None,
+            operator_version: Some(1),
+            operator_versions: vec![1, 2],
+            operator_capabilities: Vec::new(),
+            config_path: None,
+            device_ipc_endpoint: None,
+            device_protocol_version: None,
+            device_capabilities: Vec::new(),
+            runtime_instance_id: None,
+            host_kind: Some("cli_daemon".into()),
+            host_exe: Some("kikidive.exe".into()),
+            build_version: Some("0.1.0".into()),
+        };
+
+        let ipc = Arc::new(ExitingDaemonIpc {
+            online: AtomicBool::new(true),
+            broken_pipe_on_write: AtomicBool::new(false),
+            status: online_status,
+        });
+
+        let (client_end, server_end) = tokio::io::duplex(256 * 1024);
+        let (client_read, mut client_write) = tokio::io::split(client_end);
+        let (server_read, server_write) = tokio::io::split(server_end);
+        let host = Arc::new(TestHost::new(SessionState::Ready));
+        let task = tokio::spawn(serve_bridged(
+            host,
+            Some(ipc.clone()),
+            CancelHook::noop(),
+            server_read,
+            server_write,
+        ));
+        let mut lines = BufReader::new(client_read).lines();
+
+        // Warm up MCP bridge while daemon is online (this registers operator_run / operator_control).
+        let init = request(
+            &mut client_write,
+            &mut lines,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": { "name": "ux02-test", "version": "1.0" }
+                }
+            }),
+        )
+        .await;
+        assert!(init["result"].is_object());
+        write_frame(
+            &mut client_write,
+            &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        )
+        .await;
+
+        let valid_contract = json!({
+            "schema_version": 1,
+            "goal": "check screen",
+            "mode": "read_only",
+            "acceptance_criteria": [{ "id": "c1", "description": "screen checked" }]
+        });
+
+        // Now resident daemon exits!
+        ipc.online.store(false, Ordering::SeqCst);
+
+        // 1. Hot operator_control(discover) after daemon exit -> `service_unavailable` + `admitted: false` (NOT `operator_unavailable`)
+        let ctrl_resp = request(
+            &mut client_write,
+            &mut lines,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "operator_control",
+                    "arguments": { "op": "discover", "scope": "summary" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(ctrl_resp["result"]["isError"], true, "got: {ctrl_resp}");
+        let ctrl_sc = &ctrl_resp["result"]["structuredContent"];
+        assert_eq!(ctrl_sc["error"], "service_unavailable", "got: {ctrl_resp}");
+        assert_eq!(ctrl_sc["admitted"], false);
+
+        // 2. Hot operator_run(v2) when pipe is NotFound (before send) -> `service_unavailable` + `admitted: false`
+        let run_not_found = request(
+            &mut client_write,
+            &mut lines,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "operator_run",
+                    "arguments": { "contract": valid_contract }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(run_not_found["result"]["isError"], true, "got: {run_not_found}");
+        let run_nf_sc = &run_not_found["result"]["structuredContent"];
+        assert_eq!(run_nf_sc["error"], "service_unavailable", "got: {run_not_found}");
+        assert_eq!(run_nf_sc["admitted"], false);
+
+        // 3. Hot operator_run when BrokenPipe occurs mid-write -> `admission_unknown` (never claims admitted: false)
+        ipc.broken_pipe_on_write.store(true, Ordering::SeqCst);
+        let run_broken = request(
+            &mut client_write,
+            &mut lines,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "operator_run",
+                    "arguments": { "contract": valid_contract }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(run_broken["result"]["isError"], true, "got: {run_broken}");
+        let run_bp_sc = &run_broken["result"]["structuredContent"];
+        assert_eq!(run_bp_sc["error"], "admission_unknown", "got: {run_broken}");
+        assert!(run_bp_sc.get("admitted").is_none(), "admission_unknown must NOT claim admitted: false");
+
+        shutdown(lines, client_write, task).await;
     }
 }

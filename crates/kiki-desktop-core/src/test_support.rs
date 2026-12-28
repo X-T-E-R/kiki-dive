@@ -348,7 +348,12 @@ impl TestDaemon {
         let config_dir = dir.path().join("config");
         let cfg = AppConfig::default();
         save_config_to_dir(&config_dir, &cfg).expect("seed daemon config");
-        let server = simulated_service(config_dir.join("deskdive.toml"), cfg, with_delivery).await;
+        let server = simulated_service(
+            config_dir.join(deskdive::config::PRIMARY_CONFIG_FILE_NAME),
+            cfg,
+            with_delivery,
+        )
+        .await;
         let handle = deskdive::daemon::spawn_ipc_server(endpoint.clone(), server.clone()).expect("spawn ipc server");
         Self {
             endpoint,

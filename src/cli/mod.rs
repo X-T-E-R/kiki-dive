@@ -149,7 +149,7 @@ pub enum Command {
         headless: bool,
     },
     /// Check the desktop, audio tools, local workers and model configuration.
-    #[command(after_help = examples!("doctor --all-routes", "doctor --json | jq .", "doctor --config deskdive.example.toml"))]
+    #[command(after_help = examples!("doctor --all-routes", "doctor --json | jq .", "doctor --config config.example.toml"))]
     Doctor {
         /// Request an authenticated realtime handshake instead of the public probe.
         #[arg(long)]
@@ -169,7 +169,7 @@ pub enum Command {
         gui: bool,
     },
     /// Serve desktop tools over line-delimited JSON-RPC on standard I/O.
-    #[command(after_help = examples!("mcp --print-config", "mcp --headless", "mcp --config deskdive.example.toml"))]
+    #[command(after_help = examples!("mcp --print-config", "mcp --headless", "mcp --config config.example.toml"))]
     Mcp {
         /// Print an OpenCode stdio server configuration and exit.
         #[arg(long)]

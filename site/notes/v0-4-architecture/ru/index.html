@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Архитектура DeskDive v0.4.0, обновление и дальнейшие шаги | DeskDive</title>
+  <meta name="description" content="Обзор изменений DeskDive v0.4.0: четыре бэкенда ОС, 5-ролевой роутер инференса, резидентный демон и TUI, миграция конфигов v0.3, проверенные замеры, ограничения и следующие шаги.">
+  <link rel="canonical" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/ru/">
+  <link rel="alternate" hreflang="en" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/zh-cn/">
+  <link rel="alternate" hreflang="ja" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/ja/">
+  <link rel="alternate" hreflang="ko" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/ko/">
+  <link rel="alternate" hreflang="es" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/es/">
+  <link rel="alternate" hreflang="pt-BR" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/pt-br/">
+  <link rel="alternate" hreflang="ru" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/ru/">
+  <link rel="alternate" hreflang="x-default" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/">
+  <link rel="alternate" type="text/plain" href="https://lymvista.github.io/DeskDive/llms-full.txt" title="DeskDive Full LLM Context">
+  <link rel="stylesheet" href="../../../styles.css">
+
+  <meta property="og:title" content="Архитектура DeskDive v0.4.0, обновление и дальнейшие шаги">
+  <meta property="og:description" content="Обзор изменений DeskDive v0.4.0: четыре бэкенда ОС, 5-ролевой роутер инференса, резидентный демон и TUI, миграция конфигов v0.3, проверенные замеры, ограничения и следующие шаги.">
+  <meta property="og:type" content="article">
+  <meta property="og:url" content="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/ru/">
+  <meta property="og:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Архитектура DeskDive v0.4.0, обновление и дальнейшие шаги">
+  <meta name="twitter:description" content="Обзор изменений DeskDive v0.4.0: четыре бэкенда ОС, 5-ролевой роутер инференса, резидентный демон и TUI, миграция конфигов v0.3, проверенные замеры, ограничения и следующие шаги.">
+  <meta name="twitter:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "Архитектура DeskDive v0.4.0, обновление и дальнейшие шаги",
+    "inLanguage": "ru",
+    "datePublished": "2026-12-19",
+    "dateModified": "2026-12-20",
+    "mainEntityOfPage": "https://lymvista.github.io/DeskDive/notes/v0-4-architecture/ru/",
+    "image": "https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png",
+    "author": {
+      "@type": "Person",
+      "name": "lymvista"
+    },
+    "description": "Обзор изменений DeskDive v0.4.0: четыре бэкенда ОС, 5-ролевой роутер инференса, резидентный демон и TUI, миграция конфигов v0.3, проверенные замеры, ограничения и следующие шаги."
+  }
+  </script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand-link" href="../../../ru/" aria-label="DeskDive на русском">
+        <img class="brand-logo" src="../../../assets/deskdive-logo-light.png" alt="DeskDive logo" width="228" height="60">
+      </a>
+      <nav class="nav-links" aria-label="Основная навигация">
+        <a href="../../../ru/">Обзор</a>
+        <a href="../../">Заметки</a>
+        <a href="../../../openai-skydive-alternative/">vs OpenAI Skydive</a>
+        <a href="../../../skydive-cost-math/">Расчет стоимости</a>
+        <a href="https://github.com/lymvista/DeskDive">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <article class="article-shell">
+      <header class="article-header">
+        <p class="article-meta">2026-12-19 · lymvista</p>
+        <h1>Архитектура DeskDive v0.4.0, обновление и дальнейшие шаги</h1>
+        <nav class="lang-switcher" aria-label="Язык заметки">
+          <a class="lang-link" href="../">English</a>
+          <a class="lang-link" href="../zh-cn/">简体中文</a>
+          <a class="lang-link" href="../ja/">日本語</a>
+          <a class="lang-link" href="../ko/">한국어</a>
+          <a class="lang-link" href="../es/">Español</a>
+          <a class="lang-link" href="../pt-br/">Português</a>
+          <a class="lang-link" href="./" aria-current="page">Русский</a>
+        </nav>
+      </header>
+
+      <div class="article-body">
+
+        <h2>Что изменилось в v0.4.0</h2>
+        <p>
+          В <code>v0.3</code> один интерактивный цикл объединял вызовы экрана, запросы к моделям, оверлеи и вывод в терминал. После появления нативного Wayland, macOS <code>ScreenCaptureKit</code>, HiDPI на Windows, резидентного демона, интеграций с агентами для кода и терминальной консоли сохранение единого цикла связывало несвязанные платформенные правки.
+        </p>
+        <p>
+          В <code>v0.4.0</code> эти обязанности разделены явными границами модулей для Linux, macOS и Windows, чтобы изменения провайдеров, исправления композиторов и PR сообщества оставались локализованы в одном слое.
+        </p>
+
+        <h2>Архитектура и границы модулей</h2>
+        <figure style="margin: 24px 0 28px;">
+  <svg viewBox="0 0 880 436" width="100%" role="img" aria-label="Четырехслойная схема DeskDive v0.4.0: точки входа, демон и шлюз безопасности, роутер из 5 ролей и четыре бэкенда ОС." xmlns="http://www.w3.org/2000/svg" style="background:#FAF8F5;border:1px solid #E6E2DA;border-radius:14px;display:block;">
+    <defs>
+      <style>
+        .lbl { font-family: 'Space Grotesk', system-ui, -apple-system, sans-serif; font-weight: 700; fill: #111214; }
+        .num { font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 11px; font-weight: 600; fill: #D94E28; letter-spacing: 0.06em; }
+        .ct { font-family: 'Plus Jakarta Sans', system-ui, sans-serif; font-size: 11.5px; font-weight: 700; fill: #111214; }
+        .cs { font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 9px; fill: #555555; }
+        .arr { font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 10.5px; fill: #D94E28; }
+      </style>
+    </defs>
+
+    <rect x="24" y="20" width="832" height="78" rx="12" fill="#FFFFFF" stroke="#E2DDD4" stroke-width="1.5"/>
+    <text x="44" y="47" class="num">СЛОЙ 01</text>
+    <text x="44" y="69" class="lbl" font-size="15">Точки входа</text>
+    <line x1="196" y1="34" x2="196" y2="84" stroke="#ECE8E0"/>
+    <g transform="translate(212,32)">
+      <rect x="0" y="0" width="120" height="54" rx="8" fill="#FAF8F5" stroke="#E2DDD4"/>
+      <text x="10" y="22" class="ct">TUI консоль</text>
+      <text x="10" y="40" class="cs">ui (4 экрана)</text>
+      <rect x="128" y="0" width="132" height="54" rx="8" fill="#FAF8F5" stroke="#E2DDD4"/>
+      <text x="138" y="22" class="ct">MCP и хосты</text>
+      <text x="138" y="40" class="cs">connect / mcp</text>
+      <rect x="268" y="0" width="114" height="54" rx="8" fill="#FAF8F5" stroke="#E2DDD4"/>
+      <text x="278" y="22" class="ct">18 CLI-команд</text>
+      <text x="278" y="40" class="cs">--json</text>
+      <rect x="390" y="0" width="122" height="54" rx="8" fill="#FAF8F5" stroke="#E2DDD4"/>
+      <text x="400" y="22" class="ct">ACP-каналы</text>
+      <text x="400" y="40" class="cs">qwen / gemini</text>
+      <rect x="520" y="0" width="112" height="54" rx="8" fill="#FAF8F5" stroke="#E2DDD4"/>
+      <text x="530" y="22" class="ct">HUD и трей</text>
+      <text x="530" y="40" class="cs">Pill / Tray</text>
+    </g>
+
+    <text x="440" y="114" text-anchor="middle" class="arr">локальный IPC v2 (0700 Unix socket с fallback / Named Pipe с текущим SID)</text>
+
+    <rect x="24" y="124" width="832" height="82" rx="12" fill="#FFFFFF" stroke="#D94E28" stroke-width="2"/>
+    <text x="44" y="152" class="num">СЛОЙ 02 · ЯДРО</text>
+    <text x="44" y="175" class="lbl" font-size="15">Демон и защита</text>
+    <line x1="196" y1="138" x2="196" y2="192" stroke="#F0D8D0"/>
+    <g transform="translate(212,138)">
+      <rect x="0" y="0" width="122" height="54" rx="8" fill="#FFF6F3" stroke="#F0C2B5"/>
+      <text x="10" y="22" class="ct">DesktopClaim</text>
+      <text x="10" y="40" class="cs">runtime.lock</text>
+      <rect x="130" y="0" width="132" height="54" rx="8" fill="#FFF6F3" stroke="#F0C2B5"/>
+      <text x="140" y="22" class="ct">Пауза ввода</text>
+      <text x="140" y="40" class="cs">5.6-10.6 ms M4</text>
+      <rect x="270" y="0" width="128" height="54" rx="8" fill="#FFF6F3" stroke="#F0C2B5"/>
+      <text x="280" y="22" class="ct">Confirm-карта</text>
+      <text x="280" y="40" class="cs">только локально</text>
+      <rect x="406" y="0" width="114" height="54" rx="8" fill="#FAF8F5" stroke="#E2DDD4"/>
+      <text x="416" y="22" class="ct">Режимы</text>
+      <text x="416" y="40" class="cs">std / all / dry</text>
+      <rect x="528" y="0" width="104" height="54" rx="8" fill="#FAF8F5" stroke="#E2DDD4"/>
+      <text x="538" y="22" class="ct">Calm-пауза</text>
+      <text x="538" y="40" class="cs">300 ms / 3 px</text>
+    </g>
+
+    <text x="440" y="223" text-anchor="middle" class="arr">version = 1 TOML · ключи 0600 · локальная память</text>
+
+    <rect x="24" y="233" width="832" height="78" rx="12" fill="#FFFFFF" stroke="#E2DDD4" stroke-width="1.5"/>
+    <text x="44" y="260" class="num">СЛОЙ 03</text>
+    <text x="44" y="282" class="lbl" font-size="15">Роутер 5 ролей</text>
+    <line x1="196" y1="247" x2="196" y2="297" stroke="#ECE8E0"/>
+    <g transform="translate(212,245)">
+      <rect x="0" y="0" width="118" height="54" rx="8" fill="#FAF8F5" stroke="#E2DDD4"/>
+      <text x="10" y="22" class="ct">Speech</text>
+      <text x="10" y="40" class="cs">off / live / STT</text>
+      <rect x="126" y="0" width="134" height="54" rx="8" fill="#FFF6F3" stroke="#F0C2B5"/>
+      <text x="136" y="22" class="ct">Brain (обяз.)</text>
+      <text x="136" y="40" class="cs">любой API / local</text>
+      <rect x="268" y="0" width="120" height="54" rx="8" fill="#FAF8F5" stroke="#E2DDD4"/>
+      <text x="278" y="22" class="ct">Decide</text>
+      <text x="278" y="40" class="cs">rules / SystemOne</text>
+      <rect x="396" y="0" width="116" height="54" rx="8" fill="#FAF8F5" stroke="#E2DDD4"/>
+      <text x="406" y="22" class="ct">Motor</text>
+      <text x="406" y="40" class="cs">direct / Dexter</text>
+      <rect x="520" y="0" width="112" height="54" rx="8" fill="#FAF8F5" stroke="#E2DDD4"/>
+      <text x="530" y="22" class="ct">Verify</text>
+      <text x="530" y="40" class="cs">OS / VLX 2B</text>
+    </g>
+
+    <text x="440" y="328" text-anchor="middle" class="arr">единый контракт захвата, ввода, оверлея и мониторов</text>
+
+    <rect x="24" y="338" width="832" height="78" rx="12" fill="#FFFFFF" stroke="#E2DDD4" stroke-width="1.5"/>
+    <text x="44" y="365" class="num">СЛОЙ 04</text>
+    <text x="44" y="387" class="lbl" font-size="15">4 ОС-бэкенда</text>
+    <line x1="196" y1="352" x2="196" y2="402" stroke="#ECE8E0"/>
+    <g transform="translate(212,350)">
+      <rect x="0" y="0" width="150" height="54" rx="8" fill="#FAF8F5" stroke="#E2DDD4"/>
+      <text x="10" y="22" class="ct">Linux X11</text>
+      <text x="10" y="40" class="cs">MIT-SHM · 5.74 ms</text>
+      <rect x="158" y="0" width="166" height="54" rx="8" fill="#FAF8F5" stroke="#E2DDD4"/>
+      <text x="168" y="22" class="ct">Linux Wayland</text>
+      <text x="168" y="40" class="cs">ScreenShot2 / Portal</text>
+      <rect x="332" y="0" width="146" height="54" rx="8" fill="#FAF8F5" stroke="#E2DDD4"/>
+      <text x="342" y="22" class="ct">macOS</text>
+      <text x="342" y="40" class="cs">ScreenCaptureKit</text>
+      <rect x="486" y="0" width="146" height="54" rx="8" fill="#FAF8F5" stroke="#E2DDD4"/>
+      <text x="496" y="22" class="ct">Windows</text>
+      <text x="496" y="40" class="cs">Win32 · layered HUD</text>
+    </g>
+  </svg>
+  <figcaption style="font-size:0.88rem;color:#555555;margin-top:8px;">Четырехслойная схема DeskDive v0.4.0: точки входа, демон и шлюз безопасности, роутер из 5 ролей и четыре бэкенда ОС.</figcaption>
+</figure>
+        <ul>
+          <li><strong>Точки входа (<code>src/cli/</code>, <code>src/tui/</code>, <code>src/mcp.rs</code>, <code>src/connect/</code>, <code>src/overlay/</code>, <code>src/tray/</code>)</strong>: используют один и тот же IPC демона и контур управления. <code>deskdive ui</code> содержит мастер из 3 шагов и 4 экрана (<code>Live</code>, <code>Models</code>, <code>Activity</code>, <code>System</code>); <code>deskdive connect</code> добавляет или удаляет DeskDive в Claude Code, Codex, OpenCode и Cursor, не затрагивая других провайдеров.</li>
+          <li><strong>Демон и шлюз безопасности (<code>src/daemon/</code>, <code>src/control/</code>)</strong>: единственная блокировка записи <code>DesktopClaim</code> (<code>runtime.lock</code>) поверх сокета Unix с правами <code>0700</code> (с переходом на <code>$XDG_RUNTIME_DIR</code> или <code>/tmp/deskdive-&lt;uid&gt;-&lt;hash&gt;</code> при превышении <code>SUN_LEN</code> в <code>$HOME</code>) либо именованного канала Windows, ограниченного текущим SID. Пауза при физическом перехвате, экстренная остановка, режимы <code>standard</code> / <code>confirm_all</code> / <code>dry_run</code> и защитная задержка <code>Calm</code> 300 ms перед кликом вынесены за пределы модели и MCP. Локальные ACP-каналы (<code>qwen</code>, <code>gemini</code>, <code>claude-agent-acp</code>, <code>codex-acp</code>, <code>qodercli</code>) также отправляют запросы подтверждения на нативную карточку.</li>
+          <li><strong>Пятиролевой роутер инференса (<code>src/models/</code>, <code>src/config/</code>)</strong>: <code>Catalog</code> разрешает конфиги <code>version = 1</code> в маршруты <code>Speech</code>, <code>Brain</code>, <code>Decide</code>, <code>Motor</code> и <code>Verify</code> с ограниченными HTTP- и WebSocket-обменами. Обязательна только роль <code>Brain</code>; значения по умолчанию <code>motor = "direct"</code> и <code>verify = "os"</code> не требуют CUDA. Для универсальных типов провайдеров требуется явное поле <code>model</code>.</li>
+          <li><strong>Четыре бэкенда ОС (<code>src/desktop/</code>)</strong>: X11, Wayland, macOS и Windows реализуют один общий контракт и явно сообщают о неподдерживаемых возможностях.</li>
+        </ul>
+        <p>
+          Карта модулей для контрибьюторов: <a href="https://github.com/lymvista/DeskDive/blob/main/docs/architecture.md">docs/architecture.md</a>.
+        </p>
+
+        <h2>Обновление с v0.3</h2>
+        <ul>
+          <li>Существующие конфиги <code>v0.3</code> (<code>[profiles.*]</code>) загружаются автоматически. Проверить или применить миграцию на <code>version = 1</code> можно командами <code>deskdive config migrate</code> и <code>deskdive config migrate --apply</code> (с предварительным бэкапом).</li>
+          <li><code>deskdive run</code>, <code>deskdive mcp</code> (все 6 инструментов) и <code>deskdive doctor</code> остаются совместимыми. Новые интерфейсы опциональны.</li>
+          <li>Указывайте поле <code>model</code> явно для <code>openai-compat</code>, <code>openai-responses</code>, <code>anthropic</code>, <code>gemini-http</code>, <code>ollama</code>, <code>openai-transcribe</code> и <code>cerebras</code>. Значения по умолчанию для однопротокольных бэкендов: <code>deepseek-chat</code>, <code>gemini-4-live</code> и <code>qwen3.8-omni-flash-realtime</code>.</li>
+        </ul>
+
+        <h2>Проверенные замеры и текущие ограничения</h2>
+        <ul>
+          <li><strong>Размеры бинарников (v0.4.0)</strong>: Linux x86_64 <strong>18.1 MiB</strong> (включая <code>--features wayland</code>, TUI, демон и 6 локалей), macOS Apple Silicon <strong>13.4 MiB</strong>, Windows x64 <strong>14.8 MiB</strong>. (Начиная с <code>v0.4.1</code> после включения fat-LTO размеры снизились до <strong>13.8</strong>, <strong>10.2</strong> и <strong>11.4 MiB</strong>.)</li>
+          <li><strong>Linux X11 (<code>i9-14900KF + RTX 4090</code>)</strong>: захват 1080p 5.74 ms p50, проверка фокуса 2.3 us p50, отклик <code>Stop</code> 10.74 ms, указатель <code>Dexter-1-0.8B</code> 24.83 ms, 72/72 проверок TUI PTY.</li>
+          <li><strong>Linux Wayland</strong>: встроен в релизные архивы Linux вместе с <code>deskdive register</code>. KWin <code>ScreenShot2</code> показал медиану 21.24 ms с Pill/Popover/треем на <code>wlr-layer-shell</code>; Sway проверил живое переключение масштаба 1.0 и 1.5; GNOME Portal ScreenCast дал медиану 266.5 ms. <strong>Ограничение</strong>: в GNOME нет <code>wlr-layer-shell</code>, и там, где бэкенд указателя Wayland не подтверждает физический источник ввода, карточки <code>Confirm</code> и ACP возвращают <code>Unavailable</code> (для интерактивного подтверждения через XWayland используйте <code>--session x11</code>).</li>
+          <li><strong>macOS Apple Silicon (Apple M4, 4K 2x Retina)</strong>: 250/250 базовых/нативных тестов и 113/113 кроссплатформенных тестов, исключение HUD в <code>ScreenCaptureKit</code>, трей <code>NSStatusBar</code>, безопасная область <code>visibleFrame</code>, освобождение управления <strong>5.57–10.63 ms p50</strong> в 5 сценариях (по <code>n = 10</code>) и отмена Calm при сдвиге на 3 px.</li>
+          <li><strong>Windows 10/11 (1920x1080, 96 и 144 DPI)</strong>: 54/54 тестов, многослойный HUD при 100% и 150% DPI, восстановление трея по <code>TaskbarCreated</code>, ввод UTF-8/CJK, безопасный <code>dry_run</code>, IPC через Named Pipe с текущим SID и старт демона из <code>deskdive ui</code> до Ready примерно за 872 ms. <strong>Ограничение</strong>: одновременные мониторы со смешанным DPI еще проверяются.</li>
+          <li><strong>Набор Decider (RTX 4090, 46 кейсов)</strong>: <code>d1-2B</code> 41/46 (условная лицензия), <code>strands-decider-E2B</code> 40/46 (Apache-2.0), <code>VLX-Decide-1.0-2B</code> 38/46 (условная лицензия). Проверенные облачные маршруты SystemOne прошли 28/28 текстовых кейсов (368–386 ms p50) и отклонили изображения (только текст).</li>
+        </ul>
+        <p>Полные таблицы: <a href="https://github.com/lymvista/DeskDive/blob/main/docs/benchmarks.md">docs/benchmarks.md</a>.</p>
+
+        <h2>Дальнейшие шаги</h2>
+        <ol>
+          <li><strong>Открытый прием PR и частые релизы <code>v0.4.x</code></strong>: заморозка слияний снята с выходом <code>v0.4.0</code>. Приоритет: быстрее вливать накопившиеся и новые PR сообщества с сохранением авторства.</li>
+          <li><strong>Пограничные случаи на 4 платформах</strong>: композиторы Wayland, физический GPU на Hyprland, мониторы со смешанным DPI на Windows, многоканальные микрофоны. Приветствуются Issue и PR с выводом <code>deskdive doctor --json</code>.</li>
+          <li><strong>Полнодуплексные движки инференса</strong>: развитие слоя потокового обмена для непрерывной работы голоса, зрения и действий с меньшими паузами.</li>
+          <li><strong>Долгосрочная память</strong>: снижение потерь контекста и повторных действий в длинных многошаговых сессиях.</li>
+          <li><strong>Тестирование embodied AI и высокая конкурентность</strong>: расширение бенчмарков на рабочие процессы под повышенной нагрузкой.</li>
+        </ol>
+
+        <section class="discussion-box" aria-labelledby="discussion-heading">
+          <h2 id="discussion-heading">Обсуждение</h2>
+          <p>
+            Вопросы по обновлению, отчеты по композиторам и отзывы по архитектуре собраны в <a href="https://github.com/lymvista/DeskDive/discussions">GitHub Discussions</a>. В этом релизе в README сохранена существующая X11 GIF-демонстрация; обновленные записи <code>v0.4</code> появятся следом.
+          </p>
+        </section>
+
+        <section class="thanks-note" aria-labelledby="thanks-heading">
+          <h2 id="thanks-heading">Участники</h2>
+          <p>
+            Благодарим всех участников, чей код вошел в релизы до <code>v0.4.0</code>: @flaviolacer (#22), @Zakwei (#30), @kanalia7355 (#21, #77), @donbowman (#8), @addisonking (#11), @skkias (#3, #4, #97), @Dhruv-2911 (#58), @lunar-me (#66, #67, #93), @Sowmo0509 (#76), @GeorgeZeng997 (#52), @reneleonhardt (#73) и @SharvanModi900 (#116), а также всех, кто тестирует сборки и присылает отчеты в PR и Issue.
+          </p>
+        </section>
+
+      </div>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>DeskDive v0.4.0 · Двойная лицензия MIT OR Apache-2.0</span>
+      <div class="footer-links">
+        <a href="../../../ru/">Обзор</a>
+        <a href="../../">Заметки</a>
+        <a href="../../../llms.txt">llms.txt</a>
+        <a href="../../../llms-full.txt">llms-full.txt</a>
+        <a href="../../../sitemap.xml">sitemap.xml</a>
+        <a href="https://github.com/lymvista/DeskDive">GitHub</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

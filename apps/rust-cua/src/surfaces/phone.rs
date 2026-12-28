@@ -480,6 +480,33 @@ impl TileSource for AndroidPhoneSource {
         self.wake.notify_one();
     }
 
+    fn capture_native_png(
+        &self,
+        cancel: CancellationToken,
+    ) -> SessionFuture<'_, Option<Vec<u8>>> {
+        let adapter = Arc::clone(&self.controller.adapter);
+        let serial = self
+            .controller
+            .bound_serial
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        Box::pin(async move {
+            let serial = serial?;
+            match adapter.screenshot_png(&serial, cancel).await {
+                Ok(shot) => Some(shot.png_bytes),
+                Err(err) => {
+                    tracing::debug!(
+                        serial = %serial,
+                        %err,
+                        "native high-resolution Android screenshot unavailable; falling back to surface tile frame"
+                    );
+                    None
+                }
+            }
+        })
+    }
+
     fn shutdown(&self) -> SessionFuture<'_, ()> {
         self.cancel.cancel();
         let mut exited_rx = self.task_exited_rx.clone();

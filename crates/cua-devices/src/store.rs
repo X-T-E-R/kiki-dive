@@ -1,14 +1,15 @@
 //! Non-secret device catalog and lightweight runtime state persistence port
-//! (`DeviceStore`), plus in-memory and atomic `deskdive.toml` implementations.
+//! (`DeviceStore`), plus in-memory and atomic `config.toml` implementations.
 //!
 //! Hard persistence invariants (63A §4.4):
 //! - Embedded URI credentials (`scheme://user:pass@host`), explicit secret keys,
 //!   live connection generations, and raw frames MUST NEVER be written to disk.
 //! - Legitimate hostnames/addresses (e.g. `lab-node.example.org:5900`) are never
 //!   rejected by generic text heuristics.
-//! - Updating `[targets.devices]` in `deskdive.toml` shares `deskdive::atomic_file`
-//!   file locking (`<path>.lock`) and atomic `create_new` + `sync_all` + `rename`
-//!   replacement, preserving unrelated sections, comments, and unknown table columns.
+//! - Updating `[targets.devices]` in `config.toml` shares `cua_contract::atomic_file`
+//!   file locking (`<path>.lock`), legacy `deskdive.toml` lossless first-write seeding,
+//!   and atomic `create_new` + `sync_all` + `rename` replacement, preserving unrelated
+//!   sections, comments, and unknown table columns.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -250,9 +251,11 @@ impl DeviceStore for MemoryDeviceStore {
     }
 }
 
-/// Atomic file-backed [`DeviceStore`] compatible with Form B's `deskdive.toml`
-/// `[targets.devices]` section plus a sibling lightweight JSON state file for
-/// scope selections, persistent manual human locks, and latched emergency stop.
+/// Atomic file-backed [`DeviceStore`] compatible with Form B's `config.toml`
+/// `[targets.devices]` section (with read-only fallback and lossless first-write
+/// migration from legacy `deskdive.toml`) plus a sibling lightweight JSON state
+/// file for scope selections, persistent manual human locks, and latched
+/// emergency stop.
 pub struct TomlConfigDeviceStore {
     config_path: PathBuf,
     state_path: PathBuf,
@@ -280,20 +283,10 @@ impl TomlConfigDeviceStore {
         Self::new(config_path, state_path)
     }
 
-    /// Parse TOML without leaking raw config lines (which may contain unrelated
-    /// user keys) into error messages.
-    fn parse_toml_sanitized(source: &str, path: &Path) -> Result<DocumentMut, DeviceError> {
-        source.parse::<DocumentMut>().map_err(|err| {
-            let location = err
-                .span()
-                .map(|sp| format!(" at byte offset {}..{}", sp.start, sp.end))
-                .unwrap_or_default();
-            DeviceError::AdapterFailure {
-                message: format!(
-                    "invalid TOML syntax in {}{location} (source line omitted for safety)",
-                    path.display()
-                ),
-            }
+    /// Parse TOML and preserve the original `toml_edit` parse diagnostics for local troubleshooting.
+    fn parse_toml(source: &str, path: &Path) -> Result<DocumentMut, DeviceError> {
+        source.parse::<DocumentMut>().map_err(|err| DeviceError::AdapterFailure {
+            message: format!("invalid TOML syntax in {}: {err}", path.display()),
         })
     }
 
@@ -305,7 +298,7 @@ impl TomlConfigDeviceStore {
             DeviceKind::LocalDisplay | DeviceKind::LocalWindow => {
                 Err(DeviceError::PersistenceRejected {
                     reason: format!(
-                        "dynamic local target kind {:?} is discovered at runtime and cannot be persisted into deskdive.toml",
+                        "dynamic local target kind {:?} is discovered at runtime and cannot be persisted into config.toml",
                         kind
                     ),
                 })
@@ -374,6 +367,33 @@ impl TomlConfigDeviceStore {
         }
         None
     }
+
+    /// Reads the target `config_path` under an active file lock, falling back read-only
+    /// to a readable legacy seed (such as sibling `deskdive.toml`) when `config.toml`
+    /// does not exist yet so first device writes never create a bare `config.toml`
+    /// that shadows existing settings.
+    fn read_source_locked(&self) -> Result<Option<(String, PathBuf)>, DeviceError> {
+        match fs::read_to_string(&self.config_path) {
+            Ok(s) => Ok(Some((s, self.config_path.clone()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some((legacy_path, true)) =
+                    atomic_file::resolve_readable_config_path(&self.config_path)
+                {
+                    let s = fs::read_to_string(&legacy_path).map_err(|err| {
+                        DeviceError::AdapterFailure {
+                            message: format!("read {}: {err}", legacy_path.display()),
+                        }
+                    })?;
+                    Ok(Some((s, legacy_path)))
+                } else {
+                    Ok(None)
+                }
+            }
+            Err(e) => Err(DeviceError::AdapterFailure {
+                message: format!("read {}: {e}", self.config_path.display()),
+            }),
+        }
+    }
 }
 
 impl DeviceStore for TomlConfigDeviceStore {
@@ -384,16 +404,10 @@ impl DeviceStore for TomlConfigDeviceStore {
                 message: format!("lock {}: {e}", self.config_path.display()),
             }
         })?;
-        let source = match fs::read_to_string(&self.config_path) {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => {
-                return Err(DeviceError::AdapterFailure {
-                    message: format!("read {}: {e}", self.config_path.display()),
-                });
-            }
+        let Some((source, source_path)) = self.read_source_locked()? else {
+            return Ok(Vec::new());
         };
-        let doc = Self::parse_toml_sanitized(&source, &self.config_path)?;
+        let doc = Self::parse_toml(&source, &source_path)?;
         let Some(devices_tbl) = doc
             .get("targets")
             .and_then(Item::as_table_like)
@@ -520,16 +534,11 @@ impl DeviceStore for TomlConfigDeviceStore {
                 message: format!("lock {}: {e}", self.config_path.display()),
             }
         })?;
-        let source = match fs::read_to_string(&self.config_path) {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "version = 1\n".to_owned(),
-            Err(e) => {
-                return Err(DeviceError::AdapterFailure {
-                    message: format!("read {}: {e}", self.config_path.display()),
-                });
-            }
+        let (source, source_path) = match self.read_source_locked()? {
+            Some(found) => found,
+            None => ("version = 1\n".to_owned(), self.config_path.clone()),
         };
-        let mut doc = Self::parse_toml_sanitized(&source, &self.config_path)?;
+        let mut doc = Self::parse_toml(&source, &source_path)?;
         let targets_tbl = doc
             .entry("targets")
             .or_insert(Item::Table(Table::new()))
@@ -642,16 +651,10 @@ impl DeviceStore for TomlConfigDeviceStore {
                 message: format!("lock {}: {e}", self.config_path.display()),
             }
         })?;
-        let source = match fs::read_to_string(&self.config_path) {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => {
-                return Err(DeviceError::AdapterFailure {
-                    message: format!("read {}: {e}", self.config_path.display()),
-                });
-            }
+        let Some((source, source_path)) = self.read_source_locked()? else {
+            return Ok(false);
         };
-        let mut doc = Self::parse_toml_sanitized(&source, &self.config_path)?;
+        let mut doc = Self::parse_toml(&source, &source_path)?;
         let Some(devices_tbl) = doc
             .get_mut("targets")
             .and_then(Item::as_table_like_mut)
@@ -713,5 +716,108 @@ impl DeviceStore for TomlConfigDeviceStore {
                 message: format!("atomic replace {}: {e}", self.state_path.display()),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_vnc(key: &str, label: &str, addr: &str) -> SavedDeviceRecord {
+        SavedDeviceRecord {
+            key: key.to_owned(),
+            table_key: None,
+            kind: DeviceKind::VncDesktop,
+            label: label.to_owned(),
+            serial: None,
+            provider: Some("vnc".to_owned()),
+            resource_id: Some(key.to_owned()),
+            endpoints: vec![TargetEndpoint {
+                kind: "remote".to_owned(),
+                address: addr.to_owned(),
+                ssh_host: None,
+                route_id: None,
+            }],
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn toml_device_store_losslessly_migrates_legacy_deskdive_toml_and_guards_corrupt() {
+        let legacy_raw = concat!(
+            "# top device store comment\n",
+            "version = 1\n",
+            "custom_flag = \"keep-verbatim\"\n",
+            "\n",
+            "[control.coexistence]\n",
+            "# deadband note\n",
+            "deadband_px = 18\n",
+            "\n",
+            "[targets.devices.lab_old]\n",
+            "kind = \"remote\"\n",
+            "provider = \"vnc\"\n",
+            "resource_id = \"vnc:lab_old\"\n",
+            "label = \"Lab Old\"\n",
+            "address = \"10.0.0.10:5900\"\n",
+        );
+
+        // 1. Read-only fallback + lossless upsert migration from deskdive.toml -> config.toml.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let legacy_path = dir.path().join("deskdive.toml");
+        let config_path = dir.path().join("config.toml");
+        let state_path = dir.path().join("device-state.json");
+        fs::write(&legacy_path, legacy_raw).expect("seed deskdive.toml");
+
+        let store = TomlConfigDeviceStore::new(config_path.clone(), state_path);
+        let initial = store.load_devices().expect("load from legacy");
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].key, "vnc:lab_old");
+        assert!(!config_path.exists(), "read-only load must not create config.toml");
+
+        store
+            .upsert_device(sample_vnc("vnc:lab_new", "Lab New", "10.0.0.20:5900"))
+            .expect("upsert migrates into config.toml");
+        assert!(config_path.exists());
+        assert_eq!(
+            fs::read_to_string(&legacy_path).expect("legacy untouched"),
+            legacy_raw
+        );
+        let written = fs::read_to_string(&config_path).expect("read config.toml");
+        assert!(written.contains("# top device store comment"), "{written}");
+        assert!(written.contains("custom_flag = \"keep-verbatim\""), "{written}");
+        assert!(written.contains("# deadband note"), "{written}");
+        assert!(written.contains("deadband_px = 18"), "{written}");
+        let reloaded = store.load_devices().expect("reload from config.toml");
+        assert_eq!(reloaded.len(), 2);
+        assert!(reloaded.iter().any(|d| d.key == "vnc:lab_old"));
+        assert!(reloaded.iter().any(|d| d.key == "vnc:lab_new"));
+
+        // 2. remove_device on legacy-only directory migrates losslessly without wiping settings.
+        let dir2 = tempfile::tempdir().expect("tempdir2");
+        let legacy2 = dir2.path().join("deskdive.toml");
+        let config2 = dir2.path().join("config.toml");
+        fs::write(&legacy2, legacy_raw).expect("seed deskdive2");
+        let store2 = TomlConfigDeviceStore::new(config2.clone(), dir2.path().join("state.json"));
+        assert!(store2.remove_device("vnc:lab_old").expect("remove legacy device"));
+        assert_eq!(fs::read_to_string(&legacy2).expect("legacy2 intact"), legacy_raw);
+        let written2 = fs::read_to_string(&config2).expect("read config2");
+        assert!(written2.contains("custom_flag = \"keep-verbatim\""), "{written2}");
+        assert!(written2.contains("deadband_px = 18"), "{written2}");
+        assert!(store2.load_devices().expect("empty after remove").is_empty());
+
+        // 3. Corrupt legacy deskdive.toml errors and refuses to create a shadowing config.toml.
+        let dir3 = tempfile::tempdir().expect("tempdir3");
+        let legacy3 = dir3.path().join("deskdive.toml");
+        let config3 = dir3.path().join("config.toml");
+        fs::write(&legacy3, "version = 1\n[targets.devices\nbroken = true\n")
+            .expect("seed corrupt");
+        let store3 = TomlConfigDeviceStore::new(config3.clone(), dir3.path().join("state.json"));
+        assert!(store3.load_devices().is_err());
+        assert!(
+            store3
+                .upsert_device(sample_vnc("vnc:lab_new", "Lab New", "10.0.0.20:5900"))
+                .is_err()
+        );
+        assert!(!config3.exists(), "corrupt legacy seed must not create config.toml");
     }
 }

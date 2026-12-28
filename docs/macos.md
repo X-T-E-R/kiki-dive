@@ -1,31 +1,38 @@
 # macOS Setup and Display Capture
 
-Kiki Dive targets Windows x64 as its primary desktop platform. On macOS Apple Silicon, `apps/kiki-dive` is published as a **preview** app bundle for launch, rendering and exit checks only: it has no Windows-style on-screen input HUD, and interactive GUI input has not been validated end to end.
+DeskDive ships prebuilt archives for macOS Apple Silicon (`aarch64-apple-darwin`, `13.4 MiB` in `v0.4.0`) and Intel (`x86_64-apple-darwin`) alongside source builds via `cargo`.
 
-## Desktop app preview (`apps/kiki-dive`, Apple Silicon)
+## First launch and permissions
 
-- **Release package**: `.github/workflows/release.yml` builds `Kiki Dive.app` on `macos-latest` (`aarch64-apple-darwin`) with `./scripts/package-desktop.sh`, producing `kiki-dive-<version>-macos-arm64.tar.gz` (~36 MB, ad-hoc signed unless `KIKIDIVE_SIGN_IDENTITY` names a certificate). `LSMinimumSystemVersion` in the bundle's `Info.plist` is `13.0`.
-- **From source**: run `./scripts/package-desktop.sh` on Apple Silicon to build and sign the bundle locally.
-- **Boundaries**: launch, rendering and exit were verified; interactive GUI input, live microphone/speaker interruption and a Windows-style input HUD are not part of this preview. The desktop UI labels are Chinese.
-- **Permissions**: macOS prompts separately for Screen Recording (display capture) and Accessibility (pointer and keyboard control) when those features are used. After enabling Kiki Dive in System Settings → Privacy & Security, quit and reopen the app.
-- **Quit**: closing the settings window keeps the app in the tray; use the tray's quit action to end it completely.
+- **Gatekeeper on downloaded binaries**: If macOS warns on the downloaded `deskdive` binary because it is not notarized yet, inspect it in System Settings -> Privacy & Security (Open Anyway) or clear the quarantine attribute after verifying `SHA256SUMS`:
+  ```sh
+  xattr -d com.apple.quarantine "$(command -v deskdive)"
+  ```
+- **Screen Recording and Accessibility**: macOS prompts separately for Screen Recording (display capture) and Accessibility (pointer and keyboard control). After enabling DeskDive in System Settings -> Privacy & Security, quit and reopen your terminal or coding agent host so the updated permissions apply.
+- **Notch, safe-area HUD, and menu bar tray**: DeskDive reads `NSScreen.safeAreaInsets` and AppKit `visibleFrame` automatically to keep the pill, popover, and bottom-right companion inside the usable display area. You can add extra top padding with `--hud-top-offset <PX>`. Left-clicking the monochrome template `NSStatusBar` icon opens Quick Controls; right-clicking opens the native menu.
+- **Headless runs (`--headless`)**: `deskdive run --headless`, `deskdive mcp --headless`, and `deskdive mcp --print-config` skip AppKit initialization when you do not need the floating HUD.
 
-## `kikidive` CLI on macOS
+## Display capture (`ScreenCaptureKit` and Quartz fallback)
 
-The `kikidive` CLI and stdio MCP server are separate from the desktop bundle. The release workflow builds an Apple Silicon archive `kikidive-aarch64-apple-darwin.tar.gz` with a `11.0` macOS deployment target for the CLI; there is no prebuilt Intel CLI archive. Build the standalone single-file CLI from source with:
+- Prebuilt release archives and source builds use `ScreenCaptureKit` (`SCScreenshotManager`) on macOS 14 and later with verified HUD window exclusion, and fall back to Quartz on older macOS releases.
+- Build from source with the macOS 14 SDK or newer. The Objective-C bridge (`build.rs`) defaults to an `11.0` deployment target, matching the release workflow.
+- If you override `MACOSX_DEPLOYMENT_TARGET`, keep it below `14.0` to retain the runtime Quartz fallback on older systems.
+
+## Verified on Apple Silicon (v0.4.0)
+
+Tested on bare-metal Apple M4 (`macOS 27.3`, 4K `3840x2160` 2x Retina, `1920x1080` pt):
+- `250/250` core/native tests and `113/113` post-fix cross-platform suite green (including Unix IPC `SUN_LEN` fallback for long `$HOME` paths and scoped symlink checks for `/var -> /private/var`).
+- Hardware-event relinquishment measured `5.57–10.63 ms p50` across drag, modifier, wait, confirm, and motor cases (`n = 10` each).
+- Calm `300 ms` pre-click guard allows `2 px` drift and cancels cleanly at `3 px` user pointer movement.
+
+## Multi-display opt-in verification
+
+With two extended displays connected and Screen Recording permission granted, leave a visible window on screen and run the live opt-in tests from the repository root:
 
 ```sh
-cargo build --locked --no-default-features --release -p rust-cua --bin kikidive
-./target/release/kikidive doctor --json
-./target/release/kikidive mcp --print-config
+cargo test --locked --lib screen_capture_kit_ -- --ignored --test-threads=1
 ```
 
-The terminal console, Linux session selection and host-registration commands are not part of `kikidive`; those belong to the separately built root `deskdive` binary. See [cli-and-tui.md](cli-and-tui.md) for the 12 real `kikidive` subcommands.
+If a display disappears mid-run or `ScreenCaptureKit` cannot identify every requested HUD window, capture fails explicitly instead of returning stale coordinates or capturing the visible HUD. Pass `monitor_id` in `desktop_observe` to target a single display.
 
-## Display capture
-
-- The macOS desktop backend uses `ScreenCaptureKit` (`SCScreenshotManager`) on macOS 14 and later, falling back to Quartz on older releases. The Objective-C bridge (`build.rs`) defaults to an `11.0` deployment target, matching the release workflow.
-- Build from source with the macOS 14 SDK or newer. If you override `MACOSX_DEPLOYMENT_TARGET`, keep it below `14.0` to retain the runtime Quartz fallback on older systems.
-- Multi-display layout uses `NSScreen.safeAreaInsets` and AppKit `visibleFrame` for HUD placement; capture fails explicitly if a display disappears, and `desktop_observe` accepts `monitor_id` to target a single display.
-
-Multi-monitor notch layouts and non-standard Dock positions can still have edge cases; report anything unexpected with `kikidive doctor --json`.
+Multi-monitor notch layouts and non-standard Dock positions can still have edge cases; please report anything unexpected with `deskdive doctor --json`.

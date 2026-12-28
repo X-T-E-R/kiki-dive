@@ -435,6 +435,14 @@ pub enum ProviderEvent {
         name: Option<String>,
         arguments_delta: String,
     },
+    /// Emitted as soon as a single tool call has a complete ID, name, and
+    /// syntactically closed JSON object arguments during streaming, before the
+    /// overall SSE stream necessarily terminates.
+    ToolCallReady {
+        call_id: String,
+        name: String,
+        arguments: Value,
+    },
     ToolCallDone {
         call: ToolCall,
     },
@@ -465,6 +473,7 @@ impl ProviderEvent {
             Self::TextDone { .. } => "text_done",
             Self::Refusal { .. } => "refusal",
             Self::ToolCallDelta { .. } => "tool_call_delta",
+            Self::ToolCallReady { .. } => "tool_call_ready",
             Self::ToolCallDone { .. } => "tool_call_done",
             Self::Usage { .. } => "usage",
             Self::Warning { .. } => "warning",
@@ -1072,6 +1081,35 @@ impl FromStr for OpenAiWireApi {
 
 /// A synchronous OpenAI-compatible HTTP backend.
 ///
+/// Provider-level prompt cache and KV-slot hints forwarded into wire encoders.
+/// Every field is optional; unset fields emit zero extra JSON keys on the wire.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptCacheOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anthropic_breakpoint: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_prefix: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_prompt: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_slot: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_alive: Option<String>,
+}
+
+impl PromptCacheOptions {
+    pub fn validate(&self) -> Result<(), BackendError> {
+        Ok(())
+    }
+}
+
+/// Optional dynamic per-request reasoning effort callback (used by adaptive
+/// thinking controllers without tearing down the HTTP connection pool).
+pub type DynamicReasoningEffortResolver =
+    std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
 /// Both wire APIs consume bounded server-sent event streams. Chat also accepts
 /// a JSON response from compatible gateways that ignore streaming. Deltas fold into the same
 /// normalized completion. `ureq` is blocking and connection pooling keeps
@@ -1086,11 +1124,13 @@ pub struct OpenAiCompatibleBackend {
     wire_api: OpenAiWireApi,
     dialect: Option<Dialect>,
     reasoning_effort: Option<String>,
+    reasoning_effort_resolver: Option<DynamicReasoningEffortResolver>,
     verbosity: Option<String>,
     temperature: Option<f64>,
     max_output_tokens: Option<u64>,
     vision_detail: Option<String>,
     vision_override: Option<bool>,
+    cache_options: PromptCacheOptions,
     request_timeout: Duration,
     max_retries: u32,
     circuit_failure_threshold: u32,
@@ -1247,11 +1287,13 @@ impl OpenAiCompatibleBackend {
             wire_api,
             dialect: None,
             reasoning_effort,
+            reasoning_effort_resolver: None,
             verbosity,
             temperature: None,
             max_output_tokens: None,
             vision_detail: None,
             vision_override: None,
+            cache_options: PromptCacheOptions::default(),
             request_timeout: timeout,
             max_retries: 0,
             circuit_failure_threshold: 3,
@@ -1531,6 +1573,45 @@ impl OpenAiCompatibleBackend {
         self
     }
 
+    /// Configure provider prompt-cache hints (`prompt_cache_key`,
+    /// `anthropic_breakpoint`, `gemini_prefix`, `cache_prompt`, `id_slot`,
+    /// `keep_alive`). Unset fields emit zero extra JSON keys.
+    pub fn with_prompt_cache_options(
+        mut self,
+        options: PromptCacheOptions,
+    ) -> Result<Self, BackendError> {
+        options.validate()?;
+        self.cache_options = options;
+        Ok(self)
+    }
+
+    pub fn prompt_cache_options(&self) -> &PromptCacheOptions {
+        &self.cache_options
+    }
+
+    /// Install a per-request dynamic reasoning effort resolver. When it returns
+    /// `Some(effort)`, that effort overrides the static default on the next HTTP
+    /// request without rebuilding the backend or dropping keep-alive connections.
+    pub fn with_dynamic_reasoning_effort(
+        mut self,
+        resolver: DynamicReasoningEffortResolver,
+    ) -> Self {
+        self.reasoning_effort_resolver = Some(resolver);
+        self
+    }
+
+    fn resolve_effective_reasoning_effort(&self) -> Result<Option<String>, BackendError> {
+        if let Some(resolver) = &self.reasoning_effort_resolver
+            && let Some(effort) = resolver()
+        {
+            let trimmed = effort.trim();
+            if !trimmed.is_empty() {
+                return Ok(Some(trimmed.to_owned()));
+            }
+        }
+        Ok(self.reasoning_effort.clone())
+    }
+
     /// Encode the exact production JSON request body that `complete_openai` sends
     /// over the wire. Shared by live execution and contract verification tests.
     pub fn encode_request_preview(
@@ -1576,6 +1657,7 @@ impl OpenAiCompatibleBackend {
                 }
                 caps
             });
+        let effective_reasoning_effort = self.resolve_effective_reasoning_effort()?;
         let options = protocols::RequestOptions {
             wire_api,
             model,
@@ -1584,10 +1666,11 @@ impl OpenAiCompatibleBackend {
                 .as_ref()
                 .map(|(provider, _)| provider.as_str()),
             dialect: self.dialect,
-            reasoning_effort: self.reasoning_effort.as_deref(),
+            reasoning_effort: effective_reasoning_effort.as_deref(),
             verbosity: self.verbosity.as_deref(),
             temperature: self.temperature,
             vision_detail: self.vision_detail.as_deref(),
+            cache: Some(&self.cache_options),
             capabilities,
             descriptor: descriptor.as_ref(),
         };
@@ -1746,6 +1829,7 @@ impl OpenAiCompatibleBackend {
         let model = request.model.unwrap_or(&self.model);
         let (mut body, route, wire_api, capabilities, descriptor) =
             self.prepare_openai_request(&request, model)?;
+        let effective_reasoning_effort = self.resolve_effective_reasoning_effort()?;
         let options = protocols::RequestOptions {
             wire_api,
             model,
@@ -1754,17 +1838,20 @@ impl OpenAiCompatibleBackend {
                 .as_ref()
                 .map(|(provider, _)| provider.as_str()),
             dialect: self.dialect,
-            reasoning_effort: self.reasoning_effort.as_deref(),
+            reasoning_effort: effective_reasoning_effort.as_deref(),
             verbosity: self.verbosity.as_deref(),
             temperature: self.temperature,
             vision_detail: self.vision_detail.as_deref(),
+            cache: Some(&self.cache_options),
             capabilities,
             descriptor: descriptor.as_ref(),
         };
-        // ZE-225: Responses and Codex key their prompt cache by session, so a
-        // session's turns land on the same cache shard. Ad-hoc calls outside a
-        // session (the `legacy` scope) and DeepSeek's dialect send no key.
+        // ZE-225: Responses and Codex key their prompt cache by session when no
+        // explicit `prompt_cache_key` override was configured, so a session's
+        // turns land on the same cache shard. Ad-hoc calls outside a session
+        // (the `legacy` scope) and DeepSeek's dialect send no fallback key.
         if wire_api == OpenAiWireApi::Responses
+            && body.get("prompt_cache_key").is_none()
             && control.scope.session_id != RequestScope::LEGACY_SESSION
             && !control.scope.session_id.is_empty()
             && self.dialect != Some(crate::providers::Dialect::DeepSeek)

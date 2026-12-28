@@ -58,7 +58,7 @@ pub use model::{
     LifecycleReceipt, LifecycleRequest, LifecycleStatus, LocalWindowEntry, MAX_ACTION_BATCH_STEPS,
     ObserveOptions, ObservedFrame, RuntimeConfig, SnapshotFreshness, SnapshotResponse,
     TargetEndpoint, TargetGeometry, TargetOrigin, TargetPresence, TargetRecord, WatchEvent,
-    WireObservedFrame, normalize_scope, now_unix_ms,
+    WireObservedFrame, is_default_phone_display_name, normalize_scope, now_unix_ms,
 };
 pub use runtime::{CatalogWatcher, DeviceRuntime};
 pub use schema_projection::{

@@ -96,7 +96,9 @@ async function startSingleTargetProvider({ busDir }) {
 async function makeService({ workDir }) {
   const service = createDiveService({
     localDriver: createE5LocalDriver(),
-    env: { KIKI_CUA_BUS_DIR: path.join(workDir, 'providers') },
+    env: { KIKI_CUA_BUS_DIR: path.join(workDir, 'providers'), PATH: '' },
+    homeDir: path.join(workDir, 'home'),
+    cliRepoRoot: path.join(workDir, 'repo'),
     dataDir: path.join(workDir, 'state'),
   });
   const slots = createDiveSlotHandlers(service);

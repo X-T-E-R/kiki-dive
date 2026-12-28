@@ -306,6 +306,7 @@ struct PendingCall {
     id: Option<String>,
     name: Option<String>,
     arguments: String,
+    ready_emitted: bool,
 }
 
 #[derive(Default)]
@@ -433,6 +434,55 @@ fn validate_json(payload: &Value) -> Result<Vec<ToolCall>, BackendError> {
 }
 
 impl Stream {
+    fn try_emit_ready(
+        call: &mut PendingCall,
+        allow_empty_args: bool,
+        sink: &mut dyn FnMut(ProviderEvent) -> Result<(), BackendError>,
+    ) -> Result<(), BackendError> {
+        if call.ready_emitted {
+            return Ok(());
+        }
+        let (Some(call_id), Some(name)) = (&call.id, &call.name) else {
+            return Ok(());
+        };
+        let parsed = if call.arguments.trim().is_empty() {
+            allow_empty_args.then(|| json!({}))
+        } else {
+            super::parse_complete_tool_call_arguments(&call.arguments)
+        };
+        if let Some(arguments) = parsed {
+            call.ready_emitted = true;
+            sink(ProviderEvent::ToolCallReady {
+                call_id: call_id.clone(),
+                name: name.clone(),
+                arguments,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn flush_ready_in_order(
+        &mut self,
+        allow_empty_args: bool,
+        stream_terminal: bool,
+        sink: &mut dyn FnMut(ProviderEvent) -> Result<(), BackendError>,
+    ) -> Result<(), BackendError> {
+        let mut expected_next_index = 0_u64;
+        for (&index, call) in &mut self.calls {
+            if call.id.is_none() || call.name.is_none() {
+                break;
+            }
+            if !stream_terminal {
+                if index != expected_next_index {
+                    break;
+                }
+                expected_next_index = index + 1;
+            }
+            Self::try_emit_ready(call, allow_empty_args, sink)?;
+        }
+        Ok(())
+    }
+
     fn event(
         &mut self,
         data: &[u8],
@@ -509,6 +559,7 @@ impl Stream {
             return Err(invalid("Chat delta must be an object"));
         }
         if let Some(content) = string_field(delta, "content")?.filter(|s| !s.is_empty()) {
+            self.flush_ready_in_order(false, false, sink)?;
             self.completion.content.push_str(content);
             sink(ProviderEvent::TextDelta {
                 delta: content.to_owned(),
@@ -568,11 +619,16 @@ impl Stream {
                     name: call.name.clone(),
                     arguments_delta: arguments_delta.to_owned(),
                 })?;
+                self.flush_ready_in_order(false, false, sink)?;
             }
         }
         if let Some(reason) = string_field(choice, "finish_reason")? {
             match reason {
-                "stop" | "tool_calls" | "length" => self.finish_reason = Some(reason.to_owned()),
+                "stop" | "tool_calls" => {
+                    self.flush_ready_in_order(true, true, sink)?;
+                    self.finish_reason = Some(reason.to_owned());
+                }
+                "length" => self.finish_reason = Some(reason.to_owned()),
                 "content_filter" => {
                     return Err(invalid(
                         "Chat output filtered (finish_reason=content_filter)",
@@ -601,6 +657,7 @@ impl Stream {
             return Err(invalid("Chat finish_reason does not match tool calls"));
         }
         let mut ids = BTreeSet::new();
+        let mut truncated_placeholder_ids = BTreeSet::new();
         for (_, pending) in self.calls {
             // A call cut by the output limit is reported (never dispatched);
             // one cut before its ID or name has nothing to answer.
@@ -613,13 +670,17 @@ impl Stream {
             let name = pending
                 .name
                 .ok_or_else(|| invalid("Chat tool call has no name"))?;
-            let arguments = if truncated
-                && !serde_json::from_str::<Value>(&pending.arguments).is_ok_and(|v| v.is_object())
-            {
+            let args_valid = serde_json::from_str::<Value>(&pending.arguments)
+                .is_ok_and(|value| value.is_object());
+            let is_truncated_placeholder = truncated && !args_valid;
+            let arguments = if is_truncated_placeholder {
                 "{}"
             } else {
                 &pending.arguments
             };
+            if is_truncated_placeholder {
+                truncated_placeholder_ids.insert(id.clone());
+            }
             self.completion
                 .tool_calls
                 .push(completed_call(&id, &name, arguments, &mut ids)?);
@@ -638,6 +699,9 @@ impl Stream {
             })?;
         }
         for call in &self.completion.tool_calls {
+            if truncated_placeholder_ids.contains(&call.id) {
+                continue;
+            }
             sink(ProviderEvent::ToolCallDone { call: call.clone() })?;
         }
         if let Some(usage) = self.completion.usage {

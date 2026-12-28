@@ -612,7 +612,11 @@ mod tests {
             VoiceHostKind::Embedded,
             true,
         );
-        let server = simulated_service(dir.path().join("deskdive.toml"), AppConfig::default(), false)
+        let server = simulated_service(
+            dir.path().join(deskdive::config::PRIMARY_CONFIG_FILE_NAME),
+            AppConfig::default(),
+            false,
+        )
             .await
             .with_voice_runtime(Arc::clone(&voice));
         let endpoint = offline_pipe("speech-while-connecting");

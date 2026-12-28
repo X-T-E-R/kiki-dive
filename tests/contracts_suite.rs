@@ -775,25 +775,7 @@ fn the_panel_can_request_a_card_but_cannot_answer_it() {
 }
 
 #[tokio::test]
-async fn the_console_orders_all_four_tabs_and_self_check_requires_no_key() {
-    use deskdive::{
-        i18n::{I18nCatalog, Locale, MsgKey},
-        tui::Tab::{self, *},
-    };
-    assert_eq!(Tab::ALL, [Live, Models, Activity, System]);
-    for locale in Locale::ALL {
-        let catalog = I18nCatalog::new(locale);
-        let expected = [
-            (MsgKey::TabLive, MsgKey::TabLiveCompact),
-            (MsgKey::TabModels, MsgKey::TabModelsCompact),
-            (MsgKey::TabActivity, MsgKey::TabActivityCompact),
-            (MsgKey::TabSystem, MsgKey::TabSystemCompact),
-        ];
-        for (tab, (full, compact)) in Tab::ALL.into_iter().zip(expected) {
-            assert_eq!(tab.title(catalog, false), catalog.text(full));
-            assert_eq!(tab.title(catalog, true), catalog.text(compact));
-        }
-    }
+async fn hud_self_check_requires_no_key() {
     let desktop = deskdive::desktop::FakeDesktop::new();
     let overlay = deskdive::overlay::NoopOverlay::new();
     let check = deskdive::diagnostics::hud_self_check(&desktop, &overlay)
@@ -918,40 +900,6 @@ async fn typed_command_waits_for_the_turn_and_reset_retires_only_the_old_session
         }
     );
     assert_eq!(*io.retired.lock().unwrap(), [old.session_id]);
-}
-
-#[test]
-fn doctor_auth_is_explicit_and_does_not_claim_a_successful_probe() {
-    let home = tempfile::tempdir().unwrap();
-    let config = home.path().join("deskdive.toml");
-    std::fs::write(&config, "version = 1\n[routing]\n").unwrap();
-    let run = |auth| {
-        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_deskdive"));
-        command
-            .env_clear()
-            .env("HOME", home.path())
-            .env("USERPROFILE", home.path())
-            .current_dir(home.path())
-            .args(["doctor", "--json", "--config"])
-            .arg(&config);
-        if auth {
-            command.arg("--auth");
-        }
-        let output = command.output().unwrap();
-        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        (output.status, report)
-    };
-    let (_, auth) = run(true);
-    assert_eq!(auth["status"], "issues");
-    let (status, public) = run(false);
-    assert!(status.success());
-    assert!(
-        public["checks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|c| c["name"] != "realtime_auth")
-    );
 }
 
 async fn wait_for_inputs(io: &Harness, count: usize) {

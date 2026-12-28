@@ -147,6 +147,11 @@ fn normalize(event: &ProviderEvent) -> String {
             name,
             arguments_delta,
         } => format!("tool_delta {call_id:?} {name:?} {arguments_delta}"),
+        ProviderEvent::ToolCallReady {
+            call_id,
+            name,
+            arguments,
+        } => format!("tool_ready {call_id} {name} {arguments}"),
         ProviderEvent::ToolCallDone { call } => {
             format!("tool {} {} {}", call.id, call.name, call.arguments)
         }
@@ -278,6 +283,7 @@ fn chat_text_then_tool_call() {
             r#"created Some("chat319") Some("gpt-4.1")"#,
             "text BEFORE_TOOL_319",
             r#"tool_delta Some("durable_read_319") Some("read_file") {"path": "input.txt"}"#,
+            r#"tool_ready durable_read_319 read_file {"path":"input.txt"}"#,
             "text_done BEFORE_TOOL_319",
             r#"tool durable_read_319 read_file {"path":"input.txt"}"#,
             r#"completed Some("chat319") Some("gpt-4.1")"#,
@@ -351,6 +357,7 @@ fn chat_minimal_chunks_without_id_or_model() {
         &[
             "created None None",
             r#"tool_delta Some("search-call-319") Some("find") {"pattern": "**/*.rs", "path": "fixture", "ignore": true, "hidden": true}"#,
+            r#"tool_ready search-call-319 find {"hidden":true,"ignore":true,"path":"fixture","pattern":"**/*.rs"}"#,
             r#"tool search-call-319 find {"hidden":true,"ignore":true,"path":"fixture","pattern":"**/*.rs"}"#,
             "completed None None",
         ],
@@ -409,6 +416,7 @@ fn chat_stop_with_tool_calls_is_accepted() {
             r#"created Some("chat319") Some("gpt-4.1")"#,
             "text BEFORE_TOOL_319",
             r#"tool_delta Some("durable_read_319") Some("read_file") {"path": "input.txt"}"#,
+            r#"tool_ready durable_read_319 read_file {"path":"input.txt"}"#,
             "text_done BEFORE_TOOL_319",
             r#"tool durable_read_319 read_file {"path":"input.txt"}"#,
             r#"completed Some("chat319") Some("gpt-4.1")"#,
@@ -429,6 +437,7 @@ fn responses_function_call_item() {
         &r,
         &[
             r#"created Some("1") Some("gpt-4.1")"#,
+            r#"tool_ready SLOW_A write_file {"content":"SLOW_A","path":"marker.txt"}"#,
             r#"tool SLOW_A write_file {"content":"SLOW_A","path":"marker.txt"}"#,
             r#"completed Some("1") Some("gpt-4.1")"#,
         ],
@@ -497,6 +506,7 @@ fn anthropic_thinking_text_and_tool_use() {
             "reasoning SIGNED_THOUGHT_319",
             "text BEFORE_TOOL_319",
             r#"tool_delta Some("durable_read_319") Some("read_file") "#,
+            r#"tool_ready durable_read_319 read_file {"path":"input.txt"}"#,
             "text_done BEFORE_TOOL_319",
             r#"tool durable_read_319 read_file {"path":"input.txt"}"#,
             "usage 7/4/11",
@@ -704,6 +714,7 @@ fn gemini_thought_text_and_function_call() {
             "reasoning SIGNED_THOUGHT_319",
             "text BEFORE_TOOL_319",
             r#"tool_delta Some("durable_read_319") Some("read_file") {"path":"input.txt"}"#,
+            r#"tool_ready durable_read_319 read_file {"path":"input.txt"}"#,
             "text_done BEFORE_TOOL_319",
             r#"tool durable_read_319 read_file {"path":"input.txt"}"#,
             r#"completed Some("google319") Some("gemini-2.5-flash")"#,
@@ -765,6 +776,7 @@ fn gemini_streams_without_finish_reason_fail() {
             r#"created Some("google319") Some("gemini-2.5-flash")"#,
             "text INTERRUPTED_PARTIAL_319",
             r#"tool_delta Some("incomplete_write_319") Some("write_file") {"content":"must not execute","path":"NEVER.txt"}"#,
+            r#"tool_ready incomplete_write_319 write_file {"content":"must not execute","path":"NEVER.txt"}"#,
         ],
     );
     assert!(!r.trace.iter().any(|t| t.starts_with("tool ")));

@@ -20,6 +20,9 @@ use cua_brain::key_ref::EnvAndFileKeyStore;
 use cua_brain::local_guard::check_endpoint_str;
 use cua_brain::routing::{BrainError, RoleRoute};
 use cua_brain::skydive::{NegotiatedToolSet, SharedToolAuthorization};
+use cua_brain::thinking::{
+    AdaptiveThinkingConfig, AdaptiveThinkingController, ThinkingStepFeedback,
+};
 use cua_brain::zenpi_bridge::zenpi;
 use cua_brain::zenpi_bridge::zenpi::input_queue::{InputKind, InputPort, QueueMode};
 use cua_brain::zenpi_bridge::zenpi::protocol::{
@@ -27,13 +30,14 @@ use cua_brain::zenpi_bridge::zenpi::protocol::{
 };
 use cua_brain::zenpi_bridge::{
     BackendRequestOverrides, CatalogToolOutput, CatalogToolSpec, MeteredVisionBackend,
-    RootTurnOutcome, SESSION_BUDGET_EXCEEDED, VisionFrameSlot, ZenpiBridgeConfig,
-    ZenpiContextProvider, ZenpiFallbackPort, ZenpiToolCatalog, build_zenpi_backend_with_overrides,
-    install_on_idle_agent, resolve_zenpi_reasoning_effort, run_root_turn_with_fallback,
-    run_root_turn_with_fallback_tracked,
+    RootTurnOutcome, SESSION_BUDGET_EXCEEDED, TurnTimingSummary, VisionFrameSlot,
+    ZenpiBridgeConfig, ZenpiContextProvider, ZenpiFallbackPort, ZenpiToolCatalog,
+    build_zenpi_openai_backend_with_thinking, install_on_idle_agent,
+    latest_request_record_from_turns, resolve_zenpi_reasoning_effort, run_root_turn_with_fallback,
+    run_root_turn_with_fallback_tracked, summarize_request_timing,
 };
 use cua_contract::{
-    ClientIdentity, ConfigLayer, CoreAction, CoreIpcRequest, CoreIpcResponse, CursorCompositionMode,
+    ClientIdentity, CoreAction, CoreIpcRequest, CoreIpcResponse, CursorCompositionMode,
     DesktopDirectCapabilities, EffectiveA11yConfig, EffectiveMediaConfig, ExecutionEpoch,
     ExecutionReceipt, GrantOwner, IpcErrorCode, ServiceCapabilities, StepOutcome,
 };
@@ -89,8 +93,13 @@ pub struct BrainConfig {
     pub local_only: bool,
     pub monitor_id: Option<String>,
     pub post_action: deskdive::config::PostActionSettings,
+    pub initial_screen_mode: deskdive::config::InitialScreenMode,
     pub media: EffectiveMediaConfig,
     pub a11y: EffectiveA11yConfig,
+    pub vision_a11y: cua_contract::VisionA11ySettings,
+    pub adaptive_thinking: deskdive::config::AdaptiveThinkingSettings,
+    pub vision_history_hysteresis: cua_contract::VisionHistoryHysteresisConfig,
+    pub streaming_readonly_tool_prefetch: bool,
     pub chat_system_prompt: String,
     pub memory: MemoryConfig,
     /// Helper models for `read_screen`, already limited to what this chat model needs.
@@ -182,8 +191,13 @@ impl BrainConfig {
             local_only: app.local_only,
             monitor_id: app.control.monitor_id.clone(),
             post_action: app.chat.post_action,
+            initial_screen_mode: app.chat.initial_screen_mode,
             media,
             a11y,
+            vision_a11y: app.chat.vision_a11y,
+            adaptive_thinking: app.chat.adaptive_thinking.clone(),
+            vision_history_hysteresis: app.chat.vision_history_hysteresis,
+            streaming_readonly_tool_prefetch: app.chat.streaming_readonly_tool_prefetch,
             chat_system_prompt: app.chat.system_prompt.clone(),
             memory: app.memory.clone(),
             helpers,
@@ -306,42 +320,296 @@ impl BrainConfig {
     }
 }
 
-/// Screenshot settings for Chat, with the Chat defaults where the user chose nothing.
-///
-/// The settings page writes every `[media]` field whenever anything is saved, so a complete
-/// table is a snapshot: a field that still holds the page's initial value was not chosen.
+/// Screenshot settings for Chat, applying BYOK defaults (`1280 px`, JPEG Q76, 4:2:0)
+/// strictly to fields still at `ConfigLayer::Default` via real config provenance.
 pub(crate) fn resolve_chat_media(
     app: &DeskAppConfig,
     provider_name: Option<&str>,
 ) -> Result<EffectiveMediaConfig, String> {
-    let mut resolved = app
+    let resolved = app
         .resolve_media_with_sources(Some("byok"), provider_name, None)
         .map_err(|error| error.to_string())?;
-    let saved = &app.media;
-    let is_snapshot = saved.max_edge.is_some()
-        && saved.resize_filter.is_some()
-        && saved.format.is_some()
-        && saved.jpeg_quality.is_some()
-        && saved.jpeg_subsampling.is_some()
-        && saved.png_compression.is_some()
-        && saved.png_filter.is_some();
-    if is_snapshot {
-        for (field, untouched) in [
-            ("media.max_edge", saved.max_edge == Some(0)),
-            (
-                "media.jpeg_quality",
-                saved.jpeg_quality == Some(cua_contract::DEFAULT_JPEG_QUALITY),
-            ),
-        ] {
-            if untouched
-                && let Some(layer) = resolved.provenance.get_mut(field)
-                && *layer == ConfigLayer::Global
-            {
-                *layer = ConfigLayer::Default;
-            }
+    Ok(resolved.with_byok_vision_defaults().effective)
+}
+
+/// Decide whether `brain_run` should pre-capture an initial desktop frame before the
+/// first model turn. Pure-text Chat prompts under `InitialScreenMode::Auto` skip
+/// `observe_initial()` (zero screenshots), while Operator desktop tasks, visual/action
+/// Chat prompts, and `InitialScreenMode::Always` pre-capture immediately.
+#[must_use]
+pub fn should_capture_initial_screen(
+    mode: deskdive::config::InitialScreenMode,
+    is_operator: bool,
+    operator_includes_local: bool,
+    desktop_enabled: bool,
+    prompt: &str,
+) -> bool {
+    if !desktop_enabled || !operator_includes_local {
+        return false;
+    }
+    match mode {
+        deskdive::config::InitialScreenMode::Never => false,
+        deskdive::config::InitialScreenMode::Always => true,
+        deskdive::config::InitialScreenMode::Auto => {
+            is_operator || prompt_suggests_desktop_or_vision(prompt)
         }
     }
-    Ok(resolved.with_byok_vision_defaults().effective)
+}
+
+/// Context-aware classifier returning `true` when `prompt` expresses live desktop,
+/// visual, selection, or GUI-action intent, and `false` for pure-text knowledge,
+/// algorithm, code, translation, math, or conceptual Q&A prompts.
+#[must_use]
+pub fn prompt_suggests_desktop_or_vision(prompt: &str) -> bool {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+
+    // 1. Explicit desktop target / tool markers always require live context.
+    const TARGET_MARKERS: &[&str] = &[
+        "local:desktop",
+        "local:primary",
+        "monitor_id",
+        "desktop_observe",
+        "desktop_act",
+        "ui_press",
+        "ui_set",
+        "ui_focus",
+        "launch_app",
+        "focus_window",
+        "list_windows",
+    ];
+    if TARGET_MARKERS.iter().any(|m| lower.contains(m)) {
+        return true;
+    }
+
+    // 2. Unambiguous live desktop, screen, selection, or GUI-manipulation cues.
+    const ZH_STRONG_CUES: &[&str] = &[
+        "屏幕",
+        "桌面",
+        "截图",
+        "截屏",
+        "任务栏",
+        "托盘",
+        "弹窗",
+        "弹框",
+        "对话框",
+        "输入框",
+        "搜索框",
+        "地址栏",
+        "文本框",
+        "滚动条",
+        "标签页",
+        "光标",
+        "鼠标",
+        "键盘",
+        "快捷键",
+        "显示器",
+        "前景窗口",
+        "当前窗口",
+        "这个窗口",
+        "打开的窗口",
+        "切换窗口",
+        "关闭窗口",
+        "窗口标题",
+        "应用窗口",
+        "画面",
+        "图上",
+        "图里",
+        "这张图",
+        "左上角",
+        "右上角",
+        "左下角",
+        "右下角",
+        "当前打开",
+        "正在打开",
+        "正在运行",
+        "打开的应用",
+        "开了什么",
+        "开了啥",
+        "帮我看下",
+        "看下屏",
+        "看看屏",
+        "选中的",
+        "高亮的",
+        "剪贴板",
+        "电脑上",
+        "界面上",
+        "页面上",
+        "网页上",
+        "点击",
+        "单击",
+        "双击",
+        "右键",
+        "点一下",
+        "帮我点",
+        "点开",
+        "拖拽",
+        "拖动",
+        "勾选",
+        "取消勾选",
+        "最小化",
+        "最大化",
+        "切屏",
+        "打字",
+        "键入",
+        "按下",
+        "按一下",
+        "帮我按",
+        "粘贴到",
+        "复制到",
+        "帮我填",
+        "填一下",
+        "帮我操作",
+        "打开应用",
+        "打开软件",
+        "打开记事本",
+        "打开计算器",
+        "打开设置",
+        "打开微信",
+        "打开浏览器",
+        "帮我打开",
+        "输入到",
+        "帮我输入",
+        "在这里输入",
+        "输入一下",
+        "输入文字",
+    ];
+    if ZH_STRONG_CUES.iter().any(|cue| trimmed.contains(cue)) {
+        return true;
+    }
+
+    const EN_STRONG_PHRASES: &[&str] = &[
+        "screenshot",
+        "screenshots",
+        "taskbar",
+        "keystroke",
+        "hotkey",
+        "textbox",
+        "checkbox",
+        "scrollbar",
+        "double-click",
+        "right-click",
+        "double click",
+        "right click",
+        "on my screen",
+        "on the screen",
+        "what's on",
+        "whats on",
+        "my desktop",
+        "this window",
+        "current window",
+        "open windows",
+        "visible windows",
+        "all windows",
+        "my windows",
+        "switch windows",
+        "focus window",
+        "active window",
+        "this dialog",
+        "this popup",
+        "this app",
+        "this page",
+        "selected text",
+        "currently selected",
+        "what i selected",
+        "my selection",
+        "highlighted text",
+        "click the",
+        "click on",
+        "click button",
+        "type into",
+        "type in the",
+        "type text",
+        "press ctrl",
+        "press alt",
+        "press enter",
+        "press esc",
+        "scroll down",
+        "scroll up",
+        "drag the",
+        "open app",
+        "open chrome",
+        "open edge",
+        "open notepad",
+        "open calculator",
+        "open settings",
+        "open browser",
+        "switch to the",
+        "minimize the",
+        "maximize the",
+        "look at my",
+        "look at the screen",
+        "look at the window",
+    ];
+    if EN_STRONG_PHRASES.iter().any(|phrase| lower.contains(phrase)) {
+        return true;
+    }
+
+    // 3. Conceptual / algorithm / coding questions must not be hijacked by ambiguous nouns
+    // like "窗口" ("滑动窗口算法"), "window" ("TCP sliding window"), or "press".
+    const CONCEPTUAL_MARKERS: &[&str] = &[
+        "解释",
+        "什么是",
+        "原理",
+        "时间复杂度",
+        "空间复杂度",
+        "算法",
+        "定义",
+        "区别",
+        "怎么写",
+        "写一个",
+        "代码",
+        "函数",
+        "实现一个",
+        "翻译",
+        "explain",
+        "what is",
+        "algorithm",
+        "complexity",
+        "definition",
+        "how does",
+        "difference between",
+        "write a",
+        "implement",
+        "translate",
+    ];
+    if CONCEPTUAL_MARKERS.iter().any(|m| lower.contains(m)) {
+        return false;
+    }
+
+    // 4. Contextual UI nouns count only when paired with a deictic or imperative cue.
+    const ZH_CONTEXTUAL_UI: &[&str] = &[
+        "按钮", "图标", "控件", "菜单", "画布", "网页", "页面", "浏览器", "界面", "窗口", "文字",
+    ];
+    const ZH_DEICTIC_OR_IMPERATIVE: &[&str] = &[
+        "帮我", "当前", "这个", "那个", "现在", "左边", "右边", "上面", "下面", "中间", "列出",
+        "读一下", "看一下", "看看", "找一下", "切到", "切换到", "关掉",
+    ];
+    if ZH_CONTEXTUAL_UI.iter().any(|noun| trimmed.contains(noun))
+        && ZH_DEICTIC_OR_IMPERATIVE.iter().any(|cue| trimmed.contains(cue))
+    {
+        return true;
+    }
+
+    const EN_CONTEXTUAL_UI: &[&str] = &[
+        "screen", "desktop", "window", "button", "dialog", "popup", "browser", "tab", "canvas",
+        "cursor", "mouse", "menu", "toolbar", "sidebar",
+    ];
+    const EN_DEICTIC_OR_IMPERATIVE: &[&str] = &[
+        "my", "this", "current", "click", "open", "close", "focus", "switch", "read", "check",
+        "show", "find", "list", "inspect", "see", "look", "view", "capture", "grab", "watch",
+    ];
+    const EN_DIRECT_MOUSE_VERBS: &[&str] = &["click", "drag", "scroll"];
+    let has_word = |words: &[&str]| {
+        lower
+            .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+            .any(|word| !word.is_empty() && words.contains(&word))
+    };
+    has_word(EN_DIRECT_MOUSE_VERBS)
+        || (has_word(EN_CONTEXTUAL_UI) && has_word(EN_DEICTIC_OR_IMPERATIVE))
 }
 
 fn resolve_role_route(
@@ -1631,12 +1899,206 @@ impl LiveSteerBridge {
     }
 }
 
+/// Convert `[chat.adaptive_thinking]` settings into a route-aware [`AdaptiveThinkingConfig`].
+pub(crate) fn adaptive_thinking_config_for_route(
+    route: &ResolvedRoute,
+    settings: &deskdive::config::AdaptiveThinkingSettings,
+) -> AdaptiveThinkingConfig {
+    let mut cfg = match settings.mode {
+        cua_contract::ThinkingPolicyMode::Fixed => AdaptiveThinkingConfig::default(),
+        cua_contract::ThinkingPolicyMode::Adaptive => {
+            AdaptiveThinkingConfig::adaptive_for_route(route)
+        }
+    };
+    if let Some(baseline) = settings
+        .baseline_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cfg.baseline_effort = baseline.to_owned();
+    }
+    if !settings.cruise_effort.trim().is_empty() {
+        cfg.cruise_effort = settings.cruise_effort.trim().to_owned();
+    }
+    cfg.sticky_steps = settings.sticky_steps;
+    cfg.calm_steps = settings.calm_steps;
+    cfg
+}
+
+/// Strictly map a committed tool output JSON to [`ThinkingStepFeedback`].
+///
+/// Only genuinely verified state-advancing actions earn [`ThinkingStepFeedback::VerifiedProgress`];
+/// pure read-only queries, `applied_unverified` steps, and unrelated `full_only_change` never
+/// increment calm progress.
+pub(crate) fn classify_committed_tool_output_feedback(
+    name: &str,
+    is_error: bool,
+    output: &Value,
+) -> Option<ThinkingStepFeedback> {
+    if is_error || output.get("ok").and_then(Value::as_bool) == Some(false) {
+        let code = output
+            .get("error_code")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let effect = output
+            .get("effect")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if code.contains("ambiguous") || effect.contains("ambiguous") {
+            return Some(ThinkingStepFeedback::AmbiguousTarget);
+        }
+        return Some(ThinkingStepFeedback::ToolError);
+    }
+    match name {
+        "desktop_act" => {
+            if output.get("dry_run").and_then(Value::as_bool) == Some(true) {
+                return None;
+            }
+            let model_json = output
+                .get("_model_text")
+                .and_then(Value::as_str)
+                .and_then(|s| serde_json::from_str::<Value>(s).ok());
+            let view = model_json.as_ref().unwrap_or(output);
+            let state = view.get("state").and_then(Value::as_str);
+            if state == Some("planned_dry_run") {
+                return None;
+            }
+            let effect = output
+                .get("effect")
+                .and_then(Value::as_str)
+                .or_else(|| view.get("effect").and_then(Value::as_str));
+            if effect == Some("planned") {
+                return None;
+            }
+            if effect == Some("suspected_noop") {
+                return Some(ThinkingStepFeedback::SuspectedNoop);
+            }
+            if effect == Some("refused") || state == Some("not_executed") {
+                return Some(ThinkingStepFeedback::ToolError);
+            }
+            let any_applied_unverified = output
+                .get("receipt")
+                .and_then(|r| r.get("items"))
+                .and_then(Value::as_array)
+                .is_some_and(|items| {
+                    items.iter().any(|it| {
+                        it.get("outcome").and_then(Value::as_str) == Some("applied_unverified")
+                    })
+                });
+            if any_applied_unverified {
+                return None;
+            }
+            let executed = output
+                .get("executed")
+                .and_then(Value::as_u64)
+                .or_else(|| view.get("executed").and_then(Value::as_u64))
+                .or_else(|| {
+                    output
+                        .get("receipt")
+                        .and_then(|r| r.get("items"))
+                        .and_then(Value::as_array)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter(|it| {
+                                    it.get("outcome").and_then(Value::as_str) == Some("executed")
+                                })
+                                .count() as u64
+                        })
+                })
+                .unwrap_or(0);
+            if executed == 0 {
+                return None;
+            }
+            let screen_change = output
+                .get("screen_change")
+                .and_then(Value::as_str)
+                .or_else(|| view.get("screen_change").and_then(Value::as_str));
+            let change = view.get("change").or_else(|| output.get("change"));
+            let roi = change.and_then(|c| c.get("roi")).and_then(Value::as_bool);
+            let full = change.and_then(|c| c.get("full")).and_then(Value::as_bool);
+            let window_changed = change
+                .and_then(|c| c.get("window"))
+                .and_then(Value::as_bool)
+                == Some(true)
+                || change
+                    .and_then(|c| c.get("window_title"))
+                    .and_then(Value::as_bool)
+                    == Some(true);
+            if screen_change == Some("unchanged")
+                || (roi == Some(false) && !window_changed && full != Some(true))
+                || (full == Some(false) && !window_changed && roi != Some(true))
+            {
+                return Some(ThinkingStepFeedback::UnchangedScreen);
+            }
+            if screen_change == Some("full_only_change") && !window_changed {
+                return None;
+            }
+            let verified_change = roi == Some(true)
+                || window_changed
+                || (roi.is_none() && full == Some(true))
+                || matches!(
+                    screen_change,
+                    Some("meaningful_change" | "window_changed" | "window_title_changed")
+                );
+            if verified_change && state.is_none_or(|s| s == "executed") {
+                return Some(ThinkingStepFeedback::VerifiedProgress);
+            }
+            None
+        }
+        "launch_app" | "open_url" | "focus_window" | "set_window_state" | "set_window_bounds"
+        | "ui_press" | "ui_set" | "ui_focus" => {
+            let effect = output.get("effect").and_then(Value::as_str);
+            if effect == Some("suspected_noop") {
+                return Some(ThinkingStepFeedback::SuspectedNoop);
+            }
+            if effect == Some("refused") {
+                return Some(ThinkingStepFeedback::ToolError);
+            }
+            if matches!(effect, Some("unverifiable" | "unknown" | "planned")) {
+                return None;
+            }
+            let executed = output
+                .get("executed")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if executed > 0 {
+                Some(ThinkingStepFeedback::VerifiedProgress)
+            } else {
+                None
+            }
+        }
+        // Pure read-only queries (`list_windows`, `desktop_observe`, workspace reads)
+        // and host-delivery tools never vote to lower reasoning effort.
+        _ => None,
+    }
+}
+
+/// Map a tool invocation result to [`ThinkingStepFeedback`] (helper for unit tests).
+#[cfg(test)]
+pub(crate) fn classify_thinking_feedback_for_tool(
+    name: &str,
+    result: &Result<CatalogToolOutput, zenpi::tools::ToolError>,
+) -> Option<ThinkingStepFeedback> {
+    match result {
+        Err(_) => Some(ThinkingStepFeedback::ToolError),
+        Ok(out) => classify_committed_tool_output_feedback(name, false, &out.output),
+    }
+}
+
 /// Catalog decorator that enforces `RedirectCorrection` preemption on remaining abandoned
-/// tool calls in a batch and flushes coalesced `SteeringMailbox` updates right at every
-/// tool step boundary before `zenpi` evaluates `input_boundary`.
+/// tool calls in a batch and flushes coalesced `SteeringMailbox` updates at committed
+/// tool step boundaries. While `in_flight_stream` is `true` (speculative streaming
+/// read-only prefetch), calls execute as pure read-only passthrough with zero task-state,
+/// telemetry, or thinking-controller mutations.
 struct SteerAwareZenpiCatalog {
     inner: Arc<dyn ZenpiToolCatalog>,
     steer: LiveSteerBridge,
+    desktop: Arc<DesktopE1Runtime>,
+    in_flight_stream: Arc<AtomicBool>,
 }
 
 impl ZenpiToolCatalog for SteerAwareZenpiCatalog {
@@ -1651,7 +2113,16 @@ impl ZenpiToolCatalog for SteerAwareZenpiCatalog {
         arguments: Value,
     ) -> BoxFuture<'a, Result<CatalogToolOutput, zenpi::tools::ToolError>> {
         Box::pin(async move {
+            // Speculative streaming prefetch: never mutate telemetry, early_finish,
+            // steer mailbox, or thinking controller until the turn actually commits.
+            if self.in_flight_stream.load(Ordering::Acquire) {
+                return self.inner.invoke(name, meta, arguments).await;
+            }
+            if name != "desktop_act" {
+                self.desktop.clear_early_finish();
+            }
             if self.steer.is_redirect_preempted() {
+                self.desktop.clear_early_finish();
                 self.steer.flush_coalesced_to_input_port();
                 let notice = json!({
                     "ok": false,
@@ -1688,7 +2159,15 @@ pub struct BrainRunTelemetry {
     pub reasoning_tokens: u64,
     pub cached_tokens: u64,
     pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_ttft_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_to_visible_ms: Option<u64>,
+    pub first_visible_text_ms: Option<u64>,
+    pub first_complete_tool_call_ms: Option<u64>,
     pub first_action_ms: Option<u64>,
+    pub first_verified_effect_ms: Option<u64>,
+    pub completed_ms: Option<u64>,
     pub turns: usize,
     pub steps_executed: usize,
 }
@@ -1946,6 +2425,170 @@ struct RouteBoundBackend {
     binding: SharedBackend,
     steer: LiveSteerBridge,
     reporter: Arc<TurnReporter>,
+    desktop: Arc<DesktopE1Runtime>,
+    is_operator: bool,
+    eligible_early_finish_call_id: Mutex<Option<String>>,
+    in_flight_stream: Arc<AtomicBool>,
+    thinking_controller: Option<AdaptiveThinkingController>,
+    committed_feedback_state: Mutex<CommittedFeedbackState>,
+}
+
+#[derive(Default)]
+struct CommittedFeedbackState {
+    processed_turn_ids: std::collections::BTreeSet<String>,
+    call_meta_by_id: std::collections::BTreeMap<String, (String, String)>,
+    recent_non_progress_sigs: Vec<String>,
+}
+
+struct StreamInFlightGuard(Arc<AtomicBool>);
+
+impl Drop for StreamInFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl RouteBoundBackend {
+    fn commit_tool_feedback(&self, turns: &[zenpi::core::Turn]) {
+        let Some(controller) = &self.thinking_controller else {
+            return;
+        };
+        let mut state = self
+            .committed_feedback_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut latest_committed_readonly_last: Option<Value> = None;
+        for turn in turns {
+            if turn.role != zenpi::core::TurnRole::Tool {
+                continue;
+            }
+            if !state.processed_turn_ids.insert(turn.id.clone()) {
+                continue;
+            }
+            let Some(meta) = turn.metadata.as_ref() else {
+                continue;
+            };
+            let call_id = meta
+                .get("tool_call_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let (name, args_sig) = state
+                .call_meta_by_id
+                .get(call_id)
+                .cloned()
+                .unwrap_or_else(|| {
+                    (
+                        meta.get("tool_name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        String::new(),
+                    )
+                });
+            let is_error = meta.get("is_error").and_then(Value::as_bool) == Some(true)
+                || matches!(
+                    meta.get("outcome").and_then(Value::as_str),
+                    Some("failed" | "cancelled" | "canceled")
+                );
+            let raw_turn = serde_json::from_str::<Value>(&turn.content)
+                .unwrap_or_else(|_| Value::String(turn.content.clone()));
+            let parsed = raw_turn
+                .get("output")
+                .cloned()
+                .or_else(|| {
+                    meta.get("model_text")
+                        .and_then(Value::as_str)
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                })
+                .unwrap_or(raw_turn);
+            if name == "list_windows" && !is_error {
+                latest_committed_readonly_last = Some(json!({
+                    "tool": "list_windows",
+                    "ok": parsed.get("ok").and_then(Value::as_bool).unwrap_or(true),
+                    "effect": parsed
+                        .get("effect")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unverifiable"),
+                }));
+            } else {
+                latest_committed_readonly_last = None;
+            }
+            let raw_feedback = classify_committed_tool_output_feedback(&name, is_error, &parsed);
+            let sig = format!("{name}:{args_sig}");
+            let final_feedback = match raw_feedback {
+                Some(ThinkingStepFeedback::VerifiedProgress) => {
+                    state.recent_non_progress_sigs.clear();
+                    Some(ThinkingStepFeedback::VerifiedProgress)
+                }
+                other => {
+                    let oscillating = state
+                        .recent_non_progress_sigs
+                        .last()
+                        .is_some_and(|prev| prev == &sig)
+                        || (state.recent_non_progress_sigs.len() >= 3
+                            && state.recent_non_progress_sigs[state.recent_non_progress_sigs.len() - 2]
+                                == sig);
+                    state.recent_non_progress_sigs.push(sig);
+                    if state.recent_non_progress_sigs.len() > 8 {
+                        state.recent_non_progress_sigs.remove(0);
+                    }
+                    if oscillating {
+                        Some(ThinkingStepFeedback::RetryOscillation)
+                    } else {
+                        other
+                    }
+                }
+            };
+            if let Some(fb) = final_feedback {
+                let _ = controller.record_step_outcome(fb);
+            }
+        }
+        drop(state);
+        if let Some(last_val) = latest_committed_readonly_last {
+            let latest = self.desktop.latest_observation();
+            self.desktop.publish_tail_state(latest.as_ref(), Some(last_val), None);
+        }
+    }
+
+    fn take_verified_early_finish(
+        &self,
+        for_the_user: bool,
+        turns: &[zenpi::core::Turn],
+    ) -> Option<crate::tool_wiring::EarlyFinishSignal> {
+        let eligible_call_id = self
+            .eligible_early_finish_call_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if !for_the_user
+            || self.is_operator
+            || self.steer.mailbox.pending_count() > 0
+            || self.steer.is_redirect_preempted()
+        {
+            self.desktop.clear_early_finish();
+            return None;
+        }
+        let expected_id = eligible_call_id?;
+        let last_turn = turns.last()?;
+        if last_turn.role != zenpi::core::TurnRole::Tool {
+            self.desktop.clear_early_finish();
+            return None;
+        }
+        let meta = last_turn.metadata.as_ref()?;
+        let matches_call =
+            meta.get("tool_call_id").and_then(Value::as_str) == Some(expected_id.as_str());
+        let is_error = meta.get("is_error").and_then(Value::as_bool) == Some(true);
+        if !matches_call || is_error {
+            self.desktop.clear_early_finish();
+            return None;
+        }
+        let signal = self.desktop.take_early_finish()?;
+        if signal.call_id.as_deref() == Some(expected_id.as_str()) {
+            Some(signal)
+        } else {
+            None
+        }
+    }
 }
 
 /// What a chat turn does, as it happens.
@@ -2113,29 +2756,105 @@ impl zenpi::backend::Backend for RouteBoundBackend {
         control: &mut zenpi::backend::RequestControl<'_>,
         sink: &mut dyn FnMut(zenpi::backend::ProviderEvent) -> Result<(), zenpi::backend::BackendError>,
     ) -> Result<zenpi::backend::Completion, zenpi::backend::BackendError> {
-        self.steer.clear_redirect_preempted();
         self.reporter.tools_answered(request.turns);
         // A summary of the conversation is a request of its own, and nobody's answer.
         let for_the_user =
             control.scope.purpose != zenpi::backend::RequestPurpose::SemanticCompaction;
+        if for_the_user {
+            self.commit_tool_feedback(request.turns);
+        }
         let mut text = TextReport {
             reporter: &self.reporter,
             untold: String::new(),
             told_at: None,
         };
+        if let Some(signal) = self.take_verified_early_finish(for_the_user, request.turns) {
+            self.steer.clear_redirect_preempted();
+            // Synthetic `finish_on_success` replies emit user-visible summary text without
+            // masquerading as model `first_visible_text_ms` TTFT.
+            text.add(&signal.summary);
+            text.tell();
+            sink(zenpi::backend::ProviderEvent::TextDelta {
+                delta: signal.summary.clone(),
+            })?;
+            sink(zenpi::backend::ProviderEvent::TextDone {
+                text: signal.summary.clone(),
+            })?;
+            sink(zenpi::backend::ProviderEvent::Completed {
+                response_id: Some("early_finish".to_owned()),
+                model: self.binding.0.model().map(str::to_owned),
+            })?;
+            self.steer.flush_coalesced_to_input_port();
+            return Ok(zenpi::backend::Completion::text(signal.summary));
+        }
+        self.steer.clear_redirect_preempted();
+        let desktop_telemetry = self.desktop.telemetry();
+        self.in_flight_stream.store(true, Ordering::Release);
+        let _stream_guard = StreamInFlightGuard(Arc::clone(&self.in_flight_stream));
         let out = self
             .inner
             .complete_with_request_control(request, control, &mut |event| {
-                if let zenpi::backend::ProviderEvent::TextDelta { delta } = &event
-                    && for_the_user
-                {
-                    text.add(delta);
+                if for_the_user {
+                    match &event {
+                        zenpi::backend::ProviderEvent::ReasoningDelta { delta }
+                            if !delta.is_empty() =>
+                        {
+                            desktop_telemetry.record_reasoning_delta(wall_clock_ms());
+                        }
+                        zenpi::backend::ProviderEvent::TextDelta { delta } if !delta.is_empty() => {
+                            desktop_telemetry.record_visible_text(wall_clock_ms());
+                            text.add(delta);
+                        }
+                        zenpi::backend::ProviderEvent::TextDone { text: done_text }
+                            if !done_text.is_empty() =>
+                        {
+                            desktop_telemetry.record_visible_text(wall_clock_ms());
+                        }
+                        zenpi::backend::ProviderEvent::ToolCallReady { .. }
+                        | zenpi::backend::ProviderEvent::ToolCallDone { .. } => {
+                            desktop_telemetry.record_complete_tool_call(wall_clock_ms());
+                        }
+                        _ => {}
+                    }
                 }
                 sink(event)
             });
+        drop(_stream_guard);
         text.tell();
         if let Ok(completion) = &out {
             if for_the_user {
+                if !completion.content.is_empty() {
+                    desktop_telemetry.record_visible_text(wall_clock_ms());
+                }
+                if !completion.tool_calls.is_empty()
+                    && completion.stop_reason != zenpi::backend::StopReason::Length
+                {
+                    desktop_telemetry.record_complete_tool_call(wall_clock_ms());
+                }
+                {
+                    let mut state = self
+                        .committed_feedback_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for call in &completion.tool_calls {
+                        let args_sig =
+                            serde_json::to_string(&call.arguments).unwrap_or_default();
+                        state
+                            .call_meta_by_id
+                            .insert(call.id.clone(), (call.name.clone(), args_sig));
+                    }
+                }
+                let next_eligible = (!self.is_operator
+                    && completion.stop_reason != zenpi::backend::StopReason::Length
+                    && completion.tool_calls.len() == 1
+                    && completion.tool_calls[0].name == "desktop_act")
+                    .then(|| completion.tool_calls[0].id.clone());
+                self.desktop
+                    .set_eligible_early_finish_call_id(next_eligible.clone());
+                *self
+                    .eligible_early_finish_call_id
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = next_eligible;
                 self.reporter.tools_called(completion);
             }
             if completion.tool_calls.is_empty() {
@@ -2263,6 +2982,8 @@ struct BrainTurnReport {
     usage: Usage,
     reasoning_tokens: u64,
     turns: usize,
+    latest_request_timing: Option<TurnTimingSummary>,
+    effective_reasoning_effort: Option<String>,
     warnings: Vec<String>,
     /// Acknowledged steers the model never saw.
     undelivered: Vec<SteeringEntry>,
@@ -3032,19 +3753,18 @@ async fn execute_prompt_with_telemetry_inner(
     let direct_caps =
         permitted_direct_capabilities(direct_caps, desktop_enabled, window_list_enabled);
 
+    let in_flight_stream = Arc::new(AtomicBool::new(false));
     let vision_slot = VisionFrameSlot::new();
+    vision_slot.set_history_hysteresis(selection.vision_history_hysteresis);
     vision_slot.set_tail_input_meta(hooks.input_source.as_str(), None);
     let mut desktop_builder = DesktopE1Runtime::new(
         client.clone(),
         holder.clone(),
         task_id,
         status_capabilities,
-        // A text-only fallback reuses this observation and needs its accessibility tree.
-        route.supports_vision()
-            && selection
-                .fallback_routes
-                .iter()
-                .all(ResolvedRoute::supports_vision),
+        // Match the active primary route's vision capability; if a text-only fallback
+        // actually engages later, full-budget UIA is fetched on demand.
+        route.supports_vision(),
         // The first desktop action takes the lease, so an answer that never touches
         // the desktop neither waits for it nor blocks whoever is using it.
         None,
@@ -3057,20 +3777,32 @@ async fn execute_prompt_with_telemetry_inner(
             .or_else(|| selection.monitor_id.clone()),
     )
     .with_observe_only(operator_observe_only)
+    .with_operator_mode(is_operator)
     .with_post_action_policy(selection.post_action)
     .with_verify_roi(selection.verify_roi)
     .with_media(selection.media.clone())
     .with_a11y(selection.a11y)
+    .with_vision_a11y(selection.vision_a11y)
     .with_vision_slot(vision_slot.clone())
+    .with_in_flight_stream(Arc::clone(&in_flight_stream))
     .with_assistant_card(hooks.assistant_card.clone());
     if let Some(ref op_ctx) = operator_ctx {
         desktop_builder =
             desktop_builder.with_action_delivery_tracker(Arc::clone(&op_ctx.delivery_tracker));
     }
     let desktop = Arc::new(desktop_builder);
-    // Capture the desktop ONCE before the candidate loop ONLY when local desktop is in scope;
-    // phone/remote/pure-tools Operator tasks perform ZERO local capture!
-    if desktop_enabled && operator_includes_local {
+    // Capture the desktop ONCE before the candidate loop ONLY when local desktop is in scope
+    // AND the initial-screen policy selects pre-capture (pure-text Chat prompts under `Auto`
+    // skip `observe_initial()` for zero-screenshot fast TTFT, while `desktop_observe` remains
+    // available on demand).
+    let initial_screen_captured = should_capture_initial_screen(
+        selection.initial_screen_mode,
+        is_operator,
+        operator_includes_local,
+        desktop_enabled,
+        prompt,
+    );
+    if initial_screen_captured {
         if let Err(error) = desktop.observe_initial().await {
             tracing::debug!(%error, "Initial desktop observation unavailable before brain turn");
         }
@@ -3334,9 +4066,13 @@ async fn execute_prompt_with_telemetry_inner(
             .with_invocation_count(Arc::clone(&invocation_count))
             .with_vision_slot(vision_slot.clone(), route.supports_vision()),
     );
+    let active_thinking_controller: Arc<Mutex<Option<AdaptiveThinkingController>>> =
+        Arc::new(Mutex::new(None));
     let zenpi_catalog: Arc<dyn ZenpiToolCatalog> = Arc::new(SteerAwareZenpiCatalog {
         inner: raw_zenpi_catalog,
         steer: steer_bridge.clone(),
+        desktop: Arc::clone(&desktop),
+        in_flight_stream: Arc::clone(&in_flight_stream),
     });
     let delivery_state = ipc_delivery.state();
     let fallback_port: Arc<dyn ZenpiFallbackPort> = Arc::new(DeliveryFallbackPort::from_port(
@@ -3543,6 +4279,9 @@ async fn execute_prompt_with_telemetry_inner(
     let task_catalog = Arc::clone(&zenpi_catalog);
     let task_chat_system_prompt = chat_preferences;
     let task_request_overrides = selection.request_overrides;
+    let task_adaptive_thinking = selection.adaptive_thinking.clone();
+    let task_streaming_readonly_tool_prefetch = selection.streaming_readonly_tool_prefetch;
+    let task_thinking_controller = Arc::clone(&active_thinking_controller);
     let task_fallback_port = Arc::clone(&fallback_port);
     let task_handle = handle.clone();
     let task_observed = Arc::clone(&observed_output_or_tool);
@@ -3608,13 +4347,24 @@ async fn execute_prompt_with_telemetry_inner(
                     &candidate_route.credential,
                     store.as_ref(),
                 );
-                let base = match build_zenpi_backend_with_overrides(
+                let candidate_thinking_cfg = adaptive_thinking_config_for_route(
+                    &candidate_route,
+                    &task_adaptive_thinking,
+                );
+                let candidate_thinking_controller =
+                    AdaptiveThinkingController::new(&candidate_route, candidate_thinking_cfg);
+                *task_thinking_controller
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) =
+                    Some(candidate_thinking_controller.clone());
+                let base = match build_zenpi_openai_backend_with_thinking(
                     &candidate_route,
                     store.as_ref(),
                     candidate_policy,
                     task_request_overrides,
+                    Some(candidate_thinking_controller.clone()),
                 ) {
-                    Ok(backend) => Arc::<dyn zenpi::backend::Backend>::from(backend),
+                    Ok(backend) => Arc::new(backend) as Arc<dyn zenpi::backend::Backend>,
                     Err(brain_err) => {
                         let safe_err = redact_text(&brain_err.to_string());
                         if task_model_switch.is_some() {
@@ -3646,8 +4396,54 @@ async fn execute_prompt_with_telemetry_inner(
                     }
                 };
                 let candidate_vision = candidate_route.supports_vision();
+                let vision_mode_changed = task_desktop.is_vision_enabled() != candidate_vision;
                 task_desktop.set_vision_enabled(candidate_vision);
                 vision_slot.clear();
+                // On-demand full-budget UIA refresh ONLY when actually falling back from a
+                // vision primary route to a text-only fallback route AND the cached initial
+                // observation either skipped UIA, hit a recoverable short-budget timeout/error,
+                // or hit the compact vision-UIA node or text-length cap.
+                if desktop_enabled
+                    && initial_screen_captured
+                    && vision_mode_changed
+                    && !candidate_vision
+                {
+                    let vision_budget = task_desktop.vision_a11y_budget();
+                    let needs_full_uia_refresh = task_desktop.latest_observation().is_none_or(
+                        |meta| match &meta.accessibility {
+                            None => true,
+                            Some(ax) => match ax.status {
+                                cua_contract::AxStatus::Unavailable
+                                | cua_contract::AxStatus::Denied => false,
+                                cua_contract::AxStatus::NotRequested
+                                | cua_contract::AxStatus::TimedOut
+                                | cua_contract::AxStatus::WindowChanged => true,
+                                cua_contract::AxStatus::Ok => {
+                                    vision_budget.is_some_and(|budget| {
+                                        ax.nodes.len() >= budget.max_nodes as usize
+                                            || (budget.text_cap_chars > 0
+                                                && ax.nodes.iter().any(|node| {
+                                                    node.label.as_deref().is_some_and(|s| {
+                                                        s.chars().count() >= budget.text_cap_chars
+                                                    }) || node.value.as_deref().is_some_and(|s| {
+                                                        s.chars().count() >= budget.text_cap_chars
+                                                    })
+                                                }))
+                                    })
+                                }
+                            },
+                        },
+                    );
+                    if needs_full_uia_refresh {
+                        if let Err(error) = task_handle.block_on(task_desktop.observe_initial()) {
+                            tracing::debug!(%error, "On-demand text-fallback UIA observation failed");
+                        }
+                        vision_slot.clear();
+                    }
+                }
+                if let Some(meta) = task_desktop.latest_observation() {
+                    task_desktop.publish_tail_state(Some(&meta), None, None);
+                }
                 let candidate_initial_frame = if desktop_enabled && candidate_vision {
                     task_desktop.initial_vision_frame("Initial desktop observation")
                 } else {
@@ -3758,6 +4554,12 @@ async fn execute_prompt_with_telemetry_inner(
                     binding,
                     steer: task_steer.clone(),
                     reporter: Arc::clone(&task_reporter),
+                    desktop: Arc::clone(&task_desktop),
+                    is_operator,
+                    eligible_early_finish_call_id: Mutex::new(None),
+                    in_flight_stream: Arc::clone(&in_flight_stream),
+                    thinking_controller: Some(candidate_thinking_controller.clone()),
+                    committed_feedback_state: Mutex::new(CommittedFeedbackState::default()),
                 });
                 let pending_switch = task_model_switch.as_ref().filter(|sw| {
                     task_resume_path.is_some()
@@ -3769,13 +4571,14 @@ async fn execute_prompt_with_telemetry_inner(
                     if !sw.previous_model.is_empty() {
                         prev_route.model = Some(sw.previous_model.clone());
                     }
-                    let prev_base = match build_zenpi_backend_with_overrides(
+                    let prev_base = match build_zenpi_openai_backend_with_thinking(
                         &prev_route,
                         store.as_ref(),
                         candidate_policy,
                         task_request_overrides,
+                        None,
                     ) {
-                        Ok(b) => Arc::<dyn zenpi::backend::Backend>::from(b),
+                        Ok(b) => Arc::new(b) as Arc<dyn zenpi::backend::Backend>,
                         Err(err) => {
                             last_failure = Some(BrainTurnFailure::ModelSwitch(format!(
                                 "could not reconstruct previous connection before atomic switch: {}",
@@ -3800,12 +4603,19 @@ async fn execute_prompt_with_telemetry_inner(
                             binding: prev_binding,
                             steer: task_steer.clone(),
                             reporter: Arc::clone(&task_reporter),
+                            desktop: Arc::clone(&task_desktop),
+                            is_operator,
+                            eligible_early_finish_call_id: Mutex::new(None),
+                            in_flight_stream: Arc::clone(&in_flight_stream),
+                            thinking_controller: None,
+                            committed_feedback_state: Mutex::new(CommittedFeedbackState::default()),
                         });
                     (prev_wrapped, Some((sw.clone(), backend)))
                 } else {
                     (backend, None)
                 };
-                let mut agent = zenpi::core::Agent::new(session_store, initial_backend);
+                let mut agent = zenpi::core::Agent::new(session_store, initial_backend)
+                    .with_streaming_readonly_tool_prefetch(task_streaming_readonly_tool_prefetch);
                 if let Some(budget) = descriptor_budget {
                     agent.set_context_budget(budget);
                 }
@@ -4053,11 +4863,24 @@ async fn execute_prompt_with_telemetry_inner(
                                                 &safe_msg
                                             },
                                         );
+                                        let latest_request_timing =
+                                            latest_request_record_from_turns(agent.session().turns())
+                                                .as_ref()
+                                                .map(summarize_request_timing);
+                                        let effective_reasoning_effort =
+                                            candidate_thinking_controller
+                                                .last_wire_effort()
+                                                .or_else(|| {
+                                                    candidate_thinking_controller
+                                                        .current_wire_effort()
+                                                });
                                         return BrainTurnReport {
                                             result: Err(BrainTurnFailure::Agent(err)),
                                             usage,
                                             reasoning_tokens,
                                             turns,
+                                            latest_request_timing,
+                                            effective_reasoning_effort,
                                             warnings: delivery_warnings,
                                             undelivered,
                                             journal_bound,
@@ -4084,6 +4907,7 @@ async fn execute_prompt_with_telemetry_inner(
                                 let mut fu_usage = Usage::default();
                                 let mut fu_reasoning_tokens: u64 = 0;
                                 let fu_task_id = Uuid::new_v4();
+                                candidate_thinking_controller.reset_for_new_task();
                                 vision_slot.set_tail_input_meta(followup.source.as_str(), None);
                                 task_steer.bind_agent(
                                     agent.input_port(),
@@ -4245,17 +5069,26 @@ async fn execute_prompt_with_telemetry_inner(
                             break;
                         }
                         task_reporter.tools_answered(agent.session().turns());
+                        let latest_request_timing =
+                            latest_request_record_from_turns(agent.session().turns())
+                                .as_ref()
+                                .map(summarize_request_timing);
                         let undelivered = settle_unserved_requests(
                             &task_steer,
                             &task_deferred,
                             None,
                             "已停止",
                         );
+                        let effective_reasoning_effort = candidate_thinking_controller
+                            .last_wire_effort()
+                            .or_else(|| candidate_thinking_controller.current_wire_effort());
                         return BrainTurnReport {
                             result: Ok((candidate_route, outcome)),
                             usage,
                             reasoning_tokens,
                             turns,
+                            latest_request_timing,
+                            effective_reasoning_effort,
                             warnings: delivery_warnings,
                             undelivered,
                             journal_bound,
@@ -4326,6 +5159,8 @@ async fn execute_prompt_with_telemetry_inner(
                 usage,
                 reasoning_tokens,
                 turns,
+                latest_request_timing: None,
+                effective_reasoning_effort: None,
                 warnings: delivery_warnings,
                 undelivered,
                 journal_bound,
@@ -4545,6 +5380,8 @@ async fn execute_prompt_with_telemetry_inner(
         usage,
         reasoning_tokens,
         turns,
+        latest_request_timing,
+        effective_reasoning_effort,
         mut warnings,
         undelivered,
         ..
@@ -4557,14 +5394,43 @@ async fn execute_prompt_with_telemetry_inner(
         Ok((used_route, outcome)) => {
             let action_records = telemetry.actions();
             let last_receipt = telemetry.last_receipt();
+            let reasoning_ttft_ms = telemetry.first_reasoning_ms_since(started_ms);
+            let first_visible_text_ms = telemetry.first_visible_text_ms_since(started_ms);
+            let thinking_to_visible_ms = first_visible_text_ms
+                .zip(reasoning_ttft_ms)
+                .map(|(vis, r)| vis.saturating_sub(r));
+            let first_complete_tool_call_ms =
+                telemetry.first_complete_tool_call_ms_since(started_ms);
+            let _ = latest_request_timing;
             let first_action_ms = telemetry.first_action_ms_since(started_ms);
+            let first_verified_effect_ms = telemetry.first_verified_effect_ms_since(started_ms);
+            telemetry.record_completed(started_ms.saturating_add(elapsed_ms));
+            let completed_ms = telemetry.completed_ms_since(started_ms);
             let used_provider = used_route.provider_name.clone();
             let used_model = used_route
                 .model
                 .clone()
                 .unwrap_or_else(|| "unknown".to_owned());
-            let (effective_effort, thinking_enabled) =
-                effective_thinking_state(&used_route, &used_model);
+            let (effective_effort, thinking_enabled) = match effective_reasoning_effort {
+                Some(effort) => {
+                    let enabled = !cua_brain::thinking::is_disabled_effort(&effort);
+                    (Some(effort), enabled)
+                }
+                None => {
+                    let (static_effort, static_enabled) =
+                        effective_thinking_state(&used_route, &used_model);
+                    if !cua_brain::thinking::route_supports_reasoning(&used_route)
+                        && used_route.reasoning_effort.is_none()
+                        && used_route.thinking != Some(true)
+                    {
+                        (None, false)
+                    } else if used_route.thinking == Some(false) {
+                        (Some("none".to_owned()), false)
+                    } else {
+                        (static_effort, static_enabled)
+                    }
+                }
+            };
             let (cost_micro_usd, evidence) = settle_turn_ledger(
                 ledger,
                 &used_route,
@@ -4609,7 +5475,13 @@ async fn execute_prompt_with_telemetry_inner(
                 reasoning_tokens,
                 cached_tokens: usage.cached_input_tokens,
                 elapsed_ms,
+                reasoning_ttft_ms,
+                thinking_to_visible_ms,
+                first_visible_text_ms,
+                first_complete_tool_call_ms,
                 first_action_ms,
+                first_verified_effect_ms,
+                completed_ms,
                 turns,
                 steps_executed: actions_executed,
             };
@@ -4936,7 +5808,23 @@ async fn execute_prompt_with_telemetry_inner(
                             reasoning_tokens,
                             cached_tokens: usage.cached_input_tokens,
                             elapsed_ms,
+                            reasoning_ttft_ms: telemetry
+                                .first_reasoning_ms_since(started_ms)
+                                .or_else(|| latest_request_timing.and_then(|t| t.reasoning_ttft_ms)),
+                            thinking_to_visible_ms: latest_request_timing
+                                .and_then(|t| t.thinking_to_visible_ms),
+                            first_visible_text_ms: telemetry
+                                .first_visible_text_ms_since(started_ms)
+                                .or_else(|| latest_request_timing.and_then(|t| t.visible_ttft_ms)),
+                            first_complete_tool_call_ms: telemetry
+                                .first_complete_tool_call_ms_since(started_ms)
+                                .or_else(|| {
+                                    latest_request_timing.and_then(|t| t.first_complete_tool_call_ms)
+                                }),
                             first_action_ms: telemetry.first_action_ms_since(started_ms),
+                            first_verified_effect_ms: telemetry
+                                .first_verified_effect_ms_since(started_ms),
+                            completed_ms: receipt.completed.then_some(elapsed_ms),
                             turns,
                             steps_executed: actions_executed,
                         },
@@ -4981,7 +5869,23 @@ async fn execute_prompt_with_telemetry_inner(
                             reasoning_tokens,
                             cached_tokens: usage.cached_input_tokens,
                             elapsed_ms,
+                            reasoning_ttft_ms: telemetry
+                                .first_reasoning_ms_since(started_ms)
+                                .or_else(|| latest_request_timing.and_then(|t| t.reasoning_ttft_ms)),
+                            thinking_to_visible_ms: latest_request_timing
+                                .and_then(|t| t.thinking_to_visible_ms),
+                            first_visible_text_ms: telemetry
+                                .first_visible_text_ms_since(started_ms)
+                                .or_else(|| latest_request_timing.and_then(|t| t.visible_ttft_ms)),
+                            first_complete_tool_call_ms: telemetry
+                                .first_complete_tool_call_ms_since(started_ms)
+                                .or_else(|| {
+                                    latest_request_timing.and_then(|t| t.first_complete_tool_call_ms)
+                                }),
                             first_action_ms: telemetry.first_action_ms_since(started_ms),
+                            first_verified_effect_ms: telemetry
+                                .first_verified_effect_ms_since(started_ms),
+                            completed_ms: None,
                             turns,
                             steps_executed: actions_executed,
                         },
@@ -5037,7 +5941,7 @@ pub async fn enforce_replay_guard(
 mod chat_settings_tests {
     use super::*;
 
-    const SAVED_ONCE: &str = r#"
+    const FULL_EXPLICIT_MEDIA: &str = r#"
         version = 1
         [routing]
         [media]
@@ -5050,28 +5954,60 @@ mod chat_settings_tests {
         png_filter = "adaptive"
     "#;
 
-    fn chat_media(toml: &str) -> (Option<u32>, u8) {
+    fn chat_media(toml: &str) -> (Option<u32>, u8, cua_contract::JpegSubsampling) {
         let app = DeskAppConfig::from_toml_str(toml).expect("config");
         let media = resolve_chat_media(&app, None).expect("media");
-        (media.max_edge, media.jpeg_quality)
+        (media.max_edge, media.jpeg_quality, media.jpeg_subsampling)
     }
 
     #[test]
     fn saving_the_page_once_keeps_the_chat_screenshot_defaults() {
-        assert_eq!(chat_media("version = 1\n[routing]\n"), (Some(1600), 82));
-        assert_eq!(chat_media(SAVED_ONCE), (Some(1600), 82));
+        assert_eq!(
+            chat_media("version = 1\n[routing]\n"),
+            (Some(1280), 76, cua_contract::JpegSubsampling::S420)
+        );
+        // Saving an unrelated settings page via real sparse persistence must leave
+        // `[media]` at Default provenance so BYOK defaults remain active.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("deskdive.toml");
+        std::fs::write(&path, "version = 1\n[routing]\n").expect("seed toml");
+        let report = deskdive::config::persist::update_app_config(&path, |cfg| {
+            cfg.chat.system_prompt = "saved unrelated tab".to_owned();
+            vec!["chat.system_prompt".to_owned()]
+        })
+        .expect("persist unrelated edit");
+        let media = resolve_chat_media(&report.config, None).expect("media after save");
+        assert_eq!(
+            (media.max_edge, media.jpeg_quality, media.jpeg_subsampling),
+            (Some(1280), 76, cua_contract::JpegSubsampling::S420)
+        );
     }
 
     #[test]
     fn chosen_screenshot_values_are_kept() {
-        let chosen = SAVED_ONCE
+        // Explicit 0 / Q85 / S444 MUST produce identical results in both sparse and
+        // complete 7-field `[media]` tables (no snapshot-guessing override).
+        assert_eq!(
+            chat_media(FULL_EXPLICIT_MEDIA),
+            (None, 85, cua_contract::JpegSubsampling::S444)
+        );
+        assert_eq!(
+            chat_media(
+                "version = 1\n[routing]\n[media]\nmax_edge = 0\njpeg_quality = 85\njpeg_subsampling = \"s444\"\n"
+            ),
+            (None, 85, cua_contract::JpegSubsampling::S444)
+        );
+        let chosen = FULL_EXPLICIT_MEDIA
             .replace("max_edge = 0", "max_edge = 2560")
             .replace("jpeg_quality = 85", "jpeg_quality = 95");
-        assert_eq!(chat_media(&chosen), (Some(2560), 95));
-        // Written by hand: a single value can only have been put there on purpose.
         assert_eq!(
-            chat_media("version = 1\n[routing]\n[media]\nmax_edge = 0\n"),
-            (None, 82)
+            chat_media(&chosen),
+            (Some(2560), 95, cua_contract::JpegSubsampling::S444)
+        );
+        // Sparse partial override: untouched fields still inherit BYOK defaults.
+        assert_eq!(
+            chat_media("version = 1\n[routing]\n[media]\nmax_edge = 0\njpeg_subsampling = \"s444\"\n"),
+            (None, 76, cua_contract::JpegSubsampling::S444)
         );
     }
 
@@ -5285,23 +6221,32 @@ mod tests {
     }
 
     #[test]
-    fn byok_media_defaults_to_1600_q82_and_honors_explicit_zero_unbounded() {
+    fn byok_media_defaults_to_1280_q76_s420_and_honors_explicit_overrides() {
         let default_app = DeskAppConfig::default();
         let default_brain = BrainConfig::from_app(&default_app).expect("default BrainConfig");
-        assert_eq!(default_brain.media.max_size(), Some((1600, 1600)));
-        assert_eq!(default_brain.media.jpeg_quality, 82);
+        assert_eq!(default_brain.media.max_size(), Some((1280, 1280)));
+        assert_eq!(default_brain.media.jpeg_quality, 76);
+        assert_eq!(
+            default_brain.media.jpeg_subsampling,
+            cua_contract::JpegSubsampling::S420
+        );
 
         let zero_global = DeskAppConfig::from_toml_str(
             r#"
             version = 1
             [media]
             max_edge = 0
+            jpeg_subsampling = "s444"
             "#,
         )
         .expect("parse max_edge = 0");
         let zero_global_brain = BrainConfig::from_app(&zero_global).expect("zero global BrainConfig");
         assert_eq!(zero_global_brain.media.max_size(), None);
-        assert_eq!(zero_global_brain.media.jpeg_quality, 82);
+        assert_eq!(zero_global_brain.media.jpeg_quality, 76);
+        assert_eq!(
+            zero_global_brain.media.jpeg_subsampling,
+            cua_contract::JpegSubsampling::S444
+        );
 
         let zero_channel = DeskAppConfig::from_toml_str(
             r#"
@@ -5309,6 +6254,7 @@ mod tests {
             [channels.byok.media]
             max_edge = 0
             jpeg_quality = 90
+            jpeg_subsampling = "s444"
             "#,
         )
         .expect("parse channel max_edge = 0");
@@ -5316,6 +6262,10 @@ mod tests {
             BrainConfig::from_app(&zero_channel).expect("zero channel BrainConfig");
         assert_eq!(zero_channel_brain.media.max_size(), None);
         assert_eq!(zero_channel_brain.media.jpeg_quality, 90);
+        assert_eq!(
+            zero_channel_brain.media.jpeg_subsampling,
+            cua_contract::JpegSubsampling::S444
+        );
     }
 
     #[test]
@@ -5413,5 +6363,234 @@ mod tests {
             retry_after_ms: None,
             body: None,
         }));
+    }
+
+    #[test]
+    fn initial_screen_mode_policy_skips_pure_text_in_auto_and_honors_modes() {
+        use deskdive::config::InitialScreenMode;
+
+        // Pure text / Q&A / algorithm / coding prompts MUST NOT trigger initial screen capture in Auto.
+        for pure_text in [
+            "请用三句话解释 Rust 的所有权",
+            "Explain Rust ownership in three sentences",
+            "写一个快速排序函数处理标准输入输出",
+            "What is the difference between Rc and Arc?",
+            "把这段中文翻译成英文：今天天气很好",
+            "请解释滑动窗口算法的时间复杂度",
+            "我现在想了解 Rust 的所有权，请用三句话解释",
+            "我现在想问滑动窗口算法的时间复杂度",
+            "我当前想了解一下哈希表原理",
+            "Explain the TCP sliding window protocol",
+        ] {
+            assert!(
+                !should_capture_initial_screen(InitialScreenMode::Auto, false, true, true, pure_text),
+                "Auto mode must skip initial screen capture for pure-text prompt: {pure_text}"
+            );
+            assert!(
+                should_capture_initial_screen(InitialScreenMode::Always, false, true, true, pure_text),
+                "Always mode must capture initial screen even for pure-text prompt: {pure_text}"
+            );
+            assert!(
+                !should_capture_initial_screen(InitialScreenMode::Never, false, true, true, pure_text),
+                "Never mode must skip initial screen capture for pure-text prompt: {pure_text}"
+            );
+        }
+
+        // Visual / desktop / live selection prompts MUST trigger initial screen capture in Auto.
+        for desktop_prompt in [
+            "帮我看下屏幕上当前打开的窗口",
+            "Click the Save button",
+            "打开记事本输入 hello",
+            "截图看一下当前页面的报错",
+            "Minimize the Chrome window and switch to VS Code",
+            "请读一下我现在选中的文字",
+            "请翻译当前选中的文字",
+            "Read the text I currently selected",
+        ] {
+            assert!(
+                should_capture_initial_screen(InitialScreenMode::Auto, false, true, true, desktop_prompt),
+                "Auto mode must capture initial screen for desktop/visual prompt: {desktop_prompt}"
+            );
+            assert!(
+                should_capture_initial_screen(InitialScreenMode::Always, false, true, true, desktop_prompt),
+                "Always mode must capture initial screen for desktop/visual prompt: {desktop_prompt}"
+            );
+            assert!(
+                !should_capture_initial_screen(InitialScreenMode::Never, false, true, true, desktop_prompt),
+                "Never mode must skip initial screen capture even for desktop/visual prompt: {desktop_prompt}"
+            );
+        }
+
+        // Operator mode always captures initial screen unless explicitly set to Never or non-local.
+        assert!(should_capture_initial_screen(
+            InitialScreenMode::Auto,
+            true,
+            true,
+            true,
+            "请用三句话解释 Rust 的所有权"
+        ));
+        assert!(!should_capture_initial_screen(
+            InitialScreenMode::Auto,
+            true,
+            false,
+            true,
+            "帮我看下屏幕上当前打开的窗口"
+        ));
+        assert!(!should_capture_initial_screen(
+            InitialScreenMode::Never,
+            true,
+            true,
+            true,
+            "请用三句话解释 Rust 的所有权"
+        ));
+        assert!(!should_capture_initial_screen(
+            InitialScreenMode::Always,
+            false,
+            true,
+            false,
+            "帮我看下屏幕上当前打开的窗口"
+        ));
+    }
+
+    #[test]
+    fn brain_config_wires_adaptive_thinking_hysteresis_prefetch_and_feedback_classification() {
+        let app = DeskAppConfig::from_toml_str(
+            r#"
+            version = 1
+            [providers.ds]
+            kind = "deepseek"
+            model = "deepseek-flash"
+            reasoning_effort = "high"
+            [routing]
+            brain = "ds"
+            [chat]
+            streaming_readonly_tool_prefetch = false
+            [chat.adaptive_thinking]
+            mode = "adaptive"
+            cruise_effort = "low"
+            sticky_steps = 3
+            calm_steps = 1
+            [chat.vision_history_hysteresis]
+            enabled = true
+            high_water_frames = 4
+            low_water_frames = 1
+            "#,
+        )
+        .expect("parse config");
+        let brain = BrainConfig::from_app(&app).expect("BrainConfig::from_app");
+        assert!(!brain.streaming_readonly_tool_prefetch);
+        assert_eq!(
+            brain.vision_history_hysteresis,
+            cua_contract::VisionHistoryHysteresisConfig {
+                enabled: true,
+                high_water_frames: 4,
+                low_water_frames: 1,
+            }
+        );
+        let route = brain.route().expect("brain route");
+        let cfg = adaptive_thinking_config_for_route(route, &brain.adaptive_thinking);
+        assert_eq!(cfg.mode, cua_contract::ThinkingPolicyMode::Adaptive);
+        assert_eq!(cfg.baseline_effort, "high");
+        assert_eq!(cfg.cruise_effort, "low");
+        assert_eq!(cfg.sticky_steps, 3);
+        assert_eq!(cfg.calm_steps, 1);
+
+        let ok_act = Ok(CatalogToolOutput {
+            output: json!({
+                "ok": true,
+                "dry_run": false,
+                "screen_change": "meaningful_change",
+                "_model_text": json!({"state": "executed", "executed": 1, "effect": "unverifiable", "change": {"roi": true, "full": true, "window": false}}).to_string()
+            }),
+            delivery_ticket: None,
+        });
+        assert_eq!(
+            classify_thinking_feedback_for_tool("desktop_act", &ok_act),
+            Some(ThinkingStepFeedback::VerifiedProgress)
+        );
+
+        // Read-only queries, `applied_unverified`, and unrelated `full_only_change` must NOT
+        // earn `VerifiedProgress`.
+        let readonly_win = Ok(CatalogToolOutput {
+            output: json!({"ok": true, "windows": [{"title": "Editor"}]}),
+            delivery_ticket: None,
+        });
+        assert_eq!(
+            classify_thinking_feedback_for_tool("list_windows", &readonly_win),
+            None
+        );
+        let unverified_step = Ok(CatalogToolOutput {
+            output: json!({
+                "ok": true,
+                "dry_run": false,
+                "screen_change": "meaningful_change",
+                "receipt": {"items": [{"outcome": "applied_unverified"}]},
+                "_model_text": json!({"state": "executed", "executed": 1, "effect": "unverifiable"}).to_string()
+            }),
+            delivery_ticket: None,
+        });
+        assert_eq!(
+            classify_thinking_feedback_for_tool("desktop_act", &unverified_step),
+            None
+        );
+        let unrelated_full_only = Ok(CatalogToolOutput {
+            output: json!({
+                "ok": true,
+                "dry_run": false,
+                "screen_change": "full_only_change",
+                "_model_text": json!({"state": "executed", "executed": 1, "effect": "unverifiable", "screen_change": "full_only_change", "change": {"roi": false, "full": true, "window": false}}).to_string()
+            }),
+            delivery_ticket: None,
+        });
+        assert_eq!(
+            classify_thinking_feedback_for_tool("desktop_act", &unrelated_full_only),
+            None
+        );
+
+        let noop_act = Ok(CatalogToolOutput {
+            output: json!({
+                "ok": true,
+                "dry_run": false,
+                "screen_change": "unchanged",
+                "_model_text": json!({"executed": 1, "effect": "suspected_noop"}).to_string()
+            }),
+            delivery_ticket: None,
+        });
+        assert_eq!(
+            classify_thinking_feedback_for_tool("desktop_act", &noop_act),
+            Some(ThinkingStepFeedback::SuspectedNoop)
+        );
+
+        let unchanged_act = Ok(CatalogToolOutput {
+            output: json!({
+                "ok": true,
+                "dry_run": false,
+                "screen_change": "unchanged",
+                "_model_text": json!({"executed": 1, "effect": "unverifiable"}).to_string()
+            }),
+            delivery_ticket: None,
+        });
+        assert_eq!(
+            classify_thinking_feedback_for_tool("desktop_act", &unchanged_act),
+            Some(ThinkingStepFeedback::UnchangedScreen)
+        );
+
+        let err_act = Ok(CatalogToolOutput {
+            output: json!({"ok": false, "error_code": "invalid_field"}),
+            delivery_ticket: None,
+        });
+        assert_eq!(
+            classify_thinking_feedback_for_tool("desktop_act", &err_act),
+            Some(ThinkingStepFeedback::ToolError)
+        );
+
+        let ambig = Ok(CatalogToolOutput {
+            output: json!({"ok": false, "error_code": "ambiguous_target"}),
+            delivery_ticket: None,
+        });
+        assert_eq!(
+            classify_thinking_feedback_for_tool("ui_press", &ambig),
+            Some(ThinkingStepFeedback::AmbiguousTarget)
+        );
     }
 }

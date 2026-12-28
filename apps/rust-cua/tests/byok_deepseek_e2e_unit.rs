@@ -388,7 +388,7 @@ async fn byok_same_frame_zoom_and_two_consecutive_misses_auto_attach_2x_zoom() {
     );
     let full_obs_id = obs1["observation_id"].as_u64().expect("obs_id");
     let full_w = obs1["geometry"]["image_width"].as_u64().expect("full_w");
-    assert_eq!(full_w, 1600);
+    assert_eq!(full_w, 1280);
 
     // Explicit same-frame zoom on 4K source delivers real native 768px crop (> 2x 320px)
     // without recapturing or fake second-pass upscaling.
@@ -1876,7 +1876,7 @@ verify = "os"
     };
     let (full_w, full_h) = decode_dims(image_urls[0]);
     let (zoom_w, zoom_h) = decode_dims(image_urls[1]);
-    assert_eq!((full_w, full_h), (1600, 900), "first image must be full frame");
+    assert_eq!((full_w, full_h), (1280, 720), "first image must be full frame");
     assert_eq!(
         (zoom_w, zoom_h),
         (768, 432),
@@ -3188,7 +3188,7 @@ async fn p0_2_observe_tail_and_ax_emit_per_view_geometry_equal_len_and_rects() {
 
     // Only the zoom has AX. Compare the bar's value across the scroll without
     // interpreting a successful input receipt as a successful page transition.
-    view.invoke("desktop_observe", &scope, json!({})).await.unwrap();
+    view.invoke("desktop_observe", &scope, json!({"include_accessibility": false})).await.unwrap();
     view.invoke("desktop_observe", &scope, json!({
         "zoom": {"x": 500, "y": 250, "width": 300, "height": 500}, "include_accessibility": true
     })).await.unwrap();
@@ -3202,11 +3202,19 @@ async fn p0_2_observe_tail_and_ax_emit_per_view_geometry_equal_len_and_rects() {
     assert_eq!(wheel_model["scrollbars"], json!([{
         "rect_full": [625, 333, 638, 667], "before":"15", "after":"15"
     }]));
-    assert!(vision_slot.tail_state().unwrap().get("ax").is_none());
+    let wheel_tail = vision_slot.tail_state().unwrap();
+    assert!(
+        !serde_json::to_string(&wheel_tail).unwrap().contains("hidden-sentinel"),
+        "compact vision UIA tail must never expose password values"
+    );
 
-    // A fresh, image-only view cannot supply the requested field readback.
-    let plain = view.invoke("desktop_observe", &scope, json!({})).await.unwrap();
+    // A fresh, image-only view (`include_accessibility: false`) cannot supply the requested field readback.
+    let plain = view
+        .invoke("desktop_observe", &scope, json!({"include_accessibility": false}))
+        .await
+        .unwrap();
     assert!(!plain["_model_text"].as_str().unwrap().contains("host readback"));
+    assert!(vision_slot.tail_state().unwrap().get("ax").is_none());
     let edit = view.invoke("desktop_act", &scope, json!({
         "steps": [{"op":"text", "text":"requested text"}]
     })).await.unwrap();
@@ -3216,7 +3224,11 @@ async fn p0_2_observe_tail_and_ax_emit_per_view_geometry_equal_len_and_rects() {
     let model: Value = serde_json::from_str(text).unwrap();
     assert_eq!(model["focused_edit"]["value_excerpt"], "host readback");
     assert!(model.get("scrollbars").is_none());
-    assert!(vision_slot.tail_state().unwrap().get("ax").is_none());
+    let edit_tail = vision_slot.tail_state().unwrap();
+    assert!(
+        !serde_json::to_string(&edit_tail).unwrap().contains("hidden-sentinel"),
+        "compact vision UIA tail must never expose password values"
+    );
     runtime.release_lease().await.expect("release");
 }
 

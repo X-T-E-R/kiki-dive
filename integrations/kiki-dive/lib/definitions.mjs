@@ -1099,6 +1099,7 @@ export function normalizeDiveSettings(raw = {}) {
   const operatorMcpBootTimeoutMs = parseOptionalPositiveMs(src.operatorMcpBootTimeoutMs);
   const operatorMcpRpcTimeoutMs = parseOptionalPositiveMs(src.operatorMcpRpcTimeoutMs);
   const operatorMcpShutdownGraceMs = parseOptionalNonNegativeMs(src.operatorMcpShutdownGraceMs);
+  const cliTargetsTimeoutMs = parseOptionalNonNegativeMs(src.cliTargetsTimeoutMs);
 
   return {
     driverBackend,
@@ -1113,6 +1114,7 @@ export function normalizeDiveSettings(raw = {}) {
     ...(operatorMcpBootTimeoutMs !== undefined ? { operatorMcpBootTimeoutMs } : {}),
     ...(operatorMcpRpcTimeoutMs !== undefined ? { operatorMcpRpcTimeoutMs } : {}),
     ...(operatorMcpShutdownGraceMs !== undefined ? { operatorMcpShutdownGraceMs } : {}),
+    ...(cliTargetsTimeoutMs !== undefined ? { cliTargetsTimeoutMs } : {}),
   };
 }
 

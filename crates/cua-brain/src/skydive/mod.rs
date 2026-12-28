@@ -21,7 +21,7 @@ pub mod tools;
 pub mod transport;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
@@ -95,8 +95,10 @@ pub use tools::{
     is_native_reserved_tool_name, parse_tool_call_arguments, validate_projected_wire_tool,
 };
 pub use transport::{
-    RtcTrackSelection, RtcTransportConfig, SkydiveRtcTransport, TransportError, TransportEvent,
-    TransportStats, VideoPixelFormat,
+    HANDSHAKE_DIAGNOSTICS_REFRESH_TIMEOUT, RtcHandshakeDiagnostics, RtcTrackSelection,
+    RtcTransportConfig, SdpCandidateCounts, SkydiveRtcTransport, TransportError, TransportEvent,
+    TransportStats, VideoPixelFormat, handshake_stage_rank, normalize_inbound_event_type,
+    summarize_sdp_candidates,
 };
 
 use crate::contracts::E1ActionReceipt;
@@ -1127,6 +1129,7 @@ pub struct SkydiveClient {
     negotiated_tools: NegotiatedToolSet,
     tool_executor: Option<Arc<dyn SkydiveToolExecutor>>,
     tool_tracker: ToolCallTracker,
+    last_handshake_diagnostics: Option<RtcHandshakeDiagnostics>,
 }
 
 impl SkydiveClient {
@@ -1150,7 +1153,15 @@ impl SkydiveClient {
             negotiated_tools: NegotiatedToolSet::default(),
             tool_executor: None,
             tool_tracker: ToolCallTracker::default(),
+            last_handshake_diagnostics: None,
         }
+    }
+
+    /// Returns the latest redacted WebRTC handshake diagnostics snapshot captured
+    /// during [`Self::connect`] / [`Self::connect_with_recorder`].
+    #[must_use]
+    pub fn last_handshake_diagnostics(&self) -> Option<&RtcHandshakeDiagnostics> {
+        self.last_handshake_diagnostics.as_ref()
     }
 
     /// Attaches a custom `session.tools` executor for `tool.call` events handled
@@ -1364,12 +1375,29 @@ impl SkydiveClient {
         request: &BootstrapRequest,
         recorder: Option<&SessionRecorder>,
     ) -> Result<ConnectOutcome, SkydiveError> {
+        let handshake_started = Instant::now();
+        let budget_ms = (!request.session_created_timeout.is_zero())
+            .then(|| u64::try_from(request.session_created_timeout.as_millis()).unwrap_or(u64::MAX));
         let dot_id = match &request.dot_id {
             Some(id) => Some(id.clone()),
             None if request.use_primary_dot_lookup => self.http.primary_dot_id_optional().await,
             None => None,
         };
         let offer_sdp = self.transport.create_offer().await?;
+        let mut handshake = RtcHandshakeDiagnostics::default();
+        if let Some(snap) = self.transport.handshake_diagnostics() {
+            handshake.merge_from(&snap);
+        }
+        if handshake.offer_candidates.is_none() {
+            handshake.offer_candidates = Some(summarize_sdp_candidates(&offer_sdp));
+        }
+        if handshake_stage_rank(&handshake.last_stage) < handshake_stage_rank("offer_created") {
+            handshake.last_stage = "offer_created".to_owned();
+        }
+        handshake.elapsed_ms = elapsed_ms_since(handshake_started);
+        self.last_handshake_diagnostics = Some(handshake.clone());
+        record_handshake_event(recorder, "offer_created", None, budget_ms, &handshake);
+
         let mut bootstrap = SkydiveAppBootstrap::new(&request.model, offer_sdp)
             .with_messages(request.messages.clone())
             .with_reasoning_effort(&request.reasoning_effort)
@@ -1450,27 +1478,74 @@ impl SkydiveClient {
         self.transport.set_answer(answer.sdp.clone()).await?;
         self.primary_dot_used = dot_id.clone();
 
+        if let Some(snap) = self.transport.handshake_diagnostics() {
+            handshake.merge_from(&snap);
+        }
+        if handshake.answer_candidates.is_none() {
+            handshake.answer_candidates = Some(summarize_sdp_candidates(&answer.sdp));
+        }
+        if handshake_stage_rank(&handshake.last_stage) < handshake_stage_rank("answer_applied") {
+            handshake.last_stage = "answer_applied".to_owned();
+        }
+        handshake.elapsed_ms = elapsed_ms_since(handshake_started);
+        self.last_handshake_diagnostics = Some(handshake.clone());
+        record_handshake_event(recorder, "answer_applied", None, budget_ms, &handshake);
+        let mut last_transition_key = handshake.transition_key();
+        let mut dc_open_recorded = handshake.data_channel_ready_state == "open";
+
         let deadline = (!request.session_created_timeout.is_zero())
             .then(|| tokio::time::Instant::now() + request.session_created_timeout);
         loop {
             let event = if let Some(deadline) = deadline {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
+                    capture_latest_handshake(
+                        self.transport.as_ref(),
+                        &mut handshake,
+                        handshake_started,
+                    )
+                    .await;
+                    handshake.last_stage = "waiting_session_created".to_owned();
+                    self.last_handshake_diagnostics = Some(handshake.clone());
+                    record_handshake_event(recorder, "timeout", None, budget_ms, &handshake);
                     let _ = self.transport.close().await;
-                    return Err(SkydiveError::Timeout("session.created"));
+                    return Err(build_handshake_timeout_error(&handshake, budget_ms));
                 }
                 match tokio::time::timeout(remaining, self.transport.recv_event()).await {
                     Ok(Ok(Some(event))) => event,
                     Ok(Ok(None)) => {
                         self.engine.closed = true;
-                        return Err(SkydiveError::TransportClosed(
-                            "transport closed before session.created".into(),
-                        ));
+                        if let Some(snap) = self.transport.handshake_diagnostics() {
+                            handshake.merge_from(&snap);
+                        }
+                        handshake.last_stage = "transport_closed".to_owned();
+                        handshake.elapsed_ms = elapsed_ms_since(handshake_started);
+                        self.last_handshake_diagnostics = Some(handshake.clone());
+                        record_handshake_event(
+                            recorder,
+                            "transport_closed",
+                            handshake.terminal_failure_reason(),
+                            budget_ms,
+                            &handshake,
+                        );
+                        return Err(SkydiveError::TransportClosed(format!(
+                            "transport closed before session.created ({})",
+                            handshake.summary_line(Some("transport_closed"), budget_ms)
+                        )));
                     }
                     Ok(Err(err)) => return Err(SkydiveError::Transport(err)),
                     Err(_) => {
+                        capture_latest_handshake(
+                            self.transport.as_ref(),
+                            &mut handshake,
+                            handshake_started,
+                        )
+                        .await;
+                        handshake.last_stage = "waiting_session_created".to_owned();
+                        self.last_handshake_diagnostics = Some(handshake.clone());
+                        record_handshake_event(recorder, "timeout", None, budget_ms, &handshake);
                         let _ = self.transport.close().await;
-                        return Err(SkydiveError::Timeout("session.created"));
+                        return Err(build_handshake_timeout_error(&handshake, budget_ms));
                     }
                 }
             } else {
@@ -1478,9 +1553,23 @@ impl SkydiveClient {
                     Ok(Some(event)) => event,
                     Ok(None) => {
                         self.engine.closed = true;
-                        return Err(SkydiveError::TransportClosed(
-                            "transport closed before session.created".into(),
-                        ));
+                        if let Some(snap) = self.transport.handshake_diagnostics() {
+                            handshake.merge_from(&snap);
+                        }
+                        handshake.last_stage = "transport_closed".to_owned();
+                        handshake.elapsed_ms = elapsed_ms_since(handshake_started);
+                        self.last_handshake_diagnostics = Some(handshake.clone());
+                        record_handshake_event(
+                            recorder,
+                            "transport_closed",
+                            handshake.terminal_failure_reason(),
+                            budget_ms,
+                            &handshake,
+                        );
+                        return Err(SkydiveError::TransportClosed(format!(
+                            "transport closed before session.created ({})",
+                            handshake.summary_line(Some("transport_closed"), budget_ms)
+                        )));
                     }
                     Err(err) => return Err(SkydiveError::Transport(err)),
                 }
@@ -1488,6 +1577,10 @@ impl SkydiveClient {
             match event {
                 TransportEvent::DataMessage(raw) => {
                     let inbound = parse_inbound_event(&raw)?;
+                    if handshake.first_inbound_event_type.is_none() {
+                        handshake.first_inbound_event_type =
+                            normalize_inbound_event_type(&inbound.event_type);
+                    }
                     if let Some(rec) = recorder {
                         rec.record_inbound(&inbound.raw);
                     }
@@ -1504,6 +1597,22 @@ impl SkydiveClient {
                                     other => SkydiveError::Protocol(other),
                                 });
                             }
+                            capture_latest_handshake(
+                                self.transport.as_ref(),
+                                &mut handshake,
+                                handshake_started,
+                            )
+                            .await;
+                            handshake.last_stage = "session_created".to_owned();
+                            handshake.elapsed_ms = elapsed_ms_since(handshake_started);
+                            self.last_handshake_diagnostics = Some(handshake.clone());
+                            record_handshake_event(
+                                recorder,
+                                "session_created",
+                                None,
+                                budget_ms,
+                                &handshake,
+                            );
                             let requested_tool_names: Vec<String> = request
                                 .tools
                                 .iter()
@@ -1544,22 +1653,62 @@ impl SkydiveClient {
                             });
                         }
                         InboundEventKind::Error(err) => {
+                            capture_latest_handshake(
+                                self.transport.as_ref(),
+                                &mut handshake,
+                                handshake_started,
+                            )
+                            .await;
+                            handshake.last_stage = "server_error".to_owned();
+                            handshake.elapsed_ms = elapsed_ms_since(handshake_started);
+                            self.last_handshake_diagnostics = Some(handshake.clone());
+                            record_handshake_event(
+                                recorder,
+                                "server_error",
+                                Some("server_error"),
+                                budget_ms,
+                                &handshake,
+                            );
                             let _ = self.transport.close().await;
                             let message = err
                                 .message
                                 .as_deref()
+                                .map(str::trim)
+                                .filter(|m| !m.is_empty())
                                 .unwrap_or("server error before session.created");
-                            return Err(SkydiveError::TransportClosed(remote_error_message(
-                                message,
-                                self.engine.diagnostic_secret(),
+                            return Err(SkydiveError::TransportClosed(format!(
+                                "{message} ({})",
+                                handshake.summary_line(Some("server_error"), budget_ms)
                             )));
                         }
                         InboundEventKind::SessionClosed(closed) => {
                             self.engine.closed = true;
+                            capture_latest_handshake(
+                                self.transport.as_ref(),
+                                &mut handshake,
+                                handshake_started,
+                            )
+                            .await;
+                            handshake.last_stage = "session_closed".to_owned();
+                            handshake.elapsed_ms = elapsed_ms_since(handshake_started);
+                            self.last_handshake_diagnostics = Some(handshake.clone());
+                            record_handshake_event(
+                                recorder,
+                                "session_closed",
+                                Some("remote_session_closed"),
+                                budget_ms,
+                                &handshake,
+                            );
                             let _ = self.transport.close().await;
+                            let reason = closed
+                                .reason
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|r| !r.is_empty())
+                                .unwrap_or("unknown");
                             return Err(SkydiveError::TransportClosed(format!(
-                                "session closed before session.created: {}",
-                                closed.reason.as_deref().unwrap_or("unknown")
+                                "session closed before session.created: {reason} ({})",
+                                handshake.summary_line(Some("session_closed"), budget_ms)
                             )));
                         }
                         _ => {
@@ -1567,12 +1716,180 @@ impl SkydiveClient {
                                 event_type = %inbound.event_type,
                                 "ignoring inbound event before session.created"
                             );
+                            handshake.elapsed_ms = elapsed_ms_since(handshake_started);
+                            self.last_handshake_diagnostics = Some(handshake.clone());
+                            let key = handshake.transition_key();
+                            if key != last_transition_key {
+                                last_transition_key = key;
+                                record_handshake_event(
+                                    recorder,
+                                    "state_change",
+                                    None,
+                                    budget_ms,
+                                    &handshake,
+                                );
+                            }
                         }
                     }
                 }
+                TransportEvent::HandshakeDiagnostics(snap) => {
+                    if !handshake.merge_from(&snap) {
+                        continue;
+                    }
+                    handshake.elapsed_ms = handshake
+                        .elapsed_ms
+                        .max(elapsed_ms_since(handshake_started));
+                    self.last_handshake_diagnostics = Some(handshake.clone());
+                    if let Some(cause) = handshake.terminal_failure_reason() {
+                        record_handshake_event(
+                            recorder,
+                            "terminal_failure",
+                            Some(cause),
+                            budget_ms,
+                            &handshake,
+                        );
+                        self.engine.closed = true;
+                        let _ = self.transport.close().await;
+                        return Err(SkydiveError::TransportClosed(format!(
+                            "handshake terminal failure ({cause}): {}",
+                            handshake.summary_line(Some("waiting_session_created"), budget_ms)
+                        )));
+                    }
+                    let key = handshake.transition_key();
+                    if key != last_transition_key {
+                        last_transition_key = key;
+                        let stage_tag = if handshake.data_channel_ready_state == "open"
+                            && !dc_open_recorded
+                        {
+                            dc_open_recorded = true;
+                            "dc_open"
+                        } else {
+                            "state_change"
+                        };
+                        record_handshake_event(recorder, stage_tag, None, budget_ms, &handshake);
+                    }
+                }
+                TransportEvent::IceState(state) => {
+                    let clean_state = state.trim().to_ascii_lowercase();
+                    let is_stale_ice = matches!(
+                        handshake.ice_connection_state.as_str(),
+                        "connected" | "completed"
+                    ) && matches!(clean_state.as_str(), "new" | "checking");
+                    if !is_stale_ice {
+                        handshake.ice_connection_state = clean_state.clone();
+                    }
+                    let candidate_stage = match clean_state.as_str() {
+                        "checking" => Some("ice_checking"),
+                        "connected" | "completed" => Some("ice_connected"),
+                        "disconnected" => Some("ice_disconnected"),
+                        "failed" => Some("ice_failed"),
+                        "closed" => Some("ice_closed"),
+                        _ => None,
+                    };
+                    if let Some(target_stage) = candidate_stage {
+                        if handshake_stage_rank(target_stage)
+                            >= handshake_stage_rank(&handshake.last_stage)
+                        {
+                            handshake.last_stage = target_stage.to_owned();
+                        }
+                    }
+                    handshake.elapsed_ms = elapsed_ms_since(handshake_started);
+                    self.last_handshake_diagnostics = Some(handshake.clone());
+                    if let Some(rec) = recorder {
+                        rec.record_event(
+                            "ice.state",
+                            json!({
+                                "state": clean_state,
+                                "diagnostics": &handshake,
+                            }),
+                        );
+                    }
+                    last_transition_key = handshake.transition_key();
+                    if let Some(cause) = handshake.terminal_failure_reason() {
+                        capture_latest_handshake(
+                            self.transport.as_ref(),
+                            &mut handshake,
+                            handshake_started,
+                        )
+                        .await;
+                        self.last_handshake_diagnostics = Some(handshake.clone());
+                        record_handshake_event(
+                            recorder,
+                            "terminal_failure",
+                            Some(cause),
+                            budget_ms,
+                            &handshake,
+                        );
+                        self.engine.closed = true;
+                        let _ = self.transport.close().await;
+                        return Err(SkydiveError::TransportClosed(format!(
+                            "handshake terminal failure ({cause}): {}",
+                            handshake.summary_line(Some("waiting_session_created"), budget_ms)
+                        )));
+                    }
+                }
+                TransportEvent::DataChannelOpen => {
+                    if let Some(snap) = self.transport.handshake_diagnostics() {
+                        handshake.merge_from(&snap);
+                    }
+                    if handshake.data_channel_ready_state != "closed" {
+                        handshake.data_channel_ready_state = "open".to_owned();
+                    }
+                    if handshake_stage_rank(&handshake.last_stage) < handshake_stage_rank("dc_open")
+                    {
+                        handshake.last_stage = "dc_open".to_owned();
+                    }
+                    handshake.elapsed_ms = elapsed_ms_since(handshake_started);
+                    self.last_handshake_diagnostics = Some(handshake.clone());
+                    let key = handshake.transition_key();
+                    if !dc_open_recorded || key != last_transition_key {
+                        dc_open_recorded = true;
+                        last_transition_key = key;
+                        record_handshake_event(recorder, "dc_open", None, budget_ms, &handshake);
+                    }
+                }
+                TransportEvent::DataChannelClosed => {
+                    if let Some(snap) = self.transport.handshake_diagnostics() {
+                        handshake.merge_from(&snap);
+                    }
+                    handshake.data_channel_ready_state = "closed".to_owned();
+                    handshake.last_stage = "dc_closed".to_owned();
+                    handshake.elapsed_ms = elapsed_ms_since(handshake_started);
+                    self.last_handshake_diagnostics = Some(handshake.clone());
+                    let cause = handshake.terminal_failure_reason().unwrap_or("dc_closed");
+                    record_handshake_event(
+                        recorder,
+                        "terminal_failure",
+                        Some(cause),
+                        budget_ms,
+                        &handshake,
+                    );
+                    self.engine.closed = true;
+                    let _ = self.transport.close().await;
+                    return Err(SkydiveError::TransportClosed(format!(
+                        "handshake terminal failure ({cause}): {}",
+                        handshake.summary_line(Some("waiting_session_created"), budget_ms)
+                    )));
+                }
                 TransportEvent::Closed(reason) => {
                     self.engine.closed = true;
-                    return Err(SkydiveError::TransportClosed(reason));
+                    if let Some(snap) = self.transport.handshake_diagnostics() {
+                        handshake.merge_from(&snap);
+                    }
+                    handshake.last_stage = "transport_closed".to_owned();
+                    handshake.elapsed_ms = elapsed_ms_since(handshake_started);
+                    self.last_handshake_diagnostics = Some(handshake.clone());
+                    record_handshake_event(
+                        recorder,
+                        "transport_closed",
+                        handshake.terminal_failure_reason(),
+                        budget_ms,
+                        &handshake,
+                    );
+                    return Err(SkydiveError::TransportClosed(format!(
+                        "{reason} ({})",
+                        handshake.summary_line(Some("transport_closed"), budget_ms)
+                    )));
                 }
                 other => {
                     tracing::debug!(?other, "ignoring transport event before session.created");
@@ -1742,6 +2059,7 @@ impl SkydiveClient {
                     TransportEvent::DataChannelOpen
                     | TransportEvent::DataChannelClosed
                     | TransportEvent::IceState(_)
+                    | TransportEvent::HandshakeDiagnostics(_)
                     | TransportEvent::Stats(_)
                     | TransportEvent::VideoDelivered { .. }
                     | TransportEvent::Log(_),
@@ -1865,6 +2183,86 @@ impl SkydiveClient {
 
 fn remote_error_message(message: &str, secret: &str) -> String {
     cpr_http::sanitize_remote_text(&redact_string(message, &[]), secret)
+}
+
+fn elapsed_ms_since(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+async fn capture_latest_handshake(
+    transport: &dyn SkydiveRtcTransport,
+    handshake: &mut RtcHandshakeDiagnostics,
+    handshake_started: Instant,
+) {
+    if let Ok(Some(snap)) = transport.refresh_handshake_diagnostics().await {
+        handshake.merge_from(&snap);
+    } else if let Some(snap) = transport.handshake_diagnostics() {
+        handshake.merge_from(&snap);
+    }
+    handshake.elapsed_ms = handshake
+        .elapsed_ms
+        .max(elapsed_ms_since(handshake_started));
+}
+
+fn record_handshake_event(
+    recorder: Option<&SessionRecorder>,
+    stage: &str,
+    cause: Option<&str>,
+    budget_ms: Option<u64>,
+    diagnostics: &RtcHandshakeDiagnostics,
+) {
+    let Some(rec) = recorder else {
+        return;
+    };
+    let is_failure_stage = matches!(
+        stage,
+        "timeout" | "terminal_failure" | "server_error" | "session_closed" | "transport_closed"
+    );
+    let mut payload = json!({
+        "stage": stage,
+        "diagnostics": diagnostics,
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(cause) = cause {
+            obj.insert("cause".to_owned(), Value::String(cause.to_owned()));
+        }
+        if let Some(budget_ms) = budget_ms {
+            obj.insert("budget_ms".to_owned(), json!(budget_ms));
+        }
+        if is_failure_stage {
+            let hint_stage = match stage {
+                "timeout" | "terminal_failure" => Some("waiting_session_created"),
+                other => Some(other),
+            };
+            if let Some(next_step) = diagnostics.next_step_hint_for_stage(hint_stage) {
+                obj.insert("next_step".to_owned(), Value::String(next_step.to_owned()));
+            }
+        }
+    }
+    rec.record_event("rtc.handshake", payload);
+}
+
+fn intern_handshake_timeout_stage(detail: String) -> &'static str {
+    static POOL: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut guard = pool
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&existing) = guard.get(detail.as_str()) {
+        return existing;
+    }
+    let leaked: &'static str = Box::leak(detail.into_boxed_str());
+    guard.insert(leaked);
+    leaked
+}
+
+fn build_handshake_timeout_error(
+    diagnostics: &RtcHandshakeDiagnostics,
+    budget_ms: Option<u64>,
+) -> SkydiveError {
+    let summary = diagnostics.summary_line(Some("waiting_session_created"), budget_ms);
+    let stage = intern_handshake_timeout_stage(format!("session.created ({summary})"));
+    SkydiveError::Timeout(stage)
 }
 
 fn build_history_page_frame(

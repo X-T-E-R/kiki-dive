@@ -1,7 +1,7 @@
 use super::{
     AppConfig,
     credentials::{io_error, lock, replace, sibling, write_new},
-    invalid, looks_secret,
+    invalid,
 };
 use crate::models::ModelError;
 use std::{
@@ -32,9 +32,10 @@ fn unified_diff(before: &str, after: &str) -> String {
     let old = before.split_inclusive('\n');
     let new = after.split_inclusive('\n').collect::<Vec<_>>();
     let mut diff = format!(
-        "--- a/deskdive.toml\n+++ b/deskdive.toml\n@@ -1,{} +1,{} @@\n",
+        "--- a/{name}\n+++ b/{name}\n@@ -1,{} +1,{} @@\n",
         before.lines().count(),
-        new.len()
+        new.len(),
+        name = super::PRIMARY_CONFIG_FILE_NAME,
     );
     let mut emit = |mark: char, line: &str| {
         diff.push(mark);
@@ -65,9 +66,6 @@ pub(super) fn migrate_document(
     source: &str,
     mut doc: DocumentMut,
 ) -> Result<DocumentMut, ModelError> {
-    if looks_secret(source) {
-        return Err(invalid("Remove literal credentials before migration"));
-    }
     // AppConfig normalizes v0.3 and retains v1 role-specific overrides.
     let expected = AppConfig::from_toml_str(source)?;
     rename(doc.as_table_mut(), "profiles", "providers");

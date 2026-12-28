@@ -340,12 +340,78 @@ impl SurfaceRouter {
             .any(|s| s.role == HitRole::Direct && s.surface.control().is_some())
     }
 
+    /// When the entire surface plan consists of a single required `RemoteDesktop` tile
+    /// that assembled directly into `TileState::Offline` (e.g. permission disabled or
+    /// target absent/offline), returns `(tile_id, reason)` so callers can fail fast
+    /// before initiating paid SkyDive signaling.
+    #[must_use]
+    pub fn sole_required_remote_offline(&self) -> Option<(String, String)> {
+        if self.slots.len() != 1 {
+            return None;
+        }
+        let slot = &self.slots[0];
+        if slot.surface.kind() != SurfaceKind::RemoteDesktop {
+            return None;
+        }
+        match slot.rx.borrow().as_ref() {
+            TileState::Offline { reason, .. } => Some((slot.tile_id.0.clone(), reason.clone())),
+            _ => None,
+        }
+    }
+
     /// Snapshot the latest published source frame proof for one tile (never the compositor
     /// redraw sequence). Returns `(observation_id_str, numeric_id, is_placeholder_or_stale)`.
     #[must_use]
     pub fn operator_tile_snapshot(&self, tile_id: &str) -> Option<(String, Option<u64>, bool)> {
         self.operator_tile_snapshot_with_image(tile_id)
             .map(|(id, num, stale, _)| (id, num, stale))
+    }
+
+    /// Map each registered tile short ID (e.g. `P1`, `R1`, `D1`) to its canonical
+    /// target identifier (`phone:<serial>`, `pve:...`, `display:...`) for accurate
+    /// per-tile action delivery attribution on mixed-screen sessions.
+    #[must_use]
+    pub fn tile_target_map(&self) -> HashMap<String, String> {
+        self.slots
+            .iter()
+            .map(|s| {
+                let raw = s.surface.surface_id().as_str().trim();
+                let canonical = if let Some(rest) = raw.strip_prefix("remote:") {
+                    let lower = rest.to_ascii_lowercase();
+                    if lower.starts_with("uu:")
+                        || lower.starts_with("uu-device:")
+                        || lower.starts_with("uuyc:")
+                        || lower.starts_with("pve:")
+                        || lower.starts_with("v42:")
+                        || lower.starts_with("vnc:")
+                    {
+                        rest.to_owned()
+                    } else {
+                        raw.to_owned()
+                    }
+                } else {
+                    raw.to_owned()
+                };
+                (s.tile_id.0.clone(), canonical)
+            })
+            .collect()
+    }
+
+    /// Attempt a high-resolution native PNG capture from the backing tile source
+    /// (e.g. Android `adb exec-out screencap -p` instead of scaled H.264 stream frames).
+    /// Returns `None` when the tile is missing, does not support native PNG capture,
+    /// or native capture fails.
+    pub async fn capture_tile_native_png(
+        &self,
+        tile_id: &str,
+        cancel: CancellationToken,
+    ) -> Option<Vec<u8>> {
+        let surface = self
+            .slots
+            .iter()
+            .find(|s| s.tile_id.0 == tile_id)
+            .map(|s| Arc::clone(&s.surface))?;
+        surface.capture_native_png(cancel).await
     }
 
     /// Snapshot the latest published source frame proof AND decoded live RGBA image for one tile.
@@ -4553,6 +4619,7 @@ mod tests {
                 wireless_phones: Vec::new(),
                 remote_enabled: false,
                 remote_providers: None,
+                remote_bus_dir_override: None,
             },
             CancellationToken::new(),
         )
@@ -5810,8 +5877,8 @@ else:
                     axum::Json(json!({
                         "ok": true,
                         "targets": [
-                            {"id": "uu:1", "label": "First", "kind": "uu_remote", "status": "ready"},
-                            {"id": "uu:2", "label": "Second", "kind": "uu_remote", "status": "ready"}
+                            {"id": "uu:1", "label": "First", "kind": "uu_remote", "online": true, "status": "ready"},
+                            {"id": "uu:2", "label": "Second", "kind": "uu_remote", "online": true, "status": "ready"}
                         ]
                     }))
                 }),
@@ -5871,6 +5938,7 @@ else:
                 wireless_phones: Vec::new(),
                 remote_enabled: true,
                 remote_providers: Some(vec![bus_client]),
+                remote_bus_dir_override: None,
             },
             CancellationToken::new(),
         )
@@ -5959,6 +6027,7 @@ else:
                 wireless_phones: Vec::new(),
                 remote_enabled: false,
                 remote_providers: None,
+                remote_bus_dir_override: None,
             },
             CancellationToken::new(),
         )
@@ -5988,6 +6057,7 @@ else:
                 wireless_phones: Vec::new(),
                 remote_enabled: false,
                 remote_providers: None,
+                remote_bus_dir_override: None,
             },
             CancellationToken::new(),
         )
@@ -6624,6 +6694,7 @@ else:
                 wireless_phones: Vec::new(),
                 remote_enabled: false,
                 remote_providers: None,
+                remote_bus_dir_override: None,
             },
             CancellationToken::new(),
         )

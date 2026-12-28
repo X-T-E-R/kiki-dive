@@ -11,7 +11,7 @@ body:
     id: problem
     attributes:
       label: What problem does this solve?
-      description: Describe the real workflow gap and why current Kiki Dive routing/CLI/MCP flags do not cover it.
+      description: Describe the real workflow gap and why current Kiki Dive (`kikidive` / `kiki-dive`) routing, `~/.kikidive/config.toml`, CLI, or MCP flags do not cover it.
     validations:
       required: true
   - type: textarea
@@ -19,7 +19,7 @@ body:
     attributes:
       label: Proposed behavior & architectural fit
       description: |
-        Kiki Dive keeps a small native binary behind `DesktopBackend`, `Overlay`, `AudioBackend`, and `Speech`/`Brain`/`Motor`/`Verify` traits without adding prompts to the default mode or bypassing `step_confirm` and physical takeover.
+        Kiki Dive keeps native Rust desktop/CLI/device backends behind `DesktopBackend`, `Overlay`, `AudioBackend`, and `Speech`/`Brain`/`Motor`/`Verify` traits without adding prompts to the default mode or bypassing `step_confirm` and physical takeover.
     validations:
       required: true
   - type: textarea

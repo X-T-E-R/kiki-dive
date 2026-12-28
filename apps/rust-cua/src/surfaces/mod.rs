@@ -65,6 +65,7 @@ pub struct SurfaceAssemblyContext {
     pub wireless_phones: Vec<String>,
     pub remote_enabled: bool,
     pub remote_providers: Option<Vec<Arc<cua_targets::UuRemoteBusClient>>>,
+    pub remote_bus_dir_override: Option<PathBuf>,
 }
 
 /// Non-interactive stub source used when an individual tile is disabled by permissions,
@@ -319,11 +320,25 @@ pub async fn assemble_surface_router(
                     let providers = match &shared_remote_providers {
                         Some(list) => list.clone(),
                         None => {
-                            let list = cua_targets::discover_default_healthy_providers(
-                                Duration::from_millis(cua_targets::DEFAULT_BUS_HEALTH_TIMEOUT_MS),
-                                cancel.child_token(),
-                            )
-                            .await;
+                            let list = if let Some(bus_dir) = ctx.remote_bus_dir_override.as_deref()
+                            {
+                                cua_targets::discover_healthy_providers(
+                                    bus_dir,
+                                    Duration::from_millis(
+                                        cua_targets::DEFAULT_BUS_HEALTH_TIMEOUT_MS,
+                                    ),
+                                    cancel.child_token(),
+                                )
+                                .await
+                            } else {
+                                cua_targets::discover_default_healthy_providers(
+                                    Duration::from_millis(
+                                        cua_targets::DEFAULT_BUS_HEALTH_TIMEOUT_MS,
+                                    ),
+                                    cancel.child_token(),
+                                )
+                                .await
+                            };
                             shared_remote_providers = Some(list.clone());
                             list
                         }
@@ -466,7 +481,7 @@ async fn select_remote_provider(
     if let Some(target_id) = explicit_target {
         for client in providers {
             if let Ok(targets) = client.list_targets(cancel.child_token()).await
-                && targets.iter().any(|t| t.id == target_id)
+                && targets.iter().any(|t| t.id == target_id && t.online)
             {
                 return Some(Arc::clone(client));
             }
@@ -828,6 +843,14 @@ pub trait TileSource: Send + Sync {
     /// a real refresh (M6).
     fn supports_refresh(&self) -> bool {
         true
+    }
+    /// Optional high-resolution native PNG capture for evidence screenshots
+    /// (e.g. Android `adb exec-out screencap -p` instead of scaled H.264 stream frames).
+    fn capture_native_png(
+        &self,
+        _cancel: CancellationToken,
+    ) -> SessionFuture<'_, Option<Vec<u8>>> {
+        Box::pin(async { None })
     }
     fn shutdown(&self) -> SessionFuture<'_, ()>;
 }

@@ -191,7 +191,10 @@ pub(crate) async fn call_operator_tool(
                         ) {
                             return Err(error(-32602, format!("{code}: {message}")));
                         }
-                        let mut req_err = RequestError::new(code, message).with_admitted(false);
+                        let (mapped_code, mapped_message) =
+                            reclassify_operator_protocol_error(ipc, &code, &message, true).await;
+                        let mut req_err =
+                            RequestError::new(mapped_code, mapped_message).with_admitted(false);
                         if let Some(tid) = req_task_id {
                             req_err = req_err.with_task_id(tid);
                         }
@@ -204,20 +207,19 @@ pub(crate) async fn call_operator_tool(
                         Err(error(-32000, format!("Unexpected daemon response: {other:?}")))
                     }
                     Err(io_err) => {
-                        let timed_out = io_err.kind() == std::io::ErrorKind::TimedOut;
-                        let code = if timed_out {
-                            "admission_unknown"
+                        let (code, detail, admitted_false) = if io_err.kind() == std::io::ErrorKind::TimedOut {
+                            ("admission_unknown".to_owned(), io_err.to_string(), false)
                         } else {
-                            "operator_unavailable"
+                            classify_operator_io_error(ipc, &io_err, true, true).await
                         };
-                        let mut req_err = RequestError::new(code, io_err.to_string());
+                        let mut req_err = RequestError::new(code, detail);
                         if let Some(tid) = req_task_id {
                             req_err = req_err.with_task_id(tid);
                         }
                         if let Some(sid) = req_sub_id {
                             req_err = req_err.with_submission_id(sid);
                         }
-                        if !timed_out {
+                        if admitted_false {
                             req_err = req_err.with_admitted(false);
                         }
                         structured_tool_result(req_err, None, Some(true))
@@ -242,22 +244,22 @@ pub(crate) async fn call_operator_tool(
                     if matches!(code.as_str(), "invalid_contract" | "invalid_request" | "unsupported_target" | "unsupported_check") {
                         return Err(error(-32602, format!("{code}: {message}")));
                     }
-                    let req_err = RequestError::new(code, message)
+                    let (mapped_code, mapped_message) =
+                        reclassify_operator_protocol_error(ipc, &code, &message, false).await;
+                    let req_err = RequestError::new(mapped_code, mapped_message)
                         .with_task_id(task_id)
                         .with_admitted(false);
                     structured_tool_result(req_err, None, Some(true))
                 }
                 Ok(other) => Err(error(-32000, format!("Unexpected daemon response: {other:?}"))),
                 Err(io_err) => {
-                    let timed_out = io_err.kind() == std::io::ErrorKind::TimedOut;
-                    let code = if timed_out {
-                        "admission_unknown"
+                    let (code, detail, admitted_false) = if io_err.kind() == std::io::ErrorKind::TimedOut {
+                        ("admission_unknown".to_owned(), io_err.to_string(), false)
                     } else {
-                        "operator_unavailable"
+                        classify_operator_io_error(ipc, &io_err, false, true).await
                     };
-                    let mut req_err =
-                        RequestError::new(code, io_err.to_string()).with_task_id(task_id);
-                    if !timed_out {
+                    let mut req_err = RequestError::new(code, detail).with_task_id(task_id);
+                    if admitted_false {
                         req_err = req_err.with_admitted(false);
                     }
                     structured_tool_result(req_err, None, Some(true))
@@ -270,6 +272,7 @@ pub(crate) async fn call_operator_tool(
                 if let Err(err) = control.validate() {
                     return Err(error(-32602, err.to_string()));
                 }
+                let is_write = matches!(control, OperatorControlV2::Cancel { .. });
                 let reply = ipc.request(IpcRequest::OperatorControlV2(control)).await;
                 return match reply {
                     Ok(IpcResponse::OperatorControlV2(resp)) => match resp {
@@ -317,19 +320,25 @@ pub(crate) async fn call_operator_tool(
                         if matches!(code.as_str(), "invalid_request" | "invalid_cursor") {
                             return Err(error(-32602, format!("{code}: {message}")));
                         }
-                        let req_err = RequestError::new(code, message);
+                        let (mapped_code, mapped_message) =
+                            reclassify_operator_protocol_error(ipc, &code, &message, true).await;
+                        let req_err =
+                            RequestError::new(mapped_code, mapped_message).with_admitted(false);
                         structured_tool_result(req_err, None, Some(true))
                     }
                     Ok(other) => {
                         Err(error(-32000, format!("Unexpected daemon response: {other:?}")))
                     }
                     Err(io_err) => {
-                        let code = if io_err.kind() == std::io::ErrorKind::TimedOut {
-                            "wait_timeout"
+                        let (code, detail, admitted_false) = if io_err.kind() == std::io::ErrorKind::TimedOut {
+                            ("wait_timeout".to_owned(), io_err.to_string(), false)
                         } else {
-                            "operator_unavailable"
+                            classify_operator_io_error(ipc, &io_err, true, is_write).await
                         };
-                        let req_err = RequestError::new(code, io_err.to_string());
+                        let mut req_err = RequestError::new(code, detail);
+                        if admitted_false {
+                            req_err = req_err.with_admitted(false);
+                        }
                         structured_tool_result(req_err, None, Some(true))
                     }
                 };
@@ -343,6 +352,10 @@ pub(crate) async fn call_operator_tool(
                 OperatorControl::Steer { submission_id, .. } => *submission_id,
                 _ => None,
             };
+            let is_write = matches!(
+                control,
+                OperatorControl::Steer { .. } | OperatorControl::Cancel { .. }
+            );
             let reply = ipc.request(IpcRequest::OperatorControl(control)).await;
             match reply {
                 Ok(IpcResponse::OperatorTask(view)) => structured_tool_result(view, None, Some(false)),
@@ -353,7 +366,10 @@ pub(crate) async fn call_operator_tool(
                     if matches!(code.as_str(), "invalid_request" | "invalid_cursor") {
                         return Err(error(-32602, format!("{code}: {message}")));
                     }
-                    let mut req_err = RequestError::new(code, message);
+                    let (mapped_code, mapped_message) =
+                        reclassify_operator_protocol_error(ipc, &code, &message, false).await;
+                    let mut req_err =
+                        RequestError::new(mapped_code, mapped_message).with_admitted(false);
                     if let Some(tid) = task_id {
                         req_err = req_err.with_task_id(tid);
                     }
@@ -364,23 +380,156 @@ pub(crate) async fn call_operator_tool(
                 }
                 Ok(other) => Err(error(-32000, format!("Unexpected daemon response: {other:?}"))),
                 Err(io_err) => {
-                    let code = if io_err.kind() == std::io::ErrorKind::TimedOut {
-                        "steer_timeout"
+                    let (code, detail, admitted_false) = if io_err.kind() == std::io::ErrorKind::TimedOut {
+                        ("steer_timeout".to_owned(), io_err.to_string(), false)
                     } else {
-                        "operator_unavailable"
+                        classify_operator_io_error(ipc, &io_err, false, is_write).await
                     };
-                    let mut req_err = RequestError::new(code, io_err.to_string());
+                    let mut req_err = RequestError::new(code, detail);
                     if let Some(tid) = task_id {
                         req_err = req_err.with_task_id(tid);
                     }
                     if let Some(sid) = submission_id {
                         req_err = req_err.with_submission_id(sid);
                     }
+                    if admitted_false {
+                        req_err = req_err.with_admitted(false);
+                    }
                     structured_tool_result(req_err, None, Some(true))
                 }
             }
         }
         _ => Err(error(-32602, "Unknown tool")),
+    }
+}
+
+#[cfg(feature = "byok")]
+fn format_status_host_hint(status: &crate::daemon::DaemonStatus) -> String {
+    let mut parts = Vec::new();
+    if let Some(kind) = status.host_kind.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(format!("host_kind={kind}"));
+    }
+    if let Some(inst) = status.instance.as_ref() {
+        parts.push(format!("pid={}", inst.pid));
+    }
+    if let Some(ver) = status.build_version.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(format!("version={ver}"));
+    }
+    if let Some(exe) = status.host_exe.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(format!("exe={exe}"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join(", "))
+    }
+}
+
+#[cfg(feature = "byok")]
+async fn classify_operator_io_error(
+    ipc: &dyn DaemonIpc,
+    io_err: &std::io::Error,
+    require_v2: bool,
+    is_write: bool,
+) -> (String, String, bool) {
+    match ipc.status().await {
+        Ok(IpcResponse::Status(status)) => {
+            let hint = format_status_host_hint(&status);
+            let has_v1 = status.operator_version == Some(crate::daemon::OPERATOR_PROTOCOL_VERSION);
+            let has_any = has_v1 || !status.operator_versions.is_empty();
+            if !has_any {
+                return (
+                    "operator_unavailable".to_owned(),
+                    format!(
+                        "connected resident service{hint} does not advertise Operator protocol; upgrade and restart the running host"
+                    ),
+                    true,
+                );
+            }
+            if require_v2 && !status.operator_versions.contains(&2) {
+                return (
+                    "operator_v2_unsupported".to_owned(),
+                    format!(
+                        "connected resident service{hint} only advertises Operator v1 and does not support Operator protocol v2; upgrade and restart the running host"
+                    ),
+                    true,
+                );
+            }
+            if is_write {
+                ("admission_unknown".to_owned(), io_err.to_string(), false)
+            } else {
+                ("service_unavailable".to_owned(), io_err.to_string(), true)
+            }
+        }
+        Ok(_) | Err(_) => {
+            // Daemon is unreachable / exited. For mutating writes, only mark `admitted: false`
+            // when connection failed before reaching the pipe (NotFound / ConnectionRefused);
+            // mid-flight disconnects stay `admission_unknown` so callers inspect before retrying.
+            let pre_connect = matches!(
+                io_err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            );
+            if is_write && !pre_connect {
+                (
+                    "admission_unknown".to_owned(),
+                    format!("resident daemon disconnected while processing request ({io_err})"),
+                    false,
+                )
+            } else {
+                (
+                    "service_unavailable".to_owned(),
+                    format!("resident daemon unreachable ({io_err})"),
+                    true,
+                )
+            }
+        }
+    }
+}
+
+#[cfg(feature = "byok")]
+async fn reclassify_operator_protocol_error(
+    ipc: &dyn DaemonIpc,
+    code: &str,
+    message: &str,
+    require_v2: bool,
+) -> (String, String) {
+    if !matches!(
+        code,
+        "protocol_mismatch" | "unknown_request" | "unsupported_request"
+    ) {
+        return (code.to_owned(), message.to_owned());
+    }
+    if let Ok(IpcResponse::Status(status)) = ipc.status().await {
+        let hint = format_status_host_hint(&status);
+        let has_v1 = status.operator_version == Some(crate::daemon::OPERATOR_PROTOCOL_VERSION);
+        let has_any = has_v1 || !status.operator_versions.is_empty();
+        if !has_any {
+            return (
+                "operator_unavailable".to_owned(),
+                format!(
+                    "connected resident service{hint} does not advertise Operator protocol; upgrade and restart the running host"
+                ),
+            );
+        }
+        if require_v2 && !status.operator_versions.contains(&2) {
+            return (
+                "operator_v2_unsupported".to_owned(),
+                format!(
+                    "connected resident service{hint} only advertises Operator v1 and does not support Operator protocol v2; upgrade and restart the running host"
+                ),
+            );
+        }
+    }
+    if require_v2 {
+        (
+            "operator_v2_unsupported".to_owned(),
+            "connected resident service does not support Operator protocol v2; upgrade and restart the running host".to_owned(),
+        )
+    } else {
+        (
+            "operator_unavailable".to_owned(),
+            "connected resident service does not support Operator protocol; upgrade and restart the running host".to_owned(),
+        )
     }
 }
 

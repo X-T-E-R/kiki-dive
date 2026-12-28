@@ -12,8 +12,9 @@ use deskdive::{
     overlay::HudOptions,
 };
 use rust_cua::{
+    cua_devices::DeviceRuntime,
     redact::redact_text,
-    resident_daemon::{Backends, launch_resident_daemon_with_backends},
+    resident_daemon::{Backends, launch_resident_daemon_with_device_runtime, spawn_resident_ipc_servers},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -228,7 +229,7 @@ impl DesktopAppState {
         started
     }
 
-    async fn start_service(&self) -> Result<DaemonServer, StartFailure> {
+    async fn start_service(&self) -> Result<(DaemonServer, Option<Arc<DeviceRuntime>>), StartFailure> {
         let (cfg, _legacy, _err) = self.load_config_checked();
         #[cfg(test)]
         if self.simulated_service.load(std::sync::atomic::Ordering::Relaxed) {
@@ -244,11 +245,11 @@ impl DesktopAppState {
             let server = crate::test_support::simulated_service(self.config_path(), cfg, true).await;
             // An embedded service waits for the assistant to be turned on.
             server.set_assistant_power(false, None, None, false).await?;
-            return Ok(server);
+            return Ok((server, None));
         }
         let headless = self.embedded_daemon_headless;
         let pretend = || Arc::new(FakeDesktop::new()) as Arc<dyn DesktopBackend>;
-        launch_resident_daemon_with_backends(
+        let (server, devices) = launch_resident_daemon_with_device_runtime(
             cfg,
             HudOptions::default(),
             Some(self.config_dir.clone()),
@@ -261,11 +262,16 @@ impl DesktopAppState {
             },
         )
         .await
-        .map_err(|err| StartFailure::new(&*err))
+        .map_err(|err| StartFailure::new(&*err))?;
+        server.set_host_identity(rust_cua::resident_daemon::host_identity_with_version(
+            "desktop_gui",
+            env!("CARGO_PKG_VERSION"),
+        ));
+        Ok((server, Some(devices)))
     }
 
     async fn launch_embedded_daemon(&self) -> Result<EmbeddedDaemonHandle, StartFailure> {
-        let server = self.start_service().await?;
+        let (server, device_runtime) = self.start_service().await?;
         let cancel = server.cancellation_token();
         // The assistant stays on when its service had to be replaced.
         let snap = self.assistant_power.snapshot();
@@ -284,8 +290,18 @@ impl DesktopAppState {
                 Some(format!("本地服务重新启动后没能继续：{}", redact_text(&err))),
             );
         }
-        let join_handle = spawn_ipc_server(self.ipc_endpoint.clone(), server.clone())
-            .map_err(|err| format!("绑定本地守护服务通信端口失败：{err}"))?;
+        let join_handle = if let Some(device_runtime) = device_runtime {
+            spawn_resident_ipc_servers(
+                self.ipc_endpoint.clone(),
+                server.clone(),
+                device_runtime,
+                self.config_path(),
+            )
+            .map_err(|err| format!("绑定本地守护服务与设备通信端口失败：{err}"))?
+        } else {
+            spawn_ipc_server(self.ipc_endpoint.clone(), server.clone())
+                .map_err(|err| format!("绑定本地守护服务通信端口失败：{err}"))?
+        };
         Ok(EmbeddedDaemonHandle {
             server,
             cancel,
@@ -684,5 +700,89 @@ mod tests {
         })
         .await;
         app.shutdown_embedded_daemon_async().await;
+    }
+
+    #[tokio::test]
+    async fn embedded_daemon_mounts_device_ipc_advertises_host_identity_and_cleans_runtime_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut state = DesktopAppState::with_config_dir(tmp.path().to_path_buf());
+        state.embedded_daemon_headless = true;
+        state.ipc_endpoint = offline_pipe("embedded-device-ipc");
+
+        let started = state
+            .ensure_embedded_daemon(None)
+            .await
+            .expect("embedded daemon must start");
+        assert!(started, "first ensure must spawn embedded daemon");
+
+        // Independent external client verifies Status advertises Operator v2, host metadata,
+        // and the live cua-devices sub-endpoint.
+        let main_client = LocalIpcClient::new(state.ipc_endpoint.clone()).with_timeout(Duration::from_secs(3));
+        let status = match main_client.request(IpcRequest::Status).await.expect("status ipc") {
+            IpcResponse::Status(s) => s,
+            other => panic!("expected Status response, got {other:?}"),
+        };
+        assert!(
+            status.operator_versions.contains(&2),
+            "embedded daemon must advertise Operator v2: {:?}",
+            status.operator_versions
+        );
+        assert_eq!(status.host_kind.as_deref(), Some("desktop_gui"));
+        assert!(
+            status.host_exe.as_deref().is_some_and(|p| !p.is_empty()),
+            "host_exe should be populated"
+        );
+        assert_eq!(
+            status.build_version.as_deref(),
+            Some(env!("CARGO_PKG_VERSION")),
+            "desktop GUI embedded daemon must advertise desktop host version (0.6.0), not rust-cua crate version"
+        );
+        assert_eq!(status.build_version.as_deref(), Some("0.6.0"));
+        let device_ep = status
+            .device_ipc_endpoint
+            .clone()
+            .expect("embedded daemon must advertise device_ipc_endpoint");
+        assert!(!device_ep.is_empty());
+        assert_eq!(
+            status.device_protocol_version,
+            Some(rust_cua::cua_devices::DEVICE_IPC_PROTOCOL_VERSION)
+        );
+
+        let runtime_file = tmp.path().join("run").join("device-ipc.runtime.json");
+        assert!(
+            runtime_file.exists(),
+            "device-ipc.runtime.json must exist while embedded daemon is running"
+        );
+
+        // Connect an independent DeviceIpcClient to the advertised sub-endpoint, handshake, and fetch snapshot.
+        let device_client = rust_cua::cua_devices::DeviceIpcClient::new(PathBuf::from(&device_ep))
+            .with_timeout(Duration::from_secs(3));
+        let ack = device_client
+            .handshake("kiki-desktop-core-embedded-test", Vec::new())
+            .await
+            .expect("device IPC handshake must succeed");
+        assert_eq!(ack.protocol_version, rust_cua::cua_devices::DEVICE_IPC_PROTOCOL_VERSION);
+        let snap = device_client
+            .snapshot(rust_cua::cua_devices::CatalogScope::default())
+            .await
+            .expect("device IPC snapshot must succeed");
+        assert!(
+            !snap.records.is_empty(),
+            "embedded DeviceRuntime snapshot must include at least local desktop record"
+        );
+
+        // Shut down embedded daemon and confirm runtime discovery file & sub-endpoint are cleaned up.
+        state.shutdown_embedded_daemon_async().await;
+        assert!(
+            !runtime_file.exists(),
+            "device-ipc.runtime.json must be deleted after shutdown_embedded_daemon_async"
+        );
+        assert!(
+            device_client
+                .handshake("kiki-desktop-core-after-shutdown", Vec::new())
+                .await
+                .is_err(),
+            "device IPC endpoint must stop answering after shutdown"
+        );
     }
 }

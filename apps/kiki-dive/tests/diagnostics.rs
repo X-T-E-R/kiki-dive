@@ -157,7 +157,7 @@ impl Elsewhere {
             .await
             .unwrap();
             let ledger = Arc::new(JsonlLedger::new(dir.path().join("ledger")).unwrap());
-            let file = dir.path().join("deskdive.toml");
+            let file = dir.path().join("config.toml");
             let server = DaemonServer::new_with_options(
                 control, overlay, file, &config, ledger, None, None, None, Some(desktop),
             )

@@ -303,11 +303,22 @@ fn assistant_parts(
     }
     Ok((vec![json!({"text":turn.content})], calls))
 }
+#[cfg(test)]
 pub(crate) fn request_body(
     request: &CompletionRequest<'_>,
     model: &str,
     effort: Option<&str>,
     provider: &str,
+) -> Result<Value, BackendError> {
+    request_body_with_cache(request, model, effort, provider, None)
+}
+
+pub(crate) fn request_body_with_cache(
+    request: &CompletionRequest<'_>,
+    model: &str,
+    effort: Option<&str>,
+    provider: &str,
+    gemini_prefix: Option<bool>,
 ) -> Result<Value, BackendError> {
     validate_effort(model, effort)?;
     if request.response_format.is_some() {
@@ -471,6 +482,18 @@ pub(crate) fn request_body(
     if max == 0 {
         return Err(config("Gemini maxOutputTokens must be positive"));
     }
+    let use_system_instruction = gemini_prefix.unwrap_or(true);
+    if !use_system_instruction && !system.is_empty() {
+        if let Some(first_user_parts) = contents
+            .first_mut()
+            .and_then(|msg| msg.get_mut("parts"))
+            .and_then(Value::as_array_mut)
+        {
+            let mut merged = std::mem::take(&mut system);
+            merged.append(first_user_parts);
+            *first_user_parts = merged;
+        }
+    }
     let mut body =
         json!({"contents":contents,"generationConfig":{"candidateCount":1,"maxOutputTokens":max}});
     if !system.is_empty() {
@@ -591,15 +614,29 @@ impl Fold {
                             })?;
                         }
                         if let Some(fc) = p.get("functionCall") {
+                            let part_index = self.parts.len();
+                            let name = string(fc, "name")?.to_owned();
+                            let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
                             sink(ProviderEvent::ToolCallDelta {
                                 call_id: fc.get("id").and_then(Value::as_str).map(str::to_owned),
-                                name: Some(string(fc, "name")?.into()),
-                                arguments_delta: fc
-                                    .get("args")
-                                    .cloned()
-                                    .unwrap_or_else(|| json!({}))
-                                    .to_string(),
+                                name: Some(name.clone()),
+                                arguments_delta: args.to_string(),
                             })?;
+                            if args.is_object()
+                                && (fc.get("id").and_then(Value::as_str).is_some()
+                                    || self.response_id.is_some())
+                            {
+                                let call_id = function_call_id(
+                                    fc,
+                                    self.response_id.as_deref().unwrap_or(""),
+                                    part_index,
+                                );
+                                sink(ProviderEvent::ToolCallReady {
+                                    call_id,
+                                    name,
+                                    arguments: args,
+                                })?;
+                            }
                         }
                         // Each received part remains separate; signatures never
                         // move to adjacent text or function-call parts.

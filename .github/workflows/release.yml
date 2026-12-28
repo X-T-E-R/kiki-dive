@@ -4,80 +4,39 @@ on:
   push:
     tags:
       - "v*"
-  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  desktop-windows:
-    name: Build Kiki Dive Desktop (windows-x64)
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: kiki-dive-desktop-windows-x64
-
-      - name: Build and package Windows desktop ZIP
-        shell: pwsh
-        run: |
-          .\scripts\package-desktop.ps1 -Out dist
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release-desktop-windows-x64
-          path: dist/kiki-dive-*-windows-x64.zip
-
-  desktop-macos:
-    name: Build Kiki Dive Desktop Preview (macos-arm64)
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: kiki-dive-desktop-macos-arm64
-
-      - name: Build and package macOS app bundle
-        run: |
-          ./scripts/package-desktop.sh
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' apps/kiki-dive/Cargo.toml | head -1)
-          tar -czf "dist/kiki-dive-${version}-macos-arm64.tar.gz" -C dist "Kiki Dive.app"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release-desktop-macos-arm64
-          path: dist/kiki-dive-*-macos-arm64.tar.gz
-
-  cli:
-    name: Build kikidive CLI (${{ matrix.target }})
+  build:
+    name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            archive: kikidive-x86_64-pc-windows-msvc.zip
-            bin: kikidive.exe
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            archive: kikidive-aarch64-apple-darwin.tar.gz
-            bin: kikidive
+          # Pin Linux runners: the build host's glibc is the oldest glibc the binary runs on.
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             archive: kikidive-x86_64-unknown-linux-gnu.tar.gz
             bin: kikidive
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: kikidive-aarch64-unknown-linux-gnu.tar.gz
+            bin: kikidive
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: kikidive-aarch64-apple-darwin.tar.gz
+            bin: kikidive
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            archive: kikidive-x86_64-apple-darwin.tar.gz
+            bin: kikidive
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: kikidive-x86_64-pc-windows-msvc.zip
+            bin: kikidive.exe
 
     steps:
       - uses: actions/checkout@v4
@@ -88,37 +47,69 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: kikidive-cli-${{ matrix.target }}
+          key: ${{ matrix.target }}
 
       - name: Match the macOS deployment target for Rust and Objective-C
         if: runner.os == 'macOS'
         run: echo "MACOSX_DEPLOYMENT_TARGET=11.0" >> "$GITHUB_ENV"
 
-      - name: Build standalone kikidive CLI binary (no shared voice DLLs)
-        run: cargo build --release --locked --no-default-features --target ${{ matrix.target }} -p rust-cua --bin kikidive
+      - name: Build release binary
+        run: cargo build --release --locked -p rust-cua --bin kikidive --target ${{ matrix.target }}
 
-      - name: Package Unix CLI archive
+      - name: Package Unix archive
         if: runner.os != 'Windows'
         run: |
-          mkdir -p dist/cli
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/cli/${{ matrix.bin }}"
-          tar -czf "${{ matrix.archive }}" LICENSE LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_LICENSES -C dist/cli "${{ matrix.bin }}"
+          set -eu
+          rm -rf dist
+          mkdir -p dist
+          release_dir="target/${{ matrix.target }}/release"
+          cp "$release_dir/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
+          # Bundle adjacent runtime shared libraries (e.g. sherpa-onnx / onnxruntime / piper_phonemize)
+          # required by kikidive on clean target hosts via @executable_path / $ORIGIN rpath.
+          for lib in "$release_dir"/*.dylib "$release_dir"/*.so "$release_dir"/*.so.*; do
+            if [ -e "$lib" ] || [ -L "$lib" ]; then
+              cp -a "$lib" dist/
+            fi
+          done
+          cp -R LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_LICENSES dist/
+          (cd dist && tar -czf "../${{ matrix.archive }}" *)
 
-      - name: Package Windows CLI archive
+      - name: Package Windows archive
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist\cli | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist\cli\${{ matrix.bin }}"
-          Compress-Archive -Path "dist\cli\${{ matrix.bin }}", "LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "THIRD_PARTY_LICENSES" -DestinationPath "${{ matrix.archive }}"
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path dist) { Remove-Item -Recurse -Force dist }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $releaseDir = "target/${{ matrix.target }}/release"
+          Copy-Item "$releaseDir/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
+          # Bundle required native voice runtime DLLs (matches scripts/package-desktop.ps1)
+          # plus any adjacent runtime DLLs emitted alongside the binary so clean installs start.
+          $requiredDlls = @(
+            'onnxruntime.dll',
+            'onnxruntime_providers_shared.dll',
+            'sherpa-onnx-c-api.dll',
+            'sherpa-onnx-cxx-api.dll',
+            'piper_phonemize_core.dll',
+            'piper_phonemize_cxx_api.dll'
+          )
+          Get-ChildItem -LiteralPath $releaseDir -File -Filter '*.dll' | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path dist $_.Name) -Force
+          }
+          $missing = @($requiredDlls | Where-Object { -not (Test-Path (Join-Path dist $_)) })
+          if ($missing.Count -gt 0) {
+            throw "Missing required Windows runtime DLL(s) in ${releaseDir}: $($missing -join ', ')"
+          }
+          $stageItems = @(Get-ChildItem -LiteralPath dist -File | ForEach-Object { $_.FullName })
+          Compress-Archive -Path ($stageItems + @('LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE', 'THIRD_PARTY_LICENSES')) -DestinationPath "${{ matrix.archive }}" -Force
 
       - uses: actions/upload-artifact@v4
         with:
-          name: release-cli-${{ matrix.target }}
+          name: release-${{ matrix.target }}
           path: ${{ matrix.archive }}
 
   publish:
-    needs: [desktop-windows, desktop-macos, cli]
+    needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -132,13 +123,12 @@ jobs:
       - name: Compute SHA256SUMS
         run: |
           cd artifacts
-          sha256sum kiki-dive-* kikidive-* > SHA256SUMS
+          sha256sum kikidive-* > SHA256SUMS
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            artifacts/kiki-dive-*
             artifacts/kikidive-*
             artifacts/SHA256SUMS
           generate_release_notes: true

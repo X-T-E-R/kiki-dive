@@ -13,7 +13,6 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
-use cua_brain::catalog::CPR_SKYDIVE_KEY_ENV;
 use cua_brain::skydive::FeedbackCause;
 use deskdive::daemon::CoreLocalIpcClient;
 use deskdive::{
@@ -45,8 +44,7 @@ use crate::replay::{
     handle_replay_history_with_cancel, route_to_e1_service, save_replay_guard,
 };
 use crate::skydive_cli::{
-    self, SKYDIVE_CLIENT_MODULE, SKYDIVE_DEFAULT_ENDPOINT, SkydiveConnectCliOverrides,
-    SkydiveReplayOptions,
+    self, SKYDIVE_CLIENT_MODULE, SkydiveConnectCliOverrides, SkydiveReplayOptions,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -177,6 +175,9 @@ pub enum Command {
     },
     /// Delegate and control bounded Kiki Dive Operator tasks.
     Operator {
+        /// Do not auto-launch the resident daemon when it is offline.
+        #[arg(long, global = true)]
+        no_auto_launch: bool,
         #[command(subcommand)]
         action: OperatorAction,
     },
@@ -247,6 +248,18 @@ pub enum OperatorAction {
         /// Task UUID returned by `operator run`.
         task_id: Uuid,
     },
+    /// List recent Operator v2 sessions.
+    List {
+        /// Only return currently active sessions.
+        #[arg(long)]
+        active_only: bool,
+        /// Pagination cursor from a previous list response.
+        #[arg(long)]
+        cursor: Option<String>,
+        /// Maximum entries per page.
+        #[arg(long)]
+        limit: Option<usize>,
+    },
     /// Discover available engines, models, targets, software tools, or v2 schema topics.
     Discover {
         /// Drill-down scope (summary|models|targets|tools|schema).
@@ -284,13 +297,13 @@ pub struct RunArgs {
     /// Do not open HUD surfaces for the read-only replay evidence.
     #[arg(long)]
     pub headless: bool,
-    /// Override single-run reasoning effort (off|none|xlow|low|medium|high|xhigh|2xhigh|3xhigh|max) without modifying deskdive.toml.
+    /// Override single-run reasoning effort (off|none|xlow|low|medium|high|xhigh|2xhigh|3xhigh|max) without modifying config.toml.
     #[arg(long, value_name = "VALUE")]
     pub reasoning_effort: Option<String>,
-    /// Override single-run brain provider id without modifying deskdive.toml.
+    /// Override single-run brain provider id without modifying config.toml.
     #[arg(long, value_name = "ID")]
     pub provider: Option<String>,
-    /// Override single-run brain model name without modifying deskdive.toml.
+    /// Override single-run brain model name without modifying config.toml.
     #[arg(long, value_name = "NAME")]
     pub model: Option<String>,
     /// Override single-run sampling temperature (0.0..=2.0; omitted by default and stripped when thinking is enabled).
@@ -310,7 +323,11 @@ pub enum DaemonAction {
         headless: bool,
     },
     /// Start the service in the background.
-    Start,
+    Start {
+        /// Run the background service in headless mode (default; accepted for compatibility).
+        #[arg(long)]
+        headless: bool,
+    },
     /// Ask the running service to shut down.
     Stop,
     /// Show whether the service is running.
@@ -319,11 +336,27 @@ pub enum DaemonAction {
     Logs,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum McpClientFormat {
+    /// Universal `mcpServers` JSON (compatible with Claude Code `.mcp.json` and Cursor `.cursor/mcp.json`).
+    #[default]
+    Generic,
+    /// Claude Code `.mcp.json` (`mcpServers` stdio JSON).
+    Claude,
+    /// Cursor `.cursor/mcp.json` (`mcpServers` stdio JSON).
+    Cursor,
+    /// OpenAI Codex `~/.codex/config.toml` (`[mcp_servers.kiki-dive]` TOML).
+    Codex,
+}
+
 #[derive(Clone, clap::Args)]
 pub struct McpArgs {
     /// Print a local stdio server configuration and exit.
     #[arg(long)]
     pub print_config: bool,
+    /// Target MCP client format for `--print-config`.
+    #[arg(long, value_enum, default_value_t = McpClientFormat::Generic)]
+    pub client: McpClientFormat,
     /// Start the resident daemon in headless mode when auto-launching.
     #[arg(long)]
     pub headless: bool,
@@ -340,6 +373,9 @@ pub struct DoctorArgs {
     /// Check inactive providers, audio tools and local GPU workers too.
     #[arg(long)]
     pub all_routes: bool,
+    /// Skip creating/presenting the HUD overlay window during diagnostics (windowless CLI check).
+    #[arg(long)]
+    pub no_hud: bool,
 }
 
 #[derive(Clone, clap::Args)]
@@ -398,9 +434,9 @@ pub enum SkydiveAction {
     Status,
     /// Query the CPR account usage snapshot (or the local model usage ledger).
     Usage {
-        /// CPR gateway base URL.
-        #[arg(long, default_value = SKYDIVE_DEFAULT_ENDPOINT)]
-        endpoint: String,
+        /// CPR gateway base URL (defaults to [ui.skydive_gateway].base_url or built-in default).
+        #[arg(long)]
+        endpoint: Option<String>,
         /// Read the local model usage ledger instead of the CPR usage endpoint.
         #[arg(long)]
         local_ledger: bool,
@@ -410,15 +446,15 @@ pub enum SkydiveAction {
     },
     /// Resolve the primary TBO selection.
     Tbo {
-        /// CPR gateway base URL.
-        #[arg(long, default_value = SKYDIVE_DEFAULT_ENDPOINT)]
-        endpoint: String,
+        /// CPR gateway base URL (defaults to [ui.skydive_gateway].base_url or built-in default).
+        #[arg(long)]
+        endpoint: Option<String>,
     },
     /// Submit feedback through the CPR feedback endpoint.
     Feedback {
-        /// CPR gateway base URL.
-        #[arg(long, default_value = SKYDIVE_DEFAULT_ENDPOINT)]
-        endpoint: String,
+        /// CPR gateway base URL (defaults to [ui.skydive_gateway].base_url or built-in default).
+        #[arg(long)]
+        endpoint: Option<String>,
         /// Feedback cause.
         #[arg(long, value_parser = parse_feedback_cause)]
         cause: FeedbackCause,
@@ -542,18 +578,14 @@ fn ipc_endpoint(cli: &Cli) -> PathBuf {
         .unwrap_or_else(default_ipc_endpoint)
 }
 
-fn default_toml_path() -> Result<PathBuf, Error> {
-    Ok(default_config_dir()
-        .ok_or("Home directory unavailable")?
-        .join("deskdive.toml"))
-}
-
-/// Full configuration used by the service, tasks, diagnostics and benchmarks.
-fn app_config(cli: &Cli) -> Result<AppConfig, Error> {
+fn load_app_config_in_dir(
+    cli: &Cli,
+    config_dir: Option<&std::path::Path>,
+) -> Result<AppConfig, Error> {
     let mut config = if let Some(file) = &cli.config {
         load_app_config_announced(file)?.config
     } else if let Some((readable, _)) =
-        default_config_dir().and_then(|dir| deskdive::config::resolve_readable_config_toml(&dir))
+        config_dir.and_then(deskdive::config::resolve_readable_config_toml)
     {
         load_app_config_announced(&readable)?.config
     } else {
@@ -565,20 +597,36 @@ fn app_config(cli: &Cli) -> Result<AppConfig, Error> {
     Ok(config)
 }
 
-/// Configuration plus resolved path for management and service commands.
-fn management_app_config(cli: &Cli) -> Result<(PathBuf, AppConfig), Error> {
+/// Full configuration used by the service, tasks, diagnostics and benchmarks.
+fn app_config(cli: &Cli) -> Result<AppConfig, Error> {
+    let dir = default_config_dir();
+    load_app_config_in_dir(cli, dir.as_deref())
+}
+
+/// Configuration plus resolved target path for management and service commands
+/// within an explicit `config_dir` (used when `--config` is omitted).
+fn management_app_config_in_dir(
+    cli: &Cli,
+    config_dir: Option<&std::path::Path>,
+) -> Result<(PathBuf, AppConfig), Error> {
     if let Some(file) = &cli.config {
         let absolute = std::path::absolute(file)?;
         let app = load_app_config_announced(&absolute)?.config;
         return Ok((absolute, app));
     }
-    let path = default_toml_path()?;
-    let app = if path.exists() {
-        load_app_config_announced(&path)?.config
-    } else {
-        app_config(cli)?
-    };
+    let dir = config_dir.ok_or("Home directory unavailable")?;
+    let path = dir.join(deskdive::config::PRIMARY_CONFIG_FILE_NAME);
+    let app = load_app_config_in_dir(cli, Some(dir))?;
     Ok((path, app))
+}
+
+/// Configuration plus resolved path for management and service commands.
+fn management_app_config(cli: &Cli) -> Result<(PathBuf, AppConfig), Error> {
+    if cli.config.is_some() {
+        return management_app_config_in_dir(cli, None);
+    }
+    let dir = default_config_dir();
+    management_app_config_in_dir(cli, dir.as_deref())
 }
 
 fn output_locale(cli: &Cli) -> Locale {
@@ -788,6 +836,35 @@ impl LocalDaemonProcess {
     }
 }
 
+fn daemon_start_lock_key(endpoint: &Path) -> std::ffi::OsString {
+    #[cfg(windows)]
+    {
+        // Windows named pipes are case-insensitive and accept `/` or `\` separators.
+        let normalized = endpoint
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        std::ffi::OsString::from(normalized)
+    }
+    #[cfg(not(windows))]
+    {
+        endpoint.as_os_str().to_os_string()
+    }
+}
+
+fn daemon_start_lock_path_in_dir(dir: &Path, endpoint: &Path) -> io::Result<PathBuf> {
+    use std::hash::{Hash, Hasher};
+    crate::resident_daemon::fs_ensure_private_dir(dir)?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    daemon_start_lock_key(endpoint).hash(&mut hasher);
+    Ok(dir.join(format!("daemon-start-{:016x}", hasher.finish())))
+}
+
+fn daemon_start_lock_path(endpoint: &Path) -> io::Result<PathBuf> {
+    let dir = run_dir()?;
+    daemon_start_lock_path_in_dir(&dir, endpoint)
+}
+
 /// Attach to the resident E1 service, starting it first when it is absent.
 ///
 /// Both local launch and attach share this function. There is deliberately no
@@ -801,10 +878,26 @@ async fn ensure_e1_service(cli: &Cli, headless: bool) -> Result<IpcHost, Error> 
             E1ClientRoute::StartResidentThenAttach => {}
         }
     }
+    // Serialize cold auto-launch across concurrent processes for the same IPC endpoint
+    // so parallel CLI calls never race to spawn two resident daemons.
+    let lock_target = daemon_start_lock_path(&endpoint)?;
+    let _start_guard = tokio::task::spawn_blocking(move || {
+        cua_contract::atomic_file::lock_path(&lock_target)
+    })
+    .await
+    .map_err(|err| io::Error::other(format!("daemon start lock task failed: {err}")))??;
+    if let Some(host) = IpcHost::attach(Arc::new(LocalIpcClient::new(endpoint.clone()))).await? {
+        match route_to_e1_service(true) {
+            E1ClientRoute::AttachToResident => return Ok(host),
+            E1ClientRoute::StartResidentThenAttach => {}
+        }
+    }
     match route_to_e1_service(false) {
         E1ClientRoute::StartResidentThenAttach => {
             let process = LocalDaemonProcess::from_cli(cli, headless);
-            process.start()?;
+            tokio::task::spawn_blocking(move || process.start())
+                .await
+                .map_err(|err| io::Error::other(format!("daemon start task failed: {err}")))??;
         }
         E1ClientRoute::AttachToResident => {
             return Err("The local service did not answer the status probe".into());
@@ -886,23 +979,58 @@ fn check_execution_mode_policy(
     Ok(())
 }
 
-fn print_mcp_config(cli: &Cli) -> Result<(), Error> {
-    let mut command = vec![
-        std::env::current_exe()?.canonicalize()?,
-        PathBuf::from("mcp"),
-    ];
+fn render_mcp_config(
+    exe_path: &Path,
+    cli: &Cli,
+    args: &McpArgs,
+) -> Result<String, Error> {
+    let clean_exe = crate::resident_daemon::clean_host_path_string(exe_path);
+    let mut mcp_args: Vec<String> = vec!["mcp".to_owned()];
     if let Some(file) = &cli.config {
-        command.extend([
-            PathBuf::from("--config"),
-            std::path::absolute(file)?,
-        ]);
+        let abs = std::path::absolute(file)?;
+        mcp_args.push("--config".to_owned());
+        mcp_args.push(crate::resident_daemon::clean_host_path_string(&abs));
     }
-    let config = json!({"mcp":{"servers":{"rust-cua":{
-        "type":"local", "command":serde_json::to_value(command)?
-    }}}});
+    if let Some(ep) = &cli.ipc_endpoint {
+        mcp_args.push("--ipc-endpoint".to_owned());
+        mcp_args.push(ep.to_string_lossy().into_owned());
+    }
+    if args.headless {
+        mcp_args.push("--headless".to_owned());
+    }
+    if args.no_auto_launch {
+        mcp_args.push("--no-auto-launch".to_owned());
+    }
+    match args.client {
+        McpClientFormat::Generic | McpClientFormat::Claude | McpClientFormat::Cursor => {
+            let config = json!({
+                "mcpServers": {
+                    "kiki-dive": {
+                        "type": "stdio",
+                        "command": clean_exe,
+                        "args": mcp_args,
+                    }
+                }
+            });
+            Ok(format!("{}\n", serde_json::to_string_pretty(&config)?))
+        }
+        McpClientFormat::Codex => {
+            let cmd_toml = serde_json::to_string(&clean_exe)?;
+            let args_toml = serde_json::to_string(&mcp_args)?;
+            Ok(format!(
+                "[mcp_servers.kiki-dive]\ncommand = {cmd_toml}\nargs = {args_toml}\n"
+            ))
+        }
+    }
+}
+
+fn print_mcp_config(cli: &Cli, args: &McpArgs) -> Result<(), Error> {
+    let exe = std::env::current_exe()?;
+    let exe = exe.canonicalize().unwrap_or(exe);
+    let rendered = render_mcp_config(&exe, cli, args)?;
     let mut stdout = io::stdout().lock();
-    serde_json::to_writer_pretty(&mut stdout, &config)?;
-    writeln!(stdout)?;
+    stdout.write_all(rendered.as_bytes())?;
+    stdout.flush()?;
     Ok(())
 }
 
@@ -1245,6 +1373,9 @@ fn service_status_json(status: crate::e1_client::E1StatusSnapshot) -> serde_json
 async fn run_skydive(cli: &Cli, action: SkydiveAction) -> Result<(), Error> {
     match action {
         SkydiveAction::Status => {
+            let app = app_config(cli)?;
+            let (default_endpoint, credential_env) =
+                skydive_cli::resolve_skydive_endpoint_and_key_env(&app, None);
             let service = match crate::e1_client::E1Client::new(ipc_endpoint(cli))
                 .status_full()
                 .await
@@ -1256,15 +1387,16 @@ async fn run_skydive(cli: &Cli, action: SkydiveAction) -> Result<(), Error> {
                 .get("reachable")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
-            let credential_present = skydive_cli::skydive_credential_present();
+            let credential_present =
+                skydive_cli::skydive_credential_with_env(Some(&credential_env)).is_ok();
             let value = json!({
                 "client_module": SKYDIVE_CLIENT_MODULE,
                 "client_available": true,
                 "worker_bootstrap_arg": cua_brain::skydive::transport::native_worker::WORKER_BOOTSTRAP_ARG,
-                "credential_env": CPR_SKYDIVE_KEY_ENV,
+                "credential_env": credential_env,
                 "credential_present": credential_present,
                 "media_modes": ["direct", "cpr_relay"],
-                "default_endpoint": SKYDIVE_DEFAULT_ENDPOINT,
+                "default_endpoint": default_endpoint,
                 "service": service,
             });
             if cli.json {
@@ -1272,13 +1404,13 @@ async fn run_skydive(cli: &Cli, action: SkydiveAction) -> Result<(), Error> {
             } else {
                 println!("client_module      {SKYDIVE_CLIENT_MODULE}");
                 println!("client_available   true");
-                println!("credential_env     {CPR_SKYDIVE_KEY_ENV}");
+                println!("credential_env     {credential_env}");
                 println!(
                     "credential_present {}",
                     if credential_present { "yes" } else { "no" }
                 );
                 println!("media_modes        direct, cpr_relay");
-                println!("default_endpoint   {SKYDIVE_DEFAULT_ENDPOINT}");
+                println!("default_endpoint   {default_endpoint}");
                 println!(
                     "service            {}",
                     if reachable { "reachable" } else { "not running" }
@@ -1298,12 +1430,21 @@ async fn run_skydive(cli: &Cli, action: SkydiveAction) -> Result<(), Error> {
                 print_result_localized(&value, cli.json, output_locale(cli))?;
                 return Ok(());
             }
-            let usage = skydive_cli::fetch_wham_usage(&endpoint).await?;
+            let (_, app) = management_app_config(cli)?;
+            let (resolved_endpoint, key_env) =
+                skydive_cli::resolve_skydive_endpoint_and_key_env(&app, endpoint.as_deref());
+            let usage =
+                skydive_cli::fetch_wham_usage_with_key_env(&resolved_endpoint, Some(&key_env))
+                    .await?;
             if cli.json {
-                print_result_localized(&json!({"endpoint": endpoint, "usage": usage}), true, Locale::En)?;
+                print_result_localized(
+                    &json!({"endpoint": resolved_endpoint, "usage": usage}),
+                    true,
+                    Locale::En,
+                )?;
             } else {
                 println!("source             cpr_usage");
-                println!("endpoint           {endpoint}");
+                println!("endpoint           {resolved_endpoint}");
                 if let Some(account_id) = &usage.account_id {
                     println!("account_id         {account_id}");
                 }
@@ -1317,7 +1458,12 @@ async fn run_skydive(cli: &Cli, action: SkydiveAction) -> Result<(), Error> {
             Ok(())
         }
         SkydiveAction::Tbo { endpoint } => {
-            let primary = skydive_cli::fetch_primary_dot(&endpoint).await?;
+            let (_, app) = management_app_config(cli)?;
+            let (resolved_endpoint, key_env) =
+                skydive_cli::resolve_skydive_endpoint_and_key_env(&app, endpoint.as_deref());
+            let primary =
+                skydive_cli::fetch_primary_dot_with_key_env(&resolved_endpoint, Some(&key_env))
+                    .await?;
             if cli.json {
                 print_result_localized(&json!({"primary_dot": primary}), true, Locale::En)?;
             } else if primary.available {
@@ -1346,8 +1492,12 @@ async fn run_skydive(cli: &Cli, action: SkydiveAction) -> Result<(), Error> {
             session_id,
             share_email,
         } => {
-            let receipt = skydive_cli::submit_feedback(
-                &endpoint,
+            let (_, app) = management_app_config(cli)?;
+            let (resolved_endpoint, key_env) =
+                skydive_cli::resolve_skydive_endpoint_and_key_env(&app, endpoint.as_deref());
+            let receipt = skydive_cli::submit_feedback_with_key_env(
+                &resolved_endpoint,
+                Some(&key_env),
                 cause,
                 &description,
                 share_email,
@@ -1751,7 +1901,7 @@ fn print_prompt_result(cli: &Cli, outcome: &brain_run::BrainRunOutcome) -> Resul
 }
 
 /// Side-effect-free BYOK route override kernel shared by `run` CLI overrides and
-/// Operator v2 binding resolution (never writes `deskdive.toml`).
+/// Operator v2 binding resolution (never writes `config.toml`).
 pub(crate) fn apply_byok_route_overrides(
     app: &deskdive::config::AppConfig,
     provider: Option<&str>,
@@ -1771,7 +1921,7 @@ pub(crate) fn apply_byok_route_overrides(
             return Err(Box::new(CodedError::with_detail(
                 ExitStatusCode::Config,
                 "provider_not_found",
-                format!("Provider '{provider_id}' is not defined in deskdive.toml."),
+                format!("Provider '{provider_id}' is not defined in config.toml."),
                 true,
             )));
         }
@@ -1825,6 +1975,13 @@ pub(crate) fn apply_byok_route_overrides(
         if let Some(provider_cfg) = overridden.providers.get_mut(&target_provider_id) {
             provider_cfg.reasoning_effort = Some(normalized.clone());
             provider_cfg.thinking = Some(normalized != "none");
+            // Single-run CLI `--reasoning-effort` takes precedence over persistent
+            // `[chat.adaptive_thinking].baseline_effort` without mutating disk config.
+            if normalized == "none" {
+                overridden.chat.adaptive_thinking.baseline_effort = None;
+            } else {
+                overridden.chat.adaptive_thinking.baseline_effort = Some(normalized.clone());
+            }
         } else {
             return Err(Box::new(CodedError::with_detail(
                 ExitStatusCode::Config,
@@ -1840,7 +1997,7 @@ pub(crate) fn apply_byok_route_overrides(
 }
 
 /// Apply single-run CLI overrides (`--provider`, `--model`, `--reasoning-effort`)
-/// to an in-memory copy of `AppConfig` without touching `deskdive.toml` on disk.
+/// to an in-memory copy of `AppConfig` without touching `config.toml` on disk.
 pub(crate) fn apply_run_overrides(
     app: &deskdive::config::AppConfig,
     args: &RunArgs,
@@ -1936,7 +2093,7 @@ async fn run_command(cli: &Cli, args: RunArgs) -> Result<(), Error> {
             return Err(Box::new(CodedError::with_detail(
                 ExitStatusCode::Config,
                 "model_route_unconfigured",
-                "No model route is configured in deskdive.toml for `run --prompt`; configure a provider/profile or run `kikidive doctor --json`.",
+                "No model route is configured in config.toml for `run --prompt`; configure a provider/profile or run `kikidive doctor --json`.",
                 true,
             )));
         }
@@ -2013,7 +2170,17 @@ async fn execute(cli: Cli) -> Result<(), Error> {
         Command::Doctor(args) => {
             let app = app_config(&cli)?;
             let hud = cli.hud_options(&app);
-            return crate::doctor::run(&app, args.all_routes, args.auth, cli.json, hud).await;
+            let endpoint = ipc_endpoint(&cli);
+            return crate::doctor::run_with_endpoint(
+                &app,
+                args.all_routes,
+                args.auth,
+                args.no_hud,
+                cli.json,
+                hud,
+                Some(&endpoint),
+            )
+            .await;
         }
         Command::Console(args) => return run_console(&cli, args.port).await,
         Command::Targets { action } => {
@@ -2078,39 +2245,19 @@ async fn execute(cli: Cli) -> Result<(), Error> {
                     let (server, device_runtime) =
                         launch_resident(app, hud, config_path.clone(), headless).await?;
                     let main_endpoint = ipc_endpoint(&cli);
-                    let device_endpoint = cua_devices::device_endpoint_for_main(&main_endpoint);
-                    // Generate a process-local trusted host token so untrusted external IPC
-                    // clients cannot impersonate Human/System takeover or emergency-stop clears,
-                    // while trusted local host UIs discover it via `run/device-ipc.runtime.json`
-                    // (0o600 on Unix, never written to `deskdive.toml`, stdout, or logs).
-                    let host_control_token = uuid::Uuid::new_v4().to_string();
-                    let device_server = cua_devices::DeviceIpcServer::new(
-                        device_endpoint.clone(),
-                        Arc::clone(&device_runtime),
-                        server.cancellation_token(),
-                    )
-                    .with_host_control_token(host_control_token.clone());
-                    server.set_device_ipc_info(deskdive::daemon::DeviceIpcAdvertisedInfo {
-                        endpoint: device_endpoint.to_string_lossy().into_owned(),
-                        protocol_version: cua_devices::DEVICE_IPC_PROTOCOL_VERSION,
-                        capabilities: device_server.capabilities(),
-                        runtime_instance_id: device_runtime.runtime_instance().to_string(),
-                    });
-                    server.set_device_capabilities_provider(device_server.capabilities_provider());
-                    let device_ipc_task = device_server.spawn()?;
-                    let _runtime_file_guard =
-                        crate::device_runtime_file::DeviceRuntimeFileGuard::write_for_config(
-                            &config_path,
-                            &device_endpoint,
-                            device_runtime.runtime_instance(),
-                            &host_control_token,
-                        )?;
+                    let mounted_device_ipc = crate::resident_daemon::mount_resident_device_ipc(
+                        &server,
+                        device_runtime,
+                        &main_endpoint,
+                        &config_path,
+                    )?;
                     let run_res =
                         deskdive::daemon::run_server_until_signal(main_endpoint, server.clone())
                             .await;
                     server.cancellation_token().cancel();
-                    let _ = device_ipc_task.await;
-                    drop(_runtime_file_guard);
+                    mounted_device_ipc
+                        .shutdown(std::time::Duration::from_secs(10))
+                        .await;
                     match run_res? {
                         Some(ShutdownSignal::SigInt) => Err(Box::new(CodedError::status(
                             ExitStatusCode::SigInt,
@@ -2130,16 +2277,66 @@ async fn execute(cli: Cli) -> Result<(), Error> {
                         }
                     }
                 }
-                DaemonAction::Start => {
-                    let process = LocalDaemonProcess::from_cli(&cli, false);
-                    let pid = process.start().map_err(|error| {
+                DaemonAction::Start { headless: _ } => {
+                    // Standalone CLI daemon always launches headless & trayless;
+                    // desktop GUI, tray, floating orb, and floating bar belong exclusively to `kiki-dive`.
+                    let (requested_cfg_path, _) = management_app_config(&cli)?;
+                    let endpoint = ipc_endpoint(&cli);
+                    let lock_target = daemon_start_lock_path(&endpoint).map_err(|error| {
                         CodedError::with_detail(
                             ExitStatusCode::Runtime,
                             "runtime",
-                            format!("Could not start the local service: {error}"),
+                            format!("Could not acquire daemon start lock: {error}"),
                             true,
                         )
                     })?;
+                    let _start_guard = tokio::task::spawn_blocking(move || {
+                        cua_contract::atomic_file::lock_path(&lock_target)
+                    })
+                    .await
+                    .map_err(|error| {
+                        CodedError::with_detail(
+                            ExitStatusCode::Runtime,
+                            "runtime",
+                            format!("Daemon start lock task failed: {error}"),
+                            true,
+                        )
+                    })?
+                    .map_err(|error| {
+                        CodedError::with_detail(
+                            ExitStatusCode::Runtime,
+                            "runtime",
+                            format!("Could not acquire daemon start lock: {error}"),
+                            true,
+                        )
+                    })?;
+                    let pid = if let Ok(status) = resident_status(&endpoint).await
+                        && let Some(meta) = status.instance.as_ref()
+                        && meta.protocol_version == IPC_PROTOCOL_VERSION
+                    {
+                        validate_resident_daemon_for_start(&cli, &requested_cfg_path, &status)?;
+                        meta.pid
+                    } else {
+                        let process = LocalDaemonProcess::from_cli(&cli, true);
+                        tokio::task::spawn_blocking(move || process.start())
+                            .await
+                            .map_err(|error| {
+                                CodedError::with_detail(
+                                    ExitStatusCode::Runtime,
+                                    "runtime",
+                                    format!("Daemon start task failed: {error}"),
+                                    true,
+                                )
+                            })?
+                            .map_err(|error| {
+                                CodedError::with_detail(
+                                    ExitStatusCode::Runtime,
+                                    "runtime",
+                                    format!("Could not start the local service: {error}"),
+                                    true,
+                                )
+                            })?
+                    };
                     print_result_localized(&json!({"pid": pid}), cli.json, locale)?;
                     Ok(())
                 }
@@ -2169,7 +2366,7 @@ async fn execute(cli: Cli) -> Result<(), Error> {
         Command::Bench(args) => {
             let (_, app) = management_app_config(&cli)?;
             let root = default_config_dir().ok_or("Home directory unavailable")?;
-            let store = EnvFileStore::new(root.join("env"));
+            let store = EnvFileStore::for_config_dir(&root);
             let desktop_backend = desktop::platform_desktop()?;
             let models = deskdive::models::routing::build_models_for_app(&app, &store)?;
             let capture = control::ControlConfig::from(&app).capture;
@@ -2198,10 +2395,13 @@ async fn execute(cli: Cli) -> Result<(), Error> {
             Ok(())
         }
         Command::Run(args) => run_command(&cli, args).await,
-        Command::Operator { action } => Box::pin(operator_command(&cli, action)).await,
+        Command::Operator {
+            no_auto_launch,
+            action,
+        } => Box::pin(operator_command(&cli, action, no_auto_launch)).await,
         Command::Mcp(args) => {
             if args.print_config {
-                return print_mcp_config(&cli);
+                return print_mcp_config(&cli, &args);
             }
             let _ = management_app_config(&cli)?;
             let endpoint = ipc_endpoint(&cli);
@@ -2336,6 +2536,64 @@ fn emit_operator_request_error(
     emit_operator_request_error_with_json(cli.json, exit, err)
 }
 
+fn normalize_config_identity_path(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let resolved = std::fs::canonicalize(&abs).unwrap_or_else(|_| {
+        match (abs.parent(), abs.file_name()) {
+            (Some(parent), Some(name)) => std::fs::canonicalize(parent)
+                .map(|canon_parent| canon_parent.join(name))
+                .unwrap_or(abs),
+            _ => abs,
+        }
+    });
+    #[cfg(windows)]
+    {
+        PathBuf::from(resolved.to_string_lossy().to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        resolved
+    }
+}
+
+fn validate_resident_daemon_for_start(
+    cli: &Cli,
+    requested_cfg_path: &Path,
+    status: &deskdive::daemon::DaemonStatus,
+) -> Result<(), Error> {
+    check_operator_config_identity_with_json(cli, cli.json, status)?;
+    if cli.config.is_none()
+        && let Some(resident_cfg) = status.config_path.as_deref()
+    {
+        let requested_norm = normalize_config_identity_path(requested_cfg_path);
+        let resident_norm = normalize_config_identity_path(Path::new(resident_cfg));
+        if requested_norm != resident_norm {
+            return Err(emit_operator_request_error_with_json(
+                cli.json,
+                ExitStatusCode::Config,
+                deskdive::daemon::RequestError::new(
+                    "config_mismatch",
+                    format!(
+                        "requested config '{}' does not match resident daemon config '{}'",
+                        requested_cfg_path.display(),
+                        resident_cfg,
+                    ),
+                )
+                .with_admitted(false),
+            ));
+        }
+    }
+    if let Some(cfg_err) = status.config_error.as_deref() {
+        return Err(Box::new(CodedError::with_detail(
+            ExitStatusCode::Config,
+            "config_error",
+            format!("Resident daemon reported a configuration error: {cfg_err}"),
+            true,
+        )));
+    }
+    Ok(())
+}
+
 fn check_operator_config_identity_with_json(
     cli: &Cli,
     json_stdout: bool,
@@ -2376,31 +2634,63 @@ fn check_operator_config_identity_with_json(
     Ok(())
 }
 
+fn format_resident_host_hint(status: &deskdive::daemon::DaemonStatus) -> String {
+    let mut parts = Vec::new();
+    if let Some(kind) = status.host_kind.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(format!("host_kind={kind}"));
+    }
+    if let Some(inst) = status.instance.as_ref() {
+        parts.push(format!("pid={}", inst.pid));
+    }
+    if let Some(ver) = status.build_version.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(format!("version={ver}"));
+    }
+    if let Some(exe) = status.host_exe.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(format!("exe={exe}"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join(", "))
+    }
+}
+
+fn classify_operator_capability_error(
+    status: &deskdive::daemon::DaemonStatus,
+    require_v2: bool,
+) -> Option<(&'static str, String)> {
+    let has_v1 = status.operator_version == Some(deskdive::daemon::OPERATOR_PROTOCOL_VERSION);
+    let has_any = has_v1 || !status.operator_versions.is_empty();
+    let host_hint = format_resident_host_hint(status);
+    if !has_any {
+        return Some((
+            "operator_unavailable",
+            format!(
+                "connected resident service{host_hint} does not advertise Operator protocol; upgrade and restart the running host so desktop and CLI stay on the same version"
+            ),
+        ));
+    }
+    if require_v2 && !status.operator_versions.contains(&2) {
+        return Some((
+            "operator_v2_unsupported",
+            format!(
+                "connected resident service{host_hint} only advertises Operator v1 and does not support Operator protocol v2; upgrade and restart the running host"
+            ),
+        ));
+    }
+    None
+}
+
 fn check_operator_capability_with_json(
     json_stdout: bool,
     status: &deskdive::daemon::DaemonStatus,
     require_v2: bool,
 ) -> Result<(), Error> {
-    if status.operator_version != Some(deskdive::daemon::OPERATOR_PROTOCOL_VERSION) {
+    if let Some((code, detail)) = classify_operator_capability_error(status, require_v2) {
         return Err(emit_operator_request_error_with_json(
             json_stdout,
             ExitStatusCode::Unavailable,
-            deskdive::daemon::RequestError::new(
-                "operator_unavailable",
-                "connected resident service does not advertise Operator protocol v1",
-            )
-            .with_admitted(false),
-        ));
-    }
-    if require_v2 && !status.operator_versions.contains(&2) {
-        return Err(emit_operator_request_error_with_json(
-            json_stdout,
-            ExitStatusCode::Unavailable,
-            deskdive::daemon::RequestError::new(
-                "operator_v2_unsupported",
-                "connected resident service does not advertise Operator protocol v2",
-            )
-            .with_admitted(false),
+            deskdive::daemon::RequestError::new(code, detail).with_admitted(false),
         ));
     }
     Ok(())
@@ -2477,36 +2767,85 @@ fn send_operator_ipc<'a>(
     let client = LocalIpcClient::new(endpoint.to_path_buf());
     match client.request(request.clone()).await {
         Ok(IpcResponse::Error { ref code, .. })
-            if require_v2
-                && matches!(
-                    code.as_str(),
-                    "protocol_mismatch" | "unknown_request" | "unsupported_request"
-                ) =>
+            if matches!(
+                code.as_str(),
+                "protocol_mismatch" | "unknown_request" | "unsupported_request"
+            ) =>
         {
             if let Ok(status) = resident_status(endpoint).await {
-                check_operator_capability_with_json(json_stdout, &status, true)?;
+                check_operator_capability_with_json(json_stdout, &status, require_v2)?;
             }
+            let (err_code, err_detail) = if require_v2 {
+                (
+                    "operator_v2_unsupported",
+                    "connected resident service does not support Operator protocol v2; upgrade and restart the running host",
+                )
+            } else {
+                (
+                    "operator_unavailable",
+                    "connected resident service does not support Operator protocol; upgrade and restart the running host",
+                )
+            };
             Err(emit_operator_request_error_with_json(
                 json_stdout,
                 ExitStatusCode::Unavailable,
-                decorate(
-                    RequestError::new(
-                        "operator_v2_unsupported",
-                        "connected resident service does not support Operator protocol v2",
-                    )
-                    .with_admitted(false),
-                ),
+                decorate(RequestError::new(err_code, err_detail).with_admitted(false)),
             ))
         }
         Ok(resp) => Ok(resp),
         Err(io_err) => {
+            let is_pre_connect = matches!(
+                io_err.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::AddrNotAvailable
+            ) || (cfg!(windows) && io_err.raw_os_error() == Some(231)) // ERROR_PIPE_BUSY before connect
+                || (cfg!(windows)
+                    && transport_error_admitted_false
+                    && io_err.raw_os_error() == Some(5)); // ERROR_ACCESS_DENIED on Windows cold pipe startup race
+            // For mutating write submissions (`!transport_error_admitted_false`, e.g.
+            // `operator_start` / `operator_run_v2`), once connected the request bytes may
+            // already have reached the daemon. A post-connect EOF/broken-pipe/reset/timeout
+            // MUST NEVER auto-replay and MUST NEVER claim `service_unavailable` + `admitted:false`.
+            if !transport_error_admitted_false && !is_pre_connect {
+                if let Ok(status) = resident_status(endpoint).await {
+                    check_operator_capability_with_json(json_stdout, &status, require_v2)?;
+                }
+                return Err(emit_operator_request_error_with_json(
+                    json_stdout,
+                    transport_error_exit,
+                    decorate(RequestError::new(
+                        transport_error_code,
+                        format!("{io_err}"),
+                    )),
+                ));
+            }
             // Probe resident_status ONCE on transport failure to distinguish:
-            // (a) daemon online but missing v1/v2 operator capability,
+            // (a) daemon online (retry once if failure was pre-connect while daemon booted),
             // (b) daemon offline (auto-launch when permitted), or
             // (c) mid-flight transport drop.
             match resident_status(endpoint).await {
                 Ok(status) => {
                     check_operator_capability_with_json(json_stdout, &status, require_v2)?;
+                    if is_pre_connect {
+                        match client.request(request).await {
+                            Ok(resp) => return Ok(resp),
+                            Err(retry_err) => {
+                                let mut req_err = decorate(RequestError::new(
+                                    transport_error_code,
+                                    format!("{retry_err}"),
+                                ));
+                                if transport_error_admitted_false {
+                                    req_err = req_err.with_admitted(false);
+                                }
+                                return Err(emit_operator_request_error_with_json(
+                                    json_stdout,
+                                    transport_error_exit,
+                                    req_err,
+                                ));
+                            }
+                        }
+                    }
                     let mut req_err = decorate(RequestError::new(
                         transport_error_code,
                         format!("{io_err}"),
@@ -2574,10 +2913,6 @@ fn send_operator_ipc<'a>(
     })
 }
 
-fn contract_needs_local_desktop(contract: &deskdive::daemon::OperatorTaskContract) -> bool {
-    contract.uses_local_desktop()
-}
-
 fn print_operator_json_line<T: serde::Serialize>(value: &T) -> Result<(), Error> {
     let line = serde_json::to_string(value)?;
     let mut stdout = io::stdout().lock();
@@ -2586,7 +2921,11 @@ fn print_operator_json_line<T: serde::Serialize>(value: &T) -> Result<(), Error>
     Ok(())
 }
 
-async fn operator_command(cli: &Cli, action: OperatorAction) -> Result<(), Error> {
+async fn operator_command(
+    cli: &Cli,
+    action: OperatorAction,
+    no_auto_launch: bool,
+) -> Result<(), Error> {
     use deskdive::daemon::{
         JobRef, OperatorControl, OperatorControlV2, OperatorControlV2Response, OperatorRunRequest,
         OperatorStatus, OperatorTaskContract, RequestError, SubmissionDisposition, TaskState,
@@ -2594,6 +2933,7 @@ async fn operator_command(cli: &Cli, action: OperatorAction) -> Result<(), Error
     use io::Read as _;
 
     let endpoint = ipc_endpoint(cli);
+    let allow_auto_launch = !no_auto_launch;
     match action {
         OperatorAction::Run {
             task,
@@ -2697,12 +3037,7 @@ async fn operator_command(cli: &Cli, action: OperatorAction) -> Result<(), Error
                         RequestError::new(verr.code, verr.detail).with_admitted(false),
                     ));
                 }
-                // Auto-start resident service when targeting local desktop OR continuing a
-                // persisted session `{ session_id, message }` while the daemon is cold/offline.
-                let auto_launch = req
-                    .contract
-                    .as_ref()
-                    .map_or(true, contract_needs_local_desktop);
+                let auto_launch = allow_auto_launch;
                 let req_task_id = req.task_id;
                 let req_sub_id = req.submission_id;
                 let resp = send_operator_ipc(
@@ -2712,8 +3047,8 @@ async fn operator_command(cli: &Cli, action: OperatorAction) -> Result<(), Error
                     cli.json,
                     true,
                     auto_launch,
-                    "operator_unavailable",
-                    "no attachable resident Operator service found",
+                    "service_unavailable",
+                    "no attachable resident service found",
                     "admission_unknown",
                     ExitStatusCode::Runtime,
                     false,
@@ -2861,7 +3196,6 @@ async fn operator_command(cli: &Cli, action: OperatorAction) -> Result<(), Error
             }
 
             let assigned_task_id = task_id.unwrap_or_else(Uuid::new_v4);
-            let needs_local = contract_needs_local_desktop(&contract);
             let resp = send_operator_ipc(
                 cli,
                 &endpoint,
@@ -2871,9 +3205,9 @@ async fn operator_command(cli: &Cli, action: OperatorAction) -> Result<(), Error
                 },
                 cli.json,
                 false,
-                needs_local,
-                "operator_unavailable",
-                "no attachable resident Operator service found for non-local target",
+                allow_auto_launch,
+                "service_unavailable",
+                "no attachable resident service found",
                 "admission_unknown",
                 ExitStatusCode::Runtime,
                 false,
@@ -3059,13 +3393,15 @@ async fn operator_command(cli: &Cli, action: OperatorAction) -> Result<(), Error
                     RequestError::new(verr.code, verr.detail).with_admitted(false),
                 ));
             }
+            let control_auto_launch =
+                allow_auto_launch && !matches!(ctrl, OperatorControlV2::Cancel { .. });
             let resp = send_operator_ipc(
                 cli,
                 &endpoint,
                 IpcRequest::OperatorControlV2(ctrl),
                 cli.json,
                 true,
-                false,
+                control_auto_launch,
                 "service_unavailable",
                 "could not reach resident Operator service",
                 "service_unavailable",
@@ -3149,7 +3485,7 @@ async fn operator_command(cli: &Cli, action: OperatorAction) -> Result<(), Error
                     IpcRequest::OperatorControlV2(ctrl),
                     cli.json,
                     true,
-                    false,
+                    allow_auto_launch,
                     "service_unavailable",
                     "could not reach resident Operator service",
                     "service_unavailable",
@@ -3287,7 +3623,7 @@ async fn operator_command(cli: &Cli, action: OperatorAction) -> Result<(), Error
                 IpcRequest::OperatorControl(ctrl),
                 cli.json,
                 false,
-                false,
+                allow_auto_launch,
                 "service_unavailable",
                 "could not reach resident Operator service",
                 "service_unavailable",
@@ -3446,6 +3782,57 @@ async fn operator_command(cli: &Cli, action: OperatorAction) -> Result<(), Error
                 )),
             }
         }
+        OperatorAction::List {
+            active_only,
+            cursor,
+            limit,
+        } => {
+            let ctrl = OperatorControlV2::List {
+                active_only,
+                cursor,
+                limit,
+            };
+            if let Err(verr) = ctrl.validate() {
+                return Err(emit_operator_request_error(
+                    cli,
+                    operator_error_exit(verr.code),
+                    RequestError::new(verr.code, verr.detail).with_admitted(false),
+                ));
+            }
+            let resp = send_operator_ipc(
+                cli,
+                &endpoint,
+                IpcRequest::OperatorControlV2(ctrl),
+                cli.json,
+                true,
+                allow_auto_launch,
+                "service_unavailable",
+                "could not reach resident Operator service",
+                "service_unavailable",
+                ExitStatusCode::Unavailable,
+                true,
+                None,
+                None,
+            )
+            .await?;
+            match resp {
+                IpcResponse::OperatorControlV2(OperatorControlV2Response::List(page)) => {
+                    print_operator_json_line(&page)?;
+                    Ok(())
+                }
+                IpcResponse::Error { code, message } => Err(emit_operator_request_error(
+                    cli,
+                    operator_error_exit(&code),
+                    RequestError::new(code, message).with_admitted(false),
+                )),
+                _ => Err(emit_operator_request_error(
+                    cli,
+                    ExitStatusCode::Runtime,
+                    RequestError::new("service_unavailable", "unexpected operator list response")
+                        .with_admitted(false),
+                )),
+            }
+        }
         OperatorAction::Discover {
             scope,
             topic,
@@ -3517,7 +3904,7 @@ async fn operator_command(cli: &Cli, action: OperatorAction) -> Result<(), Error
                 IpcRequest::OperatorControl(ctrl),
                 cli.json,
                 false,
-                false,
+                allow_auto_launch,
                 "service_unavailable",
                 "could not reach resident Operator service",
                 "service_unavailable",
@@ -3853,7 +4240,13 @@ brain = "ds_flash"
             reasoning_tokens: 60,
             cached_tokens: 800,
             elapsed_ms: 1450,
+            reasoning_ttft_ms: Some(90),
+            thinking_to_visible_ms: Some(90),
+            first_visible_text_ms: Some(180),
+            first_complete_tool_call_ms: Some(360),
             first_action_ms: Some(420),
+            first_verified_effect_ms: Some(590),
+            completed_ms: Some(1450),
             turns: 2,
             steps_executed: 2,
         };
@@ -3868,10 +4261,723 @@ brain = "ds_flash"
         assert_eq!(t["reasoning_tokens"], 60);
         assert_eq!(t["cached_tokens"], 800);
         assert_eq!(t["elapsed_ms"], 1450);
+        assert_eq!(t["reasoning_ttft_ms"], 90);
+        assert_eq!(t["thinking_to_visible_ms"], 90);
+        assert_eq!(t["first_visible_text_ms"], 180);
+        assert_eq!(t["first_complete_tool_call_ms"], 360);
         assert_eq!(t["first_action_ms"], 420);
+        assert_eq!(t["first_verified_effect_ms"], 590);
+        assert_eq!(t["completed_ms"], 1450);
         assert_eq!(t["turns"], 2);
         assert_eq!(t["steps_executed"], 2);
         assert!(t.get("reasoning_content").is_none());
         assert!(t.get("api_key").is_none());
+    }
+
+    #[test]
+    fn cli_parses_daemon_start_headless_and_operator_no_auto_launch_and_list() {
+        let start_headless = Cli::try_parse_from(["kikidive", "--json", "daemon", "start", "--headless"])
+            .expect("daemon start --headless must parse without exit 2");
+        assert!(start_headless.json);
+        match start_headless.command {
+            Command::Daemon {
+                action: DaemonAction::Start { headless },
+            } => assert!(headless),
+            _ => panic!("expected DaemonAction::Start"),
+        }
+
+        let start_default = Cli::try_parse_from(["kikidive", "daemon", "start"])
+            .expect("daemon start without --headless must remain valid");
+        match start_default.command {
+            Command::Daemon {
+                action: DaemonAction::Start { headless },
+            } => assert!(!headless),
+            _ => panic!("expected DaemonAction::Start"),
+        }
+
+        let op_no_launch = Cli::try_parse_from([
+            "kikidive",
+            "operator",
+            "discover",
+            "--scope",
+            "targets",
+            "--no-auto-launch",
+        ])
+        .expect("operator discover --no-auto-launch must parse");
+        match op_no_launch.command {
+            Command::Operator {
+                no_auto_launch,
+                action: OperatorAction::Discover { scope, .. },
+            } => {
+                assert!(no_auto_launch);
+                assert_eq!(scope, "targets");
+            }
+            _ => panic!("expected OperatorAction::Discover"),
+        }
+
+        let op_list = Cli::try_parse_from([
+            "kikidive",
+            "operator",
+            "--no-auto-launch",
+            "list",
+            "--active-only",
+        ])
+        .expect("operator --no-auto-launch list --active-only must parse");
+        match op_list.command {
+            Command::Operator {
+                no_auto_launch,
+                action: OperatorAction::List { active_only, .. },
+            } => {
+                assert!(no_auto_launch);
+                assert!(active_only);
+            }
+            _ => panic!("expected OperatorAction::List"),
+        }
+    }
+
+    #[test]
+    fn mcp_print_config_renders_claude_cursor_codex_and_generic_with_flag_passthrough_and_clean_paths() {
+        let fake_exe = if cfg!(windows) {
+            PathBuf::from(r"\\?\C:\Users\tester\.kikidive\bin\kikidive.exe")
+        } else {
+            PathBuf::from("/usr/local/bin/kikidive")
+        };
+        let cfg_file = if cfg!(windows) {
+            PathBuf::from(r"C:\Users\tester\.kikidive\deskdive.toml")
+        } else {
+            PathBuf::from("/home/tester/.kikidive/deskdive.toml")
+        };
+        let ep = if cfg!(windows) {
+            PathBuf::from(r"\\.\pipe\kikidive-test-c1")
+        } else {
+            PathBuf::from("/tmp/kikidive-test-c1.sock")
+        };
+
+        for (client_arg, expected_client) in [
+            ("generic", McpClientFormat::Generic),
+            ("claude", McpClientFormat::Claude),
+            ("cursor", McpClientFormat::Cursor),
+        ] {
+            let cli = Cli::try_parse_from([
+                "kikidive",
+                "--config",
+                cfg_file.to_str().unwrap(),
+                "--ipc-endpoint",
+                ep.to_str().unwrap(),
+                "mcp",
+                "--print-config",
+                "--client",
+                client_arg,
+                "--headless",
+                "--no-auto-launch",
+            ])
+            .expect("parse mcp --print-config");
+            let Command::Mcp(ref args) = cli.command else {
+                panic!("expected Command::Mcp");
+            };
+            assert_eq!(args.client, expected_client);
+            let out = render_mcp_config(&fake_exe, &cli, args).expect("render json");
+            let v: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+            let entry = &v["mcpServers"]["kiki-dive"];
+            assert_eq!(entry["type"], "stdio");
+            let cmd = entry["command"].as_str().expect("command string");
+            assert!(
+                !cmd.starts_with(r"\\?\"),
+                "Windows verbatim prefix must be stripped: {cmd}"
+            );
+            let rendered_args: Vec<&str> = entry["args"]
+                .as_array()
+                .expect("args array")
+                .iter()
+                .map(|s| s.as_str().expect("arg str"))
+                .collect();
+            assert_eq!(rendered_args[0], "mcp");
+            assert!(rendered_args.contains(&"--config"));
+            assert!(rendered_args.contains(&"--ipc-endpoint"));
+            assert!(rendered_args.contains(&ep.to_str().unwrap()));
+            assert!(rendered_args.contains(&"--headless"));
+            assert!(rendered_args.contains(&"--no-auto-launch"));
+            assert!(
+                rendered_args.iter().all(|a| !a.starts_with(r"\\?\")),
+                "no arg may retain \\\\?\\ prefix: {rendered_args:?}"
+            );
+        }
+
+        // Codex TOML export
+        let cli_codex = Cli::try_parse_from([
+            "kikidive",
+            "--config",
+            cfg_file.to_str().unwrap(),
+            "mcp",
+            "--print-config",
+            "--client",
+            "codex",
+            "--headless",
+        ])
+        .expect("parse codex mcp --print-config");
+        let Command::Mcp(ref codex_args) = cli_codex.command else {
+            panic!("expected Command::Mcp");
+        };
+        assert_eq!(codex_args.client, McpClientFormat::Codex);
+        let toml_out = render_mcp_config(&fake_exe, &cli_codex, codex_args).expect("render toml");
+        assert!(toml_out.starts_with("[mcp_servers.kiki-dive]\n"));
+        let cmd_line = toml_out
+            .lines()
+            .find_map(|l| l.strip_prefix("command = "))
+            .expect("codex command line");
+        let cmd: String = serde_json::from_str(cmd_line).expect("valid TOML basic string");
+        assert!(!cmd.starts_with(r"\\?\"));
+        let args_line = toml_out
+            .lines()
+            .find_map(|l| l.strip_prefix("args = "))
+            .expect("codex args line");
+        let args_arr: Vec<String> = serde_json::from_str(args_line).expect("valid TOML string array");
+        assert_eq!(args_arr[0], "mcp");
+        assert!(args_arr.iter().any(|a| a == "--config"));
+        assert!(args_arr.iter().any(|a| a == "--headless"));
+        assert!(!args_arr.iter().any(|a| a == "--no-auto-launch"));
+    }
+
+    #[test]
+    fn operator_capability_error_classifies_old_host_v1_only_and_v2_with_host_hint() {
+        let old_host = deskdive::daemon::DaemonStatus {
+            session: deskdive::control::ControlStatus {
+                state: deskdive::control::SessionState::Ready,
+                session_id: "test-session".into(),
+                generation_id: 1,
+                scene_revision: 0,
+                observation_id: None,
+                next_seq: 1,
+                review_id: None,
+                execution_epoch: deskdive::control::ExecutionEpoch(1),
+                grant_owner: None,
+            },
+            grant_owner: None,
+            settings: Default::default(),
+            active_route: None,
+            active_jobs: 0,
+            permission_pending: false,
+            instance: Some(deskdive::daemon::InstanceMetadata {
+                pid: 38700,
+                nonce: uuid::Uuid::from_u128(1),
+                protocol_version: 2,
+            }),
+            recording: Default::default(),
+            watch: Default::default(),
+            voice_device: Default::default(),
+            config_issues: Vec::new(),
+            config_error: None,
+            operator_version: None,
+            operator_versions: Vec::new(),
+            operator_capabilities: Vec::new(),
+            config_path: None,
+            device_ipc_endpoint: None,
+            device_protocol_version: None,
+            device_capabilities: Vec::new(),
+            runtime_instance_id: None,
+            host_kind: Some("desktop_gui".into()),
+            host_exe: Some(r"C:\Users\tester\.kikidive\bin\kiki-dive.exe".into()),
+            build_version: Some("0.1.0".into()),
+        };
+        // 1. Old v2 IPC daemon with NO Operator
+        let (code_v1, detail_v1) =
+            classify_operator_capability_error(&old_host, false).expect("must reject old host");
+        assert_eq!(code_v1, "operator_unavailable");
+        assert!(detail_v1.contains("host_kind=desktop_gui"));
+        assert!(detail_v1.contains("pid=38700"));
+        assert!(detail_v1.contains("kiki-dive.exe"));
+
+        // 2. v1-only Operator daemon
+        let mut v1_only = old_host.clone();
+        v1_only.operator_version = Some(1);
+        v1_only.operator_versions = vec![1];
+        assert!(
+            classify_operator_capability_error(&v1_only, false).is_none(),
+            "v1-only daemon satisfies v1 request"
+        );
+        let (code_v2, detail_v2) =
+            classify_operator_capability_error(&v1_only, true).expect("must reject v2 on v1-only");
+        assert_eq!(code_v2, "operator_v2_unsupported");
+        assert!(detail_v2.contains("pid=38700"));
+
+        // 3. Current v2 daemon
+        let mut v2_ok = v1_only.clone();
+        v2_ok.operator_versions = vec![1, 2];
+        assert!(classify_operator_capability_error(&v2_ok, false).is_none());
+        assert!(classify_operator_capability_error(&v2_ok, true).is_none());
+    }
+
+    #[test]
+    fn cli_parses_doctor_no_hud_flag() {
+        let cli = Cli::try_parse_from(["kikidive", "doctor", "--no-hud", "--all-routes", "--json"])
+            .expect("doctor --no-hud should parse");
+        match cli.command {
+            Command::Doctor(args) => {
+                assert!(args.no_hud);
+                assert!(args.all_routes);
+                assert!(cli.json);
+            }
+            _ => panic!("expected Command::Doctor"),
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_operator_run_returns_service_unavailable_not_operator_unavailable() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let task_file = tmp.path().join("contract.json");
+        std::fs::write(
+            &task_file,
+            serde_json::json!({
+                "schema_version": 1,
+                "goal": "smoke offline classification",
+                "mode": "read_only",
+                "acceptance_criteria": [{ "id": "c1", "description": "done" }]
+            })
+            .to_string(),
+        )
+        .expect("write task json");
+        let missing_pipe = PathBuf::from(format!(
+            r"\\.\pipe\kikidive-ux02-offline-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let cli = Cli::try_parse_from([
+            "kikidive",
+            "--json",
+            "--ipc-endpoint",
+            missing_pipe.to_str().unwrap(),
+            "operator",
+            "--no-auto-launch",
+            "run",
+            "--task",
+            task_file.to_str().unwrap(),
+            "--detach",
+        ])
+        .expect("parse offline operator run");
+        let (action, no_auto_launch) = match cli.command.clone() {
+            Command::Operator {
+                no_auto_launch,
+                action,
+            } => (action, no_auto_launch),
+            _ => panic!("expected Command::Operator"),
+        };
+        let err = operator_command(&cli, action, no_auto_launch)
+            .await
+            .expect_err("offline operator run must fail");
+        let coded = err
+            .downcast_ref::<CodedError>()
+            .expect("expected CodedError");
+        assert_eq!(coded.exit, ExitStatusCode::Unavailable);
+    }
+
+    async fn spawn_isolated_cli_daemon(
+        config_path: PathBuf,
+        app: &AppConfig,
+    ) -> (tokio::task::JoinHandle<io::Result<()>>, PathBuf) {
+        let env_dir = config_path.parent().expect("config parent").to_path_buf();
+        let desktop: Arc<dyn deskdive::desktop::DesktopBackend> =
+            Arc::new(deskdive::desktop::FakeDesktop::new());
+        let overlay: Arc<dyn deskdive::overlay::Overlay> =
+            Arc::new(deskdive::overlay::NoopOverlay::new());
+        let env_store = deskdive::config::EnvFileStore::new(env_dir.join("env"));
+        let mut runtime_app = app.clone();
+        crate::resident_daemon::configure_host_roles(&mut runtime_app, &env_store, false).unwrap();
+        let models =
+            deskdive::models::routing::build_models_for_app(&runtime_app, &env_store).unwrap();
+        let control = deskdive::control::ControlHandle::start_with_runtime(
+            deskdive::control::ControlConfig::from(&runtime_app),
+            Arc::clone(&desktop),
+            Arc::clone(&overlay),
+            None,
+            models,
+            deskdive::control::ControlRuntime::default(),
+        )
+        .await
+        .expect("control handle");
+        let ledger = Arc::new(deskdive::telemetry::JsonlLedger::new(env_dir.join("ledger")).unwrap());
+        let server = deskdive::daemon::DaemonServer::new_with_options(
+            control,
+            overlay,
+            config_path,
+            &runtime_app,
+            ledger,
+            None,
+            None,
+            None,
+            Some(desktop),
+        )
+        .expect("daemon server");
+        let pipe = if cfg!(windows) {
+            PathBuf::from(format!(
+                r"\\.\pipe\kikidive-j2-2-{}",
+                uuid::Uuid::new_v4().simple()
+            ))
+        } else {
+            env_dir.join(format!("daemon-{}.sock", uuid::Uuid::new_v4().simple()))
+        };
+        let handle = deskdive::daemon::spawn_ipc_server(pipe.clone(), server).expect("spawn ipc");
+        (handle, pipe)
+    }
+
+    #[tokio::test]
+    async fn cli_config_toml_unification_covers_empty_legacy_coexist_and_explicit_missing() {
+        let cli_default = Cli::parse_from(["kikidive", "daemon", "run", "--headless"]);
+
+        // 1. Empty directory: resolves target to config.toml; UpdateSettings writes config.toml only.
+        let empty_dir = tempfile::tempdir().expect("tempdir");
+        let (empty_cfg_path, empty_app) =
+            management_app_config_in_dir(&cli_default, Some(empty_dir.path()))
+                .expect("empty dir resolution");
+        assert_eq!(
+            empty_cfg_path,
+            empty_dir.path().join(deskdive::config::PRIMARY_CONFIG_FILE_NAME)
+        );
+        assert!(empty_app.ui.feedback.pointer_trail);
+
+        let (handle1, pipe1) = spawn_isolated_cli_daemon(empty_cfg_path.clone(), &empty_app).await;
+        let client1 = LocalIpcClient::new(pipe1);
+        let resp1 = client1
+            .request(IpcRequest::UpdateSettings(deskdive::daemon::RuntimeSettingsPatch {
+                motion_trail: Some(false),
+                ..Default::default()
+            }))
+            .await
+            .expect("ipc update settings");
+        assert!(
+            matches!(resp1, IpcResponse::Settings(ref s) if !s.motion_trail),
+            "expected Settings with motion_trail=false, got {resp1:?}"
+        );
+        let IpcResponse::Status(status1) =
+            client1.request(IpcRequest::Status).await.expect("status")
+        else {
+            panic!("expected Status");
+        };
+        assert!(!status1.settings.motion_trail);
+        assert_eq!(
+            status1.config_path.as_deref(),
+            Some(empty_cfg_path.to_string_lossy().as_ref())
+        );
+        let _ = client1.request(IpcRequest::Shutdown).await;
+        handle1.abort();
+
+        assert!(empty_cfg_path.exists(), "empty dir must write config.toml");
+        assert!(
+            !empty_dir.path().join("deskdive.toml").exists(),
+            "empty dir must never create legacy deskdive.toml"
+        );
+        let readback1 =
+            deskdive::config::load_app_config_lenient(&empty_cfg_path).expect("parse config.toml");
+        assert!(!readback1.config.ui.feedback.pointer_trail);
+
+        // 2. Legacy-only deskdive.toml: reads legacy values, hot reload preserves them,
+        //    and first write losslessly migrates into config.toml while keeping deskdive.toml intact.
+        let legacy_dir = tempfile::tempdir().expect("tempdir");
+        let legacy_file = legacy_dir.path().join("deskdive.toml");
+        let legacy_primary = legacy_dir.path().join("config.toml");
+        let legacy_src = concat!(
+            "# legacy-preserve\n",
+            "version = 1\n",
+            "custom_tag = \"keep-me\"\n",
+            "[control.coexistence]\n",
+            "deadband_px = 18\n",
+            "[ui]\n",
+            "motion_trail = false\n",
+            "[ui.feedback]\n",
+            "pointer_trail = false\n",
+        );
+        std::fs::write(&legacy_file, legacy_src).expect("write legacy");
+        let (legacy_cfg_path, legacy_app) =
+            management_app_config_in_dir(&cli_default, Some(legacy_dir.path()))
+                .expect("legacy resolution");
+        assert_eq!(legacy_cfg_path, legacy_primary);
+        assert_eq!(legacy_app.control.coexistence.deadband_px, 18);
+        assert!(!legacy_app.ui.feedback.pointer_trail);
+
+        let (handle2, pipe2) = spawn_isolated_cli_daemon(legacy_cfg_path.clone(), &legacy_app).await;
+        let client2 = LocalIpcClient::new(pipe2);
+        // Hot-reload before any write must read legacy values rather than resetting to defaults.
+        let apply2 = client2
+            .request(IpcRequest::ControlApplyConfig)
+            .await
+            .expect("control apply");
+        assert!(
+            !matches!(apply2, IpcResponse::Error { .. }),
+            "hot reload from legacy deskdive.toml must succeed, got {apply2:?}"
+        );
+        let resp2 = client2
+            .request(IpcRequest::UpdateSettings(deskdive::daemon::RuntimeSettingsPatch {
+                motion_trail: Some(true),
+                ..Default::default()
+            }))
+            .await
+            .expect("update settings");
+        assert!(
+            matches!(resp2, IpcResponse::Settings(ref s) if s.motion_trail),
+            "expected Settings with motion_trail=true, got {resp2:?}"
+        );
+        let IpcResponse::Status(status2) =
+            client2.request(IpcRequest::Status).await.expect("status")
+        else {
+            panic!("expected Status");
+        };
+        assert!(status2.settings.motion_trail);
+        let _ = client2.request(IpcRequest::Shutdown).await;
+        handle2.abort();
+
+        assert!(legacy_primary.exists(), "first write must migrate into config.toml");
+        assert_eq!(
+            std::fs::read_to_string(&legacy_file).expect("read legacy"),
+            legacy_src,
+            "legacy deskdive.toml must stay untouched"
+        );
+        let migrated_raw = std::fs::read_to_string(&legacy_primary).expect("read config.toml");
+        assert!(migrated_raw.contains("# legacy-preserve"));
+        assert!(migrated_raw.contains("custom_tag = \"keep-me\""));
+        let migrated =
+            deskdive::config::load_app_config_lenient(&legacy_primary).expect("parse migrated");
+        assert_eq!(migrated.config.control.coexistence.deadband_px, 18);
+        assert!(migrated.config.ui.feedback.pointer_trail);
+
+        // 3. Coexisting config.toml and deskdive.toml: config.toml wins on read & write.
+        let both_dir = tempfile::tempdir().expect("tempdir");
+        let both_legacy = both_dir.path().join("deskdive.toml");
+        let both_primary = both_dir.path().join("config.toml");
+        let both_legacy_src = "version = 1\n[control.coexistence]\ndeadband_px = 11\n[ui]\nmotion_trail = false\n[ui.feedback]\npointer_trail = false\n";
+        std::fs::write(&both_legacy, both_legacy_src).expect("write legacy");
+        std::fs::write(
+            &both_primary,
+            "version = 1\n[control.coexistence]\ndeadband_px = 24\n[ui]\nmotion_trail = true\n[ui.feedback]\npointer_trail = true\n",
+        )
+        .expect("write primary");
+
+        let (both_cfg_path, both_app) =
+            management_app_config_in_dir(&cli_default, Some(both_dir.path()))
+                .expect("coexist resolution");
+        assert_eq!(both_cfg_path, both_primary);
+        assert_eq!(both_app.control.coexistence.deadband_px, 24);
+        assert!(both_app.ui.feedback.pointer_trail);
+
+        let (handle3, pipe3) = spawn_isolated_cli_daemon(both_cfg_path.clone(), &both_app).await;
+        let client3 = LocalIpcClient::new(pipe3);
+        let resp3 = client3
+            .request(IpcRequest::UpdateSettings(deskdive::daemon::RuntimeSettingsPatch {
+                motion_trail: Some(false),
+                ..Default::default()
+            }))
+            .await
+            .expect("update settings");
+        assert!(
+            matches!(resp3, IpcResponse::Settings(ref s) if !s.motion_trail),
+            "expected Settings with motion_trail=false, got {resp3:?}"
+        );
+        let _ = client3.request(IpcRequest::Shutdown).await;
+        handle3.abort();
+
+        assert_eq!(
+            std::fs::read_to_string(&both_legacy).expect("read legacy"),
+            both_legacy_src,
+            "coexisting deskdive.toml must not be modified"
+        );
+        let readback3 =
+            deskdive::config::load_app_config_lenient(&both_primary).expect("parse primary");
+        assert_eq!(readback3.config.control.coexistence.deadband_px, 24);
+        assert!(!readback3.config.ui.feedback.pointer_trail);
+
+        // 4. Explicit --config <dir>/missing-custom.toml next to valid deskdive.toml:
+        //    must error strictly and never peek sibling deskdive.toml.
+        let missing_custom = both_dir.path().join("missing-custom.toml");
+        let cli_explicit = Cli::parse_from([
+            "kikidive",
+            "--config",
+            missing_custom.to_str().expect("utf8 path"),
+            "daemon",
+            "run",
+            "--headless",
+        ]);
+        assert!(
+            load_app_config_in_dir(&cli_explicit, Some(both_dir.path())).is_err(),
+            "explicit missing --config must error instead of reading sibling deskdive.toml"
+        );
+        assert!(
+            management_app_config_in_dir(&cli_explicit, Some(both_dir.path())).is_err(),
+            "management_app_config_in_dir with explicit missing --config must error"
+        );
+    }
+
+    #[tokio::test]
+    async fn ms02_warm_start_validation_rejects_mismatch_corrupt_and_allows_same_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let primary = dir.path().join("config.toml");
+        let other = dir.path().join("other.toml");
+        let missing = dir.path().join("missing-custom.toml");
+        std::fs::write(&primary, "version = 1\n[ui]\nmotion_trail = true\n").expect("write primary");
+        std::fs::write(&other, "version = 1\n[ui]\nmotion_trail = false\n").expect("write other");
+
+        let cli_implicit = Cli::parse_from(["kikidive", "daemon", "start"]);
+        let (_, app_primary) =
+            management_app_config_in_dir(&cli_implicit, Some(dir.path())).expect("load primary");
+        let (handle, pipe) = spawn_isolated_cli_daemon(primary.clone(), &app_primary).await;
+        let client = LocalIpcClient::new(pipe);
+        let IpcResponse::Status(status) = client.request(IpcRequest::Status).await.expect("status")
+        else {
+            panic!("expected Status");
+        };
+
+        // Same implicit config -> Ok.
+        validate_resident_daemon_for_start(&cli_implicit, &primary, &status)
+            .expect("matching implicit config must succeed");
+
+        // Same explicit --config -> Ok.
+        let cli_same_explicit = Cli::parse_from([
+            "kikidive",
+            "--config",
+            primary.to_str().expect("utf8"),
+            "daemon",
+            "start",
+        ]);
+        validate_resident_daemon_for_start(&cli_same_explicit, &primary, &status)
+            .expect("matching explicit config must succeed");
+
+        // Different explicit --config -> ExitStatusCode::Config.
+        let cli_other = Cli::parse_from([
+            "kikidive",
+            "--config",
+            other.to_str().expect("utf8"),
+            "daemon",
+            "start",
+        ]);
+        let mismatch_err = validate_resident_daemon_for_start(&cli_other, &other, &status)
+            .expect_err("explicit --config mismatch must fail");
+        assert_eq!(classify(&mismatch_err), ExitStatusCode::Config);
+
+        // Implicit target differs from resident --config other.toml -> ExitStatusCode::Config.
+        let mut status_other = status.clone();
+        status_other.config_path = Some(other.to_string_lossy().into_owned());
+        let implicit_mismatch =
+            validate_resident_daemon_for_start(&cli_implicit, &primary, &status_other)
+                .expect_err("implicit vs resident config mismatch must fail");
+        assert_eq!(classify(&implicit_mismatch), ExitStatusCode::Config);
+
+        // Missing explicit --config -> ExitStatusCode::Config before attaching.
+        let cli_missing = Cli::parse_from([
+            "kikidive",
+            "--config",
+            missing.to_str().expect("utf8"),
+            "daemon",
+            "start",
+        ]);
+        let missing_err = management_app_config_in_dir(&cli_missing, Some(dir.path()))
+            .expect_err("missing explicit --config must fail");
+        assert_eq!(classify(&missing_err), ExitStatusCode::Config);
+
+        // Corrupt primary config.toml while daemon is running -> real resident status surfaces
+        // `config_error` AND both pre-check and resident validation fail with ExitStatusCode::Config.
+        std::fs::write(dir.path().join("deskdive.toml"), "version = 1\n").expect("write legacy");
+        std::fs::write(&primary, "version = [").expect("corrupt primary");
+        let IpcResponse::Status(err_status) =
+            client.request(IpcRequest::Status).await.expect("err status")
+        else {
+            panic!("expected Status");
+        };
+        assert!(
+            err_status.config_error.is_some(),
+            "resident status must report config_error on corrupt primary"
+        );
+        let resident_err = validate_resident_daemon_for_start(&cli_implicit, &primary, &err_status)
+            .expect_err("resident config_error must fail daemon start");
+        assert_eq!(classify(&resident_err), ExitStatusCode::Config);
+
+        let corrupt_err = management_app_config_in_dir(&cli_implicit, Some(dir.path()))
+            .expect_err("corrupt config.toml must fail daemon start");
+        assert_eq!(classify(&corrupt_err), ExitStatusCode::Config);
+
+        let _ = client.request(IpcRequest::Shutdown).await;
+        handle.abort();
+    }
+
+    #[test]
+    fn ms03_skydive_status_config_loading_propagates_errors_and_preserves_empty_dir() {
+        let empty_dir = tempfile::tempdir().expect("tempdir");
+        let cli_status = Cli::parse_from(["kikidive", "skydive", "status"]);
+        let empty_app = load_app_config_in_dir(&cli_status, Some(empty_dir.path()))
+            .expect("empty dir skydive status must fall back to defaults");
+        let (default_ep, _) =
+            skydive_cli::resolve_skydive_endpoint_and_key_env(&empty_app, None);
+        assert!(!default_ep.is_empty());
+
+        // Custom valid config.toml is honored.
+        std::fs::write(
+            empty_dir.path().join("config.toml"),
+            "version = 1\n[skydive]\naccess_method = \"relay\"\n[ui.skydive_gateway]\nbase_url = \"https://custom.skydive.test\"\n",
+        )
+        .expect("write custom");
+        let custom_app = load_app_config_in_dir(&cli_status, Some(empty_dir.path()))
+            .expect("custom config.toml must load");
+        let (custom_ep, _) =
+            skydive_cli::resolve_skydive_endpoint_and_key_env(&custom_app, None);
+        assert_eq!(custom_ep, "https://custom.skydive.test");
+
+        // Explicit missing --config must return ExitStatusCode::Config (not default endpoint).
+        let missing = empty_dir.path().join("missing-skydive.toml");
+        let cli_missing = Cli::parse_from([
+            "kikidive",
+            "--config",
+            missing.to_str().expect("utf8"),
+            "skydive",
+            "status",
+        ]);
+        let missing_err = load_app_config_in_dir(&cli_missing, Some(empty_dir.path()))
+            .expect_err("explicit missing --config must fail skydive status");
+        assert_eq!(classify(&missing_err), ExitStatusCode::Config);
+
+        // Corrupt primary config.toml alongside valid deskdive.toml must return ExitStatusCode::Config.
+        std::fs::write(
+            empty_dir.path().join("deskdive.toml"),
+            "version = 1\n[ui.skydive_gateway]\nbase_url = \"https://legacy.skydive.test\"\n",
+        )
+        .expect("write legacy");
+        std::fs::write(empty_dir.path().join("config.toml"), "version = [")
+            .expect("corrupt primary");
+        let corrupt_err = load_app_config_in_dir(&cli_status, Some(empty_dir.path()))
+            .expect_err("corrupt primary config.toml must fail skydive status");
+        assert_eq!(classify(&corrupt_err), ExitStatusCode::Config);
+    }
+
+    #[test]
+    fn ms04_daemon_start_lock_path_normalizes_windows_pipe_case() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        #[cfg(windows)]
+        {
+            let lower = daemon_start_lock_path_in_dir(
+                dir.path(),
+                Path::new(r"\\.\pipe\kikidive-case-test"),
+            )
+            .expect("lower lock path");
+            let upper = daemon_start_lock_path_in_dir(
+                dir.path(),
+                Path::new(r"\\.\pipe\KIKIDIVE-CASE-TEST"),
+            )
+            .expect("upper lock path");
+            let mixed = daemon_start_lock_path_in_dir(
+                dir.path(),
+                Path::new(r"//./pipe/KikiDive-Case-Test"),
+            )
+            .expect("mixed lock path");
+            let distinct = daemon_start_lock_path_in_dir(
+                dir.path(),
+                Path::new(r"\\.\pipe\kikidive-other-test"),
+            )
+            .expect("distinct lock path");
+            assert_eq!(lower, upper, "Windows pipe lock paths must be case-insensitive");
+            assert_eq!(lower, mixed, "Windows pipe lock paths must normalize slashes and case");
+            assert_ne!(lower, distinct, "distinct Windows pipes must not collide");
+        }
+        #[cfg(not(windows))]
+        {
+            let lower = daemon_start_lock_path_in_dir(dir.path(), Path::new("/tmp/kikidive.sock"))
+                .expect("lower lock path");
+            let upper = daemon_start_lock_path_in_dir(dir.path(), Path::new("/tmp/KIKIDIVE.sock"))
+                .expect("upper lock path");
+            assert_ne!(lower, upper, "Unix socket lock paths remain case-sensitive");
+        }
     }
 }

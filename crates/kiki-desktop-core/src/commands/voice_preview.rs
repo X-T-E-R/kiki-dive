@@ -554,7 +554,7 @@ mod tests {
         )
         .await
         .expect("control");
-        let config_path = tmp.path().join("deskdive.toml");
+        let config_path = tmp.path().join(deskdive::config::PRIMARY_CONFIG_FILE_NAME);
         fs::write(&config_path, "").unwrap();
         let ledger = Arc::new(JsonlLedger::new(tmp.path().join("ledger")).unwrap());
 

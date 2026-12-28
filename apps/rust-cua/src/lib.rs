@@ -1,5 +1,7 @@
 //! Form B single-binary support library for `rust-cua` and `kikidive`.
 
+pub use cua_devices;
+
 pub mod brain_run;
 pub mod capability_report;
 pub mod cli_entry;

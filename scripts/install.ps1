@@ -1,20 +1,20 @@
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$version = if ($env:DESKDIVE_VERSION) { $env:DESKDIVE_VERSION } else { 'latest' }
-$repo = 'https://github.com/lymvista/DeskDive'
-$base = if ($env:DESKDIVE_BASE_URL) {
-    $env:DESKDIVE_BASE_URL.TrimEnd('/')
+$version = if ($env:KIKIDIVE_VERSION) { $env:KIKIDIVE_VERSION } else { 'latest' }
+$repo = 'https://github.com/X-T-E-R/kiki-dive'
+$base = if ($env:KIKIDIVE_BASE_URL) {
+    $env:KIKIDIVE_BASE_URL.TrimEnd('/')
 } elseif ($version -eq 'latest') {
     "$repo/releases/latest/download"
 } else {
     "$repo/releases/download/$version"
 }
-$bin = if ($env:DESKDIVE_INSTALL_DIR) {
-    $env:DESKDIVE_INSTALL_DIR
+$bin = if ($env:KIKIDIVE_INSTALL_DIR) {
+    $env:KIKIDIVE_INSTALL_DIR
 } else {
-    Join-Path $env:LOCALAPPDATA 'DeskDive\bin'
+    Join-Path $env:USERPROFILE '.kikidive\bin'
 }
-$asset = 'deskdive-x86_64-pc-windows-msvc.zip'
+$asset = 'kikidive-x86_64-pc-windows-msvc.zip'
 $bin = [IO.Directory]::CreateDirectory($bin).FullName
 $stage = [IO.Directory]::CreateDirectory((Join-Path $bin ([IO.Path]::GetRandomFileName()))).FullName
 try {
@@ -33,17 +33,27 @@ try {
 
     $unpacked = Join-Path $stage 'unpacked'
     Expand-Archive -LiteralPath $archive -DestinationPath $unpacked
-    $files = @(Get-ChildItem -LiteralPath $unpacked -Recurse -File -Filter 'deskdive.exe')
+    $files = @(Get-ChildItem -LiteralPath $unpacked -Recurse -File -Filter 'kikidive.exe')
     if ($files.Count -ne 1 -or $files[0].Length -eq 0) {
-        throw "Expected one deskdive.exe in $asset."
+        throw "Expected one kikidive.exe in $asset."
     }
-    $destination = Join-Path $bin 'deskdive.exe'
+    $exeSource = $files[0]
+    $dllSources = @(Get-ChildItem -LiteralPath $exeSource.DirectoryName -File -Filter '*.dll')
+    foreach ($dll in $dllSources) {
+        $dllDest = Join-Path $bin $dll.Name
+        if ([IO.File]::Exists($dllDest)) {
+            [IO.File]::Replace($dll.FullName, $dllDest, (Join-Path $stage ("previous-" + $dll.Name)))
+        } else {
+            [IO.File]::Move($dll.FullName, $dllDest)
+        }
+    }
+    $destination = Join-Path $bin 'kikidive.exe'
     if ([IO.File]::Exists($destination)) {
-        [IO.File]::Replace($files[0].FullName, $destination, (Join-Path $stage 'previous.exe'))
+        [IO.File]::Replace($exeSource.FullName, $destination, (Join-Path $stage 'previous.exe'))
     } else {
-        [IO.File]::Move($files[0].FullName, $destination)
+        [IO.File]::Move($exeSource.FullName, $destination)
     }
-    Write-Output "Installed $destination"
+    Write-Output "Installed $destination (with $($dllSources.Count) runtime DLLs)"
 } finally {
     Remove-Item -LiteralPath $stage -Recurse -Force
 }
@@ -52,4 +62,5 @@ if (($userPath -split ';') -notcontains $bin) {
     Write-Warning 'The install directory is not on your user PATH. For this session, run:'
     Write-Output ('$env:Path = ''' + $bin.Replace("'", "''") + ';'' + $env:Path')
 }
-Write-Output 'Next step: deskdive doctor'
+Write-Output 'Default config path: ~/.kikidive/config.toml'
+Write-Output 'Next step: kikidive doctor'

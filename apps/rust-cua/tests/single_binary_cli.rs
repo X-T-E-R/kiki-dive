@@ -150,14 +150,21 @@ fn mcp_print_config_points_at_the_single_binary_only() {
     );
     let value: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("print-config is valid JSON");
-    let command = value["mcp"]["servers"]["rust-cua"]["command"]
-        .as_array()
-        .expect("rust-cua server command is an array");
+    let entry = &value["mcpServers"]["kiki-dive"];
+    assert_eq!(entry["type"], "stdio", "expected stdio entry: {value}");
+    let cmd = entry["command"]
+        .as_str()
+        .expect("kiki-dive server command is an executable string");
     assert!(
-        command
-            .iter()
-            .any(|part| part.as_str().is_some_and(|text| text.ends_with("mcp"))),
-        "print-config command should invoke the mcp mode: {value}"
+        !cmd.starts_with(r"\\?\"),
+        "print-config command must strip Windows verbatim prefix: {cmd}"
+    );
+    let args = entry["args"]
+        .as_array()
+        .expect("kiki-dive server args is an array");
+    assert!(
+        args.iter().any(|part| part.as_str() == Some("mcp")),
+        "print-config args should invoke the mcp mode: {value}"
     );
 }
 
@@ -1302,5 +1309,227 @@ fn skydive_p3_p4_http_200_success_envelopes_never_echo_the_credential() {
             assert!(stdout.contains("submitted"), "plain status retained: {stdout}");
             assert!(stdout.contains("[REDACTED]"), "plain output sanitized: {stdout}");
         }
+    }
+}
+
+#[test]
+fn ux02_offline_operator_run_emits_service_unavailable_json_and_doctor_no_hud_runs_windowless() {
+    let home = tempfile::tempdir().expect("temp home");
+    let pipe = unique_pipe("ux02-offline-run");
+
+    // 1. Offline v1 contract `operator --no-auto-launch run --task ... --detach` -> service_unavailable
+    let v1_path = home.path().join("v1.json");
+    std::fs::write(
+        &v1_path,
+        serde_json::json!({
+            "schema_version": 1,
+            "goal": "offline v1 smoke",
+            "mode": "read_only",
+            "acceptance_criteria": [{ "id": "c1", "description": "done" }]
+        })
+        .to_string(),
+    )
+    .expect("write v1 contract");
+    let mut cmd_v1 = binary();
+    isolated_home(&mut cmd_v1, home.path());
+    let out_v1 = cmd_v1
+        .args(["--json", "--ipc-endpoint"])
+        .arg(&pipe)
+        .args(["operator", "--no-auto-launch", "run", "--task"])
+        .arg(&v1_path)
+        .arg("--detach")
+        .output()
+        .expect("run offline v1 operator");
+    assert_eq!(out_v1.status.code(), Some(4));
+    let v1_json: serde_json::Value =
+        serde_json::from_slice(&out_v1.stdout).expect("v1 offline stdout JSON");
+    assert_eq!(v1_json["error"], "service_unavailable", "got: {v1_json}");
+    assert_eq!(v1_json["admitted"], false);
+
+    // 2. Offline v2 envelope `operator --no-auto-launch run --task ... --detach` -> service_unavailable
+    let v2_path = home.path().join("v2.json");
+    std::fs::write(
+        &v2_path,
+        serde_json::json!({
+            "contract": {
+                "schema_version": 2,
+                "goal": "offline v2 smoke",
+                "mode": "read_only",
+                "acceptance_criteria": [{ "id": "c1", "description": "done" }]
+            }
+        })
+        .to_string(),
+    )
+    .expect("write v2 envelope");
+    let mut cmd_v2 = binary();
+    isolated_home(&mut cmd_v2, home.path());
+    let out_v2 = cmd_v2
+        .args(["--json", "--ipc-endpoint"])
+        .arg(&pipe)
+        .args(["operator", "--no-auto-launch", "run", "--task"])
+        .arg(&v2_path)
+        .arg("--detach")
+        .output()
+        .expect("run offline v2 operator");
+    assert_eq!(out_v2.status.code(), Some(4));
+    let v2_json: serde_json::Value =
+        serde_json::from_slice(&out_v2.stdout).expect("v2 offline stdout JSON");
+    assert_eq!(v2_json["error"], "service_unavailable", "got: {v2_json}");
+    assert_eq!(v2_json["admitted"], false);
+
+    // 3. UX-08: `doctor --no-hud --json` runs windowless and reports resident_daemon check without opening HUD
+    let mut doc_cmd = binary();
+    isolated_home(&mut doc_cmd, home.path());
+    let doc_out = doc_cmd
+        .args(["--json", "--ipc-endpoint"])
+        .arg(&pipe)
+        .args(["doctor", "--no-hud"])
+        .output()
+        .expect("run doctor --no-hud --json");
+    assert!(
+        doc_out.status.success(),
+        "doctor --no-hud failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&doc_out.stdout),
+        String::from_utf8_lossy(&doc_out.stderr)
+    );
+    let doc_json: serde_json::Value =
+        serde_json::from_slice(&doc_out.stdout).expect("doctor --no-hud JSON");
+    let checks = doc_json["checks"]
+        .as_array()
+        .expect("doctor JSON checks array");
+    assert!(
+        checks.iter().any(|c| c["name"] == "Desktop"
+            && c["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("--no-hud"))),
+        "doctor --no-hud must skip HUD overlay cleanly: {doc_json}"
+    );
+    assert!(
+        checks.iter().any(|c| c["name"] == "resident_daemon"),
+        "doctor --no-hud must include resident_daemon host check: {doc_json}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn ux02_post_send_disconnect_returns_admission_unknown_without_replay() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    for (label, payload, no_auto_launch) in [
+        (
+            "v1",
+            serde_json::json!({
+                "schema_version": 1,
+                "goal": "ux02 post-send v1",
+                "mode": "read_only",
+                "acceptance_criteria": [{ "id": "c1", "description": "done" }]
+            }),
+            true,
+        ),
+        (
+            "v2",
+            serde_json::json!({
+                "contract": {
+                    "schema_version": 2,
+                    "goal": "ux02 post-send v2",
+                    "mode": "read_only",
+                    "acceptance_criteria": [{ "id": "c1", "description": "done" }]
+                }
+            }),
+            true,
+        ),
+        (
+            "v2-auto-launch-no-replay",
+            serde_json::json!({
+                "contract": {
+                    "schema_version": 2,
+                    "goal": "ux02 post-send v2 no replay",
+                    "mode": "read_only",
+                    "acceptance_criteria": [{ "id": "c1", "description": "done" }]
+                }
+            }),
+            false,
+        ),
+    ] {
+        let home = tempfile::tempdir().expect("temp home");
+        let pipe = unique_pipe(&format!("ux02-postsend-{label}"));
+        let pipe_server_path = pipe.clone();
+        let received_frames = Arc::new(AtomicUsize::new(0));
+        let received_bytes = Arc::new(AtomicUsize::new(0));
+        let rf = Arc::clone(&received_frames);
+        let rb = Arc::clone(&received_bytes);
+
+        // Bind a single-shot named pipe server inside the Tokio reactor context
+        // that reads the full length-prefixed MessagePack request frame and drops
+        // the connection WITHOUT sending any reply.
+        let _guard = rt.enter();
+        let server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .reject_remote_clients(true)
+            .create(&pipe_server_path)
+            .expect("create single-shot named pipe server");
+        drop(_guard);
+        let handle = rt.spawn(async move {
+            let mut server = server;
+            if server.connect().await.is_ok() {
+                let mut len_buf = [0u8; 4];
+                if server.read_exact(&mut len_buf).await.is_ok() {
+                    let frame_len = u32::from_be_bytes(len_buf) as usize;
+                    let mut body = vec![0u8; frame_len];
+                    if server.read_exact(&mut body).await.is_ok() {
+                        rf.fetch_add(1, Ordering::SeqCst);
+                        rb.fetch_add(frame_len, Ordering::SeqCst);
+                    }
+                }
+            }
+            drop(server);
+        });
+
+        let task_path = home.path().join(format!("{label}.json"));
+        std::fs::write(&task_path, payload.to_string()).expect("write task contract");
+
+        let mut cmd = binary();
+        isolated_home(&mut cmd, home.path());
+        cmd.args(["--json", "--ipc-endpoint"]).arg(&pipe).arg("operator");
+        if no_auto_launch {
+            cmd.arg("--no-auto-launch");
+        }
+        cmd.args(["run", "--task"]).arg(&task_path).arg("--detach");
+        let out = cmd.output().expect("run post-send disconnect CLI");
+
+        rt.block_on(handle).expect("join pipe server task");
+        assert_eq!(
+            received_frames.load(Ordering::SeqCst),
+            1,
+            "{label}: server must receive exactly 1 complete request frame (zero replay)"
+        );
+        assert!(
+            received_bytes.load(Ordering::SeqCst) > 20,
+            "{label}: expected full msgpack request frame"
+        );
+        assert!(
+            !out.status.success(),
+            "{label}: post-send disconnect must exit non-zero"
+        );
+        let stdout_str = String::from_utf8_lossy(&out.stdout);
+        let parsed: serde_json::Value =
+            serde_json::from_str(stdout_str.trim()).expect("post-send CLI stdout JSON");
+        assert_eq!(
+            parsed["error"], "admission_unknown",
+            "{label}: post-send disconnect MUST return admission_unknown, got: {parsed}"
+        );
+        assert_ne!(
+            parsed.get("admitted").and_then(serde_json::Value::as_bool),
+            Some(false),
+            "{label}: post-send disconnect MUST NOT claim admitted:false, got: {parsed}"
+        );
     }
 }

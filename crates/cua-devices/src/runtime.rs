@@ -29,7 +29,8 @@ use crate::credentials::{CredentialVault, IssuedCredentialRef};
 use crate::model::{
     ActionEnvelope, ActionReceipt, ActorOrigin, Binding, CapabilityState, CatalogScope,
     ConnectionPhase, ConnectionState, ControlKind, ControlPolicy, ControlState,
-    ControlTransitionReceipt, DeliveryStatus, DeviceError, DeviceLease, FrameEncoding, FrameRef,
+    ControlTransitionReceipt, DeliveryStatus, DeviceError, DeviceKind, DeviceLease, FrameEncoding,
+    FrameRef,
     FrameTransform, LifecycleOp, LifecycleReceipt, LifecycleRequest, LifecycleStatus,
     LocalWindowEntry,
     MAX_ACTION_BATCH_STEPS, ObserveOptions, ObservedFrame, RuntimeConfig, SnapshotFreshness,
@@ -303,6 +304,28 @@ struct ProducerHandle {
     cancel: CancellationToken,
 }
 
+fn resolve_saved_effective_label(
+    kind: DeviceKind,
+    key: &str,
+    saved_label: &str,
+    existing_label: Option<&str>,
+    discovered_label: Option<&str>,
+) -> String {
+    if kind == DeviceKind::AndroidPhone && crate::model::is_default_phone_display_name(saved_label, key) {
+        if let Some(live) = discovered_label
+            && !crate::model::is_default_phone_display_name(live, key)
+        {
+            return live.to_owned();
+        }
+        if let Some(cur) = existing_label
+            && !crate::model::is_default_phone_display_name(cur, key)
+        {
+            return cur.to_owned();
+        }
+    }
+    saved_label.to_owned()
+}
+
 struct CatalogState {
     rev: u64,
     freshness: SnapshotFreshness,
@@ -314,6 +337,12 @@ struct CatalogState {
     /// so `Disconnect -> Refresh -> Connect` can never regress back to `(1, 1)` and resurrect
     /// stale bindings.
     max_generation_by_key: HashMap<String, u64>,
+    /// Last discovery/refresh error per adapter_id (cleared on successful adapter refresh).
+    adapter_errors: BTreeMap<String, String>,
+    /// Last non-placeholder live label discovered per target key (e.g. Android ADB model),
+    /// preserved across `reload_saved_devices_from_store` / `refresh_all` so saved auto-placeholders
+    /// never overwrite live device model names.
+    discovered_labels: HashMap<String, String>,
     history: VecDeque<(u64, WatchEvent)>,
     history_limit: usize,
 }
@@ -327,6 +356,8 @@ impl CatalogState {
             selected_by_scope: BTreeMap::new(),
             latest_writer_obs: HashMap::new(),
             max_generation_by_key: HashMap::new(),
+            adapter_errors: BTreeMap::new(),
+            discovered_labels: HashMap::new(),
             history: VecDeque::new(),
             history_limit: history_limit.max(16),
         }
@@ -792,8 +823,16 @@ impl DeviceRuntime {
                 .collect();
             for key in existing_saved_keys {
                 if let Some(dev) = saved_map.remove(&key) {
+                    let discovered_label = cat.discovered_labels.get(&key).map(String::as_str);
+                    let effective_label = resolve_saved_effective_label(
+                        dev.kind,
+                        &key,
+                        &dev.label,
+                        cat.records.get(&key).map(|r| r.label.as_str()),
+                        discovered_label,
+                    );
                     let changed = cat.records.get(&key).is_some_and(|rec| {
-                        rec.label != dev.label
+                        rec.label != effective_label
                             || rec.endpoints != dev.endpoints
                             || rec.kind != dev.kind
                     });
@@ -801,7 +840,7 @@ impl DeviceRuntime {
                         cat.rev = cat.rev.saturating_add(1);
                         let rev = cat.rev;
                         if let Some(rec) = cat.records.get_mut(&key) {
-                            rec.label = dev.label;
+                            rec.label = effective_label;
                             rec.endpoints = dev.endpoints;
                             rec.kind = dev.kind;
                             rec.revision = rev;
@@ -858,10 +897,18 @@ impl DeviceRuntime {
                     .unwrap_or_default();
                 cat.rev = cat.rev.saturating_add(1);
                 let rev = cat.rev;
+                let discovered_label = cat.discovered_labels.get(&dev.key).cloned();
                 let record = match cat.records.get_mut(&dev.key) {
                     Some(rec) => {
+                        let effective_label = resolve_saved_effective_label(
+                            dev.kind,
+                            &dev.key,
+                            &dev.label,
+                            Some(&rec.label),
+                            discovered_label.as_deref(),
+                        );
                         rec.saved = true;
-                        rec.label = dev.label;
+                        rec.label = effective_label;
                         rec.endpoints = dev.endpoints;
                         rec.revision = rev;
                         rec.clone()
@@ -1098,11 +1145,24 @@ impl DeviceRuntime {
             .first()
             .map(|d| self.arbiter.control_state(d))
             .unwrap_or_default();
-        let existing = self.catalog.lock().records.get(&saved.key).cloned();
+        let (existing, discovered_label) = {
+            let cat = self.catalog.lock();
+            (
+                cat.records.get(&saved.key).cloned(),
+                cat.discovered_labels.get(&saved.key).cloned(),
+            )
+        };
         let record = match existing {
             Some(mut rec) => {
+                let effective_label = resolve_saved_effective_label(
+                    saved.kind,
+                    &saved.key,
+                    &saved.label,
+                    Some(&rec.label),
+                    discovered_label.as_deref(),
+                );
                 rec.saved = true;
-                rec.label = saved.label;
+                rec.label = effective_label;
                 rec.endpoints = saved.endpoints;
                 rec
             }
@@ -1190,6 +1250,7 @@ impl DeviceRuntime {
             freshness: cat.freshness,
             emergency_latched: self.arbiter.is_emergency_latched(),
             emergency_epoch: self.arbiter.emergency_epoch(),
+            adapter_errors: cat.adapter_errors.clone(),
         }
     }
 
@@ -1237,6 +1298,15 @@ impl DeviceRuntime {
         }
     }
 
+    /// Record a discovery/refresh failure for `adapter_id`, marking the catalog stale while
+    /// preserving the last valid target records so hot callers surface real diagnostics.
+    pub fn note_adapter_refresh_error(&self, adapter_id: &str, message: impl Into<String>) {
+        let mut cat = self.catalog.lock();
+        cat.adapter_errors
+            .insert(adapter_id.to_owned(), message.into());
+        cat.freshness = SnapshotFreshness::Stale;
+    }
+
     /// Explicitly refresh a single registered adapter by `adapter_id` without waiting
     /// on slower external adapters (e.g. refresh `"local-desktop"` before opening IPC
     /// while remote/phone discovery runs concurrently in the background).
@@ -1254,9 +1324,16 @@ impl DeviceRuntime {
             .ok_or_else(|| DeviceError::TargetNotFound {
                 target: adapter_id.to_owned(),
             })?;
-        let records = adapter.discover_targets(cancel).await?;
-        self.apply_adapter_discovery(&adapter, records);
-        Ok(self.snapshot(&CatalogScope::default()))
+        match adapter.discover_targets(cancel).await {
+            Ok(records) => {
+                self.apply_adapter_discovery(&adapter, records);
+                Ok(self.snapshot(&CatalogScope::default()))
+            }
+            Err(err) => {
+                self.note_adapter_refresh_error(adapter_id, err.to_string());
+                Err(err)
+            }
+        }
     }
 
     fn apply_adapter_discovery(
@@ -1272,11 +1349,20 @@ impl DeviceRuntime {
             {
                 rec.input_domains = domains;
             }
-            let (existing, floor_gen) = {
-                let cat = self.catalog.lock();
+            let (existing, floor_gen, prev_discovered_label) = {
+                let mut cat = self.catalog.lock();
+                let prev_disc = if rec.kind == DeviceKind::AndroidPhone
+                    && !crate::model::is_default_phone_display_name(&rec.label, &rec.key)
+                {
+                    cat.discovered_labels
+                        .insert(rec.key.clone(), rec.label.clone())
+                } else {
+                    cat.discovered_labels.get(&rec.key).cloned()
+                };
                 (
                     cat.records.get(&rec.key).cloned(),
                     cat.max_generation_by_key.get(&rec.key).copied().unwrap_or(0),
+                    prev_disc,
                 )
             };
             let mut generation_advanced = false;
@@ -1285,6 +1371,12 @@ impl DeviceRuntime {
                     rec.saved = true;
                     if rec.endpoints.is_empty() {
                         rec.endpoints = old.endpoints;
+                    }
+                    if rec.kind == DeviceKind::AndroidPhone
+                        && !crate::model::is_default_phone_display_name(&old.label, &rec.key)
+                        && prev_discovered_label.as_deref() != Some(old.label.as_str())
+                    {
+                        rec.label = old.label;
                     }
                 }
                 let prev_gen = old.connection.generation.max(floor_gen);
@@ -1340,6 +1432,10 @@ impl DeviceRuntime {
         let mut removed_events = Vec::new();
         {
             let mut cat = self.catalog.lock();
+            cat.adapter_errors.remove(adapter.adapter_id());
+            if cat.adapter_errors.is_empty() && cat.freshness != SnapshotFreshness::Refreshing {
+                cat.freshness = SnapshotFreshness::Fresh;
+            }
             let stale_keys: Vec<String> = cat
                 .records
                 .iter()
@@ -1397,6 +1493,7 @@ impl DeviceRuntime {
                 Ok(records) => self.apply_adapter_discovery(&adapter, records),
                 Err(err) => {
                     any_error = true;
+                    self.note_adapter_refresh_error(id, err.to_string());
                     tracing::warn!(adapter = id, %err, "adapter refresh failed; isolating staleness");
                 }
             }

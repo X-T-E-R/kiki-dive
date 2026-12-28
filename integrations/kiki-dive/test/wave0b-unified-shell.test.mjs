@@ -2010,3 +2010,684 @@ test('R2 P1-3 & P0-2: 8.3MiB real DecompressionStream Deflate without deadlock, 
     globalThis.window = prevWin;
   }
 });
+
+test('A3: Preview target select failure retains effective target with error banner, takeover failure does not flip control badge, and state errors are visible', async () => {
+  const byId = new Map();
+  const makeFakeEl = (tag = 'div', id = '') => {
+    const listeners = new Map();
+    const el = {
+      tagName: tag.toUpperCase(),
+      id,
+      className: '',
+      textContent: '',
+      value: '',
+      placeholder: '',
+      type: '',
+      hidden: false,
+      disabled: false,
+      dataset: {},
+      style: { setProperty() {} },
+      children: [],
+      classList: {
+        _set: new Set(),
+        toggle(cls, force) {
+          if (force === undefined) {
+            if (this._set.has(cls)) this._set.delete(cls);
+            else this._set.add(cls);
+          } else if (force) this._set.add(cls);
+          else this._set.delete(cls);
+        },
+        contains(cls) { return this._set.has(cls); },
+      },
+      setAttribute() {},
+      toggleAttribute(name, force) { if (name === 'hidden') el.hidden = Boolean(force); },
+      getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 480 }; },
+      getContext() { return null; },
+      focus() {},
+      appendChild(child) { el.children.push(child); return child; },
+      append(...nodes) { el.children.push(...nodes); },
+      replaceChildren(...nodes) { el.children = [...nodes]; },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      click() {
+        for (const fn of (listeners.get('click') || [])) {
+          fn({ preventDefault() {}, stopPropagation() {} });
+        }
+      },
+      querySelector(sel) {
+        if (sel.startsWith('#')) return byId.get(sel.slice(1)) || null;
+        return null;
+      },
+    };
+    if (id) byId.set(id, el);
+    return el;
+  };
+  const rootEl = makeFakeEl('div', 'root');
+  for (const id of [
+    'targetTrigger', 'statusDot', 'protoTag', 'targetName', 'resMeta',
+    'connToggleBtn', 'controlBadge', 'takeoverBtn', 'estopBtn',
+    'gridBtn', 'liveBtn', 'refreshBtn', 'contextBar', 'stage',
+    'deviceFrame', 'screenSurface', 'screenCanvas', 'gridSvg',
+    'lostBanner', 'lostBannerTitle', 'lostBannerSub', 'lostReconnectBtn',
+    'pickerPopover', 'pickerSearch', 'pickerList', 'addAndroidBtn', 'addVncBtn',
+    'modalBackdrop', 'modalTitle', 'modalBody', 'modalFoot', 'modalCloseBtn',
+    'telemetryLine', 'coordReadout',
+  ]) {
+    makeFakeEl('div', id);
+  }
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  globalThis.document = {
+    documentElement: makeFakeEl('html'),
+    createElement: (tag) => makeFakeEl(tag),
+    createElementNS: (_ns, tag) => makeFakeEl(tag),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.window = {
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  let failState = false;
+  let failSelect = true;
+  let failTakeover = true;
+  const takeoverCalls = [];
+  const phoneRecords = [
+    {
+      key: 'phone:probeA',
+      kind: 'android_phone',
+      label: 'Phone A',
+      presence: 'online',
+      connection: { phase: 'ready', generation: 1 },
+      control: { holder: 'free', kind: 'soft', epoch: 1, policy: { auto_yield: false, deadband_px: 48, last_actor_wins: true } },
+      geometry: { rev: 1, source_px: [1080, 2400] },
+    },
+    {
+      key: 'phone:probeB',
+      kind: 'android_phone',
+      label: 'Phone B',
+      presence: 'online',
+      connection: { phase: 'ready', generation: 1 },
+      control: { holder: 'free', kind: 'soft', epoch: 1, policy: { auto_yield: false, deadband_px: 48, last_actor_wins: true } },
+      geometry: { rev: 1, source_px: [1080, 2400] },
+    },
+  ];
+  const shellTransport = {
+    isStandalone: () => false,
+    async call(action, params) {
+      if (action === 'state') {
+        if (failState) throw new Error('ipc_state_disconnected');
+        return {
+          ok: true,
+          capabilities: { emergencyStop: false, lifecycle: true, windowRescue: false },
+          snapshot: {
+            rev: 1,
+            selected: 'phone:probeA',
+            emergency_latched: false,
+            emergency_epoch: 0,
+            records: phoneRecords,
+          },
+        };
+      }
+      if (action === 'select') {
+        if (failSelect) {
+          return { ok: false, code: 'target_offline', message: 'Phone B disconnected during switch' };
+        }
+        return { ok: true, targetId: params.targetId };
+      }
+      if (action === 'takeover') {
+        takeoverCalls.push(params);
+        if (failTakeover) {
+          return { ok: false, code: 'cleanup_pending', cleanupPending: true, message: 'Remote cleanup confirmation pending' };
+        }
+        return {
+          ok: true,
+          targetId: params.targetId,
+          takeoverActive: params.active,
+          control: { holder: params.active ? 'human' : 'free', kind: params.active ? 'manual_lock' : 'soft', epoch: 2 },
+        };
+      }
+      return { ok: true };
+    },
+    async openScreenStream(offer) {
+      return {
+        supportsInPlaceBind: true,
+        headerFormat: 'dive.screen.v2',
+        initialReady: {
+          subscriptionId: 'sub-a3',
+          targetKey: offer.targetId,
+          epoch: 1,
+          actualCodec: 'png',
+          headerFormat: 'dive.screen.v2',
+          control: { holder: 'free', kind: 'soft', epoch: 1, policy: { last_actor_wins: true } },
+        },
+        sendControl() { return { ok: true }; },
+        close() {},
+      };
+    },
+  };
+
+  try {
+    const shell = mountDivePreviewShell(rootEl, { transport: shellTransport, locale: 'en' });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(shell.picker.getViewModel().selectedKey, 'phone:probeA');
+    assert.equal(shell.session.getState().targetKey, 'phone:probeA');
+    assert.equal(byId.get('lostBanner').hidden, true);
+
+    // 1. Target select failure: retains phone:probeA, does NOT switch stream, and shows target+reason+Retry!
+    const selFail = await shell.picker.selectTarget('phone:probeB');
+    assert.equal(selFail.ok, false);
+    assert.equal(shell.picker.getViewModel().selectedKey, 'phone:probeA', 'Rejected select MUST retain previous selectedKey');
+    assert.equal(shell.session.getState().targetKey, 'phone:probeA', 'Rejected select MUST NOT switch active stream');
+    assert.equal(byId.get('lostBanner').hidden, false, 'Error banner must become visible on select failure');
+    assert.match(byId.get('lostBannerSub').textContent, /phone:probeB/);
+    assert.match(byId.get('lostBannerSub').textContent, /Phone B disconnected during switch/);
+    assert.equal(byId.get('lostReconnectBtn').hidden, false);
+
+    // 2. Manual takeover failure: control badge stays Free (NOT Human Lock), shows cleanup pending + retry CTA!
+    byId.get('takeoverBtn').click();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(takeoverCalls.length, 1);
+    assert.equal(shell.picker.getViewModel().selectedRecord.control.holder, 'free', 'Failed takeover MUST NOT flip control holder to human');
+    assert.equal(byId.get('controlBadge').textContent, 'Free');
+    assert.equal(byId.get('lostBanner').hidden, false);
+    assert.match(byId.get('lostBannerTitle').textContent, /Cleanup Pending/i);
+    assert.match(byId.get('lostBannerSub').textContent, /Remote cleanup confirmation pending/);
+    assert.equal(byId.get('lostReconnectBtn').textContent, 'Retry Cleanup');
+
+    // Retry cleanup succeeds -> clears banner and updates badge to Human Lock!
+    failTakeover = false;
+    byId.get('lostReconnectBtn').click();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(takeoverCalls.length, 2);
+    assert.equal(takeoverCalls[1].retryCleanup, true, 'Retry CTA must forward retryCleanup=true');
+    assert.equal(byId.get('controlBadge').textContent, 'Human Lock');
+    assert.equal(byId.get('lostBanner').hidden, true);
+
+    // 3. `state` exception -> visibly rendered instead of silent redraw!
+    failState = true;
+    await shell.refreshCatalog();
+    assert.equal(byId.get('lostBanner').hidden, false, 'State exception MUST show visible error banner');
+    assert.match(byId.get('lostBannerSub').textContent, /ipc_state_disconnected/);
+
+    shell.dispose();
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  }
+});
+
+test('UX-01+UX-03: Retry stays bound to original failed target, monotonic switch discards stale slow select, real cleanup_unconfirmed keeps human lock active, and first state retry opens stream', async () => {
+  const makeDom = () => {
+    const byId = new Map();
+    const makeFakeEl = (tag = 'div', id = '') => {
+      const listeners = new Map();
+      const el = {
+        tagName: tag.toUpperCase(),
+        id,
+        className: '',
+        textContent: '',
+        value: '',
+        placeholder: '',
+        type: '',
+        hidden: false,
+        disabled: false,
+        dataset: {},
+        style: { setProperty() {} },
+        children: [],
+        classList: {
+          _set: new Set(),
+          toggle(cls, force) {
+            if (force === undefined) {
+              if (this._set.has(cls)) this._set.delete(cls);
+              else this._set.add(cls);
+            } else if (force) this._set.add(cls);
+            else this._set.delete(cls);
+          },
+          contains(cls) { return this._set.has(cls); },
+        },
+        setAttribute() {},
+        toggleAttribute(name, force) { if (name === 'hidden') el.hidden = Boolean(force); },
+        getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 480 }; },
+        getContext() { return null; },
+        focus() {},
+        appendChild(child) { el.children.push(child); return child; },
+        append(...nodes) { el.children.push(...nodes); },
+        replaceChildren(...nodes) { el.children = [...nodes]; },
+        addEventListener(type, fn) {
+          if (!listeners.has(type)) listeners.set(type, []);
+          listeners.get(type).push(fn);
+        },
+        removeEventListener() {},
+        click() {
+          for (const fn of (listeners.get('click') || [])) {
+            fn({ preventDefault() {}, stopPropagation() {} });
+          }
+        },
+        querySelector(sel) {
+          if (sel.startsWith('#')) return byId.get(sel.slice(1)) || null;
+          return null;
+        },
+      };
+      if (id) byId.set(id, el);
+      return el;
+    };
+    const rootEl = makeFakeEl('div', 'root');
+    for (const id of [
+      'targetTrigger', 'statusDot', 'protoTag', 'targetName', 'resMeta',
+      'connToggleBtn', 'controlBadge', 'takeoverBtn', 'estopBtn',
+      'gridBtn', 'liveBtn', 'refreshBtn', 'contextBar', 'stage',
+      'deviceFrame', 'screenSurface', 'screenCanvas', 'gridSvg',
+      'lostBanner', 'lostBannerTitle', 'lostBannerSub', 'lostReconnectBtn',
+      'pickerPopover', 'pickerSearch', 'pickerList', 'addAndroidBtn', 'addVncBtn',
+      'modalBackdrop', 'modalTitle', 'modalBody', 'modalFoot', 'modalCloseBtn',
+      'telemetryLine', 'coordReadout',
+    ]) {
+      makeFakeEl('div', id);
+    }
+    return { rootEl, byId, makeFakeEl };
+  };
+
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+
+  const phoneRecords = [
+    {
+      key: 'phone:probeA',
+      kind: 'android_phone',
+      label: 'Phone A',
+      presence: 'online',
+      connection: { phase: 'ready', generation: 1 },
+      control: { holder: 'free', kind: 'soft', epoch: 1, policy: { auto_yield: false, deadband_px: 48, last_actor_wins: true } },
+      geometry: { rev: 1, source_px: [1080, 2400] },
+    },
+    {
+      key: 'phone:probeB',
+      kind: 'android_phone',
+      label: 'Phone B',
+      presence: 'online',
+      connection: { phase: 'ready', generation: 1 },
+      control: { holder: 'free', kind: 'soft', epoch: 1, policy: { auto_yield: false, deadband_px: 48, last_actor_wins: true } },
+      geometry: { rev: 1, source_px: [1080, 2400] },
+    },
+  ];
+
+  // Part 1: UX-01 Retry target binding + UX-03 real dive-service takeover_cleanup_unconfirmed contract + overlapping A->B->A switch
+  {
+    const { rootEl, byId, makeFakeEl } = makeDom();
+    globalThis.document = {
+      documentElement: makeFakeEl('html'),
+      createElement: (tag) => makeFakeEl(tag),
+      createElementNS: (_ns, tag) => makeFakeEl(tag),
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    globalThis.window = { addEventListener() {}, removeEventListener() {} };
+
+    let serverSelected = 'phone:probeA';
+    const takeoverCalls = [];
+    let releaseSlowSelectB = null;
+    let delayNextSelectB = false;
+    let streamTarget = 'phone:probeA';
+    let streamCtrlCb = null;
+
+    const transport = {
+      isStandalone: () => false,
+      async call(action, params) {
+        if (action === 'state') {
+          return {
+            ok: true,
+            capabilities: { emergencyStop: false, lifecycle: true, windowRescue: false },
+            snapshot: {
+              rev: 1,
+              selected: serverSelected,
+              emergency_latched: false,
+              emergency_epoch: 0,
+              records: phoneRecords,
+            },
+          };
+        }
+        if (action === 'select') {
+          if (params.targetId === 'phone:probeB' && delayNextSelectB) {
+            delayNextSelectB = false;
+            await new Promise((resolve) => { releaseSlowSelectB = resolve; });
+            return { ok: true, targetId: 'phone:probeB' };
+          }
+          serverSelected = params.targetId;
+          return { ok: true, targetId: params.targetId };
+        }
+        if (action === 'takeover') {
+          takeoverCalls.push(params);
+          if (takeoverCalls.length === 1) {
+            // Exact dive-service.mjs real cleanup-unconfirmed payload!
+            return {
+              ok: false,
+              error: 'takeover_cleanup_unconfirmed',
+              cleanupConfirmed: false,
+              localLocked: true,
+              takeoverActive: true,
+              controlledBy: 'human',
+              message: 'Local human takeover lock is active, but remote cleanup could not be confirmed',
+            };
+          }
+          return {
+            ok: true,
+            targetId: params.targetId,
+            takeoverActive: true,
+            cleanupConfirmed: true,
+            control: { holder: 'human', kind: 'manual_lock', epoch: 3 },
+          };
+        }
+        return { ok: true };
+      },
+      async openScreenStream(offer, cbs) {
+        streamCtrlCb = cbs.onControl;
+        streamTarget = offer.targetId;
+        return {
+          supportsInPlaceBind: true,
+          headerFormat: 'dive.screen.v2',
+          initialReady: {
+            subscriptionId: 'sub-ux01',
+            targetKey: streamTarget,
+            epoch: 1,
+            actualCodec: 'png',
+            headerFormat: 'dive.screen.v2',
+            control: { holder: 'free', kind: 'soft', epoch: 1, policy: { last_actor_wins: true } },
+          },
+          sendControl(msg) {
+            if (msg.type === 'bind') {
+              streamTarget = msg.target;
+              streamCtrlCb?.(encodeControlMessage({
+                type: 'bound',
+                targetKey: msg.target,
+                epoch: msg.expectedEpoch || 2,
+                control: { holder: 'free', kind: 'soft', epoch: 2, policy: { last_actor_wins: true } },
+              }));
+            }
+            return { ok: true };
+          },
+          close() {},
+        };
+      },
+    };
+
+    try {
+      const shell = mountDivePreviewShell(rootEl, { transport, locale: 'en' });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(shell.picker.getViewModel().selectedKey, 'phone:probeA');
+
+      // 1a. Trigger takeover on A -> returns real takeover_cleanup_unconfirmed with localLocked=true
+      byId.get('takeoverBtn').click();
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(takeoverCalls.length, 1);
+      assert.equal(takeoverCalls[0].targetId, 'phone:probeA');
+      assert.equal(
+        shell.picker.getViewModel().selectedRecord.control.holder,
+        'human',
+        'UX-03: localLocked=true / takeoverActive=true MUST surface human lock active even while cleanup is unconfirmed',
+      );
+      assert.equal(byId.get('controlBadge').textContent, 'Human Lock');
+      assert.equal(byId.get('lostBanner').hidden, false);
+      assert.match(byId.get('lostBannerTitle').textContent, /Cleanup Pending/i);
+      assert.equal(byId.get('lostReconnectBtn').textContent, 'Retry Cleanup');
+
+      // 1b. Before clicking Retry, switch selection to B, then click Retry -> MUST still target A with retryCleanup=true!
+      const swB = await shell.picker.selectTarget('phone:probeB');
+      assert.equal(swB.ok, true);
+      assert.equal(shell.picker.getViewModel().selectedKey, 'phone:probeB');
+      // Now trigger a failure on B, switch back to A, and verify Retry targets B (not A)!
+      await shell.picker.selectTarget('phone:probeA');
+      byId.get('takeoverBtn').click();
+      await new Promise((r) => setTimeout(r, 30));
+      // Reset takeoverCalls to test exact cross-target retry binding:
+      // Switch to B while banner from A's cleanup failure is visible (simulate delayed A failure):
+      // Re-run with fresh banner on A:
+      takeoverCalls.length = 0;
+      const origCall = transport.call;
+      let forceCleanupFail = true;
+      transport.call = async (action, params) => {
+        if (action === 'takeover') {
+          takeoverCalls.push(params);
+          if (forceCleanupFail) {
+            forceCleanupFail = false;
+            return {
+              ok: false,
+              error: 'takeover_cleanup_unconfirmed',
+              cleanupConfirmed: false,
+              localLocked: true,
+              takeoverActive: true,
+              controlledBy: 'human',
+              message: 'Cleanup pending on A',
+            };
+          }
+          return {
+            ok: true,
+            targetId: params.targetId,
+            takeoverActive: true,
+            cleanupConfirmed: true,
+            control: { holder: 'human', kind: 'manual_lock', epoch: 4 },
+          };
+        }
+        return origCall(action, params);
+      };
+      // Release lock on A so takeoverBtn toggles ON again
+      shell.picker.updateTargetControl('phone:probeA', { holder: 'free', kind: 'soft', epoch: 2 });
+      byId.get('takeoverBtn').click();
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(takeoverCalls.length, 1);
+      assert.equal(takeoverCalls[0].targetId, 'phone:probeA');
+      // Switch active target to B WITHOUT clearing banner manually (or verify retry stays bound to A)
+      // Simulate delayed select/refresh changing selectedKey to B while A's retry CTA is still bound to A:
+      shell.picker.applySnapshot({
+        rev: 2,
+        selected: 'phone:probeB',
+        emergency_latched: false,
+        emergency_epoch: 0,
+        records: phoneRecords,
+      });
+      assert.equal(shell.picker.getViewModel().selectedKey, 'phone:probeB');
+      byId.get('lostReconnectBtn').click();
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(takeoverCalls.length, 2);
+      assert.equal(
+        takeoverCalls[1].targetId,
+        'phone:probeA',
+        'UX-01: Retry Cleanup CTA MUST stay bound to original failed target phone:probeA, NEVER phone:probeB',
+      );
+      assert.equal(takeoverCalls[1].retryCleanup, true, 'UX-03: Retry Cleanup CTA MUST pass retryCleanup=true');
+
+      // 1c. UX-01 overlapping A -> slow B -> A switch: releasing slow B MUST NOT overwrite picker or stream!
+      await shell.picker.selectTarget('phone:probeA');
+      assert.equal(shell.picker.getViewModel().selectedKey, 'phone:probeA');
+      delayNextSelectB = true;
+      const slowBPromise = shell.picker.selectTarget('phone:probeB');
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(shell.picker.getViewModel().pendingSelectKey, 'phone:probeB', 'UX-01: pendingSelectKey must be visible during in-flight switch');
+      const fastARes = await shell.picker.selectTarget('phone:probeA');
+      assert.equal(fastARes.ok, true);
+      releaseSlowSelectB?.();
+      const slowBRes = await slowBPromise;
+      assert.equal(slowBRes.stale, true, 'UX-01: stale slow B resolution must be discarded as stale');
+      assert.equal(shell.picker.getViewModel().selectedKey, 'phone:probeA');
+      assert.equal(shell.session.getState().targetKey, 'phone:probeA');
+      assert.equal(streamTarget, 'phone:probeA');
+      assert.equal(shell.picker.getViewModel().pendingSelectKey, null);
+
+      shell.dispose();
+    } finally {
+      globalThis.document = prevDoc;
+      globalThis.window = prevWin;
+    }
+  }
+
+  // Part 2: UX-03 first `state` call fails at boot -> Retry recovers AND opens live stream (opens === 1)
+  {
+    const { rootEl, byId, makeFakeEl } = makeDom();
+    globalThis.document = {
+      documentElement: makeFakeEl('html'),
+      createElement: (tag) => makeFakeEl(tag),
+      createElementNS: (_ns, tag) => makeFakeEl(tag),
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    globalThis.window = { addEventListener() {}, removeEventListener() {} };
+
+    let failFirstState = true;
+    let streamOpens = 0;
+    const transport = {
+      isStandalone: () => false,
+      async call(action) {
+        if (action === 'state') {
+          if (failFirstState) {
+            failFirstState = false;
+            throw new Error('initial_state_timeout');
+          }
+          return {
+            ok: true,
+            capabilities: { emergencyStop: false, lifecycle: true, windowRescue: false },
+            snapshot: {
+              rev: 1,
+              selected: 'phone:probeA',
+              emergency_latched: false,
+              emergency_epoch: 0,
+              records: phoneRecords,
+            },
+          };
+        }
+        return { ok: true };
+      },
+      async openScreenStream(offer) {
+        streamOpens += 1;
+        return {
+          supportsInPlaceBind: true,
+          headerFormat: 'dive.screen.v2',
+          initialReady: {
+            subscriptionId: `sub-recover-${streamOpens}`,
+            targetKey: offer.targetId,
+            epoch: 1,
+            actualCodec: 'png',
+            headerFormat: 'dive.screen.v2',
+            control: { holder: 'free', kind: 'soft', epoch: 1, policy: { last_actor_wins: true } },
+          },
+          sendControl() { return { ok: true }; },
+          close() {},
+        };
+      },
+    };
+
+    try {
+      const shell = mountDivePreviewShell(rootEl, { transport, locale: 'en' });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(streamOpens, 0, 'Stream cannot open before initial state succeeds');
+      assert.equal(byId.get('lostBanner').hidden, false, 'Initial state failure must surface Retry banner');
+
+      // Click Retry -> state succeeds AND stream opens automatically because liveEnabled=true!
+      byId.get('lostReconnectBtn').click();
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(streamOpens, 1, 'UX-03: recovering from initial state failure MUST open the live screen stream');
+      assert.equal(shell.session.getState().targetKey, 'phone:probeA');
+      assert.equal(byId.get('lostBanner').hidden, true);
+
+      shell.dispose();
+    } finally {
+      globalThis.document = prevDoc;
+      globalThis.window = prevWin;
+    }
+  }
+
+  // Part 3: UX-03 initial state fails -> user pauses Live -> Retry recovers (0 opens) -> user enables Live (1 open) -> Refresh reuses stream (still 1 open)
+  {
+    const { rootEl, byId, makeFakeEl } = makeDom();
+    globalThis.document = {
+      documentElement: makeFakeEl('html'),
+      createElement: (tag) => makeFakeEl(tag),
+      createElementNS: (_ns, tag) => makeFakeEl(tag),
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    globalThis.window = { addEventListener() {}, removeEventListener() {} };
+
+    let failFirstState = true;
+    let streamOpens = 0;
+    const transport = {
+      isStandalone: () => false,
+      async call(action) {
+        if (action === 'state') {
+          if (failFirstState) {
+            failFirstState = false;
+            throw new Error('initial_state_timeout');
+          }
+          return {
+            ok: true,
+            capabilities: { emergencyStop: false, lifecycle: true, windowRescue: false },
+            snapshot: {
+              rev: 1,
+              selected: 'phone:probeA',
+              emergency_latched: false,
+              emergency_epoch: 0,
+              records: phoneRecords,
+            },
+          };
+        }
+        return { ok: true };
+      },
+      async openScreenStream(offer) {
+        streamOpens += 1;
+        return {
+          supportsInPlaceBind: true,
+          headerFormat: 'dive.screen.v2',
+          initialReady: {
+            subscriptionId: `sub-pause-resume-${streamOpens}`,
+            targetKey: offer.targetId,
+            epoch: 1,
+            actualCodec: 'png',
+            headerFormat: 'dive.screen.v2',
+            control: { holder: 'free', kind: 'soft', epoch: 1, policy: { last_actor_wins: true } },
+          },
+          sendControl() { return { ok: true }; },
+          close() {},
+        };
+      },
+    };
+
+    try {
+      const shell = mountDivePreviewShell(rootEl, { transport, locale: 'en' });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(streamOpens, 0);
+      assert.equal(byId.get('lostBanner').hidden, false);
+
+      // Pause Live before retrying initial state
+      byId.get('liveBtn').click();
+      await new Promise((r) => setTimeout(r, 15));
+
+      // Retry state recovers phone:probeA, but MUST stay at 0 opens while paused
+      byId.get('lostReconnectBtn').click();
+      await new Promise((r) => setTimeout(r, 35));
+      assert.equal(shell.picker.getViewModel().selectedKey, 'phone:probeA');
+      assert.equal(streamOpens, 0, 'Paused retry must NOT auto-open stream');
+      assert.equal(shell.session.getState().targetKey, '');
+      assert.equal(shell.session.getState().hasActiveStream, false);
+      assert.equal(byId.get('lostBanner').hidden, true);
+
+      // Re-enable Live -> MUST open stream for phone:probeA exactly once
+      byId.get('liveBtn').click();
+      await new Promise((r) => setTimeout(r, 35));
+      assert.equal(streamOpens, 1, 'Enabling Live after paused recovery MUST open stream once');
+      assert.equal(shell.session.getState().targetKey, 'phone:probeA');
+      assert.equal(shell.session.getState().hasActiveStream, true);
+
+      // Clicking Refresh afterwards MUST reuse the live stream (opens stays 1)
+      byId.get('refreshBtn').click();
+      await new Promise((r) => setTimeout(r, 35));
+      assert.equal(streamOpens, 1, 'Refresh must reuse existing live stream');
+
+      shell.dispose();
+    } finally {
+      globalThis.document = prevDoc;
+      globalThis.window = prevWin;
+    }
+  }
+});

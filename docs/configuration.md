@@ -1,8 +1,8 @@
-# Configuration Guide (`deskdive.toml` v1)
+# Configuration Guide (`config.toml` v1)
 
-Kiki Dive stores its configuration in `~/.kikidive/deskdive.toml` and its owner-only secret file in `~/.kikidive/env`. The desktop app (`apps/kiki-dive`) provides graphical settings pages for these files, and `kikidive` CLI commands accept `--config <FILE>` to load a specific TOML file. The legacy directory `~/.config/deskdive/` is still read as a fallback when the new location has no file, so existing setups keep working. Secrets never belong in `deskdive.toml`.
+Kiki Dive stores configuration in `~/.kikidive/config.toml` (with read-only fallback from legacy `deskdive.toml` and `~/.config/deskdive/{config,deskdive}.toml`, or pass `--config <FILE>` on any command). Secrets never belong in `config.toml`.
 
-See the full annotated template in [`deskdive.example.toml`](../deskdive.example.toml).
+See the full annotated template in [`config.example.toml`](../config.example.toml).
 
 ## Why five roles (and why you only need one model)
 
@@ -16,7 +16,7 @@ Kiki Dive separates desktop automation into five independent roles under `[routi
 | `motor` | Translates a target into pointer coordinates | `"direct"` (direct coordinates, zero CUDA) |
 | `verify` | Checks whether an action changed the expected screen/window state | `"os"` (instant OS predicate checks, zero CUDA) |
 
-You can reuse one provider across multiple roles and override `model` per role, just like the default template in `deskdive.example.toml`:
+You can reuse one provider across multiple roles and override `model` per role, just like the default template in `config.example.toml`:
 
 ```toml
 version = 1
@@ -46,7 +46,7 @@ hud_scale = 1.0
 
 ## Explicit model IDs (no hidden stale defaults)
 
-Kiki Dive does **not** silently inject hardcoded legacy model IDs for generic and local provider kinds. Set `model = "<your-model-id>"` explicitly (either on `[providers.<name>]` or per role inside `[routing]`) for:
+Starting in `v0.4.0`, generic and local provider kinds do **not** silently inject hardcoded legacy model IDs. Set `model = "<your-model-id>"` explicitly (either on `[providers.<name>]` or per role inside `[routing]`) for:
 
 - `openai`, `openai-compat`, `openai-compatible`, `openai-responses`
 - `anthropic`
@@ -60,7 +60,7 @@ If `model` is omitted on these kinds, Kiki Dive returns a configuration error. O
 
 ## Storing API keys privately
 
-Use either standard environment variables (`DEEPSEEK_API_KEY`, `GEMINI_API_KEY`, `DASHSCOPE_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) or Kiki Dive's owner-only credentials store (`~/.kikidive/env`, `chmod 600`; `~/.config/deskdive/env` is read as a legacy fallback). Add, view or copy saved keys in the desktop app's settings pages, or edit `~/.kikidive/env` directly by hand. Saved keys are never printed into `deskdive.toml` or redacted diagnostic exports.
+Use either standard environment variables (`DEEPSEEK_API_KEY`, `GEMINI_API_KEY`, `DASHSCOPE_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) or Kiki Dive's owner-only credentials store (`~/.kikidive/env`, `chmod 600`; legacy `~/.config/deskdive/env` is read-only fallback). Manage saved keys in the Kiki Dive desktop Settings window or by editing `~/.kikidive/env` directly with `KEY=VALUE` lines; never put raw secrets in `config.toml`.
 
 Local loopback endpoints (`127.0.0.1`, `localhost`) skip API keys unless you explicitly set `api_key_env` or `credential_name`.
 
@@ -79,15 +79,15 @@ Under `[control]`:
 
 Under `[ui]`:
 - `locale`: `"en"`, `"zh-cn"`, `"ja"`, `"ko"`, `"es"`, `"pt-br"`, `"ru"`
-- `hud_style`: `"pill"`, `"companion"`, `"tray-only"`
-- `hud_anchor`: `"top-left"`, `"top-right"`, `"middle-left"`, `"middle-right"`, `"bottom-left"`, `"bottom-right"`
+- `hud_style`: `"pill"`, `"companion"`, `"tray_only"`
+- `hud_anchor`: `"top_left"`, `"top_right"`, `"middle_left"`, `"middle_right"`, `"bottom_left"`, `"bottom_right"`
 - `hud_scale`: `0.5` to `3.0`
 
-Change these preferences persistently in the desktop app's settings pages or by editing `deskdive.toml`; `kikidive` commands override them for a single invocation via `--locale`, `--hud-style`, `--hud-anchor`, `--hud-scale`, and `--skin`.
+These preferences can be changed persistently in Kiki Dive Settings or by editing `~/.kikidive/config.toml` (when only legacy `deskdive.toml` exists, Kiki Dive reads it read-only and migrates its comments and custom keys into `config.toml` on first save), and temporarily overridden per command via `--locale`, `--hud-style`, `--hud-anchor`, `--hud-scale`, and `--skin`.
 
 ## The desktop app's settings
 
-The Kiki Dive desktop app changes these for you; they can be edited by hand too. An entry it
+Kiki Dive changes these for you; they can be edited by hand too. An entry it
 cannot use is named in the app, counts as its default, and stays in the file
 until you change it.
 
@@ -98,9 +98,9 @@ until you change it.
 
 ## Optional local recording, watch, EOT, and provider timeouts
 
-- `[recording]` (human-initiated only from the desktop app or the separately built root `deskdive` terminal console; never exposed to AI models or MCP):
+- `[recording]` (human-initiated only; never exposed to AI models or MCP):
   - `output_dir`: target directory for finalized MP4 files (defaults to `~/.kikidive/recordings`).
-  - `include_hud`: `true` by default; `false` omits Kiki Dive's HUD when supported by the OS recorder (on Windows without capture exclusion support, returns a clean unsupported error).
+  - `include_hud`: `true` by default; `false` omits the HUD when supported by the OS recorder (on Windows without capture exclusion support, returns a clean unsupported error).
   - `max_disk_mb`: optional positive cap; old recordings are never auto-deleted (stops cleanly when full).
 - `[watch]` (optional passive local-first monitor; holds zero desktop control authority):
   - `enabled`: `false` by default; `interval_ms` (default `2000`), `allow_remote` (`false`), optional `max_calls`, optional `condition`.
@@ -110,10 +110,8 @@ until you change it.
 
 ## Network proxies
 
-Model HTTP requests honor `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` (and lowercase variants) plus `NO_PROXY`, including `http://`, `https://` and `socks5://` / `socks5h://` proxies. WebSocket model connections connect directly without env proxies. Connectivity probes used by `kikidive doctor` and the desktop app's connection test stay direct.
+Model HTTP requests honor `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` (and lowercase variants) plus `NO_PROXY`, including `http://`, `https://` and `socks5://` / `socks5h://` proxies. WebSocket model connections connect directly without env proxies. Connectivity probes used by `doctor` and `provider test` stay direct.
 
-## Upgrading from v0.3
+## Upgrading from legacy `deskdive.toml` and v0.3
 
-Existing `v0.3` configs (`[profiles.*]` + string `[routing]`) still normalize and load automatically. If you want to convert the file to `version = 1` cleanly, save a private backup and rewrite the provider and role sections by hand against [`deskdive.example.toml`](../deskdive.example.toml). The desktop app's settings pages show the configuration it actually resolved; check them after editing.
-
-Configuration keeps its historical names (`deskdive.toml`, `DESKDIVE_*` and `RUSTCUA_*` environment variables) for compatibility; see the [Kiki Dive repository](https://github.com/X-T-E-R/kiki-dive) for the current code and examples.
+Existing `v0.3` configs (`[profiles.*]` + string `[routing]`) and legacy `deskdive.toml` files continue to load read-only automatically. On the first save from Kiki Dive Settings or runtime settings updates, Kiki Dive writes `~/.kikidive/config.toml` (`version = 1`) preserving your existing comments and unknown custom keys while leaving the original `deskdive.toml` untouched as a backup. Once `config.toml` exists, it takes precedence over `deskdive.toml`.

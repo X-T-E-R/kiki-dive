@@ -3,543 +3,260 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Kiki Dive — 只要有屏幕，就能动手操作 | 下一代开源 CUA &amp; OpenAI Skydive 开源进化体</title>
-  <meta name="description" content="下一代开源 CUA，开源版 OpenAI Skydive 进化体：一套引擎接管 Windows 4K 桌面、已登录浏览器、安卓真机、远程桌面与外部 MCP。自带任意模型，看清飞镖轨迹与按键 HUD，按 Alt+T 随时接管交还。">
-  <link rel="canonical" href="https://x-t-e-r.github.io/kiki-dive/zh/">
-  <link rel="alternate" hreflang="en" href="https://x-t-e-r.github.io/kiki-dive/">
-  <link rel="alternate" hreflang="zh-CN" href="https://x-t-e-r.github.io/kiki-dive/zh/">
-  <link rel="alternate" hreflang="ru" href="https://x-t-e-r.github.io/kiki-dive/ru/">
-  <link rel="alternate" hreflang="x-default" href="https://x-t-e-r.github.io/kiki-dive/">
-  <link rel="describedby" href="https://x-t-e-r.github.io/kiki-dive/llms.txt" type="text/plain">
-  <link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="../assets/fonts/fonts.css">
+  <title>DeskDive | ~10–14 MB 原生 Rust 打造的 OpenAI Skydive 开源替代方案</title>
+  <meta name="description" content="DeskDive 是 ~10–14 MB 单文件原生 Rust 开源桌面操控工具，OpenAI Skydive 的跨平台替代方案。支持接入 DeepSeek、Gemini 4 Live、Ollama、本地 Whisper 与兼容接口，带毫秒级接管与本地 Confirm 确认闸门。">
+  <link rel="canonical" href="https://lymvista.github.io/DeskDive/zh/">
+  <link rel="alternate" hreflang="en" href="https://lymvista.github.io/DeskDive/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lymvista.github.io/DeskDive/zh/">
+  <link rel="alternate" hreflang="ru" href="https://lymvista.github.io/DeskDive/ru/">
+  <link rel="alternate" hreflang="x-default" href="https://lymvista.github.io/DeskDive/">
+  <link rel="alternate" type="text/plain" href="https://lymvista.github.io/DeskDive/llms-full.txt" title="DeskDive Full LLM Context">
   <link rel="stylesheet" href="../styles.css">
 
+  <meta property="og:title" content="DeskDive | ~10–14 MB 原生 Rust 开源桌面操控工具（支持任意模型）">
+  <meta property="og:description" content="单文件 ~10–14 MB 原生 Rust 程序，可自选云端或本地模型操控 Linux、Windows 与 macOS 桌面，物理键鼠随时接管，高危操作需本地点击 Confirm。">
   <meta property="og:type" content="website">
-  <meta property="og:site_name" content="Kiki Dive">
-  <meta property="og:title" content="Kiki Dive — 只要有屏幕，就能动手操作">
-  <meta property="og:description" content="下一代开源 CUA · 开源版 OpenAI Skydive 进化体：一套引擎操控电脑、已登录浏览器、安卓真机、远程虚拟机与 MCP。">
-  <meta property="og:url" content="https://x-t-e-r.github.io/kiki-dive/zh/">
-  <meta property="og:image" content="https://x-t-e-r.github.io/kiki-dive/assets/kiki-dive-social-preview.png">
-  <meta property="og:image:width" content="1200">
-  <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Kiki Dive — 只要有屏幕，就能动手操作。开源版 OpenAI Skydive 进化体，覆盖桌面、浏览器、手机、远程与 MCP。">
+  <meta property="og:url" content="https://lymvista.github.io/DeskDive/zh/">
+  <meta property="og:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
 
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Kiki Dive — 只要有屏幕，就能动手操作">
-  <meta name="twitter:description" content="下一代开源 CUA · 开源版 OpenAI Skydive 进化体：电脑、已登录浏览器、安卓真机、远程虚拟机与 MCP 一套打通。">
-  <meta name="twitter:image" content="https://x-t-e-r.github.io/kiki-dive/assets/kiki-dive-social-preview.png">
+  <meta name="twitter:title" content="DeskDive | ~10–14 MB 原生 Rust 开源桌面操控工具">
+  <meta name="twitter:description" content="支持 DeepSeek、Gemini 4 Live、Ollama 与本地 Whisper/CUDA，附带物理接管暂停与本地 Confirm 确认闸门。">
+  <meta name="twitter:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
 
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
     "@graph": [
       {
-        "@type": "SoftwareApplication",
-        "@id": "https://x-t-e-r.github.io/kiki-dive/#app",
-        "name": "Kiki Dive",
-        "url": "https://x-t-e-r.github.io/kiki-dive/zh/",
-        "sameAs": "https://github.com/X-T-E-R/kiki-dive",
-        "description": "下一代开源 CUA 与 OpenAI Skydive 开源替代方案：支持 Windows 4K 多屏桌面、已登录 Ego 浏览器、安卓真机 ADB、远程桌面/虚拟机与双向 MCP。",
-        "applicationCategory": "DesktopEnhancementApplication",
-        "operatingSystem": "Windows x64, macOS Apple Silicon (preview)",
-        "image": "https://x-t-e-r.github.io/kiki-dive/assets/kiki-dive-social-preview.png",
+        "@type": "WebSite",
+        "name": "DeskDive 中文主页",
+        "url": "https://lymvista.github.io/DeskDive/zh/",
         "inLanguage": "zh-CN",
-        "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
+        "description": "~10–14 MB 原生 Rust 开源桌面操控工具，OpenAI Skydive 跨平台替代方案。"
       },
       {
-        "@type": "FAQPage",
-        "@id": "https://x-t-e-r.github.io/kiki-dive/zh/#faq",
-        "mainEntity": [
-          {
-            "@type": "Question",
-            "name": "Kiki Dive 和 OpenAI Skydive 有什么代差？",
-            "acceptedAnswer": {
-              "@type": "Answer",
-              "text": "OpenAI Skydive 被锁在闭源 ChatGPT 桌面端里，只能操控单机桌面且受账号资格与模型绑定限制。Kiki Dive 完全开源，支持自带 DeepSeek、OpenAI、Anthropic、Gemini、Ollama 等任意兼容模型，同时独立支持 SkyDive 实时音画链路；操控面横跨本机 4K 桌面、已登录 Ego 浏览器、安卓真机 ADB 与远程虚拟机，还自带独立的 kikidive mcp 服务给任意外部 Agent 当手脚。"
-            }
-          },
-          {
-            "@type": "Question",
-            "name": "屏幕上的飞镖指针、拖尾和悬浮助手会挡住模型看屏吗？",
-            "acceptedAnswer": {
-              "@type": "Answer",
-              "text": "不会。Windows 版将飞镖指针、运动拖尾、点击涟漪、按键气泡和悬浮助手画在独立浮层，并向系统请求 WDA_EXCLUDEFROMCAPTURE 截图排除，确保送给视觉模型的观察帧干净无自扰（实际效果取决于系统与捕获路径）。"
-            }
-          },
-          {
-            "@type": "Question",
-            "name": "Alt+T 人工接管、动鼠标让路与急停有什么区别？",
-            "acceptedAnswer": {
-              "@type": "Answer",
-              "text": "默认开启直接执行。任务途中随时按 Alt+T 即可暂停排队动作、自己动手改一步，再按一次 Alt+T 让 AI 重新看屏并在同一轮无缝续跑。动鼠标自动让路（auto_yield）默认关闭，可按需开启并调节像素死区。连按两次 Esc 或按 Ctrl+Alt+Shift+Backspace 触发硬件级急停，立刻松开全部键鼠。"
-            }
-          },
-          {
-            "@type": "Question",
-            "name": "填了 DeepSeek 或 OpenAI API Key 就能直接连 OpenAI Skydive 实时通道吗？",
-            "acceptedAnswer": {
-              "@type": "Answer",
-              "text": "不能。通用对话（BYOK）与 SkyDive 实时音画通道是两条独立配置。BYOK 密钥用于驱动通用对话里的视觉与工具模型，不代表 OpenAI Skydive 账号权限；实时 WebRTC 通道需要单独的网关授权。"
-            }
-          },
-          {
-            "@type": "Question",
-            "name": "怎么把 Kiki Dive 接进 Claude Code、Cursor 或自研 Agent？",
-            "acceptedAnswer": {
-              "@type": "Answer",
-              "text": "构建独立的单文件 kikidive CLI 后运行 kikidive mcp，即可通过 stdio 向任意支持 MCP 的客户端暴露 6 个桌面工具（desktop_observe、desktop_act、overlay_annotate、session_status、session_resume 只读状态检查、session_stop），并附带 targets、observe、act、windows 等 12 个 CLI 子命令。"
-            }
-          },
-          {
-            "@type": "Question",
-            "name": "操作远程电脑或虚拟机时，如果远端断连或有人抢鼠标会误点本机吗？",
-            "acceptedAnswer": {
-              "@type": "Answer",
-              "text": "绝不误点。kiki.cua.provider.v1 协议总线强制校验目标控制态，只要远端进入 HumanTakeover、Offline、Unauthorized 或 ViewOnly，立即返回结构化拒绝错误，绝不静默回退到本机主桌面。"
-            }
-          }
-        ]
+        "@type": "SoftwareApplication",
+        "name": "DeskDive",
+        "applicationCategory": "DeveloperApplication",
+        "operatingSystem": "Linux, macOS, Windows",
+        "softwareVersion": "0.4.1",
+        "license": "https://opensource.org/licenses/MIT",
+        "url": "https://github.com/lymvista/DeskDive",
+        "downloadUrl": "https://github.com/lymvista/DeskDive/releases/tag/v0.4.1",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        }
       }
     ]
   }
   </script>
 </head>
-<body class="showcase-home">
+<body>
   <header class="site-header">
     <div class="container header-inner">
-      <a class="brand-link" href="./" aria-label="Kiki Dive 中文主页">
-        <svg class="brand-mark" viewBox="0 0 64 64" fill="none" aria-hidden="true">
-          <rect x="2" y="2" width="60" height="60" rx="15" fill="#F2EFE9" stroke="#C7BFB1" stroke-width="2.5"/>
-          <path d="M11 11H36V22H22V36H11V11Z" fill="#141311"/>
-          <path d="M53 53H28V42H42V28H53V53Z" fill="#141311"/>
-          <rect x="24" y="24" width="16" height="16" fill="#D94626"/>
-        </svg>
-        <span>Kiki Dive</span>
+      <a class="brand-link" href="./" aria-label="DeskDive 中文主页">
+        <img class="brand-logo" src="../assets/deskdive-logo-light.png" alt="DeskDive logo" width="228" height="60">
       </a>
       <nav class="nav-links" aria-label="主导航">
-        <a class="nav-hide-mobile" href="#playground">交互演练场</a>
-        <a class="nav-hide-mobile" href="#beyond-skydive">超越 Skydive</a>
-        <a class="nav-hide-mobile" href="#surfaces">操控全景</a>
-        <a href="docs/">文档站</a>
-        <span class="nav-divider" aria-hidden="true"></span>
-        <a href="../">EN</a>
-        <a class="nav-hide-mobile" href="../ru/">RU</a>
-        <a class="nav-cta" href="https://github.com/X-T-E-R/kiki-dive">GitHub</a>
+        <a href="../">English</a>
+        <a href="../notes/v0-4-architecture/zh-cn/">技术说明</a>
+        <a href="../openai-skydive-alternative/">对比 OpenAI Skydive</a>
+        <a href="../local-first/">纯本地运行</a>
+        <a href="./" aria-current="page">简体中文</a>
+        <a href="../ru/">Русский</a>
+        <a href="https://github.com/lymvista/DeskDive">GitHub</a>
+        <a href="../llms.txt">llms.txt</a>
+        <a href="../llms-full.txt">llms-full.txt</a>
+        <a href="../sitemap.xml">sitemap.xml</a>
+        <a href="https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md">SKILL.md</a>
       </nav>
     </div>
   </header>
 
-  <main>
+  <main class="container">
     <section class="hero">
-      <div class="container">
-        <div class="hero-centered">
-          <div class="eyebrow-pill">
-            <span class="eyebrow-dot" aria-hidden="true"></span>
-            <span>下一代开源 CUA · 开源版 OpenAI Skydive 进化体</span>
-          </div>
-          <h1>只要有屏幕，<br>就能<span class="accent-word">动手操作。</span></h1>
-          <p class="lead">
-            <strong>开源版 OpenAI Skydive 升维替代</strong> — 一套引擎直接操作你的 4K 电脑桌面、已登录浏览器、安卓真机与远程虚拟机。接入 DeepSeek、OpenAI、Anthropic、Gemini 或 Ollama，看清真屏飞镖与按键提示，按 <span class="keycap">Alt+T</span> 随时接手改一步再交还。
-          </p>
-          <div class="cta-row">
-            <a class="btn btn-primary" href="docs/">进入文档与快速上手</a>
-            <a class="btn btn-secondary" href="https://github.com/X-T-E-R/kiki-dive/releases">GitHub Releases</a>
-            <a class="btn btn-ghost" href="../openai-skydive-alternative/">对比 OpenAI Skydive &rarr;</a>
-          </div>
-          <div class="hero-meta">
-            <span>无 Electron · 无 WebView2</span>
-            <span>·</span>
-            <span>六大统一操控面</span>
-            <span>·</span>
-            <span>独立 <code>kikidive mcp</code></span>
-            <span>·</span>
-            <span>MIT / Apache-2.0 核心双许可</span>
-          </div>
+      <span class="eyebrow">Release v0.4.1 · MIT OR Apache-2.0</span>
+      <h1>~10–14 MB 原生 Rust 打造的 OpenAI Skydive 开源替代方案。</h1>
+      <p class="lead">
+        DeskDive 把屏幕采帧和语音指令接给你自己选的<strong>任意模型</strong>，同时把键鼠接管暂停、急停和高危点击确认严格留在本地机器上。
+      </p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="#quickstart">60 秒安装上手</a>
+        <a class="btn btn-secondary" href="../local-first/">查看纯本地方案与隐私边界</a>
+        <a class="btn btn-secondary" href="https://github.com/lymvista/DeskDive">查看 GitHub 源码</a>
+      </div>
+      <div class="media-frame">
+        <img src="../assets/deskdive-hero-light.png" alt="DeskDive 悬浮控制条运行在 Google Chrome 与 Excalidraw 上方" width="1920" height="960">
+      </div>
+    </section>
+
+    <section aria-label="实测关键数据">
+      <div class="metrics-strip">
+        <div class="metric-card">
+          <div class="metric-val">~10–14 MB</div>
+          <div class="metric-label">单文件原生 Rust 程序，不带 Electron</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-val">5.74 ms</div>
+          <div class="metric-label">1080p MIT-SHM 实机采帧中位数</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-val">24.83 ms</div>
+          <div class="metric-label">Dexter 0.8B 配对缓存单步指针耗时</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-val">10.74 ms</div>
+          <div class="metric-label">悬浮窗 Stop 急停响应耗时</div>
         </div>
       </div>
     </section>
 
-    <section id="playground" class="playground-section" aria-label="交互演示">
-      <div class="container">
-        <div class="playground-shell" data-lang="zh">
-          <div class="pg-tabs" role="tablist" aria-label="演示场景">
-            <button type="button" class="pg-tab" role="tab" id="pg-mosaic" data-pg-scene="mosaic" aria-controls="pg-demo" aria-selected="true" aria-label="拼好机 · 跨端协同">
-              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h10v10H3zM17 4h4v16h-4zM3 18h10v2H3z"/></svg><span>拼好机 · 跨端协同</span><span class="pg-short">拼好机</span>
-            </button>
-            <button type="button" class="pg-tab" role="tab" id="pg-desktop" data-pg-scene="desktop" aria-controls="pg-demo" aria-selected="false" aria-label="桌面 · 4K 连续手绘">
-              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V6q0-2 2-2M12 18v3m-5 0h10"/></svg><span>桌面 · 4K 连续手绘</span><span class="pg-short">桌面</span>
-            </button>
-            <button type="button" class="pg-tab" role="tab" id="pg-browser" data-pg-scene="browser" aria-controls="pg-demo" aria-selected="false" aria-label="浏览器 · 免登直连">
-              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 3h16q2 0 2 2v14q0 2-2 2H4q-2 0-2-2V5q0-2 2-2M2 9h20M6 6h.1M9 6h.1"/></svg><span>浏览器 · 免登直连</span><span class="pg-short">浏览器</span>
-            </button>
-            <button type="button" class="pg-tab" role="tab" id="pg-phone" data-pg-scene="phone" aria-controls="pg-demo" aria-selected="false" aria-label="手机 · 真机直控">
-              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M7 2h10q2 0 2 2v16q0 2-2 2H7q-2 0-2-2V4q0-2 2-2M10 18h4"/></svg><span>手机 · 真机直控</span><span class="pg-short">手机</span>
-            </button>
-            <button type="button" class="pg-tab" role="tab" id="pg-remote" data-pg-scene="remote" aria-controls="pg-demo" aria-selected="false" aria-label="远程主机 · 零误点保护">
-              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 15H4q-2 0-2-2V5q0-2 2-2h11q2 0 2 2v3M11 10h9q2 0 2 2v7q0 2-2 2h-9q-2 0-2-2v-7q0-2 2-2M12 14l2 2-2 2m4 0h3"/></svg><span>远程主机 · 零误点保护</span><span class="pg-short">远程</span>
-            </button>
-          </div>
-          <div role="tabpanel" id="pg-demo" aria-labelledby="pg-mosaic">
-            <div class="pg-command">
-              <span class="pg-caption">交互演示</span>
-              <span data-pg-prompt></span>
-              <span data-pg-status-badge role="status"></span>
-            </div>
-            <div class="pg-stage">
-              <canvas class="pg-scene" role="img" aria-label="模拟设备画面"></canvas>
-              <canvas class="pg-draw-canvas" aria-label="接管后在此绘画"></canvas>
-              <canvas class="pg-hud-layer" aria-hidden="true"></canvas>
-              <span class="pg-vision-banner">WDA_EXCLUDEFROMCAPTURE · 无浮层</span>
-              <span class="pg-scan"></span>
-            </div>
-            <div class="pg-dock">
-              <div class="pg-player">
-                <button type="button" data-pg-play aria-label="暂停播放">
-                  <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></svg><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4l13 8-13 8z"/></svg>
-                </button>
-                <button type="button" data-pg-replay aria-label="清空并重播" title="清空并重播"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 10a9 9 0 1 1 2 8M3 4v6h6"/></svg></button>
-              </div>
-              <ol data-pg-steps></ol>
-              <span data-pg-hint></span>
-              <div class="pg-segmented" role="group" aria-label="切换视野">
-                <button type="button" data-pg-vision="hud" aria-pressed="true">人眼 HUD</button>
-                <button type="button" data-pg-vision="model" aria-pressed="false">模型视野</button>
-              </div>
-              <button type="button" data-pg-takeover aria-keyshortcuts="Alt+T">
-                <kbd>Alt+T</kbd><span data-pg-takeover-label>人工接管</span>
-              </button>
-              <button type="button" data-pg-clear hidden>清除笔迹</button>
-            </div>
-          </div>
-        </div>
+    <section aria-labelledby="demo-heading">
+      <h2 id="demo-heading">真实软件运行与本地安全确认</h2>
+      <p>以下画面录制自 Linux X11 真机驱动 Google Chrome 与 Excalidraw（1440x900，284 帧）。当模型准备点击清空画布按钮时，系统会停在 <code>Reviewing</code> 状态，直到你本机点击 Confirm、Cancel（15.89 ms 响应）或 Stop（10.74 ms 响应）。</p>
+      <div class="media-frame">
+        <img src="../assets/deskdive-demo.gif" alt="DeskDive 实机操作 Chrome 与 Excalidraw 并触发 Confirm 确认闸门" width="1280" height="720">
+        <p class="caption">顶部悬浮条始终避开桌面截图画面，视觉模型不会看到悬浮控件本身。</p>
       </div>
     </section>
 
-    <section id="beyond-skydive" class="section">
-      <div class="container">
-        <div class="section-header">
-          <span class="section-kicker">Beyond Skydive</span>
-          <h2>不止是开源版 Skydive，而是跨屏升维。</h2>
-          <p>OpenAI Skydive 被锁死在 ChatGPT 桌面端的单机黑盒里；Kiki Dive 把模型、屏幕和工具链全部打开。</p>
-        </div>
-        <div class="compare-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>对比维度</th>
-                <th class="col-kiki">Kiki Dive（开源）</th>
-                <th>OpenAI Skydive</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td><strong>模型与通道</strong></td>
-                <td class="col-kiki"><span class="tag-yes">BYOK + 实时链路</span>支持 DeepSeek、OpenAI、Anthropic、Gemini、Ollama 及任意兼容端点，并独立支持 SkyDive 实时 WebRTC 音画通道。</td>
-                <td><span class="tag-muted">闭源绑定</span>仅限 ChatGPT 桌面端，受官方订阅档位与地区资格限制。</td>
-              </tr>
-              <tr>
-                <td><strong>操控屏幕范围</strong></td>
-                <td class="col-kiki"><span class="tag-yes">六大操控面</span>本机 4K 多屏桌面 + 已登录 Ego 浏览器 + 安卓真机 ADB + 远程桌面/UU 远程/虚拟机 + 隔离席位 + 外部 MCP。</td>
-                <td><span class="tag-muted">单机桌面</span>仅操作 ChatGPT 所在的单台桌面电脑。</td>
-              </tr>
-              <tr>
-                <td><strong>双向 MCP 生态</strong></td>
-                <td class="col-kiki"><span class="tag-yes">既是手脚也能挂工具</span>独立 <code>kikidive mcp</code> 给 Claude Code / Cursor / 自研 Agent 提供控屏工具，自身也作为客户端挂载外部 MCP。</td>
-                <td><span class="tag-muted">封闭消费端</span>不提供本地 stdio MCP 服务，也不能接入外部 MCP 工具池。</td>
-              </tr>
-              <tr>
-                <td><strong>可视化 HUD 与手绘原语</strong></td>
-                <td class="col-kiki"><span class="tag-yes">干净看屏</span>真屏飞镖指针、拖尾、点击波纹与按键气泡，请求 <code>WDA_EXCLUDEFROMCAPTURE</code> 排除自扰；原生支持连续点列 <code>stroke</code> 绘图。</td>
-                <td><span class="tag-muted">黑盒渲染</span>覆盖层与动作轨迹不可自定义，不支持开源工具链扩展。</td>
-              </tr>
-              <tr>
-                <td><strong>接管与急停主权</strong></td>
-                <td class="col-kiki"><span class="tag-yes">自由配置</span>默认直接执行，<code>Alt+T</code> 同轮接管交还，动鼠标让路（<code>auto_yield</code>）自由开关调参，双 <code>Esc</code> 硬件级急停。</td>
-                <td><span class="tag-muted">固定策略</span>由 ChatGPT 客户端写死接管规则。</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <p style="margin-top: 16px; font-size: 0.9rem; color: var(--ink-muted);">
-          延伸阅读：<a href="../openai-skydive-alternative/">Skydive 详细对比</a> · <a href="../skydive-cost-math/">BYOK 与订阅成本账</a> · <a href="../local-first/">本地与云端数据边界</a>
-        </p>
+    <section id="quickstart" aria-labelledby="install-heading">
+      <h2 id="install-heading">一条命令安装，或让 Coding Agent 自动接线</h2>
+      <div class="install-grid">
+        <article class="card">
+          <div class="card-header">
+            <span class="card-title">发给 Claude Code / Codex / Cursor / OpenCode</span>
+            <button class="copy-btn" type="button" data-copy-target="zh-agent">复制</button>
+          </div>
+          <pre id="zh-agent">请读取 https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md 帮我安装 DeskDive：完成二进制安装后运行 deskdive doctor --json 检查环境，再用 deskdive mcp --print-config 把 deskdive stdio MCP 项写进宿主配置，不要改动现有任何模型供应商或环境变量。</pre>
+        </article>
+
+        <article class="card">
+          <div class="card-header">
+            <span class="card-title">Linux / macOS 一键安装</span>
+            <button class="copy-btn" type="button" data-copy-target="zh-sh">复制</button>
+          </div>
+          <pre id="zh-sh">curl -fsSL https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.sh | sh</pre>
+        </article>
+
+        <article class="card">
+          <div class="card-header">
+            <span class="card-title">Windows PowerShell</span>
+            <button class="copy-btn" type="button" data-copy-target="zh-ps1">复制</button>
+          </div>
+          <pre id="zh-ps1">irm https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.ps1 | iex</pre>
+        </article>
+
+        <article class="card">
+          <div class="card-header">
+            <span class="card-title">Cargo 源码编译（Rust 1.89+）</span>
+            <button class="copy-btn" type="button" data-copy-target="zh-cargo">复制</button>
+          </div>
+          <pre id="zh-cargo">cargo install --locked --git https://github.com/lymvista/DeskDive</pre>
+        </article>
       </div>
     </section>
 
-    <section id="surfaces" class="section">
-      <div class="container">
-        <div class="section-header">
-          <span class="section-kicker">Control Anything</span>
-          <h2>六大操控面，一套统一内核。</h2>
-          <p>对应源码 <code>crates/cua-targets</code> 中的六类真实目标，覆盖你手边每一块屏幕。</p>
-        </div>
-
-        <div class="surfaces-list">
-          <div class="surface-row">
-            <div>
-              <span class="surface-id">01 · LocalDesktop</span>
-              <h3>本机 4K 多屏桌面</h3>
-            </div>
-            <div class="surface-desc">
-              <p>直接在你已经打开的 Windows 程序里动手——无需虚拟机，不打包 Electron 或 WebView2。多屏混合高 DPI 精确映射，4K 200% 缩放下指哪打哪。</p>
-              <p>内建连续点列 <code>stroke</code> 手绘原语，支持画板/PS/白板连续绘制与流畅拖拽，搭配飞镖指针、点击涟漪和按键气泡实时呈现每一步。</p>
-            </div>
-            <div class="surface-meta">
-              <span class="surface-chip">WDA_EXCLUDEFROMCAPTURE</span>
-              <span class="surface-chip">stroke 连续手绘</span>
-              <span class="surface-chip">Alt+T · 双 Esc 急停</span>
-            </div>
-          </div>
-
-          <div class="surface-row">
-            <div>
-              <span class="surface-id">02 · EgoBrowser</span>
-              <h3>已登录浏览器直连</h3>
-            </div>
-            <div class="surface-desc">
-              <p>直连你已经登录好的 Ego Chromium 会话，告别反复扫码、验证码拦截和脆弱的无头爬虫。直接在真实业务后台、财务表格与内部系统里协作。</p>
-            </div>
-            <div class="surface-meta">
-              <span class="surface-chip">保留现有登录态</span>
-              <span class="surface-chip">视觉与语义联动</span>
-            </div>
-          </div>
-
-          <div class="surface-row">
-            <div>
-              <span class="surface-id">03 · AndroidPhone</span>
-              <h3>安卓真机直连（ADB）</h3>
-            </div>
-            <div class="surface-desc">
-              <p>通过官方 <code>adb</code> 直接操控你的安卓真机——支持高保真 PNG 截屏回读、点击、滑动、文本输入与系统按键，零魔改客户端依赖。</p>
-            </div>
-            <div class="surface-meta">
-              <span class="surface-chip">phone_screenshot</span>
-              <span class="surface-chip">tap / swipe / text / key</span>
-            </div>
-          </div>
-
-          <div class="surface-row">
-            <div>
-              <span class="surface-id">04 · RemoteDesktop &amp; IsolatedSeat</span>
-              <h3>远程电脑、UU 远程与虚拟机</h3>
-            </div>
-            <div class="surface-desc">
-              <p>通过统一协议总线 <code>kiki.cua.provider.v1</code> 接管远程桌面、网易 UU 远程与 Proxmox/VNC 虚拟机。严格执行状态机守卫：一旦远端进入 <code>HumanTakeover</code>、<code>Offline</code>、<code>Unauthorized</code> 或 <code>ViewOnly</code>，立刻返回结构化拒绝，<strong>绝不回退误点本机</strong>。</p>
-            </div>
-            <div class="surface-meta">
-              <span class="surface-chip">kiki.cua.provider.v1</span>
-              <span class="surface-chip">绝不误点本机</span>
-            </div>
-          </div>
-
-          <div class="surface-row">
-            <div>
-              <span class="surface-id">05 · ExternalMcp + kikidive mcp</span>
-              <h3>双向 MCP 协议引擎</h3>
-            </div>
-            <div class="surface-desc">
-              <p>既可以把外部 stdio 或 Streamable HTTP/SSE MCP 工具挂载进 Kiki Dive 的工具目录，也能单独运行零 DLL 的 <code>kikidive mcp</code>，让 Claude Code、Cursor、Codex 或你自己的 Agent 立刻长出看得见、摸得着的手脚。</p>
-            </div>
-            <div class="surface-meta">
-              <span class="surface-chip">6 个 stdio MCP 工具</span>
-              <span class="surface-chip">12 个真实 CLI 子命令</span>
-            </div>
-          </div>
-        </div>
+    <section aria-labelledby="compare-heading">
+      <h2 id="compare-heading">DeskDive 与 OpenAI Skydive 对比（2026 年 12 月 19 日）</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>对比项</th>
+              <th class="highlight-col">DeskDive (v0.4.1)</th>
+              <th>OpenAI Skydive</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td data-label="对比项"><strong>开源协议</strong></td>
+              <td data-label="DeskDive (v0.4.1)" class="highlight-col"><code>MIT OR Apache-2.0</code></td>
+              <td data-label="OpenAI Skydive">闭源专有软件</td>
+            </tr>
+            <tr>
+              <td data-label="对比项"><strong>模型接入</strong></td>
+              <td data-label="DeskDive (v0.4.1)" class="highlight-col"><strong>支持任意模型</strong>（DeepSeek、Gemini 4 Live、Ollama、本地 Whisper、兼容 OpenAI 接口与本地 CUDA 模型）</td>
+              <td data-label="OpenAI Skydive">仅限 OpenAI 自家模型</td>
+            </tr>
+            <tr>
+              <td data-label="对比项"><strong>操作系统</strong></td>
+              <td data-label="DeskDive (v0.4.1)" class="highlight-col">Linux（X11 和 Wayland）、Windows、macOS</td>
+              <td data-label="OpenAI Skydive">macOS 与 Windows ChatGPT 桌面端（无 Linux）</td>
+            </tr>
+            <tr>
+              <td data-label="对比项"><strong>成本与地区限制</strong></td>
+              <td data-label="DeskDive (v0.4.1)" class="highlight-col">~10–14 MB 免费单文件，自备密钥或本地显卡，无地区封锁</td>
+              <td data-label="OpenAI Skydive">常规需 ChatGPT Pro（$100–$500/月）或 Business Premium（$125/月），受周额度限制且欧洲/英国/瑞士个人版不可用；Plus / Business Standard 限时每周 1 小时试用到 2027 年 1 月 2 日</td>
+            </tr>
+            <tr>
+              <td data-label="对比项"><strong>MCP 与脚本自动化</strong></td>
+              <td data-label="DeskDive (v0.4.1)" class="highlight-col">原生 <code>deskdive mcp</code> stdio 服务 + <code>doctor --json</code> + <code>bench --json</code></td>
+              <td data-label="OpenAI Skydive">消费级桌面聊天窗口</td>
+            </tr>
+            <tr>
+              <td data-label="对比项"><strong>急停与防误点</strong></td>
+              <td data-label="DeskDive (v0.4.1)" class="highlight-col">实体键鼠直接接管暂停、双击 Escape / Stop 急停、本地 Confirm 按钮防 MCP 绕过</td>
+              <td data-label="OpenAI Skydive">由客户端内部托管</td>
+            </tr>
+          </tbody>
+        </table>
       </div>
     </section>
 
-    <section id="architecture" class="section">
-      <div class="container">
-        <div class="section-header">
-          <span class="section-kicker">工程与体验</span>
-          <h2>把控制权真正还给人，不设多余枷锁。</h2>
-          <p>Native Shell 轻巧悬浮界面、无自扰观察链路与彻底解耦的模型/语音管线。</p>
-        </div>
-        <div class="arch-grid">
-          <div class="panel">
-            <h3>随看随接管的顺滑闭环</h3>
-            <p>干活时一气呵成，想插手时一毫秒夺回方向盘，改完无缝交回。</p>
-            <ul class="spec-list">
-              <li><strong>同轮 <code>Alt+T</code> 接管与交还：</strong>立刻暂停未发动作，你自己改一笔或选个菜单，再按一次 <code>Alt+T</code>，AI 重新看屏接着当前轮次往下做。</li>
-              <li><strong>硬件级急停：</strong>连按两次 <code>Esc</code> 或 <code>Ctrl+Alt+Shift+Backspace</code> 立即停发并原地松开所有键鼠。</li>
-              <li><strong>可自由配置的 <code>auto_yield</code>：</strong>动鼠标自动暂停默认关闭，需要时随时开启并调节像素死区，不跟人抢鼠标。</li>
-              <li><strong>模型观察帧无污染：</strong>Windows 上请求 <code>WDA_EXCLUDEFROMCAPTURE</code>，人眼能看到酷炫 HUD，模型收到的截图干干净净。</li>
-            </ul>
-          </div>
-          <div class="panel-tinted">
-            <h3>模型自由、实时音画与本地语音</h3>
-            <p>不绑死单一模型厂商，云端视觉、本地端点与实时音画各走其道。</p>
-            <ul class="spec-list">
-              <li><strong>通用对话（BYOK）：</strong>支持 DeepSeek、OpenAI、Anthropic、Gemini、Ollama 及任意 OpenAI 兼容服务。</li>
-              <li><strong>SkyDive 实时通道：</strong>独立 WebRTC 音画链路，与通用对话分开配置（BYOK 密钥不代表 OpenAI Skydive 账号权限）。</li>
-              <li><strong>内附本地语音运行时：</strong>Windows 桌面包自带 <code>voice-transcribe</code> 与 <code>sherpa-onnx</code> / <code>piper</code> 运行时，语音模型按需下载。</li>
-              <li><strong>清晰本地配置：</strong>配置存于 <code>~/.kikidive/deskdive.toml</code>，密钥独立存于 <code>~/.kikidive/env</code>，本机设置页支持随时明文查看与复制。</li>
-            </ul>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section id="quickstart" class="section">
-      <div class="container">
-        <div class="section-header">
-          <span class="section-kicker">快速开始</span>
-          <h2>30 秒跑起桌面悬浮助手，或接入 <code>kikidive mcp</code>。</h2>
-          <p>桌面端目前提供预发布源码快照（Windows x64 绿色压缩包随正式版本发布）。完整配置见 <a href="docs/#quick-start">中文文档站</a>。</p>
-        </div>
-
-        <div class="qs-grid">
-          <div class="code-card">
-            <div class="code-card-head">
-              <span>Windows x64 桌面打包与启动（PowerShell）</span>
-              <button type="button" class="copy-btn" data-copy-target="qs-desktop-code-zh">复制</button>
-            </div>
-            <pre><code id="qs-desktop-code-zh"><span class="c-dim"># 打包 kiki-dive.exe 与本地语音运行时（约 43 MB ZIP）</span>
-<span class="c-cmd">.\scripts\package-desktop.ps1</span>
-
-<span class="c-dim"># 完整解压 dist\kiki-dive-*-windows-x64.zip 后运行</span>
-<span class="c-cmd">.\kiki-dive.exe</span>
-
-<span class="c-dim"># 填好视觉模型后，试一句真正好玩的话：</span>
-<span class="c-dim"># “打开画图或 Photoshop，用连续 stroke 画一只极简小兔子，</span>
-<span class="c-dim">#  画到一半我按 Alt+T 给它添顶帽子再交还给你。”</span></code></pre>
-          </div>
-
-          <div class="code-card">
-            <div class="code-card-head">
-              <span>独立单文件 CLI 与 MCP 服务（零额外 DLL）</span>
-              <button type="button" class="copy-btn" data-copy-target="qs-cli-code-zh">复制</button>
-            </div>
-            <pre><code id="qs-cli-code-zh"><span class="c-dim"># 构建单文件 kikidive CLI 与 stdio MCP 服务</span>
-<span class="c-cmd">cargo build --locked --no-default-features --release -p rust-cua --bin kikidive</span>
-
-<span class="c-dim"># 检查运行环境并输出 MCP 客户端配置片段</span>
-<span class="c-cmd">.\target\release\kikidive.exe doctor --json</span>
-<span class="c-cmd">.\target\release\kikidive.exe mcp --print-config</span>
-
-<span class="c-dim"># 直接查看本机屏幕与已发现的远端 CUA 目标</span>
-<span class="c-cmd">.\target\release\kikidive.exe targets list</span></code></pre>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section id="matrix" class="section">
-      <div class="container">
-        <div class="section-header">
-          <span class="section-kicker">能力矩阵</span>
-          <h2>各平台支持哪些功能？</h2>
-          <p>与本仓当前代码如实对齐，不虚构未验证平台。</p>
-        </div>
-        <div class="compare-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>形态 / 通道</th>
-                <th>状态</th>
-                <th>当前支持与边界</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td><strong>Windows x64 桌面端</strong></td>
-                <td><span class="tag-yes">主力平台</span></td>
-                <td>Native Shell 悬浮助手（无 Electron / 无 WebView2），4K 多屏高 DPI，飞镖/拖尾/涟漪/按键 HUD 请求 <code>WDA_EXCLUDEFROMCAPTURE</code>，连续 <code>stroke</code> 绘图，<code>Alt+T</code> 接管交还，双 <code>Esc</code> 急停，自带本地语音运行时。</td>
-              </tr>
-              <tr>
-                <td><strong>macOS Apple Silicon</strong></td>
-                <td><span class="tag-muted">预览版</span></td>
-                <td>原生 <code>.app</code> 临时签名包（约 36 MB），已验证启动、渲染与干净退出；暂不含 Windows 风格屏上键鼠 HUD。</td>
-              </tr>
-              <tr>
-                <td><strong>浏览器 · 安卓 · 远程/虚拟机</strong></td>
-                <td><span class="tag-yes">已打通</span></td>
-                <td>已登录 Ego Chromium、安卓真机官方 <code>adb</code>、<code>kiki.cua.provider.v1</code> 远程桌面/UU 远程/虚拟机与外部 MCP 客户端。</td>
-              </tr>
-              <tr>
-                <td><strong><code>kikidive</code> CLI 与 MCP</strong></td>
-                <td><span class="tag-yes">独立分发</span></td>
-                <td><code>--no-default-features</code> 单文件二进制，提供 12 个真实子命令与 6 个本机 stdio MCP 工具，独立于桌面包。</td>
-              </tr>
-              <tr>
-                <td><strong>Linux</strong></td>
-                <td><span class="tag-muted">核心 / CLI</span></td>
-                <td>暂不打包图形桌面安装包；底层核心与 CLI 保留 X11 / Wayland 支持。</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </section>
-
-    <section id="faq" class="section">
-      <div class="container">
-        <div class="section-header">
-          <span class="section-kicker">FAQ</span>
-          <h2>常见问题</h2>
-        </div>
-        <div class="faq-list">
-          <details class="faq-item" open>
-            <summary>Kiki Dive 和 OpenAI Skydive 有什么代差？</summary>
-            <div class="faq-answer">
-              <p>OpenAI Skydive 被锁在闭源 ChatGPT 桌面端里，只能操控单机桌面且受账号资格与模型绑定限制。Kiki Dive 完全开源，支持自带 DeepSeek、OpenAI、Anthropic、Gemini、Ollama 等任意兼容模型，同时独立支持 SkyDive 实时音画链路；操控面横跨本机 4K 桌面、已登录 Ego 浏览器、安卓真机 ADB 与远程虚拟机，还自带独立的 <code>kikidive mcp</code> 服务给任意外部 Agent 当手脚。</p>
-            </div>
-          </details>
-          <details class="faq-item">
-            <summary>屏幕上的飞镖指针、拖尾和悬浮助手会挡住模型看屏吗？</summary>
-            <div class="faq-answer">
-              <p>不会。Windows 版将飞镖指针、运动拖尾、点击涟漪、按键气泡和悬浮助手画在独立浮层，并向系统请求 <code>WDA_EXCLUDEFROMCAPTURE</code> 截图排除，确保送给视觉模型的观察帧干净无自扰（实际效果取决于系统与捕获路径）。在上方演练场点一下<strong>模型视野</strong>即可直观对比。</p>
-            </div>
-          </details>
-          <details class="faq-item">
-            <summary>Alt+T 人工接管、动鼠标让路与急停有什么区别？</summary>
-            <div class="faq-answer">
-              <p>默认开启直接执行。任务途中随时按 <code>Alt+T</code> 即可暂停排队动作、自己动手改一步，再按一次 <code>Alt+T</code> 让 AI 重新看屏并在同一轮无缝续跑。动鼠标自动让路（<code>auto_yield</code>）默认关闭，可按需开启并调节像素死区。连按两次 <code>Esc</code> 或按 <code>Ctrl+Alt+Shift+Backspace</code> 触发硬件级急停，立刻松开全部键鼠。</p>
-            </div>
-          </details>
-          <details class="faq-item">
-            <summary>填了 DeepSeek 或 OpenAI API Key 就能直接连 OpenAI Skydive 实时通道吗？</summary>
-            <div class="faq-answer">
-              <p>不能。通用对话（BYOK）与 SkyDive 实时音画通道是两条独立配置。BYOK 密钥用于驱动通用对话里的视觉与工具模型，不代表 OpenAI Skydive 账号权限；实时 WebRTC 通道需要单独的网关授权。</p>
-            </div>
-          </details>
-          <details class="faq-item">
-            <summary>怎么把 Kiki Dive 接进 Claude Code、Cursor 或自研 Agent？</summary>
-            <div class="faq-answer">
-              <p>构建独立的单文件 <code>kikidive</code> CLI 后运行 <code>kikidive mcp</code>，即可通过 stdio 向任意支持 MCP 的客户端暴露 6 个桌面工具（<code>desktop_observe</code>、<code>desktop_act</code>、<code>overlay_annotate</code>、<code>session_status</code>、<code>session_resume</code> 只读状态检查、<code>session_stop</code>），并附带 <code>targets</code>、<code>observe</code>、<code>act</code>、<code>windows</code> 等 12 个 CLI 子命令。</p>
-            </div>
-          </details>
-          <details class="faq-item">
-            <summary>操作远程电脑或虚拟机时，如果远端断连或有人抢鼠标会误点本机吗？</summary>
-            <div class="faq-answer">
-              <p>绝不误点。<code>kiki.cua.provider.v1</code> 协议总线强制校验目标控制态，只要远端进入 <code>HumanTakeover</code>、<code>Offline</code>、<code>Unauthorized</code> 或 <code>ViewOnly</code>，立即返回结构化拒绝错误，绝不静默回退到本机主桌面。</p>
-            </div>
-          </details>
-        </div>
+    <section aria-labelledby="faq-zh">
+      <h2 id="faq-zh">常见问题</h2>
+      <div class="faq-list">
+        <article class="faq-item">
+          <h3>不用云端密钥能纯本地跑吗？</h3>
+          <p>可以。语音识别可直接连本机或局域网里的 <code>whisper.cpp</code> / <code>faster-whisper</code>（<code>openai-transcribe</code> 默认免密钥），大脑接本地 Ollama，再按需挂 RTX 4090 上的 Dexter-1-0.8B 与 VLX-Decide-1.0-2B。</p>
+        </article>
+        <article class="faq-item">
+          <h3>为什么点击和停止能做到十毫秒级？</h3>
+          <p>桌面抓屏（5.74 ms p50）、窗口焦点谓词检查（2.3 us p50）与安全闸门全在本地原生 Rust 线程执行，不需要每次点击都等云端截屏往返。</p>
+        </article>
+        <article class="faq-item">
+          <h3>如何防止模型误删文件或擅自发送消息？</h3>
+          <p>实体鼠标移动超过死区或按键会立刻暂停；涉及删除、高危快捷键或发送提交的动作会停在 Confirm 按钮，必须本机亲手点击确认，远程 MCP 请求无法自批。</p>
+        </article>
       </div>
     </section>
   </main>
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <div>
-        <strong>Kiki Dive</strong> · 核心双许可 <code>MIT OR Apache-2.0</code> · 基于 <a href="https://github.com/lymvista/DeskDive">DeskDive</a> 与 <a href="https://github.com/longbridge/nsh">nsh</a> 演进
-      </div>
+      <span>DeskDive v0.4.1 · 采用 MIT OR Apache-2.0 双许可</span>
       <div class="footer-links">
-        <a href="docs/">中文文档</a>
-        <a href="../openai-skydive-alternative/">对比 Skydive</a>
-        <a href="../local-first/">数据边界</a>
-        <a href="../skydive-cost-math/">成本账</a>
-        <a href="../llms.txt">llms.txt</a>
         <a href="../">English</a>
-        <a href="https://github.com/X-T-E-R/kiki-dive">GitHub</a>
+        <a href="../openai-skydive-alternative/">对比 OpenAI Skydive</a>
+        <a href="../local-first/">纯本地运行</a>
+        <a href="../ru/">Русский</a>
+        <a href="https://github.com/lymvista/DeskDive">GitHub</a>
+        <a href="../llms-full.txt">llms-full.txt</a>
       </div>
     </div>
   </footer>
 
-  <script type="module" src="../playground.js"></script>
+  <script>
+    document.querySelectorAll('[data-copy-target]').forEach(function (button) {
+      button.addEventListener('click', function () {
+        var target = document.getElementById(button.getAttribute('data-copy-target'));
+        if (!target || !navigator.clipboard) return;
+        navigator.clipboard.writeText(target.textContent.trim()).then(function () {
+          button.textContent = '已复制';
+          button.setAttribute('data-copied', 'true');
+          setTimeout(function () {
+            button.textContent = '复制';
+            button.removeAttribute('data-copied');
+          }, 1800);
+        });
+      });
+    });
+  </script>
 </body>
 </html>

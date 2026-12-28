@@ -677,7 +677,7 @@ fn a_cleanup_that_failed_is_told_after_the_page_was_left() -> Result<(), String>
     on.ui.wait_for("label:启用自动清理")?;
     on.ui.press("label:启用自动清理")?;
     on.ui.press("role:button[立即清理]")?;
-    let held = on.hold("deskdive.toml");
+    let held = on.hold("config.toml");
     on.ui.press("role:button[确认清理]")?;
     on.ui.press("role:button[关闭]")?;
     on.ui.wait_for_gone("role:header[本地会话清理规则]", SOON)?;

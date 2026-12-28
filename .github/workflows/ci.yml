@@ -14,8 +14,8 @@ defaults:
     shell: bash
 
 jobs:
-  core:
-    name: CI / Core
+  form-a:
+    name: CI / Form A
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:

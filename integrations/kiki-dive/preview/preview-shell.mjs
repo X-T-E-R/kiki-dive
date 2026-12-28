@@ -109,6 +109,7 @@ export function mountDivePreviewShell(rootEl, options = {}) {
     windowRescue: false,
   };
   let standaloneNotice = null;
+  let actionNotice = null; // null | { kind: 'select' | 'takeover' | 'state', targetKey?: string, code?: string, message: string, cleanupPending?: boolean, retryAction?: () => void }
   let activeLayout = { offsetX: 0, offsetY: 0, width: 640, height: 360, scale: 1, rotation: 0 };
   let contextBarState = { signature: null, buttons: [], textInput: null, sendBtn: null };
 
@@ -260,13 +261,49 @@ export function mountDivePreviewShell(rootEl, options = {}) {
   });
 
   const picker = createTargetPicker({
-    onSelect(nextKey) {
+    async onSelect(nextKey, ctx = null) {
+      const isCurrent = () => (typeof ctx?.isCurrent === 'function' ? ctx.isCurrent() : true);
+      let res = null;
+      try {
+        res = await transport.call('select', { targetId: nextKey });
+      } catch (err) {
+        res = { ok: false, code: err?.code || 'select_error', message: err?.message || String(err) };
+      }
+      if (!isCurrent()) {
+        return { ok: false, stale: true, targetId: nextKey };
+      }
+      if (!res || res.ok === false) {
+        const reason = res?.message || res?.detail || res?.code || res?.error || (isZh() ? '目标切换失败' : 'target_select_failed');
+        actionNotice = {
+          kind: 'select',
+          targetKey: nextKey,
+          code: res?.code || res?.error || 'select_failed',
+          message: reason,
+          retryAction: () => {
+            void picker.selectTarget(nextKey);
+          },
+        };
+        el.coordReadout.textContent = isZh() ? `切换失败 · ${nextKey} · ${reason}` : `Select failed · ${nextKey} · ${reason}`;
+        renderHeaderAndContext();
+        renderLostBanner();
+        return res || { ok: false, targetId: nextKey, code: 'select_failed', message: reason };
+      }
+      actionNotice = null;
       pickerOpen = false;
+      if (res.snapshot && Array.isArray(res.snapshot.records)) {
+        emergencyLatched = Boolean(res.snapshot.emergency_latched);
+        picker.applySnapshot(res.snapshot);
+      }
+      const confirmedKey = res.selectedTargetId || res.targetId || nextKey;
       renderPicker();
       renderHeaderAndContext();
-      void transport.call('select', { targetId: nextKey }).catch(() => {});
-      // Always switch stream target (even if paused, so resuming Live opens B instead of A!)
-      void session.switchTarget(nextKey);
+      renderLostBanner();
+      // Switch stream only after backend confirmed the target change.
+      await session.switchTarget(confirmedKey);
+      if (!isCurrent()) {
+        return { ok: false, stale: true, targetId: confirmedKey };
+      }
+      return res;
     },
     async onLifecycle(req) {
       const res = await transport.call('lifecycle', req);
@@ -281,7 +318,7 @@ export function mountDivePreviewShell(rootEl, options = {}) {
       if (res?.snapshot) {
         picker.applySnapshot(res.snapshot);
       }
-      picker.selectTarget(targetKey);
+      await picker.selectTarget(targetKey);
       return res;
     },
     async onTransientAuthSubmit(payload) {
@@ -355,40 +392,92 @@ export function mountDivePreviewShell(rootEl, options = {}) {
     },
   });
 
-  const controlBadge = createControlBadgeController({
-    async onTakeoverToggle(nextActive) {
-      const selKey = picker.getViewModel().selectedKey;
-      if (!selKey) return { ok: false, reason: 'no_target_selected' };
-      const res = await transport.call('takeover', {
+  async function executeTakeoverToggle(nextActive, { retryCleanup = false, targetKey = null } = {}) {
+    const selKey = targetKey || picker.getViewModel().selectedKey;
+    if (!selKey) return { ok: false, reason: 'no_target_selected' };
+    let res = null;
+    try {
+      res = await transport.call('takeover', {
         targetId: selKey,
         active: nextActive,
         kind: nextActive ? 'manual_lock' : 'soft',
         reason: nextActive ? 'Locked from Dive Preview' : 'Released from Dive Preview',
+        ...(retryCleanup ? { retryCleanup: true } : {}),
       });
-      if (!res || res.ok === false) {
-        renderHeaderAndContext();
-        return res || { ok: false };
-      }
-      if (res.snapshot) {
-        emergencyLatched = Boolean(res.snapshot.emergency_latched);
-        picker.applySnapshot(res.snapshot);
-      } else {
-        const confirmedTarget = res.targetId || selKey;
-        const confirmedControl = res.control || {
-          holder: res.takeoverActive ? 'human' : 'free',
-          kind: res.takeoverActive ? 'manual_lock' : 'soft',
+    } catch (err) {
+      res = { ok: false, code: err?.code || 'takeover_error', message: err?.message || String(err) };
+    }
+    if (!res || res.ok === false) {
+      const errCode = res?.code || res?.error || '';
+      const cleanupPending = Boolean(
+        res?.cleanupPending
+        || res?.cleanup_pending
+        || res?.cleanupConfirmed === false
+        || errCode === 'cleanup_pending'
+        || errCode === 'takeover_cleanup_unconfirmed'
+        || errCode === 'takeover_stop_failed'
+        || errCode === 'takeover_cleanup_failed',
+      );
+      const lockedActive = Boolean(
+        res?.localLocked === true
+        || res?.takeoverActive === true
+        || res?.controlledBy === 'human',
+      );
+      const reason = res?.message || res?.detail || res?.code || res?.error || (isZh() ? '人工接管操作失败' : 'takeover_failed');
+      if (lockedActive) {
+        const lockedControl = {
+          holder: 'human',
+          kind: 'manual_lock',
+          cause: errCode || reason,
         };
-        picker.updateTargetControl(confirmedTarget, confirmedControl);
-        if (confirmedTarget === session.getState().targetKey) {
-          inputRouter.setControlState({
-            holder: confirmedControl.holder,
-            kind: confirmedControl.kind,
-          });
+        picker.updateTargetControl(selKey, lockedControl);
+        if (selKey === session.getState().targetKey) {
+          inputRouter.setControlState({ holder: 'human', kind: 'manual_lock' });
         }
       }
+      actionNotice = {
+        kind: 'takeover',
+        targetKey: selKey,
+        code: errCode || (cleanupPending ? 'takeover_cleanup_unconfirmed' : 'takeover_failed'),
+        message: reason,
+        cleanupPending,
+        lockedActive,
+        retryAction: () => {
+          void executeTakeoverToggle(nextActive, { retryCleanup: cleanupPending, targetKey: selKey });
+        },
+      };
+      el.coordReadout.textContent = isZh()
+        ? `接管失败 · ${selKey} · ${reason}`
+        : `Takeover failed · ${selKey} · ${reason}`;
       renderHeaderAndContext();
-      return res;
-    },
+      renderLostBanner();
+      return res || { ok: false, code: 'takeover_failed', message: reason };
+    }
+    actionNotice = null;
+    if (res.snapshot) {
+      emergencyLatched = Boolean(res.snapshot.emergency_latched);
+      picker.applySnapshot(res.snapshot);
+    } else {
+      const confirmedTarget = res.targetId || selKey;
+      const confirmedControl = res.control || {
+        holder: res.takeoverActive ? 'human' : 'free',
+        kind: res.takeoverActive ? 'manual_lock' : 'soft',
+      };
+      picker.updateTargetControl(confirmedTarget, confirmedControl);
+      if (confirmedTarget === session.getState().targetKey) {
+        inputRouter.setControlState({
+          holder: confirmedControl.holder,
+          kind: confirmedControl.kind,
+        });
+      }
+    }
+    renderHeaderAndContext();
+    renderLostBanner();
+    return res;
+  }
+
+  const controlBadge = createControlBadgeController({
+    onTakeoverToggle: executeTakeoverToggle,
     async onEmergencyToggle(nextLatched) {
       // Strictly backend-confirmed: NEVER optimistically mark UI E-Stop Latched before receipt!
       let res = null;
@@ -489,9 +578,19 @@ export function mountDivePreviewShell(rootEl, options = {}) {
 
     el.protoTag.textContent = rec ? describeTargetProtocolBadge(rec) : '--';
     el.targetName.textContent = rec?.label || vm.selectedKey || (isZh() ? '未连接宿主' : 'Disconnected');
-    el.resMeta.textContent = geom.hasRealDimensions
-      ? `${geom.sourceWidth}×${geom.sourceHeight}`
-      : (rec?.connection?.phase === 'detached' ? (isZh() ? '未连接' : 'Detached') : '--');
+    if (el.targetTrigger) {
+      el.targetTrigger.dataset.pending = String(Boolean(vm.pendingSelectKey));
+      if (vm.pendingSelectKey) {
+        el.targetTrigger.dataset.pendingTarget = vm.pendingSelectKey;
+      } else {
+        delete el.targetTrigger.dataset.pendingTarget;
+      }
+    }
+    el.resMeta.textContent = vm.pendingSelectKey && vm.pendingSelectKey !== vm.selectedKey
+      ? (isZh() ? `切换中 → ${vm.pendingSelectKey}…` : `Switching → ${vm.pendingSelectKey}…`)
+      : (geom.hasRealDimensions
+        ? `${geom.sourceWidth}×${geom.sourceHeight}`
+        : (rec?.connection?.phase === 'detached' ? (isZh() ? '未连接' : 'Detached') : '--'));
 
     const isLost = ss.phase === 'lost' || rec?.connection?.phase === 'lost' || Boolean(standaloneNotice);
     const isDetached = rec?.connection?.phase === 'detached';
@@ -619,9 +718,14 @@ export function mountDivePreviewShell(rootEl, options = {}) {
     const ss = session.getState();
     const rec = picker.getViewModel().selectedRecord;
     const isLost = ss.phase === 'lost' || rec?.connection?.phase === 'lost' || Boolean(standaloneNotice);
-    el.lostBanner.hidden = !isLost;
-    if (!isLost) return;
+    const hasNotice = Boolean(actionNotice);
+    el.lostBanner.hidden = !isLost && !hasNotice;
+    if (!isLost && !hasNotice) {
+      delete el.lostBanner.dataset.noticeKind;
+      return;
+    }
     if (standaloneNotice) {
+      el.lostBanner.dataset.noticeKind = 'standalone';
       el.lostBannerTitle.textContent = isZh()
         ? '未检测到 Kiki 宿主桥接 · 只读空态'
         : 'No Kiki Host Bridge · Preview Disconnected';
@@ -629,6 +733,32 @@ export function mountDivePreviewShell(rootEl, options = {}) {
       el.lostReconnectBtn.hidden = true;
       return;
     }
+    if (hasNotice && !isLost) {
+      el.lostBanner.dataset.noticeKind = actionNotice.kind;
+      const targetPrefix = actionNotice.targetKey ? `${actionNotice.targetKey} · ` : '';
+      if (actionNotice.kind === 'select') {
+        el.lostBannerTitle.textContent = isZh()
+          ? '切换目标失败 · 已保留原生效目标'
+          : 'Target Switch Failed · Previous Target Retained';
+      } else if (actionNotice.kind === 'takeover') {
+        el.lostBannerTitle.textContent = actionNotice.cleanupPending
+          ? (isZh() ? '手动接管清理待确认 · 人类锁仍生效' : 'Takeover Cleanup Pending · Human Lock Active')
+          : (actionNotice.lockedActive
+            ? (isZh() ? '手动接管仍处于锁定状态' : 'Human Takeover Remains Active')
+            : (isZh() ? '手动接管失败 · 控制权未变更' : 'Manual Takeover Failed · Control Unchanged'));
+      } else {
+        el.lostBannerTitle.textContent = isZh()
+          ? '预览状态刷新失败'
+          : 'Preview State Refresh Failed';
+      }
+      el.lostBannerSub.textContent = `${targetPrefix}${actionNotice.message}`;
+      el.lostReconnectBtn.hidden = typeof actionNotice.retryAction !== 'function';
+      el.lostReconnectBtn.textContent = actionNotice.cleanupPending
+        ? (isZh() ? '重试清理' : 'Retry Cleanup')
+        : (isZh() ? '重试' : 'Retry');
+      return;
+    }
+    el.lostBanner.dataset.noticeKind = 'lost';
     el.lostReconnectBtn.hidden = false;
     const ts = ss.lostSinceMs ? new Date(ss.lostSinceMs).toLocaleTimeString() : '--:--:--';
     const reason = ss.lostReason || rec?.connection?.reason || 'target_disconnected';
@@ -675,6 +805,7 @@ export function mountDivePreviewShell(rootEl, options = {}) {
         const row = document.createElement('div');
         row.className = 'picker-row';
         row.dataset.selected = String(item.isSelected);
+        row.dataset.pending = String(Boolean(item.isPending));
         row.dataset.lost = String(item.isFrozenLost);
 
         const mainBtn = document.createElement('button');
@@ -696,12 +827,16 @@ export function mountDivePreviewShell(rootEl, options = {}) {
         label.textContent = item.label || item.key;
         const sub = document.createElement('span');
         sub.className = 'picker-row-sub';
-        const dims = item.geometry?.source_px ? `${item.geometry.source_px[0]}×${item.geometry.source_px[1]}` : (item.connection?.phase || item.presence);
+        const dims = item.isPending
+          ? (isZh() ? '切换中…' : 'Switching…')
+          : (item.geometry?.source_px ? `${item.geometry.source_px[0]}×${item.geometry.source_px[1]}` : (item.connection?.phase || item.presence));
         sub.textContent = `${item.key} · ${dims}`;
         meta.append(label, sub);
 
         mainBtn.append(dot, badge, meta);
-        mainBtn.addEventListener('click', () => picker.selectTarget(item.key));
+        mainBtn.addEventListener('click', () => {
+          void picker.selectTarget(item.key);
+        });
 
         const actionsWrap = document.createElement('div');
         actionsWrap.className = 'picker-row-actions';
@@ -972,7 +1107,20 @@ export function mountDivePreviewShell(rootEl, options = {}) {
   });
 
   el.takeoverBtn.addEventListener('click', () => {
-    void controlBadge.triggerPrimaryControl();
+    void controlBadge.triggerPrimaryControl().catch((err) => {
+      const selKey = picker.getViewModel().selectedKey || '';
+      const reason = err?.message || String(err);
+      actionNotice = {
+        kind: 'takeover',
+        targetKey: selKey,
+        code: 'takeover_error',
+        message: reason,
+        retryAction: () => {
+          void controlBadge.triggerPrimaryControl();
+        },
+      };
+      renderLostBanner();
+    });
   });
 
   el.estopBtn.addEventListener('click', () => {
@@ -980,6 +1128,10 @@ export function mountDivePreviewShell(rootEl, options = {}) {
   });
 
   el.lostReconnectBtn.addEventListener('click', () => {
+    if (actionNotice && typeof actionNotice.retryAction === 'function' && el.lostBanner.dataset.noticeKind !== 'lost') {
+      actionNotice.retryAction();
+      return;
+    }
     const selKey = picker.getViewModel().selectedKey;
     if (!selKey) return;
     if (runtimeCapabilities.lifecycle) {
@@ -1001,6 +1153,13 @@ export function mountDivePreviewShell(rootEl, options = {}) {
     liveEnabled = !liveEnabled;
     el.liveBtn.classList.toggle('active', liveEnabled);
     session.setPaused(!liveEnabled);
+    if (liveEnabled && !standaloneNotice) {
+      const selKey = picker.getViewModel().selectedKey;
+      const ss = session.getState();
+      if (selKey && !ss.hasActiveStream && !ss.opening && ss.phase !== 'closed') {
+        void session.open(selKey);
+      }
+    }
   });
 
   el.refreshBtn.addEventListener('click', () => {
@@ -1094,12 +1253,26 @@ export function mountDivePreviewShell(rootEl, options = {}) {
       renderAll();
       return;
     }
-    const res = await transport.call('state', { fast: true }).catch((err) => ({ ok: false, message: err?.message || String(err) }));
+    const res = await transport.call('state', { fast: true }).catch((err) => ({ ok: false, code: err?.code || 'state_error', message: err?.message || String(err) }));
     if (!res || res.ok === false) {
+      const reason = res?.message || res?.detail || res?.error || res?.code || (isZh() ? '无法读取后端状态' : 'state_refresh_failed');
+      actionNotice = {
+        kind: 'state',
+        targetKey: picker.getViewModel().selectedKey || '',
+        code: res?.code || res?.error || 'state_failed',
+        message: reason,
+        retryAction: () => {
+          void refreshCatalog();
+        },
+      };
+      el.coordReadout.textContent = isZh() ? `状态异常 · ${reason}` : `State error · ${reason}`;
       renderAll();
-      return;
+      return res || { ok: false, message: reason };
     }
     standaloneNotice = null;
+    if (actionNotice?.kind === 'state') {
+      actionNotice = null;
+    }
     if (res.capabilities && typeof res.capabilities === 'object') {
       runtimeCapabilities = {
         emergencyStop: Boolean(res.capabilities.emergencyStop),
@@ -1119,10 +1292,20 @@ export function mountDivePreviewShell(rootEl, options = {}) {
       if (nextRec?.control?.policy && (!currentSessionKey || nextKey === currentSessionKey)) {
         inputRouter.setBinding({ supportsSoftTakeover: Boolean(nextRec.control.policy.last_actor_wins) });
       }
+      const sessionState = session.getState();
       // Reconcile external selection changes (e.g. dive_targets select or Refresh) so header,
       // video stream, pointer/keyboard router, and contextual nav buttons stay locked to one target.
       if (nextKey && currentSessionKey && nextKey !== currentSessionKey) {
         await session.switchTarget(nextKey);
+      } else if (
+        nextKey
+        && liveEnabled
+        && !sessionState.hasActiveStream
+        && !sessionState.opening
+        && sessionState.phase !== 'lost'
+        && sessionState.phase !== 'closed'
+      ) {
+        await session.open(nextKey);
       }
     }
   }
@@ -1134,7 +1317,16 @@ export function mountDivePreviewShell(rootEl, options = {}) {
 
     await refreshCatalog();
     const vm = picker.getViewModel();
-    if (!standaloneNotice && liveEnabled && vm.selectedKey) {
+    const ss = session.getState();
+    if (
+      !standaloneNotice
+      && liveEnabled
+      && vm.selectedKey
+      && !ss.hasActiveStream
+      && !ss.opening
+      && ss.phase !== 'lost'
+      && ss.phase !== 'closed'
+    ) {
       await session.open(vm.selectedKey);
     }
     renderAll();

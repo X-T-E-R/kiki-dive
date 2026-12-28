@@ -19,4 +19,4 @@ Allow: /
 User-agent: *
 Allow: /
 
-Sitemap: https://x-t-e-r.github.io/kiki-dive/sitemap.xml
+Sitemap: https://lymvista.github.io/DeskDive/sitemap.xml

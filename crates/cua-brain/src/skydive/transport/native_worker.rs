@@ -17,7 +17,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -35,6 +35,7 @@ use webrtc::api::setting_engine::SettingEngine;
 use webrtc::api::{API, APIBuilder};
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
 use webrtc::data_channel::data_channel_state::RTCDataChannelState;
+use webrtc::dtls_transport::dtls_transport_state::RTCDtlsTransportState;
 use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
 use webrtc::interceptor::registry::Registry;
 use webrtc::media::Sample;
@@ -46,13 +47,15 @@ use webrtc::rtp_transceiver::rtp_codec::{
     RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
 };
 use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
+use webrtc::sctp_transport::sctp_transport_state::RTCSctpTransportState;
 use webrtc::track::track_local::TrackLocal;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 
 use super::official_dll::is_valid_audio_sample_count;
 use super::{
-    RtcTrackSelection, RtcTransportConfig, SkydiveRtcTransport, TransportError, TransportEvent,
-    TransportFuture, TransportStats, VideoPixelFormat,
+    HANDSHAKE_DIAGNOSTICS_REFRESH_TIMEOUT, RtcHandshakeDiagnostics, RtcTrackSelection,
+    RtcTransportConfig, SkydiveRtcTransport, TransportError, TransportEvent, TransportFuture,
+    TransportStats, VideoPixelFormat, normalize_inbound_event_type, summarize_sdp_candidates,
 };
 
 /// 4-byte magic prefix for raw uncompressed video frames (`\x00FFR`).
@@ -254,6 +257,7 @@ pub fn parse_audio_packet(packet: &[u8]) -> Result<Vec<i16>, TransportError> {
 pub enum WorkerEvent {
     Offer { sdp: String },
     IceState(String),
+    HandshakeState(RtcHandshakeDiagnostics),
     DataChannelOpen,
     DataChannelClosed,
     DataMessage(String),
@@ -279,6 +283,10 @@ impl WorkerEvent {
         match self {
             Self::Offer { sdp } => json!({ "kind": "offer", "sdp": sdp }),
             Self::IceState(state) => json!({ "kind": "ice_state", "state": state }),
+            Self::HandshakeState(diag) => json!({
+                "kind": "handshake_state",
+                "diagnostics": diag,
+            }),
             Self::DataChannelOpen => json!({ "kind": "dc_open" }),
             Self::DataChannelClosed => json!({ "kind": "dc_closed" }),
             Self::DataMessage(raw) => json!({ "kind": "dc_recv", "raw": raw }),
@@ -318,6 +326,11 @@ impl WorkerEvent {
             "ice_state" => Some(Self::IceState(
                 value.get("state")?.as_str()?.to_owned(),
             )),
+            "handshake_state" => {
+                let diag: RtcHandshakeDiagnostics =
+                    serde_json::from_value(value.get("diagnostics")?.clone()).ok()?;
+                Some(Self::HandshakeState(diag))
+            }
             "dc_open" => Some(Self::DataChannelOpen),
             "dc_closed" => Some(Self::DataChannelClosed),
             "dc_recv" => Some(Self::DataMessage(value.get("raw")?.as_str()?.to_owned())),
@@ -383,6 +396,9 @@ fn worker_event_to_transport(event: WorkerEvent) -> Option<WorkerMessage> {
         WorkerEvent::IceState(state) => {
             Some(WorkerMessage::Event(TransportEvent::IceState(state)))
         }
+        WorkerEvent::HandshakeState(diag) => Some(WorkerMessage::Event(
+            TransportEvent::HandshakeDiagnostics(diag),
+        )),
         WorkerEvent::Stats(stats) => Some(WorkerMessage::Event(TransportEvent::Stats(stats))),
         WorkerEvent::VideoDelivered { frames_sent } => Some(WorkerMessage::Event(
             TransportEvent::VideoDelivered { frames_sent },
@@ -755,6 +771,100 @@ fn ice_state_label(state: RTCIceConnectionState) -> Option<&'static str> {
     }
 }
 
+fn ice_state_str(state: RTCIceConnectionState) -> &'static str {
+    ice_state_label(state).unwrap_or("unspecified")
+}
+
+fn pc_state_str(state: RTCPeerConnectionState) -> &'static str {
+    match state {
+        RTCPeerConnectionState::New => "new",
+        RTCPeerConnectionState::Connecting => "connecting",
+        RTCPeerConnectionState::Connected => "connected",
+        RTCPeerConnectionState::Disconnected => "disconnected",
+        RTCPeerConnectionState::Failed => "failed",
+        RTCPeerConnectionState::Closed => "closed",
+        _ => "unspecified",
+    }
+}
+
+fn dtls_state_str(state: RTCDtlsTransportState) -> &'static str {
+    match state {
+        RTCDtlsTransportState::New => "new",
+        RTCDtlsTransportState::Connecting => "connecting",
+        RTCDtlsTransportState::Connected => "connected",
+        RTCDtlsTransportState::Closed => "closed",
+        RTCDtlsTransportState::Failed => "failed",
+        _ => "unspecified",
+    }
+}
+
+fn sctp_state_str(state: RTCSctpTransportState) -> &'static str {
+    match state {
+        RTCSctpTransportState::Connecting => "connecting",
+        RTCSctpTransportState::Connected => "connected",
+        RTCSctpTransportState::Closed => "closed",
+        _ => "new",
+    }
+}
+
+fn dc_state_str(state: RTCDataChannelState) -> &'static str {
+    match state {
+        RTCDataChannelState::Connecting => "connecting",
+        RTCDataChannelState::Open => "open",
+        RTCDataChannelState::Closing => "closing",
+        RTCDataChannelState::Closed => "closed",
+        _ => "unspecified",
+    }
+}
+
+fn extract_inbound_event_type(raw: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    let raw_type = value.get("type").and_then(Value::as_str)?;
+    normalize_inbound_event_type(raw_type)
+}
+
+fn elapsed_ms_since(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+async fn sample_handshake_snapshot_async(
+    pc: &RTCPeerConnection,
+    dc: &webrtc::data_channel::RTCDataChannel,
+    started_at: Instant,
+    shared: &Mutex<RtcHandshakeDiagnostics>,
+    stage_override: Option<&str>,
+    ice_override: Option<RTCIceConnectionState>,
+    pc_override: Option<RTCPeerConnectionState>,
+    dc_override: Option<RTCDataChannelState>,
+) -> RtcHandshakeDiagnostics {
+    let dtls = pc.dtls_transport();
+    let sctp = pc.sctp();
+    let ice_selected_pair = dtls
+        .ice_transport()
+        .get_selected_candidate_pair()
+        .await
+        .is_some();
+    let ice_label = ice_state_str(ice_override.unwrap_or_else(|| pc.ice_connection_state()));
+    let pc_label = pc_state_str(pc_override.unwrap_or_else(|| pc.connection_state()));
+    let dtls_label = dtls_state_str(dtls.state());
+    let sctp_label = sctp_state_str(sctp.state());
+    let dc_label = dc_state_str(dc_override.unwrap_or_else(|| dc.ready_state()));
+    let elapsed_ms = elapsed_ms_since(started_at);
+
+    let mut guard = lock_or_poison(shared);
+    guard.ice_connection_state = ice_label.to_owned();
+    guard.peer_connection_state = pc_label.to_owned();
+    guard.dtls_state = dtls_label.to_owned();
+    guard.sctp_state = sctp_label.to_owned();
+    guard.data_channel_ready_state = dc_label.to_owned();
+    guard.ice_selected_pair = ice_selected_pair;
+    guard.elapsed_ms = elapsed_ms;
+    if let Some(stage) = stage_override {
+        guard.last_stage = stage.to_owned();
+    }
+    guard.clone()
+}
+
 async fn add_track(
     pc: &RTCPeerConnection,
     codec: RTCRtpCodecCapability,
@@ -836,6 +946,8 @@ pub struct NativeRtcSession {
     opus: Mutex<OpusFrameEncoder>,
     last_frame_at: Mutex<Option<Instant>>,
     stats: Mutex<TransportStats>,
+    started_at: Instant,
+    handshake: Arc<Mutex<RtcHandshakeDiagnostics>>,
     events: mpsc::UnboundedSender<WorkerEvent>,
     closed: AtomicBool,
 }
@@ -846,6 +958,8 @@ impl NativeRtcSession {
         config: NativeRtcConfig,
         events: mpsc::UnboundedSender<WorkerEvent>,
     ) -> Result<Self, TransportError> {
+        let started_at = Instant::now();
+        let handshake = Arc::new(Mutex::new(RtcHandshakeDiagnostics::default()));
         let (api, opus_cap, h264_cap) = build_rtc_api()?;
         let pc = Arc::new(
             api.new_peer_connection(Default::default())
@@ -880,31 +994,95 @@ impl NativeRtcSession {
             .await
             .map_err(webrtc_err)?;
 
+        let first_inbound_recorded = Arc::new(AtomicBool::new(false));
+        let pc_weak_base: Weak<RTCPeerConnection> = Arc::downgrade(&pc);
+        let dc_weak_base: Weak<webrtc::data_channel::RTCDataChannel> = Arc::downgrade(&dc);
+
         {
             let tx = events.clone();
+            let pc_weak = Weak::clone(&pc_weak_base);
+            let dc_weak = Weak::clone(&dc_weak_base);
+            let hs = Arc::clone(&handshake);
             dc.on_open(Box::new(move || {
                 let tx = tx.clone();
+                let pc_weak = Weak::clone(&pc_weak);
+                let dc_weak = Weak::clone(&dc_weak);
+                let hs = Arc::clone(&hs);
                 Box::pin(async move {
+                    if let (Some(pc_ref), Some(dc_ref)) = (pc_weak.upgrade(), dc_weak.upgrade()) {
+                        let current_dc = dc_ref.ready_state();
+                        let dc_override = if current_dc == RTCDataChannelState::Closed {
+                            Some(RTCDataChannelState::Closed)
+                        } else {
+                            Some(RTCDataChannelState::Open)
+                        };
+                        let snap = sample_handshake_snapshot_async(
+                            &pc_ref,
+                            &dc_ref,
+                            started_at,
+                            &hs,
+                            Some("dc_open"),
+                            None,
+                            None,
+                            dc_override,
+                        )
+                        .await;
+                        let _ = tx.send(WorkerEvent::HandshakeState(snap));
+                    }
                     let _ = tx.send(WorkerEvent::DataChannelOpen);
                 })
             }));
         }
         {
             let tx = events.clone();
+            let pc_weak = Weak::clone(&pc_weak_base);
+            let dc_weak = Weak::clone(&dc_weak_base);
+            let hs = Arc::clone(&handshake);
             dc.on_close(Box::new(move || {
                 let tx = tx.clone();
+                let pc_weak = Weak::clone(&pc_weak);
+                let dc_weak = Weak::clone(&dc_weak);
+                let hs = Arc::clone(&hs);
                 Box::pin(async move {
+                    if let (Some(pc_ref), Some(dc_ref)) = (pc_weak.upgrade(), dc_weak.upgrade()) {
+                        let snap = sample_handshake_snapshot_async(
+                            &pc_ref,
+                            &dc_ref,
+                            started_at,
+                            &hs,
+                            Some("dc_closed"),
+                            None,
+                            None,
+                            Some(RTCDataChannelState::Closed),
+                        )
+                        .await;
+                        let _ = tx.send(WorkerEvent::HandshakeState(snap));
+                    }
                     let _ = tx.send(WorkerEvent::DataChannelClosed);
                 })
             }));
         }
         {
             let tx = events.clone();
+            let hs = Arc::clone(&handshake);
+            let first_inbound_recorded = Arc::clone(&first_inbound_recorded);
             dc.on_message(Box::new(move |msg| {
                 let tx = tx.clone();
+                let hs = Arc::clone(&hs);
+                let first_inbound_recorded = Arc::clone(&first_inbound_recorded);
                 Box::pin(async move {
                     match std::str::from_utf8(&msg.data) {
                         Ok(raw) => {
+                            if !first_inbound_recorded.load(Ordering::Acquire) {
+                                if let Some(event_type) = extract_inbound_event_type(raw) {
+                                    let mut guard = lock_or_poison(&hs);
+                                    if guard.first_inbound_event_type.is_none() {
+                                        guard.first_inbound_event_type = Some(event_type);
+                                        guard.elapsed_ms = elapsed_ms_since(started_at);
+                                    }
+                                    first_inbound_recorded.store(true, Ordering::Release);
+                                }
+                            }
                             let _ = tx.send(WorkerEvent::DataMessage(raw.to_owned()));
                         }
                         Err(_) => {
@@ -918,19 +1096,67 @@ impl NativeRtcSession {
         }
         {
             let tx = events.clone();
+            let pc_weak = Weak::clone(&pc_weak_base);
+            let dc_weak = Weak::clone(&dc_weak_base);
+            let hs = Arc::clone(&handshake);
             dc.on_error(Box::new(move |err| {
                 let tx = tx.clone();
+                let pc_weak = Weak::clone(&pc_weak);
+                let dc_weak = Weak::clone(&dc_weak);
+                let hs = Arc::clone(&hs);
                 Box::pin(async move {
                     let _ = tx.send(WorkerEvent::Log(format!("[RTC] Channel error: {err}")));
+                    if let (Some(pc_ref), Some(dc_ref)) = (pc_weak.upgrade(), dc_weak.upgrade()) {
+                        let snap = sample_handshake_snapshot_async(
+                            &pc_ref,
+                            &dc_ref,
+                            started_at,
+                            &hs,
+                            Some("dc_error"),
+                            None,
+                            None,
+                            None,
+                        )
+                        .await;
+                        let _ = tx.send(WorkerEvent::HandshakeState(snap));
+                    }
                 })
             }));
         }
         {
             let tx = events.clone();
+            let pc_weak = Weak::clone(&pc_weak_base);
+            let dc_weak = Weak::clone(&dc_weak_base);
+            let hs = Arc::clone(&handshake);
             pc.on_peer_connection_state_change(Box::new(move |state: RTCPeerConnectionState| {
                 let tx = tx.clone();
+                let pc_weak = Weak::clone(&pc_weak);
+                let dc_weak = Weak::clone(&dc_weak);
+                let hs = Arc::clone(&hs);
                 Box::pin(async move {
                     let _ = tx.send(WorkerEvent::Log(format!("[RTC] {state}")));
+                    let stage = match state {
+                        RTCPeerConnectionState::Connecting => Some("pc_connecting"),
+                        RTCPeerConnectionState::Connected => Some("pc_connected"),
+                        RTCPeerConnectionState::Disconnected => Some("pc_disconnected"),
+                        RTCPeerConnectionState::Failed => Some("pc_failed"),
+                        RTCPeerConnectionState::Closed => Some("pc_closed"),
+                        _ => None,
+                    };
+                    if let (Some(pc_ref), Some(dc_ref)) = (pc_weak.upgrade(), dc_weak.upgrade()) {
+                        let snap = sample_handshake_snapshot_async(
+                            &pc_ref,
+                            &dc_ref,
+                            started_at,
+                            &hs,
+                            stage,
+                            None,
+                            Some(state),
+                            None,
+                        )
+                        .await;
+                        let _ = tx.send(WorkerEvent::HandshakeState(snap));
+                    }
                     if state == RTCPeerConnectionState::Failed {
                         let _ = tx.send(WorkerEvent::DataChannelClosed);
                     }
@@ -939,11 +1165,41 @@ impl NativeRtcSession {
         }
         {
             let tx = events.clone();
+            let pc_weak = pc_weak_base;
+            let dc_weak = dc_weak_base;
+            let hs = Arc::clone(&handshake);
             pc.on_ice_connection_state_change(Box::new(move |state: RTCIceConnectionState| {
                 let tx = tx.clone();
+                let pc_weak = Weak::clone(&pc_weak);
+                let dc_weak = Weak::clone(&dc_weak);
+                let hs = Arc::clone(&hs);
                 Box::pin(async move {
                     if let Some(label) = ice_state_label(state) {
                         let _ = tx.send(WorkerEvent::IceState(label.to_owned()));
+                    }
+                    let stage = match state {
+                        RTCIceConnectionState::Checking => Some("ice_checking"),
+                        RTCIceConnectionState::Connected | RTCIceConnectionState::Completed => {
+                            Some("ice_connected")
+                        }
+                        RTCIceConnectionState::Disconnected => Some("ice_disconnected"),
+                        RTCIceConnectionState::Failed => Some("ice_failed"),
+                        RTCIceConnectionState::Closed => Some("ice_closed"),
+                        _ => None,
+                    };
+                    if let (Some(pc_ref), Some(dc_ref)) = (pc_weak.upgrade(), dc_weak.upgrade()) {
+                        let snap = sample_handshake_snapshot_async(
+                            &pc_ref,
+                            &dc_ref,
+                            started_at,
+                            &hs,
+                            stage,
+                            Some(state),
+                            None,
+                            None,
+                        )
+                        .await;
+                        let _ = tx.send(WorkerEvent::HandshakeState(snap));
                     }
                 })
             }));
@@ -960,6 +1216,8 @@ impl NativeRtcSession {
             opus: Mutex::new(opus),
             last_frame_at: Mutex::new(None),
             stats: Mutex::new(TransportStats::default()),
+            started_at,
+            handshake,
             events,
             closed: AtomicBool::new(false),
         })
@@ -979,17 +1237,83 @@ impl NativeRtcSession {
             .local_description()
             .await
             .ok_or_else(|| TransportError::WebRtc("missing local offer".into()))?;
+        let offer_counts = summarize_sdp_candidates(&local.sdp);
+        {
+            let mut guard = lock_or_poison(&self.handshake);
+            guard.offer_candidates = Some(offer_counts);
+        }
+        let snap = sample_handshake_snapshot_async(
+            &self.pc,
+            &self.dc,
+            self.started_at,
+            &self.handshake,
+            Some("offer_created"),
+            None,
+            None,
+            None,
+        )
+        .await;
+        let _ = self.events.send(WorkerEvent::HandshakeState(snap));
         Ok(local.sdp)
     }
 
     /// Applies the remote signaling answer.
     pub async fn set_remote_answer(&self, sdp: &str) -> Result<(), TransportError> {
+        let answer_counts = summarize_sdp_candidates(sdp);
         let answer = RTCSessionDescription::answer(sdp.to_owned()).map_err(webrtc_err)?;
         self.pc
             .set_remote_description(answer)
             .await
             .map_err(webrtc_err)?;
+        {
+            let mut guard = lock_or_poison(&self.handshake);
+            guard.answer_candidates = Some(answer_counts);
+        }
+        let snap = sample_handshake_snapshot_async(
+            &self.pc,
+            &self.dc,
+            self.started_at,
+            &self.handshake,
+            Some("answer_applied"),
+            None,
+            None,
+            None,
+        )
+        .await;
+        let _ = self.events.send(WorkerEvent::HandshakeState(snap));
         Ok(())
+    }
+
+    /// Returns the latest redacted handshake diagnostics snapshot, synchronously
+    /// refreshing atomic ICE/PC/DTLS/SCTP/DC state readers without blocking.
+    #[must_use]
+    pub fn handshake_diagnostics(&self) -> RtcHandshakeDiagnostics {
+        let dtls = self.pc.dtls_transport();
+        let sctp = self.pc.sctp();
+        let mut guard = lock_or_poison(&self.handshake);
+        guard.ice_connection_state = ice_state_str(self.pc.ice_connection_state()).to_owned();
+        guard.peer_connection_state = pc_state_str(self.pc.connection_state()).to_owned();
+        guard.dtls_state = dtls_state_str(dtls.state()).to_owned();
+        guard.sctp_state = sctp_state_str(sctp.state()).to_owned();
+        guard.data_channel_ready_state = dc_state_str(self.dc.ready_state()).to_owned();
+        guard.elapsed_ms = elapsed_ms_since(self.started_at);
+        guard.clone()
+    }
+
+    /// Asynchronously refreshes and returns the latest redacted handshake
+    /// diagnostics snapshot, including live `get_selected_candidate_pair()`.
+    pub async fn refresh_handshake_diagnostics(&self) -> RtcHandshakeDiagnostics {
+        sample_handshake_snapshot_async(
+            &self.pc,
+            &self.dc,
+            self.started_at,
+            &self.handshake,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     /// Sends one JSON text message on data channel 0.
@@ -1205,6 +1529,9 @@ impl SkydiveRtcTransport for NativePeerSession {
                     Some(WorkerEvent::IceState(state)) => {
                         return Ok(Some(TransportEvent::IceState(state)));
                     }
+                    Some(WorkerEvent::HandshakeState(diag)) => {
+                        return Ok(Some(TransportEvent::HandshakeDiagnostics(diag)));
+                    }
                     Some(WorkerEvent::Stats(stats)) => {
                         return Ok(Some(TransportEvent::Stats(stats)));
                     }
@@ -1255,6 +1582,16 @@ impl SkydiveRtcTransport for NativePeerSession {
 
     fn stats(&self) -> TransportFuture<'_, TransportStats> {
         Box::pin(async { Ok(self.inner.stats()) })
+    }
+
+    fn handshake_diagnostics(&self) -> Option<RtcHandshakeDiagnostics> {
+        Some(self.inner.handshake_diagnostics())
+    }
+
+    fn refresh_handshake_diagnostics(
+        &self,
+    ) -> TransportFuture<'_, Option<RtcHandshakeDiagnostics>> {
+        Box::pin(async move { Ok(Some(self.inner.refresh_handshake_diagnostics().await)) })
     }
 
     fn flush_before_close(&self, max_wait: Duration) -> TransportFuture<'_, ()> {
@@ -1340,6 +1677,7 @@ pub struct NativeWorkerTransport {
     events: AsyncMutex<mpsc::UnboundedReceiver<WorkerMessage>>,
     pending: Mutex<VecDeque<TransportEvent>>,
     stats_cache: Arc<Mutex<TransportStats>>,
+    handshake_cache: Arc<Mutex<Option<RtcHandshakeDiagnostics>>>,
     pending_acks: Arc<PendingAcks>,
     next_req_id: AtomicU64,
     native_config: NativeRtcConfig,
@@ -1394,6 +1732,9 @@ impl NativeWorkerTransport {
         let (tx, rx) = mpsc::unbounded_channel::<WorkerMessage>();
         let stats_cache = Arc::new(Mutex::new(TransportStats::default()));
         let stats_for_reader = Arc::clone(&stats_cache);
+        let handshake_cache: Arc<Mutex<Option<RtcHandshakeDiagnostics>>> =
+            Arc::new(Mutex::new(None));
+        let handshake_for_reader = Arc::clone(&handshake_cache);
         let pending_acks: Arc<PendingAcks> =
             Arc::new(Mutex::new(HashMap::<u64, ControlAckSender>::new()));
         let pending_for_reader = Arc::clone(&pending_acks);
@@ -1425,6 +1766,17 @@ impl NativeWorkerTransport {
                             }
                             WorkerEvent::EnvProbe { names } => {
                                 if tx.send(WorkerMessage::EnvProbe(names)).is_err() {
+                                    break;
+                                }
+                            }
+                            WorkerEvent::HandshakeState(diag) => {
+                                *lock_or_poison(&handshake_for_reader) = Some(diag.clone());
+                                if tx
+                                    .send(WorkerMessage::Event(
+                                        TransportEvent::HandshakeDiagnostics(diag),
+                                    ))
+                                    .is_err()
+                                {
                                     break;
                                 }
                             }
@@ -1471,6 +1823,7 @@ impl NativeWorkerTransport {
             events: AsyncMutex::new(rx),
             pending: Mutex::new(VecDeque::new()),
             stats_cache,
+            handshake_cache,
             pending_acks,
             next_req_id: AtomicU64::new(1),
             native_config: NativeRtcConfig::from_transport_config(config),
@@ -1723,6 +2076,30 @@ impl SkydiveRtcTransport for NativeWorkerTransport {
         })
     }
 
+    fn handshake_diagnostics(&self) -> Option<RtcHandshakeDiagnostics> {
+        lock_or_poison(&self.handshake_cache).clone()
+    }
+
+    fn refresh_handshake_diagnostics(
+        &self,
+    ) -> TransportFuture<'_, Option<RtcHandshakeDiagnostics>> {
+        Box::pin(async move {
+            if self.closed.load(Ordering::SeqCst) {
+                return Ok(self.handshake_diagnostics());
+            }
+            // Ordered round-trip via existing `req_id` ControlAck: the worker
+            // emits `WorkerEvent::HandshakeState` strictly before `ControlAck`
+            // on the same stdout pipe, so `handshake_cache` holds the fresh
+            // snapshot by the time this ack resolves.
+            let _ = tokio::time::timeout(
+                HANDSHAKE_DIAGNOSTICS_REFRESH_TIMEOUT,
+                self.control_with_ack("diagnostics_request", json!({})),
+            )
+            .await;
+            Ok(self.handshake_diagnostics())
+        })
+    }
+
     fn flush_before_close(&self, max_wait: Duration) -> TransportFuture<'_, ()> {
         Box::pin(async move {
             let max_wait = max_wait.min(Duration::from_millis(250));
@@ -1941,6 +2318,17 @@ async fn run_worker_async() -> Result<(), String> {
                     Some("stats_request") => {
                         let stats = session.stats();
                         let _ = tx.send(WorkerEvent::Stats(stats));
+                    }
+                    Some("diagnostics_request") => {
+                        let diag = session.refresh_handshake_diagnostics().await;
+                        let _ = tx.send(WorkerEvent::HandshakeState(diag));
+                        if let Some(req_id) = message.get("req_id").and_then(Value::as_u64) {
+                            let _ = tx.send(WorkerEvent::ControlAck {
+                                req_id,
+                                ok: true,
+                                error: None,
+                            });
+                        }
                     }
                     Some("env_probe") => {
                         let mut names: Vec<String> = std::env::vars_os()

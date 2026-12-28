@@ -6,7 +6,7 @@ use deskdive::{
     },
     models::{ModelError, ProfileConfig, RoutingConfig},
 };
-use std::{fs, process::Command, time::Duration};
+use std::{fs, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -47,7 +47,7 @@ height = 8
 
 #[test]
 fn shared_provider_overrides_only_the_model() {
-    let config = AppConfig::from_file("deskdive.example.toml").unwrap();
+    let config = AppConfig::from_file("config.example.toml").unwrap();
     let mut app = config.clone();
     app.providers.get_mut("shared").unwrap().api_key_env =
         Some(KeyRef::new("DESKDIVE_V04_UNSET_TEST_KEY").unwrap());
@@ -160,7 +160,7 @@ fn migration_preserves_comments_and_checks_preview_at_apply() {
     assert!(
         preview
             .diff
-            .starts_with("--- a/deskdive.toml\n+++ b/deskdive.toml\n@@")
+            .starts_with("--- a/config.toml\n+++ b/config.toml\n@@")
     );
     assert!(preview.diff.contains("-[profiles.fast]"));
     assert!(preview.diff.contains("+[providers.fast]"));
@@ -325,75 +325,6 @@ fn credentials_precedence_redaction_and_atomic_concurrent_updates() {
         );
         fs::set_permissions(&store.path, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(store.resolve(&p).is_err());
-    }
-}
-
-#[test]
-fn doctor_does_not_require_vlx_workers_for_local_systemone() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("config.toml");
-    for kind in ["systemone", "vlx", "os_then_vlx"] {
-        fs::write(&path, format!(
-            "version=1\n[routing]\nverify='check'\n[providers.check]\nkind='{kind}'\nendpoint='http://127.0.0.1:1/v1/systemone'"
-        )).unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_deskdive"))
-            .args(["doctor", "--json", "--config"])
-            .arg(&path)
-            .env("HOME", dir.path())
-            .env("DESKDIVE_DOCTOR_ALL_ROUTES", "0")
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        let report = String::from_utf8(output.stdout).unwrap();
-        assert!(report.contains("127.0.0.1:1"));
-        for check in ["engine/vlx", "nvidia-smi"] {
-            assert_eq!(report.contains(check), kind != "systemone", "{report}");
-        }
-    }
-}
-
-#[test]
-fn doctor_filters_unused_workers_and_providers_unless_requested() {
-    let temp = tempfile::tempdir().unwrap();
-    let file = temp.path().join("config.toml");
-    fs::write(
-        &file,
-        r#"[routing]
-speech="disabled"
-brain="disabled"
-motor="direct"
-verify="os"
-[profiles.unused]
-adapter="openai-compat"
-endpoint="http://127.0.0.1:1/private"
-api_key_env="UNUSED_TEST_KEY"
-"#,
-    )
-    .unwrap();
-    for all in [false, true] {
-        let output = Command::new(env!("CARGO_BIN_EXE_deskdive"))
-            .args(["doctor", "--json", "--config"])
-            .arg(&file)
-            .env("HOME", temp.path())
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
-            .env("DESKDIVE_DOCTOR_ALL_ROUTES", if all { "1" } else { "0" })
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        let report = String::from_utf8(output.stdout).unwrap();
-        for name in [
-            "nvidia-smi",
-            "engine/dexter",
-            "engine/vlx",
-            "UNUSED_TEST_KEY",
-            "127.0.0.1:1",
-        ] {
-            assert_eq!(report.contains(name), all, "{report}");
-        }
-        assert!(!report.contains("private"));
     }
 }
 

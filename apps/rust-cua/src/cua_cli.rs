@@ -1374,6 +1374,248 @@ struct DiscoveredRemoteTarget {
     record: UuBusTargetRecord,
 }
 
+/// Bounded timeout for live Android ADB enumeration so hosts without ADB or with
+/// a slow ADB server never stall `targets list` or `operator discover`.
+pub(crate) const ANDROID_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(1_500);
+
+/// Enumerate online canonical Android phones (`phone:<serial>`) via `cua-devices-android`,
+/// returning real discovery errors (missing `adb`, ADB execution failure, timeout) instead of
+/// silently collapsing failures into an empty list.
+pub(crate) async fn discover_online_android_phones_checked(
+    timeout: Duration,
+    cancel: CancellationToken,
+) -> Result<Vec<cua_devices_android::adb::CanonicalAndroidDevice>, String> {
+    let Some((adb, _)) = cua_devices_android::adb::AndroidAdbClient::discover(
+        &cua_devices_android::adb::AdbDiscoveryOptions::default(),
+    ) else {
+        return Err("adb executable not found in PATH or Android SDK".to_owned());
+    };
+    let child_cancel = cancel.child_token();
+    match tokio::time::timeout(timeout, adb.discover_canonical_devices(child_cancel.clone())).await
+    {
+        Ok(Ok(devices)) => Ok(devices.into_iter().filter(|d| d.is_online()).collect()),
+        Ok(Err(err)) => {
+            child_cancel.cancel();
+            Err(format!("ADB device enumeration failed: {err}"))
+        }
+        Err(_) => {
+            child_cancel.cancel();
+            Err(format!(
+                "ADB device enumeration timed out after {}ms",
+                timeout.as_millis()
+            ))
+        }
+    }
+}
+
+fn ipc_endpoints_match(a: &Path, b: &str) -> bool {
+    let a_str = a.to_string_lossy();
+    #[cfg(windows)]
+    {
+        a_str.eq_ignore_ascii_case(b.trim())
+    }
+    #[cfg(not(windows))]
+    {
+        a_str.as_ref() == b.trim()
+    }
+}
+
+fn load_matching_device_runtime_discovery(
+    status_config_path: Option<&str>,
+    expected_endpoint: Option<&Path>,
+    expected_runtime_instance: Option<&str>,
+) -> Option<crate::device_runtime_file::DeviceIpcRuntimeDiscovery> {
+    let mut candidate_paths: Vec<PathBuf> = Vec::new();
+    if let Some(cfg) = status_config_path.map(str::trim).filter(|s| !s.is_empty()) {
+        candidate_paths.push(
+            crate::device_runtime_file::resolve_device_runtime_file_path(Path::new(cfg)),
+        );
+    }
+    if let Ok(cfg_dir) = resolve_config_dir() {
+        let p = crate::device_runtime_file::resolve_device_runtime_file_path(
+            &cfg_dir.join(deskdive::config::PRIMARY_CONFIG_FILE_NAME),
+        );
+        if !candidate_paths.contains(&p) {
+            candidate_paths.push(p);
+        }
+    }
+    for path in candidate_paths {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(doc) =
+            serde_json::from_str::<crate::device_runtime_file::DeviceIpcRuntimeDiscovery>(&raw)
+        else {
+            continue;
+        };
+        if doc.endpoint.trim().is_empty() {
+            continue;
+        }
+        if let Some(ep) = expected_endpoint
+            && !ipc_endpoints_match(ep, &doc.endpoint)
+        {
+            continue;
+        }
+        if let Some(inst) = expected_runtime_instance
+            && !inst.trim().is_empty()
+            && doc.runtime_instance != inst
+        {
+            continue;
+        }
+        return Some(doc);
+    }
+    None
+}
+
+async fn connect_device_ipc(
+    ipc_endpoint: &Path,
+    with_host_token: bool,
+) -> Option<cua_devices::DeviceIpcClient> {
+    use deskdive::daemon::DaemonIpc as _;
+    let main_client = deskdive::daemon::LocalIpcClient::new(ipc_endpoint.to_path_buf())
+        .with_timeout(Duration::from_secs(2));
+    let (device_ep_from_status, status_config_path, status_runtime_instance) =
+        match main_client.request(deskdive::daemon::IpcRequest::Status).await {
+            Ok(deskdive::daemon::IpcResponse::Status(status)) => (
+                status
+                    .device_ipc_endpoint
+                    .map(PathBuf::from)
+                    .filter(|p| !p.as_os_str().is_empty()),
+                status.config_path,
+                status.runtime_instance_id,
+            ),
+            _ => (None, None, None),
+        };
+    let discovery = load_matching_device_runtime_discovery(
+        status_config_path.as_deref(),
+        device_ep_from_status.as_deref(),
+        status_runtime_instance.as_deref(),
+    );
+    let device_ep = device_ep_from_status
+        .or_else(|| discovery.as_ref().map(|d| PathBuf::from(&d.endpoint)))?;
+    let mut client =
+        cua_devices::DeviceIpcClient::new(device_ep).with_timeout(Duration::from_secs(5));
+    if with_host_token
+        && let Some(token) = discovery
+            .as_ref()
+            .map(|d| d.host_token.trim())
+            .filter(|t| !t.is_empty())
+    {
+        client = client.with_host_token(token.to_owned());
+    }
+    client.handshake("kikidive-cli", Vec::new()).await.ok()?;
+    Some(client)
+}
+
+async fn connect_active_device_ipc(ipc_endpoint: &Path) -> Option<cua_devices::DeviceIpcClient> {
+    connect_device_ipc(ipc_endpoint, false).await
+}
+
+async fn connect_trusted_device_ipc(ipc_endpoint: &Path) -> Option<cua_devices::DeviceIpcClient> {
+    connect_device_ipc(ipc_endpoint, true).await
+}
+
+fn find_device_runtime_phone<'a>(
+    records: &'a [cua_devices::TargetRecord],
+    target_id: &str,
+) -> Option<&'a cua_devices::TargetRecord> {
+    let trimmed = target_id.trim();
+    let canonical = cua_devices::canonicalize_target_key(trimmed);
+    let stripped_serial = trimmed
+        .strip_prefix("phone:")
+        .or_else(|| trimmed.strip_prefix("PHONE:"))
+        .or_else(|| trimmed.strip_prefix("android:"))
+        .or_else(|| trimmed.strip_prefix("ANDROID:"))
+        .unwrap_or(trimmed);
+    records.iter().find(|rec| {
+        rec.kind == cua_devices::DeviceKind::AndroidPhone
+            && (rec.key.eq_ignore_ascii_case(trimmed)
+                || rec.key.eq_ignore_ascii_case(&canonical)
+                || rec.key.eq_ignore_ascii_case(&format!("phone:{stripped_serial}"))
+                || rec.aliases.iter().any(|a| {
+                    a.eq_ignore_ascii_case(trimmed)
+                        || a.eq_ignore_ascii_case(&canonical)
+                        || a.eq_ignore_ascii_case(stripped_serial)
+                }))
+    })
+}
+
+fn device_record_is_online(rec: &cua_devices::TargetRecord) -> bool {
+    rec.presence == cua_devices::TargetPresence::Online
+        || rec.connection.phase == cua_devices::ConnectionPhase::Ready
+}
+
+fn control_holder_str(holder: cua_devices::ControlHolder) -> &'static str {
+    match holder {
+        cua_devices::ControlHolder::Human => "human",
+        cua_devices::ControlHolder::Agent => "agent",
+        cua_devices::ControlHolder::Free => "free",
+    }
+}
+
+fn device_record_capabilities(rec: &cua_devices::TargetRecord) -> Vec<String> {
+    if !rec.caps.usable.is_empty() {
+        rec.caps.usable.clone()
+    } else {
+        rec.caps.supported.clone()
+    }
+}
+
+fn map_device_ipc_error(target_id: &str, err: cua_devices::DeviceError) -> Error {
+    match err {
+        cua_devices::DeviceError::TargetNotFound { .. } => Box::new(CodedError::with_detail(
+            ExitStatusCode::Unavailable,
+            "target_not_found",
+            format!("Phone target '{target_id}' not found in DeviceRuntime"),
+            true,
+        )),
+        cua_devices::DeviceError::TargetUnavailable { reason, .. } => {
+            Box::new(CodedError::with_detail(
+                ExitStatusCode::Unavailable,
+                "target_offline",
+                format!("Phone target '{target_id}' is unavailable: {reason}"),
+                true,
+            ))
+        }
+        cua_devices::DeviceError::HumanTakeoverActive { reason, .. } => {
+            takeover_error(format!("Human Takeover is active on '{target_id}': {reason}"))
+        }
+        cua_devices::DeviceError::EmergencyStopLatched { .. } => Box::new(CodedError::with_detail(
+            ExitStatusCode::Blocked,
+            "emergency_stop_latched",
+            format!("Emergency Stop is latched for '{target_id}'"),
+            true,
+        )),
+        other => Box::new(CodedError::with_detail(
+            ExitStatusCode::Runtime,
+            "device_runtime_error",
+            format!("DeviceRuntime error on '{target_id}': {other}"),
+            true,
+        )),
+    }
+}
+
+pub(crate) fn format_android_phone_label(
+    dev: &cua_devices_android::adb::CanonicalAndroidDevice,
+) -> String {
+    let model = dev
+        .model
+        .as_deref()
+        .or(dev.product.as_deref())
+        .or(dev.device.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match model {
+        Some(name) => format!("{name} ({})", dev.canonical_serial),
+        None => format!("Android Phone ({})", dev.canonical_serial),
+    }
+}
+
+fn is_phone_target_id(id: &str) -> bool {
+    let lower = id.trim().to_ascii_lowercase();
+    lower.starts_with("phone:") || lower.starts_with("android:")
+}
+
 async fn discover_remote_targets(
     cancel: CancellationToken,
 ) -> (Vec<CuaProviderLeaseSummary>, Vec<DiscoveredRemoteTarget>) {
@@ -1628,7 +1870,74 @@ pub async fn run_targets(
             let monitors = sorted_monitors(topology.monitors);
             let local_takeover =
                 state.takeover_active || daemon_state.is_some_and(is_session_blocked);
-            let (providers, remote_targets) = discover_remote_targets(cancel).await;
+            let ((providers, remote_targets), device_client_opt) = tokio::join!(
+                discover_remote_targets(cancel.clone()),
+                connect_active_device_ipc(ipc_endpoint),
+            );
+            let mut discovery_warnings: Vec<Value> = Vec::new();
+            let runtime_snapshot = if let Some(ref client) = device_client_opt {
+                match client.snapshot(cua_devices::CatalogScope::default()).await {
+                    Ok(snap) => {
+                        for (adapter_id, message) in &snap.adapter_errors {
+                            let (stage, code) = if adapter_id == "android-phone" {
+                                ("android_adb_discover", "adb_discovery_failed")
+                            } else {
+                                ("device_runtime_adapter_discover", "adapter_discovery_failed")
+                            };
+                            discovery_warnings.push(json!({
+                                "stage": stage,
+                                "adapter": adapter_id,
+                                "code": code,
+                                "message": message,
+                            }));
+                        }
+                        Some(snap)
+                    }
+                    Err(err) => {
+                        discovery_warnings.push(json!({
+                            "stage": "device_runtime_snapshot",
+                            "code": "device_runtime_snapshot_failed",
+                            "message": err.to_string(),
+                        }));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let runtime_phones: Vec<cua_devices::TargetRecord> = runtime_snapshot
+                .as_ref()
+                .map(|snap| {
+                    snap.records
+                        .iter()
+                        .filter(|rec| {
+                            rec.kind == cua_devices::DeviceKind::AndroidPhone
+                                && device_record_is_online(rec)
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            let android_phones = if runtime_snapshot.is_some() {
+                Vec::new()
+            } else {
+                match discover_online_android_phones_checked(
+                    ANDROID_DISCOVERY_TIMEOUT,
+                    cancel.clone(),
+                )
+                .await
+                {
+                    Ok(phones) => phones,
+                    Err(reason) => {
+                        discovery_warnings.push(json!({
+                            "stage": "android_adb_discover",
+                            "code": "adb_discovery_failed",
+                            "message": reason,
+                        }));
+                        Vec::new()
+                    }
+                }
+            };
 
             let mut listed: Vec<Value> = Vec::new();
             if let Some((_, primary)) = resolve_local_monitor(DEFAULT_TARGET_ID, &monitors) {
@@ -1681,6 +1990,39 @@ pub async fn run_targets(
                     "selected": true,
                 }));
             }
+            for rec in &runtime_phones {
+                let serial = rec
+                    .key
+                    .strip_prefix("phone:")
+                    .unwrap_or(&rec.key)
+                    .to_owned();
+                let takeover_active = rec.control.holder == cua_devices::ControlHolder::Human;
+                listed.push(json!({
+                    "id": rec.key,
+                    "kind": "android_phone",
+                    "label": if rec.label.trim().is_empty() { rec.key.clone() } else { rec.label.clone() },
+                    "provider": "device-runtime",
+                    "serial": serial,
+                    "online": true,
+                    "takeover_active": takeover_active,
+                    "controlled_by": control_holder_str(rec.control.holder),
+                    "capabilities": device_record_capabilities(rec),
+                    "selected": state.selected_target.eq_ignore_ascii_case(&rec.key),
+                }));
+            }
+            for phone in &android_phones {
+                listed.push(json!({
+                    "id": phone.target_key,
+                    "kind": "android_phone",
+                    "label": format_android_phone_label(phone),
+                    "provider": "android-adb",
+                    "serial": phone.canonical_serial,
+                    "model": phone.model,
+                    "hardware_verified": phone.hardware_verified,
+                    "online": true,
+                    "selected": state.selected_target.eq_ignore_ascii_case(&phone.target_key),
+                }));
+            }
             for remote in &remote_targets {
                 let r = &remote.record;
                 let info = r.to_target_device_info();
@@ -1698,7 +2040,7 @@ pub async fn run_targets(
                 }));
             }
 
-            let payload = json!({
+            let mut payload = json!({
                 "ok": true,
                 "selected_target": state.selected_target,
                 "takeover_active": local_takeover,
@@ -1708,6 +2050,9 @@ pub async fn run_targets(
                 "targets": listed,
                 "providers": providers,
             });
+            if !discovery_warnings.is_empty() {
+                payload["discovery_warnings"] = Value::Array(discovery_warnings);
+            }
             if json_output {
                 print_json(&payload)?;
             } else {
@@ -1768,6 +2113,82 @@ pub async fn run_targets(
                     )) as Error
                 })?;
                 format!("local:monitor-{idx}")
+            } else if is_phone_target_id(trimmed) {
+                if let Some(client) = connect_active_device_ipc(ipc_endpoint).await {
+                    let snap = client
+                        .snapshot(cua_devices::CatalogScope::default())
+                        .await
+                        .map_err(|err| map_device_ipc_error(trimmed, err))?;
+                    if let Some(rec) = find_device_runtime_phone(&snap.records, trimmed) {
+                        if !device_record_is_online(rec) {
+                            return Err(Box::new(CodedError::with_detail(
+                                ExitStatusCode::Unavailable,
+                                "target_offline",
+                                format!("Android phone target '{}' is offline in DeviceRuntime", rec.key),
+                                true,
+                            )) as Error);
+                        }
+                        rec.key.clone()
+                    } else {
+                        let phones = discover_online_android_phones_checked(
+                            ANDROID_DISCOVERY_TIMEOUT,
+                            cancel,
+                        )
+                        .await
+                        .map_err(|reason| {
+                            Box::new(CodedError::with_detail(
+                                ExitStatusCode::Unavailable,
+                                "target_not_found",
+                                format!("Android phone target '{trimmed}' unavailable: {reason}"),
+                                true,
+                            )) as Error
+                        })?;
+                        let resolved = cua_devices_android::adb::resolve_phone_target(
+                            trimmed,
+                            &phones,
+                            None,
+                            None,
+                        )
+                        .map_err(|err| {
+                            Box::new(CodedError::with_detail(
+                                ExitStatusCode::Unavailable,
+                                "target_not_found",
+                                format!("Android phone target '{trimmed}' unavailable: {err}"),
+                                true,
+                            )) as Error
+                        })?;
+                        resolved.target_key.clone()
+                    }
+                } else {
+                    let phones = discover_online_android_phones_checked(
+                        ANDROID_DISCOVERY_TIMEOUT,
+                        cancel,
+                    )
+                    .await
+                    .map_err(|reason| {
+                        Box::new(CodedError::with_detail(
+                            ExitStatusCode::Unavailable,
+                            "target_not_found",
+                            format!("Android phone target '{trimmed}' unavailable: {reason}"),
+                            true,
+                        )) as Error
+                    })?;
+                    let resolved = cua_devices_android::adb::resolve_phone_target(
+                        trimmed,
+                        &phones,
+                        None,
+                        None,
+                    )
+                    .map_err(|err| {
+                        Box::new(CodedError::with_detail(
+                            ExitStatusCode::Unavailable,
+                            "target_not_found",
+                            format!("Android phone target '{trimmed}' unavailable: {err}"),
+                            true,
+                        )) as Error
+                    })?;
+                    resolved.target_key.clone()
+                }
             } else {
                 let remote = find_remote_target(trimmed, cancel).await?;
                 remote.record.id
@@ -1804,6 +2225,182 @@ pub async fn run_targets(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&state.selected_target)
                 .to_owned();
+
+            if is_phone_target_id(&resolved_target) {
+                let device_client = match mode {
+                    TakeoverMode::Status => connect_active_device_ipc(ipc_endpoint).await,
+                    TakeoverMode::On | TakeoverMode::Off => {
+                        connect_trusted_device_ipc(ipc_endpoint).await
+                    }
+                };
+                if let Some(client) = device_client {
+                    let snap = client
+                        .snapshot(cua_devices::CatalogScope::default())
+                        .await
+                        .map_err(|err| map_device_ipc_error(&resolved_target, err))?;
+                    let Some(rec) = find_device_runtime_phone(&snap.records, &resolved_target)
+                    else {
+                        return Err(Box::new(CodedError::with_detail(
+                            ExitStatusCode::Unavailable,
+                            "target_offline",
+                            format!(
+                                "Android phone target '{resolved_target}' is not online in DeviceRuntime (selected target remains frozen)"
+                            ),
+                            true,
+                        )));
+                    };
+                    if !device_record_is_online(rec) {
+                        return Err(Box::new(CodedError::with_detail(
+                            ExitStatusCode::Unavailable,
+                            "target_offline",
+                            format!(
+                                "Android phone target '{}' is offline (selected target remains frozen)",
+                                rec.key
+                            ),
+                            true,
+                        )));
+                    }
+                    let canonical_key = rec.key.clone();
+                    let payload = match mode {
+                        TakeoverMode::Status => json!({
+                            "ok": true,
+                            "target": canonical_key,
+                            "takeover_active": rec.control.holder == cua_devices::ControlHolder::Human,
+                            "controlled_by": control_holder_str(rec.control.holder),
+                            "control_kind": rec.control.kind,
+                            "control_epoch": rec.control.epoch,
+                            "online": true,
+                            "source": "device_runtime",
+                        }),
+                        TakeoverMode::On => {
+                            let receipt = client
+                                .takeover(
+                                    &canonical_key,
+                                    cua_devices::ActorOrigin::Human,
+                                    cua_devices::ControlKind::ManualLock,
+                                    "kikidive-cli",
+                                    reason,
+                                )
+                                .await
+                                .map_err(|err| map_device_ipc_error(&canonical_key, err))?;
+                            let holder = receipt
+                                .control
+                                .as_ref()
+                                .map(|c| c.holder)
+                                .unwrap_or(cua_devices::ControlHolder::Human);
+                            json!({
+                                "ok": true,
+                                "target": canonical_key,
+                                "takeover_active": holder == cua_devices::ControlHolder::Human,
+                                "controlled_by": control_holder_str(holder),
+                                "control_epoch": receipt.control.as_ref().map(|c| c.epoch).unwrap_or(0),
+                                "online": true,
+                                "source": "device_runtime",
+                            })
+                        }
+                        TakeoverMode::Off => {
+                            let receipt = client
+                                .release_takeover(
+                                    &canonical_key,
+                                    cua_devices::ActorOrigin::Human,
+                                    Some("kikidive-cli".to_owned()),
+                                    reason,
+                                )
+                                .await
+                                .map_err(|err| map_device_ipc_error(&canonical_key, err))?;
+                            let holder = receipt
+                                .control
+                                .as_ref()
+                                .map(|c| c.holder)
+                                .unwrap_or(cua_devices::ControlHolder::Free);
+                            json!({
+                                "ok": true,
+                                "target": canonical_key,
+                                "takeover_active": holder == cua_devices::ControlHolder::Human,
+                                "controlled_by": control_holder_str(holder),
+                                "control_epoch": receipt.control.as_ref().map(|c| c.epoch).unwrap_or(0),
+                                "online": true,
+                                "source": "device_runtime",
+                            })
+                        }
+                    };
+                    if json_output {
+                        print_json(&payload)?;
+                    } else {
+                        println!(
+                            "target={}  takeover={}",
+                            payload["target"].as_str().unwrap_or(&canonical_key),
+                            if payload["takeover_active"].as_bool() == Some(true) {
+                                "on"
+                            } else {
+                                "off"
+                            }
+                        );
+                    }
+                    return Ok(());
+                }
+
+                // Daemon offline: direct read-only status check via ADB; mutating takeover requires
+                // the resident DeviceRuntime to own the control lease.
+                let phones =
+                    discover_online_android_phones_checked(ANDROID_DISCOVERY_TIMEOUT, cancel)
+                        .await
+                        .map_err(|err_msg| {
+                            Box::new(CodedError::with_detail(
+                                ExitStatusCode::Unavailable,
+                                "target_offline",
+                                format!(
+                                    "Android phone target '{resolved_target}' unavailable: {err_msg}"
+                                ),
+                                true,
+                            )) as Error
+                        })?;
+                let resolved = cua_devices_android::adb::resolve_phone_target(
+                    &resolved_target,
+                    &phones,
+                    None,
+                    None,
+                )
+                .map_err(|err| {
+                    Box::new(CodedError::with_detail(
+                        ExitStatusCode::Unavailable,
+                        "target_offline",
+                        format!(
+                            "Android phone target '{resolved_target}' is offline (selected target remains frozen): {err}"
+                        ),
+                        true,
+                    )) as Error
+                })?;
+                match mode {
+                    TakeoverMode::Status => {
+                        let payload = json!({
+                            "ok": true,
+                            "target": resolved.target_key,
+                            "takeover_active": false,
+                            "controlled_by": Value::Null,
+                            "online": true,
+                            "source": "adb_direct",
+                        });
+                        if json_output {
+                            print_json(&payload)?;
+                        } else {
+                            println!("target={}  takeover=off", resolved.target_key);
+                        }
+                        return Ok(());
+                    }
+                    TakeoverMode::On | TakeoverMode::Off => {
+                        return Err(Box::new(CodedError::with_detail(
+                            ExitStatusCode::Unavailable,
+                            "service_unavailable",
+                            format!(
+                                "Resident DeviceRuntime is not running; start it with `kikidive daemon start --json` to toggle Human Takeover on '{}'",
+                                resolved.target_key
+                            ),
+                            true,
+                        )));
+                    }
+                }
+            }
 
             if !is_local_target_id(&resolved_target) {
                 let remote = find_remote_target(&resolved_target, cancel.clone()).await?;
@@ -2005,6 +2602,18 @@ async fn execute_observe(
         .unwrap_or(&state.selected_target)
         .to_owned();
     let out_path = resolve_capture_output_path(&config_dir, args.out.as_deref(), file_prefix)?;
+
+    if is_phone_target_id(&target_id) {
+        return observe_phone_target(
+            &target_id,
+            &args,
+            &out_path,
+            &state_path,
+            &mut state,
+            ipc_endpoint,
+        )
+        .await;
+    }
 
     if !is_local_target_id(&target_id) {
         return observe_remote_target(&target_id, &args, &out_path).await;
@@ -2350,6 +2959,328 @@ async fn observe_local_window(
     }
 }
 
+struct FinalizedPhoneImage {
+    png_bytes: Vec<u8>,
+    image_width: u32,
+    image_height: u32,
+    screen_width: u32,
+    screen_height: u32,
+    crop_bounds: Option<Rect>,
+}
+
+fn finalize_phone_png(raw_png: &[u8], args: &ObserveArgs) -> Result<FinalizedPhoneImage, Error> {
+    if args.overlay == OverlayKind::Som {
+        return Err(Box::new(CodedError::with_detail(
+            ExitStatusCode::Usage,
+            "unsupported_overlay",
+            "Android phone observe supports --overlay none or grid; som overlay requires accessibility node geometry",
+            true,
+        )));
+    }
+    let decoded = image::load_from_memory(raw_png)
+        .map_err(|err| {
+            Box::new(CodedError::with_detail(
+                ExitStatusCode::Runtime,
+                "decode_failed",
+                format!("failed to decode phone screenshot PNG: {err}"),
+                true,
+            )) as Error
+        })?
+        .to_rgba8();
+    let (full_w, full_h) = decoded.dimensions();
+    let full_bounds = Rect {
+        x: 0,
+        y: 0,
+        width: full_w.max(1),
+        height: full_h.max(1),
+    };
+    let crop_bounds = match args.zoom {
+        Some(zoom) => Some(zoom_rect_to_physical_roi(full_bounds, zoom)?),
+        None => None,
+    };
+    let mut modified = false;
+    let cropped = if let Some(roi) = crop_bounds {
+        modified = true;
+        image::imageops::crop_imm(
+            &decoded,
+            roi.x.max(0) as u32,
+            roi.y.max(0) as u32,
+            roi.width,
+            roi.height,
+        )
+        .to_image()
+    } else {
+        decoded
+    };
+    let max_size = (args.max_width > 0).then_some((args.max_width, u32::MAX));
+    let mut img = match fit_rgba_inside(&cropped, max_size, ResizeFilter::FastBilinear) {
+        Ok(Some(resized)) => {
+            modified = true;
+            resized
+        }
+        Ok(None) => cropped,
+        Err(err) => return Err(err.into()),
+    };
+    if args.overlay == OverlayKind::Grid {
+        draw_grid_overlay(&mut img);
+        modified = true;
+    }
+    let (image_width, image_height) = img.dimensions();
+    let png_bytes = if modified {
+        encode_png_rgba(&img, PngCompression::Fast, PngFilter::Sub).map_err(|err| {
+            Box::new(CodedError::with_detail(
+                ExitStatusCode::Runtime,
+                "encode_failed",
+                err,
+                true,
+            )) as Error
+        })?
+    } else {
+        raw_png.to_vec()
+    };
+    Ok(FinalizedPhoneImage {
+        png_bytes,
+        image_width,
+        image_height,
+        screen_width: full_w,
+        screen_height: full_h,
+        crop_bounds,
+    })
+}
+
+async fn observe_phone_target(
+    target_id: &str,
+    args: &ObserveArgs,
+    out_path: &Path,
+    state_path: &Path,
+    state: &mut CliTargetState,
+    ipc_endpoint: &Path,
+) -> Result<Value, Error> {
+    if args.overlay == OverlayKind::Som {
+        return Err(Box::new(CodedError::with_detail(
+            ExitStatusCode::Usage,
+            "unsupported_overlay",
+            "Android phone observe supports --overlay none or grid; som overlay requires accessibility node geometry",
+            true,
+        )));
+    }
+    let cancel = CancellationToken::new();
+    if let Some(client) = connect_active_device_ipc(ipc_endpoint).await {
+        let snap = client
+            .snapshot(cua_devices::CatalogScope::default())
+            .await
+            .map_err(|err| map_device_ipc_error(target_id, err))?;
+        let Some(rec) = find_device_runtime_phone(&snap.records, target_id) else {
+            return Err(Box::new(CodedError::with_detail(
+                ExitStatusCode::Unavailable,
+                "target_offline",
+                format!(
+                    "Android phone target '{target_id}' is not online in DeviceRuntime (selected target remains frozen)"
+                ),
+                true,
+            )));
+        };
+        if !device_record_is_online(rec) {
+            return Err(Box::new(CodedError::with_detail(
+                ExitStatusCode::Unavailable,
+                "target_offline",
+                format!(
+                    "Android phone target '{}' is offline (selected target remains frozen)",
+                    rec.key
+                ),
+                true,
+            )));
+        }
+        let canonical = rec.key.clone();
+        // When cropping (`--zoom`) or drawing overlays, request the unscaled frame so
+        // zoom coordinates map to full native pixels before applying `--max-width`.
+        let ipc_max_size = if args.zoom.is_some() || args.overlay != OverlayKind::None {
+            None
+        } else {
+            (args.max_width > 0).then_some((args.max_width, u32::MAX))
+        };
+        let obs_opts = cua_devices::ObserveOptions {
+            passive: true,
+            encoding: cua_devices::FrameEncoding::Png,
+            max_size: ipc_max_size,
+            include_accessibility: args.a11y,
+            ..cua_devices::ObserveOptions::default()
+        };
+        let frame = client
+            .observe(&canonical, obs_opts)
+            .await
+            .map_err(|err| map_device_ipc_error(&canonical, err))?;
+        let (src_w, src_h) = frame.frame_ref.transform.source_px;
+        let needs_postprocess = args.zoom.is_some()
+            || args.overlay != OverlayKind::None
+            || (args.max_width > 0 && frame.width > args.max_width);
+        let finalized = if needs_postprocess {
+            let mut processed = finalize_phone_png(&frame.bytes, args)?;
+            if src_w > 0 && src_h > 0 {
+                processed.screen_width = src_w;
+                processed.screen_height = src_h;
+            }
+            processed
+        } else {
+            FinalizedPhoneImage {
+                png_bytes: frame.bytes.to_vec(),
+                image_width: frame.width,
+                image_height: frame.height,
+                screen_width: if src_w > 0 { src_w } else { frame.width },
+                screen_height: if src_h > 0 { src_h } else { frame.height },
+                crop_bounds: None,
+            }
+        };
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(out_path, &finalized.png_bytes)?;
+        if args.zoom.is_some() || state.last_zoom.is_some() {
+            let screen_bounds = Rect {
+                x: 0,
+                y: 0,
+                width: finalized.screen_width.max(1),
+                height: finalized.screen_height.max(1),
+            };
+            state.last_zoom = args.zoom.map(|zoom| LastZoomContext {
+                target_id: canonical.clone(),
+                source_bounds: screen_bounds,
+                roi: finalized.crop_bounds.unwrap_or(screen_bounds),
+                image_width: finalized.image_width,
+                image_height: finalized.image_height,
+                zoom,
+            });
+            save_cli_state(state_path, state)?;
+        }
+        let mut payload = json!({
+            "ok": true,
+            "target": canonical,
+            "screenshot_path": out_path,
+            "image_width": finalized.image_width,
+            "image_height": finalized.image_height,
+            "screen_width": finalized.screen_width,
+            "screen_height": finalized.screen_height,
+            "coord_space": "normalized_1000",
+            "overlay": args.overlay,
+            "frame_seq": frame.frame_ref.source_seq,
+            "takeover_active": rec.control.holder == cua_devices::ControlHolder::Human,
+            "controlled_by": control_holder_str(rec.control.holder),
+            "source": "device_runtime",
+        });
+        if let Some(zoom) = args.zoom {
+            payload["zoom"] = serde_json::to_value(zoom)?;
+            if let Some(roi) = finalized.crop_bounds {
+                payload["crop_bounds"] = serde_json::to_value(roi)?;
+            }
+        }
+        return Ok(payload);
+    }
+
+    // Fallback when resident daemon is offline: direct read-only ADB screencap on the exact
+    // canonical phone serial (never snaps back to local desktop or legacy Node provider).
+    let phones = discover_online_android_phones_checked(ANDROID_DISCOVERY_TIMEOUT, cancel.clone())
+        .await
+        .map_err(|reason| {
+            Box::new(CodedError::with_detail(
+                ExitStatusCode::Unavailable,
+                "target_offline",
+                format!("Android phone target '{target_id}' unavailable: {reason}"),
+                true,
+            )) as Error
+        })?;
+    let resolved =
+        cua_devices_android::adb::resolve_phone_target(target_id, &phones, None, None).map_err(
+            |err| {
+                Box::new(CodedError::with_detail(
+                    ExitStatusCode::Unavailable,
+                    "target_offline",
+                    format!(
+                        "Android phone target '{target_id}' is offline (selected target remains frozen): {err}"
+                    ),
+                    true,
+                )) as Error
+            },
+        )?;
+    let Some((adb, _)) = cua_devices_android::adb::AndroidAdbClient::discover(
+        &cua_devices_android::adb::AdbDiscoveryOptions::default(),
+    ) else {
+        return Err(Box::new(CodedError::with_detail(
+            ExitStatusCode::Unavailable,
+            "adb_unavailable",
+            "adb executable not found in PATH or Android SDK",
+            true,
+        )));
+    };
+    let shot = adb
+        .screenshot_png(&resolved.canonical_serial, cancel)
+        .await
+        .map_err(|err| {
+            Box::new(CodedError::with_detail(
+                ExitStatusCode::Runtime,
+                "phone_observe_failed",
+                format!("ADB screenshot failed on '{}': {err}", resolved.target_key),
+                true,
+            )) as Error
+        })?;
+    let needs_postprocess = args.zoom.is_some()
+        || args.overlay != OverlayKind::None
+        || (args.max_width > 0 && shot.width > args.max_width);
+    let finalized = if needs_postprocess {
+        finalize_phone_png(&shot.png_bytes, args)?
+    } else {
+        FinalizedPhoneImage {
+            png_bytes: shot.png_bytes,
+            image_width: shot.width,
+            image_height: shot.height,
+            screen_width: shot.width,
+            screen_height: shot.height,
+            crop_bounds: None,
+        }
+    };
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(out_path, &finalized.png_bytes)?;
+    if args.zoom.is_some() || state.last_zoom.is_some() {
+        let screen_bounds = Rect {
+            x: 0,
+            y: 0,
+            width: finalized.screen_width.max(1),
+            height: finalized.screen_height.max(1),
+        };
+        state.last_zoom = args.zoom.map(|zoom| LastZoomContext {
+            target_id: resolved.target_key.clone(),
+            source_bounds: screen_bounds,
+            roi: finalized.crop_bounds.unwrap_or(screen_bounds),
+            image_width: finalized.image_width,
+            image_height: finalized.image_height,
+            zoom,
+        });
+        save_cli_state(state_path, state)?;
+    }
+    let mut payload = json!({
+        "ok": true,
+        "target": resolved.target_key,
+        "screenshot_path": out_path,
+        "image_width": finalized.image_width,
+        "image_height": finalized.image_height,
+        "screen_width": finalized.screen_width,
+        "screen_height": finalized.screen_height,
+        "coord_space": "normalized_1000",
+        "overlay": args.overlay,
+        "takeover_active": false,
+        "controlled_by": Value::Null,
+        "source": "adb_direct",
+    });
+    if let Some(zoom) = args.zoom {
+        payload["zoom"] = serde_json::to_value(zoom)?;
+        if let Some(roi) = finalized.crop_bounds {
+            payload["crop_bounds"] = serde_json::to_value(roi)?;
+        }
+    }
+    Ok(payload)
+}
+
 async fn observe_remote_target(
     target_id: &str,
     args: &ObserveArgs,
@@ -2487,7 +3418,9 @@ where
     let actions = resolve_act_actions(&args)?;
     let action_count = actions.len();
 
-    let exec_summary = if !is_local_target_id(&target_id) {
+    let exec_summary = if is_phone_target_id(&target_id) {
+        execute_phone_act(&target_id, &actions, &state, &args, ipc_endpoint).await?
+    } else if !is_local_target_id(&target_id) {
         execute_remote_act(&target_id, &actions, args.zoom_relative).await?
     } else {
         if state.takeover_active && !args.override_takeover {
@@ -2585,6 +3518,346 @@ where
         }
     }
     Ok(())
+}
+
+fn map_norm1000_point(x: f64, y: f64, zoom: Option<ZoomRect>) -> Result<(f64, f64), Error> {
+    if !x.is_finite() || !y.is_finite() || !(0.0..=1000.0).contains(&x) || !(0.0..=1000.0).contains(&y)
+    {
+        return Err(usage_error(format!(
+            "normalized_1000 coordinates ({x}, {y}) must be finite and within [0, 1000]"
+        )));
+    }
+    if let Some(z) = zoom {
+        Ok((
+            (z.x + (x / 1000.0) * z.width).clamp(0.0, 1000.0),
+            (z.y + (y / 1000.0) * z.height).clamp(0.0, 1000.0),
+        ))
+    } else {
+        Ok((x, y))
+    }
+}
+
+fn translate_actions_to_device_steps(
+    actions: &[CliAction],
+    zoom: Option<ZoomRect>,
+) -> Result<Vec<cua_devices::ActionStep>, Error> {
+    let mut steps = Vec::with_capacity(actions.len());
+    for action in actions {
+        match action {
+            CliAction::Click {
+                x,
+                y,
+                button,
+                count,
+            } => {
+                let (mx, my) = map_norm1000_point(*x, *y, zoom)?;
+                steps.push(cua_devices::ActionStep::Click {
+                    x: mx,
+                    y: my,
+                    button: parse_mouse_button_opt(button.as_deref())?,
+                    count: count.unwrap_or(1).max(1),
+                    modifiers: Vec::new(),
+                });
+            }
+            CliAction::Move { x, y } => {
+                let (mx, my) = map_norm1000_point(*x, *y, zoom)?;
+                steps.push(cua_devices::ActionStep::Move { x: mx, y: my });
+            }
+            CliAction::MouseDown { x, y, button } => {
+                let (mx, my) = match (x, y) {
+                    (Some(x), Some(y)) => {
+                        let (rx, ry) = map_norm1000_point(*x, *y, zoom)?;
+                        (Some(rx), Some(ry))
+                    }
+                    (None, None) => (None, None),
+                    _ => return Err(usage_error("mouse_down requires both x and y or neither")),
+                };
+                steps.push(cua_devices::ActionStep::MouseDown {
+                    x: mx,
+                    y: my,
+                    button: parse_mouse_button_opt(button.as_deref())?,
+                });
+            }
+            CliAction::MouseUp { x, y, button } => {
+                let (mx, my) = match (x, y) {
+                    (Some(x), Some(y)) => {
+                        let (rx, ry) = map_norm1000_point(*x, *y, zoom)?;
+                        (Some(rx), Some(ry))
+                    }
+                    (None, None) => (None, None),
+                    _ => return Err(usage_error("mouse_up requires both x and y or neither")),
+                };
+                steps.push(cua_devices::ActionStep::MouseUp {
+                    x: mx,
+                    y: my,
+                    button: parse_mouse_button_opt(button.as_deref())?,
+                });
+            }
+            CliAction::Drag {
+                start_x,
+                start_y,
+                end_x,
+                end_y,
+                button,
+            } => {
+                let (sx, sy) = map_norm1000_point(*start_x, *start_y, zoom)?;
+                let (ex, ey) = map_norm1000_point(*end_x, *end_y, zoom)?;
+                steps.push(cua_devices::ActionStep::Drag {
+                    start_x: sx,
+                    start_y: sy,
+                    end_x: ex,
+                    end_y: ey,
+                    button: parse_mouse_button_opt(button.as_deref())?,
+                    duration_ms: None,
+                });
+            }
+            CliAction::Scroll {
+                x,
+                y,
+                delta_x,
+                delta_y,
+            } => {
+                let (mx, my) = map_norm1000_point(*x, *y, zoom)?;
+                steps.push(cua_devices::ActionStep::Scroll {
+                    x: mx,
+                    y: my,
+                    delta_x: delta_x.unwrap_or(0.0),
+                    delta_y: delta_y.unwrap_or(0.0),
+                });
+            }
+            CliAction::Type { text, submit, .. } => {
+                steps.push(cua_devices::ActionStep::Type {
+                    text: text.clone(),
+                    submit: *submit,
+                });
+            }
+            CliAction::Key { key, keys } => {
+                let tokens = parse_key_chord_tokens(key.as_deref(), keys.as_deref())?;
+                steps.push(cua_devices::ActionStep::Key { keys: tokens });
+            }
+            CliAction::HoldKey { key, duration_ms } => {
+                steps.push(cua_devices::ActionStep::HoldKey {
+                    key: key.clone(),
+                    duration_ms: *duration_ms,
+                });
+            }
+            CliAction::Wait { duration_ms } => {
+                steps.push(cua_devices::ActionStep::Wait {
+                    duration_ms: *duration_ms,
+                });
+            }
+            CliAction::ReleaseAll => {
+                steps.push(cua_devices::ActionStep::ReleaseAll);
+            }
+            CliAction::ClipboardGet | CliAction::ClipboardSet { .. } => {
+                return Err(Box::new(CodedError::with_detail(
+                    ExitStatusCode::Usage,
+                    "unsupported_action",
+                    "clipboard actions are not supported by phone device IPC act steps",
+                    true,
+                )));
+            }
+        }
+    }
+    Ok(steps)
+}
+
+async fn execute_phone_act(
+    target_id: &str,
+    actions: &[CliAction],
+    state: &CliTargetState,
+    args: &ActArgs,
+    ipc_endpoint: &Path,
+) -> Result<Value, Error> {
+    let active_zoom = if args.zoom_relative {
+        let Some(last) = state.last_zoom.as_ref() else {
+            return Err(usage_error(
+                "--zoom-relative requires a prior `observe --zoom` on this phone target",
+            ));
+        };
+        let canonical_target = cua_devices::canonicalize_target_key(target_id);
+        let canonical_last = cua_devices::canonicalize_target_key(&last.target_id);
+        if canonical_last != canonical_target {
+            return Err(usage_error(format!(
+                "--zoom-relative zoom context belongs to '{}', not '{target_id}'",
+                last.target_id
+            )));
+        }
+        Some(last.zoom)
+    } else {
+        None
+    };
+    let steps = translate_actions_to_device_steps(actions, active_zoom)?;
+
+    // Use an untrusted (non-host-token) DeviceIpcClient so server-side Human ManualLock
+    // and EmergencyStop invariants are enforced strictly by DeviceRuntime.
+    let Some(client) = connect_active_device_ipc(ipc_endpoint).await else {
+        return Err(Box::new(CodedError::with_detail(
+            ExitStatusCode::Unavailable,
+            "service_unavailable",
+            format!(
+                "Resident DeviceRuntime is not running for phone target '{target_id}'; start it with `kikidive daemon start --json`"
+            ),
+            true,
+        )));
+    };
+    let snap = client
+        .snapshot(cua_devices::CatalogScope::default())
+        .await
+        .map_err(|err| map_device_ipc_error(target_id, err))?;
+    let Some(rec) = find_device_runtime_phone(&snap.records, target_id) else {
+        return Err(Box::new(CodedError::with_detail(
+            ExitStatusCode::Unavailable,
+            "target_offline",
+            format!(
+                "Android phone target '{target_id}' is not online in DeviceRuntime (selected target remains frozen)"
+            ),
+            true,
+        )));
+    };
+    if !device_record_is_online(rec) {
+        return Err(Box::new(CodedError::with_detail(
+            ExitStatusCode::Unavailable,
+            "target_offline",
+            format!(
+                "Android phone target '{}' is offline (selected target remains frozen)",
+                rec.key
+            ),
+            true,
+        )));
+    }
+    if rec.control.holder == cua_devices::ControlHolder::Human && !args.override_takeover {
+        return Err(takeover_error(format!(
+            "Human Takeover is active on Android phone target '{}'",
+            rec.key
+        )));
+    }
+
+    let canonical = rec.key.clone();
+    let binding = if let Some(geom) = rec.geometry.as_ref() {
+        cua_devices::Binding {
+            runtime_instance: snap.runtime_instance,
+            key: canonical.clone(),
+            connection_generation: rec.connection.generation,
+            geometry_rev: geom.rev,
+        }
+    } else {
+        let frame = client
+            .observe(
+                &canonical,
+                cua_devices::ObserveOptions {
+                    passive: true,
+                    encoding: cua_devices::FrameEncoding::Png,
+                    ..cua_devices::ObserveOptions::default()
+                },
+            )
+            .await
+            .map_err(|err| map_device_ipc_error(&canonical, err))?;
+        frame.frame_ref.binding
+    };
+
+    let owner_id = format!("kikidive-cli-{}", std::process::id());
+    let lease = client
+        .claim(
+            vec![canonical.clone()],
+            owner_id.clone(),
+            args.override_takeover,
+        )
+        .await
+        .map_err(|err| map_device_ipc_error(&canonical, err))?;
+
+    let call_id = format!("cli-act-{}", Uuid::new_v4());
+    let envelope = cua_devices::ActionEnvelope {
+        binding,
+        lease_epoch: lease.epoch,
+        lease_id: Some(lease.lease_id),
+        owner_id,
+        frame_ref: None,
+        call_id: call_id.clone(),
+        coordinate_mode: cua_devices::CoordinateMode::Normalized1000,
+        steps,
+        observe_after: false,
+        override_soft_takeover: args.override_takeover,
+    };
+    let act_res = client.act(envelope).await;
+    let _ = client.release_lease(lease.lease_id).await;
+    let receipt = act_res.map_err(|err| map_device_ipc_error(&canonical, err))?;
+
+    let static_act_code = |raw: &str| -> (&'static str, ExitStatusCode) {
+        match raw {
+            "human_takeover_active" => ("human_takeover_active", ExitStatusCode::Blocked),
+            "emergency_stop_latched" => ("emergency_stop_latched", ExitStatusCode::Blocked),
+            "target_offline" | "target_unavailable" => {
+                ("target_offline", ExitStatusCode::Unavailable)
+            }
+            "target_not_found" => ("target_not_found", ExitStatusCode::Unavailable),
+            "stale_observation" => ("stale_observation", ExitStatusCode::Runtime),
+            "unsupported" | "unsupported_capability" | "unsupported_action" => {
+                ("unsupported_action", ExitStatusCode::Usage)
+            }
+            "delivery_unknown" | "cancelled_in_flight" => {
+                ("delivery_unknown", ExitStatusCode::Runtime)
+            }
+            _ => ("phone_act_failed", ExitStatusCode::Runtime),
+        }
+    };
+
+    match receipt.delivery_status {
+        cua_devices::DeliveryStatus::NotDispatched => {
+            let raw_code = receipt
+                .error_code
+                .as_deref()
+                .unwrap_or("action_not_dispatched");
+            let (code, exit) = static_act_code(raw_code);
+            let msg = receipt
+                .error_message
+                .unwrap_or_else(|| receipt.outcome.clone());
+            let detail = if raw_code == code {
+                msg
+            } else {
+                format!("{raw_code}: {msg}")
+            };
+            Err(Box::new(CodedError::with_detail(exit, code, detail, true)))
+        }
+        cua_devices::DeliveryStatus::Unknown => {
+            let raw_code = receipt.error_code.as_deref().unwrap_or("delivery_unknown");
+            let (code, exit) = static_act_code(raw_code);
+            let msg = receipt
+                .error_message
+                .unwrap_or_else(|| format!("delivery status unknown for call_id={call_id}"));
+            let detail = if raw_code == code {
+                msg
+            } else {
+                format!("{raw_code}: {msg}")
+            };
+            Err(Box::new(CodedError::with_detail(exit, code, detail, true)))
+        }
+        cua_devices::DeliveryStatus::Accepted
+        | cua_devices::DeliveryStatus::ExecutedWithEvidence => {
+            if let Some(raw_code) = receipt.error_code.as_deref() {
+                let (code, exit) = static_act_code(raw_code);
+                let msg = receipt
+                    .error_message
+                    .unwrap_or_else(|| receipt.outcome.clone());
+                let detail = if raw_code == code {
+                    msg
+                } else {
+                    format!("{raw_code}: {msg}")
+                };
+                return Err(Box::new(CodedError::with_detail(exit, code, detail, true)));
+            }
+            Ok(json!({
+                "ok": true,
+                "target": canonical,
+                "call_id": receipt.call_id,
+                "executed": receipt.completed_steps,
+                "accepted": receipt.delivery_status == cua_devices::DeliveryStatus::Accepted,
+                "delivery_status": receipt.delivery_status,
+                "outcome": receipt.outcome,
+                "source": "device_runtime",
+            }))
+        }
+    }
 }
 
 async fn execute_remote_act(
@@ -3514,5 +4787,593 @@ mod tests {
             .expect("coded service_unavailable error");
         assert_eq!(coded.code, "service_unavailable");
         assert_eq!(coded.exit, ExitStatusCode::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn native_phone_target_lifecycle_uses_device_runtime_and_freezes_when_offline() {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use cua_devices::{
+            ActionStep, AdapterConnectOutput, AdapterObserveOutput, AdapterStepOutcome,
+            CapabilityState, ConnectionPhase, ConnectionState, ControlState, CoordinateMode,
+            DeviceAdapter, DeviceError, DeviceKind, FrameEncoding, FrameTransform,
+            ObserveOptions, TargetGeometry, TargetOrigin, TargetPresence, TargetRecord,
+            WriteFence, canonical_domains_for_target, now_unix_ms,
+        };
+        use futures::future::BoxFuture;
+
+        struct MockPhoneAdapter {
+            online: Arc<AtomicBool>,
+            png_bytes: Vec<u8>,
+            received_steps: Arc<std::sync::Mutex<Vec<ActionStep>>>,
+        }
+
+        impl DeviceAdapter for MockPhoneAdapter {
+            fn adapter_id(&self) -> &'static str {
+                "android-mock"
+            }
+
+            fn owns_target(&self, target_key: &str) -> bool {
+                target_key == "phone:ux04-mock-999"
+            }
+
+            fn discover_targets(
+                &self,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'_, Result<Vec<TargetRecord>, DeviceError>> {
+                let is_online = self.online.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    Ok(vec![TargetRecord {
+                        key: "phone:ux04-mock-999".to_owned(),
+                        aliases: vec!["ux04-mock-999".to_owned()],
+                        kind: DeviceKind::AndroidPhone,
+                        label: "Pixel_9 (ux04-mock-999)".to_owned(),
+                        origin: TargetOrigin::Discovered,
+                        saved: false,
+                        endpoints: Vec::new(),
+                        presence: if is_online {
+                            TargetPresence::Online
+                        } else {
+                            TargetPresence::Offline
+                        },
+                        connection: ConnectionState {
+                            phase: if is_online {
+                                ConnectionPhase::Ready
+                            } else {
+                                ConnectionPhase::Lost
+                            },
+                            generation: 1,
+                            live_ref: Some("ux04-mock-999".to_owned()),
+                            transport: Some("adb".to_owned()),
+                            reason: (!is_online).then(|| "usb unplugged".to_owned()),
+                        },
+                        caps: CapabilityState {
+                            supported: vec!["observe".to_owned(), "act".to_owned()],
+                            usable: if is_online {
+                                vec!["observe".to_owned(), "act".to_owned()]
+                            } else {
+                                Vec::new()
+                            },
+                            blocked_by: BTreeMap::new(),
+                        },
+                        last_verified_at_ms: Some(now_unix_ms()),
+                        stale_since_ms: None,
+                        geometry: Some(TargetGeometry {
+                            rev: 1,
+                            source_px: (40, 20),
+                            logical_px: (40, 20),
+                            origin_px: (0, 0),
+                            crop: None,
+                            content_rect: Rect {
+                                x: 0,
+                                y: 0,
+                                width: 40,
+                                height: 20,
+                            },
+                            rotation: 0,
+                            dpi: 96.0,
+                            display_id: None,
+                        }),
+                        input_domains: canonical_domains_for_target("phone:ux04-mock-999"),
+                        control: ControlState::default(),
+                        revision: 1,
+                    }])
+                })
+            }
+
+            fn connect(
+                &self,
+                target_key: &str,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'_, Result<AdapterConnectOutput, DeviceError>> {
+                let key = target_key.to_owned();
+                Box::pin(async move {
+                    Ok(AdapterConnectOutput {
+                        live_ref: Some(key),
+                        transport: "adb".to_owned(),
+                        geometry: None,
+                        supported_caps: vec!["observe".to_owned(), "act".to_owned()],
+                        usable_caps: vec!["observe".to_owned(), "act".to_owned()],
+                        blocked_by: BTreeMap::new(),
+                    })
+                })
+            }
+
+            fn disconnect(
+                &self,
+                _target_key: &str,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'_, Result<(), DeviceError>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn observe(
+                &self,
+                target_key: &str,
+                options: &ObserveOptions,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'_, Result<AdapterObserveOutput, DeviceError>> {
+                let is_online = self.online.load(Ordering::SeqCst);
+                let bytes = self.png_bytes.clone();
+                let max_size = options.max_size;
+                let key = target_key.to_owned();
+                Box::pin(async move {
+                    if !is_online {
+                        return Err(DeviceError::TargetUnavailable {
+                            target: key,
+                            reason: "usb unplugged".to_owned(),
+                        });
+                    }
+                    let (out_w, out_h, out_bytes) = if let Some((max_w, max_h)) = max_size {
+                        let decoded = image::load_from_memory(&bytes)
+                            .expect("decode mock source PNG")
+                            .to_rgba8();
+                        match fit_rgba_inside(&decoded, Some((max_w, max_h)), ResizeFilter::FastBilinear)
+                            .expect("fit mock PNG")
+                        {
+                            Some(resized) => {
+                                let (rw, rh) = resized.dimensions();
+                                let enc = encode_png_rgba(
+                                    &resized,
+                                    PngCompression::Fast,
+                                    PngFilter::Sub,
+                                )
+                                .expect("encode resized mock PNG");
+                                (rw, rh, enc)
+                            }
+                            None => (40, 20, bytes),
+                        }
+                    } else {
+                        (40, 20, bytes)
+                    };
+                    Ok(AdapterObserveOutput {
+                        observation_id: 1,
+                        source_seq: 7,
+                        captured_at_ms: now_unix_ms(),
+                        encoding: FrameEncoding::Png,
+                        width: out_w,
+                        height: out_h,
+                        geometry: TargetGeometry {
+                            rev: 1,
+                            source_px: (40, 20),
+                            logical_px: (40, 20),
+                            origin_px: (0, 0),
+                            crop: None,
+                            content_rect: Rect {
+                                x: 0,
+                                y: 0,
+                                width: 40,
+                                height: 20,
+                            },
+                            rotation: 0,
+                            dpi: 96.0,
+                            display_id: None,
+                        },
+                        bytes: out_bytes.into(),
+                        pointer: None,
+                        active_window_title: None,
+                        crop_applied: None,
+                    })
+                })
+            }
+
+            fn execute_steps(
+                &self,
+                _target_key: &str,
+                _geometry: &TargetGeometry,
+                _observation_id: u64,
+                _frame_transform: Option<&FrameTransform>,
+                _write_fence: Option<&WriteFence>,
+                _coordinate_mode: CoordinateMode,
+                steps: &[ActionStep],
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'_, AdapterStepOutcome> {
+                let recorded = Arc::clone(&self.received_steps);
+                let batch = steps.to_vec();
+                Box::pin(async move {
+                    let count = batch.len();
+                    recorded.lock().unwrap().extend(batch);
+                    AdapterStepOutcome::Executed {
+                        completed_steps: count,
+                    }
+                })
+            }
+
+            fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DeviceError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let online_flag = Arc::new(AtomicBool::new(true));
+        let received_steps = Arc::new(std::sync::Mutex::new(Vec::<ActionStep>::new()));
+        let sample_img = image::RgbaImage::from_pixel(40, 20, image::Rgba([12, 34, 56, 255]));
+        let png_bytes = encode_png_rgba(&sample_img, PngCompression::Fast, PngFilter::Sub)
+            .expect("encode 40x20 PNG");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg_path = tmp.path().join("deskdive.toml");
+        let state_path = tmp.path().join("cli-target.json");
+        let mut cli_state = CliTargetState::default();
+        let main_pipe = PathBuf::from(format!(
+            r"\\.\pipe\kikidive-ux04-main-{}",
+            Uuid::new_v4().simple()
+        ));
+        let desktop: Arc<dyn deskdive::desktop::DesktopBackend> = Arc::new(
+            deskdive::desktop::FakeDesktop::with_monitors(vec![deskdive::desktop::MonitorInfo {
+                id: "primary".into(),
+                bounds: deskdive::desktop::Rect {
+                    x: 0,
+                    y: 0,
+                    width: 64,
+                    height: 64,
+                },
+                scale_factor: 1.0,
+                primary: true,
+                work_area: None,
+            }])
+            .unwrap(),
+        );
+        let backends = crate::resident_daemon::Backends {
+            overlay: Some(Arc::new(deskdive::overlay::NoopOverlay::new())),
+            desktop: Some(desktop),
+            ..Default::default()
+        };
+        let (server, _default_runtime) =
+            crate::resident_daemon::launch_resident_daemon_with_device_runtime(
+                deskdive::config::AppConfig::default(),
+                deskdive::overlay::HudOptions::default(),
+                Some(tmp.path().to_path_buf()),
+                cfg_path.clone(),
+                true,
+                false,
+                backends,
+            )
+            .await
+            .expect("launch resident daemon");
+        let runtime = cua_devices::DeviceRuntime::new_in_memory();
+        runtime.register_adapter(Arc::new(MockPhoneAdapter {
+            online: online_flag.clone(),
+            png_bytes,
+            received_steps: Arc::clone(&received_steps),
+        }));
+        runtime
+            .refresh_adapter("android-mock", CancellationToken::new())
+            .await
+            .expect("initial mock phone discovery");
+        let ipc_task = crate::resident_daemon::spawn_resident_ipc_servers(
+            main_pipe.clone(),
+            server.clone(),
+            Arc::clone(&runtime),
+            cfg_path,
+        )
+        .expect("spawn resident + device ipc servers");
+
+        // 1. Live untrusted DeviceIpc client sees phone:ux04-mock-999 and is rejected on human takeover
+        let client = connect_active_device_ipc(&main_pipe)
+            .await
+            .expect("connect to live DeviceIpcServer via DaemonServer status");
+        let snap = client
+            .snapshot(cua_devices::CatalogScope::default())
+            .await
+            .expect("device snapshot");
+        let rec = find_device_runtime_phone(&snap.records, "phone:ux04-mock-999")
+            .expect("find online phone");
+        assert_eq!(rec.key, "phone:ux04-mock-999");
+        assert_eq!(device_record_capabilities(rec), vec!["observe", "act"]);
+
+        // Untrusted client cannot impersonate Human takeover
+        assert!(
+            client
+                .takeover(
+                    "phone:ux04-mock-999",
+                    cua_devices::ActorOrigin::Human,
+                    cua_devices::ControlKind::ManualLock,
+                    "untrusted-caller",
+                    None,
+                )
+                .await
+                .is_err(),
+            "untrusted client without host_token must still be rejected"
+        );
+
+        // 2. Trusted CLI IPC path (`connect_trusted_device_ipc`) turns Human Takeover ON via real IPC write boundary
+        let trusted_client = connect_trusted_device_ipc(&main_pipe)
+            .await
+            .expect("connect trusted DeviceIpcClient using device-ipc.runtime.json host_token");
+        assert!(trusted_client.has_host_token());
+        trusted_client
+            .takeover(
+                "phone:ux04-mock-999",
+                cua_devices::ActorOrigin::Human,
+                cua_devices::ControlKind::ManualLock,
+                "kikidive-cli",
+                Some("ux04 test".into()),
+            )
+            .await
+            .expect("trusted CLI takeover on via real DeviceIpcServer");
+        let snap_locked = client
+            .snapshot(cua_devices::CatalogScope::default())
+            .await
+            .expect("locked snapshot");
+        let rec_locked = find_device_runtime_phone(&snap_locked.records, "phone:ux04-mock-999")
+            .expect("read locked phone");
+        assert_eq!(rec_locked.control.holder, cua_devices::ControlHolder::Human);
+
+        // 3. While Human Takeover is active, `execute_phone_act` is blocked and delivers 0 steps!
+        let click_action = vec![CliAction::Click {
+            x: 250.0,
+            y: 750.0,
+            button: None,
+            count: Some(1),
+        }];
+        let act_args = ActArgs {
+            target: Some("phone:ux04-mock-999".into()),
+            actions: None,
+            click: None,
+            button: CliMouseButton::Left,
+            count: 1,
+            type_text: None,
+            submit: false,
+            key: None,
+            scroll: None,
+            at: None,
+            observe_after: false,
+            settle_ms: 0,
+            zoom_relative: false,
+            out: None,
+            override_takeover: false,
+        };
+        let blocked_act = execute_phone_act(
+            "phone:ux04-mock-999",
+            &click_action,
+            &cli_state,
+            &act_args,
+            &main_pipe,
+        )
+        .await
+        .expect_err("human takeover must block phone act");
+        let blocked_coded = blocked_act
+            .downcast_ref::<CodedError>()
+            .expect("CodedError");
+        assert_eq!(blocked_coded.code, "human_takeover_active");
+        assert!(received_steps.lock().unwrap().is_empty());
+
+        // 4. Trusted CLI IPC path releases Human Takeover OFF -> independent readback shows Free -> act delivers real step!
+        trusted_client
+            .release_takeover(
+                "phone:ux04-mock-999",
+                cua_devices::ActorOrigin::Human,
+                Some("kikidive-cli".into()),
+                Some("ux04 release".into()),
+            )
+            .await
+            .expect("trusted CLI takeover off via real DeviceIpcServer");
+        let snap_free = client
+            .snapshot(cua_devices::CatalogScope::default())
+            .await
+            .expect("free snapshot");
+        let rec_free = find_device_runtime_phone(&snap_free.records, "phone:ux04-mock-999")
+            .expect("read free phone");
+        assert_eq!(rec_free.control.holder, cua_devices::ControlHolder::Free);
+
+        let act_res = execute_phone_act(
+            "phone:ux04-mock-999",
+            &click_action,
+            &cli_state,
+            &act_args,
+            &main_pipe,
+        )
+        .await
+        .expect("phone act succeeds once human takeover is released");
+        assert_eq!(act_res["ok"], true);
+        assert_eq!(act_res["executed"], 1);
+        assert_eq!(act_res["source"], "device_runtime");
+        {
+            let got = received_steps.lock().unwrap();
+            assert_eq!(got.len(), 1);
+            assert!(
+                matches!(
+                    got[0],
+                    ActionStep::Click { x, y, count: 1, .. }
+                        if (x - 250.0).abs() < 1e-6 && (y - 750.0).abs() < 1e-6
+                ),
+                "unexpected phone step delivered: {:?}",
+                got[0]
+            );
+        }
+
+        // 5. Observe phone:ux04-mock-999 with `--zoom 0,0,500,500 --max-width 0` crops to 20x10 PNG and saves last_zoom
+        let out_zoom_png = tmp.path().join("phone-zoom.png");
+        let zoom_args = ObserveArgs {
+            target: Some("phone:ux04-mock-999".into()),
+            out: Some(out_zoom_png.clone()),
+            max_width: 0,
+            overlay: OverlayKind::None,
+            zoom: Some(ZoomRect {
+                x: 0.0,
+                y: 0.0,
+                width: 500.0,
+                height: 500.0,
+            }),
+            a11y: false,
+        };
+        let zoom_val = observe_phone_target(
+            "phone:ux04-mock-999",
+            &zoom_args,
+            &out_zoom_png,
+            &state_path,
+            &mut cli_state,
+            &main_pipe,
+        )
+        .await
+        .expect("observe phone with zoom via DeviceRuntime");
+        assert_eq!(zoom_val["ok"], true);
+        assert_eq!(zoom_val["target"], "phone:ux04-mock-999");
+        assert_eq!(zoom_val["source"], "device_runtime");
+        assert_eq!(zoom_val["image_width"], 20);
+        assert_eq!(zoom_val["image_height"], 10);
+        assert_eq!(zoom_val["screen_width"], 40);
+        assert_eq!(zoom_val["screen_height"], 20);
+        let decoded_zoom = image::open(&out_zoom_png).expect("decode zoomed PNG");
+        assert_eq!(decoded_zoom.width(), 20);
+        assert_eq!(decoded_zoom.height(), 10);
+        assert!(cli_state.last_zoom.is_some());
+
+        // Server-side scaled observe without overlay (`--max-width 20 --overlay none`) must still
+        // report source screen dimensions from `frame_ref.transform.source_px` (40x20), while the
+        // delivered image dimensions equal the scaled PNG (20x10), matching `--overlay grid`.
+        let out_scaled_png = tmp.path().join("phone-scaled.png");
+        let scaled_args = ObserveArgs {
+            target: Some("phone:ux04-mock-999".into()),
+            out: Some(out_scaled_png.clone()),
+            max_width: 20,
+            overlay: OverlayKind::None,
+            zoom: None,
+            a11y: false,
+        };
+        let scaled_val = observe_phone_target(
+            "phone:ux04-mock-999",
+            &scaled_args,
+            &out_scaled_png,
+            &state_path,
+            &mut cli_state,
+            &main_pipe,
+        )
+        .await
+        .expect("observe server-scaled phone without overlay");
+        assert_eq!(scaled_val["image_width"], 20);
+        assert_eq!(scaled_val["image_height"], 10);
+        assert_eq!(scaled_val["screen_width"], 40);
+        assert_eq!(scaled_val["screen_height"], 20);
+        let decoded_scaled = image::open(&out_scaled_png).expect("decode scaled PNG");
+        assert_eq!(decoded_scaled.width(), 20);
+        assert_eq!(decoded_scaled.height(), 10);
+
+        let out_scaled_grid_png = tmp.path().join("phone-scaled-grid.png");
+        let scaled_grid_args = ObserveArgs {
+            overlay: OverlayKind::Grid,
+            out: Some(out_scaled_grid_png.clone()),
+            ..scaled_args.clone()
+        };
+        let scaled_grid_val = observe_phone_target(
+            "phone:ux04-mock-999",
+            &scaled_grid_args,
+            &out_scaled_grid_png,
+            &state_path,
+            &mut cli_state,
+            &main_pipe,
+        )
+        .await
+        .expect("observe scaled phone with grid overlay");
+        assert_eq!(scaled_grid_val["image_width"], 20);
+        assert_eq!(scaled_grid_val["image_height"], 10);
+        assert_eq!(scaled_grid_val["screen_width"], 40);
+        assert_eq!(scaled_grid_val["screen_height"], 20);
+        let decoded_scaled_grid = image::open(&out_scaled_grid_png).expect("decode scaled grid PNG");
+        assert_eq!(decoded_scaled_grid.width(), 20);
+        assert_eq!(decoded_scaled_grid.height(), 10);
+
+        // Grid overlay modifies PNG pixels; unsupported SoM overlay fails cleanly instead of fake success
+        let out_grid_png = tmp.path().join("phone-grid.png");
+        let grid_args = ObserveArgs {
+            target: Some("phone:ux04-mock-999".into()),
+            out: Some(out_grid_png.clone()),
+            max_width: 0,
+            overlay: OverlayKind::Grid,
+            zoom: None,
+            a11y: false,
+        };
+        let grid_val = observe_phone_target(
+            "phone:ux04-mock-999",
+            &grid_args,
+            &out_grid_png,
+            &state_path,
+            &mut cli_state,
+            &main_pipe,
+        )
+        .await
+        .expect("observe phone with grid overlay");
+        assert_eq!(grid_val["image_width"], 40);
+        assert_eq!(grid_val["image_height"], 20);
+        let grid_img = image::open(&out_grid_png).expect("decode grid PNG").to_rgba8();
+        assert!(
+            grid_img.pixels().any(|p| p.0 != [12, 34, 56, 255]),
+            "grid overlay must actually paint ruler pixels onto phone PNG"
+        );
+
+        let som_args = ObserveArgs {
+            overlay: OverlayKind::Som,
+            ..grid_args.clone()
+        };
+        let som_err = observe_phone_target(
+            "phone:ux04-mock-999",
+            &som_args,
+            &out_grid_png,
+            &state_path,
+            &mut cli_state,
+            &main_pipe,
+        )
+        .await
+        .expect_err("phone --overlay som must not fake success without a11y geometry");
+        assert_eq!(
+            som_err.downcast_ref::<CodedError>().expect("CodedError").code,
+            "unsupported_overlay"
+        );
+
+        // 6. UX-06: DeviceRuntime adapter_errors propagate over DeviceIpcClient::snapshot
+        runtime.note_adapter_refresh_error("android-phone", "adb binary exited with status 1");
+        let snap_err = client
+            .snapshot(cua_devices::CatalogScope::default())
+            .await
+            .expect("snapshot with adapter error");
+        assert_eq!(
+            snap_err.adapter_errors.get("android-phone").map(String::as_str),
+            Some("adb binary exited with status 1")
+        );
+
+        // 7. Phone goes offline -> observe returns target_offline (never snaps back to local desktop!)
+        online_flag.store(false, Ordering::SeqCst);
+        runtime
+            .refresh_adapter("android-mock", CancellationToken::new())
+            .await
+            .expect("refresh offline phone");
+        let offline_err = observe_phone_target(
+            "phone:ux04-mock-999",
+            &zoom_args,
+            &out_zoom_png,
+            &state_path,
+            &mut cli_state,
+            &main_pipe,
+        )
+        .await
+        .expect_err("offline phone observe must fail with target_offline");
+        let coded = offline_err
+            .downcast_ref::<CodedError>()
+            .expect("CodedError");
+        assert_eq!(coded.code, "target_offline");
+        assert_eq!(coded.exit, ExitStatusCode::Unavailable);
+
+        server.cancellation_token().cancel();
+        let _ = ipc_task.await;
     }
 }

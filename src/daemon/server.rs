@@ -2,7 +2,7 @@ use super::{watch::Watcher, *};
 use crate::{
     config::{
         AppConfig, MemoryProfileId, MemoryStore, UplinkKind, default_config_dir,
-        load_app_config_lenient, persist::save_runtime_settings_patch,
+        load_readable_config_from_path, persist::save_runtime_settings_patch,
     },
     control::{
         BrowserRuntime, BrowserServiceAdapter, CommandOrigin, ControlError, ControlHandle,
@@ -87,6 +87,7 @@ struct Resident {
     device_ipc_info: std::sync::Mutex<Option<DeviceIpcAdvertisedInfo>>,
     device_capabilities_provider:
         std::sync::Mutex<Option<Arc<dyn Fn() -> Vec<String> + Send + Sync>>>,
+    host_identity: std::sync::Mutex<Option<HostIdentityInfo>>,
     ipc_endpoint: std::sync::Mutex<Option<PathBuf>>,
     desktop: Option<Arc<dyn DesktopBackend>>,
     tray: Arc<dyn crate::tray::TrayHost>,
@@ -295,8 +296,10 @@ impl DaemonServer {
         };
         // `app` may have been adjusted for this run (roles without credentials
         // are switched off), so later edits are compared with the file instead.
-        let in_force = load_app_config_lenient(&config)
-            .map_or_else(|_| app.clone(), |loaded| loaded.config);
+        let in_force = load_readable_config_from_path(&config)
+            .ok()
+            .flatten()
+            .map_or_else(|| app.clone(), |(loaded, _, _)| loaded.config);
         let service_instance_id = control.service_instance_id();
         let delivery_catalog = Arc::new(
             cua_brain::catalog::DiveToolCatalog::with_builtin_delivery()
@@ -358,6 +361,7 @@ impl DaemonServer {
             on_host_resume: std::sync::Mutex::new(None),
             device_ipc_info: std::sync::Mutex::new(None),
             device_capabilities_provider: std::sync::Mutex::new(None),
+            host_identity: std::sync::Mutex::new(None),
             ipc_endpoint: std::sync::Mutex::new(None),
             desktop,
             tray: tray.unwrap_or_else(|| Arc::new(crate::tray::NoopTrayHost)),
@@ -533,6 +537,24 @@ impl DaemonServer {
             .device_ipc_info
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(info);
+    }
+
+    /// Advertise the host executable identity and role on [`DaemonStatus`].
+    pub fn set_host_identity(&self, info: HostIdentityInfo) {
+        *self
+            .0
+            .host_identity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(info);
+    }
+
+    #[must_use]
+    pub fn host_identity(&self) -> Option<HostIdentityInfo> {
+        self.0
+            .host_identity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Register a live callback that returns the currently effective device
@@ -1804,11 +1826,10 @@ impl DaemonServer {
     /// unreadable file is an error and must never stand in for defaults.
     async fn read_config(&self) -> Result<Option<crate::config::LoadedConfig>, String> {
         let path = self.0.config.clone();
-        tokio::task::spawn_blocking(move || match path.try_exists() {
-            Ok(false) => Ok(None),
-            _ => load_app_config_lenient(&path)
-                .map(Some)
-                .map_err(|e| format!("无法读取配置文件：{e}")),
+        tokio::task::spawn_blocking(move || {
+            load_readable_config_from_path(&path)
+                .map(|opt| opt.map(|(loaded, _, _)| loaded))
+                .map_err(|e| format!("无法读取配置文件：{e}"))
         })
         .await
         .unwrap_or_else(|_| Err("读取配置文件的任务异常中断".to_owned()))
@@ -1909,6 +1930,9 @@ impl DaemonServer {
                 }
             },
             runtime_instance_id: self.device_ipc_info().map(|i| i.runtime_instance_id),
+            host_kind: self.host_identity().map(|i| i.host_kind),
+            host_exe: self.host_identity().and_then(|i| i.host_exe),
+            build_version: self.host_identity().and_then(|i| i.build_version),
         })
     }
     async fn refresh_panel(&self) {
@@ -3842,69 +3866,133 @@ pub async fn run_server_until_signal(
     }
 }
 
-fn spawn_console(exe: &std::path::Path, config_path: &std::path::Path) -> bool {
-    use std::process::{Command, Stdio};
+#[derive(Debug, PartialEq, Eq)]
+enum ConsoleLaunchPlan {
+    DesktopClient(std::path::PathBuf),
+    LegacyCliUi {
+        exe: std::path::PathBuf,
+        args: Vec<std::ffi::OsString>,
+    },
+}
+
+fn desktop_client_binary_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "kiki-dive.exe"
+    } else {
+        "kiki-dive"
+    }
+}
+
+fn exe_supports_legacy_ui(exe: &std::path::Path) -> bool {
+    let Some(stem) = exe.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    !stem.eq_ignore_ascii_case("kikidive") && !stem.eq_ignore_ascii_case("rust-cua")
+}
+
+fn resolve_console_launch_plan(
+    exe: &std::path::Path,
+    config_path: &std::path::Path,
+) -> Option<ConsoleLaunchPlan> {
+    if let Some(dir) = exe.parent() {
+        let sibling = dir.join(desktop_client_binary_name());
+        if sibling.is_file() {
+            return Some(ConsoleLaunchPlan::DesktopClient(sibling));
+        }
+    }
+    if !exe_supports_legacy_ui(exe) {
+        return None;
+    }
     let mut ui_args: Vec<std::ffi::OsString> = Vec::new();
     if config_path.exists() {
         ui_args.push("--config".into());
         ui_args.push(config_path.as_os_str().to_os_string());
     }
     ui_args.push("ui".into());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        // Hides the short-lived `cmd`; `start` still opens a console for the UI.
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        Command::new("cmd")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["/C", "start", ""])
-            .arg(exe)
-            .args(&ui_args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .is_ok()
-    }
-    #[cfg(target_os = "macos")]
-    {
-        Command::new("open")
-            .args(["-a", "Terminal"])
-            .arg(exe)
-            .arg("--args")
-            .args(&ui_args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .is_ok()
-    }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    {
-        let launchers: &[(&str, &[&str])] = &[
-            ("x-terminal-emulator", &["-e"]),
-            ("kitty", &["-e"]),
-            ("alacritty", &["-e"]),
-            ("wezterm", &["start", "--"]),
-            ("gnome-terminal", &["--"]),
-            ("konsole", &["-e"]),
-            ("xterm", &["-e"]),
-        ];
-        for (term, prefix) in launchers {
-            if Command::new(term)
-                .args(*prefix)
-                .arg(exe)
-                .args(&ui_args)
-                .stdin(Stdio::null())
+    Some(ConsoleLaunchPlan::LegacyCliUi {
+        exe: exe.to_path_buf(),
+        args: ui_args,
+    })
+}
+
+fn spawn_console(exe: &std::path::Path, config_path: &std::path::Path) -> bool {
+    use std::process::{Command, Stdio};
+    let Some(plan) = resolve_console_launch_plan(exe, config_path) else {
+        return false;
+    };
+    match plan {
+        ConsoleLaunchPlan::DesktopClient(desktop_exe) => {
+            let mut cmd = Command::new(desktop_exe);
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            cmd.stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
                 .is_ok()
+        }
+        ConsoleLaunchPlan::LegacyCliUi { exe, args: ui_args } => {
+            #[cfg(target_os = "windows")]
             {
-                return true;
+                use std::os::windows::process::CommandExt;
+                // Hides the short-lived `cmd`; `start` still opens a console for the UI.
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                Command::new("cmd")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .args(["/C", "start", ""])
+                    .arg(exe)
+                    .args(&ui_args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .is_ok()
+            }
+            #[cfg(target_os = "macos")]
+            {
+                Command::new("open")
+                    .args(["-a", "Terminal"])
+                    .arg(exe)
+                    .arg("--args")
+                    .args(&ui_args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .is_ok()
+            }
+            #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+            {
+                let launchers: &[(&str, &[&str])] = &[
+                    ("x-terminal-emulator", &["-e"]),
+                    ("kitty", &["-e"]),
+                    ("alacritty", &["-e"]),
+                    ("wezterm", &["start", "--"]),
+                    ("gnome-terminal", &["--"]),
+                    ("konsole", &["-e"]),
+                    ("xterm", &["-e"]),
+                ];
+                for (term, prefix) in launchers {
+                    if Command::new(term)
+                        .args(*prefix)
+                        .arg(&exe)
+                        .args(&ui_args)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .is_ok()
+                    {
+                        return true;
+                    }
+                }
+                false
             }
         }
-        false
     }
 }
 
@@ -4310,5 +4398,212 @@ mod route_signature_tests {
         other.providers.get_mut("asr").unwrap().model = Some("whisper-2".into());
         assert_eq!(of(&other, "a"), of(&app(SPEECH), "a"));
         assert_ne!(of(&other, "a"), of(&other, "b"));
+    }
+
+    #[test]
+    fn spawn_console_prefers_sibling_kiki_dive_and_never_passes_ui_to_kikidive() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = dir.path().join("deskdive.toml");
+        std::fs::write(&cfg, "version = 1\n").unwrap();
+
+        let kikidive_exe = dir.path().join(if cfg!(target_os = "windows") {
+            "kikidive.exe"
+        } else {
+            "kikidive"
+        });
+        let rust_cua_exe = dir.path().join(if cfg!(target_os = "windows") {
+            "rust-cua.exe"
+        } else {
+            "rust-cua"
+        });
+        let legacy_exe = dir.path().join(if cfg!(target_os = "windows") {
+            "deskdive.exe"
+        } else {
+            "deskdive"
+        });
+
+        // Without sibling kiki-dive desktop client: kikidive & rust-cua refuse invalid `ui`.
+        assert_eq!(resolve_console_launch_plan(&kikidive_exe, &cfg), None);
+        assert_eq!(resolve_console_launch_plan(&rust_cua_exe, &cfg), None);
+
+        // Legacy deskdive binary still falls back to `--config <cfg> ui`.
+        assert_eq!(
+            resolve_console_launch_plan(&legacy_exe, &cfg),
+            Some(ConsoleLaunchPlan::LegacyCliUi {
+                exe: legacy_exe.clone(),
+                args: vec!["--config".into(), cfg.as_os_str().to_os_string(), "ui".into()],
+            })
+        );
+
+        // Once sibling kiki-dive[.exe] exists, it wins for all binaries.
+        let desktop_exe = dir.path().join(desktop_client_binary_name());
+        std::fs::write(&desktop_exe, b"stub").unwrap();
+        assert_eq!(
+            resolve_console_launch_plan(&kikidive_exe, &cfg),
+            Some(ConsoleLaunchPlan::DesktopClient(desktop_exe.clone()))
+        );
+        assert_eq!(
+            resolve_console_launch_plan(&legacy_exe, &cfg),
+            Some(ConsoleLaunchPlan::DesktopClient(desktop_exe))
+        );
+    }
+
+    async fn test_daemon_server(config_path: PathBuf, app: &AppConfig) -> DaemonServer {
+        let desktop: Arc<dyn DesktopBackend> = Arc::new(crate::desktop::FakeDesktop::new());
+        let overlay: Arc<dyn Overlay> = Arc::new(crate::overlay::NoopOverlay::new());
+        let env_dir = config_path.parent().expect("config parent");
+        let env_store = crate::config::EnvFileStore::new(env_dir.join("env"));
+        let models = crate::models::routing::build_models_for_app(app, &env_store).unwrap();
+        let control = ControlHandle::start_with_runtime(
+            crate::control::ControlConfig::from(app),
+            Arc::clone(&desktop),
+            Arc::clone(&overlay),
+            None,
+            models,
+            crate::control::ControlRuntime::default(),
+        )
+        .await
+        .expect("control handle");
+        let ledger = Arc::new(JsonlLedger::new(env_dir.join("ledger")).unwrap());
+        DaemonServer::new_with_options(
+            control,
+            overlay,
+            config_path,
+            app,
+            ledger,
+            None,
+            None,
+            None,
+            Some(desktop),
+        )
+        .expect("daemon server")
+    }
+
+    #[tokio::test]
+    async fn daemon_read_config_honors_legacy_fallback_primary_priority_and_strict_errors() {
+        // 1. Target is config.toml while only legacy deskdive.toml exists on disk:
+        //    startup `in_force`, hot reload `read_saved_config`, and first `UpdateSettings`
+        //    must read legacy values and migrate losslessly into config.toml.
+        let legacy_dir = tempfile::tempdir().expect("tempdir");
+        let legacy_path = legacy_dir.path().join("deskdive.toml");
+        let primary_path = legacy_dir.path().join("config.toml");
+        let legacy_toml = concat!(
+            "# keep-header\n",
+            "version = 1\n",
+            "custom_note = \"from-legacy\"\n",
+            "[control.coexistence]\n",
+            "deadband_px = 18\n",
+            "[ui]\n",
+            "motion_trail = false\n",
+            "[ui.feedback]\n",
+            "pointer_trail = false\n",
+        );
+        std::fs::write(&legacy_path, legacy_toml).expect("write legacy");
+
+        // Deliberately pass default `app` (deadband_px != 18, motion_trail = true) to prove
+        // `DaemonServer::new_with_options` loads `in_force` from disk fallback, not `app`.
+        let server = test_daemon_server(primary_path.clone(), &AppConfig::default()).await;
+        assert_eq!(server.in_force().control.coexistence.deadband_px, 18);
+        let reloaded = server
+            .read_saved_config()
+            .await
+            .expect("read_saved_config should read legacy deskdive.toml");
+        assert_eq!(reloaded.control.coexistence.deadband_px, 18);
+        assert!(!reloaded.ui.feedback.pointer_trail);
+        let status = server.status().await.expect("status");
+        assert!(status.config_error.is_none());
+
+        // Trigger real IPC UpdateSettings -> must write config.toml preserving legacy keys/comments
+        // without mutating legacy deskdive.toml.
+        let pipe = if cfg!(windows) {
+            PathBuf::from(format!(
+                r"\\.\pipe\deskdive-j2-1-legacy-{}",
+                uuid::Uuid::new_v4().simple()
+            ))
+        } else {
+            legacy_dir.path().join("daemon-j2-1.sock")
+        };
+        let handle = spawn_ipc_server(pipe.clone(), server.clone()).expect("spawn ipc");
+        let client = LocalIpcClient::new(pipe);
+        let resp = client
+            .request(IpcRequest::UpdateSettings(RuntimeSettingsPatch {
+                motion_trail: Some(false),
+                ..Default::default()
+            }))
+            .await
+            .expect("update settings ipc");
+        assert!(
+            matches!(resp, IpcResponse::Settings(ref s) if !s.motion_trail),
+            "expected Settings response with motion_trail=false, got {resp:?}"
+        );
+        let _ = client.request(IpcRequest::Shutdown).await;
+        handle.abort();
+
+        assert!(
+            primary_path.exists(),
+            "first write must create config.toml"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&legacy_path).expect("read legacy"),
+            legacy_toml,
+            "legacy deskdive.toml must remain untouched"
+        );
+        let written_raw = std::fs::read_to_string(&primary_path).expect("read config.toml");
+        assert!(written_raw.contains("# keep-header"));
+        assert!(written_raw.contains("custom_note = \"from-legacy\""));
+        let written_loaded =
+            crate::config::load_app_config_lenient(&primary_path).expect("parse config.toml");
+        assert_eq!(written_loaded.config.control.coexistence.deadband_px, 18);
+        assert!(!written_loaded.config.ui.feedback.pointer_trail);
+
+        // 2. Both config.toml and deskdive.toml exist -> config.toml takes precedence.
+        let both_dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            both_dir.path().join("deskdive.toml"),
+            "version = 1\n[control.coexistence]\ndeadband_px = 11\n",
+        )
+        .expect("write legacy");
+        let both_primary = both_dir.path().join("config.toml");
+        std::fs::write(
+            &both_primary,
+            "version = 1\n[control.coexistence]\ndeadband_px = 24\n",
+        )
+        .expect("write primary");
+        let both_server = test_daemon_server(both_primary.clone(), &AppConfig::default()).await;
+        assert_eq!(both_server.in_force().control.coexistence.deadband_px, 24);
+        assert_eq!(
+            both_server
+                .read_saved_config()
+                .await
+                .expect("read primary")
+                .control
+                .coexistence
+                .deadband_px,
+            24
+        );
+
+        // 3. Corrupt config.toml alongside valid deskdive.toml -> must return Err, never downgrade.
+        std::fs::write(&both_primary, "version = [").expect("corrupt primary");
+        assert!(
+            both_server.read_config().await.is_err(),
+            "corrupt config.toml must error instead of falling back to deskdive.toml"
+        );
+        let err_status = both_server.status().await.expect("status");
+        assert!(
+            err_status.config_error.is_some(),
+            "status must surface config_error on corrupt primary"
+        );
+
+        // 4. Explicit custom missing path next to valid deskdive.toml -> Ok(None), never peeks sibling.
+        let custom_missing = both_dir.path().join("missing-custom.toml");
+        let custom_server = test_daemon_server(custom_missing, &AppConfig::default()).await;
+        assert!(
+            custom_server
+                .read_config()
+                .await
+                .expect("missing custom path returns Ok(None)")
+                .is_none(),
+            "missing non-config.toml path must not fall back to sibling deskdive.toml"
+        );
     }
 }

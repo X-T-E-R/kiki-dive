@@ -51,7 +51,7 @@ impl RunningDaemon {
         let dir = tempfile::tempdir().expect("daemon tempdir");
         let config_dir = dir.path().join("config");
         std::fs::create_dir_all(&config_dir).expect("config dir");
-        let config_path = config_dir.join("deskdive.toml");
+        let config_path = config_dir.join("config.toml");
         let cfg = AppConfig::default();
         let env_store = EnvFileStore::new(config_dir.join("env"));
         let models = deskdive::models::routing::build_models_for_app(&cfg, &env_store)

@@ -698,6 +698,9 @@ pub struct Agent {
     pending_host_concluded: Option<crate::tools::ConcludeTurnTicket>,
     /// Active input segment index for the most recently completed turn.
     pending_input_segment: u64,
+    /// Allow pre-executing closed `ReadOnly` tool calls as soon as
+    /// `ProviderEvent::ToolCallReady` arrives during SSE streaming.
+    streaming_readonly_tool_prefetch: bool,
 }
 
 /// ZS1-187: identical repeated calls allowed per turn before the excess is
@@ -715,6 +718,57 @@ struct ToolRuntime {
     worker_binding: Option<WorkerExecutionBinding>,
     /// ZS1-187: identical (tool, arguments) calls seen in the current turn.
     doom_loop_counts: std::collections::BTreeMap<String, usize>,
+}
+
+struct ReadOnlyPrefetchEnv {
+    registry: std::sync::Arc<ToolRegistry>,
+    context: ToolContext,
+    policy: SideEffectPolicy,
+    eligible_tools: BTreeSet<String>,
+    doom_loop_counts: std::collections::BTreeMap<String, usize>,
+    max_concurrency: usize,
+}
+
+fn observe_prefetch_call(
+    barrier_tripped: &mut bool,
+    call_order: &mut Vec<String>,
+    call_names: &mut BTreeMap<String, String>,
+    eligible_tools: &BTreeSet<String>,
+    call_id: Option<&str>,
+    name: Option<&str>,
+) {
+    if let Some(name) = name.filter(|name| !name.is_empty())
+        && !eligible_tools.contains(name)
+    {
+        *barrier_tripped = true;
+    }
+    let Some(call_id) = call_id.filter(|call_id| !call_id.is_empty()) else {
+        return;
+    };
+    if !call_order.iter().any(|seen| seen == call_id) {
+        call_order.push(call_id.to_owned());
+    }
+    if let Some(name) = name.filter(|name| !name.is_empty()) {
+        call_names.insert(call_id.to_owned(), name.to_owned());
+    }
+}
+
+fn prefetch_leading_prefix_eligible(
+    call_order: &[String],
+    call_names: &BTreeMap<String, String>,
+    eligible_tools: &BTreeSet<String>,
+) -> bool {
+    call_order.iter().all(|call_id| {
+        call_names
+            .get(call_id)
+            .is_some_and(|name| eligible_tools.contains(name))
+    })
+}
+
+struct PrefetchedReadOnlyOutput {
+    call: crate::tools::ToolCall,
+    result: crate::tools::ToolResult,
+    duration_ms: u64,
 }
 
 impl std::fmt::Debug for Agent {
@@ -1032,6 +1086,7 @@ impl Agent {
             host_context_hook: None,
             pending_host_concluded: None,
             pending_input_segment: 0,
+            streaming_readonly_tool_prefetch: true,
         };
         for operation in recovered {
             agent.events.push(AgentEvent::Error {
@@ -5676,6 +5731,7 @@ impl Agent {
             };
             let request_scope = self.provider_request_scope(turn_id, purpose)?;
             let deadline = self.provider_request_deadline(&request_scope);
+            let prefetch_env = self.build_readonly_prefetch_env(turn_id, input_segment);
             let pump = crate::input_queue::InputPump::new(
                 &mut self.session,
                 self.input_port.clone(),
@@ -5699,13 +5755,18 @@ impl Agent {
                     BackendError::AdmissionDenied("provider request denied by owner".into())
                 })
             };
+            let prefetch_cancel = std::sync::atomic::AtomicBool::new(false);
             let request_cancelled = || {
-                pump.poll(
+                let cancelled = pump.poll(
                     is_cancelled()
                         || self.tools.as_ref().is_some_and(|runtime| {
                             runtime.context.checked_policy_evidence().is_err()
                         }),
-                )
+                );
+                if cancelled {
+                    prefetch_cancel.store(true, std::sync::atomic::Ordering::Release);
+                }
+                cancelled
             };
             let mut control = crate::backend::RequestControl {
                 cancelled: &request_cancelled,
@@ -5715,14 +5776,37 @@ impl Agent {
             };
             let started_ms = unix_time_ms();
             let mut first_token_ms = None;
+            let mut first_reasoning_ms = None;
+            let mut first_visible_text_ms = None;
+            let mut first_complete_tool_call_ms = None;
             let mut reasoning_content = String::new();
             let mut reasoning_truncated = false;
             let mut reasoning_started_ms: Option<u64> = None;
             let mut reasoning_completed_ms: Option<u64> = None;
             const MAX_PERSISTED_REASONING_BYTES: usize = 4 * 1024 * 1024;
-            let completion =
-                self.backend
-                    .complete_with_request_control(request, &mut control, &mut |event| {
+            let mut prefetched_outputs: BTreeMap<String, PrefetchedReadOnlyOutput> =
+                BTreeMap::new();
+            let mut speculatively_discarded_ids: BTreeSet<String> = BTreeSet::new();
+            let completion = std::thread::scope(|scope| {
+                let mut active_prefetches: BTreeMap<
+                    String,
+                    (
+                        crate::tools::ToolCall,
+                        std::thread::ScopedJoinHandle<'_, (crate::tools::ToolResult, u64)>,
+                    ),
+                > = BTreeMap::new();
+                let mut prefetched_bytes = 0_usize;
+                let mut local_doom_counts = prefetch_env
+                    .as_ref()
+                    .map(|env| env.doom_loop_counts.clone())
+                    .unwrap_or_default();
+                let mut prefetch_barrier_tripped = false;
+                let mut prefetch_call_order: Vec<String> = Vec::new();
+                let mut prefetch_call_names: BTreeMap<String, String> = BTreeMap::new();
+                let completion = self.backend.complete_with_request_control(
+                    request,
+                    &mut control,
+                    &mut |event| {
                         let now = unix_time_ms();
                         if first_token_ms.is_none()
                             && matches!(
@@ -5730,40 +5814,207 @@ impl Agent {
                                 ProviderEvent::TextDelta { .. }
                                     | ProviderEvent::ReasoningDelta { .. }
                                     | ProviderEvent::ToolCallDelta { .. }
+                                    | ProviderEvent::ToolCallReady { .. }
                             )
                         {
                             first_token_ms = Some(now);
                         }
-                        if let ProviderEvent::ReasoningDelta { ref delta } = event
-                            && !delta.is_empty()
-                        {
-                            if reasoning_started_ms.is_none() {
-                                reasoning_started_ms = Some(now);
+                        match &event {
+                            ProviderEvent::TextDelta { delta } if !delta.is_empty() => {
+                                if first_visible_text_ms.is_none() {
+                                    first_visible_text_ms = Some(now);
+                                }
                             }
-                            reasoning_completed_ms = Some(now);
-                            if reasoning_content.len() < MAX_PERSISTED_REASONING_BYTES {
-                                let remaining =
-                                    MAX_PERSISTED_REASONING_BYTES - reasoning_content.len();
-                                if delta.len() <= remaining {
-                                    reasoning_content.push_str(delta);
-                                } else {
-                                    let mut cut = remaining;
-                                    while cut > 0 && !delta.is_char_boundary(cut) {
-                                        cut -= 1;
+                            ProviderEvent::ReasoningDelta { delta } if !delta.is_empty() => {
+                                if first_reasoning_ms.is_none() {
+                                    first_reasoning_ms = Some(now);
+                                }
+                                if reasoning_started_ms.is_none() {
+                                    reasoning_started_ms = Some(now);
+                                }
+                                reasoning_completed_ms = Some(now);
+                                if reasoning_content.len() < MAX_PERSISTED_REASONING_BYTES {
+                                    let remaining =
+                                        MAX_PERSISTED_REASONING_BYTES - reasoning_content.len();
+                                    if delta.len() <= remaining {
+                                        reasoning_content.push_str(delta);
+                                    } else {
+                                        let mut cut = remaining;
+                                        while cut > 0 && !delta.is_char_boundary(cut) {
+                                            cut -= 1;
+                                        }
+                                        reasoning_content.push_str(&delta[..cut]);
+                                        reasoning_truncated = true;
                                     }
-                                    reasoning_content.push_str(&delta[..cut]);
+                                } else {
                                     reasoning_truncated = true;
                                 }
-                            } else {
-                                reasoning_truncated = true;
                             }
+                            ProviderEvent::ToolCallDelta { call_id, name, .. } => {
+                                if let Some(env) = &prefetch_env {
+                                    observe_prefetch_call(
+                                        &mut prefetch_barrier_tripped,
+                                        &mut prefetch_call_order,
+                                        &mut prefetch_call_names,
+                                        &env.eligible_tools,
+                                        call_id.as_deref(),
+                                        name.as_deref(),
+                                    );
+                                }
+                            }
+                            ProviderEvent::ToolCallReady {
+                                call_id,
+                                name,
+                                arguments,
+                            } => {
+                                if first_complete_tool_call_ms.is_none() {
+                                    first_complete_tool_call_ms = Some(now);
+                                }
+                                if let Some(env) = &prefetch_env {
+                                    observe_prefetch_call(
+                                        &mut prefetch_barrier_tripped,
+                                        &mut prefetch_call_order,
+                                        &mut prefetch_call_names,
+                                        &env.eligible_tools,
+                                        Some(call_id.as_str()),
+                                        Some(name.as_str()),
+                                    );
+                                    if !prefetch_barrier_tripped
+                                        && !prefetch_cancel
+                                            .load(std::sync::atomic::Ordering::Acquire)
+                                        && !is_cancelled()
+                                        && !active_prefetches.contains_key(call_id)
+                                        && active_prefetches.len() < env.max_concurrency
+                                        && env.eligible_tools.contains(name)
+                                        && arguments.is_object()
+                                        && prefetch_leading_prefix_eligible(
+                                            &prefetch_call_order,
+                                            &prefetch_call_names,
+                                            &env.eligible_tools,
+                                        )
+                                    {
+                                        let candidate = crate::tools::ToolCall {
+                                            id: call_id.clone(),
+                                            name: name.clone(),
+                                            arguments: arguments.clone(),
+                                        };
+                                        let call_size = serde_json::to_vec(&candidate)
+                                            .map_or(usize::MAX, |bytes| bytes.len());
+                                        let signature = format!(
+                                            "{}\u{0}{}",
+                                            candidate.name,
+                                            serde_json::to_string(&candidate.arguments)
+                                                .unwrap_or_default()
+                                        );
+                                        let projected_doom = local_doom_counts
+                                            .get(&signature)
+                                            .copied()
+                                            .unwrap_or(0)
+                                            .saturating_add(1);
+                                        if call_size <= crate::tools::MAX_TOOL_CALL_BYTES
+                                            && prefetched_bytes.saturating_add(call_size)
+                                                <= MAX_PROVIDER_BATCH_BYTES
+                                            && projected_doom <= DOOM_LOOP_THRESHOLD
+                                        {
+                                            prefetched_bytes =
+                                                prefetched_bytes.saturating_add(call_size);
+                                            local_doom_counts.retain(|key, _| key == &signature);
+                                            local_doom_counts.insert(signature, projected_doom);
+                                            let registry = std::sync::Arc::clone(&env.registry);
+                                            let context = env.context.clone();
+                                            let policy = env.policy;
+                                            let call_for_thread = candidate.clone();
+                                            let cancel_ref = &prefetch_cancel;
+                                            let handle = scope.spawn(move || {
+                                                crate::tool_runtime::execute_prefetched_readonly(
+                                                    &registry,
+                                                    &context,
+                                                    policy,
+                                                    &call_for_thread,
+                                                    &|| {
+                                                        cancel_ref.load(
+                                                            std::sync::atomic::Ordering::Acquire,
+                                                        )
+                                                    },
+                                                )
+                                            });
+                                            active_prefetches
+                                                .insert(call_id.clone(), (candidate, handle));
+                                        }
+                                    }
+                                }
+                            }
+                            ProviderEvent::ToolCallDone { .. } => {
+                                if first_complete_tool_call_ms.is_none() {
+                                    first_complete_tool_call_ms = Some(now);
+                                }
+                            }
+                            _ => {}
                         }
                         provider_sink(event)?;
                         Ok(())
+                    },
+                );
+                let keep_prefetches = completion.as_ref().is_ok_and(|done| {
+                    !is_cancelled()
+                        && done.refusal.is_none()
+                        && done.stop_reason != crate::backend::StopReason::Length
+                        && !done.tool_calls.is_empty()
+                });
+                if !keep_prefetches {
+                    prefetch_cancel.store(true, std::sync::atomic::Ordering::Release);
+                    for (call_id, (_, handle)) in active_prefetches {
+                        speculatively_discarded_ids.insert(call_id);
+                        let _ = handle.join();
+                    }
+                } else {
+                    let final_calls = &completion.as_ref().expect("checked ok").tool_calls;
+                    let eligible_prefix_len = prefetch_env.as_ref().map_or(0, |env| {
+                        final_calls
+                            .iter()
+                            .take_while(|final_call| env.eligible_tools.contains(&final_call.name))
+                            .count()
                     });
+                    for (call_id, (candidate, handle)) in active_prefetches {
+                        let matches_final = final_calls
+                            .iter()
+                            .take(eligible_prefix_len)
+                            .any(|final_call| {
+                                final_call.id == candidate.id
+                                    && final_call.name == candidate.name
+                                    && final_call.arguments == candidate.arguments
+                            });
+                        if matches_final {
+                            match handle.join() {
+                                Ok((result, duration_ms)) => {
+                                    prefetched_outputs.insert(
+                                        call_id,
+                                        PrefetchedReadOnlyOutput {
+                                            call: candidate,
+                                            result,
+                                            duration_ms,
+                                        },
+                                    );
+                                }
+                                Err(_) => {
+                                    speculatively_discarded_ids.insert(call_id);
+                                }
+                            }
+                        } else {
+                            prefetch_cancel.store(true, std::sync::atomic::Ordering::Release);
+                            let _ = handle.join();
+                            speculatively_discarded_ids.insert(call_id);
+                        }
+                    }
+                }
+                completion
+            });
             let timing = crate::trajectory::RequestTiming {
                 started_ms,
                 first_token_ms,
+                first_reasoning_ms,
+                first_visible_text_ms,
+                first_complete_tool_call_ms,
                 completed_ms: unix_time_ms(),
             };
             let reasoning_duration_ms = match (reasoning_started_ms, reasoning_completed_ms) {
@@ -5954,9 +6205,16 @@ impl Agent {
             if completion.stop_reason == crate::backend::StopReason::Length {
                 for call in &calls {
                     refused.entry(call.id.clone()).or_insert_with(|| {
-                        "output token limit reached; this tool call was cut off and was not \
-                         executed. Retry with a shorter response"
-                            .to_owned()
+                        if speculatively_discarded_ids.contains(&call.id) {
+                            "output token limit reached (finish_reason=length); this tool call \
+                             was cut off after speculative read-only prefetching, and its output \
+                             was discarded without being used. Retry with a shorter response"
+                                .to_owned()
+                        } else {
+                            "output token limit reached; this tool call was cut off and was not \
+                             executed. Retry with a shorter response"
+                                .to_owned()
+                        }
                     });
                 }
             }
@@ -6043,6 +6301,7 @@ impl Agent {
                     &calls,
                     &evidence,
                     concurrency,
+                    &mut prefetched_outputs,
                     is_cancelled,
                 )?;
                 for id in &batch_ids {
@@ -6106,6 +6365,32 @@ impl Agent {
                         "preceding send_artifact failed; resolve the artifact error before sending the final user message",
                         ToolInvocationOutcome::Failed,
                     )
+                } else if let Some(prefetched) = prefetched_outputs
+                    .remove(&call.id)
+                    .filter(|entry| {
+                        entry.call.name == call.name && entry.call.arguments == call.arguments
+                    })
+                {
+                    match self.finish_prefetched_tool(
+                        turn_id,
+                        &call,
+                        &operation_id,
+                        &mut evidence,
+                        prefetched,
+                        is_cancelled,
+                    ) {
+                        Ok(invocation) => invocation,
+                        Err(error) => {
+                            let result = tool_failure(
+                                &call,
+                                crate::tools::ToolErrorCode::Internal,
+                                &error.to_string(),
+                                ToolInvocationOutcome::Failed,
+                            );
+                            stop = Some(error);
+                            result
+                        }
+                    }
                 } else {
                     match self.invoke_tool(
                         turn_id,
@@ -6242,6 +6527,133 @@ impl Agent {
         Err(AgentError::ToolLoopLimit(max_iterations))
     }
 
+    /// Whether closed `ReadOnly` tool calls are pre-executed during SSE
+    /// streaming upon `ProviderEvent::ToolCallReady` (defaults to `true`).
+    pub const fn streaming_readonly_tool_prefetch(&self) -> bool {
+        self.streaming_readonly_tool_prefetch
+    }
+
+    /// Builder-style toggle for streaming `ReadOnly` tool pre-execution.
+    pub fn with_streaming_readonly_tool_prefetch(mut self, enabled: bool) -> Self {
+        self.streaming_readonly_tool_prefetch = enabled;
+        self
+    }
+
+    /// Toggle streaming `ReadOnly` tool pre-execution while the agent is idle.
+    pub fn set_streaming_readonly_tool_prefetch(&mut self, enabled: bool) -> Result<(), AgentError> {
+        if self.phase != AgentPhase::Idle {
+            return Err(AgentError::NotIdle);
+        }
+        self.streaming_readonly_tool_prefetch = enabled;
+        Ok(())
+    }
+
+    fn build_readonly_prefetch_env(
+        &self,
+        turn_id: &str,
+        input_segment: u64,
+    ) -> Option<ReadOnlyPrefetchEnv> {
+        if !self.streaming_readonly_tool_prefetch {
+            return None;
+        }
+        let runtime = self.tools.as_ref()?;
+        if runtime.sequential
+            || runtime.worker_binding.is_some()
+            || runtime.context.policy_evidence().is_some()
+            || !runtime.policy.allows(crate::tools::ToolSideEffect::ReadOnly)
+            || self.extensions.as_ref().is_some_and(|extensions| {
+                extensions.has_hook(crate::extension_runtime::HookKind::BeforeTool)
+                    || extensions.has_hook(crate::extension_runtime::HookKind::AfterTool)
+            })
+        {
+            return None;
+        }
+        let skills = self.turn_skills();
+        let eligible_tools: BTreeSet<String> = runtime
+            .registry
+            .definitions()
+            .into_iter()
+            .filter(|def| {
+                def.side_effect == crate::tools::ToolSideEffect::ReadOnly
+                    && runtime.registry.execution_mode(&def.name)
+                        == crate::tools::ToolExecutionMode::Parallel
+                    && def.name != "read_tool_output"
+                    && skills.tool_allowed(&def.name)
+                    && runtime.approval_policy.decide_after_preflight(
+                        crate::tools::ToolSideEffect::ReadOnly,
+                        &def.name,
+                        false,
+                    ) == Some(ApprovalDecision::Allow)
+            })
+            .map(|def| def.name)
+            .collect();
+        if eligible_tools.is_empty() {
+            return None;
+        }
+        let available = self.governance.as_ref().map_or(
+            crate::governance::ResourceLimits::default().max_concurrency,
+            |ledger| {
+                ledger
+                    .limits()
+                    .max_concurrency
+                    .saturating_sub(ledger.usage().concurrency)
+                    .saturating_add(1)
+            },
+        );
+        let max_concurrency = (available as usize).min(crate::tool_runtime::MAX_BATCH_CALLS);
+        if max_concurrency == 0 {
+            return None;
+        }
+        let context = runtime.context.clone().with_call_invocation(
+            crate::tools::CallInvocationMeta {
+                session_id: self.session.session_id().to_owned(),
+                turn_id: turn_id.to_owned(),
+                call_id: String::new(),
+                input_segment,
+                delivery_conclude_eligible: false,
+            },
+            None,
+        );
+        Some(ReadOnlyPrefetchEnv {
+            registry: std::sync::Arc::clone(&runtime.registry),
+            context,
+            policy: runtime.policy,
+            eligible_tools,
+            doom_loop_counts: runtime.doom_loop_counts.clone(),
+            max_concurrency,
+        })
+    }
+
+    fn finish_prefetched_tool<F: Fn() -> bool>(
+        &mut self,
+        turn_id: &str,
+        call: &crate::tools::ToolCall,
+        operation_id: &str,
+        evidence: &mut ToolExecutionEvidence,
+        prefetched: PrefetchedReadOnlyOutput,
+        is_cancelled: &F,
+    ) -> Result<ToolInvocation, AgentError> {
+        match self.prepare_tool(turn_id, call, operation_id, evidence, is_cancelled)? {
+            PreparedTool::Rejected(invocation) => Ok(invocation),
+            PreparedTool::Execute(_) => {
+                let runtime = self.tools.as_ref().expect("configured registry");
+                let side_effect = runtime
+                    .registry
+                    .definition(&call.name)
+                    .map(|d| d.side_effect);
+                let mut invocation = Self::finish_tool_result(
+                    &runtime.context,
+                    call,
+                    side_effect,
+                    prefetched.result,
+                    None,
+                );
+                invocation.duration_ms = Some(prefetched.duration_ms);
+                Ok(invocation)
+            }
+        }
+    }
+
     /// Force whole-batch serialization even for otherwise parallel read tools.
     pub fn set_tool_batch_sequential(&mut self, sequential: bool) -> Result<(), AgentError> {
         if self.phase != AgentPhase::Idle {
@@ -6294,6 +6706,7 @@ impl Agent {
         calls: &[crate::tools::ToolCall],
         evidence: &ToolExecutionEvidence,
         concurrency: usize,
+        prefetched_outputs: &mut BTreeMap<String, PrefetchedReadOnlyOutput>,
         is_cancelled: &F,
     ) -> Result<(), AgentError> {
         use crate::tool_runtime::{ToolBatchDecision, ToolBatchOptions, execute_tool_batch};
@@ -6330,9 +6743,11 @@ impl Agent {
                 .iter()
                 .map(|call| tool_operation_id(turn_id, &call.id))
                 .collect();
-            let mut rejected: Vec<Option<ToolInvocation>> =
+            let mut precomputed: Vec<Option<ToolInvocation>> =
                 (0..calls.len()).map(|_| None).collect();
-            for (call, operation_id) in calls.iter().zip(&operations) {
+            let mut unprefetched_indices: Vec<usize> = Vec::new();
+            let mut unprefetched_calls: Vec<crate::tools::ToolCall> = Vec::new();
+            for (index, (call, operation_id)) in calls.iter().zip(&operations).enumerate() {
                 emit_tool_event(
                     &mut self.events,
                     self.live_tool_sink.as_ref(),
@@ -6349,87 +6764,123 @@ impl Agent {
                         turn_id: turn_id.to_owned(),
                         retry_requires_confirmation: true,
                     })?;
-            }
-            let halted = std::cell::Cell::new(false);
-            let mut preparation_error = None;
-            let owner = std::cell::RefCell::new(&mut *self);
-            let input_failure = std::cell::RefCell::new(None);
-            let batch = execute_tool_batch(
-                &registry,
-                &context,
-                policy,
-                calls,
-                ToolBatchOptions {
-                    max_concurrency: concurrency,
-                    ..Default::default()
-                },
-                &|| {
-                    let cancelled = halted.get() || is_cancelled();
-                    if let Ok(mut agent) = owner.try_borrow_mut() {
-                        let port = agent.input_port.clone();
-                        if let Err(error) = port.service(&mut agent.session, turn_id, cancelled) {
-                            *input_failure.borrow_mut() = Some(error.to_string());
-                            halted.set(true);
-                        }
-                    }
-                    cancelled || halted.get()
-                },
-                &mut |call| {
-                    let index = calls
-                        .iter()
-                        .position(|item| item.id == call.id)
-                        .expect("source call");
-                    let prepared = owner.borrow_mut().prepare_tool(
+                if let Some(prefetched) = prefetched_outputs
+                    .remove(&call.id)
+                    .filter(|entry| {
+                        entry.call.name == call.name && entry.call.arguments == call.arguments
+                    })
+                {
+                    let invocation = self.finish_prefetched_tool(
                         turn_id,
                         call,
-                        &operations[index],
+                        operation_id,
                         &mut evidence[index],
+                        prefetched,
                         is_cancelled,
-                    );
-                    let invocation = match prepared {
-                        Ok(PreparedTool::Execute(decision)) => {
-                            return decision;
-                        }
-                        Ok(PreparedTool::Rejected(invocation)) => invocation,
-                        Err(error) => {
-                            let invocation = tool_failure(
-                                call,
-                                ToolErrorCode::Internal,
-                                &error.to_string(),
-                                ToolInvocationOutcome::Failed,
-                            );
-                            preparation_error = Some(error);
-                            halted.set(true);
-                            invocation
-                        }
-                    };
-                    if invocation.outcome == ToolInvocationOutcome::Cancelled {
-                        halted.set(true);
-                    }
-                    let ToolResult::Error { error, .. } = &invocation.result else {
-                        unreachable!("rejection result")
-                    };
-                    let decision = ToolBatchDecision::Reject(error.clone());
-                    rejected[index] = Some(invocation);
-                    decision
-                },
-            )
-            .map_err(|error| AgentError::InvalidTurn(error.to_string()))?;
-            let mut stop =
-                preparation_error.or_else(|| input_failure.into_inner().map(AgentError::Recovery));
-            for (index, (call, raw)) in calls.iter().zip(batch.results).enumerate() {
-                let mut invocation = rejected[index].take().unwrap_or_else(|| {
-                    Self::finish_tool_result(
-                        &context,
-                        call,
-                        registry.definition(&call.name).map(|d| d.side_effect),
-                        raw,
-                        None,
-                    )
-                });
-                if invocation.duration_ms.is_none() {
-                    invocation.duration_ms = batch.durations_ms.get(index).copied().flatten();
+                    )?;
+                    precomputed[index] = Some(invocation);
+                } else {
+                    unprefetched_indices.push(index);
+                    unprefetched_calls.push(call.clone());
                 }
+            }
+            let mut stop: Option<AgentError> = None;
+            if !unprefetched_calls.is_empty() {
+                let mut rejected: Vec<Option<ToolInvocation>> =
+                    (0..unprefetched_calls.len()).map(|_| None).collect();
+                let halted = std::cell::Cell::new(false);
+                let mut preparation_error = None;
+                let owner = std::cell::RefCell::new(&mut *self);
+                let input_failure = std::cell::RefCell::new(None);
+                let batch = execute_tool_batch(
+                    &registry,
+                    &context,
+                    policy,
+                    &unprefetched_calls,
+                    ToolBatchOptions {
+                        max_concurrency: concurrency.min(unprefetched_calls.len()),
+                        ..Default::default()
+                    },
+                    &|| {
+                        let cancelled = halted.get() || is_cancelled();
+                        if let Ok(mut agent) = owner.try_borrow_mut() {
+                            let port = agent.input_port.clone();
+                            if let Err(error) = port.service(&mut agent.session, turn_id, cancelled)
+                            {
+                                *input_failure.borrow_mut() = Some(error.to_string());
+                                halted.set(true);
+                            }
+                        }
+                        cancelled || halted.get()
+                    },
+                    &mut |call| {
+                        let local_index = unprefetched_calls
+                            .iter()
+                            .position(|item| item.id == call.id)
+                            .expect("source call");
+                        let orig_index = unprefetched_indices[local_index];
+                        let prepared = owner.borrow_mut().prepare_tool(
+                            turn_id,
+                            call,
+                            &operations[orig_index],
+                            &mut evidence[orig_index],
+                            is_cancelled,
+                        );
+                        let invocation = match prepared {
+                            Ok(PreparedTool::Execute(decision)) => {
+                                return decision;
+                            }
+                            Ok(PreparedTool::Rejected(invocation)) => invocation,
+                            Err(error) => {
+                                let invocation = tool_failure(
+                                    call,
+                                    ToolErrorCode::Internal,
+                                    &error.to_string(),
+                                    ToolInvocationOutcome::Failed,
+                                );
+                                preparation_error = Some(error);
+                                halted.set(true);
+                                invocation
+                            }
+                        };
+                        if invocation.outcome == ToolInvocationOutcome::Cancelled {
+                            halted.set(true);
+                        }
+                        let ToolResult::Error { error, .. } = &invocation.result else {
+                            unreachable!("rejection result")
+                        };
+                        let decision = ToolBatchDecision::Reject(error.clone());
+                        rejected[local_index] = Some(invocation);
+                        decision
+                    },
+                )
+                .map_err(|error| AgentError::InvalidTurn(error.to_string()))?;
+                stop = preparation_error
+                    .or_else(|| input_failure.into_inner().map(AgentError::Recovery));
+                for (local_index, (call, raw)) in
+                    unprefetched_calls.iter().zip(batch.results).enumerate()
+                {
+                    let orig_index = unprefetched_indices[local_index];
+                    let mut invocation = rejected[local_index].take().unwrap_or_else(|| {
+                        Self::finish_tool_result(
+                            &context,
+                            call,
+                            registry.definition(&call.name).map(|d| d.side_effect),
+                            raw,
+                            None,
+                        )
+                    });
+                    if invocation.duration_ms.is_none() {
+                        invocation.duration_ms =
+                            batch.durations_ms.get(local_index).copied().flatten();
+                    }
+                    precomputed[orig_index] = Some(invocation);
+                }
+            }
+            for (index, call) in calls.iter().enumerate() {
+                let invocation = precomputed[index]
+                    .take()
+                    .expect("every call resolved via prefetch or batch");
                 self.persist_tool_invocation(
                     turn_id,
                     call,

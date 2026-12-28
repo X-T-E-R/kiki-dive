@@ -36,8 +36,6 @@ pub mod telemetry;
 mod tls;
 #[cfg(all(feature = "tray", feature = "byok", feature = "i18n"))]
 pub mod tray;
-#[cfg(all(feature = "tui", feature = "byok", feature = "i18n"))]
-pub mod tui;
 #[rustfmt::skip]
 pub mod ui_copy;
 #[cfg(all(test, target_os = "linux"))]

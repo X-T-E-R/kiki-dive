@@ -269,6 +269,35 @@ fn validate_header_value(name: &str, value: &str) -> Result<(), CprError> {
     Ok(())
 }
 
+fn format_http_error(
+    endpoint: &str,
+    request_url: Option<&str>,
+    status: u16,
+    allow: Option<&str>,
+    message: &str,
+    code: Option<&str>,
+) -> String {
+    let target = match request_url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(url) => {
+            let method = endpoint.split_whitespace().next().unwrap_or("");
+            if method.is_empty() {
+                url.to_owned()
+            } else {
+                format!("{method} {url}")
+            }
+        }
+        None => endpoint.to_owned(),
+    };
+    let allow_suffix = match allow.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(value) => format!(" (allow={value})"),
+        None => String::new(),
+    };
+    format!(
+        "Skydive {target} returned HTTP {status}{allow_suffix}: {message} ({})",
+        code.unwrap_or("http_error")
+    )
+}
+
 /// Structured error type for every CPR control-plane call.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum CprError {
@@ -298,13 +327,15 @@ pub enum CprError {
         message: String,
         connect_failure: bool,
     },
-    #[error("Skydive {endpoint} returned HTTP {status}: {} ({})", message, code.as_deref().unwrap_or("http_error"))]
+    #[error("{}", format_http_error(endpoint, request_url.as_deref(), *status, allow.as_deref(), message, code.as_deref()))]
     Http {
         endpoint: &'static str,
         status: u16,
         code: Option<String>,
         message: String,
         retryable: bool,
+        request_url: Option<String>,
+        allow: Option<String>,
     },
     #[error("Skydive {endpoint} returned an invalid HTTP {status} response: {reason}")]
     InvalidResponse {
@@ -1198,6 +1229,16 @@ pub fn map_signaling_status(
     response_code: Option<String>,
     response_message: Option<String>,
 ) -> CprError {
+    map_signaling_status_with_meta(status, response_code, response_message, None, None)
+}
+
+fn map_signaling_status_with_meta(
+    status: u16,
+    response_code: Option<String>,
+    response_message: Option<String>,
+    request_url: Option<String>,
+    allow: Option<String>,
+) -> CprError {
     let default_code = match status {
         400 => "invalid_request",
         401 => "unauthorized",
@@ -1228,6 +1269,8 @@ pub fn map_signaling_status(
         code: Some(code),
         message,
         retryable,
+        request_url,
+        allow,
     }
 }
 
@@ -1236,6 +1279,8 @@ fn map_control_status(
     status: u16,
     response_code: Option<String>,
     response_message: Option<String>,
+    request_url: Option<String>,
+    allow: Option<String>,
 ) -> CprError {
     let default_code = match status {
         400 => "invalid_request",
@@ -1262,6 +1307,8 @@ fn map_control_status(
         code: Some(code),
         message,
         retryable,
+        request_url,
+        allow,
     }
 }
 
@@ -1445,6 +1492,7 @@ impl CprHttpClient {
         let media_mode = self.config.media_mode;
         let send_media_mode_header = self.config.send_media_mode_header;
         let body = Bytes::copy_from_slice(offer_body);
+        let request_url = url.clone();
         let response = {
             let bearer = self.bearer_header();
             let user_agent = self.config.user_agent.clone();
@@ -1466,17 +1514,19 @@ impl CprHttpClient {
             })
             .await?
         };
-        self.handle_signaling_response(response).await
+        self.handle_signaling_response(response, request_url).await
     }
 
     async fn handle_signaling_response(
         &self,
         response: reqwest::Response,
+        request_url: String,
     ) -> Result<SignalingAnswer, CprError> {
         let status = response.status().as_u16();
         let secret = self.config.api_key.expose_secret();
         let echoed_media_mode = header_string(response.headers(), X_CPR_SKYDIVE_MEDIA_MODE_HEADER);
         let cache_expires_at = header_string(response.headers(), OPENAI_CACHE_EXPIRES_AT_HEADER);
+        let allow = header_string(response.headers(), "allow");
         if (200..300).contains(&status) {
             // 2xx zero-retry invariant: every failure below is terminal.
             let body = match read_bounded_body(response, MAX_SIGNALING_RESPONSE_BYTES).await {
@@ -1505,7 +1555,7 @@ impl CprHttpClient {
                     endpoint: ENDPOINT_P1,
                     status,
                     code: Some("unexpected_success_status".to_owned()),
-                    reason: format!("expected HTTP 201 but received HTTP {status}"),
+                    reason: format!("POST {request_url} expected HTTP 201 but received HTTP {status}"),
                 });
             }
             return parse_signaling_answer(status, &body, echoed_media_mode, cache_expires_at);
@@ -1515,12 +1565,19 @@ impl CprHttpClient {
             .await
             .unwrap_or_default();
         let (code, message) = parse_error_envelope(&error_body, secret);
-        Err(map_signaling_status(status, code, message))
+        Err(map_signaling_status_with_meta(
+            status,
+            code,
+            message,
+            Some(request_url),
+            allow,
+        ))
     }
 
     /// P2: fetches the account's Primary Dot, bypassing the short-TTL cache.
     pub async fn fetch_primary_dot(&self) -> Result<PrimaryDotResponse, CprError> {
         let url = format!("{}/backend-api/tbo/primary", self.base_url);
+        let request_url = url.clone();
         let response = {
             let bearer = self.bearer_header();
             self.send_with_routes(ENDPOINT_P2, P2_TIMEOUT, move |client| {
@@ -1534,6 +1591,7 @@ impl CprHttpClient {
         };
         let status = response.status().as_u16();
         let secret = self.config.api_key.expose_secret();
+        let allow = header_string(response.headers(), "allow");
         if (200..300).contains(&status) {
             let body = match read_bounded_body(response, MAX_SIGNALING_RESPONSE_BYTES).await {
                 Ok(body) => body,
@@ -1570,7 +1628,14 @@ impl CprHttpClient {
             .await
             .unwrap_or_default();
         let (code, message) = parse_error_envelope(&error_body, secret);
-        Err(map_control_status(ENDPOINT_P2, status, code, message))
+        Err(map_control_status(
+            ENDPOINT_P2,
+            status,
+            code,
+            message,
+            Some(request_url),
+            allow,
+        ))
     }
 
     /// Returns the cached `dot_id` or performs a P2 lookup, caching positive
@@ -1630,6 +1695,7 @@ impl CprHttpClient {
         } else {
             format!("{}/backend-api/wham/usage", self.base_url)
         };
+        let request_url = url.clone();
         let response = {
             let bearer = self.bearer_header();
             self.send_with_routes(ENDPOINT_P3, P3_TIMEOUT, move |client| {
@@ -1645,6 +1711,7 @@ impl CprHttpClient {
         };
         let status = response.status().as_u16();
         let secret = self.config.api_key.expose_secret();
+        let allow = header_string(response.headers(), "allow");
         if (200..300).contains(&status) {
             let body = match read_bounded_body(response, MAX_SIGNALING_RESPONSE_BYTES).await {
                 Ok(body) => body,
@@ -1681,7 +1748,14 @@ impl CprHttpClient {
             .await
             .unwrap_or_default();
         let (code, message) = parse_error_envelope(&error_body, secret);
-        Err(map_control_status(ENDPOINT_P3, status, code, message))
+        Err(map_control_status(
+            ENDPOINT_P3,
+            status,
+            code,
+            message,
+            Some(request_url),
+            allow,
+        ))
     }
 
     /// P4: submits session feedback with exactly the four official keys.
@@ -1705,6 +1779,7 @@ impl CprHttpClient {
             "{}/backend-api/conversation/voice/skydive/feedback/complete",
             self.base_url
         );
+        let request_url = url.clone();
         let body = Bytes::from(body);
         let response = {
             let bearer = self.bearer_header();
@@ -1720,6 +1795,7 @@ impl CprHttpClient {
         };
         let status = response.status().as_u16();
         let secret = self.config.api_key.expose_secret();
+        let allow = header_string(response.headers(), "allow");
         if (200..300).contains(&status) {
             let body = match read_bounded_body(response, MAX_SIGNALING_RESPONSE_BYTES).await {
                 Ok(body) => body,
@@ -1748,7 +1824,197 @@ impl CprHttpClient {
             .await
             .unwrap_or_default();
         let (code, message) = parse_error_envelope(&error_body, secret);
-        Err(map_control_status(ENDPOINT_P4, status, code, message))
+        Err(map_control_status(
+            ENDPOINT_P4,
+            status,
+            code,
+            message,
+            Some(request_url),
+            allow,
+        ))
+    }
+}
+
+/// Outcome of an unauthenticated, zero-generation `POST /realtime/sd` route check
+/// used by `doctor` to verify gateway path alignment without transmitting credentials.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SkydiveRouteProbe {
+    ReachableAuthRequired {
+        url: String,
+        status: u16,
+    },
+    MethodNotAllowed {
+        url: String,
+        status: u16,
+        allow: Option<String>,
+    },
+    HtmlResponse {
+        url: String,
+        status: u16,
+        content_type: Option<String>,
+    },
+    NotFound {
+        url: String,
+        status: u16,
+    },
+    UnexpectedStatus {
+        url: String,
+        status: u16,
+        allow: Option<String>,
+    },
+    NetworkError {
+        url: String,
+        message: String,
+    },
+}
+
+/// Perform an unauthenticated, zero-generation route probe against `<base_url>/realtime/sd`.
+///
+/// Never sends an `Authorization` header and never submits an SDP offer.
+pub async fn probe_skydive_signaling_route(base_url: &str) -> SkydiveRouteProbe {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let url = format!("{trimmed}/realtime/sd");
+    let parsed = match Url::parse(&url) {
+        Ok(u) if matches!(u.scheme(), "http" | "https") && u.host_str().is_some() => u,
+        _ => {
+            return SkydiveRouteProbe::NetworkError {
+                url,
+                message: "invalid Skydive gateway URL".to_owned(),
+            };
+        }
+    };
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let loopback = host == "localhost"
+        || host == "::1"
+        || host == "[::1]"
+        || host
+            .parse::<IpAddr>()
+            .map(|addr| addr.is_loopback())
+            .unwrap_or(false);
+    let routes = build_route_plan(None);
+    let mut last_err = String::from("no route available");
+    let mut response_opt = None;
+    for route in routes {
+        let mut builder = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .connect_timeout(route.connect_timeout)
+            .redirect(reqwest::redirect::Policy::none());
+        if route.http1_only {
+            builder = builder.http1_only();
+        }
+        if let Some(proxy_url) = &route.proxy {
+            let Ok(proxy) = reqwest::Proxy::all(proxy_url) else {
+                continue;
+            };
+            builder = builder.proxy(proxy);
+        } else {
+            builder = builder.no_proxy();
+            if !loopback {
+                builder = builder.local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+            }
+        }
+        let Ok(client) = builder.build() else {
+            continue;
+        };
+        match client
+            .post(&url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header(reqwest::header::USER_AGENT, DEFAULT_SKYDIVE_USER_AGENT)
+            .body(Bytes::new())
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                response_opt = Some(resp);
+                break;
+            }
+            Err(err) => {
+                let pre_connect = err.is_connect();
+                last_err = format!("{err} ({})", route.label);
+                if !pre_connect {
+                    break;
+                }
+            }
+        }
+    }
+    let Some(response) = response_opt else {
+        return SkydiveRouteProbe::NetworkError {
+            url,
+            message: last_err,
+        };
+    };
+    let status = response.status().as_u16();
+    let allow = header_string(response.headers(), "allow");
+    let content_type = header_string(response.headers(), "content-type");
+    let content_type_is_html = content_type
+        .as_deref()
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"));
+    let body = match read_bounded_body(response, 4096).await {
+        Ok(bytes) => bytes,
+        Err(BodyReadError::TooLarge) => {
+            if status == 405 {
+                return SkydiveRouteProbe::MethodNotAllowed { url, status, allow };
+            }
+            if content_type_is_html {
+                return SkydiveRouteProbe::HtmlResponse {
+                    url,
+                    status,
+                    content_type,
+                };
+            }
+            return SkydiveRouteProbe::NetworkError {
+                url,
+                message: format!("HTTP {status} probe response body exceeded 4096 bytes"),
+            };
+        }
+        Err(BodyReadError::Transport(err)) => {
+            return SkydiveRouteProbe::NetworkError {
+                url,
+                message: format!("HTTP {status} failed reading probe response body: {err}"),
+            };
+        }
+    };
+    let body_text = String::from_utf8_lossy(&body);
+    let body_trim = body_text.trim_start();
+    let looks_html = content_type_is_html
+        || body_trim
+            .get(..15)
+            .is_some_and(|head| head.to_ascii_lowercase().starts_with("<!doctype html"))
+        || body_trim
+            .get(..5)
+            .is_some_and(|head| head.to_ascii_lowercase().starts_with("<html"));
+
+    if status == 405 {
+        return SkydiveRouteProbe::MethodNotAllowed {
+            url,
+            status,
+            allow,
+        };
+    }
+    if looks_html {
+        return SkydiveRouteProbe::HtmlResponse {
+            url,
+            status,
+            content_type,
+        };
+    }
+    if matches!(status, 401 | 403 | 400 | 415 | 422) {
+        return SkydiveRouteProbe::ReachableAuthRequired {
+            url,
+            status,
+        };
+    }
+    if matches!(status, 404 | 410) {
+        return SkydiveRouteProbe::NotFound {
+            url,
+            status,
+        };
+    }
+    SkydiveRouteProbe::UnexpectedStatus {
+        url,
+        status,
+        allow,
     }
 }
 
@@ -2063,5 +2329,116 @@ mod tests {
         );
         let serialized = serde_json::to_value(&parsed).expect("usage json");
         assert!(serialized.get("rate_limit_upsell").is_none());
+    }
+
+    #[tokio::test]
+    async fn post_realtime_sd_405_reports_full_url_and_allow_header() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let secret = "cpr_super_secret_token_value_123456";
+        let serve = async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let resp = "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET,HEAD\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        };
+
+        let cfg = CprClientConfig::new(secret).with_base_url(format!("http://{addr}/prefix"));
+        let client = CprHttpClient::new(cfg).unwrap();
+        let offer = br#"{"session":{"id":"s1"}}"#;
+        let (res, ()) = tokio::join!(client.post_realtime_sd(offer), serve);
+        let err = res.expect_err("405 must fail");
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains(&format!("POST http://{addr}/prefix/realtime/sd returned HTTP 405 (allow=GET,HEAD)")),
+            "unexpected 405 message: {rendered}"
+        );
+        assert!(!rendered.contains(secret), "secret leaked in 405 error: {rendered}");
+    }
+
+    #[tokio::test]
+    async fn probe_skydive_signaling_route_classifies_401_405_and_html_without_credentials() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        for (raw_resp, expected_tag) in [
+            (
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                "auth",
+            ),
+            (
+                "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET,HEAD\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "405",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 27\r\nConnection: close\r\n\r\n<!DOCTYPE html><html></html>",
+                "html",
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let serve = async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                assert!(
+                    !req.contains("authorization:"),
+                    "probe must never send Authorization header"
+                );
+                sock.write_all(raw_resp.as_bytes()).await.unwrap();
+            };
+            let base = format!("http://{addr}");
+            let (probe, ()) = tokio::join!(probe_skydive_signaling_route(&base), serve);
+            match (expected_tag, probe) {
+                ("auth", SkydiveRouteProbe::ReachableAuthRequired { status: 401, .. }) => {}
+                (
+                    "405",
+                    SkydiveRouteProbe::MethodNotAllowed {
+                        status: 405,
+                        allow: Some(ref allow),
+                        ..
+                    },
+                ) if allow == "GET,HEAD" => {}
+                ("html", SkydiveRouteProbe::HtmlResponse { status: 200, .. }) => {}
+                (want, got) => panic!("expected {want}, got {got:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_skydive_signaling_route_does_not_swallow_oversized_body_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let big_body = "x".repeat(5000);
+        let raw_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            big_body.len(),
+            big_body
+        );
+        let serve = async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock.write_all(raw_resp.as_bytes()).await;
+        };
+        let base = format!("http://{addr}");
+        let (probe, ()) = tokio::join!(probe_skydive_signaling_route(&base), serve);
+        match probe {
+            SkydiveRouteProbe::NetworkError { message, .. } => {
+                assert!(
+                    message.contains("exceeded 4096 bytes"),
+                    "expected body size diagnostic, got: {message}"
+                );
+            }
+            other => panic!("expected NetworkError on oversized non-HTML 200 body, got: {other:?}"),
+        }
     }
 }

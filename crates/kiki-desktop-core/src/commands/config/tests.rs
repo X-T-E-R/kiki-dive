@@ -23,35 +23,129 @@ fn config_save_and_reload_persists_feedback_and_media_overrides() {
 }
 
 #[test]
-fn deskdive_toml_unified_and_legacy_config_toml_read_only_fallback() {
+fn config_toml_unified_and_legacy_deskdive_toml_lossless_migration_roundtrip() {
+    // Scenario 1: Legacy deskdive.toml only (with unknown custom fields & comments) ->
+    // cold read + runtime re-read + first save migrates into config.toml losslessly
+    // without modifying or deleting deskdive.toml.
     let tmp = tempfile::tempdir().expect("tempdir");
     let state = DesktopAppState::with_config_dir(tmp.path().to_path_buf());
-    let legacy_path = tmp.path().join("config.toml");
-    let legacy_bytes = b"version = 1\n\n[routing]\n\n[delivery]\nmode = \"text_only\"\n\n[ui.skydive_gateway]\nmedia_mode = \"direct\"\n".to_vec();
-    fs::write(&legacy_path, &legacy_bytes).expect("write legacy config.toml");
+    let legacy_path = tmp.path().join("deskdive.toml");
+    let legacy_raw = concat!(
+        "# user legacy header comment\n",
+        "version = 1\n",
+        "legacy_unknown_top = \"preserve-top\"\n",
+        "\n",
+        "[routing]\n",
+        "\n",
+        "[delivery]\n",
+        "mode = \"text_only\"\n",
+        "\n",
+        "[ui.skydive_gateway]\n",
+        "# keep gateway comment\n",
+        "media_mode = \"direct\"\n",
+        "\n",
+        "[custom_extension]\n",
+        "flag = true\n",
+        "note = \"must-survive\"\n",
+    );
+    let legacy_bytes = legacy_raw.as_bytes().to_vec();
+    fs::write(&legacy_path, &legacy_bytes).expect("write legacy deskdive.toml");
 
+    // Cold read reports legacy_fallback=true and actual source path.
     let (loaded, legacy_fallback, load_err) = state.load_config_checked();
-    assert!(legacy_fallback, "legacy config.toml must be used read-only as fallback");
+    assert!(legacy_fallback, "legacy deskdive.toml must be used read-only as fallback");
     assert!(load_err.is_none());
     assert_eq!(loaded.ui.skydive_gateway.media_mode, SkydiveMediaMode::Direct);
-
-    let mut updated = loaded.clone();
-    updated.control.coexistence.deadband_px = 12;
-    state.save_config(&updated).expect("save unified deskdive.toml");
-    assert!(state.config_path().exists(), "deskdive.toml must be written");
     assert_eq!(
-        fs::read(&legacy_path).expect("read legacy config.toml"),
-        legacy_bytes,
-        "legacy config.toml must never be rewritten"
+        state.config_source_path(),
+        Some((legacy_path.clone(), true)),
+        "config source must point to legacy deskdive.toml before first write"
     );
 
-    let (reloaded, legacy_fallback, load_err) = state.load_config_checked();
+    // Runtime re-read while config.toml still does not exist keeps using legacy fallback
+    // (never falls back to defaults just because config.toml is absent).
+    let snap_before = build_config_snapshot(&state).expect("snapshot before first save");
+    assert!(snap_before.legacy_config_fallback);
+    assert_eq!(
+        snap_before.config_source_path.as_deref(),
+        Some(legacy_path.display().to_string()).as_deref()
+    );
+    assert_eq!(snap_before.config.ui.skydive_gateway.media_mode, SkydiveMediaMode::Direct);
+    let (reread, reread_source, reread_legacy) =
+        deskdive::config::load_readable_config_from_path(&state.config_path())
+            .expect("runtime path reread")
+            .expect("must resolve legacy fallback");
+    assert!(reread_legacy);
+    assert_eq!(reread_source, legacy_path);
+    assert_eq!(reread.config.ui.skydive_gateway.media_mode, SkydiveMediaMode::Direct);
+
+    // First save writes config.toml using legacy deskdive.toml verbatim as base.
+    state
+        .update_config(|cfg| {
+            cfg.control.coexistence.deadband_px = 12;
+            Ok(())
+        })
+        .expect("first save migrates into config.toml");
+    assert!(state.config_path().exists(), "config.toml must be created");
+    assert_eq!(
+        state.config_path().file_name().and_then(|n| n.to_str()),
+        Some("config.toml")
+    );
+    assert_eq!(
+        fs::read(&legacy_path).expect("read legacy deskdive.toml"),
+        legacy_bytes,
+        "legacy deskdive.toml must remain intact as backup and never be deleted or modified"
+    );
+
+    let migrated_raw = fs::read_to_string(state.config_path()).expect("read migrated config.toml");
+    assert!(
+        migrated_raw.contains("# user legacy header comment"),
+        "top comment lost during migration: {migrated_raw}"
+    );
+    assert!(
+        migrated_raw.contains("legacy_unknown_top = \"preserve-top\""),
+        "unknown top-level key lost during migration: {migrated_raw}"
+    );
+    assert!(
+        migrated_raw.contains("# keep gateway comment"),
+        "nested comment lost during migration: {migrated_raw}"
+    );
+    assert!(
+        migrated_raw.contains("[custom_extension]") && migrated_raw.contains("note = \"must-survive\""),
+        "unknown custom table lost during migration: {migrated_raw}"
+    );
+
+    // Scenario 4: Restart / fresh DesktopAppState reloads from config.toml consistently.
+    let restarted = DesktopAppState::with_config_dir(tmp.path().to_path_buf());
+    let (reloaded, legacy_fallback, load_err) = restarted.load_config_checked();
     assert!(!legacy_fallback);
     assert!(load_err.is_none());
     assert_eq!(reloaded.control.coexistence.deadband_px, 12);
     assert_eq!(reloaded.ui.skydive_gateway.media_mode, SkydiveMediaMode::Direct);
+    assert_eq!(
+        restarted.config_source_path(),
+        Some((restarted.config_path(), false))
+    );
 
-    // Full unified config (63A fields) round-trips through deskdive.toml.
+    // Scenario 2: Both config.toml and deskdive.toml exist -> config.toml takes priority.
+    let both_dir = tempfile::tempdir().expect("both_dir");
+    fs::write(
+        both_dir.path().join("deskdive.toml"),
+        "version = 1\n[control.coexistence]\ndeadband_px = 99\n",
+    )
+    .expect("seed legacy deskdive.toml");
+    fs::write(
+        both_dir.path().join("config.toml"),
+        "version = 1\n[control.coexistence]\ndeadband_px = 24\n",
+    )
+    .expect("seed primary config.toml");
+    let both_state = DesktopAppState::with_config_dir(both_dir.path().to_path_buf());
+    let (both_cfg, both_legacy, both_err) = both_state.load_config_checked();
+    assert!(!both_legacy, "config.toml must take precedence over deskdive.toml");
+    assert!(both_err.is_none());
+    assert_eq!(both_cfg.control.coexistence.deadband_px, 24);
+
+    // Full unified config (63A fields) round-trips through config.toml.
     let dir2 = tempfile::tempdir().expect("tempdir2");
     let state2 = DesktopAppState::with_config_dir(dir2.path().to_path_buf());
     let source = r#"
@@ -111,12 +205,12 @@ bitrate_bps = 3000000
 intra_frame_period = 30
 quality_policy = "adaptive"
 "#;
-    fs::write(state2.config_path(), source).expect("write 63A deskdive.toml");
+    fs::write(state2.config_path(), source).expect("write 63A config.toml");
     let (cfg, legacy_fallback, load_err) = state2.load_config_checked();
     assert!(!legacy_fallback);
     assert!(
         load_err.is_none(),
-        "63A deskdive.toml must parse: {:?}",
+        "63A config.toml must parse: {:?}",
         load_err
     );
     assert_eq!(format!("{:?}", cfg.control.default_engine), "Some(Skydive)");
@@ -126,13 +220,40 @@ quality_policy = "adaptive"
     assert_eq!(cfg.delivery.sync_hold_timeout_ms, Some(0));
     assert_eq!(cfg.skydive.access_method, SkydiveAccessMethod::Relay);
     assert_eq!(cfg.skydive.history_retention_days, 14);
-    assert!(!dir2.path().join("config.toml").exists());
+    assert!(!dir2.path().join("deskdive.toml").exists());
 
     state2.save_config(&cfg).expect("roundtrip save");
     let (roundtripped, legacy_fallback, load_err) = state2.load_config_checked();
     assert!(!legacy_fallback);
     assert!(load_err.is_none());
     assert_eq!(roundtripped, cfg);
+
+    // User-visible toast and redacted diagnostics report `config.toml`.
+    let compact_receipt =
+        save_chat_auto_compact_tokens_core(&state2, 320_000).expect("save auto_compact_tokens");
+    assert!(
+        compact_receipt
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("已写入 config.toml")),
+        "toast must reference config.toml: {:?}",
+        compact_receipt.detail
+    );
+    let compact_off =
+        save_chat_auto_compact_tokens_core(&state2, 0).expect("disable auto_compact_tokens");
+    assert!(
+        compact_off
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("已写入 config.toml")),
+        "disable toast must reference config.toml: {:?}",
+        compact_off.detail
+    );
+    let diag_json =
+        crate::commands::export_redacted_diagnostics_inner(&state2).expect("export diagnostics");
+    let diag: serde_json::Value = serde_json::from_str(&diag_json).expect("parse diagnostics");
+    assert_eq!(diag["configFile"], "config.toml");
+    assert_eq!(diag["legacyConfigFallback"], false);
 }
 
 #[test]
@@ -264,7 +385,7 @@ fn save_config_preserves_comments_unknown_fields_and_backs_up_corrupt_toml() {
         .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("deskdive.toml.corrupt-") && n.ends_with(".bak"))
+                .is_some_and(|n| n.starts_with("config.toml.corrupt-") && n.ends_with(".bak"))
         })
         .collect();
     assert_eq!(backups.len(), 1, "expected 1 corrupt backup file, found {backups:?}");
@@ -624,4 +745,239 @@ fn a_change_is_only_told_what_is_missing_of_itself() {
     assert!(concerns("audio_input.mic_device", &changed("audio_input")));
     assert!(concerns("control", &changed("ui.theme")));
     assert!(concerns("watch", &changed("")));
+}
+
+#[tokio::test]
+async fn concurrent_first_writes_from_legacy_deskdive_toml_preserve_both_edits() {
+    use std::sync::Barrier;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let legacy_path = dir.path().join(deskdive::config::LEGACY_CONFIG_FILE_NAME);
+    let legacy_raw = concat!(
+        "# legacy concurrent seed\n",
+        "version = 1\n",
+        "custom_note = \"keep\"\n",
+        "\n",
+        "[control.coexistence]\n",
+        "deadband_px = 18\n",
+    );
+    fs::write(&legacy_path, legacy_raw).expect("seed deskdive.toml");
+
+    let (app_a, _) = test_app(dir.path());
+    let (app_b, _) = test_app(dir.path());
+    assert!(
+        !app_a.config_path().exists(),
+        "config.toml must not exist before concurrent first writes"
+    );
+
+    // Both apps finish `load_config_checked()` from `deskdive.toml` before either
+    // acquires the file lock, deterministically forcing the first-write race.
+    let barrier = Barrier::new(2);
+    let (res_a, res_b) = std::thread::scope(|s| {
+        let a = s.spawn(|| {
+            app_a.try_update_config(|cfg| {
+                barrier.wait();
+                cfg.control.coexistence.deadband_px = 77;
+                Ok(Vec::new())
+            })
+        });
+        let b = s.spawn(|| {
+            app_b.try_update_config(|cfg| {
+                barrier.wait();
+                cfg.local_only = true;
+                Ok(Vec::new())
+            })
+        });
+        (a.join().expect("thread a"), b.join().expect("thread b"))
+    });
+    res_a.map_err(|e| e.message).expect("writer a succeeds");
+    res_b.map_err(|e| e.message).expect("writer b succeeds");
+
+    let config_path = app_a.config_path();
+    assert!(config_path.exists());
+    assert_eq!(
+        fs::read_to_string(&legacy_path).expect("legacy untouched"),
+        legacy_raw
+    );
+    let raw = fs::read_to_string(&config_path).expect("read config.toml");
+    assert!(raw.contains("# legacy concurrent seed"), "{raw}");
+    assert!(raw.contains("custom_note = \"keep\""), "{raw}");
+
+    let reloaded = deskdive::config::load_app_config_lenient(&config_path).expect("reload");
+    assert!(reloaded.invalid_fields.is_empty(), "{:?}", reloaded.invalid_fields);
+    assert_eq!(
+        reloaded.config.control.coexistence.deadband_px, 77,
+        "writer a edit must survive concurrent first write: {raw}"
+    );
+    assert!(
+        reloaded.config.local_only,
+        "writer b edit must survive concurrent first write: {raw}"
+    );
+}
+
+#[tokio::test]
+async fn deleting_imported_phone_with_address_removes_it_cleanly_without_leaving_stale_table() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config_path = dir.path().join(deskdive::config::PRIMARY_CONFIG_FILE_NAME);
+    fs::write(
+        &config_path,
+        concat!(
+            "version = 1\n",
+            "\n",
+            "[targets.devices.phone_r1]\n",
+            "kind = \"android\"\n",
+            "label = \"Phone R1\"\n",
+            "serial = \"PHONE_R1\"\n",
+            "resource_id = \"phone:PHONE_R1\"\n",
+            "address = \"adb:PHONE_R1\"\n",
+        ),
+    )
+    .expect("seed imported phone");
+
+    let (app, _) = test_app(dir.path());
+    let before = build_config_snapshot(&app).expect("before snapshot");
+    assert_eq!(before.config.targets.devices.len(), 1);
+    assert!(before.invalid_fields.is_empty(), "{:?}", before.invalid_fields);
+
+    let receipt = change_config(&app, |cfg| {
+        cfg.targets.devices.remove("phone_r1");
+        Ok(())
+    })
+    .await
+    .expect("delete imported phone");
+    assert!(receipt.rejected.is_empty(), "{:?}", receipt.rejected);
+    assert!(receipt.snapshot.invalid_fields.is_empty(), "{:?}", receipt.snapshot.invalid_fields);
+    assert!(receipt.snapshot.config.targets.devices.is_empty());
+
+    // Independent readback via fresh DesktopApp snapshot AND raw TOML inspection.
+    let (fresh_app, _) = test_app(dir.path());
+    let after = build_config_snapshot(&fresh_app).expect("after snapshot");
+    assert!(after.config.targets.devices.is_empty());
+    assert!(after.invalid_fields.is_empty(), "{:?}", after.invalid_fields);
+    let raw = fs::read_to_string(&config_path).expect("read config.toml");
+    assert!(!raw.contains("phone_r1"), "deleted device header must not linger: {raw}");
+    assert!(!raw.contains("adb:PHONE_R1"), "deleted device address must not linger: {raw}");
+}
+
+#[tokio::test]
+async fn explicit_reset_of_corrupt_utf8_gbk_and_utf16_legacy_deskdive_toml_creates_single_backup_and_recovers() {
+    let cases: [(&str, Vec<u8>); 3] = [
+        (
+            "corrupt_utf8",
+            b"version = 1\n[control\nbroken = true\n".to_vec(),
+        ),
+        (
+            "corrupt_gbk",
+            // GBK-encoded Chinese comment `# 中文注释` + broken TOML (invalid UTF-8 bytes)
+            vec![0x23, 0x20, 0xD6, 0xD0, 0xCE, 0xC4, 0xD7, 0xA2, 0xCA, 0xCD, 0x0A, 0x5B, 0x62, 0x61, 0x64],
+        ),
+        (
+            "corrupt_utf16le",
+            // UTF-16LE BOM + `version = 1\n` (invalid UTF-8 bytes)
+            [0xFFu8, 0xFE]
+                .into_iter()
+                .chain("version = 1\n".encode_utf16().flat_map(u16::to_le_bytes))
+                .collect(),
+        ),
+    ];
+
+    for (label, raw_bytes) in cases {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let legacy_path = dir.path().join(deskdive::config::LEGACY_CONFIG_FILE_NAME);
+        let config_path = dir.path().join(deskdive::config::PRIMARY_CONFIG_FILE_NAME);
+        fs::write(&legacy_path, &raw_bytes).expect("seed corrupt legacy");
+
+        let (app, _) = test_app(dir.path());
+        let before = build_config_snapshot(&app).expect("snapshot before reset");
+        assert!(before.config_read_error.is_some(), "{label}: must report read error");
+        assert!(!before.can_overwrite_config, "{label}: must block normal overwrite");
+
+        let (after, backup_path) =
+            reset_corrupt_config_with_backup_core(&app).expect("explicit reset succeeds");
+        let backup = backup_path.expect("backup path returned");
+        assert!(backup.exists(), "{label}: backup file must exist");
+        assert_eq!(
+            fs::read(&backup).expect("read backup bytes"),
+            raw_bytes,
+            "{label}: backup must preserve exact raw bytes"
+        );
+        assert_eq!(
+            fs::read(&legacy_path).expect("read legacy bytes"),
+            raw_bytes,
+            "{label}: legacy file must stay untouched"
+        );
+
+        let bak_count = fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".bak"))
+            .count();
+        assert_eq!(bak_count, 1, "{label}: explicit reset must produce exactly 1 backup");
+        assert!(config_path.exists(), "{label}: clean config.toml must be written");
+        assert!(after.config_read_error.is_none(), "{label}: read error cleared");
+        assert!(after.can_overwrite_config, "{label}: overwrite unlocked");
+
+        // Fresh cold-start reload must read clean config.toml and accept normal saves.
+        let (restarted, _) = test_app(dir.path());
+        let cold = build_config_snapshot(&restarted).expect("cold snapshot");
+        assert!(cold.config_read_error.is_none(), "{label}: cold start clean");
+        assert!(cold.can_overwrite_config, "{label}: cold start writable");
+        let saved = change_config(&restarted, |cfg| {
+            cfg.local_only = true;
+            Ok(())
+        })
+        .await
+        .expect("save after reset");
+        assert!(saved.snapshot.config.local_only, "{label}: subsequent edit persisted");
+    }
+}
+
+#[tokio::test]
+async fn change_config_deleting_last_valid_mcp_server_preserves_broken_sibling_and_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config_path = dir.path().join(deskdive::config::PRIMARY_CONFIG_FILE_NAME);
+    fs::write(
+        &config_path,
+        concat!(
+            "version = 1\n",
+            "\n",
+            "[tools.mcp.servers.docs]\n",
+            "name = \"Docs\"\n",
+            "transport = \"stdio\"\n",
+            "command = \"docs-mcp\"\n",
+            "enabled = true\n",
+            "\n",
+            "[tools.mcp.servers.spare]\n",
+            "name = \"Spare\"\n",
+            "transport = \"stdio\"\n",
+            "command = 3\n",
+            "args = [\"preserve-me\"]\n",
+            "enabled = true\n",
+        ),
+    )
+    .expect("seed mcp");
+
+    let (app, _) = test_app(dir.path());
+    let receipt = change_config(&app, |cfg| {
+        cfg.tools.mcp.servers.remove("docs");
+        Ok(())
+    })
+    .await
+    .expect("delete docs via change_config");
+    assert!(receipt.rejected.is_empty(), "{:?}", receipt.rejected);
+    assert!(
+        receipt
+            .snapshot
+            .invalid_fields
+            .iter()
+            .any(|f| f.path.starts_with("tools.mcp.servers.spare")),
+        "{:?}",
+        receipt.snapshot.invalid_fields
+    );
+
+    let raw = fs::read_to_string(&config_path).expect("read config.toml");
+    assert!(!raw.contains("tools.mcp.servers.docs"), "{raw}");
+    assert!(raw.contains("[tools.mcp.servers.spare]"), "{raw}");
+    assert!(raw.contains("command = 3"), "{raw}");
+    assert!(raw.contains("args = [\"preserve-me\"]"), "{raw}");
 }

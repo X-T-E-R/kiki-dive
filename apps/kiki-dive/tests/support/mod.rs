@@ -101,7 +101,7 @@ pub fn desktop() -> Environment {
 pub fn settings_at(page: Page, config: &str) -> Running {
     let dir = tempfile::tempdir().unwrap();
     if !config.is_empty() {
-        std::fs::write(dir.path().join("deskdive.toml"), config).unwrap();
+        std::fs::write(dir.path().join("config.toml"), config).unwrap();
     }
     settings_in(dir, page)
 }
@@ -152,10 +152,10 @@ impl Drop for Running {
 
 impl Running {
     pub fn config_path(&self) -> PathBuf {
-        self.dir.path().join("deskdive.toml")
+        self.dir.path().join("config.toml")
     }
 
-    /// Keeps the settings (`deskdive.toml`), or the keys and what is stored with
+    /// Keeps the settings (`config.toml`), or the keys and what is stored with
     /// them (`env`), from being written until dropped.
     pub fn hold(&self, file: &str) -> File {
         let lock = File::create(self.dir.path().join(format!("{file}.lock"))).unwrap();

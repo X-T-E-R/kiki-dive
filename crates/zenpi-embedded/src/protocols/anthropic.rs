@@ -292,13 +292,21 @@ fn assistant_blocks(
     Ok(blocks)
 }
 
-pub(crate) fn request_body(
+pub(crate) fn request_body_with_cache(
     request: &CompletionRequest<'_>,
     model: &str,
     effort: Option<&str>,
     provider: &str,
+    anthropic_breakpoint: Option<bool>,
 ) -> Result<Value, BackendError> {
-    request_body_inner(request, model, effort, provider, false)
+    request_body_inner(
+        request,
+        model,
+        effort,
+        provider,
+        false,
+        anthropic_breakpoint,
+    )
 }
 
 pub(super) fn request_body_deepseek(
@@ -307,7 +315,7 @@ pub(super) fn request_body_deepseek(
     effort: Option<&str>,
     provider: &str,
 ) -> Result<Value, BackendError> {
-    request_body_inner(request, model, effort, provider, true)
+    request_body_inner(request, model, effort, provider, true, Some(false))
 }
 
 fn request_body_inner(
@@ -316,6 +324,7 @@ fn request_body_inner(
     effort: Option<&str>,
     provider: &str,
     deepseek: bool,
+    anthropic_breakpoint: Option<bool>,
 ) -> Result<Value, BackendError> {
     if deepseek {
         if let Some(effort) = effort {
@@ -472,7 +481,8 @@ fn request_body_inner(
     if max == 0 {
         return Err(config("Anthropic max_tokens must be positive"));
     }
-    if !deepseek {
+    let emit_breakpoints = !deepseek && anthropic_breakpoint.unwrap_or(true);
+    if emit_breakpoints {
         // ZE-225: two ephemeral breakpoints — the stable system prefix and the
         // newest user block — so every turn reads the previous turn's prefix.
         if let Some(block) = system.last_mut() {
@@ -711,6 +721,16 @@ impl Fold {
                     validate_blocks(std::slice::from_ref(&b.value), self.deepseek)?;
                     b.closed = true;
                     b.partial.clear();
+                    if b.value["type"] == "tool_use" && !b.truncated {
+                        let c = call(&b.value)?;
+                        if c.arguments.is_object() {
+                            sink(ProviderEvent::ToolCallReady {
+                                call_id: c.id,
+                                name: c.name,
+                                arguments: c.arguments,
+                            })?;
+                        }
+                    }
                 } else {
                     let d = &v["delta"];
                     let (field, key) = match (b.value["type"].as_str(), string(d, "type")?) {
@@ -808,6 +828,12 @@ impl Fold {
             return Err(invalid("Anthropic stream missing message_stop"));
         }
         let cut = self.blocks.values().any(|b| b.truncated);
+        let truncated_tool_ids: BTreeSet<String> = self
+            .blocks
+            .values()
+            .filter(|b| b.truncated && b.value["type"] == "tool_use")
+            .filter_map(|b| b.value.get("id").and_then(Value::as_str).map(str::to_owned))
+            .collect();
         let mut blocks = self
             .blocks
             .into_values()
@@ -886,6 +912,9 @@ impl Fold {
             })?;
         }
         for c in &completion.tool_calls {
+            if truncated_tool_ids.contains(&c.id) {
+                continue;
+            }
             sink(ProviderEvent::ToolCallDone { call: c.clone() })?;
         }
         if let Some(usage) = completion.usage {

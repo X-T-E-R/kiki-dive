@@ -1789,9 +1789,9 @@ mod tests {
         assert!(raw_req.contains("code=my-auth-code"), "{raw_req}");
         assert!(raw_req.contains("code_verifier="), "{raw_req}");
 
-        // Secret tokens live only in EnvFileStore, never in deskdive.toml.
+        // Secret tokens live only in EnvFileStore, never in config.toml.
         assert_eq!(oauth_token(tmp.path()).as_deref(), Some(access_token));
-        let toml_text = std::fs::read_to_string(tmp.path().join("deskdive.toml")).expect("read toml");
+        let toml_text = std::fs::read_to_string(tmp.path().join("config.toml")).expect("read toml");
         assert!(!toml_text.contains(access_token), "access token leaked into toml!");
         assert!(!toml_text.contains(refresh_token), "refresh token leaked into toml!");
         assert!(toml_text.contains("codex-user@example.test"));

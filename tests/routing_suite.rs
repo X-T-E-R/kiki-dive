@@ -1435,7 +1435,7 @@ async fn shared_live_profile_sends_mic_pcm_to_one_duplex_brain() {
 
 #[test]
 fn example_profiles_resolve_offline_without_provider_credentials() {
-    let example = deskdive::config::AppConfig::from_file("deskdive.example.toml").unwrap();
+    let example = deskdive::config::AppConfig::from_file("config.example.toml").unwrap();
     assert_eq!(example.version, Some(1));
     assert_eq!(
         example.routing.brain,
@@ -1467,7 +1467,7 @@ fn example_profiles_resolve_offline_without_provider_credentials() {
         Some("work")
     );
     let projected =
-        RoutingConfig::from_toml_str(&std::fs::read_to_string("deskdive.example.toml").unwrap())
+        RoutingConfig::from_toml_str(&std::fs::read_to_string("config.example.toml").unwrap())
             .unwrap();
     assert!(projected.profiles.contains_key("shared"));
     assert_eq!(
@@ -1933,120 +1933,6 @@ fn qwen_probe_uses_the_selected_regional_workspace_and_model() {
         profile.probe_url().unwrap().as_str(),
         "wss://ws-42.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime"
     );
-}
-
-#[tokio::test]
-async fn doctor_auth_attempts_each_realtime_route_once_and_never_prints_credentials() {
-    for (adapter, success) in [
-        ("qwen-omni-realtime", true),
-        ("gemini-live", true),
-        ("gemini-live", false),
-    ] {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let home = tempfile::tempdir().unwrap();
-        let path = home.path().join("config.toml");
-        std::fs::write(
-            &path,
-            format!(
-                r#"
-            version=1
-            [routing]
-            brain="live"
-            [providers.live]
-            kind="{adapter}"
-            api_key_env="TEST_AUTH"
-            endpoint="ws://{}"
-            model="fixture"
-        "#,
-                listener.local_addr().unwrap()
-            ),
-        )
-        .unwrap();
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_deskdive"));
-        command
-            .env_clear()
-            .env("HOME", home.path())
-            .env("USERPROFILE", home.path())
-            .env("TEST_AUTH", "private-fixture")
-            .args(["doctor", "--auth", "--json", "--config"])
-            .arg(path);
-        #[cfg(windows)]
-        for key in [
-            "SystemRoot",
-            "WINDIR",
-            "SYSTEMDRIVE",
-            "PATH",
-            "TEMP",
-            "TMP",
-            "COMSPEC",
-        ] {
-            if let Some(value) = std::env::var_os(key) {
-                command.env(key, value);
-            }
-        }
-        let serve = async {
-            let (tcp, _) = tokio::time::timeout(Duration::from_secs(15), listener.accept())
-                .await
-                .unwrap()
-                .unwrap();
-            let result = accept_hdr_async(tcp, |req: &Request, res: Response| {
-                assert!(!req.uri().to_string().contains("private-fixture"));
-                if adapter == "gemini-live" {
-                    assert_eq!(req.headers()["x-goog-api-key"], "private-fixture");
-                } else {
-                    assert_eq!(req.headers()["authorization"], "Bearer private-fixture");
-                }
-                if success {
-                    Ok(res)
-                } else {
-                    Err(tokio_tungstenite::tungstenite::http::Response::builder()
-                        .status(503)
-                        .body(Some("private-fixture".to_string()))
-                        .unwrap())
-                }
-            })
-            .await;
-            if success {
-                let mut ws = result.unwrap();
-                if adapter == "gemini-live" {
-                    let setup: Value =
-                        serde_json::from_slice(&ws.next().await.unwrap().unwrap().into_data())
-                            .unwrap();
-                    assert_eq!(setup["setup"]["model"], "models/fixture");
-                    assert!(setup["setup"].get("systemInstruction").is_none());
-                    ws.send(Message::text(r#"{"setupComplete":{}}"#))
-                        .await
-                        .unwrap();
-                } else {
-                    ws.send(Message::text(r#"{"type":"session.created"}"#))
-                        .await
-                        .unwrap();
-                    let update: Value =
-                        serde_json::from_slice(&ws.next().await.unwrap().unwrap().into_data())
-                            .unwrap();
-                    let detection = serde_json::json!({"type":"semantic_vad","create_response":false,"interrupt_response":true});
-                    assert_eq!(
-                        update,
-                        serde_json::json!({"type":"session.update","session":{"modalities":["text","audio"],"turn_detection":detection}})
-                    );
-                    ws.send(Message::text(serde_json::json!({"type":"session.updated","session":{"turn_detection":detection}}).to_string())).await.unwrap();
-                }
-                assert!(ws.next().await.unwrap().unwrap().is_close());
-            }
-        };
-        let ((), output) = tokio::join!(serve, command.output());
-        let output = output.unwrap();
-        for bytes in [&output.stdout, &output.stderr] {
-            assert!(!String::from_utf8_lossy(bytes).contains("private-fixture"));
-        }
-        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(report["status"], if success { "ok" } else { "issues" });
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), listener.accept())
-                .await
-                .is_err()
-        );
-    }
 }
 
 #[tokio::test]

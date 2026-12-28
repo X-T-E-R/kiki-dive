@@ -120,12 +120,14 @@ pub struct TraceReplaySummary {
     pub results: Vec<ReplayCommandRecord>,
 }
 
-const SKIPPED_RECORD_KINDS: [&str; 9] = [
+const SKIPPED_RECORD_KINDS: [&str; 11] = [
     "dc.send",
     "rtc.send",
     "cmd.exec",
     "video.frame",
     "rtc.stats",
+    "rtc.handshake",
+    "ice.state",
     "signaling",
     "channel",
     "start",

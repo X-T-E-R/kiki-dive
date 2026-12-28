@@ -7,6 +7,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 use cua_brain::catalog::{CapabilityRole, Catalog, CredentialRef, ResolvedRoute, WireProtocol};
 use cua_brain::key_ref::EnvAndFileKeyStore;
@@ -29,7 +31,7 @@ use serde_json::json;
 use crate::brain_run::BrainConfig;
 use crate::cli_entry::apply_byok_route_overrides;
 use crate::operator::skydive_available;
-use crate::redact::{redact_text, register_redacted_secret};
+use crate::redact::register_redacted_secret;
 use crate::tool_wiring::engine_permission;
 
 const DEFAULT_DISCOVER_LIMIT: usize = 32;
@@ -43,31 +45,13 @@ pub(crate) struct ResolvedOperatorBinding {
     pub binding_report: BindingReport,
 }
 
-/// Sanitize any free-form string returned through `discover` so raw URLs,
-/// filesystem paths, credential names, or secrets never cross the boundary.
+/// Normalize free-form diagnostic or display strings returned through `discover`
+/// without mechanical regex or URL/path token mangling.
 pub(crate) fn sanitize_discover_text(raw: &str) -> String {
-    let redacted = redact_text(raw);
-    let mut cleaned_tokens = Vec::new();
-    for token in redacted.split_whitespace() {
-        let lower = token.to_ascii_lowercase();
-        if lower.contains("http://")
-            || lower.contains("https://")
-            || lower.contains("ws://")
-            || lower.contains("wss://")
-            || token.contains(":\\")
-            || token.starts_with('/')
-            || token.contains(".toml")
-            || token.contains(".sqlite")
-            || token.contains("_API_KEY")
-            || token.contains("_TOKEN")
-        {
-            cleaned_tokens.push("[redacted]");
-        } else {
-            cleaned_tokens.push(token);
-        }
-    }
-    cleaned_tokens.join(" ")
+    raw.trim().to_owned()
 }
+
+use cua_devices::is_default_phone_display_name;
 
 fn credential_store_for_config(config_path: &Path) -> EnvAndFileKeyStore {
     let root = config_path
@@ -417,12 +401,37 @@ fn schema_for_topic(topic: Option<&str>) -> serde_json::Value {
 }
 
 /// Unified read-only discovery for `control({ op: "discover" })` (blueprint §二).
+#[allow(dead_code)]
 pub(crate) async fn discover(
+    config: AppConfig,
+    config_path: PathBuf,
+    ipc_endpoint: PathBuf,
+    req: DiscoverRequest,
+    has_skydive_factory: bool,
+) -> Result<DiscoverResponse, OperatorStartError> {
+    discover_with_runtime(
+        config,
+        config_path,
+        ipc_endpoint,
+        req,
+        has_skydive_factory,
+        None,
+        None,
+    )
+    .await
+}
+
+/// Unified read-only discovery with optional live [`cua_devices::DeviceRuntime`] and
+/// remote provider bus override so `phone:<serial>` and remote targets are exposed in
+/// both `scope = "targets"` and `scope = "summary"` (`target_counts`).
+pub(crate) async fn discover_with_runtime(
     config: AppConfig,
     config_path: PathBuf,
     _ipc_endpoint: PathBuf,
     req: DiscoverRequest,
     has_skydive_factory: bool,
+    device_runtime: Option<Arc<cua_devices::DeviceRuntime>>,
+    remote_bus_dir_override: Option<PathBuf>,
 ) -> Result<DiscoverResponse, OperatorStartError> {
     let store = credential_store_for_config(&config_path);
     let (mut byok_candidates, mut unavailable_reasons) = collect_byok_candidates(&config, &store);
@@ -619,17 +628,41 @@ pub(crate) async fn discover(
     // Saved wireless phones + configured phone/remote devices (zero actuation).
     let phone_byok = engine_permission(&config.tools, "chat", "android_device");
     let phone_sky = engine_permission(&config.tools, "skydive", "android_device");
-    let adb_present = cua_targets::AndroidPhoneAdapter::discover().is_some();
+    let rem_byok = engine_permission(&config.tools, "chat", "remote_desktop");
+    let rem_sky = engine_permission(&config.tools, "skydive", "remote_desktop");
+    let adb_present = cua_devices_android::adb::AndroidAdbClient::discover(
+        &cua_devices_android::adb::AdbDiscoveryOptions::default(),
+    )
+    .is_some()
+        || cua_targets::AndroidPhoneAdapter::discover().is_some();
+
+    let mut target_index: BTreeMap<String, usize> = BTreeMap::new();
+    target_index.insert("local:desktop".to_owned(), 0);
+
+    let phone_engines = || {
+        let mut engs = Vec::new();
+        if byok_available && phone_byok {
+            engs.push(OperatorEngine::Byok);
+        }
+        if sky_ok && phone_sky {
+            engs.push(OperatorEngine::Skydive);
+        }
+        engs
+    };
+    let remote_engines = || {
+        let mut engs = Vec::new();
+        if byok_available && rem_byok {
+            engs.push(OperatorEngine::Byok);
+        }
+        if sky_ok && rem_sky {
+            engs.push(OperatorEngine::Skydive);
+        }
+        engs
+    };
+
     for (dev_id, dev) in &config.targets.devices {
         match dev.kind {
             deskdive::config::TargetDeviceKind::Android => {
-                let mut engs = Vec::new();
-                if byok_available && phone_byok {
-                    engs.push(OperatorEngine::Byok);
-                }
-                if sky_ok && phone_sky {
-                    engs.push(OperatorEngine::Skydive);
-                }
                 let serial = dev
                     .serial
                     .as_deref()
@@ -638,6 +671,11 @@ pub(crate) async fn discover(
                     .filter(|s| !s.is_empty())
                     .unwrap_or(dev_id.as_str());
                 let target_id = format!("phone:{serial}");
+                let norm_key = target_id.to_ascii_lowercase();
+                if target_index.contains_key(&norm_key) {
+                    continue;
+                }
+                let idx = all_targets.len();
                 all_targets.push(DiscoverTargetEntry {
                     id: target_id.clone(),
                     kind: "phone".to_owned(),
@@ -647,9 +685,9 @@ pub(crate) async fn discover(
                         sanitize_discover_text(&dev.label)
                     },
                     supported: true,
-                    available: adb_present,
+                    available: false,
                     enabled: phone_byok || phone_sky,
-                    engines: engs,
+                    engines: phone_engines(),
                     verifiable_predicates: vec!["text_contains".to_owned()],
                     can_parallel: true,
                     can_screenshot: true,
@@ -660,21 +698,13 @@ pub(crate) async fn discover(
                     } else if !(phone_byok || phone_sky) {
                         Some("android_device_disabled".to_owned())
                     } else {
-                        None
+                        Some("phone_offline".to_owned())
                     },
                 });
+                target_index.insert(norm_key, idx);
             }
             deskdive::config::TargetDeviceKind::Remote
             | deskdive::config::TargetDeviceKind::Isolated => {
-                let rem_byok = engine_permission(&config.tools, "chat", "remote_desktop");
-                let rem_sky = engine_permission(&config.tools, "skydive", "remote_desktop");
-                let mut engs = Vec::new();
-                if byok_available && rem_byok {
-                    engs.push(OperatorEngine::Byok);
-                }
-                if sky_ok && rem_sky {
-                    engs.push(OperatorEngine::Skydive);
-                }
                 let raw_id = dev
                     .resource_id
                     .as_deref()
@@ -691,6 +721,14 @@ pub(crate) async fn discover(
                 } else {
                     format!("remote:{raw_id}")
                 };
+                let norm_key = target_id
+                    .strip_prefix("remote:")
+                    .unwrap_or(&target_id)
+                    .to_ascii_lowercase();
+                if target_index.contains_key(&norm_key) {
+                    continue;
+                }
+                let idx = all_targets.len();
                 all_targets.push(DiscoverTargetEntry {
                     id: target_id.clone(),
                     kind: "remote".to_owned(),
@@ -700,17 +738,224 @@ pub(crate) async fn discover(
                         sanitize_discover_text(&dev.label)
                     },
                     supported: true,
-                    available: true,
+                    available: false,
                     enabled: rem_byok || rem_sky,
-                    engines: engs,
+                    engines: remote_engines(),
                     verifiable_predicates: vec!["text_contains".to_owned()],
                     can_parallel: true,
                     can_screenshot: true,
                     resource_key: canonical_resource_key_for_ref(&target_id).display_label(),
                     observed_at_ms: None,
-                    blocked_reason: (!(rem_byok || rem_sky))
-                        .then(|| "remote_desktop_disabled".to_owned()),
+                    blocked_reason: if !(rem_byok || rem_sky) {
+                        Some("remote_desktop_disabled".to_owned())
+                    } else {
+                        Some("remote_target_offline".to_owned())
+                    },
                 });
+                target_index.insert(norm_key, idx);
+            }
+        }
+    }
+
+    // Merge live online targets from the resident DeviceRuntime (preferred) or bounded
+    // direct Android ADB + kiki.cua.provider.v1 enumeration so `phone:<serial>` and
+    // remote targets stay consistent between discovery and execution layers.
+    let need_live_targets = matches!(req.scope, DiscoverScope::Summary | DiscoverScope::Targets);
+    if need_live_targets {
+        let now_ms = cua_devices::now_unix_ms();
+        let mut merge_live_target = |is_phone: bool, target_id: String, label: String| {
+            let norm_key = if is_phone {
+                target_id.to_ascii_lowercase()
+            } else {
+                target_id
+                    .strip_prefix("remote:")
+                    .unwrap_or(&target_id)
+                    .to_ascii_lowercase()
+            };
+            if let Some(&idx) = target_index.get(&norm_key) {
+                let entry = &mut all_targets[idx];
+                entry.available = true;
+                entry.observed_at_ms = Some(now_ms);
+                if is_phone {
+                    let sanitized_label = sanitize_discover_text(&label);
+                    if !sanitized_label.trim().is_empty()
+                        && is_default_phone_display_name(&entry.display_name, &target_id)
+                        && !is_default_phone_display_name(&sanitized_label, &target_id)
+                    {
+                        entry.display_name = sanitized_label;
+                    }
+                }
+                if is_phone
+                    && matches!(
+                        entry.blocked_reason.as_deref(),
+                        Some("adb_unavailable" | "phone_offline")
+                    )
+                {
+                    entry.blocked_reason =
+                        (!(phone_byok || phone_sky)).then(|| "android_device_disabled".to_owned());
+                } else if !is_phone
+                    && entry.blocked_reason.as_deref() == Some("remote_target_offline")
+                {
+                    entry.blocked_reason =
+                        (!(rem_byok || rem_sky)).then(|| "remote_desktop_disabled".to_owned());
+                }
+                return;
+            }
+            let idx = all_targets.len();
+            let (kind, enabled, engines, blocked_reason) = if is_phone {
+                (
+                    "phone",
+                    phone_byok || phone_sky,
+                    phone_engines(),
+                    (!(phone_byok || phone_sky)).then(|| "android_device_disabled".to_owned()),
+                )
+            } else {
+                (
+                    "remote",
+                    rem_byok || rem_sky,
+                    remote_engines(),
+                    (!(rem_byok || rem_sky)).then(|| "remote_desktop_disabled".to_owned()),
+                )
+            };
+            all_targets.push(DiscoverTargetEntry {
+                id: target_id.clone(),
+                kind: kind.to_owned(),
+                display_name: sanitize_discover_text(&label),
+                supported: true,
+                available: true,
+                enabled,
+                engines,
+                verifiable_predicates: vec!["text_contains".to_owned()],
+                can_parallel: true,
+                can_screenshot: true,
+                resource_key: canonical_resource_key_for_ref(&target_id).display_label(),
+                observed_at_ms: Some(now_ms),
+                blocked_reason,
+            });
+            target_index.insert(norm_key, idx);
+        };
+
+        if let Some(rt) = device_runtime.as_ref() {
+            // Hot summary/targets reads directly from the live DeviceRuntime snapshot
+            // without blocking on serial ADB + bus probes; only explicit `refresh: true`
+            // triggers an active adapter refresh.
+            if req.refresh {
+                let refresh_cancel = tokio_util::sync::CancellationToken::new();
+                match tokio::time::timeout(
+                    crate::cua_cli::ANDROID_DISCOVERY_TIMEOUT,
+                    rt.refresh_adapter("android-phone", refresh_cancel.clone()),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        tracing::warn!(%err, "explicit android-phone refresh failed during discover");
+                    }
+                    Err(_) => {
+                        rt.note_adapter_refresh_error(
+                            "android-phone",
+                            format!(
+                                "android-phone discovery timed out after {}ms",
+                                crate::cua_cli::ANDROID_DISCOVERY_TIMEOUT.as_millis()
+                            ),
+                        );
+                    }
+                }
+                refresh_cancel.cancel();
+            }
+
+            let snap = rt.snapshot(&cua_devices::CatalogScope::default());
+            for (adapter_id, err_msg) in &snap.adapter_errors {
+                let reason = format!("{adapter_id}: {err_msg}");
+                if !unavailable_reasons.contains(&reason) {
+                    unavailable_reasons.push(reason);
+                }
+            }
+            for rec in snap.records {
+                let is_online = rec.presence == cua_devices::TargetPresence::Online
+                    || rec.connection.phase == cua_devices::ConnectionPhase::Ready;
+                if !is_online {
+                    continue;
+                }
+                match rec.kind {
+                    cua_devices::DeviceKind::AndroidPhone => {
+                        let label = if rec.label.trim().is_empty() {
+                            rec.key.clone()
+                        } else {
+                            rec.label
+                        };
+                        merge_live_target(true, rec.key, label);
+                    }
+                    cua_devices::DeviceKind::UuRemote
+                    | cua_devices::DeviceKind::PveVm
+                    | cua_devices::DeviceKind::VncDesktop
+                    | cua_devices::DeviceKind::V42Desktop => {
+                        let label = if rec.label.trim().is_empty() {
+                            rec.key.clone()
+                        } else {
+                            rec.label
+                        };
+                        merge_live_target(false, rec.key, label);
+                    }
+                    cua_devices::DeviceKind::LocalDisplay
+                    | cua_devices::DeviceKind::LocalWindow => {}
+                }
+            }
+        } else {
+            match crate::cua_cli::discover_online_android_phones_checked(
+                crate::cua_cli::ANDROID_DISCOVERY_TIMEOUT,
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            {
+                Ok(phones) => {
+                    for phone in phones {
+                        let label = crate::cua_cli::format_android_phone_label(&phone);
+                        merge_live_target(true, phone.target_key, label);
+                    }
+                }
+                Err(reason) => {
+                    unavailable_reasons.push(reason);
+                }
+            }
+        }
+
+        // Only scan the legacy kiki.cua.provider.v1 HTTP bus when explicitly refreshing,
+        // when no live DeviceRuntime snapshot is mounted, or when an explicit bus dir override
+        // is supplied. Probe providers concurrently rather than serially.
+        if req.refresh || device_runtime.is_none() || remote_bus_dir_override.is_some() {
+            let bus_cancel = tokio_util::sync::CancellationToken::new();
+            let bus_clients = if let Some(bus_dir) = remote_bus_dir_override.as_deref() {
+                cua_targets::discover_healthy_providers(
+                    bus_dir,
+                    Duration::from_millis(cua_targets::DEFAULT_BUS_HEALTH_TIMEOUT_MS),
+                    bus_cancel.clone(),
+                )
+                .await
+            } else {
+                cua_targets::discover_default_healthy_providers(
+                    Duration::from_millis(cua_targets::DEFAULT_BUS_HEALTH_TIMEOUT_MS),
+                    bus_cancel.clone(),
+                )
+                .await
+            };
+            let list_futs = bus_clients.into_iter().map(|client| {
+                let c = bus_cancel.clone();
+                async move { client.list_targets(c).await }
+            });
+            for res in futures::future::join_all(list_futs).await {
+                if let Ok(records) = res {
+                    for rec in records {
+                        if rec.online {
+                            let label = if rec.label.trim().is_empty() {
+                                rec.id.clone()
+                            } else {
+                                rec.label
+                            };
+                            merge_live_target(false, rec.id, label);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1552,4 +1797,767 @@ async fn probe_endpoint_models_coalesced(
         let _ = tx.send(result.clone());
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::future::BoxFuture;
+    use cua_devices::{
+        ActionStep, AdapterConnectOutput, AdapterObserveOutput, AdapterStepOutcome,
+        CapabilityState, ConnectionPhase, ConnectionState, ControlState, CoordinateMode,
+        DeviceAdapter, DeviceError, DeviceKind, FrameTransform, ObserveOptions, TargetGeometry,
+        TargetOrigin, TargetPresence, TargetRecord, WriteFence,
+        canonical_domains_for_target, now_unix_ms,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MockOnlineAndroidAdapter {
+        discover_calls: Arc<AtomicUsize>,
+        fail_reason: Arc<std::sync::Mutex<Option<String>>>,
+    }
+
+    impl MockOnlineAndroidAdapter {
+        fn new() -> Self {
+            Self {
+                discover_calls: Arc::new(AtomicUsize::new(0)),
+                fail_reason: Arc::new(std::sync::Mutex::new(None)),
+            }
+        }
+    }
+
+    impl DeviceAdapter for MockOnlineAndroidAdapter {
+        fn adapter_id(&self) -> &'static str {
+            "android-phone"
+        }
+
+        fn owns_target(&self, target_key: &str) -> bool {
+            target_key.starts_with("phone:")
+        }
+
+        fn discover_targets(
+            &self,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'_, Result<Vec<TargetRecord>, DeviceError>> {
+            let calls = Arc::clone(&self.discover_calls);
+            let fail = self.fail_reason.lock().unwrap().clone();
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(msg) = fail {
+                    return Err(DeviceError::AdapterFailure { message: msg });
+                }
+                Ok(vec![TargetRecord {
+                    key: "phone:demo_phone_01".to_owned(),
+                    aliases: vec!["demo_phone_01".to_owned()],
+                    kind: DeviceKind::AndroidPhone,
+                    label: "Pixel_9 (demo_phone_01)".to_owned(),
+                    origin: TargetOrigin::Discovered,
+                    saved: false,
+                    endpoints: Vec::new(),
+                    presence: TargetPresence::Online,
+                    connection: ConnectionState {
+                        phase: ConnectionPhase::Ready,
+                        generation: 1,
+                        live_ref: Some("demo_phone_01".to_owned()),
+                        transport: Some("usb".to_owned()),
+                        reason: None,
+                    },
+                    caps: CapabilityState {
+                        supported: vec!["observe".to_owned(), "act".to_owned()],
+                        usable: vec!["observe".to_owned(), "act".to_owned()],
+                        blocked_by: BTreeMap::new(),
+                    },
+                    last_verified_at_ms: Some(now_unix_ms()),
+                    stale_since_ms: None,
+                    geometry: None,
+                    input_domains: canonical_domains_for_target("phone:demo_phone_01"),
+                    control: ControlState::default(),
+                    revision: 1,
+                }])
+            })
+        }
+
+        fn connect(
+            &self,
+            target_key: &str,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'_, Result<AdapterConnectOutput, DeviceError>> {
+            let key = target_key.to_owned();
+            Box::pin(async move {
+                Err(DeviceError::UnsupportedCapability {
+                    capability: format!("connect:{key}"),
+                })
+            })
+        }
+
+        fn disconnect(
+            &self,
+            _target_key: &str,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'_, Result<(), DeviceError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn observe(
+            &self,
+            target_key: &str,
+            _options: &ObserveOptions,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'_, Result<AdapterObserveOutput, DeviceError>> {
+            let key = target_key.to_owned();
+            Box::pin(async move {
+                Err(DeviceError::UnsupportedCapability {
+                    capability: format!("observe:{key}"),
+                })
+            })
+        }
+
+        fn execute_steps(
+            &self,
+            _target_key: &str,
+            _geometry: &TargetGeometry,
+            _observation_id: u64,
+            _frame_transform: Option<&FrameTransform>,
+            _write_fence: Option<&WriteFence>,
+            _coordinate_mode: CoordinateMode,
+            _steps: &[ActionStep],
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'_, AdapterStepOutcome> {
+            Box::pin(async {
+                AdapterStepOutcome::FailedBeforeDispatch {
+                    completed_steps: 0,
+                    error_code: "unsupported".to_owned(),
+                    error_message: "execute_steps unsupported in mock".to_owned(),
+                }
+            })
+        }
+
+        fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DeviceError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn discover_with_device_runtime_surfaces_online_android_phone_and_counts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = cua_devices::DeviceRuntime::new_in_memory();
+        let adapter = Arc::new(MockOnlineAndroidAdapter::new());
+        let discover_calls = Arc::clone(&adapter.discover_calls);
+        let fail_reason = Arc::clone(&adapter.fail_reason);
+        rt.register_adapter(adapter);
+
+        // Seed the live snapshot through real adapter discovery (mirrors startup refresh),
+        // then verify hot `refresh: false` reads return the online phone and counts WITHOUT
+        // re-running adapter enumeration.
+        rt.refresh_adapter("android-phone", CancellationToken::new())
+            .await
+            .expect("seed android snapshot");
+        assert_eq!(discover_calls.load(Ordering::SeqCst), 1);
+
+        let mut cfg = AppConfig::default();
+        cfg.tools
+            .permissions
+            .entry("skydive".to_owned())
+            .or_default()
+            .insert("android_device".to_owned(), true);
+
+        let cfg_path = dir.path().join("deskdive.toml");
+        let ipc_path = dir.path().join("test.ipc");
+        let targets_resp = discover_with_runtime(
+            cfg.clone(),
+            cfg_path.clone(),
+            ipc_path.clone(),
+            DiscoverRequest {
+                scope: DiscoverScope::Targets,
+                topic: None,
+                engine: None,
+                provider: None,
+                target: None,
+                refresh: false,
+                cursor: None,
+                limit: None,
+            },
+            false,
+            Some(Arc::clone(&rt)),
+            Some(dir.path().to_path_buf()),
+        )
+        .await
+        .expect("discover targets");
+
+        let phone_entry = targets_resp
+            .targets
+            .iter()
+            .find(|t| t.id == "phone:demo_phone_01")
+            .expect("operator discover --scope targets must surface online phone:demo_phone_01");
+        assert_eq!(phone_entry.kind, "phone");
+        assert!(phone_entry.available);
+        assert!(phone_entry.enabled);
+        assert_eq!(phone_entry.display_name, "Pixel_9 (demo_phone_01)");
+        assert_eq!(
+            discover_calls.load(Ordering::SeqCst),
+            1,
+            "hot refresh=false targets discover must read snapshot without re-enumerating ADB"
+        );
+
+        let summary_resp = discover_with_runtime(
+            cfg.clone(),
+            cfg_path.clone(),
+            ipc_path.clone(),
+            DiscoverRequest {
+                scope: DiscoverScope::Summary,
+                topic: None,
+                engine: None,
+                provider: None,
+                target: None,
+                refresh: false,
+                cursor: None,
+                limit: None,
+            },
+            false,
+            Some(Arc::clone(&rt)),
+            Some(dir.path().to_path_buf()),
+        )
+        .await
+        .expect("discover summary");
+        assert_eq!(
+            summary_resp
+                .target_counts
+                .as_ref()
+                .and_then(|m| m.get("phone"))
+                .copied(),
+            Some(1),
+            "operator discover --scope summary must include online phone in target_counts"
+        );
+        assert_eq!(
+            discover_calls.load(Ordering::SeqCst),
+            1,
+            "hot refresh=false summary discover must read snapshot without re-enumerating ADB"
+        );
+
+        // UX-06: When an explicit refresh fails, keep the last valid phone snapshot while
+        // surfacing the real adapter diagnostic in unavailable_reasons (and clear on recovery).
+        *fail_reason.lock().unwrap() = Some("adb daemon offline: exit status 1".to_owned());
+        let failed_refresh = discover_with_runtime(
+            cfg.clone(),
+            cfg_path.clone(),
+            ipc_path.clone(),
+            DiscoverRequest {
+                scope: DiscoverScope::Targets,
+                topic: None,
+                engine: None,
+                provider: None,
+                target: None,
+                refresh: true,
+                cursor: None,
+                limit: None,
+            },
+            false,
+            Some(Arc::clone(&rt)),
+            Some(dir.path().to_path_buf()),
+        )
+        .await
+        .expect("discover targets after failed refresh");
+        assert_eq!(discover_calls.load(Ordering::SeqCst), 2);
+        assert!(
+            failed_refresh.targets.iter().any(|t| t.id == "phone:demo_phone_01"),
+            "failed refresh must preserve last valid phone record"
+        );
+        assert!(
+            failed_refresh
+                .unavailable_reasons
+                .iter()
+                .any(|r| r.contains("android-phone") && r.contains("adb daemon offline")),
+            "failed refresh must surface real adapter error in unavailable_reasons, got: {:?}",
+            failed_refresh.unavailable_reasons
+        );
+
+        // Subsequent hot read still carries the recorded refresh failure without re-polling.
+        let stale_hot = discover_with_runtime(
+            cfg.clone(),
+            cfg_path.clone(),
+            ipc_path.clone(),
+            DiscoverRequest {
+                scope: DiscoverScope::Targets,
+                topic: None,
+                engine: None,
+                provider: None,
+                target: None,
+                refresh: false,
+                cursor: None,
+                limit: None,
+            },
+            false,
+            Some(Arc::clone(&rt)),
+            Some(dir.path().to_path_buf()),
+        )
+        .await
+        .expect("hot read while stale");
+        assert_eq!(discover_calls.load(Ordering::SeqCst), 2);
+        assert!(
+            stale_hot
+                .unavailable_reasons
+                .iter()
+                .any(|r| r.contains("adb daemon offline"))
+        );
+
+        // Recovery clears the adapter error cleanly.
+        *fail_reason.lock().unwrap() = None;
+        let recovered = discover_with_runtime(
+            cfg,
+            cfg_path,
+            ipc_path,
+            DiscoverRequest {
+                scope: DiscoverScope::Targets,
+                topic: None,
+                engine: None,
+                provider: None,
+                target: None,
+                refresh: true,
+                cursor: None,
+                limit: None,
+            },
+            false,
+            Some(Arc::clone(&rt)),
+            Some(dir.path().to_path_buf()),
+        )
+        .await
+        .expect("discover after recovery");
+        assert_eq!(discover_calls.load(Ordering::SeqCst), 3);
+        assert!(
+            !recovered
+                .unavailable_reasons
+                .iter()
+                .any(|r| r.contains("adb daemon offline")),
+            "recovered refresh must clear stale adapter error, got: {:?}",
+            recovered.unavailable_reasons
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_does_not_fake_available_for_offline_saved_remote_and_marks_live_remote_available() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = cua_devices::DeviceRuntime::new_in_memory();
+
+        struct MockOnlineRemoteAdapter;
+        impl DeviceAdapter for MockOnlineRemoteAdapter {
+            fn adapter_id(&self) -> &'static str {
+                "mock-remote"
+            }
+
+            fn owns_target(&self, target_key: &str) -> bool {
+                target_key.starts_with("pve:") || target_key.starts_with("vnc:")
+            }
+
+            fn discover_targets(
+                &self,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'_, Result<Vec<TargetRecord>, DeviceError>> {
+                Box::pin(async {
+                    Ok(vec![TargetRecord {
+                        key: "pve:lab:101".to_owned(),
+                        aliases: Vec::new(),
+                        kind: DeviceKind::PveVm,
+                        label: "PVE Lab 101".to_owned(),
+                        origin: TargetOrigin::Discovered,
+                        saved: true,
+                        endpoints: Vec::new(),
+                        presence: TargetPresence::Online,
+                        connection: ConnectionState {
+                            phase: ConnectionPhase::Ready,
+                            generation: 1,
+                            live_ref: Some("pve:lab:101".to_owned()),
+                            transport: Some("rfb".to_owned()),
+                            reason: None,
+                        },
+                        caps: CapabilityState {
+                            supported: vec!["observe".to_owned(), "act".to_owned()],
+                            usable: vec!["observe".to_owned(), "act".to_owned()],
+                            blocked_by: BTreeMap::new(),
+                        },
+                        last_verified_at_ms: Some(now_unix_ms()),
+                        stale_since_ms: None,
+                        geometry: None,
+                        input_domains: canonical_domains_for_target("pve:lab:101"),
+                        control: ControlState::default(),
+                        revision: 1,
+                    }])
+                })
+            }
+
+            fn connect(
+                &self,
+                target_key: &str,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'_, Result<AdapterConnectOutput, DeviceError>> {
+                let key = target_key.to_owned();
+                Box::pin(async move {
+                    Err(DeviceError::UnsupportedCapability {
+                        capability: format!("connect:{key}"),
+                    })
+                })
+            }
+
+            fn disconnect(
+                &self,
+                _target_key: &str,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'_, Result<(), DeviceError>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn observe(
+                &self,
+                target_key: &str,
+                _options: &ObserveOptions,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'_, Result<AdapterObserveOutput, DeviceError>> {
+                let key = target_key.to_owned();
+                Box::pin(async move {
+                    Err(DeviceError::UnsupportedCapability {
+                        capability: format!("observe:{key}"),
+                    })
+                })
+            }
+
+            fn execute_steps(
+                &self,
+                _target_key: &str,
+                _geometry: &TargetGeometry,
+                _observation_id: u64,
+                _frame_transform: Option<&FrameTransform>,
+                _write_fence: Option<&WriteFence>,
+                _coordinate_mode: CoordinateMode,
+                _steps: &[ActionStep],
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'_, AdapterStepOutcome> {
+                Box::pin(async {
+                    AdapterStepOutcome::FailedBeforeDispatch {
+                        completed_steps: 0,
+                        error_code: "unsupported".to_owned(),
+                        error_message: "mock".to_owned(),
+                    }
+                })
+            }
+
+            fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DeviceError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        rt.register_adapter(Arc::new(MockOnlineRemoteAdapter));
+        let _ = rt
+            .refresh_adapter("mock-remote", CancellationToken::new())
+            .await;
+
+        let mut cfg = AppConfig::default();
+        cfg.tools
+            .permissions
+            .entry("skydive".to_owned())
+            .or_default()
+            .insert("remote_desktop".to_owned(), true);
+        cfg.targets.devices.insert(
+            "missing_vnc".to_owned(),
+            deskdive::config::TargetDeviceConfig {
+                kind: deskdive::config::TargetDeviceKind::Remote,
+                label: "Missing VNC".to_owned(),
+                serial: None,
+                provider: None,
+                resource_id: Some("vnc:missing.invalid:49001".to_owned()),
+                credential_ref: None,
+            },
+        );
+        cfg.targets.devices.insert(
+            "live_pve".to_owned(),
+            deskdive::config::TargetDeviceConfig {
+                kind: deskdive::config::TargetDeviceKind::Remote,
+                label: "PVE Lab 101".to_owned(),
+                serial: None,
+                provider: None,
+                resource_id: Some("pve:lab:101".to_owned()),
+                credential_ref: None,
+            },
+        );
+
+        let cfg_path = dir.path().join("deskdive.toml");
+        let ipc_path = dir.path().join("test.ipc");
+        let resp = discover_with_runtime(
+            cfg,
+            cfg_path,
+            ipc_path,
+            DiscoverRequest {
+                scope: DiscoverScope::Targets,
+                topic: None,
+                engine: None,
+                provider: None,
+                target: None,
+                refresh: false,
+                cursor: None,
+                limit: None,
+            },
+            false,
+            Some(Arc::clone(&rt)),
+            Some(dir.path().to_path_buf()),
+        )
+        .await
+        .expect("discover targets");
+
+        let missing = resp
+            .targets
+            .iter()
+            .find(|t| t.id == "vnc:missing.invalid:49001")
+            .expect("saved fictional VNC target should be listed");
+        assert!(
+            !missing.available,
+            "A2: offline/fictional saved VNC target must NOT be fabricated as available=true"
+        );
+        assert_eq!(
+            missing.blocked_reason.as_deref(),
+            Some("remote_target_offline")
+        );
+
+        let live = resp
+            .targets
+            .iter()
+            .find(|t| t.id == "pve:lab:101")
+            .expect("live PVE target should be listed");
+        assert!(
+            live.available,
+            "live online PVE target from DeviceRuntime must be marked available=true"
+        );
+        assert_eq!(live.blocked_reason, None);
+    }
+
+    #[test]
+    fn sanitize_discover_text_preserves_full_urls_and_paths_without_redaction() {
+        let raw = "  https://api.example.test/v1/realtime/sd?token=abc123 failed at C:\\Users\\dev\\kiki-dive.exe  ";
+        assert_eq!(
+            sanitize_discover_text(raw),
+            "https://api.example.test/v1/realtime/sd?token=abc123 failed at C:\\Users\\dev\\kiki-dive.exe"
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_upgrades_default_phone_display_name_and_preserves_custom_nickname() {
+        use cua_devices::DeviceStore as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        struct MockMultiPhoneAdapter;
+        impl DeviceAdapter for MockMultiPhoneAdapter {
+            fn adapter_id(&self) -> &'static str {
+                "android-phone"
+            }
+
+            fn owns_target(&self, target_key: &str) -> bool {
+                target_key.starts_with("phone:")
+            }
+
+            fn discover_targets(
+                &self,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'_, Result<Vec<TargetRecord>, DeviceError>> {
+                Box::pin(async {
+                    let make = |serial: &str, label: &str| TargetRecord {
+                        key: format!("phone:{serial}"),
+                        aliases: vec![serial.to_owned()],
+                        kind: DeviceKind::AndroidPhone,
+                        label: label.to_owned(),
+                        origin: TargetOrigin::Discovered,
+                        saved: false,
+                        endpoints: Vec::new(),
+                        presence: TargetPresence::Online,
+                        connection: ConnectionState {
+                            phase: ConnectionPhase::Ready,
+                            generation: 1,
+                            live_ref: Some(serial.to_owned()),
+                            transport: Some("usb".to_owned()),
+                            reason: None,
+                        },
+                        caps: CapabilityState {
+                            supported: vec!["observe".to_owned(), "act".to_owned()],
+                            usable: vec!["observe".to_owned(), "act".to_owned()],
+                            blocked_by: BTreeMap::new(),
+                        },
+                        last_verified_at_ms: Some(now_unix_ms()),
+                        stale_since_ms: None,
+                        geometry: None,
+                        input_domains: canonical_domains_for_target(&format!("phone:{serial}")),
+                        control: ControlState::default(),
+                        revision: 1,
+                    };
+                    Ok(vec![
+                        make("demo_phone_01", "ModelX_Pro"),
+                        make("demo_phone_02", "ModelY_Ultra"),
+                        make("demo_phone_03", "ModelZ_Lite"),
+                        make("demo_phone_04", "phone:demo_phone_04"),
+                    ])
+                })
+            }
+
+            fn connect(
+                &self,
+                target_key: &str,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'_, Result<AdapterConnectOutput, DeviceError>> {
+                let key = target_key.to_owned();
+                Box::pin(async move {
+                    Err(DeviceError::UnsupportedCapability {
+                        capability: format!("connect:{key}"),
+                    })
+                })
+            }
+
+            fn disconnect(
+                &self,
+                _target_key: &str,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'_, Result<(), DeviceError>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn observe(
+                &self,
+                target_key: &str,
+                _options: &ObserveOptions,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'_, Result<AdapterObserveOutput, DeviceError>> {
+                let key = target_key.to_owned();
+                Box::pin(async move {
+                    Err(DeviceError::UnsupportedCapability {
+                        capability: format!("observe:{key}"),
+                    })
+                })
+            }
+
+            fn execute_steps(
+                &self,
+                _target_key: &str,
+                _geometry: &TargetGeometry,
+                _observation_id: u64,
+                _frame_transform: Option<&FrameTransform>,
+                _write_fence: Option<&WriteFence>,
+                _coordinate_mode: CoordinateMode,
+                _steps: &[ActionStep],
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'_, AdapterStepOutcome> {
+                Box::pin(async {
+                    AdapterStepOutcome::FailedBeforeDispatch {
+                        completed_steps: 0,
+                        error_code: "unsupported".to_owned(),
+                        error_message: "mock".to_owned(),
+                    }
+                })
+            }
+
+            fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DeviceError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let store = Arc::new(cua_devices::MemoryDeviceStore::new());
+        let seed_store_phone = |serial: &str, label: &str| {
+            store
+                .upsert_device(cua_devices::SavedDeviceRecord {
+                    table_key: Some(format!("saved_{serial}")),
+                    key: format!("phone:{serial}"),
+                    kind: DeviceKind::AndroidPhone,
+                    label: label.to_owned(),
+                    serial: Some(serial.to_owned()),
+                    provider: Some("android".to_owned()),
+                    resource_id: None,
+                    endpoints: Vec::new(),
+                    metadata: BTreeMap::new(),
+                })
+                .expect("seed saved phone in runtime store");
+        };
+        // Seed the runtime store itself (mirrors resident daemon `DeviceRuntime::with_store`),
+        // then run full `refresh_all` (which invokes `reload_saved_devices_from_store`).
+        seed_store_phone("demo_phone_01", "Android (demo_phone_01)");
+        seed_store_phone("demo_phone_02", "My Lab Test Phone");
+        seed_store_phone("demo_phone_03", "  android (DEMO_PHONE_03)  ");
+        seed_store_phone("demo_phone_04", "Android (demo_phone_04)");
+
+        let rt = cua_devices::DeviceRuntime::with_store(
+            uuid::Uuid::new_v4(),
+            Arc::new(cua_devices::UnifiedDomainArbiter::new()),
+            store,
+        );
+        rt.register_adapter(Arc::new(MockMultiPhoneAdapter));
+        rt.refresh_all(CancellationToken::new()).await;
+        rt.reload_saved_devices_from_store()
+            .expect("hot reload saved devices");
+
+        let mut cfg = AppConfig::default();
+        cfg.tools
+            .permissions
+            .entry("skydive".to_owned())
+            .or_default()
+            .insert("android_device".to_owned(), true);
+
+        let save_phone = |cfg: &mut AppConfig, key: &str, serial: &str, label: &str| {
+            cfg.targets.devices.insert(
+                key.to_owned(),
+                deskdive::config::TargetDeviceConfig {
+                    kind: deskdive::config::TargetDeviceKind::Android,
+                    label: label.to_owned(),
+                    serial: Some(serial.to_owned()),
+                    provider: None,
+                    resource_id: None,
+                    credential_ref: None,
+                },
+            );
+        };
+        // Saved with auto-generated placeholder -> must upgrade to live model name.
+        save_phone(&mut cfg, "p1", "demo_phone_01", "Android (demo_phone_01)");
+        // Saved with custom user nickname -> must preserve nickname intact.
+        save_phone(&mut cfg, "p2", "demo_phone_02", "My Lab Test Phone");
+        // Saved with case-insensitive / padded placeholder -> must upgrade to live model name.
+        save_phone(&mut cfg, "p3", "demo_phone_03", "  android (DEMO_PHONE_03)  ");
+        // Saved with placeholder while live probe also only has placeholder -> do not overwrite.
+        save_phone(&mut cfg, "p4", "demo_phone_04", "Android (demo_phone_04)");
+
+        let resp = discover_with_runtime(
+            cfg,
+            dir.path().join("deskdive.toml"),
+            dir.path().join("test.ipc"),
+            DiscoverRequest {
+                scope: DiscoverScope::Targets,
+                topic: None,
+                engine: None,
+                provider: None,
+                target: None,
+                refresh: false,
+                cursor: None,
+                limit: None,
+            },
+            false,
+            Some(Arc::clone(&rt)),
+            Some(dir.path().to_path_buf()),
+        )
+        .await
+        .expect("discover targets");
+
+        let name_of = |id: &str| {
+            resp.targets
+                .iter()
+                .find(|t| t.id == id)
+                .unwrap_or_else(|| panic!("missing target {id}"))
+                .display_name
+                .clone()
+        };
+        assert_eq!(name_of("phone:demo_phone_01"), "ModelX_Pro");
+        assert_eq!(name_of("phone:demo_phone_02"), "My Lab Test Phone");
+        assert_eq!(name_of("phone:demo_phone_03"), "ModelZ_Lite");
+        assert_eq!(name_of("phone:demo_phone_04"), "Android (demo_phone_04)");
+
+        // Unit boundary checks on helper predicate.
+        assert!(is_default_phone_display_name("", "phone:demo_phone_01"));
+        assert!(is_default_phone_display_name("demo_phone_01", "phone:demo_phone_01"));
+        assert!(is_default_phone_display_name("phone:demo_phone_01", "phone:demo_phone_01"));
+        assert!(is_default_phone_display_name("  ANDROID (demo_phone_01) ", "phone:demo_phone_01"));
+        assert!(is_default_phone_display_name("Android Phone (demo_phone_01)", "phone:demo_phone_01"));
+        assert!(!is_default_phone_display_name("ModelX_Pro", "phone:demo_phone_01"));
+        assert!(!is_default_phone_display_name("My Lab Test Phone", "phone:demo_phone_01"));
+    }
 }

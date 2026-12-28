@@ -733,6 +733,14 @@ fn process_responses_line(
                 && item.get("type").and_then(Value::as_str) == Some("function_call")
                 && let Some(call) = parse_response_function_call(item)
             {
+                let already_seen = tool_calls.iter().any(|existing| existing.id == call.id);
+                if !already_seen && call.arguments.is_object() {
+                    sink(ProviderEvent::ToolCallReady {
+                        call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        arguments: call.arguments.clone(),
+                    })?;
+                }
                 if strict_stream {
                     if push_checked_tool_call(tool_calls, call.clone())? {
                         sink(ProviderEvent::ToolCallDone { call })?;
@@ -771,13 +779,26 @@ fn process_responses_line(
                 }
             }
             if let Some(call_id) = event.get("call_id").and_then(Value::as_str)
+                && !call_id.is_empty()
                 && let Some(name) = event.get("name").and_then(Value::as_str)
+                && !name.is_empty()
             {
-                let arguments = event
+                let arguments_raw = event
                     .get("arguments")
                     .and_then(Value::as_str)
                     .unwrap_or("{}");
-                let call = parse_tool_call(call_id, name, arguments)?;
+                let already_seen = tool_calls.iter().any(|existing| existing.id == call_id);
+                if !already_seen
+                    && let Some(parsed_args) =
+                        super::parse_complete_tool_call_arguments(arguments_raw)
+                {
+                    sink(ProviderEvent::ToolCallReady {
+                        call_id: call_id.to_owned(),
+                        name: name.to_owned(),
+                        arguments: parsed_args,
+                    })?;
+                }
+                let call = parse_tool_call(call_id, name, arguments_raw)?;
                 if strict_stream {
                     if push_checked_tool_call(tool_calls, call.clone())? {
                         sink(ProviderEvent::ToolCallDone { call })?;

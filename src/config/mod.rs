@@ -28,8 +28,8 @@ pub use cua_contract::{
     AudioInputPatch, ChannelDeliveryOverride, CoexistencePolicy, DeliveryPatch,
     EffectiveAudioInput, EffectiveDelivery, InputFeedbackConfig, InputFeedbackOverrides,
     LayeredConfigResolver, MediaTransformConfig, MediaTransformOverrides, OperationMode,
-    PluginSettings, RefreshMode, ResolvedConfig, TtsProfileConfig, resolve_audio_input_with_sources,
-    resolve_delivery_with_sources,
+    PluginSettings, RefreshMode, ResolvedConfig, TtsProfileConfig, VisionA11ySettings,
+    resolve_audio_input_with_sources, resolve_delivery_with_sources,
 };
 pub use lenient::{
     InvalidField, LoadedConfig, load_app_config_announced, load_app_config_lenient,
@@ -40,7 +40,10 @@ pub use memory::{
     EpochSnapshot, MemoryConfig, MemoryProfileId, MemoryRevision, MemorySnapshot, MemoryStore,
 };
 
-pub const HOME_DIR_NAME: &str = ".kikidive";
+pub use cua_contract::atomic_file::{
+    HOME_DIR_NAME, LEGACY_CONFIG_FILE_NAME, PRIMARY_CONFIG_FILE_NAME, legacy_fallback_path_for,
+    resolve_readable_config_path, resolve_readable_config_toml, resolve_readable_config_toml_in,
+};
 
 pub fn legacy_config_dir() -> Option<PathBuf> {
     std::env::home_dir().map(|home| home.join(".config").join("deskdive"))
@@ -68,21 +71,6 @@ pub fn default_config_dir() -> Option<PathBuf> {
     )
 }
 
-/// Pure helper returning `legacy_dir.join(filename)` when `config_dir.join(filename)`
-/// does not exist yet and `legacy_dir != config_dir`.
-#[must_use]
-pub fn legacy_fallback_path_for(
-    config_dir: &Path,
-    legacy_dir: &Path,
-    filename: &str,
-) -> Option<PathBuf> {
-    if config_dir == legacy_dir || config_dir.join(filename).exists() {
-        return None;
-    }
-    let candidate = legacy_dir.join(filename);
-    candidate.exists().then_some(candidate)
-}
-
 /// Read-only fallback from `~/.kikidive/<filename>` to legacy `~/.config/deskdive/<filename>`.
 /// Only activates when `config_dir` is the default `~/.kikidive` directory (never leaks into
 /// explicit `KIKIDIVE_HOME` / `RUSTCUA_CONFIG_DIR` or isolated test directories).
@@ -107,29 +95,19 @@ pub fn resolve_readable_config_file(config_dir: &Path, filename: &str) -> Option
     legacy_config_fallback_path(config_dir, filename).map(|legacy| (legacy, true))
 }
 
-/// Resolves the readable configuration TOML file from `config_dir` with unified
-/// read-only fallback: `deskdive.toml` -> `config.toml` -> (when `config_dir` is
-/// the default `~/.kikidive`) `~/.config/deskdive/deskdive.toml` ->
-/// `~/.config/deskdive/config.toml`.
+/// Loads configuration for a target config file path using [`resolve_readable_config_path`].
 ///
-/// New writes always go to `config_dir/deskdive.toml`, never to legacy paths.
-#[must_use]
-pub fn resolve_readable_config_toml(config_dir: &Path) -> Option<(PathBuf, bool)> {
-    let primary = config_dir.join("deskdive.toml");
-    if primary.exists() {
-        return Some((primary, false));
-    }
-    let same_dir_legacy = config_dir.join("config.toml");
-    if same_dir_legacy.exists() {
-        return Some((same_dir_legacy, true));
-    }
-    if let Some(legacy_primary) = legacy_config_fallback_path(config_dir, "deskdive.toml") {
-        return Some((legacy_primary, true));
-    }
-    if let Some(legacy_old) = legacy_config_fallback_path(config_dir, "config.toml") {
-        return Some((legacy_old, true));
-    }
-    None
+/// Returns `Ok(None)` when neither the target file nor any legacy fallback exists yet.
+/// An unreadable or syntactically broken file returns `Err` and never silently falls
+/// back to defaults.
+pub fn load_readable_config_from_path(
+    configured_path: &Path,
+) -> Result<Option<(LoadedConfig, PathBuf, bool)>, ModelError> {
+    let Some((source_path, legacy_fallback)) = resolve_readable_config_path(configured_path) else {
+        return Ok(None);
+    };
+    let loaded = load_app_config_lenient(&source_path)?;
+    Ok(Some((loaded, source_path, legacy_fallback)))
 }
 
 /// Read-only fallback path to `~/.config/deskdive/env` when `config_dir` is the
@@ -875,7 +853,7 @@ impl Default for SkydiveVideoSettings {
     }
 }
 
-/// Structured SkyDive runtime preferences persisted in `deskdive.toml` (63A §4.1/4.5/4.9).
+/// Structured SkyDive runtime preferences persisted in `config.toml` (63A §4.1/4.5/4.9).
 /// Raw tokens and API keys are never persisted here; only non-secret references.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -985,6 +963,85 @@ pub enum PostActionMode {
     Fixed,
 }
 
+/// Initial desktop pre-capture strategy before the first Chat model turn (`[chat] initial_screen_mode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InitialScreenMode {
+    /// Skip initial desktop capture for clearly pure-text chat prompts; pre-capture when
+    /// visual/desktop/action intent is present or in Operator mode.
+    #[default]
+    Auto,
+    /// Always pre-capture the initial desktop frame before the first turn (legacy behavior).
+    Always,
+    /// Never pre-capture before the first turn (`desktop_observe` remains available on demand).
+    Never,
+}
+
+/// Re-export single-source adaptive thinking mode from `cua-contract`.
+pub use cua_contract::ThinkingPolicyMode;
+/// Re-export single-source vision history hysteresis config from `cua-contract`.
+pub use cua_contract::VisionHistoryHysteresisConfig;
+
+const fn default_chat_thinking_mode() -> ThinkingPolicyMode {
+    ThinkingPolicyMode::Adaptive
+}
+
+const fn default_chat_vision_history_hysteresis() -> VisionHistoryHysteresisConfig {
+    VisionHistoryHysteresisConfig::enabled_default()
+}
+
+fn deserialize_chat_vision_history_hysteresis<'de, D>(
+    deserializer: D,
+) -> Result<VisionHistoryHysteresisConfig, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    struct PartialHysteresis {
+        enabled: Option<bool>,
+        high_water_frames: Option<usize>,
+        low_water_frames: Option<usize>,
+    }
+    let raw = PartialHysteresis::deserialize(deserializer)?;
+    let defaults = default_chat_vision_history_hysteresis();
+    Ok(VisionHistoryHysteresisConfig {
+        enabled: raw.enabled.unwrap_or(defaults.enabled),
+        high_water_frames: raw.high_water_frames.unwrap_or(defaults.high_water_frames),
+        low_water_frames: raw.low_water_frames.unwrap_or(defaults.low_water_frames),
+    })
+}
+
+/// Configurable non-zero adaptive thinking policy (`[chat.adaptive_thinking]`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AdaptiveThinkingSettings {
+    #[serde(default = "default_chat_thinking_mode")]
+    pub mode: ThinkingPolicyMode,
+    /// Optional explicit baseline effort override; when omitted, inherits the route's
+    /// configured non-zero reasoning effort (or `"medium"` when the model supports reasoning).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_effort: Option<String>,
+    /// Non-zero lightweight effort used during steady verified progress (never `"none"`/`"off"`).
+    pub cruise_effort: String,
+    /// Minimum verified-progress steps held at baseline after escalation (`0` disables stickiness).
+    pub sticky_steps: u32,
+    /// Consecutive verified-progress steps (after sticky expiry) before stepping down to cruise
+    /// (`0` disables automatic step-down).
+    pub calm_steps: u32,
+}
+
+impl Default for AdaptiveThinkingSettings {
+    fn default() -> Self {
+        Self {
+            mode: default_chat_thinking_mode(),
+            baseline_effort: None,
+            cruise_effort: "low".to_owned(),
+            sticky_steps: 2,
+            calm_steps: 2,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChatSettings {
@@ -994,6 +1051,20 @@ pub struct ChatSettings {
     pub auto_compact_tokens: u64,
     /// Cursor compositing mode on model-bound screenshots (`native` | `high_contrast` | `off`).
     pub cursor_mode: cua_contract::CursorCompositionMode,
+    /// Whether to pre-capture the initial desktop screenshot before the first Chat turn (`auto` | `always` | `never`).
+    pub initial_screen_mode: InitialScreenMode,
+    /// Compact UIA interactive control budget attached alongside screenshots in vision mode.
+    pub vision_a11y: cua_contract::VisionA11ySettings,
+    /// Bounded non-zero adaptive thinking policy for BYOK routes.
+    pub adaptive_thinking: AdaptiveThinkingSettings,
+    /// Hysteresis retention window for historical full-screen vision frames.
+    #[serde(
+        default = "default_chat_vision_history_hysteresis",
+        deserialize_with = "deserialize_chat_vision_history_hysteresis"
+    )]
+    pub vision_history_hysteresis: VisionHistoryHysteresisConfig,
+    /// Pre-execute pure read-only tool calls as soon as `ToolCallReady` arrives during SSE streaming.
+    pub streaming_readonly_tool_prefetch: bool,
     pub tools: ChatToolsSettings,
     pub post_action: PostActionSettings,
 }
@@ -1004,6 +1075,11 @@ impl Default for ChatSettings {
             system_prompt: String::new(),
             auto_compact_tokens: DEFAULT_AUTO_COMPACT_TOKENS,
             cursor_mode: cua_contract::CursorCompositionMode::Native,
+            initial_screen_mode: InitialScreenMode::Auto,
+            vision_a11y: cua_contract::VisionA11ySettings::default(),
+            adaptive_thinking: AdaptiveThinkingSettings::default(),
+            vision_history_hysteresis: default_chat_vision_history_hysteresis(),
+            streaming_readonly_tool_prefetch: true,
             tools: ChatToolsSettings::default(),
             post_action: PostActionSettings::default(),
         }
@@ -2934,19 +3010,62 @@ allowed_tools = ["search_docs"]
         let legacy_home = root.path().join(".config").join("deskdive");
         fs::create_dir_all(&new_home).expect("mkdir new");
         fs::create_dir_all(&legacy_home).expect("mkdir legacy");
-        let legacy_cfg = legacy_home.join("deskdive.toml");
+        let legacy_cfg = legacy_home.join(PRIMARY_CONFIG_FILE_NAME);
         fs::write(&legacy_cfg, "version = 1\n").expect("write legacy");
 
         assert_eq!(
-            legacy_fallback_path_for(&new_home, &legacy_home, "deskdive.toml"),
+            legacy_fallback_path_for(&new_home, &legacy_home, PRIMARY_CONFIG_FILE_NAME),
             Some(legacy_cfg.clone())
         );
 
-        let primary_cfg = new_home.join("deskdive.toml");
+        let primary_cfg = new_home.join(PRIMARY_CONFIG_FILE_NAME);
         fs::write(&primary_cfg, "version = 1\n").expect("write primary");
         assert_eq!(
-            legacy_fallback_path_for(&new_home, &legacy_home, "deskdive.toml"),
+            legacy_fallback_path_for(&new_home, &legacy_home, PRIMARY_CONFIG_FILE_NAME),
             None
+        );
+    }
+
+    #[test]
+    fn resolve_readable_config_toml_in_follows_four_level_priority_chain() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let cfg_dir = root.path().join(".kikidive");
+        let legacy_dir = root.path().join(".config").join("deskdive");
+        fs::create_dir_all(&cfg_dir).expect("mkdir cfg");
+        fs::create_dir_all(&legacy_dir).expect("mkdir legacy");
+
+        assert_eq!(resolve_readable_config_toml_in(&cfg_dir, Some(&legacy_dir)), None);
+
+        // 4. ~/.config/deskdive/deskdive.toml
+        let p4 = legacy_dir.join(LEGACY_CONFIG_FILE_NAME);
+        fs::write(&p4, "version = 1\n").expect("write p4");
+        assert_eq!(
+            resolve_readable_config_toml_in(&cfg_dir, Some(&legacy_dir)),
+            Some((p4.clone(), true))
+        );
+
+        // 3. ~/.config/deskdive/config.toml outranks ~/.config/deskdive/deskdive.toml
+        let p3 = legacy_dir.join(PRIMARY_CONFIG_FILE_NAME);
+        fs::write(&p3, "version = 1\n").expect("write p3");
+        assert_eq!(
+            resolve_readable_config_toml_in(&cfg_dir, Some(&legacy_dir)),
+            Some((p3.clone(), true))
+        );
+
+        // 2. config_dir/deskdive.toml outranks ~/.config/deskdive/config.toml
+        let p2 = cfg_dir.join(LEGACY_CONFIG_FILE_NAME);
+        fs::write(&p2, "version = 1\n").expect("write p2");
+        assert_eq!(
+            resolve_readable_config_toml_in(&cfg_dir, Some(&legacy_dir)),
+            Some((p2.clone(), true))
+        );
+
+        // 1. config_dir/config.toml outranks config_dir/deskdive.toml
+        let p1 = cfg_dir.join(PRIMARY_CONFIG_FILE_NAME);
+        fs::write(&p1, "version = 1\n").expect("write p1");
+        assert_eq!(
+            resolve_readable_config_toml_in(&cfg_dir, Some(&legacy_dir)),
+            Some((p1, false))
         );
     }
 
@@ -3084,5 +3203,113 @@ reasoning_effort = "medium"
         let serialized = toml::to_string_pretty(&disabled).expect("serialize");
         let reparsed = AppConfig::from_toml_str(&serialized).expect("reparse");
         assert_eq!(reparsed.chat, disabled.chat);
+    }
+
+    #[test]
+    fn chat_initial_screen_mode_and_vision_a11y_defaults_and_round_trip() {
+        let default_cfg = AppConfig::default();
+        assert_eq!(default_cfg.chat.initial_screen_mode, InitialScreenMode::Auto);
+        assert!(default_cfg.chat.vision_a11y.is_active());
+        assert_eq!(default_cfg.chat.vision_a11y.max_nodes, 40);
+        assert_eq!(default_cfg.chat.vision_a11y.max_depth, 4);
+        assert_eq!(default_cfg.chat.vision_a11y.timeout_ms, 180);
+
+        // Legacy TOML omitting new fields loads cleanly with defaults.
+        let legacy = AppConfig::from_toml_str("version = 1\n[chat]\nsystem_prompt = \"legacy\"\n")
+            .expect("legacy config");
+        assert_eq!(legacy.chat.initial_screen_mode, InitialScreenMode::Auto);
+        assert_eq!(legacy.chat.vision_a11y, VisionA11ySettings::default());
+        assert_eq!(legacy.chat.adaptive_thinking, AdaptiveThinkingSettings::default());
+        assert_eq!(legacy.chat.adaptive_thinking.mode, ThinkingPolicyMode::Adaptive);
+        assert_eq!(legacy.chat.adaptive_thinking.baseline_effort, None);
+        assert_eq!(legacy.chat.adaptive_thinking.cruise_effort, "low");
+        assert_eq!(legacy.chat.adaptive_thinking.sticky_steps, 2);
+        assert_eq!(legacy.chat.adaptive_thinking.calm_steps, 2);
+        assert_eq!(
+            legacy.chat.vision_history_hysteresis,
+            VisionHistoryHysteresisConfig {
+                enabled: true,
+                high_water_frames: 5,
+                low_water_frames: 2,
+            }
+        );
+        // Partial `[chat.vision_history_hysteresis]` preserves App default `enabled = true`.
+        let partial_hyst = AppConfig::from_toml_str(
+            "version = 1\n[chat.vision_history_hysteresis]\nhigh_water_frames = 3\nlow_water_frames = 1\n",
+        )
+        .expect("partial hysteresis");
+        assert_eq!(
+            partial_hyst.chat.vision_history_hysteresis,
+            VisionHistoryHysteresisConfig {
+                enabled: true,
+                high_water_frames: 3,
+                low_water_frames: 1,
+            }
+        );
+        assert!(legacy.chat.streaming_readonly_tool_prefetch);
+
+        // Explicit modes and zero-disabled vision_a11y round-trip cleanly.
+        let custom = AppConfig::from_toml_str(
+            r#"
+            version = 1
+            [chat]
+            initial_screen_mode = "never"
+            streaming_readonly_tool_prefetch = false
+            [chat.vision_a11y]
+            enabled = true
+            max_nodes = 0
+            max_depth = 3
+            timeout_ms = 120
+            [chat.adaptive_thinking]
+            mode = "fixed"
+            baseline_effort = "high"
+            cruise_effort = "minimal"
+            sticky_steps = 0
+            calm_steps = 3
+            [chat.vision_history_hysteresis]
+            enabled = false
+            high_water_frames = 6
+            low_water_frames = 1
+            "#,
+        )
+        .expect("custom chat policy");
+        assert_eq!(custom.chat.initial_screen_mode, InitialScreenMode::Never);
+        assert!(!custom.chat.streaming_readonly_tool_prefetch);
+        assert_eq!(custom.chat.vision_a11y.max_nodes, 0);
+        assert!(!custom.chat.vision_a11y.is_active());
+        assert!(custom.chat.vision_a11y.effective_budget().is_none());
+        assert_eq!(custom.chat.adaptive_thinking.mode, ThinkingPolicyMode::Fixed);
+        assert_eq!(
+            custom.chat.adaptive_thinking.baseline_effort.as_deref(),
+            Some("high")
+        );
+        assert_eq!(custom.chat.adaptive_thinking.cruise_effort, "minimal");
+        assert_eq!(custom.chat.adaptive_thinking.sticky_steps, 0);
+        assert_eq!(custom.chat.adaptive_thinking.calm_steps, 3);
+        assert!(!custom.chat.vision_history_hysteresis.enabled);
+        assert_eq!(custom.chat.vision_history_hysteresis.high_water_frames, 6);
+        assert_eq!(custom.chat.vision_history_hysteresis.low_water_frames, 1);
+
+        let always = AppConfig::from_toml_str(
+            r#"
+            version = 1
+            [chat]
+            initial_screen_mode = "always"
+            [chat.vision_a11y]
+            max_nodes = 28
+            max_depth = 3
+            timeout_ms = 150
+            "#,
+        )
+        .expect("always chat policy");
+        assert_eq!(always.chat.initial_screen_mode, InitialScreenMode::Always);
+        let budget = always.chat.vision_a11y.effective_budget().expect("active");
+        assert_eq!(budget.max_nodes, 28);
+        assert_eq!(budget.max_depth, 3);
+        assert_eq!(budget.timeout_ms, 150);
+
+        let serialized = toml::to_string_pretty(&always).expect("serialize");
+        let reparsed = AppConfig::from_toml_str(&serialized).expect("reparse");
+        assert_eq!(reparsed.chat, always.chat);
     }
 }

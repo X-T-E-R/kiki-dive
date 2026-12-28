@@ -1,7 +1,7 @@
 //! Atomic non-destructive config persistence for runtime settings.
 use super::{
     AppConfig, DEFAULT_AUTO_COMPACT_TOKENS, InvalidField, LoadedConfig, ModelEdit,
-    RecordingSettings, RoleRoute, RoleRoutes, UncheckedAppConfig, credentials, lenient, load_app_config_lenient,
+    RecordingSettings, RoleRoute, RoleRoutes, UncheckedAppConfig, credentials, lenient,
     load_app_config_lenient_str, looks_secret,
 };
 use crate::daemon::{RuntimeSettings, RuntimeSettingsPatch};
@@ -55,9 +55,11 @@ pub fn save_runtime_settings_patch(path: &Path, p: &RuntimeSettingsPatch) -> io:
         fs::create_dir_all(dir)?;
     }
     let _guard = credentials::lock(path)?;
-    let source = match fs::read_to_string(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => "version = 1\n[routing]\n".into(),
-        other => other?,
+    let existing = read_existing_or_legacy_seed(path)?;
+    let source = if existing.is_empty() {
+        "version = 1\n[routing]\n".to_owned()
+    } else {
+        existing
     };
     let mut doc = source
         .parse::<DocumentMut>()
@@ -154,7 +156,7 @@ pub fn save_model_edit(path: &Path, edit: ModelEdit) -> io::Result<AppConfig> {
     try_update_app_config(path, |doc, config| {
         if lenient::is_pre_v1(doc) {
             return Err(invalid_input(
-                "Run `deskdive config migrate --preview` before editing legacy configuration",
+                "Legacy v0.3 configuration must be migrated to version = 1 before applying this edit",
             ));
         }
         apply_model_edit(doc, config, edit)
@@ -259,9 +261,11 @@ pub fn save_recording_settings(path: &Path, settings: &RecordingSettings) -> io:
         fs::create_dir_all(dir)?;
     }
     let _guard = credentials::lock(path)?;
-    let source = match fs::read_to_string(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => "version = 1\n[routing]\n".into(),
-        other => other?,
+    let existing = read_existing_or_legacy_seed(path)?;
+    let source = if existing.is_empty() {
+        "version = 1\n[routing]\n".to_owned()
+    } else {
+        existing
     };
     let mut doc = source
         .parse::<DocumentMut>()
@@ -269,7 +273,7 @@ pub fn save_recording_settings(path: &Path, settings: &RecordingSettings) -> io:
     if !super::is_v1(&doc) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Run `deskdive config migrate --preview` before editing legacy configuration",
+            "Legacy v0.3 configuration must be migrated to version = 1 before applying this edit",
         ));
     }
     let before = tolerate(&source)?;
@@ -338,28 +342,222 @@ fn values_semantically_equal(a: &Value, b: &Value) -> bool {
     }
 }
 
+fn decor_has_comment(decor: &toml_edit::Decor) -> bool {
+    decor
+        .prefix()
+        .and_then(|raw| raw.as_str())
+        .is_some_and(|s| s.contains('#'))
+        || decor
+            .suffix()
+            .and_then(|raw| raw.as_str())
+            .is_some_and(|s| s.contains('#'))
+}
+
+fn comment_lines_from_prefix(prefix: &str) -> String {
+    let mut out = String::new();
+    for line in prefix.split_inclusive('\n') {
+        if line.trim_start().starts_with('#') {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+fn inline_comment_from_suffix(suffix: &str) -> String {
+    let Some(idx) = suffix.find('#') else {
+        return String::new();
+    };
+    let trimmed = suffix[idx..].trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("{trimmed}\n")
+    }
+}
+
+fn prepend_prefix(decor: &mut toml_edit::Decor, comments: &str) {
+    if comments.is_empty() {
+        return;
+    }
+    let current = decor.prefix().and_then(|raw| raw.as_str()).unwrap_or("");
+    let mut combined = String::with_capacity(comments.len() + current.len());
+    combined.push_str(comments);
+    combined.push_str(current);
+    decor.set_prefix(combined);
+}
+
+fn remove_key_preserving_comments(existing: &mut dyn TableLike, key: &str) -> String {
+    let mut carried = existing
+        .key(key)
+        .and_then(|k| k.leaf_decor().prefix())
+        .and_then(|raw| raw.as_str())
+        .map(comment_lines_from_prefix)
+        .unwrap_or_default();
+    if let Some(trailing) = existing
+        .get(key)
+        .and_then(Item::as_value)
+        .and_then(|v| v.decor().suffix())
+        .and_then(|raw| raw.as_str())
+        .map(inline_comment_from_suffix)
+    {
+        carried.push_str(&trailing);
+    }
+    let next_sibling = existing
+        .iter()
+        .skip_while(|(k, _)| *k != key)
+        .nth(1)
+        .map(|(k, _)| k.to_owned());
+    existing.remove(key);
+    if !carried.is_empty()
+        && let Some(next_key) = next_sibling
+        && let Some(mut next_key_mut) = existing.key_mut(&next_key)
+    {
+        prepend_prefix(next_key_mut.leaf_decor_mut(), &carried);
+        return String::new();
+    }
+    carried
+}
+
+/// Map-container paths in [`AppConfig`] whose children are user-named entries.
+/// Even when the last valid entry is removed (causing `skip_serializing_if` to
+/// omit the empty container from the non-sparse `full` document), the container
+/// itself must only prune entries present in `old_known` so isolated/broken or
+/// device-store-only sibling records are never wiped.
+fn is_collection_container(path: &[&str]) -> bool {
+    matches!(
+        path,
+        ["providers"]
+            | ["uplinks"]
+            | ["tts_profiles"]
+            | ["channels"]
+            | ["targets", "devices"]
+            | ["tools", "mcp", "servers"]
+            | ["tools", "mcp", "servers", _, "env_refs"]
+            | ["tools", "permissions"]
+            | ["tools", "permissions", _]
+            | ["voice", "profiles"]
+            | ["voice", "by_engine"]
+            | ["voice", "mic_routes"]
+            | ["voice", "desired_bindings"]
+            | ["voice", "slot_idle_unload_secs"]
+            | ["ui", "feedback", "scene_overrides"]
+            | ["ui", "media_transform", "channel_overrides"]
+            | ["ui", "plugins", "plugin_configs"]
+    )
+}
+
+/// Merge `next` (sparse serialization) into `existing`, using `full` (non-sparse
+/// serialization) and `path` to distinguish:
+/// 1. Map containers (`is_collection_container`) and fixed schema tables present
+///    in `full`: recurse and prune only children in `old_known`, preserving
+///    unknown/isolated siblings and prefix/inline comments, dropping the header
+///    only if empty with no comments.
+/// 2. Explicitly removed named map entries (not a container and absent in `full`):
+///    remove the whole table cleanly so deleted devices, providers, or MCP
+///    servers never leave behind stale keys (such as `address`) or empty headers.
 fn merge_tables_preserving_unknown(
     existing: &mut dyn TableLike,
     old_known: Option<&dyn TableLike>,
     next: &dyn TableLike,
-) {
+    full: Option<&dyn TableLike>,
+    path: &[&str],
+) -> String {
+    let mut carried_out = String::new();
     if let Some(old_known_tbl) = old_known {
         let removed_known: Vec<String> = old_known_tbl
             .iter()
             .map(|(k, _)| k.to_owned())
             .filter(|k| !next.contains_key(k))
             .collect();
+        let empty = Table::new();
         for key in removed_known {
-            existing.remove(&key);
+            let mut child_path = Vec::with_capacity(path.len() + 1);
+            child_path.extend_from_slice(path);
+            child_path.push(key.as_str());
+            if let Some(old_known_child) =
+                old_known_tbl.get(&key).and_then(Item::as_table_like)
+                && let Some(existing_child) =
+                    existing.get_mut(&key).and_then(Item::as_table_like_mut)
+            {
+                let full_child = full.and_then(|f| f.get(&key)).and_then(Item::as_table_like);
+                let container = is_collection_container(&child_path);
+                if full_child.is_some() || container {
+                    let child_full = full_child.unwrap_or(&empty);
+                    let child_leftover = merge_tables_preserving_unknown(
+                        existing_child,
+                        Some(old_known_child),
+                        &empty,
+                        Some(child_full),
+                        &child_path,
+                    );
+                    if !child_leftover.is_empty() {
+                        if let Some(tbl) = existing.get_mut(&key).and_then(Item::as_table_mut) {
+                            let suffix = tbl
+                                .decor()
+                                .suffix()
+                                .and_then(|raw| raw.as_str())
+                                .unwrap_or("");
+                            let mut combined = String::from(suffix);
+                            if !combined.ends_with('\n') {
+                                combined.push('\n');
+                            }
+                            combined.push_str(child_leftover.trim_end_matches('\n'));
+                            tbl.decor_mut().set_suffix(combined);
+                        } else {
+                            carried_out.push_str(&child_leftover);
+                        }
+                    }
+                    let child_empty = existing
+                        .get(&key)
+                        .and_then(Item::as_table_like)
+                        .is_some_and(|t| t.is_empty());
+                    let child_has_comment = existing
+                        .key(&key)
+                        .is_some_and(|k| decor_has_comment(k.leaf_decor()))
+                        || existing
+                            .get(&key)
+                            .and_then(Item::as_table)
+                            .is_some_and(|t| decor_has_comment(t.decor()));
+                    if child_empty && !child_has_comment {
+                        let leftover = remove_key_preserving_comments(existing, &key);
+                        carried_out.push_str(&leftover);
+                    }
+                } else {
+                    // Explicitly removed named map entry or cleared optional section: delete whole.
+                    existing.remove(&key);
+                }
+            } else {
+                let leftover = remove_key_preserving_comments(existing, &key);
+                carried_out.push_str(&leftover);
+            }
+        }
+        if !carried_out.is_empty() {
+            let first_remaining = existing.iter().next().map(|(k, _)| k.to_owned());
+            if let Some(first_remaining) = first_remaining
+                && let Some(mut key_mut) = existing.key_mut(&first_remaining)
+            {
+                prepend_prefix(key_mut.leaf_decor_mut(), &carried_out);
+                carried_out.clear();
+            }
         }
     }
 
     for (key, next_item) in next.iter() {
         let old_known_child = old_known.and_then(|t| t.get(key)).and_then(Item::as_table_like);
+        let full_child = full.and_then(|t| t.get(key)).and_then(Item::as_table_like);
         match (existing.get_mut(key), next_item) {
             (Some(existing_item), Item::Table(next_tbl)) if existing_item.is_table_like() => {
                 if let Some(existing_tbl) = existing_item.as_table_like_mut() {
-                    merge_tables_preserving_unknown(existing_tbl, old_known_child, next_tbl);
+                    let mut child_path = Vec::with_capacity(path.len() + 1);
+                    child_path.extend_from_slice(path);
+                    child_path.push(key);
+                    let _ = merge_tables_preserving_unknown(
+                        existing_tbl,
+                        old_known_child,
+                        next_tbl,
+                        full_child,
+                        &child_path,
+                    );
                 }
             }
             (Some(existing_item), Item::Value(next_val)) => {
@@ -379,6 +577,7 @@ fn merge_tables_preserving_unknown(
             }
         }
     }
+    carried_out
 }
 
 const AUTO_COMPACT_KEY: &str = "chat.auto_compact_tokens";
@@ -396,11 +595,9 @@ fn auto_compact_error(loaded: &LoadedConfig) -> Option<String> {
 /// without clobbering disk defaults or blocking unrelated tabs.
 #[must_use]
 pub fn read_chat_auto_compact_tokens_state(path: &Path) -> (u64, Option<String>) {
-    if !path.exists() {
-        return (DEFAULT_AUTO_COMPACT_TOKENS, None);
-    }
-    match load_app_config_lenient(path) {
-        Ok(loaded) => {
+    match super::load_readable_config_from_path(path) {
+        Ok(None) => (DEFAULT_AUTO_COMPACT_TOKENS, None),
+        Ok(Some((loaded, _, _))) => {
             let error = auto_compact_error(&loaded);
             (loaded.config.chat.auto_compact_tokens, error)
         }
@@ -519,10 +716,21 @@ pub fn save_chat_auto_compact_tokens(
             raw
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            let default_cfg = AppConfig::default();
-            let seed = seed_if_missing.unwrap_or(&default_cfg);
-            toml::to_string_pretty(seed)
-                .map_err(|e| format!("初始化配置文件失败：{e}"))?
+            if let Some((legacy_path, true)) = super::resolve_readable_config_path(path) {
+                let raw = fs::read_to_string(&legacy_path)
+                    .map_err(|read_err| format!("读取旧配置文件失败：{read_err}"))?;
+                if load_app_config_lenient_str(&raw).is_err() {
+                    return Err(
+                        "配置文件无法读取或格式损坏，未覆盖原配置，请先修复或重置配置。".to_owned(),
+                    );
+                }
+                raw
+            } else {
+                let default_cfg = AppConfig::default();
+                let seed = seed_if_missing.unwrap_or(&default_cfg);
+                toml::to_string_pretty(seed)
+                    .map_err(|e| format!("初始化配置文件失败：{e}"))?
+            }
         }
         Err(err) => return Err(format!("读取配置文件失败：{err}")),
     };
@@ -562,7 +770,7 @@ pub fn save_app_config_lenient(
     edited: &[String],
 ) -> io::Result<SaveReport> {
     let _guard = lock_config(path)?;
-    let existing = read_or_empty(path)?;
+    let existing = read_existing_or_legacy_seed(path)?;
     write_merged(path, &existing, cfg, edited)
 }
 
@@ -574,7 +782,7 @@ pub fn update_app_config(
     change: impl FnOnce(&mut AppConfig) -> Vec<String>,
 ) -> io::Result<SaveReport> {
     let _guard = lock_config(path)?;
-    let existing = read_or_empty(path)?;
+    let existing = read_existing_or_legacy_seed(path)?;
     let mut config = tolerate(&existing)?.config;
     let edited = change(&mut config);
     write_merged(path, &existing, &config, &edited)
@@ -588,7 +796,7 @@ fn try_update_app_config(
     change: impl FnOnce(&DocumentMut, &mut AppConfig) -> io::Result<Vec<String>>,
 ) -> io::Result<AppConfig> {
     let _guard = lock_config(path)?;
-    let existing = read_or_empty(path)?;
+    let existing = read_existing_or_legacy_seed(path)?;
     let doc = existing
         .parse::<DocumentMut>()
         .map_err(|_| io::ErrorKind::InvalidData)?;
@@ -617,10 +825,22 @@ fn lock_config(path: &Path) -> io::Result<fs::File> {
     credentials::lock(path)
 }
 
-fn read_or_empty(path: &Path) -> io::Result<String> {
+/// Reads `path` if it exists; otherwise, when writing the primary `config.toml`
+/// for the first time while a readable legacy fallback (such as `deskdive.toml`)
+/// exists, seeds the merge from the legacy file verbatim (read-only) so comments
+/// and unknown custom fields migrate losslessly into `config.toml` without ever
+/// modifying or deleting the legacy file.
+fn read_existing_or_legacy_seed(path: &Path) -> io::Result<String> {
     match fs::read_to_string(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
-        other => other,
+        Ok(raw) => Ok(raw),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Some((legacy_path, true)) = super::resolve_readable_config_path(path) {
+                fs::read_to_string(&legacy_path)
+            } else {
+                Ok(String::new())
+            }
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -697,7 +917,13 @@ fn merge_config(
         let retired = ["ui", "media_transform", "thumbnail_max_edge_px"].map(str::to_owned);
         lenient::remove(&mut doc, &retired);
     }
-    merge_tables_preserving_unknown(doc.as_table_mut(), Some(known.as_table()), next.as_table());
+    let _ = merge_tables_preserving_unknown(
+        doc.as_table_mut(),
+        Some(known.as_table()),
+        next.as_table(),
+        Some(requested.as_table()),
+        &[],
+    );
     refused.extend(rejected.into_iter().map(|entry| entry.field));
     Ok((doc.to_string(), refused))
 }
@@ -765,6 +991,18 @@ fn same_entry(a: Option<&Item>, b: Option<&Item>) -> bool {
     }
 }
 
+/// Atomically writes a clean validated [`AppConfig`] to `path` under the shared
+/// config file lock without reading `path` or seeding from legacy fallback files.
+/// Used by explicit corrupt-config recovery after the caller has already backed up
+/// the raw bytes of any unreadable primary or legacy file.
+pub fn write_clean_app_config(path: &Path, cfg: &AppConfig) -> io::Result<()> {
+    cfg.validate()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    let output = document_of(cfg, true)?.to_string();
+    let _guard = lock_config(path)?;
+    credentials::replace(path, output.as_bytes())
+}
+
 /// Save a fully valid [`AppConfig`], replacing a file that is not TOML after
 /// backing it up to `<filename>.corrupt-<unix_ms>.bak` (returned as `Some`).
 /// Broken entries on disk are kept as in [`save_app_config_lenient`], which is
@@ -776,7 +1014,7 @@ pub fn save_app_config_preserving(
     cfg.validate()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     let _guard = lock_config(path)?;
-    let mut existing = read_or_empty(path)?;
+    let mut existing = read_existing_or_legacy_seed(path)?;
     let mut backup_path = None;
     let merged = merge_config(&existing, cfg, &[]);
     if let Ok((_, rejected)) = &merged
@@ -801,7 +1039,7 @@ pub fn save_app_config_preserving(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ProviderConfig;
+    use crate::config::{ProviderConfig, load_app_config_lenient};
 
     #[test]
     fn model_edits_preserve_comments_update_bindings_and_reject_legacy() {
@@ -822,7 +1060,7 @@ mod tests {
         .unwrap_err();
         assert!(
             err.to_string()
-                .contains("deskdive config migrate --preview")
+                .contains("Legacy v0.3 configuration must be migrated to version = 1")
         );
 
         let path = dir.path().join("deskdive.toml");
@@ -1389,7 +1627,7 @@ retired = true
                     key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                 })
         };
-        let source: String = include_str!("../../deskdive.example.toml")
+        let source: String = include_str!("../../config.example.toml")
             .lines()
             .map(|line| match line.strip_prefix("# ") {
                 Some(sample) if is_setting(sample) => format!("{sample}\n"),
@@ -1404,5 +1642,379 @@ retired = true
             assert!(sample.contains_key(section), "{section} has no sample");
         }
         check("", sample.as_item(), Some(known.as_item()));
+    }
+
+    #[test]
+    fn first_save_to_config_toml_losslessly_migrates_legacy_deskdive_toml_and_guards_corrupt_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let legacy_path = dir.path().join(crate::config::LEGACY_CONFIG_FILE_NAME);
+        let primary_path = dir.path().join(crate::config::PRIMARY_CONFIG_FILE_NAME);
+        let legacy_raw = concat!(
+            "# top-level personal note\n",
+            "version = 1\n",
+            "custom_extra_key = \"keep-verbatim\"\n",
+            "\n",
+            "[control.coexistence]\n",
+            "# deadband note\n",
+            "deadband_px = 18\n",
+            "\n",
+            "[custom_table]\n",
+            "answer = 42\n",
+        );
+        fs::write(&legacy_path, legacy_raw).expect("seed deskdive.toml");
+
+        // 1. Cold read & runtime re-read through primary_path resolve legacy deskdive.toml.
+        let (loaded, source, is_legacy) =
+            crate::config::load_readable_config_from_path(&primary_path)
+                .expect("read legacy")
+                .expect("some config");
+        assert!(is_legacy);
+        assert_eq!(source, legacy_path);
+        assert_eq!(loaded.config.control.coexistence.deadband_px, 18);
+
+        // First save to config.toml merges over legacy_raw without touching deskdive.toml.
+        let mut updated = loaded.config.clone();
+        updated.local_only = true;
+        let report = save_app_config_lenient(&primary_path, &updated, &[]).expect("migrate save");
+        assert!(report.rejected.is_empty());
+        assert!(primary_path.exists());
+        assert_eq!(
+            fs::read_to_string(&legacy_path).expect("legacy untouched"),
+            legacy_raw
+        );
+        let migrated = fs::read_to_string(&primary_path).expect("read config.toml");
+        assert!(migrated.contains("# top-level personal note"), "{migrated}");
+        assert!(migrated.contains("custom_extra_key = \"keep-verbatim\""), "{migrated}");
+        assert!(migrated.contains("# deadband note"), "{migrated}");
+        assert!(migrated.contains("[custom_table]") && migrated.contains("answer = 42"), "{migrated}");
+        assert!(migrated.contains("local_only = true"), "{migrated}");
+
+        // 2. Both files present -> config.toml wins on reload.
+        let (reloaded, source2, is_legacy2) =
+            crate::config::load_readable_config_from_path(&primary_path)
+                .expect("reload")
+                .expect("some");
+        assert!(!is_legacy2);
+        assert_eq!(source2, primary_path);
+        assert_eq!(reloaded.config.control.coexistence.deadband_px, 18);
+        assert!(reloaded.config.local_only);
+
+        // 3. Corrupt config.toml errors and refuses default overwrite.
+        let broken = "version = 1\n[control\nbroken = true\n";
+        fs::write(&primary_path, broken).expect("seed corrupt config.toml");
+        assert!(crate::config::load_readable_config_from_path(&primary_path).is_err());
+        let err = save_app_config_lenient(&primary_path, &AppConfig::default(), &[])
+            .expect_err("corrupt config.toml must not be overwritten");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read_to_string(&primary_path).expect("corrupt intact"), broken);
+    }
+
+    #[test]
+    fn save_runtime_settings_patch_and_recording_losslessly_seed_legacy_deskdive_toml() {
+        let legacy_raw = concat!(
+            "# top-level legacy note\n",
+            "version = 1\n",
+            "custom_top = \"keep-me\"\n",
+            "\n",
+            "[control.coexistence]\n",
+            "# deadband comment\n",
+            "deadband_px = 18\n",
+            "\n",
+            "[skydive]\n",
+            "# skydive comment\n",
+            "history_retention_days = 14\n",
+            "custom_nested = \"keep-nested\"\n",
+        );
+
+        // 1. save_runtime_settings_patch seeds from legacy deskdive.toml.
+        let dir1 = tempfile::tempdir().expect("tempdir1");
+        let legacy1 = dir1.path().join(crate::config::LEGACY_CONFIG_FILE_NAME);
+        let primary1 = dir1.path().join(crate::config::PRIMARY_CONFIG_FILE_NAME);
+        fs::write(&legacy1, legacy_raw).expect("seed deskdive.toml");
+        save_runtime_settings_patch(
+            &primary1,
+            &RuntimeSettingsPatch {
+                motion_trail: Some(false),
+                ..Default::default()
+            },
+        )
+        .expect("patch save");
+        assert!(primary1.exists());
+        assert_eq!(fs::read_to_string(&legacy1).expect("legacy intact"), legacy_raw);
+        let saved1 = fs::read_to_string(&primary1).expect("read config.toml");
+        assert!(saved1.contains("# top-level legacy note"), "{saved1}");
+        assert!(saved1.contains("custom_top = \"keep-me\""), "{saved1}");
+        assert!(saved1.contains("# deadband comment"), "{saved1}");
+        assert!(saved1.contains("# skydive comment"), "{saved1}");
+        assert!(saved1.contains("custom_nested = \"keep-nested\""), "{saved1}");
+        let loaded1 = crate::config::load_app_config_lenient(&primary1).expect("reload1");
+        assert!(loaded1.invalid_fields.is_empty(), "{:?}", loaded1.invalid_fields);
+        assert_eq!(loaded1.config.control.coexistence.deadband_px, 18);
+        assert_eq!(loaded1.config.skydive.history_retention_days, 14);
+        assert!(!loaded1.config.ui.motion_trail);
+        assert!(!loaded1.config.ui.feedback.pointer_trail);
+
+        // 2. save_recording_settings seeds from legacy deskdive.toml.
+        let dir2 = tempfile::tempdir().expect("tempdir2");
+        let legacy2 = dir2.path().join(crate::config::LEGACY_CONFIG_FILE_NAME);
+        let primary2 = dir2.path().join(crate::config::PRIMARY_CONFIG_FILE_NAME);
+        fs::write(&legacy2, legacy_raw).expect("seed deskdive.toml");
+        let updated2 = save_recording_settings(
+            &primary2,
+            &RecordingSettings {
+                output_dir: Some("recordings".into()),
+                include_hud: false,
+                max_disk_mb: Some(256),
+            },
+        )
+        .expect("recording save");
+        assert_eq!(updated2.control.coexistence.deadband_px, 18);
+        assert_eq!(updated2.skydive.history_retention_days, 14);
+        assert_eq!(updated2.recording.output_dir.as_deref(), Some("recordings"));
+        assert!(!updated2.recording.include_hud);
+        assert_eq!(updated2.recording.max_disk_mb, Some(256));
+        assert_eq!(fs::read_to_string(&legacy2).expect("legacy2 intact"), legacy_raw);
+        let saved2 = fs::read_to_string(&primary2).expect("read config2");
+        assert!(saved2.contains("custom_top = \"keep-me\""), "{saved2}");
+        assert!(saved2.contains("custom_nested = \"keep-nested\""), "{saved2}");
+
+        // 3. Corrupt legacy deskdive.toml must error and never create a shadowing config.toml.
+        let dir3 = tempfile::tempdir().expect("tempdir3");
+        let legacy3 = dir3.path().join(crate::config::LEGACY_CONFIG_FILE_NAME);
+        let primary3 = dir3.path().join(crate::config::PRIMARY_CONFIG_FILE_NAME);
+        fs::write(&legacy3, "version = 1\n[control\nbroken = true\n").expect("seed corrupt");
+        assert!(
+            save_runtime_settings_patch(
+                &primary3,
+                &RuntimeSettingsPatch {
+                    motion_trail: Some(false),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            save_recording_settings(&primary3, &RecordingSettings::default()).is_err()
+        );
+        assert!(!primary3.exists(), "corrupt legacy seed must not create config.toml");
+    }
+
+    #[test]
+    fn resetting_sparse_table_field_to_default_preserves_unknown_keys_and_comments() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            concat!(
+                "# top comment\n",
+                "version = 1\n",
+                "\n",
+                "[skydive]\n",
+                "# nested comment\n",
+                "history_retention_days = 14\n",
+                "custom_foo = \"unrelated\"\n",
+            ),
+        )
+        .expect("seed config.toml");
+
+        let report = update_app_config(&path, |cfg| {
+            cfg.skydive.history_retention_days = 0;
+            vec!["skydive.history_retention_days".into()]
+        })
+        .expect("reset history_retention_days");
+        assert!(report.rejected.is_empty());
+        assert_eq!(report.config.skydive.history_retention_days, 0);
+
+        let saved = fs::read_to_string(&path).expect("read config.toml");
+        assert!(saved.contains("# top comment"), "{saved}");
+        assert!(saved.contains("# nested comment"), "{saved}");
+        assert!(saved.contains("custom_foo = \"unrelated\""), "{saved}");
+        assert!(!saved.contains("history_retention_days = 14"), "{saved}");
+
+        let reloaded = crate::config::load_app_config_lenient(&path).expect("reload");
+        assert!(reloaded.invalid_fields.is_empty(), "{:?}", reloaded.invalid_fields);
+        assert_eq!(reloaded.config.skydive.history_retention_days, 0);
+
+        // Also preserve a standalone comment when the table has no unknown sibling keys.
+        let path2 = dir.path().join("config_comment_only.toml");
+        fs::write(
+            &path2,
+            "version = 1\n[skydive]\n# keep this note\nhistory_retention_days = 14\n",
+        )
+        .expect("seed comment-only");
+        update_app_config(&path2, |cfg| {
+            cfg.skydive.history_retention_days = 0;
+            vec!["skydive.history_retention_days".into()]
+        })
+        .expect("reset comment-only");
+        let saved2 = fs::read_to_string(&path2).expect("read comment-only");
+        assert!(saved2.contains("# keep this note"), "{saved2}");
+        let reloaded2 = crate::config::load_app_config_lenient(&path2).expect("reload2");
+        assert!(reloaded2.invalid_fields.is_empty(), "{:?}", reloaded2.invalid_fields);
+        assert_eq!(reloaded2.config.skydive.history_retention_days, 0);
+
+        // Preserve trailing inline `# keep-after` across all 3 table arrangements.
+        for (name, raw) in [
+            (
+                "inline_before_unknown.toml",
+                "version = 1\n[skydive]\nhistory_retention_days = 14 # keep-after\ncustom_foo = \"unrelated\"\n",
+            ),
+            (
+                "inline_at_end.toml",
+                "version = 1\n[skydive]\ncustom_foo = \"unrelated\"\nhistory_retention_days = 14 # keep-after\n",
+            ),
+            (
+                "inline_sole_field.toml",
+                "version = 1\n[skydive]\nhistory_retention_days = 14 # keep-after\n",
+            ),
+        ] {
+            let p = dir.path().join(name);
+            fs::write(&p, raw).expect("seed inline");
+            update_app_config(&p, |cfg| {
+                cfg.skydive.history_retention_days = 0;
+                vec!["skydive.history_retention_days".into()]
+            })
+            .expect("reset inline");
+            let saved = fs::read_to_string(&p).expect("read inline");
+            assert!(saved.contains("# keep-after"), "{name}: {saved}");
+            assert!(!saved.contains("history_retention_days = 14"), "{name}: {saved}");
+            if raw.contains("custom_foo") {
+                assert!(saved.contains("custom_foo = \"unrelated\""), "{name}: {saved}");
+            }
+            let reloaded = crate::config::load_app_config_lenient(&p).expect("reload inline");
+            assert!(reloaded.invalid_fields.is_empty(), "{name}: {:?}", reloaded.invalid_fields);
+            assert_eq!(reloaded.config.skydive.history_retention_days, 0, "{name}");
+        }
+    }
+
+    #[test]
+    fn removing_named_collection_entries_drops_header_comments_and_extra_fields_cleanly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            concat!(
+                "# keep global note\n",
+                "version = 1\n",
+                "\n",
+                "[providers.fast] # fast header note\n",
+                "kind = \"ollama\"\n",
+                "model = \"qwen\"\n",
+                "\n",
+                "[tools.mcp.servers.docs] # docs header note\n",
+                "name = \"Docs\"\n",
+                "transport = \"stdio\"\n",
+                "command = \"docs-mcp\"\n",
+                "enabled = true\n",
+                "\n",
+                "[targets.devices.phone_r1] # phone note\n",
+                "kind = \"android\"\n",
+                "label = \"Phone R1\"\n",
+                "serial = \"PHONE_R1\"\n",
+                "resource_id = \"phone:PHONE_R1\"\n",
+                "address = \"adb:PHONE_R1\"\n",
+            ),
+        )
+        .expect("seed named entries");
+
+        let report = update_app_config(&path, |cfg| {
+            cfg.providers.remove("fast");
+            cfg.tools.mcp.servers.remove("docs");
+            cfg.targets.devices.remove("phone_r1");
+            vec![
+                "providers.fast".into(),
+                "tools.mcp.servers.docs".into(),
+                "targets.devices.phone_r1".into(),
+            ]
+        })
+        .expect("remove named entries");
+        assert!(report.rejected.is_empty(), "{:?}", report.rejected);
+        assert!(report.invalid_fields.is_empty(), "{:?}", report.invalid_fields);
+
+        let saved = fs::read_to_string(&path).expect("read saved");
+        assert!(saved.contains("# keep global note"), "{saved}");
+        assert!(!saved.contains("providers.fast"), "{saved}");
+        assert!(!saved.contains("tools.mcp.servers.docs"), "{saved}");
+        assert!(!saved.contains("targets.devices.phone_r1"), "{saved}");
+        assert!(!saved.contains("adb:PHONE_R1"), "{saved}");
+
+        let reloaded = crate::config::load_app_config_lenient(&path).expect("reload");
+        assert!(reloaded.invalid_fields.is_empty(), "{:?}", reloaded.invalid_fields);
+        assert!(reloaded.config.providers.is_empty());
+        assert!(reloaded.config.tools.mcp.servers.is_empty());
+        assert!(reloaded.config.targets.devices.is_empty());
+    }
+
+    #[test]
+    fn deleting_last_valid_mcp_server_preserves_isolated_broken_sibling_verbatim() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            concat!(
+                "version = 1\n",
+                "\n",
+                "[tools.mcp.servers.docs]\n",
+                "name = \"Docs\"\n",
+                "transport = \"stdio\"\n",
+                "command = \"docs-mcp\"\n",
+                "enabled = true\n",
+                "\n",
+                "[tools.mcp.servers.spare]\n",
+                "# keep spare comment\n",
+                "name = \"Spare\"\n",
+                "transport = \"stdio\"\n",
+                "command = 3\n",
+                "args = [\"preserve-me\"]\n",
+                "enabled = true\n",
+            ),
+        )
+        .expect("seed mcp servers");
+
+        let before = load_app_config_lenient(&path).expect("load before");
+        assert!(before.config.tools.mcp.servers.contains_key("docs"));
+        assert!(!before.config.tools.mcp.servers.contains_key("spare"));
+        assert!(
+            before
+                .invalid_fields
+                .iter()
+                .any(|f| f.path.starts_with("tools.mcp.servers.spare")),
+            "{:?}",
+            before.invalid_fields
+        );
+
+        let report = update_app_config(&path, |cfg| {
+            cfg.tools.mcp.servers.remove("docs");
+            vec!["tools.mcp.servers.docs".into()]
+        })
+        .expect("delete only docs");
+        assert!(report.rejected.is_empty(), "{:?}", report.rejected);
+        assert!(
+            report
+                .invalid_fields
+                .iter()
+                .any(|f| f.path.starts_with("tools.mcp.servers.spare")),
+            "spare error must survive deleting docs: {:?}",
+            report.invalid_fields
+        );
+
+        let saved = fs::read_to_string(&path).expect("read saved");
+        assert!(!saved.contains("tools.mcp.servers.docs"), "{saved}");
+        assert!(!saved.contains("docs-mcp"), "{saved}");
+        assert!(saved.contains("[tools.mcp.servers.spare]"), "{saved}");
+        assert!(saved.contains("# keep spare comment"), "{saved}");
+        assert!(saved.contains("command = 3"), "{saved}");
+        assert!(saved.contains("args = [\"preserve-me\"]"), "{saved}");
+
+        let reloaded = load_app_config_lenient(&path).expect("reload");
+        assert!(reloaded.config.tools.mcp.servers.is_empty());
+        assert!(
+            reloaded
+                .invalid_fields
+                .iter()
+                .any(|f| f.path.starts_with("tools.mcp.servers.spare")),
+            "{:?}",
+            reloaded.invalid_fields
+        );
     }
 }

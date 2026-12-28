@@ -1,6 +1,6 @@
 {
   "name": "kiki-dive",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Next-generation Rust desktop and cross-device computer-use plugin bundled with Kiki: native cua-kiki-bridge acceleration with built-in platform fallback, shared kiki.cua.provider.v1 remote targets, autonomous dive_run CLI delegation, and live Dive Preview workspace panel.",
   "license": "MIT",
   "icon": "./icon.svg",

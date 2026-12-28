@@ -33,6 +33,7 @@ export function createWin32Bridge({
   hostPlatform = process.platform,
 } = {}) {
   let proc = null;
+  let startingChild = null;
   let startupPromise = null;
   let disposed = false;
   let nextReqId = 0;
@@ -135,6 +136,7 @@ export function createWin32Bridge({
           windowsHide: true,
         },
       );
+      startingChild = child;
 
       child.stdin.setDefaultEncoding('utf8');
 
@@ -165,6 +167,16 @@ export function createWin32Bridge({
           if (!readyResolved) {
             readyResolved = true;
             clearTimeout(bootTimer);
+            if (startingChild === child) startingChild = null;
+            if (disposed) {
+              killProcessTree(child);
+              try { child.stdin?.destroy?.(); } catch {}
+              try { child.stdout?.destroy?.(); } catch {}
+              try { child.stderr?.destroy?.(); } catch {}
+              child.unref?.();
+              reject(new Error('Win32 bridge has been disposed'));
+              return;
+            }
             proc = child;
             syncChildRef();
             touchIdle();
@@ -188,6 +200,7 @@ export function createWin32Bridge({
 
       const handleExit = (code, signal) => {
         clearTimeout(bootTimer);
+        if (startingChild === child) startingChild = null;
         if (proc === child) proc = null;
         if (!readyResolved) {
           readyResolved = true;
@@ -199,6 +212,7 @@ export function createWin32Bridge({
 
       child.once('error', (err) => {
         clearTimeout(bootTimer);
+        if (startingChild === child) startingChild = null;
         if (proc === child) proc = null;
         if (!readyResolved) {
           readyResolved = true;
@@ -265,9 +279,21 @@ export function createWin32Bridge({
 
   async function stopWorker() {
     clearIdleTimer();
+    const booting = startingChild;
+    startingChild = null;
+    if (booting && booting !== proc) {
+      killProcessTree(booting);
+      try { booting.stdin?.destroy?.(); } catch {}
+      try { booting.stdout?.destroy?.(); } catch {}
+      try { booting.stderr?.destroy?.(); } catch {}
+      booting.unref?.();
+    }
     const child = proc;
     proc = null;
-    if (!child) return;
+    if (!child) {
+      rejectAllPending(new Error('Win32 bridge stopped'));
+      return;
+    }
     try {
       if (child.exitCode === null && !child.killed) {
         child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'shutdown', params: {} }) + '\n');

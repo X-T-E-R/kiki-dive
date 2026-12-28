@@ -1,0 +1,4 @@
+interface:
+  display_name: "Kiki Dive"
+  short_description: "Control desktop and Android GUIs with the CLI or MCP"
+  default_prompt: "Use $kiki-dive to find the requested device, inspect the screen and verify the result of my GUI task."

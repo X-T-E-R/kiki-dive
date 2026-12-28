@@ -978,17 +978,14 @@ test('2. Sync contract run: stdin UTF-8 JSON, byte-buffered Chinese NDJSON split
     assert.equal(err4.completed, undefined, 'Must never parse stderr fake JSON as an OperatorReceipt');
     assert.equal(err4.status, undefined);
 
-    // 2d-2. Non-JSON crash stderr tail is attached for diagnostics with all credentials redacted
+    // 2d-2. Non-JSON crash stderr is attached verbatim for local diagnostics (t671: no mechanical regex redaction)
     await fx.updateState((s) => { s.scenario = 'run_crash_stderr_secret'; });
     const res4b = await service.executeTool('dive_run', { contract: makeSampleContract() }, {});
     assert.equal(res4b.isError, true);
     const err4b = JSON.parse(res4b.output);
     assert.equal(err4b.error, 'operator_cli_failed');
     assert.match(err4b.detail, /fatal: ipc connect failed/);
-    assert.match(err4b.detail, /\[REDACTED\]/);
-    assert.equal(err4b.detail.includes('sk-secret-token-999999999'), false, 'Bearer token must be redacted');
-    assert.equal(err4b.detail.includes('MY_SECRET_KEY_123'), false, 'api_key must be redacted');
-    assert.equal(err4b.detail.includes('superpass'), false, 'DSN password must be redacted');
+    assert.equal(err4b.detail.includes('[REDACTED]'), false, 'Diagnostic stderr must not be mechanically masked with [REDACTED]');
 
     // 2e. Corrupt follow stream fails closed, preserves task_id for recovery, and never picks fake JSON from stderr
     await fx.updateState((s) => { s.scenario = 'follow_corrupt_stdout'; });
@@ -1015,15 +1012,14 @@ test('2. Sync contract run: stdin UTF-8 JSON, byte-buffered Chinese NDJSON split
     assert.equal(err5b.admitted, false);
     assert.equal(err5b.detail.includes('STDERR_NOISE_IGNORED_ON_STRUCTURED_FOLLOW_ERROR'), false);
 
-    // 2e-3. Aligned --follow non-JSON crash appends bounded redacted stderr tail
+    // 2e-3. Aligned --follow non-JSON crash preserves verbatim stderr for local diagnostics (t671)
     await fx.updateState((s) => { s.scenario = 'follow_crash_stderr_secret'; });
     const res5c = await service.executeTool('dive_run', { contract: makeSampleContract() }, {});
     assert.equal(res5c.isError, true);
     const err5c = JSON.parse(res5c.output);
     assert.equal(err5c.error, 'operator_cli_failed');
     assert.match(err5c.detail, /panic: follow pipe broken/);
-    assert.equal(err5c.detail.includes('TOP_SECRET_FOLLOW_TOKEN_888'), false);
-    assert.equal(err5c.detail.includes('sk-proj-FOLLOWSECRET99999'), false);
+    assert.equal(err5c.detail.includes('[REDACTED]'), false);
     await service.executeTool('dive_control', { op: 'cancel', task_id: err5c.task_id }, {});
 
     // 2f. Legacy prompt dive_run remains 100% intact (and uncertain tasks from 2d are cleared via status probe)

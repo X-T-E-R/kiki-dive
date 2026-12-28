@@ -101,6 +101,15 @@ impl RequestFingerprint {
         if let Some(first) = timing.first_token_ms {
             value["first_token_ms"] = json!(first);
         }
+        if let Some(first_reasoning) = timing.first_reasoning_ms {
+            value["first_reasoning_ms"] = json!(first_reasoning);
+        }
+        if let Some(first_visible) = timing.first_visible_text_ms {
+            value["first_visible_text_ms"] = json!(first_visible);
+        }
+        if let Some(first_tool) = timing.first_complete_tool_call_ms {
+            value["first_complete_tool_call_ms"] = json!(first_tool);
+        }
         if let Some(previous) = previous {
             value["shared_turns"] = json!(self.shared_turns(previous));
             value["previous_context_turns"] = json!(previous.chain.len());
@@ -113,7 +122,14 @@ impl RequestFingerprint {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RequestTiming {
     pub started_ms: u64,
+    /// First stream delta of any kind (reasoning, text, tool call) for backward compatibility.
     pub first_token_ms: Option<u64>,
+    /// First non-empty `ReasoningDelta` timestamp.
+    pub first_reasoning_ms: Option<u64>,
+    /// First non-empty `TextDelta` timestamp (true visible TTFT).
+    pub first_visible_text_ms: Option<u64>,
+    /// First complete, JSON-valid tool call closure timestamp (`ToolCallReady` / `ToolCallDone`).
+    pub first_complete_tool_call_ms: Option<u64>,
     pub completed_ms: u64,
 }
 
@@ -122,6 +138,9 @@ pub struct RequestTiming {
 pub struct RequestRecord {
     pub started_ms: u64,
     pub first_token_ms: Option<u64>,
+    pub first_reasoning_ms: Option<u64>,
+    pub first_visible_text_ms: Option<u64>,
+    pub first_complete_tool_call_ms: Option<u64>,
     pub completed_ms: u64,
     pub instructions_digest: String,
     pub tools_digest: String,
@@ -131,7 +150,8 @@ pub struct RequestRecord {
 }
 
 impl RequestRecord {
-    fn from_metadata(value: &Value) -> Option<Self> {
+    /// Parse a persisted request record directly from a `"request"` metadata object.
+    pub fn from_metadata(value: &Value) -> Option<Self> {
         let count = |key: &str| {
             value
                 .get(key)
@@ -141,6 +161,11 @@ impl RequestRecord {
         Some(Self {
             started_ms: value.get("started_ms")?.as_u64()?,
             first_token_ms: value.get("first_token_ms").and_then(Value::as_u64),
+            first_reasoning_ms: value.get("first_reasoning_ms").and_then(Value::as_u64),
+            first_visible_text_ms: value.get("first_visible_text_ms").and_then(Value::as_u64),
+            first_complete_tool_call_ms: value
+                .get("first_complete_tool_call_ms")
+                .and_then(Value::as_u64),
             completed_ms: value.get("completed_ms")?.as_u64()?,
             instructions_digest: string_field(value, "instructions_digest"),
             tools_digest: string_field(value, "tools_digest"),
@@ -150,13 +175,47 @@ impl RequestRecord {
         })
     }
 
+    /// Extract a [`RequestRecord`] from a persisted assistant [`Turn`]'s metadata object.
+    pub fn from_turn_metadata(turn_metadata: &Value) -> Option<Self> {
+        turn_metadata
+            .get(REQUEST_METADATA_KEY)
+            .and_then(Self::from_metadata)
+    }
+
     pub fn duration_ms(&self) -> u64 {
         self.completed_ms.saturating_sub(self.started_ms)
     }
 
+    /// Legacy wire TTFT: latency from request start to the first event of any kind.
     pub fn ttft_ms(&self) -> Option<u64> {
         self.first_token_ms
             .map(|first| first.saturating_sub(self.started_ms))
+    }
+
+    /// True visible TTFT: latency from request start to the first non-empty visible text delta.
+    pub fn visible_ttft_ms(&self) -> Option<u64> {
+        self.first_visible_text_ms
+            .map(|first| first.saturating_sub(self.started_ms))
+    }
+
+    /// Latency from request start to the first non-empty reasoning delta.
+    pub fn reasoning_ttft_ms(&self) -> Option<u64> {
+        self.first_reasoning_ms
+            .map(|first| first.saturating_sub(self.started_ms))
+    }
+
+    /// Latency from request start to the first complete, valid tool-call object closure.
+    pub fn first_complete_tool_call_ms(&self) -> Option<u64> {
+        self.first_complete_tool_call_ms
+            .map(|first| first.saturating_sub(self.started_ms))
+    }
+
+    /// Elapsed milliseconds between first reasoning delta and first visible text delta.
+    pub fn thinking_to_visible_ms(&self) -> Option<u64> {
+        match (self.first_reasoning_ms, self.first_visible_text_ms) {
+            (Some(reasoning), Some(visible)) => Some(visible.saturating_sub(reasoning)),
+            _ => None,
+        }
     }
 
     /// Output tokens per second after the first token arrived.

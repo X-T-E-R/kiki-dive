@@ -2835,7 +2835,9 @@ pub async fn run_decoupled_session(
                         rec.record_event("rtc.stats", json!(stats));
                     }
                 }
-                TransportEvent::DataChannelOpen | TransportEvent::Log(_) => {}
+                TransportEvent::DataChannelOpen
+                | TransportEvent::HandshakeDiagnostics(_)
+                | TransportEvent::Log(_) => {}
             }
         }
         Ok(())

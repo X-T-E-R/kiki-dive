@@ -26,7 +26,8 @@ jobs:
             const { owner, repo } = context.repo;
             const sizeLabels = ['size/XS', 'size/S', 'size/M', 'size/L'];
             const ALIGNMENT_LABEL = 'needs-design-alignment';
-            const MARKER = '<!-- kiki-dive-pr-gate -->';
+            const MARKER = '<!-- deskdive-pr-gate -->';
+            const MIN_PR_NUMBER = 156;
             const MAINTAINER_ASSOCS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 
             const openPrs = await github.paginate(github.rest.pulls.list, {
@@ -73,6 +74,7 @@ jobs:
 
                 const isMaintainer = MAINTAINER_ASSOCS.has(pr.author_association || '');
                 const skipAlignment =
+                  pr.number < MIN_PR_NUMBER ||
                   isMaintainer ||
                   pr.draft === true ||
                   existingLabels.has('deferred');
@@ -191,7 +193,7 @@ jobs:
                         MARKER,
                         `This PR was labeled \`${ALIGNMENT_LABEL}\` because it ${reasons.join('; ')}.`,
                         '',
-                        'For new backends, core trait or safety-gate changes, dependency updates, or large diffs (`size/L`), Kiki Dive asks for design alignment in an Issue or [Discussion](https://github.com/X-T-E-R/kiki-dive/discussions) before full review so scope stays lean and avoids rework.',
+                        'For new backends, core trait or safety-gate changes, dependency updates, or large diffs (`size/L`), DeskDive asks for design alignment in an Issue or [Discussion](https://github.com/lymvista/DeskDive/discussions) before full review so scope stays lean and avoids rework.',
                         '',
                         '- If this implements an `accepted` Issue, link it in the PR description (for example `Fixes #123`) and this label clears automatically on the next run.',
                         '- If this is a focused fix that happened to touch a shared file, leave a brief note on scope and a maintainer can add `accepted` to proceed.',

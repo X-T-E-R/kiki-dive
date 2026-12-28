@@ -665,6 +665,407 @@ fn desktop_error_fix(message: &str) -> &'static str {
     }
 }
 
+fn is_placeholder_skydive_host(url: &Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        let lower = host.to_ascii_lowercase();
+        lower == "relay.example.invalid" || lower.ends_with(".invalid")
+    })
+}
+
+async fn probe_skydive_route_checks(
+    report: &mut Report,
+    endpoint_check_name: &str,
+    route_check_name: &str,
+    route_label: &str,
+    resolved_endpoint: &str,
+    key_env: &str,
+) {
+    let cred_present = crate::skydive_cli::skydive_credential_with_env(Some(key_env)).is_ok();
+    let validated = crate::skydive_cli::validate_skydive_endpoint(resolved_endpoint);
+    let parsed_url = validated.as_ref().ok().and_then(|u| Url::parse(u).ok());
+    let endpoint_ready = match (&validated, &parsed_url) {
+        (Ok(normalized), Some(url)) if !is_placeholder_skydive_host(url) => {
+            report.check(
+                endpoint_check_name,
+                true,
+                format!("{normalized} ({route_label})"),
+                "",
+            );
+            Some(normalized.clone())
+        }
+        (Ok(_), Some(_)) => {
+            report.check(
+                endpoint_check_name,
+                false,
+                format!("placeholder endpoint ({resolved_endpoint}, {route_label})"),
+                "Configure [ui.skydive_gateway].base_url in config.toml with your SkyDive gateway URL",
+            );
+            None
+        }
+        _ => {
+            report.check(
+                endpoint_check_name,
+                false,
+                format!("invalid SkyDive endpoint ({resolved_endpoint}, {route_label})"),
+                "Configure a valid https:// [ui.skydive_gateway].base_url in config.toml",
+            );
+            None
+        }
+    };
+
+    report.check(
+        format!("skydive_credentials ({key_env}, {route_label})"),
+        cred_present,
+        if cred_present {
+            DoctorDetailPresent
+        } else {
+            DoctorDetailMissing
+        },
+        key_fix(key_env),
+    );
+
+    if let Some(base_url) = endpoint_ready {
+        use cua_brain::skydive::cpr_http::{SkydiveRouteProbe, probe_skydive_signaling_route};
+        match probe_skydive_signaling_route(&base_url).await {
+            SkydiveRouteProbe::ReachableAuthRequired { url, status } => {
+                report.check(
+                    route_check_name,
+                    true,
+                    format!(
+                        "POST {url} reachable ({route_label}; HTTP {status}; auth/payload required on unauthenticated probe)"
+                    ),
+                    "",
+                );
+            }
+            SkydiveRouteProbe::MethodNotAllowed { url, status, allow } => {
+                let allow_str = allow
+                    .as_deref()
+                    .map(|a| format!(" (allow={a})"))
+                    .unwrap_or_default();
+                report.check(
+                    route_check_name,
+                    false,
+                    format!(
+                        "POST {url} returned HTTP {status}{allow_str} ({route_label}); route mismatch (does not accept SkyDive POST /realtime/sd)"
+                    ),
+                    "Verify SkyDive endpoint URL points to the API prefix that accepts POST /realtime/sd",
+                );
+            }
+            SkydiveRouteProbe::HtmlResponse {
+                url,
+                status,
+                content_type,
+            } => {
+                let ct = content_type
+                    .as_deref()
+                    .map(|v| format!(", {v}"))
+                    .unwrap_or_default();
+                report.check(
+                    route_check_name,
+                    false,
+                    format!(
+                        "POST {url} returned HTML (HTTP {status}{ct}, {route_label}); route mismatch (points to a web page instead of the SkyDive API)"
+                    ),
+                    "Set SkyDive endpoint URL to the API gateway origin/prefix, not a web UI",
+                );
+            }
+            SkydiveRouteProbe::NotFound { url, status } => {
+                report.check(
+                    route_check_name,
+                    false,
+                    format!(
+                        "POST {url} returned HTTP {status} ({route_label}); /realtime/sd route not found"
+                    ),
+                    "Check SkyDive endpoint path prefix",
+                );
+            }
+            SkydiveRouteProbe::UnexpectedStatus { url, status, allow } => {
+                let allow_str = allow
+                    .as_deref()
+                    .map(|a| format!(" (allow={a})"))
+                    .unwrap_or_default();
+                report.check(
+                    route_check_name,
+                    false,
+                    format!("POST {url} returned unexpected HTTP {status}{allow_str} ({route_label})"),
+                    "Check SkyDive endpoint health and URL",
+                );
+            }
+            SkydiveRouteProbe::NetworkError { url, message } => {
+                report.check(
+                    route_check_name,
+                    false,
+                    format!("POST {url} unreachable ({route_label}): {message}"),
+                    "Check network connectivity, proxy, and SkyDive endpoint URL",
+                );
+            }
+        }
+    }
+}
+
+pub(crate) async fn check_skydive_gateway(
+    report: &mut Report,
+    config: &AppConfig,
+    all_routes: bool,
+) {
+    let default_is_skydive =
+        config.control.default_engine == Some(deskdive::config::DefaultEngine::Skydive);
+    let gateway_configured = !config.ui.skydive_gateway.base_url.trim().is_empty();
+    let active_method = config.skydive.access_method;
+    let (active_endpoint, active_key_env) =
+        crate::skydive_cli::resolve_skydive_endpoint_and_key_env(config, None);
+    let active_cred_present =
+        crate::skydive_cli::skydive_credential_with_env(Some(&active_key_env)).is_ok();
+    let should_check = default_is_skydive
+        || active_cred_present
+        || all_routes
+        || (active_method == deskdive::config::SkydiveAccessMethod::Relay
+            && config.ui.skydive_gateway.enabled
+            && gateway_configured);
+    if !should_check {
+        return;
+    }
+
+    let active_label = match active_method {
+        deskdive::config::SkydiveAccessMethod::LocalOauth => "direct",
+        deskdive::config::SkydiveAccessMethod::Relay => "relay",
+    };
+    probe_skydive_route_checks(
+        report,
+        "skydive_endpoint",
+        "skydive_gateway_route",
+        active_label,
+        &active_endpoint,
+        &active_key_env,
+    )
+    .await;
+
+    // When `--all-routes` is requested, also inspect the inactive route under its own
+    // distinct check names so it never overrides or misdiagnoses the active route.
+    if all_routes {
+        match active_method {
+            deskdive::config::SkydiveAccessMethod::LocalOauth if gateway_configured => {
+                let mut relay_cfg = config.clone();
+                relay_cfg.skydive.access_method = deskdive::config::SkydiveAccessMethod::Relay;
+                let (relay_endpoint, relay_key_env) =
+                    crate::skydive_cli::resolve_skydive_endpoint_and_key_env(&relay_cfg, None);
+                probe_skydive_route_checks(
+                    report,
+                    "skydive_relay_endpoint",
+                    "skydive_relay_route",
+                    "relay (inactive)",
+                    &relay_endpoint,
+                    &relay_key_env,
+                )
+                .await;
+            }
+            deskdive::config::SkydiveAccessMethod::Relay => {
+                let mut direct_cfg = config.clone();
+                direct_cfg.skydive.access_method =
+                    deskdive::config::SkydiveAccessMethod::LocalOauth;
+                let (direct_endpoint, direct_key_env) =
+                    crate::skydive_cli::resolve_skydive_endpoint_and_key_env(&direct_cfg, None);
+                probe_skydive_route_checks(
+                    report,
+                    "skydive_direct_endpoint",
+                    "skydive_direct_route",
+                    "direct (inactive)",
+                    &direct_endpoint,
+                    &direct_key_env,
+                )
+                .await;
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(crate) async fn check_active_daemon_host(report: &mut Report, ipc_endpoint: &std::path::Path) {
+    use deskdive::daemon::DaemonIpc as _;
+    let client = deskdive::daemon::LocalIpcClient::new(ipc_endpoint.to_path_buf())
+        .with_timeout(Duration::from_secs(2));
+    match client.request(deskdive::daemon::IpcRequest::Status).await {
+        Ok(deskdive::daemon::IpcResponse::Status(status)) => {
+            let host_kind = status.host_kind.as_deref().unwrap_or("unknown");
+            let pid = status
+                .instance
+                .as_ref()
+                .map(|i| i.pid.to_string())
+                .unwrap_or_else(|| "?".to_owned());
+            let version = status.build_version.as_deref().unwrap_or("unknown");
+            let exe = status.host_exe.as_deref().unwrap_or("unknown");
+            let op_vers = if status.operator_versions.is_empty() {
+                status
+                    .operator_version
+                    .map(|v| format!("[{v}]"))
+                    .unwrap_or_else(|| "none".to_owned())
+            } else {
+                format!("{:?}", status.operator_versions)
+            };
+            let device_ipc = status
+                .device_ipc_endpoint
+                .as_deref()
+                .unwrap_or("unmounted");
+            report.check(
+                "resident_daemon",
+                true,
+                format!(
+                    "online (host_kind={host_kind}, pid={pid}, version={version}, operator_versions={op_vers}, device_ipc={device_ipc}, exe={exe})"
+                ),
+                "",
+            );
+        }
+        Ok(other) => {
+            report.check(
+                "resident_daemon",
+                false,
+                format!("unexpected status response on {}: {other:?}", ipc_endpoint.display()),
+                "Restart the resident Kiki Dive daemon or desktop app",
+            );
+        }
+        Err(err) => {
+            report.check(
+                "resident_daemon",
+                true,
+                format!("offline on {} ({err})", ipc_endpoint.display()),
+                "Start with `kikidive daemon start --json` or launch Kiki Dive desktop app when needed",
+            );
+        }
+    }
+}
+
+pub(crate) async fn check_android_devices(
+    report: &mut Report,
+    config: &AppConfig,
+    all_routes: bool,
+) {
+    let android_enabled =
+        crate::tool_wiring::engine_permission(&config.tools, "skydive", "android_device");
+    if !android_enabled && !all_routes {
+        return;
+    }
+
+    let adb_found = cua_devices_android::adb::AndroidAdbClient::discover(
+        &cua_devices_android::adb::AdbDiscoveryOptions::default(),
+    );
+    let adb_path = adb_found.as_ref().map(|(_, res)| res.path.clone());
+    match &adb_found {
+        Some((_, res)) => {
+            report.check(
+                "android_adb",
+                true,
+                format!("available ({})", res.path.display()),
+                "",
+            );
+        }
+        None => {
+            report.check(
+                "android_adb",
+                false,
+                "adb not found in PATH or Android SDK",
+                "Install Android Platform-Tools (adb) and add it to PATH",
+            );
+        }
+    }
+
+    let scrcpy_cancel = tokio_util::sync::CancellationToken::new();
+    let scrcpy_res = timeout(
+        Duration::from_secs(2),
+        crate::surfaces::phone_stream::discover_scrcpy_installation(
+            adb_path.as_deref(),
+            &scrcpy_cancel,
+        ),
+    )
+    .await;
+    scrcpy_cancel.cancel();
+    match scrcpy_res {
+        Ok(Some(inst)) => {
+            let ver = match inst.version.patch {
+                Some(patch) => format!("{}.{}.{}", inst.version.major, inst.version.minor, patch),
+                None => format!("{}.{}", inst.version.major, inst.version.minor),
+            };
+            report.check(
+                "android_scrcpy",
+                true,
+                format!("scrcpy {ver} ({})", inst.server_path.display()),
+                "",
+            );
+        }
+        Ok(None) => {
+            report.check(
+                "android_scrcpy",
+                false,
+                "scrcpy / scrcpy-server not found",
+                "Install scrcpy (or set KIKI_SCRCPY_SERVER) for high-FPS Android phone streaming",
+            );
+        }
+        Err(_) => {
+            report.check(
+                "android_scrcpy",
+                false,
+                "scrcpy version probe timed out",
+                "Verify scrcpy installation in PATH",
+            );
+        }
+    }
+
+    if let Some((adb, _)) = adb_found {
+        let dev_cancel = tokio_util::sync::CancellationToken::new();
+        let dev_res = timeout(
+            Duration::from_secs(2),
+            adb.discover_canonical_devices(dev_cancel.clone()),
+        )
+        .await;
+        dev_cancel.cancel();
+        match dev_res {
+            Ok(Ok(devices)) => {
+                let online: Vec<_> = devices.into_iter().filter(|d| d.is_online()).collect();
+                if online.is_empty() {
+                    report.check(
+                        "android_phones",
+                        true,
+                        "0 online Android devices (connect via USB or `adb connect`)",
+                        "",
+                    );
+                } else {
+                    let summary = online
+                        .iter()
+                        .map(|d| match d.model.as_deref() {
+                            Some(model) if !model.trim().is_empty() => {
+                                format!("{} ({model})", d.target_key)
+                            }
+                            _ => d.target_key.clone(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    report.check(
+                        "android_phones",
+                        true,
+                        format!("{} online: {summary}", online.len()),
+                        "",
+                    );
+                }
+            }
+            Ok(Err(err)) => {
+                report.check(
+                    "android_phones",
+                    false,
+                    format!("ADB device enumeration failed: {err}"),
+                    "Run `adb devices` to inspect ADB server health",
+                );
+            }
+            Err(_) => {
+                report.check(
+                    "android_phones",
+                    false,
+                    "ADB device enumeration timed out",
+                    "Run `adb devices` to inspect a stalled ADB server",
+                );
+            }
+        }
+    }
+}
+
 pub async fn run_with_options(
     config: &AppConfig,
     store: &dyn CredentialsStore,
@@ -672,19 +1073,45 @@ pub async fn run_with_options(
     json: bool,
     hud: overlay::HudOptions,
 ) -> Result<(), Error> {
+    run_with_options_ext(config, store, all_routes, false, json, hud, None).await
+}
+
+pub async fn run_with_options_ext(
+    config: &AppConfig,
+    store: &dyn CredentialsStore,
+    all_routes: bool,
+    no_hud: bool,
+    json: bool,
+    hud: overlay::HudOptions,
+    ipc_endpoint: Option<&std::path::Path>,
+) -> Result<(), Error> {
     config.validate()?;
     let locale = hud.locale;
     let mut report = Report::default();
-    let request = CaptureRequest {
-        monitor_id: config.control.monitor_id.clone(),
-        ..Default::default()
-    };
-    if let Err(e) = display(&mut report, hud, request).await {
-        let message = e.to_string();
-        let fix = desktop_error_fix(&message);
-        report.check(DoctorCheckDesktop, false, message, fix);
+    if no_hud {
+        report.check(
+            DoctorCheckDesktop,
+            true,
+            "HUD overlay skipped (--no-hud windowless diagnostic mode)",
+            "",
+        );
+    } else {
+        let request = CaptureRequest {
+            monitor_id: config.control.monitor_id.clone(),
+            ..Default::default()
+        };
+        if let Err(e) = display(&mut report, hud, request).await {
+            let message = e.to_string();
+            let fix = desktop_error_fix(&message);
+            report.check(DoctorCheckDesktop, false, message, fix);
+        }
     }
     models(&mut report, config, store, all_routes).await?;
+    check_skydive_gateway(&mut report, config, all_routes).await;
+    check_android_devices(&mut report, config, all_routes).await;
+    if let Some(ep) = ipc_endpoint {
+        check_active_daemon_host(&mut report, ep).await;
+    }
     // Recording is optional. Its availability never changes the route verdict.
     let detail = match recording::platform_backend().probe(&config.recording) {
         Ok(encoder) => CheckText::translated(&encoder, DoctorDetailAvailable).with_context(encoder),
@@ -707,12 +1134,23 @@ pub async fn run(
     json: bool,
     hud: overlay::HudOptions,
 ) -> Result<(), Error> {
-    let path = deskdive::config::default_config_dir()
-        .ok_or("Home directory unavailable")?
-        .join("env");
+    run_with_endpoint(config, all_routes, auth, false, json, hud, None).await
+}
+
+pub async fn run_with_endpoint(
+    config: &AppConfig,
+    all_routes: bool,
+    auth: bool,
+    no_hud: bool,
+    json: bool,
+    hud: overlay::HudOptions,
+    ipc_endpoint: Option<&std::path::Path>,
+) -> Result<(), Error> {
+    let config_dir = deskdive::config::default_config_dir()
+        .ok_or("Home directory unavailable")?;
     let all_routes =
         all_routes || std::env::var("DESKDIVE_DOCTOR_ALL_ROUTES").as_deref() == Ok("1");
-    let store = EnvFileStore::new(path);
+    let store = EnvFileStore::for_config_dir(&config_dir);
     if auth {
         let selected = selected_providers(config, all_routes)?;
         let mut report = Report::default();
@@ -753,7 +1191,7 @@ pub async fn run(
         report.print(json, hud.locale)?;
         return Ok(());
     }
-    run_with_options(config, &store, all_routes, json, hud).await
+    run_with_options_ext(config, &store, all_routes, no_hud, json, hud, ipc_endpoint).await
 }
 
 #[cfg(test)]
@@ -862,5 +1300,304 @@ mod tests {
                 assert!(endpoint_check.fix.is_some());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn doctor_skydive_gateway_flags_placeholder_405_html_and_accepts_401() {
+        use super::check_skydive_gateway;
+
+        // 1. Placeholder endpoint fails when default_engine = "skydive" with relay access_method
+        let placeholder_cfg = AppConfig::from_toml_str(
+            r#"
+            [control]
+            default_engine = "skydive"
+            [skydive]
+            access_method = "relay"
+            "#,
+        )
+        .unwrap();
+        let mut placeholder_report = Report::default();
+        check_skydive_gateway(&mut placeholder_report, &placeholder_cfg, false).await;
+        let ep = placeholder_report
+            .0
+            .iter()
+            .find(|c| c.name.english == "skydive_endpoint")
+            .expect("skydive_endpoint check");
+        assert!(!ep.ok, "placeholder relay.example.invalid must fail");
+        assert!(ep.detail.english.contains("relay.example.invalid"));
+
+        // 2. Live loopback gateway responses: 405 Allow: GET,HEAD (fail), 200 HTML (fail), 401 JSON (ok)
+        for (raw_resp, expect_ok, expected_substr) in [
+            (
+                "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET,HEAD\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                false,
+                "allow=GET,HEAD",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 27\r\nConnection: close\r\n\r\n<!DOCTYPE html><html></html>",
+                false,
+                "HTML",
+            ),
+            (
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                true,
+                "HTTP 401",
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let serve = async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                assert!(
+                    !req.contains("authorization:"),
+                    "doctor SkyDive route probe must not send Authorization header"
+                );
+                sock.write_all(raw_resp.as_bytes()).await.unwrap();
+            };
+            let cfg = AppConfig::from_toml_str(&format!(
+                r#"
+                [skydive]
+                access_method = "relay"
+                [ui.skydive_gateway]
+                enabled = true
+                base_url = "http://{addr}"
+                "#
+            ))
+            .unwrap();
+            let mut report = Report::default();
+            let ((), ()) = tokio::join!(check_skydive_gateway(&mut report, &cfg, false), serve);
+            let route = report
+                .0
+                .iter()
+                .find(|c| c.name.english == "skydive_gateway_route")
+                .expect("skydive_gateway_route check");
+            assert_eq!(
+                route.ok, expect_ok,
+                "expected ok={expect_ok}, detail={}",
+                route.detail.english
+            );
+            assert!(
+                route.detail.english.contains(expected_substr),
+                "expected '{}' in '{}'",
+                expected_substr,
+                route.detail.english
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn doctor_android_checks_run_when_skydive_android_device_enabled() {
+        use super::check_android_devices;
+
+        let enabled_cfg = AppConfig::from_toml_str(
+            r#"
+            [tools.permissions.skydive]
+            android_device = true
+            "#,
+        )
+        .unwrap();
+        let mut report = Report::default();
+        check_android_devices(&mut report, &enabled_cfg, false).await;
+        assert!(
+            report.0.iter().any(|c| c.name.english == "android_adb"),
+            "android_adb check must be emitted when android_device = true"
+        );
+        assert!(
+            report.0.iter().any(|c| c.name.english == "android_scrcpy"),
+            "android_scrcpy check must be emitted when android_device = true"
+        );
+
+        let disabled_cfg = AppConfig::from_toml_str(
+            r#"
+            [tools.permissions.skydive]
+            android_device = false
+            "#,
+        )
+        .unwrap();
+        let mut disabled_report = Report::default();
+        check_android_devices(&mut disabled_report, &disabled_cfg, false).await;
+        assert!(
+            disabled_report.0.is_empty(),
+            "android checks should not emit when android_device = false and all_routes = false"
+        );
+    }
+
+    #[tokio::test]
+    async fn doctor_honors_local_oauth_even_when_relay_gateway_url_saved_and_separates_all_routes() {
+        use super::check_skydive_gateway;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let direct_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct_addr = direct_listener.local_addr().unwrap();
+        let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay_listener.local_addr().unwrap();
+
+        let direct_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let relay_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let dh = direct_hits.clone();
+        let direct_srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = direct_listener.accept().await.unwrap();
+                dh.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .await;
+            }
+        });
+        let rh = relay_hits.clone();
+        let relay_srv = tokio::spawn(async move {
+            let (mut sock, _) = relay_listener.accept().await.unwrap();
+            rh.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+        });
+
+        struct EnvGuard(Option<String>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.0 {
+                        Some(v) => std::env::set_var(crate::skydive_cli::SKYDIVE_DIRECT_ENDPOINT_ENV, v),
+                        None => std::env::remove_var(crate::skydive_cli::SKYDIVE_DIRECT_ENDPOINT_ENV),
+                    }
+                }
+            }
+        }
+        let _direct_env = EnvGuard(std::env::var(crate::skydive_cli::SKYDIVE_DIRECT_ENDPOINT_ENV).ok());
+        unsafe {
+            std::env::set_var(
+                crate::skydive_cli::SKYDIVE_DIRECT_ENDPOINT_ENV,
+                format!("http://{direct_addr}"),
+            );
+        }
+
+        let cfg = AppConfig::from_toml_str(&format!(
+            r#"
+            [control]
+            default_engine = "skydive"
+            [skydive]
+            access_method = "local_oauth"
+            [ui.skydive_gateway]
+            enabled = true
+            base_url = "http://{relay_addr}"
+            "#
+        ))
+        .unwrap();
+
+        // 1. Without --all-routes: LocalOauth MUST probe direct endpoint ONLY (0 hits to saved relay!)
+        let mut active_only = Report::default();
+        check_skydive_gateway(&mut active_only, &cfg, false).await;
+        assert_eq!(direct_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(relay_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let active_route = active_only
+            .0
+            .iter()
+            .find(|c| c.name.english == "skydive_gateway_route")
+            .expect("active direct route check");
+        assert!(active_route.ok, "direct route should be ok: {}", active_route.detail.english);
+        assert!(active_route.detail.english.contains("direct"));
+        assert!(
+            active_only.0.iter().all(|c| c.name.english != "skydive_relay_route"),
+            "inactive relay route must not appear without --all-routes"
+        );
+
+        // 2. With --all-routes: active direct stays ok, inactive relay reported under distinct skydive_relay_route
+        let mut both = Report::default();
+        check_skydive_gateway(&mut both, &cfg, true).await;
+        assert_eq!(direct_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(relay_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let direct_chk = both
+            .0
+            .iter()
+            .find(|c| c.name.english == "skydive_gateway_route")
+            .expect("active direct route");
+        assert!(direct_chk.ok);
+        let relay_chk = both
+            .0
+            .iter()
+            .find(|c| c.name.english == "skydive_relay_route")
+            .expect("inactive relay route");
+        assert!(!relay_chk.ok);
+        assert!(relay_chk.detail.english.contains("405"));
+
+        direct_srv.await.unwrap();
+        relay_srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn doctor_active_daemon_host_reads_live_identity_and_no_hud_skips_overlay() {
+        use super::check_active_daemon_host;
+        use deskdive::daemon::HostIdentityInfo;
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg_path = tmp.path().join("deskdive.toml");
+        let pipe = std::path::PathBuf::from(format!(
+            r"\\.\pipe\kikidive-doctor-ux08-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let desktop: Arc<dyn deskdive::desktop::DesktopBackend> = Arc::new(
+            deskdive::desktop::FakeDesktop::with_monitors(vec![deskdive::desktop::MonitorInfo {
+                id: "primary".into(),
+                bounds: deskdive::desktop::Rect {
+                    x: 0,
+                    y: 0,
+                    width: 64,
+                    height: 64,
+                },
+                scale_factor: 1.0,
+                primary: true,
+                work_area: None,
+            }])
+            .unwrap(),
+        );
+        let backends = crate::resident_daemon::Backends {
+            overlay: Some(Arc::new(deskdive::overlay::NoopOverlay::new())),
+            desktop: Some(desktop),
+            ..Default::default()
+        };
+        let (server, _devices) = crate::resident_daemon::launch_resident_daemon_with_device_runtime(
+            AppConfig::default(),
+            deskdive::overlay::HudOptions::default(),
+            Some(tmp.path().to_path_buf()),
+            cfg_path,
+            true,
+            true,
+            backends,
+        )
+        .await
+        .expect("launch headless daemon");
+        server.set_host_identity(HostIdentityInfo {
+            host_kind: "desktop_gui".into(),
+            host_exe: Some(r"C:\Program Files\KikiDive\kiki-dive.exe".into()),
+            build_version: Some("0.6.0".into()),
+        });
+        let handle = deskdive::daemon::spawn_ipc_server(pipe.clone(), server.clone())
+            .expect("spawn test daemon ipc");
+
+        let mut report = Report::default();
+        check_active_daemon_host(&mut report, &pipe).await;
+        server.cancellation_token().cancel();
+        let _ = handle.await;
+
+        let daemon_chk = report
+            .0
+            .iter()
+            .find(|c| c.name.english == "resident_daemon")
+            .expect("resident_daemon check");
+        assert!(daemon_chk.ok, "detail={}", daemon_chk.detail.english);
+        assert!(daemon_chk.detail.english.contains("host_kind=desktop_gui"));
+        assert!(daemon_chk.detail.english.contains("version=0.6.0"));
+        assert!(daemon_chk.detail.english.contains("kiki-dive.exe"));
     }
 }

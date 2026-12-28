@@ -349,6 +349,9 @@ pub struct SnapshotResponse {
     pub freshness: SnapshotFreshness,
     pub emergency_latched: bool,
     pub emergency_epoch: u64,
+    /// Per-adapter last discovery/refresh failure reasons (cleared when the adapter succeeds).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub adapter_errors: BTreeMap<String, String>,
 }
 
 /// Directory watch delta emitted by `watch(after_rev)` (with explicit `Reset` on lag).
@@ -749,4 +752,28 @@ pub fn now_unix_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
+}
+
+/// True when `display_name` is empty or one of the auto-generated Android phone
+/// placeholders (`<serial>`, `phone:<serial>`, `Android (<serial>)`,
+/// `Android Phone (<serial>)`), ignoring leading/trailing whitespace and ASCII case.
+#[must_use]
+pub fn is_default_phone_display_name(display_name: &str, target_id: &str) -> bool {
+    let trimmed = display_name.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let target_trimmed = target_id.trim();
+    let serial = if target_trimmed.len() >= 6 && target_trimmed[..6].eq_ignore_ascii_case("phone:") {
+        target_trimmed[6..].trim()
+    } else {
+        target_trimmed
+    };
+    if trimmed.eq_ignore_ascii_case(target_trimmed) || trimmed.eq_ignore_ascii_case(serial) {
+        return true;
+    }
+    let default_android = format!("Android ({serial})");
+    let default_android_phone = format!("Android Phone ({serial})");
+    trimmed.eq_ignore_ascii_case(&default_android)
+        || trimmed.eq_ignore_ascii_case(&default_android_phone)
 }

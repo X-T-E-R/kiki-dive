@@ -383,6 +383,29 @@ pub fn execute_tool_batch(
     })
 }
 
+/// Execute a single pre-validated `ReadOnly` tool call during SSE streaming
+/// through the exact same `dispatch` + panic-isolation + call-id binding path
+/// used by `execute_tool_batch`.
+pub(crate) fn execute_prefetched_readonly(
+    registry: &ToolRegistry,
+    context: &ToolContext,
+    policy: SideEffectPolicy,
+    call: &ToolCall,
+    cancelled: &dyn Fn() -> bool,
+) -> (ToolResult, u64) {
+    let started = std::time::Instant::now();
+    let result = dispatch(
+        registry,
+        context,
+        policy,
+        call,
+        &ToolBatchDecision::Execute,
+        cancelled,
+    );
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    (result, duration_ms)
+}
+
 fn dispatch(
     registry: &ToolRegistry,
     context: &ToolContext,

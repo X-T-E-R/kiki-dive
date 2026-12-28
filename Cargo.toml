@@ -73,11 +73,6 @@ repository = "https://github.com/lymvista/DeskDive"
 homepage = "https://lymvista.github.io/DeskDive/"
 license = "MIT OR Apache-2.0"
 
-[[bin]]
-name = "deskdive"
-path = "src/main.rs"
-required-features = ["byok", "audio", "recording", "tui", "i18n"]
-
 [[test]]
 name = "mcp_queue_stop"
 path = "tests/wu-1.2/mcp_queue_stop.rs"
@@ -87,7 +82,7 @@ name = "wu21_same_frame_pool"
 path = "tests/wu-2.1/v1_same_frame_pool.rs"
 
 [features]
-default = ["byok", "audio", "recording", "tui", "i18n", "tray", "ego-service", "rmcp"]
+default = ["byok", "audio", "recording", "i18n", "tray", "ego-service", "rmcp"]
 voice-hub = [
     "byok",
     "audio",
@@ -126,7 +121,6 @@ audio = ["dep:cpal"]
 winrt-tts = ["dep:windows"]
 wic-jpeg = ["dep:windows"]
 recording = []
-tui = ["dep:ratatui", "dep:crossterm"]
 i18n = ["dep:sys-locale"]
 tray = ["dep:zbus", "zbus?/service"]
 rmcp = ["dep:rmcp", "byok"]

@@ -58,6 +58,7 @@ pub type SkydiveTransportFactory =
 pub struct FormBOperatorRunner {
     skydive_transport_factory: Option<SkydiveTransportFactory>,
     remote_bus_dir_override: Option<std::path::PathBuf>,
+    device_runtime: Option<Arc<cua_devices::DeviceRuntime>>,
 }
 
 impl FormBOperatorRunner {
@@ -77,6 +78,14 @@ impl FormBOperatorRunner {
     #[must_use]
     pub fn with_remote_bus_dir_override(mut self, dir: std::path::PathBuf) -> Self {
         self.remote_bus_dir_override = Some(dir);
+        self
+    }
+
+    /// Attach the resident [`cua_devices::DeviceRuntime`] so `operator discover` exposes
+    /// live Android phones (`phone:<serial>`) and remote desktop targets directly.
+    #[must_use]
+    pub fn with_device_runtime(mut self, runtime: Arc<cua_devices::DeviceRuntime>) -> Self {
+        self.device_runtime = Some(runtime);
         self
     }
 }
@@ -533,13 +542,30 @@ pub(crate) fn save_local_observation_screenshot(
     )
 }
 
-fn save_rgba_tile_screenshot(
-    rgba: &image::RgbaImage,
+const PHONE_EVIDENCE_SCREENSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+
+fn is_phone_target(target: &str) -> bool {
+    strip_prefix_ascii_ci(target.trim(), "phone:")
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+}
+
+fn save_png_tile_screenshot(
+    png_bytes: &[u8],
     run_dir: &Path,
     task_uuid: Uuid,
     tile_id: &str,
     target: &str,
 ) -> (Option<String>, Option<OperatorArtifact>, Option<String>) {
+    if png_bytes.is_empty() {
+        return (
+            None,
+            None,
+            Some(format!(
+                "Final screenshot evidence for tile '{tile_id}' returned empty PNG bytes."
+            )),
+        );
+    }
     let art_dir = run_dir.join("operator-artifacts");
     if std::fs::create_dir_all(&art_dir).is_ok() {
         let safe_tile: String = tile_id
@@ -554,13 +580,7 @@ fn save_rgba_tile_screenshot(
             .collect();
         let art_id = format!("tile-{safe_tile}");
         let art_path = art_dir.join(format!("{}-{art_id}.png", task_uuid.simple()));
-        if let Ok(png_bytes) = deskdive::frame::encode_png_rgba(
-            rgba,
-            cua_contract::PngCompression::Fast,
-            cua_contract::PngFilter::Sub,
-        ) && std::fs::write(&art_path, &png_bytes).is_ok()
-            && std::fs::metadata(&art_path).is_ok()
-        {
+        if std::fs::write(&art_path, png_bytes).is_ok() && std::fs::metadata(&art_path).is_ok() {
             return (
                 Some(art_id.clone()),
                 Some(OperatorArtifact {
@@ -580,6 +600,79 @@ fn save_rgba_tile_screenshot(
             "Final screenshot evidence for tile '{tile_id}' could not be written to operator-artifacts directory."
         )),
     )
+}
+
+fn save_rgba_tile_screenshot(
+    rgba: &image::RgbaImage,
+    run_dir: &Path,
+    task_uuid: Uuid,
+    tile_id: &str,
+    target: &str,
+) -> (Option<String>, Option<OperatorArtifact>, Option<String>) {
+    match deskdive::frame::encode_png_rgba(
+        rgba,
+        cua_contract::PngCompression::Fast,
+        cua_contract::PngFilter::Sub,
+    ) {
+        Ok(png_bytes) => save_png_tile_screenshot(&png_bytes, run_dir, task_uuid, tile_id, target),
+        Err(_) => (
+            None,
+            None,
+            Some(format!(
+                "Final screenshot evidence for tile '{tile_id}' could not be encoded as PNG."
+            )),
+        ),
+    }
+}
+
+/// Persist a SkyDive tile screenshot for `evidence_mode: "screenshot"`.
+/// For `phone:*` targets, prefers a native full-resolution PNG capture from the backing
+/// phone surface (bounded by `PHONE_EVIDENCE_SCREENSHOT_TIMEOUT`) so small text and prices
+/// remain legible instead of the downscaled H.264 stream frame, and seamlessly falls back
+/// to `fallback_rgba` if native capture is unavailable, times out, or fails.
+async fn save_skydive_tile_screenshot(
+    router: &SurfaceRouter,
+    tile_id: &str,
+    target: &str,
+    fallback_rgba: Option<&image::RgbaImage>,
+    run_dir: &Path,
+    task_uuid: Uuid,
+    task_cancel: &tokio_util::sync::CancellationToken,
+) -> (Option<String>, Option<OperatorArtifact>, Option<String>) {
+    if is_phone_target(target) && !task_cancel.is_cancelled() {
+        let shot_cancel = task_cancel.child_token();
+        let native_png = match tokio::time::timeout(
+            PHONE_EVIDENCE_SCREENSHOT_TIMEOUT,
+            router.capture_tile_native_png(tile_id, shot_cancel.clone()),
+        )
+        .await
+        {
+            Ok(Some(png_bytes)) if !png_bytes.is_empty() => Some(png_bytes),
+            Ok(_) => None,
+            Err(_) => {
+                shot_cancel.cancel();
+                tracing::debug!(
+                    tile_id,
+                    target,
+                    timeout_ms = PHONE_EVIDENCE_SCREENSHOT_TIMEOUT.as_millis() as u64,
+                    "native high-res phone evidence screenshot timed out; falling back to tile frame"
+                );
+                None
+            }
+        };
+        if let Some(png_bytes) = native_png {
+            let (aid, art, warn) =
+                save_png_tile_screenshot(&png_bytes, run_dir, task_uuid, tile_id, target);
+            if aid.is_some() {
+                return (aid, art, warn);
+            }
+        }
+    }
+    if let Some(rgba) = fallback_rgba {
+        save_rgba_tile_screenshot(rgba, run_dir, task_uuid, tile_id, target)
+    } else {
+        (None, None, None)
+    }
 }
 
 /// Query the live E1 monitor topology via zero-pixel `CoreIpcRequest::ListMonitors`.
@@ -879,8 +972,19 @@ impl OperatorRunner for FormBOperatorRunner {
         req: DiscoverRequest,
     ) -> BoxFuture<'static, Result<DiscoverResponse, OperatorStartError>> {
         let has_factory = self.skydive_transport_factory.is_some();
+        let device_runtime = self.device_runtime.clone();
+        let remote_bus_dir = self.remote_bus_dir_override.clone();
         Box::pin(async move {
-            resolver::discover(config, config_path, ipc_endpoint, req, has_factory).await
+            resolver::discover_with_runtime(
+                config,
+                config_path,
+                ipc_endpoint,
+                req,
+                has_factory,
+                device_runtime,
+                remote_bus_dir,
+            )
+            .await
         })
     }
 
@@ -1547,6 +1651,7 @@ fn prepare_skydive_future(
         let run_dir_for_obs = run_dir.clone();
         let artifacts_for_obs = Arc::clone(&hook_artifacts);
         let warnings_for_obs = Arc::clone(&hook_warnings);
+        let cancel_for_obs = ctx.cancel.clone();
         let make_skydive_hook = move |is_final: bool| -> crate::operator::delivery::HostObserveHook {
             let ipc = ipc_for_obs.clone();
             let targets = targets_for_obs.clone();
@@ -1555,6 +1660,7 @@ fn prepare_skydive_future(
             let run_dir_obs = run_dir_for_obs.clone();
             let artifacts_obs = Arc::clone(&artifacts_for_obs);
             let warnings_obs = Arc::clone(&warnings_for_obs);
+            let cancel_obs = cancel_for_obs.clone();
             Arc::new(move |tile_opt: Option<String>| {
                 let ipc = ipc.clone();
                 let targets = targets.clone();
@@ -1562,6 +1668,7 @@ fn prepare_skydive_future(
                 let run_dir_obs = run_dir_obs.clone();
                 let artifacts_obs = Arc::clone(&artifacts_obs);
                 let warnings_obs = Arc::clone(&warnings_obs);
+                let cancel_obs = cancel_obs.clone();
                 Box::pin(async move {
                     let effective_tile = tile_opt.or_else(|| {
                         if targets.len() == 1 {
@@ -1615,18 +1722,17 @@ fn prepare_skydive_future(
                                 router.operator_tile_snapshot_with_image(&tile_id)
                         {
                             let mut artifact_id = None;
-                            if is_final
-                                && save_screenshots
-                                && !is_placeholder
-                                && let Some(ref rgba) = rgba_opt
-                            {
-                                let (aid, art, warn) = save_rgba_tile_screenshot(
-                                    rgba,
-                                    &run_dir_obs,
-                                    task_uuid,
+                            if is_final && save_screenshots && !is_placeholder {
+                                let (aid, art, warn) = save_skydive_tile_screenshot(
+                                    &router,
                                     &tile_id,
                                     &target_str,
-                                );
+                                    rgba_opt.as_deref(),
+                                    &run_dir_obs,
+                                    task_uuid,
+                                    &cancel_obs,
+                                )
+                                .await;
                                 artifact_id = aid;
                                 if let Some(a) = art {
                                     artifacts_obs
@@ -1763,17 +1869,17 @@ fn prepare_skydive_future(
                     router.operator_tile_snapshot_with_image(tile_id)
             {
                 let mut artifact_id = None;
-                if save_screenshots
-                    && !is_placeholder
-                    && let Some(ref rgba) = rgba_opt
-                {
-                    let (aid, art, warn) = save_rgba_tile_screenshot(
-                        rgba,
-                        &run_dir,
-                        task_uuid,
+                if save_screenshots && !is_placeholder {
+                    let (aid, art, warn) = save_skydive_tile_screenshot(
+                        router,
                         tile_id,
                         &binding.target,
-                    );
+                        rgba_opt.as_deref(),
+                        &run_dir,
+                        task_uuid,
+                        &ctx.cancel,
+                    )
+                    .await;
                     artifact_id = aid;
                     if let Some(a) = art {
                         final_artifacts.push(a);
@@ -1877,12 +1983,15 @@ fn prepare_skydive_future(
         let tracker_unknown = delivery_tracker.has_unknown_delivery();
         match connect_res {
             Ok(summary) => {
-                let actions_executed =
-                    (summary.commands_succeeded as u64).max(delivery_tracker.executed_count());
+                // SkyDive native `computer.command` counters and `OperatorActionDeliveryTracker`
+                // (surface_input + scoped cross-target tool calls) are mutually exclusive, so sum
+                // them cleanly for mixed-screen (desktop + phone/remote) runs.
+                let actions_executed = (summary.commands_succeeded as u64)
+                    .saturating_add(delivery_tracker.executed_count());
                 let actions_planned = ((summary.commands_succeeded
                     + summary.commands_failed
                     + summary.commands_skipped) as u64)
-                    .max(delivery_tracker.planned_count());
+                    .saturating_add(delivery_tracker.planned_count());
                 let cleanup_confirmed = summary.stop_cleanup_confirmed.unwrap_or(true);
                 let mut warnings = summary.notices;
                 warnings.extend(final_warnings);
@@ -2131,5 +2240,992 @@ mod tests {
         assert!(art2.is_none());
         let warn2 = warn2.expect("focused password skip must emit explicit warning");
         assert!(warn2.contains("password"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn skydive_operator_remote_tile_mounts_live_provider_and_fails_fast_when_disabled_or_offline() {
+        use base64::Engine as _;
+        use std::sync::Mutex as StdMutex;
+
+        let observed_targets = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let obs_clone = Arc::clone(&observed_targets);
+        let tiny_png = {
+            let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([20, 180, 90, 255]));
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(&mut cursor, image::ImageFormat::Png)
+                .expect("encode png");
+            base64::engine::general_purpose::STANDARD.encode(cursor.into_inner())
+        };
+        let png_clone = tiny_png.clone();
+        let app = axum::Router::new()
+            .route(
+                "/v1/health",
+                axum::routing::get(|| async {
+                    axum::Json(json!({
+                        "ok": true,
+                        "protocol": "kiki.cua.provider.v1",
+                        "providerId": "test-pve-bus"
+                    }))
+                }),
+            )
+            .route(
+                "/v1/targets",
+                axum::routing::get(|| async {
+                    axum::Json(json!({
+                        "ok": true,
+                        "targets": [
+                            {"id": "pve:homelab:101", "label": "Homelab 101", "kind": "pve", "online": true},
+                            {"id": "pve:homelab:999", "label": "Homelab 999", "kind": "pve", "online": false}
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/v1/observe",
+                axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let obs = Arc::clone(&obs_clone);
+                    let b64 = png_clone.clone();
+                    async move {
+                        if let Some(tid) = body.get("targetId").and_then(serde_json::Value::as_str) {
+                            obs.lock().unwrap().push(tid.to_owned());
+                        }
+                        axum::Json(json!({
+                            "ok": true,
+                            "screenshotId": "shot-pve-101",
+                            "imageBase64": b64,
+                            "mimeType": "image/png",
+                            "logicalSize": {"width": 16, "height": 16},
+                            "takeoverActive": false
+                        }))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let bus_dir = tempfile::tempdir().expect("bus dir");
+        let now_ms = cua_targets::now_unix_ms();
+        let lease_json = json!({
+            "protocol": "kiki.cua.provider.v1",
+            "providerId": "test-pve-bus",
+            "displayName": "Test PVE Bus",
+            "endpoint": format!("http://{addr}"),
+            "authToken": "test-bus-token-0123456789abcdef0123456789",
+            "pid": std::process::id(),
+            "startedAtMs": now_ms,
+            "updatedAtMs": now_ms,
+            "ttlMs": 60_000,
+            "capabilities": ["observe", "act"]
+        });
+        std::fs::write(
+            bus_dir.path().join("test-pve-bus.json"),
+            serde_json::to_vec(&lease_json).unwrap(),
+        )
+        .expect("write lease");
+
+        struct EnvGuard(&'static str);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    std::env::remove_var(self.0);
+                }
+            }
+        }
+        const TEST_KEY_ENV: &str = "KIKI_S2_REMOTE_TILE_TEST_KEY";
+        unsafe {
+            std::env::set_var(TEST_KEY_ENV, "test-skydive-key-no-network");
+        }
+        let _env_guard = EnvGuard(TEST_KEY_ENV);
+
+        let build_case = |target_ref: &str, remote_enabled: bool| {
+            let mut cfg = AppConfig::default();
+            cfg.skydive.access_method = deskdive::config::SkydiveAccessMethod::Relay;
+            cfg.ui.skydive_gateway.base_url = "https://gateway.test.invalid".to_owned();
+            cfg.ui.skydive_gateway.key_env = Some(TEST_KEY_ENV.to_owned());
+            cfg.tools
+                .permissions
+                .entry("skydive".to_owned())
+                .or_default()
+                .insert("remote_desktop".to_owned(), remote_enabled);
+            let contract: OperatorTaskContract = serde_json::from_value(json!({
+                "schema_version": 2,
+                "goal": format!("Inspect {target_ref}"),
+                "acceptance_criteria": [
+                    { "id": "c1", "description": "Observe the remote target" }
+                ],
+                "target": target_ref,
+                "mode": "observe"
+            }))
+            .expect("parse OperatorTaskContract");
+            let resources = vec![ResourceReservation {
+                key: deskdive::daemon::canonical_resource_key_for_ref(target_ref),
+                access: deskdive::daemon::ResourceAccess::PassiveRead,
+            }];
+            let target_plan =
+                resolve_target_plan(&contract, &resources, OperatorEngine::Skydive)
+                    .expect("resolve target plan");
+            let tracker = Arc::new(OperatorActionDeliveryTracker::new());
+            let scope = build_mount_target_scope(
+                &contract,
+                &target_plan,
+                OperatorEngine::Skydive,
+                tracker,
+                Some(bus_dir.path().to_path_buf()),
+            );
+            (cfg, target_plan, scope)
+        };
+
+        // 1. Positive S2 case: SkyDive Operator with `allow_remote == false` + online `pve:homelab:101`
+        //    MUST NOT pass `Some([])`, MUST discover the real provider, and MUST observe `pve:homelab:101`.
+        let (cfg_ok, plan_ok, scope_ok) = build_case("pve:homelab:101", true);
+        assert!(
+            !scope_ok.allow_remote,
+            "SkyDive Operator keeps free-roaming remote tools unmounted while sourcing the authorized tile"
+        );
+        let overrides_ok = SkydiveConnectCliOverrides {
+            headless: true,
+            surface_plan_override: plan_ok.surface_plan.clone(),
+            skip_audio_uplink: true,
+            mount_scope: Some(scope_ok),
+            in_memory_state_store: true,
+            operator_mode: true,
+            ..SkydiveConnectCliOverrides::default()
+        };
+        let runtime_ok = build_production_runtime_with_gate(
+            &cfg_ok,
+            bus_dir.path().join("dummy.ipc"),
+            overrides_ok,
+            None,
+        )
+        .await
+        .expect("build runtime ok");
+        assert!(
+            runtime_ok.mounted_remote_providers.is_none(),
+            "S2 regression: unprobed SkyDive Operator MUST keep mounted_remote_providers=None instead of Some([])"
+        );
+        assert!(
+            runtime_ok
+                .mount_target_scope
+                .as_ref()
+                .is_some_and(|s| s.action_delivery_tracker.is_some() && s.observe_only),
+            "SkyDive production runtime must retain mount_target_scope for TrackedSurfaceToolController"
+        );
+        let router_ok = crate::surfaces::assemble_surface_router(
+            runtime_ok.surface_plan.as_ref().expect("surface plan"),
+            (640, 360),
+            crate::surfaces::SurfaceAssemblyContext {
+                local_desktop: None,
+                local_emergency_stop: None,
+                android_enabled: runtime_ok.android_device_enabled,
+                phone_adapter: runtime_ok.mounted_phone_adapter.clone(),
+                wireless_phones: runtime_ok.wireless_phones.clone(),
+                remote_enabled: runtime_ok.remote_desktop_enabled,
+                remote_providers: runtime_ok.mounted_remote_providers.clone(),
+                remote_bus_dir_override: runtime_ok.remote_bus_dir_override.clone(),
+            },
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .expect("assemble live remote router");
+        assert!(
+            router_ok.sole_required_remote_offline().is_none(),
+            "online remote target must assemble live RemoteTargetSource, not OfflineStubSource"
+        );
+        for _ in 0..40 {
+            if observed_targets
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|t| t == "pve:homelab:101")
+                && router_ok
+                    .operator_tile_snapshot("R1")
+                    .is_some_and(|(_, _, stale)| !stale)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            observed_targets
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|t| t == "pve:homelab:101"),
+            "provider must have received /v1/observe for pve:homelab:101"
+        );
+        let (obs_id, _, is_stale) = router_ok
+            .operator_tile_snapshot("R1")
+            .expect("R1 tile snapshot");
+        assert!(
+            !is_stale && obs_id.contains("shot-pve-101"),
+            "expected live frame proof containing shot-pve-101, got ({obs_id}, stale={is_stale})"
+        );
+        router_ok.shutdown().await;
+
+        // 2. Negative case: remote_desktop permission disabled -> fails fast before paid signaling.
+        let (cfg_dis, plan_dis, scope_dis) = build_case("pve:homelab:101", false);
+        let runtime_dis = build_production_runtime_with_gate(
+            &cfg_dis,
+            bus_dir.path().join("dummy.ipc"),
+            SkydiveConnectCliOverrides {
+                headless: true,
+                surface_plan_override: plan_dis.surface_plan.clone(),
+                skip_audio_uplink: true,
+                mount_scope: Some(scope_dis),
+                in_memory_state_store: true,
+                operator_mode: true,
+                ..SkydiveConnectCliOverrides::default()
+            },
+            None,
+        )
+        .await
+        .expect("build runtime disabled");
+        let router_dis = crate::surfaces::assemble_surface_router(
+            runtime_dis.surface_plan.as_ref().expect("surface plan"),
+            (640, 360),
+            crate::surfaces::SurfaceAssemblyContext {
+                local_desktop: None,
+                local_emergency_stop: None,
+                android_enabled: runtime_dis.android_device_enabled,
+                phone_adapter: runtime_dis.mounted_phone_adapter.clone(),
+                wireless_phones: runtime_dis.wireless_phones.clone(),
+                remote_enabled: runtime_dis.remote_desktop_enabled,
+                remote_providers: runtime_dis.mounted_remote_providers.clone(),
+                remote_bus_dir_override: runtime_dis.remote_bus_dir_override.clone(),
+            },
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .expect("assemble disabled router");
+        let (tile_dis, reason_dis) = router_dis
+            .sole_required_remote_offline()
+            .expect("disabled remote_desktop must trigger pre-signaling offline fail-fast");
+        assert_eq!(tile_dis, "R1");
+        assert!(reason_dis.contains("disabled"), "got: {reason_dis}");
+        router_dis.shutdown().await;
+
+        // 3. Negative case: offline/nonexistent remote target -> fails fast before paid signaling.
+        for bad_target in ["pve:homelab:999", "vnc:missing.invalid:49001"] {
+            let (cfg_off, plan_off, scope_off) = build_case(bad_target, true);
+            let runtime_off = build_production_runtime_with_gate(
+                &cfg_off,
+                bus_dir.path().join("dummy.ipc"),
+                SkydiveConnectCliOverrides {
+                    headless: true,
+                    surface_plan_override: plan_off.surface_plan.clone(),
+                    skip_audio_uplink: true,
+                    mount_scope: Some(scope_off),
+                    in_memory_state_store: true,
+                    operator_mode: true,
+                    ..SkydiveConnectCliOverrides::default()
+                },
+                None,
+            )
+            .await
+            .expect("build runtime offline");
+            let router_off = crate::surfaces::assemble_surface_router(
+                runtime_off.surface_plan.as_ref().expect("surface plan"),
+                (640, 360),
+                crate::surfaces::SurfaceAssemblyContext {
+                    local_desktop: None,
+                    local_emergency_stop: None,
+                    android_enabled: runtime_off.android_device_enabled,
+                    phone_adapter: runtime_off.mounted_phone_adapter.clone(),
+                    wireless_phones: runtime_off.wireless_phones.clone(),
+                    remote_enabled: runtime_off.remote_desktop_enabled,
+                    remote_providers: runtime_off.mounted_remote_providers.clone(),
+                    remote_bus_dir_override: runtime_off.remote_bus_dir_override.clone(),
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .expect("assemble offline router");
+            let (tile_off, _) = router_off
+                .sole_required_remote_offline()
+                .unwrap_or_else(|| panic!("{bad_target} must fail fast before signaling"));
+            assert_eq!(tile_off, "R1");
+            router_off.shutdown().await;
+        }
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn skydive_tracked_surface_controller_records_delivery_and_settles_execute_receipt() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use cua_brain::skydive::{
+            SessionFuture, SkydiveToolCallRequest, SkydiveToolExecOutcome,
+            SkydiveToolExecutor as _, SurfaceInputRequest, SurfaceManageRequest,
+            SurfaceToolController, SurfaceToolExecutor,
+        };
+        use deskdive::daemon::{
+            AcceptanceCriterion, ActionDeliveryStatus, ActionRetrySafety, CriterionWhen,
+        };
+        use crate::operator::delivery::{
+            AcceptedOperatorReport, ModelFinding, ModelReportPayload, ModelReportStatus,
+        };
+        use crate::skydive_cli::TrackedSurfaceToolController;
+
+        enum MockInputBehavior {
+            OkApplied,
+            ErrCode(&'static str, &'static str),
+            PendingForever,
+        }
+
+        struct MockSurfaceCtrl {
+            behavior: Mutex<MockInputBehavior>,
+            input_calls: AtomicUsize,
+            manage_calls: AtomicUsize,
+        }
+
+        impl MockSurfaceCtrl {
+            fn new(behavior: MockInputBehavior) -> Self {
+                Self {
+                    behavior: Mutex::new(behavior),
+                    input_calls: AtomicUsize::new(0),
+                    manage_calls: AtomicUsize::new(0),
+                }
+            }
+
+            fn set_behavior(&self, behavior: MockInputBehavior) {
+                *self.behavior.lock().unwrap() = behavior;
+            }
+        }
+
+        impl SurfaceToolController for MockSurfaceCtrl {
+            fn manage(
+                &self,
+                _req: SurfaceManageRequest,
+            ) -> SessionFuture<'_, Result<serde_json::Value, (String, String)>> {
+                self.manage_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    Ok(json!({
+                        "rev": 1,
+                        "tiles": [{ "tile": "P1", "token": "tok-1" }]
+                    }))
+                })
+            }
+
+            fn input(
+                &self,
+                req: SurfaceInputRequest,
+            ) -> SessionFuture<'_, Result<serde_json::Value, (String, String)>> {
+                self.input_calls.fetch_add(1, Ordering::SeqCst);
+                let action = match &*self.behavior.lock().unwrap() {
+                    MockInputBehavior::OkApplied => Ok(json!({
+                        "tile": req.tile,
+                        "rev": 2,
+                        "accepted": true,
+                        "effect": "applied",
+                        "detail": format!("phone_{}", req.op),
+                    })),
+                    MockInputBehavior::ErrCode(code, msg) => {
+                        Err(((*code).to_owned(), (*msg).to_owned()))
+                    }
+                    MockInputBehavior::PendingForever => {
+                        return Box::pin(std::future::pending());
+                    }
+                };
+                Box::pin(async move { action })
+            }
+        }
+
+        let make_execute_receipt = |tracker: &OperatorActionDeliveryTracker, desktop_ok: u64| {
+            let sample = HostObservationSample {
+                observation_id: "phone:demo_phone_01:9".into(),
+                at_ms: 1000,
+                target: "phone:demo_phone_01".into(),
+                tile: Some("P1".into()),
+                derived_from_source: false,
+                is_placeholder: false,
+                active_window: None,
+                accessibility: None,
+                bound_monitor_id: None,
+                observed_monitor_id: None,
+                active_window_on_bound_monitor: None,
+                ax_text_cap_chars: None,
+                artifact_id: None,
+                windows: None,
+                ax_complete: false,
+                observed_text: None,
+            };
+            let report = AcceptedOperatorReport {
+                report: ModelReportPayload {
+                    rev: 0,
+                    status: ModelReportStatus::Completed,
+                    summary: "Finished phone flow".into(),
+                    findings: vec![ModelFinding {
+                        criterion_id: "c1".into(),
+                        observed: "Item price observed".into(),
+                    }],
+                    blocker: None,
+                    side_finds: Vec::new(),
+                },
+                final_sample: Some(sample.clone()),
+                accepted_at_ms: 1001,
+            };
+            settle_operator_receipt(SettlementInput {
+                schema_version: 2,
+                task_id: Uuid::new_v4(),
+                session_id: Some("sess-demo".into()),
+                engine: OperatorEngine::Skydive,
+                mode: OperatorMode::Execute,
+                execution_mode: deskdive::control::ExecutionMode::Standard,
+                criteria: vec![AcceptanceCriterion {
+                    id: "c1".into(),
+                    description: "Complete search flow".into(),
+                    tile: Some("P1".into()),
+                    when: CriterionWhen::Final,
+                    check: None,
+                    wait_for: None,
+                }],
+                targets: vec![TargetBinding {
+                    tile: Some("P1".into()),
+                    target: "phone:demo_phone_01".into(),
+                }],
+                rev: 0,
+                has_pending_steer: false,
+                has_unknown_delivery: tracker.has_unknown_delivery(),
+                binding: None,
+                action_deliveries: tracker.records(),
+                accepted_report: Some(report),
+                checkpoints: HashMap::new(),
+                final_samples: vec![sample],
+                min_fresh_observation_id: None,
+                actions_planned: desktop_ok.saturating_add(tracker.planned_count()),
+                actions_executed: desktop_ok.saturating_add(tracker.executed_count()),
+                cost_micro_usd: None,
+                elapsed_ms: 42,
+                artifacts: Vec::new(),
+                warnings: Vec::new(),
+                cleanup_confirmed: true,
+                cancel_reason: None,
+                host_blocker: None,
+            })
+        };
+
+        // 1. Only `surface_manage(list)` must NOT increment actions_executed -> Execute honestly blocks.
+        let inner = Arc::new(MockSurfaceCtrl::new(MockInputBehavior::OkApplied));
+        let tracker = Arc::new(OperatorActionDeliveryTracker::new());
+        let tracked = Arc::new(TrackedSurfaceToolController::new(
+            Arc::clone(&inner) as Arc<dyn SurfaceToolController>,
+            Some(Arc::clone(&tracker)),
+            false,
+            Some("phone:demo_phone_01".into()),
+        ));
+        let exec = SurfaceToolExecutor::new(tracked, true);
+
+        let manage_out = exec
+            .execute_tool(SkydiveToolCallRequest {
+                call_id: "c-list".into(),
+                name: "surface_manage".into(),
+                arguments: json!({ "op": "list" }),
+                input_video_capture_ntp_ms: None,
+            })
+            .await;
+        assert!(matches!(manage_out, SkydiveToolExecOutcome::Succeeded { .. }));
+        assert_eq!(inner.manage_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(tracker.executed_count(), 0);
+        assert_eq!(tracker.planned_count(), 0);
+        assert!(!tracker.has_unknown_delivery());
+
+        let blocked_zero = make_execute_receipt(&tracker, 0);
+        assert_eq!(blocked_zero.status, OperatorStatus::Blocked);
+        assert_eq!(
+            blocked_zero.blocker.as_ref().map(|b| b.code.as_str()),
+            Some("evidence_missing")
+        );
+
+        // 2. Real `surface_input` calls increment executed_count and settle Execute as Completed.
+        for (cid, args) in [
+            (
+                "c-tap",
+                json!({ "tile": "P1", "token": "tok-1", "op": "tap", "x": 500, "y": 400 }),
+            ),
+            (
+                "c-text",
+                json!({ "tile": "P1", "token": "tok-1", "op": "text", "value": "hello" }),
+            ),
+        ] {
+            let out = exec
+                .execute_tool(SkydiveToolCallRequest {
+                    call_id: cid.into(),
+                    name: "surface_input".into(),
+                    arguments: args,
+                    input_video_capture_ntp_ms: None,
+                })
+                .await;
+            assert!(
+                matches!(out, SkydiveToolExecOutcome::Succeeded { .. }),
+                "surface_input {cid} must succeed: {out:?}"
+            );
+        }
+        assert_eq!(inner.input_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(tracker.executed_count(), 2);
+        assert_eq!(tracker.planned_count(), 2);
+        assert!(!tracker.has_unknown_delivery());
+
+        let completed = make_execute_receipt(&tracker, 0);
+        assert_eq!(completed.status, OperatorStatus::Completed);
+        assert!(completed.blocker.is_none());
+        assert_eq!(completed.actions_executed, 2);
+        assert_eq!(completed.actions_planned, 2);
+
+        // Mixed-screen summation: desktop commands + phone surface_input add cleanly.
+        let mixed = make_execute_receipt(&tracker, 3);
+        assert_eq!(mixed.status, OperatorStatus::Completed);
+        assert_eq!(mixed.actions_executed, 5);
+        assert_eq!(mixed.actions_planned, 5);
+
+        // 3. Symmetric negative: observe_only rejects writes, does not call inner, executed=0.
+        let inner_ro = Arc::new(MockSurfaceCtrl::new(MockInputBehavior::OkApplied));
+        let tracker_ro = Arc::new(OperatorActionDeliveryTracker::new());
+        let tracked_ro = TrackedSurfaceToolController::new(
+            Arc::clone(&inner_ro) as Arc<dyn SurfaceToolController>,
+            Some(Arc::clone(&tracker_ro)),
+            true,
+            Some("phone:demo_phone_01".into()),
+        );
+        let ro_err = tracked_ro
+            .input(SurfaceInputRequest {
+                tile: "P1".into(),
+                token: "tok-1".into(),
+                op: "tap".into(),
+                x: Some(500.0),
+                y: Some(500.0),
+                x2: None,
+                y2: None,
+                value: None,
+                scale: None,
+                duration_ms: None,
+            })
+            .await
+            .expect_err("observe_only must reject surface_input");
+        assert_eq!(ro_err.0, "observe_only");
+        assert_eq!(inner_ro.input_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(tracker_ro.executed_count(), 0);
+        assert_eq!(tracker_ro.planned_count(), 1);
+        assert!(!tracker_ro.has_unknown_delivery());
+        assert_eq!(tracker_ro.records()[0].delivery, ActionDeliveryStatus::NotDelivered);
+        assert_eq!(tracker_ro.records()[0].retry, ActionRetrySafety::Unsafe);
+
+        // 4. Symmetric negative: clear pre-dispatch failures (`refresh_required`, remote
+        //    `unsupported_action`, `script_serialize_failed`, `script_spawn_failed`) ->
+        //    NotDelivered/Safe, NEVER DeliveryUncertain, and do not poison later Completed receipt.
+        let tracker_fail = Arc::new(OperatorActionDeliveryTracker::new());
+        for (code, msg) in [
+            ("refresh_required", "stale token"),
+            ("unsupported_action", "remote desktop provider bus does not support long_press"),
+            ("script_serialize_failed", "failed to serialize action payload"),
+            ("script_spawn_failed", "failed to spawn action_cmd"),
+        ] {
+            inner.set_behavior(MockInputBehavior::ErrCode(code, msg));
+            let tracked_fail = TrackedSurfaceToolController::new(
+                Arc::clone(&inner) as Arc<dyn SurfaceToolController>,
+                Some(Arc::clone(&tracker_fail)),
+                false,
+                Some("phone:demo_phone_01".into()),
+            );
+            let fail_err = tracked_fail
+                .input(SurfaceInputRequest {
+                    tile: "P1".into(),
+                    token: "tok-1".into(),
+                    op: "long_press".into(),
+                    x: Some(100.0),
+                    y: Some(100.0),
+                    x2: None,
+                    y2: None,
+                    value: None,
+                    scale: None,
+                    duration_ms: Some(650),
+                })
+                .await
+                .expect_err("pre-dispatch rejection should return Err");
+            assert_eq!(fail_err.0, code);
+        }
+        assert_eq!(tracker_fail.executed_count(), 0);
+        assert_eq!(tracker_fail.planned_count(), 4);
+        assert!(
+            !tracker_fail.has_unknown_delivery(),
+            "pre-dispatch rejections must never set has_unknown_delivery"
+        );
+        for rec in tracker_fail.records() {
+            assert_eq!(rec.delivery, ActionDeliveryStatus::NotDelivered);
+            assert_eq!(rec.retry, ActionRetrySafety::Safe);
+        }
+        // Subsequent valid input on the same tracker still settles Execute as Completed (not delivery_uncertain).
+        inner.set_behavior(MockInputBehavior::OkApplied);
+        let tracked_after_reject = TrackedSurfaceToolController::new(
+            Arc::clone(&inner) as Arc<dyn SurfaceToolController>,
+            Some(Arc::clone(&tracker_fail)),
+            false,
+            Some("phone:demo_phone_01".into()),
+        );
+        tracked_after_reject
+            .input(SurfaceInputRequest {
+                tile: "P1".into(),
+                token: "tok-1".into(),
+                op: "tap".into(),
+                x: Some(500.0),
+                y: Some(500.0),
+                x2: None,
+                y2: None,
+                value: None,
+                scale: None,
+                duration_ms: None,
+            })
+            .await
+            .expect("follow-up tap succeeds");
+        let receipt_after_reject = make_execute_receipt(&tracker_fail, 0);
+        assert_eq!(receipt_after_reject.status, OperatorStatus::Completed);
+        assert!(receipt_after_reject.blocker.is_none());
+        assert_eq!(receipt_after_reject.actions_executed, 1);
+
+        // 4b. F2 mixed-screen target attribution: per-tile target ID from router map overrides
+        //     `scope.target_label` (which is `targets.first()`, e.g. `local:desktop`).
+        let tracker_mixed = Arc::new(OperatorActionDeliveryTracker::new());
+        let mut tile_map = HashMap::new();
+        tile_map.insert("D1".to_owned(), "display:primary".to_owned());
+        tile_map.insert("P1".to_owned(), "phone:demo_phone_01".to_owned());
+        tile_map.insert("R1".to_owned(), "pve:lab:101".to_owned());
+        let tracked_mixed = TrackedSurfaceToolController::new(
+            Arc::clone(&inner) as Arc<dyn SurfaceToolController>,
+            Some(Arc::clone(&tracker_mixed)),
+            false,
+            Some("local:desktop".into()),
+        )
+        .with_tile_targets(tile_map);
+        for tile in ["P1", "R1", "Z9"] {
+            let _ = tracked_mixed
+                .input(SurfaceInputRequest {
+                    tile: tile.into(),
+                    token: "tok-1".into(),
+                    op: "tap".into(),
+                    x: Some(500.0),
+                    y: Some(500.0),
+                    x2: None,
+                    y2: None,
+                    value: None,
+                    scale: None,
+                    duration_ms: None,
+                })
+                .await
+                .expect("mixed tap");
+        }
+        let mixed_targets: Vec<String> = tracker_mixed
+            .records()
+            .into_iter()
+            .map(|r| r.target)
+            .collect();
+        assert_eq!(
+            mixed_targets,
+            vec!["phone:demo_phone_01", "pve:lab:101", "tile:Z9"],
+            "mixed-screen deliveries must record each tile's true target instead of targets.first()"
+        );
+
+        // 5. Symmetric negative: timeout -> DeliveryUncertain -> blocks settlement with delivery_uncertain.
+        inner.set_behavior(MockInputBehavior::ErrCode("timeout", "adb input timed out"));
+        let timeout_out = exec
+            .execute_tool(SkydiveToolCallRequest {
+                call_id: "c-timeout".into(),
+                name: "surface_input".into(),
+                arguments: json!({ "tile": "P1", "token": "tok-1", "op": "tap", "x": 200, "y": 300 }),
+                input_video_capture_ntp_ms: None,
+            })
+            .await;
+        assert!(matches!(timeout_out, SkydiveToolExecOutcome::Failed { .. }));
+        assert!(tracker.has_unknown_delivery());
+        assert_eq!(tracker.executed_count(), 2);
+        assert_eq!(tracker.planned_count(), 3);
+        let uncertain_receipt = make_execute_receipt(&tracker, 0);
+        assert_eq!(uncertain_receipt.status, OperatorStatus::Blocked);
+        assert_eq!(
+            uncertain_receipt.blocker.as_ref().map(|b| b.code.as_str()),
+            Some("delivery_uncertain")
+        );
+
+        // 6. Mid-flight dropped future -> RAII guard records DeliveryUncertain.
+        let tracker_drop = Arc::new(OperatorActionDeliveryTracker::new());
+        inner.set_behavior(MockInputBehavior::PendingForever);
+        let tracked_drop = TrackedSurfaceToolController::new(
+            Arc::clone(&inner) as Arc<dyn SurfaceToolController>,
+            Some(Arc::clone(&tracker_drop)),
+            false,
+            Some("phone:demo_phone_01".into()),
+        );
+        let drop_res = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            tracked_drop.input(SurfaceInputRequest {
+                tile: "P1".into(),
+                token: "tok-1".into(),
+                op: "swipe".into(),
+                x: Some(500.0),
+                y: Some(800.0),
+                x2: Some(500.0),
+                y2: Some(200.0),
+                value: None,
+                scale: None,
+                duration_ms: Some(300),
+            }),
+        )
+        .await;
+        assert!(drop_res.is_err(), "future must be cancelled mid-flight");
+        assert!(tracker_drop.has_unknown_delivery());
+        assert_eq!(tracker_drop.executed_count(), 0);
+        assert_eq!(tracker_drop.planned_count(), 1);
+        assert_eq!(
+            tracker_drop.records()[0].delivery,
+            ActionDeliveryStatus::DeliveryUncertain
+        );
+    }
+
+    #[tokio::test]
+    async fn skydive_phone_evidence_screenshot_prefers_native_high_res_png_and_falls_back_to_tile_frame() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use cua_brain::skydive::{
+            HitRole, SessionFuture, SurfaceLayoutKind, SurfaceRotation, TileId,
+        };
+        use cua_targets::{AdbCommandOutput, AdbExecutor, AndroidPhoneAdapter, TargetError};
+        use crate::surfaces::phone::{AndroidPhoneSource, PhoneStreamBackend};
+        use crate::surfaces::phone_stream::{
+            ActiveScrcpyResources, PhoneStreamConfig, StreamSessionEvent, StreamSessionStats,
+        };
+        use crate::surfaces::{
+            ControlSurface, RegisteredSurface, SurfaceRouterConfig, TileSource as _,
+        };
+
+        struct MockPhoneAdb {
+            fail_screencap: AtomicBool,
+            native_png: Vec<u8>,
+        }
+
+        impl AdbExecutor for MockPhoneAdb {
+            fn run_adb<'a>(
+                &'a self,
+                args: &'a [String],
+                _timeout: std::time::Duration,
+                _cancel: tokio_util::sync::CancellationToken,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<AdbCommandOutput, TargetError>> + Send + 'a>,
+            > {
+                let fail = self.fail_screencap.load(Ordering::SeqCst);
+                let png = self.native_png.clone();
+                let args_vec = args.to_vec();
+                Box::pin(async move {
+                    if args_vec.iter().any(|a| a == "devices") {
+                        return Ok(AdbCommandOutput {
+                            status_code: Some(0),
+                            stdout: b"List of devices attached\ndemo_phone_01\tdevice product:demo model:DemoPhone\n".to_vec(),
+                            stderr: String::new(),
+                            stdout_exceeded_limit: false,
+                        });
+                    }
+                    if args_vec.iter().any(|a| a == "wm") {
+                        return Ok(AdbCommandOutput {
+                            status_code: Some(0),
+                            stdout: b"Physical size: 1080x2400\n".to_vec(),
+                            stderr: String::new(),
+                            stdout_exceeded_limit: false,
+                        });
+                    }
+                    if args_vec.iter().any(|a| a == "screencap") {
+                        if fail {
+                            return Ok(AdbCommandOutput {
+                                status_code: Some(1),
+                                stdout: Vec::new(),
+                                stderr: "screencap unavailable".to_owned(),
+                                stdout_exceeded_limit: false,
+                            });
+                        }
+                        return Ok(AdbCommandOutput {
+                            status_code: Some(0),
+                            stdout: png,
+                            stderr: String::new(),
+                            stdout_exceeded_limit: false,
+                        });
+                    }
+                    Ok(AdbCommandOutput {
+                        status_code: Some(0),
+                        stdout: Vec::new(),
+                        stderr: String::new(),
+                        stdout_exceeded_limit: false,
+                    })
+                })
+            }
+        }
+
+        struct MockScaledStreamBackend {
+            frame: image::RgbaImage,
+        }
+
+        impl PhoneStreamBackend for MockScaledStreamBackend {
+            fn run_stream<'a>(
+                &'a self,
+                _adapter: &'a AndroidPhoneAdapter,
+                _serial: &'a str,
+                _config: &'a PhoneStreamConfig,
+                _resources: ActiveScrcpyResources,
+                cancel: &'a tokio_util::sync::CancellationToken,
+                events_tx: tokio::sync::mpsc::Sender<StreamSessionEvent>,
+            ) -> SessionFuture<'a, Result<StreamSessionStats, String>> {
+                let frame = self.frame.clone();
+                Box::pin(async move {
+                    let _ = events_tx
+                        .send(StreamSessionEvent::Frame {
+                            image: frame,
+                            reconfig_epoch: 1,
+                        })
+                        .await;
+                    cancel.cancelled().await;
+                    Ok(StreamSessionStats {
+                        frames_decoded: 1,
+                        first_frame_latency: Some(std::time::Duration::from_millis(5)),
+                        elapsed: std::time::Duration::from_millis(10),
+                        last_frame_dims: Some((324, 720)),
+                        end_reason: "cancelled".to_owned(),
+                    })
+                })
+            }
+        }
+
+        // Build crisp 1080x2400 native PNG and downscaled 324x720 scrcpy stream RGBA frame.
+        let native_rgba = image::RgbaImage::from_pixel(1080, 2400, image::Rgba([20, 40, 80, 255]));
+        let native_png = deskdive::frame::encode_png_rgba(
+            &native_rgba,
+            cua_contract::PngCompression::Fast,
+            cua_contract::PngFilter::Sub,
+        )
+        .expect("encode 1080x2400 native PNG");
+        let stream_rgba = image::RgbaImage::from_pixel(324, 720, image::Rgba([120, 60, 30, 255]));
+
+        let mock_adb = Arc::new(MockPhoneAdb {
+            fail_screencap: AtomicBool::new(false),
+            native_png,
+        });
+        let adapter = Arc::new(AndroidPhoneAdapter::with_executor(
+            Arc::clone(&mock_adb) as Arc<dyn AdbExecutor>,
+        ));
+        let phone_source = Arc::new(
+            AndroidPhoneSource::spawn_with_stream_backend(
+                "phone:demo_phone_01",
+                Some("DemoPhone".to_owned()),
+                SurfaceRotation::Deg0,
+                adapter,
+                std::time::Duration::from_millis(500),
+                false,
+                PhoneStreamConfig {
+                    enabled: true,
+                    max_size: 720,
+                    ..PhoneStreamConfig::default()
+                },
+                Arc::new(MockScaledStreamBackend { frame: stream_rgba }),
+            )
+            .expect("spawn AndroidPhoneSource"),
+        );
+        let rx = phone_source.latest();
+        let surface: Arc<dyn ControlSurface> = phone_source;
+        let slot = RegisteredSurface {
+            tile_id: TileId::new("P1"),
+            label: "DemoPhone".to_owned(),
+            role: HitRole::Direct,
+            rotation: SurfaceRotation::Deg0,
+            stale_after: Some(std::time::Duration::from_secs(10)),
+            custom_rect: None,
+            z: 0,
+            header_px: None,
+            surface,
+            rx,
+        };
+        let router = SurfaceRouter::new(
+            SurfaceRouterConfig {
+                canvas: (1280, 720),
+                layout: SurfaceLayoutKind::Single,
+                main_tile: Some(TileId::new("P1")),
+                split_ratio: None,
+                border_px: 0,
+                header_px: 0,
+                layout_script: None,
+            },
+            vec![slot],
+            None,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .expect("create SurfaceRouter");
+        assert_eq!(
+            router.tile_target_map().get("P1").map(String::as_str),
+            Some("phone:demo_phone_01")
+        );
+
+        // Wait for the real AndroidPhoneSource stream task to publish its 324x720 Live frame.
+        let mut fallback_rgba = None;
+        for _ in 0..40 {
+            if let Some((_, _, false, Some(rgba))) = router.operator_tile_snapshot_with_image("P1")
+            {
+                fallback_rgba = Some(rgba);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let fallback_rgba = fallback_rgba.expect("AndroidPhoneSource must publish live 324x720 frame");
+        assert_eq!(fallback_rgba.dimensions(), (324, 720));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cancel = tokio_util::sync::CancellationToken::new();
+
+        // 1. Native screenshot succeeds -> writes full 1080x2400 PNG, NOT 324x720 stream frame.
+        let task_hi = Uuid::new_v4();
+        let (aid_hi, art_hi, warn_hi) = save_skydive_tile_screenshot(
+            &router,
+            "P1",
+            "phone:demo_phone_01",
+            Some(fallback_rgba.as_ref()),
+            dir.path(),
+            task_hi,
+            &cancel,
+        )
+        .await;
+        assert_eq!(aid_hi.as_deref(), Some("tile-P1"));
+        assert!(warn_hi.is_none());
+        let hi_path = art_hi.expect("high-res artifact").path;
+        let hi_bytes = std::fs::read(&hi_path).expect("read saved high-res PNG");
+        let hi_decoded = image::load_from_memory(&hi_bytes).expect("decode high-res PNG");
+        assert_eq!(
+            (hi_decoded.width(), hi_decoded.height()),
+            (1080, 2400),
+            "phone final evidence screenshot must preserve native 1080x2400 resolution"
+        );
+
+        // 2. Native screenshot fails -> seamlessly falls back to 324x720 tile frame.
+        mock_adb.fail_screencap.store(true, Ordering::SeqCst);
+        let task_fb = Uuid::new_v4();
+        let (aid_fb, art_fb, warn_fb) = save_skydive_tile_screenshot(
+            &router,
+            "P1",
+            "phone:demo_phone_01",
+            Some(fallback_rgba.as_ref()),
+            dir.path(),
+            task_fb,
+            &cancel,
+        )
+        .await;
+        assert_eq!(aid_fb.as_deref(), Some("tile-P1"));
+        assert!(warn_fb.is_none());
+        let fb_path = art_fb.expect("fallback artifact").path;
+        let fb_bytes = std::fs::read(&fb_path).expect("read saved fallback PNG");
+        let fb_decoded = image::load_from_memory(&fb_bytes).expect("decode fallback PNG");
+        assert_eq!(
+            (fb_decoded.width(), fb_decoded.height()),
+            (324, 720),
+            "when native capture fails, must seamlessly fall back to tile frame"
+        );
+
+        router.shutdown().await;
     }
 }

@@ -38,8 +38,8 @@ This Code of Conduct applies within all community spaces, and also applies when 
 
 Instances of abusive, harassing, or otherwise unacceptable behavior may be reported privately to the community leaders responsible for enforcement through either of these channels:
 
-* A private report through [GitHub Security Advisories](https://github.com/X-T-E-R/kiki-dive/security/advisories/new)
-* A direct message to the [X-T-E-R maintainers](https://github.com/X-T-E-R) through their GitHub profile contact details
+* A direct message to [@ylfogo on X](https://x.com/ylfogo)
+* A private report through [GitHub Security Advisories](https://github.com/lymvista/DeskDive/security/advisories/new)
 
 All complaints will be reviewed and investigated promptly and fairly.
 

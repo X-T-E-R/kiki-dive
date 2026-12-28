@@ -5,7 +5,7 @@ contact_links:
     about: Ask installation, routing, Ollama/DeepSeek/Gemini setup, or usage questions here instead of opening an issue
   - name: Setup & MCP Integration Guide
     url: https://github.com/X-T-E-R/kiki-dive/blob/main/skills/kiki-dive/SKILL.md
-    about: Step-by-step CLI setup, kikidive doctor --json, and stdio MCP config
+    about: Step-by-step installation, kikidive doctor --json, and stdio MCP config
   - name: Security Vulnerability Reporting
-    url: https://github.com/X-T-E-R/kiki-dive/security/advisories/new
+    url: https://github.com/X-T-E-R/kiki-dive/blob/main/SECURITY.md
     about: Do not disclose credentials or security vulnerabilities in public issues

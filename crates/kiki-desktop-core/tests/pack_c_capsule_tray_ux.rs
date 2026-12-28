@@ -40,7 +40,7 @@ fn auto_compact_tokens_defaults_to_250k_roundtrips_zero_and_custom_preserving_co
     );
     assert_eq!(DEFAULT_CHAT_AUTO_COMPACT_TOKENS, 250_000);
 
-    // 2. Seed a deskdive.toml with user comments & unrelated settings.
+    // 2. Seed a config.toml with user comments & unrelated settings.
     let initial_toml = r#"# User top-level comment kept verbatim
 local_only = false
 
@@ -48,13 +48,13 @@ local_only = false
 # Chat prompt comment
 system_prompt = "keep concise"
 "#;
-    fs::write(cfg_dir.join("deskdive.toml"), initial_toml).expect("seed deskdive.toml");
+    fs::write(cfg_dir.join("config.toml"), initial_toml).expect("seed config.toml");
 
     // 3. Write 0 (disabled) and verify lossless preservation of comments & system_prompt.
     let saved_zero = write_chat_auto_compact_tokens_in_dir(cfg_dir, 0).expect("write 0");
     assert_eq!(saved_zero, 0);
     assert_eq!(read_chat_auto_compact_tokens_from_dir(cfg_dir), 0);
-    let raw_after_zero = fs::read_to_string(cfg_dir.join("deskdive.toml")).expect("read toml");
+    let raw_after_zero = fs::read_to_string(cfg_dir.join("config.toml")).expect("read toml");
     assert!(raw_after_zero.contains("# User top-level comment kept verbatim"));
     assert!(raw_after_zero.contains("# Chat prompt comment"));
     assert!(raw_after_zero.contains("system_prompt = \"keep concise\""));
@@ -74,14 +74,14 @@ system_prompt = "keep concise"
     assert_eq!(snap.chat_auto_compact_tokens, 512_000);
     assert_eq!(read_chat_auto_compact_tokens_from_dir(cfg_dir), 512_000);
 
-    // 6. Corrupt deskdive.toml MUST refuse overwrite instead of clobbering user config.
+    // 6. Corrupt config.toml MUST refuse overwrite instead of clobbering user config.
     let corrupt_dir = tempfile::tempdir().expect("corrupt dir");
-    fs::write(corrupt_dir.path().join("deskdive.toml"), "[[[broken toml").expect("seed corrupt");
+    fs::write(corrupt_dir.path().join("config.toml"), "[[[broken toml").expect("seed corrupt");
     let err = write_chat_auto_compact_tokens_in_dir(corrupt_dir.path(), 128_000)
         .expect_err("corrupt config must refuse overwrite");
     assert!(err.contains("未覆盖") || err.contains("损坏"));
     assert_eq!(
-        fs::read_to_string(corrupt_dir.path().join("deskdive.toml")).unwrap(),
+        fs::read_to_string(corrupt_dir.path().join("config.toml")).unwrap(),
         "[[[broken toml"
     );
 }
@@ -187,7 +187,7 @@ fn session_trace_cleanup_protects_stopped_resumable_conversation_by_header_id_an
 async fn stop_restart_resumes_work_session_id_and_new_session_rotates_without_deleting_files() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let cfg_dir = tmp.path().to_path_buf();
-    let cfg_path = cfg_dir.join("deskdive.toml");
+    let cfg_path = cfg_dir.join("config.toml");
     let mut cfg = AppConfig::default();
     cfg.routing.speech = deskdive::config::RoleRoute::Named("disabled".to_owned());
     fs::write(&cfg_path, toml::to_string_pretty(&cfg).unwrap()).expect("write cfg");
@@ -345,7 +345,7 @@ fn c01_toml_edit_preserves_inline_comments_valid_table_syntax_and_isolates_inval
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let cfg_dir = tmp.path();
-    let cfg_path = cfg_dir.join("deskdive.toml");
+    let cfg_path = cfg_dir.join("config.toml");
 
     // 1. Inline comment & `[ chat ]` whitespace header preserved verbatim by `toml_edit::DocumentMut`.
     let raw_commented = r#"version = 1
@@ -417,13 +417,13 @@ async fn c02_c04_disk_error_unconfirmed_off_estop_during_teardown_and_tray_delta
     let cfg_dir = tmp.path().to_path_buf();
     let mut cfg = AppConfig::default();
     cfg.routing.speech = deskdive::config::RoleRoute::Named("disabled".to_owned());
-    fs::write(cfg_dir.join("deskdive.toml"), toml::to_string_pretty(&cfg).unwrap()).unwrap();
+    fs::write(cfg_dir.join("config.toml"), toml::to_string_pretty(&cfg).unwrap()).unwrap();
 
     // 1. C02: Disk write failure (blocking `<config_dir>/run` with a regular file) MUST return
     //    `ok == false` with explicit error and NOT rotate memory ID.
     let blocked_dir = tmp.path().join("blocked");
     fs::create_dir_all(&blocked_dir).unwrap();
-    fs::write(blocked_dir.join("deskdive.toml"), toml::to_string_pretty(&cfg).unwrap()).unwrap();
+    fs::write(blocked_dir.join("config.toml"), toml::to_string_pretty(&cfg).unwrap()).unwrap();
     fs::write(blocked_dir.join("run"), b"not-a-directory").unwrap();
     let blocked_state = DesktopAppState::with_config_dir(blocked_dir);
     let failed_rotate = new_assistant_session_impl(&blocked_state, None)
@@ -546,7 +546,7 @@ async fn r2_c04_estop_verify_requires_real_e1_queued_start_aborts_and_c03_memory
     let cfg_dir = tmp.path().to_path_buf();
     let mut cfg = AppConfig::default();
     cfg.routing.speech = deskdive::config::RoleRoute::Named("disabled".to_owned());
-    let cfg_path = cfg_dir.join("deskdive.toml");
+    let cfg_path = cfg_dir.join("config.toml");
     fs::write(&cfg_path, toml::to_string_pretty(&cfg).unwrap()).unwrap();
 
     // 1. C04 NEGATIVE: Unconfirmed E-stop with daemon OFFLINE MUST NOT falsely confirm keyboard/mouse release!
@@ -703,14 +703,14 @@ fn wire_four_packs_live_auto_compact_hot_update_and_persist_single_source_isolat
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let cfg_dir = tmp.path();
-    let cfg_path = cfg_dir.join("deskdive.toml");
+    let cfg_path = cfg_dir.join("config.toml");
 
     // Seed valid config with top-level & inline comments.
     fs::write(
         &cfg_path,
         "# Top-level user comment\nversion = 1\n[chat]\nauto_compact_tokens = 250000 # 保留单源注释\n",
     )
-    .expect("seed deskdive.toml");
+    .expect("seed config.toml");
 
     let state = DesktopAppState::with_config_dir(cfg_dir.to_path_buf());
     // Shared observer simulating an in-flight `ChatSessionHooks::auto_compact_threshold_live`.
@@ -837,7 +837,7 @@ async fn w01_live_daemon_reload_isolates_invalid_chat_auto_compact_and_preserves
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let cfg_dir = tmp.path().to_path_buf();
-    let cfg_path = cfg_dir.join("deskdive.toml");
+    let cfg_path = cfg_dir.join("config.toml");
 
     // Seed a valid config except for an isolated invalid `[chat].auto_compact_tokens = -1`
     // carrying both leading and inline user comments.
@@ -854,7 +854,7 @@ backend = "disabled"
 # 这行是用户记下的阈值缘由
 auto_compact_tokens = -1 # 行尾注释不动
 "#;
-    fs::write(&cfg_path, seeded_toml).expect("seed deskdive.toml");
+    fs::write(&cfg_path, seeded_toml).expect("seed config.toml");
 
     let state = std::sync::Arc::new(DesktopAppState::with_config_dir(cfg_dir.clone()));
     let initial_cfg = state.load_config();

@@ -694,7 +694,7 @@ fn with_docs(id: &str, keyed: bool) -> Result<Running, String> {
     let port = machine().port;
     let key = format!("MCP_{}_API_KEY", id.to_uppercase());
     std::fs::write(
-        dir.path().join("deskdive.toml"),
+        dir.path().join("config.toml"),
         format!(
             "[tools.mcp.servers.{id}]\nname = \"Docs\"\ntransport = \"http\"\n\
              url = \"http://127.0.0.1:{port}/mcp\"\ncredential_ref = \"{key}\"\n",

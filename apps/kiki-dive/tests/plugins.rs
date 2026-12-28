@@ -111,7 +111,7 @@ fn a_plugin_that_was_not_enabled_is_told_after_the_page_was_left() -> Result<(),
     let mut on = settings_at(Page::Plugins, "");
     on.ui.wait_for("暂未安装本地插件")?;
     on.ui.type_text("label:本地插件路径", EXAMPLE)?;
-    let held = on.hold("deskdive.toml");
+    let held = on.hold("config.toml");
     on.ui.press("role:button[安装]")?;
     on.leave()?;
     fs::write(on.config_path(), "[ui\n").unwrap();
@@ -340,7 +340,7 @@ fn playing(config: &str) -> Playing {
         .enable_all()
         .build()
         .unwrap();
-    fs::write(dir.path().join("deskdive.toml"), config).unwrap();
+    fs::write(dir.path().join("config.toml"), config).unwrap();
     let mut state = DesktopAppState::with_config_dir(dir.path().to_owned());
     state.auto_spawn_embedded_daemon = false;
     let app = DesktopApp::new(state, runtime.handle().clone());

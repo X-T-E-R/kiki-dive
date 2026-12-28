@@ -191,6 +191,7 @@ pub(super) async fn submit_chat_task(
             Arc::new(DesktopAppCardBridge(app))
                 as Arc<dyn rust_cua::tool_wiring::AssistantCardDodgeBridge>
         }),
+        ..rust_cua::brain_run::ChatSessionHooks::default()
     };
     let result = rust_cua::brain_run::execute_prompt_with_hooks(
         prompt,

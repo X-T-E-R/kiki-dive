@@ -12,6 +12,7 @@ pub mod local_guard;
 pub mod provider_probe;
 pub mod realtime;
 pub mod routing;
+pub mod thinking;
 pub mod tool_catalog;
 
 #[cfg(feature = "skydive-client")]

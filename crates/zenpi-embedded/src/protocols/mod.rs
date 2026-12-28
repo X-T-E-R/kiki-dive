@@ -26,8 +26,20 @@ pub(crate) struct RequestOptions<'a> {
     pub verbosity: Option<&'a str>,
     pub temperature: Option<f64>,
     pub vision_detail: Option<&'a str>,
+    pub cache: Option<&'a crate::backend::PromptCacheOptions>,
     pub capabilities: ProviderCapabilities,
     pub descriptor: Option<&'a ModelDescriptor>,
+}
+
+/// Parse a complete, syntactically closed JSON object for a streamed tool call.
+/// Returns `None` for empty strings, partial/truncated JSON, or non-object JSON.
+pub(crate) fn parse_complete_tool_call_arguments(raw: &str) -> Option<Value> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let value: Value = serde_json::from_str(trimmed).ok()?;
+    value.is_object().then_some(value)
 }
 
 impl RequestOptions<'_> {
@@ -361,14 +373,24 @@ fn encode_request_inner(
         ));
     }
     let mut body = match wire_api {
-        OpenAiWireApi::GoogleGenerativeAi => {
-            google::request_body(request, model, reasoning_effort, provider)?
-        }
+        OpenAiWireApi::GoogleGenerativeAi => google::request_body_with_cache(
+            request,
+            model,
+            reasoning_effort,
+            provider,
+            options.cache.and_then(|cache| cache.gemini_prefix),
+        )?,
         OpenAiWireApi::AnthropicMessages => {
             if route.is_some_and(|route| route.dialect() == Dialect::DeepSeek) {
                 anthropic::request_body_deepseek(request, model, reasoning_effort, provider)?
             } else {
-                anthropic::request_body(request, model, reasoning_effort, provider)?
+                anthropic::request_body_with_cache(
+                    request,
+                    model,
+                    reasoning_effort,
+                    provider,
+                    options.cache.and_then(|cache| cache.anthropic_breakpoint),
+                )?
             }
         }
         OpenAiWireApi::ChatCompletions => chat::encode_request(
@@ -520,6 +542,38 @@ fn encode_request_inner(
                 && let Some(temp) = options.temperature
             {
                 body["temperature"] = json!(temp);
+            }
+        }
+    }
+    if let Some(cache) = options.cache {
+        let is_deepseek = effective_dialect == Some(Dialect::DeepSeek);
+        if let Some(key) = cache
+            .prompt_cache_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !is_deepseek
+            && matches!(
+                wire_api,
+                OpenAiWireApi::Responses | OpenAiWireApi::ChatCompletions
+            )
+        {
+            body["prompt_cache_key"] = json!(key);
+        }
+        if wire_api == OpenAiWireApi::ChatCompletions {
+            if let Some(cache_prompt) = cache.cache_prompt {
+                body["cache_prompt"] = json!(cache_prompt);
+            }
+            if let Some(id_slot) = cache.id_slot {
+                body["id_slot"] = json!(id_slot);
+            }
+            if let Some(keep_alive) = cache
+                .keep_alive
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                body["keep_alive"] = json!(keep_alive);
             }
         }
     }
@@ -1016,6 +1070,7 @@ mod route_tests {
             verbosity: None,
             temperature: None,
             vision_detail: None,
+            cache: None,
             capabilities: route.capabilities(),
             descriptor: Some(route.model()),
         }
@@ -1676,6 +1731,7 @@ mod route_tests {
                 verbosity: None,
                 temperature: None,
                 vision_detail: None,
+                cache: None,
                 capabilities: ProviderCapabilities::for_wire_api(wire),
                 descriptor: None,
             };
@@ -1806,6 +1862,7 @@ mod catalog_tests {
                 verbosity: None,
                 temperature: None,
                 vision_detail: None,
+                cache: None,
                 capabilities: ProviderCapabilities::for_wire_api(OpenAiWireApi::GoogleGenerativeAi),
                 descriptor: None,
             };

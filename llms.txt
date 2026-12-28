@@ -4,7 +4,7 @@
 
 ## Quick Start & Agent Setup
 
-- [Agent Setup Skill (`SKILL.md`)](https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md): Non-destructive install, `deskdive doctor --json`, and `deskdive connect <claude-code|codex|opencode|cursor>`
+- [Agent Setup Skill (`SKILL.md`)](https://raw.githubusercontent.com/X-T-E-R/kiki-dive/main/skills/kiki-dive/SKILL.md): Non-destructive install, `kikidive doctor --no-hud --json`, `kikidive mcp --print-config --client <claude|codex|cursor|generic>`, and `kikidive skydive connect`
 - [Install (Linux/macOS)](https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.sh) · [Install (Windows)](https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.ps1)
 - [Example Config (`version = 1`)](https://raw.githubusercontent.com/lymvista/DeskDive/main/deskdive.example.toml): Shared provider template plus DeepSeek, Gemini 4 Live, Qwen Omni Realtime, OpenAI-compatible, Anthropic, Ollama, Whisper, Dexter, and VLX examples
 - [Full AI Context Reference (`llms-full.txt`)](https://lymvista.github.io/DeskDive/llms-full.txt): Self-contained DeskDive v0.4.0 specification, comparison table, verified metrics, and FAQ

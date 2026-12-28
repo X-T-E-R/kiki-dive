@@ -1,4 +1,4 @@
-//! Reading, changing and applying the unified `deskdive.toml`.
+//! Reading, changing and applying the unified `config.toml` (with lossless fallback from legacy `deskdive.toml`).
 
 use std::{
     fs,
@@ -9,10 +9,12 @@ use std::{
 use cua_contract::InputFeedbackConfig;
 use deskdive::{
     config::{
-        AppConfig, DEFAULT_AUTO_COMPACT_TOKENS, InvalidField, LoadedConfig, RoleRoute, load_app_config_lenient,
+        AppConfig, DEFAULT_AUTO_COMPACT_TOKENS, InvalidField, LoadedConfig, PRIMARY_CONFIG_FILE_NAME, RoleRoute,
+        load_app_config_lenient,
         persist::{
-            read_chat_auto_compact_tokens_state, save_app_config_lenient, save_app_config_preserving,
+            read_chat_auto_compact_tokens_state, save_app_config_lenient,
             save_chat_auto_compact_tokens as persist_chat_auto_compact_tokens,
+            write_clean_app_config,
         },
         resolve_readable_config_toml,
     },
@@ -20,9 +22,8 @@ use deskdive::{
         ConfigApplyIssue, DaemonIpc,
         ipc::{IpcRequest, IpcResponse, LocalIpcClient},
     },
-    models::{ModelError, tts::WinRtTts},
+    models::tts::WinRtTts,
 };
-use rust_cua::redact::redact_text;
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -35,7 +36,7 @@ use crate::{
     skydive_oauth::known_service_access,
 };
 
-pub(super) const CONFIG_FILE_NAME: &str = "deskdive.toml";
+pub(super) const CONFIG_FILE_NAME: &str = PRIMARY_CONFIG_FILE_NAME;
 
 /// Default token budget for `[chat].auto_compact_tokens` (`63A §2.5`: 250k default, `0` = disabled),
 /// unified with the single source of truth `deskdive::config::DEFAULT_AUTO_COMPACT_TOKENS`.
@@ -45,35 +46,37 @@ fn default_chat_auto_compact_tokens() -> u64 {
     DEFAULT_CHAT_AUTO_COMPACT_TOKENS
 }
 
-/// Loads configuration from `config_dir`: unified `deskdive.toml` first, then a
-/// read-only legacy fallback to `config_dir/config.toml` or `~/.config/deskdive/{deskdive,config}.toml`.
+/// Loads configuration from `config_dir`: unified `config.toml` first, then a
+/// read-only legacy fallback to `config_dir/deskdive.toml` or `~/.config/deskdive/{config,deskdive}.toml`.
 ///
 /// Returns `(config, legacy_fallback_used, load_error_message)`. Only a file that
 /// cannot be read or is not TOML is an error; an entry with a bad value counts as
 /// its default.
 pub(crate) fn load_config_from_dir(config_dir: &Path) -> (AppConfig, bool, Option<String>) {
-    let (loaded, legacy_fallback, error) = load_fields_from_dir(config_dir);
+    let (loaded, _source_path, legacy_fallback, error) = load_fields_from_dir(config_dir);
     (loaded.config, legacy_fallback, error)
 }
 
-/// [`load_config_from_dir`], also naming the entries that count as their default.
-fn load_fields_from_dir(config_dir: &Path) -> (LoadedConfig, bool, Option<String>) {
+/// [`load_config_from_dir`], also returning the actual readable source path and
+/// naming the entries that count as their default.
+fn load_fields_from_dir(config_dir: &Path) -> (LoadedConfig, Option<PathBuf>, bool, Option<String>) {
     let defaults = || LoadedConfig {
         config: AppConfig::default(),
         invalid_fields: Vec::new(),
     };
     let Some((path, legacy_fallback)) = resolve_readable_config_toml(config_dir) else {
-        return (defaults(), false, None);
+        return (defaults(), None, false, None);
     };
     match load_app_config_lenient(&path) {
-        Ok(loaded) => (loaded, legacy_fallback, None),
-        Err(err) => (defaults(), legacy_fallback, Some(friendly_config_error(&err))),
+        Ok(loaded) => (loaded, Some(path), legacy_fallback, None),
+        Err(err) => (defaults(), Some(path), legacy_fallback, Some(err.to_string())),
     }
 }
 
-/// Writes all of `cfg` to `deskdive.toml` in `config_dir`, keeping comments and
-/// unknown fields. A bad entry on disk stays as it is unless `cfg` has another
-/// value for it. Never writes the legacy `config.toml`.
+/// Writes all of `cfg` to `config.toml` in `config_dir`, keeping comments and
+/// unknown fields (seeding from legacy `deskdive.toml` verbatim on first write).
+/// A bad entry on disk stays as it is unless `cfg` has another value for it.
+/// Never writes or deletes the legacy `deskdive.toml`.
 ///
 /// # Errors
 /// The file is not TOML (it is left alone, see
@@ -91,9 +94,11 @@ pub(crate) fn save_config_to_dir(config_dir: &Path, cfg: &AppConfig) -> Result<(
 
 pub(super) fn friendly_write_error(err: &std::io::Error) -> String {
     if err.kind() == std::io::ErrorKind::InvalidData {
-        "现有配置文件存在格式错误，已阻止直接覆盖以防丢失配置；请修复文件或使用「备份并重置默认配置」。".to_owned()
+        format!(
+            "现有配置文件存在格式错误（{err}），已阻止直接覆盖以防丢失配置；请修复文件或使用「备份并重置默认配置」。"
+        )
     } else {
-        format!("写入配置文件失败（{}）", err.kind())
+        format!("写入配置文件失败：{err}")
     }
 }
 
@@ -111,58 +116,43 @@ pub(super) fn validate_config(cfg: &AppConfig) -> Result<(), String> {
     }
 }
 
-/// Explicitly backs up an unreadable/corrupt `deskdive.toml` to
-/// `deskdive.toml.corrupt-<unix_ms>.bak` and writes a clean default configuration.
+/// Explicitly backs up an unreadable/corrupt `config.toml` (or corrupt legacy
+/// fallback source when `config.toml` does not exist yet) as raw bytes to
+/// `config.toml.corrupt-<unix_ms>.bak` and atomically writes a clean default
+/// configuration without re-reading or decoding the backed-up file.
 pub fn reset_corrupt_config_with_backup_core(
     state: &DesktopAppState,
 ) -> Result<(DesktopConfigSnapshot, Option<PathBuf>), String> {
     let target = state.config_path();
     let cfg = AppConfig::default();
-    let backup_path = match load_app_config_lenient(&target) {
-        Ok(_) => {
-            let backup = state
-                .config_dir
-                .join(format!("{CONFIG_FILE_NAME}.corrupt-{}.bak", unix_millis()));
-            fs::copy(&target, &backup).map_err(|err| format!("备份配置文件失败（{}）", err.kind()))?;
-            // Saving over it would keep its bad and unknown entries.
-            fs::remove_file(&target).map_err(|err| format!("重置配置文件失败（{}）", err.kind()))?;
-            save_app_config_preserving(&target, &cfg).map_err(|err| format!("重置配置文件失败（{}）", err.kind()))?;
-            Some(backup)
-        }
-        // Not there, or not TOML: that is backed up on the way.
-        Err(_) => save_app_config_preserving(&target, &cfg)
-            .map_err(|err| format!("备份并重置配置文件失败（{}）", err.kind()))?,
+    let source_to_backup = if target.exists() {
+        Some(target.clone())
+    } else {
+        resolve_readable_config_toml(&state.config_dir)
+            .filter(|(_, is_legacy)| *is_legacy)
+            .map(|(path, _)| path)
     };
+    let backup_path = if let Some(src) = source_to_backup {
+        if let Some(dir) = target.parent() {
+            fs::create_dir_all(dir)
+                .map_err(|err| format!("创建配置目录失败：{err}"))?;
+        }
+        let backup = state
+            .config_dir
+            .join(format!("{CONFIG_FILE_NAME}.corrupt-{}.bak", unix_millis()));
+        fs::copy(&src, &backup)
+            .map_err(|err| format!("备份配置文件 {} 失败：{err}", src.display()))?;
+        Some(backup)
+    } else {
+        None
+    };
+    write_clean_app_config(&target, &cfg)
+        .map_err(|err| format!("重置配置文件失败：{err}"))?;
     let snapshot = build_config_snapshot(state)?;
     state
         .chat_auto_compact_threshold_live
         .store(snapshot.chat_auto_compact_tokens, Ordering::Release);
     Ok((snapshot, backup_path))
-}
-
-fn friendly_config_error(err: &ModelError) -> String {
-    let raw = err.to_string();
-    let sanitized: String = raw
-        .chars()
-        .filter(|ch| !ch.is_control())
-        .take(240)
-        .collect();
-    let trimmed = sanitized.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("invalid configuration toml") || lower.contains("toml parse") {
-        return "配置文件不是有效的 TOML 格式".to_owned();
-    }
-    if lower.contains("cannot read configuration") || lower.contains("read configuration") {
-        return "无法读取配置文件".to_owned();
-    }
-    if lower.contains("invalid configuration fields") {
-        return "配置文件包含无效的字段或取值".to_owned();
-    }
-    if trimmed.is_empty() {
-        "配置文件格式无效".to_owned()
-    } else {
-        format!("配置文件校验失败：{trimmed}")
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -176,6 +166,10 @@ pub struct DesktopCapabilitiesDto {
 pub struct DesktopConfigSnapshot {
     pub config: AppConfig,
     pub config_path: String,
+    /// Actual readable source file on disk (for example legacy `deskdive.toml` before
+    /// first write creates `config.toml`), or `None` when no file exists yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_source_path: Option<String>,
     pub skydive_status: MaskedGatewayStatus,
     pub effective_native_feedback: InputFeedbackConfig,
     pub detected_monitor_hz: u16,
@@ -250,17 +244,18 @@ pub fn read_chat_auto_compact_tokens_state_from_dir(config_dir: &Path) -> (u64, 
     read_chat_auto_compact_tokens_state(&path)
 }
 
-/// Reads `[chat].auto_compact_tokens` from the active `deskdive.toml` (falling back to
-/// `config.toml` and defaulting to `DEFAULT_CHAT_AUTO_COMPACT_TOKENS = 250_000`; `0` = off).
+/// Reads `[chat].auto_compact_tokens` from the active `config.toml` (falling back to
+/// `deskdive.toml` and defaulting to `DEFAULT_CHAT_AUTO_COMPACT_TOKENS = 250_000`; `0` = off).
 #[must_use]
 pub fn read_chat_auto_compact_tokens_from_dir(config_dir: &Path) -> u64 {
     read_chat_auto_compact_tokens_state_from_dir(config_dir).0
 }
 
 /// Losslessly writes `[chat].auto_compact_tokens` (`0` = disabled, any non-negative integer)
-/// to `deskdive.toml` via the shared `deskdive::config::persist::save_chat_auto_compact_tokens`
+/// to `config.toml` via the shared `deskdive::config::persist::save_chat_auto_compact_tokens`
 /// atomic primitive (file lock + `toml_edit::DocumentMut` + atomic replace), preserving comments,
-/// inline tables, and all unrelated configuration tabs, and refusing to clobber corrupt TOML (`C01`).
+/// inline tables, and all unrelated configuration tabs (seeding from legacy `deskdive.toml`
+/// on first write), and refusing to clobber corrupt TOML (`C01`).
 pub fn write_chat_auto_compact_tokens_in_dir(
     config_dir: &Path,
     tokens: u64,
@@ -274,7 +269,7 @@ pub fn write_chat_auto_compact_tokens_in_dir(
 }
 
 fn build_config_snapshot_parts(config_dir: &Path, config_path: &Path) -> Result<DesktopConfigSnapshot, String> {
-    let (LoadedConfig { config, invalid_fields }, legacy_config_fallback, config_load_error) =
+    let (LoadedConfig { config, invalid_fields }, config_source_path, legacy_config_fallback, config_load_error) =
         load_fields_from_dir(config_dir);
     let host = PluginHost::new(config_dir.to_path_buf());
     let effective_native_feedback =
@@ -291,6 +286,7 @@ fn build_config_snapshot_parts(config_dir: &Path, config_path: &Path) -> Result<
     Ok(DesktopConfigSnapshot {
         config,
         config_path: config_path.display().to_string(),
+        config_source_path: config_source_path.map(|path| path.display().to_string()),
         skydive_status,
         effective_native_feedback,
         detected_monitor_hz: cua_hud_overlay::detect_primary_monitor_hz(),
@@ -325,9 +321,9 @@ pub fn save_chat_auto_compact_tokens_core(
         persisted: true,
         config_path: state.config_path().display().to_string(),
         detail: Some(if persisted_value == 0 {
-            "已关闭自动压缩（已写入 deskdive.toml，在飞与新会话立即生效）。".to_owned()
+            "已关闭自动压缩（已写入 config.toml，在飞与新会话立即生效）。".to_owned()
         } else {
-            format!("已保存自动压缩阈值 {persisted_value} tokens（已写入 deskdive.toml，在飞与新会话立即生效）。")
+            format!("已保存自动压缩阈值 {persisted_value} tokens（已写入 config.toml，在飞与新会话立即生效）。")
         }),
     })
 }
@@ -579,7 +575,7 @@ async fn apply_config_change(
         }
     }
     for failure in &not_applied {
-        tracing::warn!(error = %redact_text(failure), "config_saved_but_not_applied");
+        tracing::warn!(error = %failure, "config_saved_but_not_applied");
     }
     ConfigChangeReceipt {
         snapshot,

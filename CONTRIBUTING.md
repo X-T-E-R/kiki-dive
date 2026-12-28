@@ -1,19 +1,8 @@
 # Contributing to Kiki Dive
 
-Kiki Dive pairs a native desktop app (`apps/kiki-dive`) with a `kikidive` CLI, resident daemon, and stdio MCP server (`apps/rust-cua`), all sharing one core. Because the primary maintainer's workstation runs Linux X11, community contributions across Windows, macOS, Wayland compositors, and local model setups are essential. See [`GOVERNANCE.md`](GOVERNANCE.md) for priority platform areas and the path to becoming a Triage Collaborator or Platform Maintainer.
+Kiki Dive is built around a fast native Rust core across macOS, Windows, and Linux. Because cross-platform behavior spans macOS, Windows, Linux X11/Wayland compositors, and local model setups, community contributions across platforms are essential. See [`GOVERNANCE.md`](GOVERNANCE.md) for priority platform areas and the path to becoming a Triage Collaborator or Platform Maintainer.
 
 Kiki Dive follows a **focused direct PRs, design-first for major changes, and strict merge bar** workflow: small verified fixes are lightweight to open, while larger architectural changes should be aligned before writing code, and safety, licensing, binary-size, and verification standards before merge remain strict.
-
-## Repository layout
-
-| Path | What lives there |
-| --- | --- |
-| `apps/kiki-dive` | The native desktop app: settings, capsule, tray and overlays on Native Shell (no Electron or WebView). |
-| `apps/rust-cua` | The `kikidive` CLI, resident daemon, and stdio MCP server. |
-| `crates/kiki-desktop-core` | The desktop app's backend: settings, assistant, voice, sessions, plugins. Holds no UI toolkit and is tested without one. |
-| `src/` | Core desktop-control runtime behind the historical `deskdive` crate: routing, daemon, control gate, platform backends, overlay, TUI. |
-| `crates/` | Shared contract, Kiki bridge, targets, vision and desktop-support crates. |
-| `engine/`, `workers/`, `sdk/`, `integrations/`, `skills/`, `docs/` | Optional local engines, worker processes, the C ABI driver SDK, plugin integrations, agent skills, and documentation. |
 
 ## Before opening a pull request
 
@@ -24,7 +13,6 @@ You do not need prior issue approval before opening a PR for:
 - Narrow bug fixes with clear reproduction steps and verification
 - Localized macOS, Windows, or Linux Wayland (Hyprland, KDE Plasma, GNOME) bug fixes
 - Small model adapter or routing fixes and tests
-- Desktop UI fixes and settings-page corrections inside `apps/kiki-dive` and `crates/kiki-desktop-core`
 - Accurate documentation updates and typo fixes
 
 ### Discuss first (required for major changes)
@@ -33,9 +21,9 @@ Before writing code for any of the following, open a short Issue or [Discussion]
 
 - New display, input, or audio backends
 - Changes to core traits ([`DesktopBackend`](src/desktop/mod.rs), [`Overlay`](src/overlay/mod.rs), [`AudioBackend`](src/audio/mod.rs), [`Brain` / `Motor` / `Verify`](src/models/mod.rs))
-- Changes to the permission model (everything runs directly by default), the emergency stop, takeover, or the desktop app's settings-backend contract (`WindowHost`, `DesktopEvent`, `Store`)
+- Changes to the permission model (everything runs directly by default), the emergency stop, or takeover
 - Cross-platform refactors or large new features
-- New dependencies that meaningfully grow the release binary
+- New dependencies that meaningfully grow the release bundle or add native runtime libraries
 
 Unsolicited large or unaligned PRs in these areas may be paused or closed without a full review so we can align on the design first and avoid rework.
 
@@ -85,11 +73,11 @@ git pull upstream main --ff-only
 git push origin main
 ```
 
-**Windows:** These commands work in PowerShell. Use `scripts/install.ps1` when installing the CLI.
+**Windows:** These commands work in PowerShell. Use `scripts/install.ps1` when installing.
 
 ## AI-assisted contributions
 
-**AI-assisted and AI-written code is welcome.** Kiki Dive evaluates contributions by working behavior, narrow scope, and verification results, not by which editor or model helped write the patch.
+**AI-assisted and AI-written code is welcome.** DeskDive evaluates contributions by working behavior, narrow scope, and verification results, not by which editor or model helped write the patch.
 
 Every PR using AI tools must meet the same standards:
 
@@ -101,7 +89,7 @@ Untested PRs (whether human- or AI-written), or diffs padded with unrelated defe
 
 ## Review cadence and community testing
 
-- Kiki Dive reviews and merges PRs on a regular cadence aligned with the active release milestone, prioritizing focused bug fixes and verified real-hardware platform fixes.
+- DeskDive reviews and merges PRs on a regular cadence aligned with the active release milestone, prioritizing focused bug fixes and verified real-hardware platform fixes.
 - Passing CI and local tests are the entry floor for review, not the merge bar by themselves; every PR is also checked for architectural fit, fail-closed defaults, scope discipline, accurate docs/disclosures, and effective regression tests.
 - Keep diffs small and focused; split structural refactors from behavior changes so reviews converge cleanly.
 - Avoid stacking multiple overlapping PRs in review at once; let active review loops converge before opening more large PRs.
@@ -116,7 +104,6 @@ Untested PRs (whether human- or AI-written), or diffs padded with unrelated defe
 - Implement desktop, HUD, and audio changes behind [`DesktopBackend`](src/desktop/mod.rs),
   [`Overlay`](src/overlay/mod.rs), and [`AudioBackend`](src/audio/mod.rs).
   Keep model adapters behind [`Brain`, `Motor`, and `Verify`](src/models/mod.rs).
-- In the desktop app, keep state in `crates/kiki-desktop-core` and let `apps/kiki-dive` only show it: the backend asks for windows through `WindowHost`, reports what happened through `DesktopEvent`, and pages save through `Store::change`. Do not add OS windowing or persistence to the UI crate.
 - Reuse existing trait hooks and helpers before adding new trait methods or
   parallel capability flags.
 - Keep `src/control/` free of OS windowing or pixel FFI and subprocess output
@@ -127,8 +114,9 @@ Untested PRs (whether human- or AI-written), or diffs padded with unrelated defe
 - Keep IPC messages and cross-surface action schemas backwards-compatible, or
   explicitly negotiate capabilities so older daemons do not silently ignore new
   fields.
-- Keep the CLI/daemon release build small as a single binary across macOS, Windows, and Linux. Record the release-size impact of new dependencies in the PR.
-- Keep historical identifiers read-compatible: `deskdive.toml`, `~/.config/deskdive/`, `DESKDIVE_*` / `RUSTCUA_*` environment variables, `deskdive.sock`, and the `rust-cua-bridge-v1` bridge protocol are compatibility contracts.
+- Keep release archives self-contained with the `kikidive` binary and its
+  required native runtime libraries across macOS, Windows, and Linux. Record the
+  release-size impact of new dependencies in the PR.
 
 ## Safety and protocols
 
@@ -143,7 +131,7 @@ Untested PRs (whether human- or AI-written), or diffs padded with unrelated defe
   requests, model output, and synthetic input must never approve a step.
 - Exclude the HUD from screenshots and restore it after capture, including on
   error or cancellation.
-- Keep docs, `deskdive.example.toml`, and privacy or local-first disclosures
+- Keep docs, `config.example.toml`, and privacy or local-first disclosures
   accurate for actual runtime defaults, model roles, and remote endpoints.
 - `kikidive mcp` owns stdin and stdout. Write only newline-delimited JSON-RPC
   to stdout, send diagnostics to stderr, and never prompt on a TTY.
@@ -153,13 +141,12 @@ Untested PRs (whether human- or AI-written), or diffs padded with unrelated defe
 
 ## Verification
 
-Use Rust 1.97 or newer, the `rust-version` of the desktop app, which sets the workspace floor. Run these checks for your platform before submitting:
+Use Rust 1.89 or newer. Run these checks for your platform before submitting:
 
 ```sh
 cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-cargo test --locked -p kiki-desktop-core -p kiki-dive
 sh -n scripts/install.sh
 ```
 
@@ -179,4 +166,4 @@ Report the OS, hardware or compositor, and observed before/after results for rea
 
 Contributions are licensed under `MIT OR Apache-2.0`. Keep direct and transitive
 dependencies compatible with both licenses and exclude GPL and AGPL dependencies.
-The `kikidive` CLI and daemon must run without Python or Node.js.
+The core binary must run without Python or Node.js.

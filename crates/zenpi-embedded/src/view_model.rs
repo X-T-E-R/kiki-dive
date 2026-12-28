@@ -1203,6 +1203,16 @@ impl ViewEvent {
                 name: name.clone(),
                 arguments_delta: arguments_delta.clone(),
             },
+            ProviderEvent::ToolCallReady {
+                call_id,
+                name,
+                arguments,
+            } => ViewEventKind::ToolCallReady {
+                call_id: call_id.clone(),
+                name: name.clone(),
+                arguments: serde_json::to_string(arguments)
+                    .map_err(|error| ViewModelError::Serialization(error.to_string()))?,
+            },
             ProviderEvent::ToolCallDone { call } => ViewEventKind::ToolCallReady {
                 call_id: call.id.clone(),
                 name: call.name.clone(),

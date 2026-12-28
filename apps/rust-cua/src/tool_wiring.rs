@@ -47,7 +47,7 @@ use cua_contract::{
     ExecutionMode, ExecutionReceipt, HeldInputs, ImageFormat, InputDomain, IpcErrorCode,
     LeaseToken, MAX_BATCH_STEPS, MonitorInfo, NormPoint, ObservationMeta, ObserveViewRequest, Rect,
     ServiceCapabilities, SessionState, SettleOutcome, StepOutcome, StepReceipt, Target,
-    ViewGeometry, WindowInfo,
+    ViewGeometry, VisionA11ySettings, WindowInfo,
 };
 use cua_targets::{
     TargetError, TargetToolDescriptor, TargetToolRunner,
@@ -479,6 +479,11 @@ struct DesktopTelemetryInner {
     actions: Vec<(CoreAction, StepOutcome)>,
     last_receipt: Option<ExecutionReceipt>,
     first_action_wall_ms: Option<u64>,
+    first_reasoning_wall_ms: Option<u64>,
+    first_visible_text_wall_ms: Option<u64>,
+    first_complete_tool_call_wall_ms: Option<u64>,
+    first_verified_effect_wall_ms: Option<u64>,
+    completed_wall_ms: Option<u64>,
 }
 
 impl DesktopTelemetry {
@@ -536,6 +541,98 @@ impl DesktopTelemetry {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .first_action_wall_ms
+            .map(|at| at.saturating_sub(started_ms))
+    }
+
+    pub fn record_reasoning_delta(&self, wall_ms: u64) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .first_reasoning_wall_ms
+            .get_or_insert(wall_ms);
+    }
+
+    pub fn record_visible_text(&self, wall_ms: u64) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .first_visible_text_wall_ms
+            .get_or_insert(wall_ms);
+    }
+
+    pub fn record_complete_tool_call(&self, wall_ms: u64) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .first_complete_tool_call_wall_ms
+            .get_or_insert(wall_ms);
+    }
+
+    pub fn record_action(&self, wall_ms: u64) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .first_action_wall_ms
+            .get_or_insert(wall_ms);
+    }
+
+    pub fn record_verified_effect(&self, wall_ms: u64) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .first_verified_effect_wall_ms
+            .get_or_insert(wall_ms);
+    }
+
+    pub fn record_completed(&self, wall_ms: u64) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .completed_wall_ms = Some(wall_ms);
+    }
+
+    #[must_use]
+    pub fn first_reasoning_ms_since(&self, started_ms: u64) -> Option<u64> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .first_reasoning_wall_ms
+            .map(|at| at.saturating_sub(started_ms))
+    }
+
+    #[must_use]
+    pub fn first_visible_text_ms_since(&self, started_ms: u64) -> Option<u64> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .first_visible_text_wall_ms
+            .map(|at| at.saturating_sub(started_ms))
+    }
+
+    #[must_use]
+    pub fn first_complete_tool_call_ms_since(&self, started_ms: u64) -> Option<u64> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .first_complete_tool_call_wall_ms
+            .map(|at| at.saturating_sub(started_ms))
+    }
+
+    #[must_use]
+    pub fn first_verified_effect_ms_since(&self, started_ms: u64) -> Option<u64> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .first_verified_effect_wall_ms
+            .map(|at| at.saturating_sub(started_ms))
+    }
+
+    #[must_use]
+    pub fn completed_ms_since(&self, started_ms: u64) -> Option<u64> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .completed_wall_ms
             .map(|at| at.saturating_sub(started_ms))
     }
 
@@ -792,6 +889,19 @@ fn compute_auto_zoom_around(point: [u16; 2], delivered_px: (u32, u32)) -> Norm10
     }
 }
 
+/// Verified early-finish signal emitted when `desktop_act` explicitly requests
+/// `finish_on_success: true`, every step strictly returns `StepOutcome::Executed`,
+/// and independent post-action observation confirms a real screen/focus/edit change.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct EarlyFinishSignal {
+    pub call_id: Option<String>,
+    pub observation_id: u64,
+    pub executed_steps: usize,
+    pub screen_change: String,
+    pub evidence: Vec<String>,
+    pub summary: String,
+}
+
 struct DesktopShared {
     lease: Mutex<Option<LeaseToken>>,
     observation: Mutex<Option<DesktopSnapshot>>,
@@ -801,6 +911,11 @@ struct DesktopShared {
     miss_tracker: Mutex<ConsecutiveMissTracker>,
     cursor_kind: Mutex<Option<String>>,
     last_topology_hash: AtomicU64,
+    early_finish: Mutex<Option<EarlyFinishSignal>>,
+    /// Single-call turn eligibility set by `RouteBoundBackend` (`None` = unconstrained
+    /// direct unit test; `Some(None)` = mixed/ineligible turn; `Some(Some(id))` = only
+    /// that single `desktop_act` call may emit `early_finish: true`).
+    early_finish_eligible_call: Mutex<Option<Option<String>>>,
 }
 
 /// Live physical geometry of the floating assistant card (NSH capsule) read
@@ -943,6 +1058,7 @@ pub struct DesktopE1Runtime {
     with_vision: Arc<AtomicBool>,
     media: EffectiveMediaConfig,
     a11y: EffectiveA11yConfig,
+    vision_a11y: VisionA11ySettings,
     vision_slot: Option<VisionFrameSlot>,
     assistant_card: Option<Arc<dyn AssistantCardDodgeBridge>>,
     shared: Arc<DesktopShared>,
@@ -950,7 +1066,9 @@ pub struct DesktopE1Runtime {
     post_action: deskdive::config::PostActionSettings,
     verify_roi: Option<Rect>,
     observe_only: bool,
+    operator_mode: bool,
     action_delivery_tracker: Option<Arc<OperatorActionDeliveryTracker>>,
+    in_flight_stream: Option<Arc<AtomicBool>>,
 }
 
 impl DesktopE1Runtime {
@@ -973,6 +1091,7 @@ impl DesktopE1Runtime {
             with_vision: Arc::new(AtomicBool::new(with_vision)),
             media: EffectiveMediaConfig::default_byok_vision(),
             a11y: EffectiveA11yConfig::default(),
+            vision_a11y: VisionA11ySettings::default(),
             vision_slot: None,
             assistant_card: None,
             shared: Arc::new(DesktopShared {
@@ -984,13 +1103,119 @@ impl DesktopE1Runtime {
                 miss_tracker: Mutex::new(ConsecutiveMissTracker::default()),
                 cursor_kind: Mutex::new(None),
                 last_topology_hash: AtomicU64::new(0),
+                early_finish: Mutex::new(None),
+                early_finish_eligible_call: Mutex::new(None),
             }),
             telemetry: DesktopTelemetry::default(),
             post_action: Default::default(),
             verify_roi: None,
             observe_only: false,
+            operator_mode: false,
             action_delivery_tracker: None,
+            in_flight_stream: None,
         }
+    }
+
+    /// Share the backend's in-flight streaming flag so this runtime knows it is
+    /// hosted by `RouteBoundBackend`, which publishes read-only `list_windows`
+    /// tail state (`last`) strictly on committed non-error tool turns.
+    #[must_use]
+    pub fn with_in_flight_stream(mut self, in_flight_stream: Arc<AtomicBool>) -> Self {
+        self.in_flight_stream = Some(in_flight_stream);
+        self
+    }
+
+    #[must_use]
+    fn defers_readonly_tail_publish(&self) -> bool {
+        self.in_flight_stream.is_some()
+    }
+
+    /// Mark whether this runtime belongs to an Operator contract run (which must
+    /// never bypass Operator independent final verification via `finish_on_success`).
+    #[must_use]
+    pub fn with_operator_mode(mut self, operator_mode: bool) -> Self {
+        self.operator_mode = operator_mode;
+        self
+    }
+
+    #[must_use]
+    pub fn is_operator_mode(&self) -> bool {
+        self.operator_mode || self.action_delivery_tracker.is_some()
+    }
+
+    /// Configure compact vision-mode UIA summary budgets (default enabled: 40 nodes, depth 4, 180 ms).
+    #[must_use]
+    pub fn with_vision_a11y(mut self, vision_a11y: VisionA11ySettings) -> Self {
+        self.vision_a11y = vision_a11y;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn default_include_accessibility(&self) -> bool {
+        if self.is_vision_enabled() {
+            self.vision_a11y.is_active()
+        } else {
+            true
+        }
+    }
+
+    pub fn record_early_finish(&self, signal: EarlyFinishSignal) {
+        *self
+            .shared
+            .early_finish
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(signal);
+    }
+
+    #[must_use]
+    pub fn take_early_finish(&self) -> Option<EarlyFinishSignal> {
+        self.shared
+            .early_finish
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+    }
+
+    pub fn clear_early_finish(&self) {
+        *self
+            .shared
+            .early_finish
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+    }
+
+    /// Constrain `early_finish` emission to a single verified `desktop_act` call ID
+    /// for the active model turn (`Some(id)` when eligible, `None` for mixed/non-act batches).
+    pub fn set_eligible_early_finish_call_id(&self, call_id: Option<String>) {
+        *self
+            .shared
+            .early_finish_eligible_call
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(call_id);
+    }
+
+    #[must_use]
+    pub fn is_early_finish_call_eligible(&self, tool_call_id: Option<&str>) -> bool {
+        let guard = self
+            .shared
+            .early_finish_eligible_call
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match guard.as_ref() {
+            // Direct unit test without a model turn runner: preserve existing standalone behavior.
+            None => true,
+            Some(Some(expected)) => tool_call_id == Some(expected.as_str()),
+            Some(None) => false,
+        }
+    }
+
+    #[must_use]
+    pub fn peek_early_finish(&self) -> Option<EarlyFinishSignal> {
+        self.shared
+            .early_finish
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     /// Attach a host-owned per-action delivery tracker (Operator v2 blueprint §六).
@@ -1033,9 +1258,13 @@ impl DesktopE1Runtime {
             },
             source_id: None,
             include_accessibility,
+            max_accessibility_nodes: include_accessibility.then_some(self.a11y.max_nodes),
+            max_accessibility_depth: include_accessibility.then_some(self.a11y.max_depth),
+            accessibility_text_cap_chars: include_accessibility.then_some(self.a11y.text_cap_chars),
+            accessibility_timeout_ms: include_accessibility.then_some(self.a11y.timeout_ms),
             ..Default::default()
         };
-        let snapshot = self.capture_view(request).await?;
+        let snapshot = self.capture_view_unbounded_a11y(request).await?;
         Ok((snapshot.meta, snapshot.raw_image))
     }
 
@@ -1144,6 +1373,11 @@ impl DesktopE1Runtime {
         self.with_vision.load(Ordering::SeqCst)
     }
 
+    #[must_use]
+    pub fn vision_a11y_budget(&self) -> Option<EffectiveA11yConfig> {
+        self.vision_a11y.effective_budget()
+    }
+
     /// Apply the resolved media budget (`max_edge` / `max_width` / `max_height`,
     /// encoding format and JPEG quality) to every observation request.
     #[must_use]
@@ -1192,7 +1426,7 @@ impl DesktopE1Runtime {
     /// focusing the foreground window's monitor (or primary display) while keeping
     /// all connected monitors listed and switchable.
     pub async fn observe_initial(&self) -> Result<ObservationMeta, E1ClientError> {
-        let include_accessibility = !self.is_vision_enabled();
+        let include_accessibility = self.default_include_accessibility();
         let snapshot = self
             .observe_focused_with_context(include_accessibility, "initial_screen", None)
             .await?;
@@ -1354,6 +1588,19 @@ impl DesktopE1Runtime {
         last: Option<Value>,
         held: Option<&HeldInputs>,
     ) {
+        self.publish_tail_state_with_ax(meta, last, held, true);
+    }
+
+    /// Update the ephemeral `<desktop_turn>` JSON tail with explicit control over whether
+    /// `tail["ax"]` is attached (used to avoid duplicating identical AX summaries when the
+    /// same observation's tool receipt already delivered `ax`).
+    pub fn publish_tail_state_with_ax(
+        &self,
+        meta: Option<&ObservationMeta>,
+        last: Option<Value>,
+        held: Option<&HeldInputs>,
+        include_tail_ax: bool,
+    ) {
         let Some(slot) = &self.vision_slot else {
             return;
         };
@@ -1447,10 +1694,30 @@ impl DesktopE1Runtime {
                     ]),
                 );
             }
-            // Visual observations already include explicitly requested AX in their
-            // tool result. Automatic readback must not republish unrelated fields.
-            if !self.is_vision_enabled() && let Some(ax) = &meta.accessibility {
-                map.insert("ax".into(), compact_ax_json(ax, meta.geometry.source_bounds));
+            // Non-vision mode publishes the full compact AX tree (with rect); vision mode
+            // publishes a lightweight bounded interactive control summary (omitting rect)
+            // when enabled and non-empty, both through the single `compact_ax_json` path.
+            if include_tail_ax
+                && let Some(ax) = &meta.accessibility
+            {
+                if !self.is_vision_enabled() {
+                    map.insert("ax".into(), compact_ax_json(ax, meta.geometry.source_bounds, true));
+                } else if let Some(budget) = self.vision_a11y.effective_budget()
+                    && ax.status == cua_contract::AxStatus::Ok
+                    && !ax.nodes.is_empty()
+                {
+                    // Re-project cached AX summaries through the active vision route's compact
+                    // budget (e.g. when falling back from a text-only primary to a visual route
+                    // without recapturing the screenshot).
+                    let mut bounded = ax.clone();
+                    bound_ax_summary_for_budget(&mut bounded, budget);
+                    if !bounded.nodes.is_empty() {
+                        map.insert(
+                            "ax".into(),
+                            compact_ax_json(&bounded, meta.geometry.source_bounds, false),
+                        );
+                    }
+                }
             }
         }
         if let Some(h) = held
@@ -1480,12 +1747,30 @@ impl DesktopE1Runtime {
         request.png_filter = Some(self.media.png_filter);
         request.jpeg_subsampling = Some(self.media.jpeg_subsampling);
         if request.include_accessibility {
-            request.max_accessibility_nodes = Some(self.a11y.max_nodes);
-            request.max_accessibility_depth = Some(self.a11y.max_depth);
-            request.accessibility_text_cap_chars = Some(self.a11y.text_cap_chars);
-            request.accessibility_timeout_ms = Some(self.a11y.timeout_ms);
+            let budget = if self.is_vision_enabled() {
+                self.vision_a11y.effective_budget().unwrap_or(self.a11y)
+            } else {
+                self.a11y
+            };
+            request.max_accessibility_nodes.get_or_insert(budget.max_nodes);
+            request.max_accessibility_depth.get_or_insert(budget.max_depth);
+            request
+                .accessibility_text_cap_chars
+                .get_or_insert(budget.text_cap_chars);
+            request
+                .accessibility_timeout_ms
+                .get_or_insert(budget.timeout_ms);
         }
         request
+    }
+
+    fn normalize_snapshot_accessibility(&self, snapshot: &mut DesktopSnapshot) {
+        if self.is_vision_enabled()
+            && let Some(budget) = self.vision_a11y.effective_budget()
+            && let Some(ax) = snapshot.meta.accessibility.as_mut()
+        {
+            bound_ax_summary_for_budget(ax, budget);
+        }
     }
 
     /// One full-resolution picture of a screen for a helper model. Leaves the observation
@@ -1509,6 +1794,15 @@ impl DesktopE1Runtime {
     }
 
     async fn capture_view(
+        &self,
+        request: ObserveViewRequest,
+    ) -> Result<DesktopSnapshot, E1ClientError> {
+        let mut snapshot = self.capture_view_unbounded_a11y(request).await?;
+        self.normalize_snapshot_accessibility(&mut snapshot);
+        Ok(snapshot)
+    }
+
+    async fn capture_view_unbounded_a11y(
         &self,
         request: ObserveViewRequest,
     ) -> Result<DesktopSnapshot, E1ClientError> {
@@ -1609,11 +1903,9 @@ impl DesktopE1Runtime {
                     .cursor_kind
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = cursor_kind;
-                let snap = self.publish_snapshot_with_context(
-                    DesktopSnapshot::from_raw(meta, image),
-                    source,
-                    tool_call_id,
-                );
+                let mut raw_snap = DesktopSnapshot::from_raw(meta, image);
+                self.normalize_snapshot_accessibility(&mut raw_snap);
+                let snap = self.publish_snapshot_with_context(raw_snap, source, tool_call_id);
                 Ok(Some(AdaptiveSettleSnapshot {
                     snapshot: snap,
                     settle,
@@ -3069,10 +3361,9 @@ fn compact_active_window_json(active: &WindowInfo, source_bounds: Rect) -> Value
 }
 
 /// Compact model-facing accessibility projection (63a §1.4/§2.3): converts physical
-/// bounds to full-source `0..1000` `[x, y]` centers AND compact `[x1, y1, x2, y2]`
-/// boundary rects so canvases, sliders, and controls remain directly readable.
-/// Never emits password values.
-fn compact_ax_json(ax: &AxSummary, source_bounds: Rect) -> Value {
+/// bounds to full-source `0..1000` `[x, y]` centers and optionally compact `[x1, y1, x2, y2]`
+/// boundary rects (omitted for lightweight vision-mode tail summaries). Never emits password values.
+fn compact_ax_json(ax: &AxSummary, source_bounds: Rect, include_rect: bool) -> Value {
     let nodes: Vec<Value> = ax
         .nodes
         .iter()
@@ -3095,7 +3386,9 @@ fn compact_ax_json(ax: &AxSummary, source_bounds: Rect) -> Value {
                 if let Some(center) = physical_rect_center_norm1000(bounds, source_bounds) {
                     obj.insert("center".into(), json!(center));
                 }
-                if let Some(rect) = codec::physical_rect_intersection_norm1000(bounds, source_bounds)
+                if include_rect
+                    && let Some(rect) =
+                        codec::physical_rect_intersection_norm1000(bounds, source_bounds)
                 {
                     obj.insert("rect".into(), json!(rect));
                 }
@@ -3116,6 +3409,185 @@ fn compact_ax_json(ax: &AxSummary, source_bounds: Rect) -> Value {
         out.insert("nodes".into(), Value::Array(nodes));
     }
     Value::Object(out)
+}
+
+fn truncate_chars_in_place(text: &mut String, max_chars: usize) {
+    if max_chars == 0 {
+        return;
+    }
+    if let Some((byte_idx, _)) = text.char_indices().nth(max_chars) {
+        text.truncate(byte_idx);
+    }
+}
+
+fn is_interactive_or_labeled_ax_node(node: &cua_contract::AxNodeSummary) -> bool {
+    let has_text = node
+        .label
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || node
+            .value
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    let interactive_role = matches!(
+        node.role.as_str(),
+        "Button"
+            | "Edit"
+            | "Text"
+            | "ComboBox"
+            | "CheckBox"
+            | "RadioButton"
+            | "MenuItem"
+            | "TabItem"
+            | "ListItem"
+            | "TreeItem"
+            | "Hyperlink"
+            | "Slider"
+            | "ScrollBar"
+            | "Link"
+            | "TextField"
+            | "ToggleButton"
+    );
+    let interactive_state = node
+        .states
+        .iter()
+        .any(|s| matches!(s.as_str(), "focused" | "editable" | "selected" | "checked"));
+    has_text || interactive_role || interactive_state
+}
+
+/// Enforce compact UIA node-count and per-field text budgets client-side as a
+/// bounded-token guardrail even when an upstream E1 provider returns more nodes.
+fn bound_ax_summary_for_budget(ax: &mut AxSummary, budget: EffectiveA11yConfig) {
+    let max_nodes = budget.max_nodes as usize;
+    if ax.nodes.len() > max_nodes {
+        let mut preferred = Vec::with_capacity(max_nodes);
+        let mut rest = Vec::new();
+        for (idx, node) in ax.nodes.iter().enumerate() {
+            if is_interactive_or_labeled_ax_node(node) {
+                if preferred.len() < max_nodes {
+                    preferred.push(idx);
+                }
+            } else {
+                rest.push(idx);
+            }
+        }
+        if preferred.len() < max_nodes {
+            let need = max_nodes - preferred.len();
+            preferred.extend(rest.into_iter().take(need));
+        }
+        preferred.sort_unstable();
+        let mut keep = preferred.into_iter().peekable();
+        let mut cur = 0usize;
+        ax.nodes.retain(|_| {
+            let retain = keep.peek().copied() == Some(cur);
+            if retain {
+                keep.next();
+            }
+            cur += 1;
+            retain
+        });
+    }
+    let cap = budget.text_cap_chars;
+    for node in &mut ax.nodes {
+        if let Some(label) = node.label.as_mut() {
+            truncate_chars_in_place(label, cap);
+        }
+        if let Some(value) = node.value.as_mut() {
+            truncate_chars_in_place(value, cap);
+        }
+    }
+}
+
+/// Strict single-source-of-truth gate for `desktop_act` `finish_on_success: true`.
+///
+/// Only emits [`EarlyFinishSignal`] when ALL hold simultaneously:
+/// 1. `finish_on_success` was explicitly requested (`true`);
+/// 2. Not in Operator mode (never bypasses Operator final independent evidence / `HostDelivery`);
+/// 3. No interruption, post-action observation succeeded, and `had_side_effect` is true;
+/// 4. Every step in `receipt.items` strictly has `StepOutcome::Executed` (never
+///    `AppliedUnverified`, `Failed`, `Interrupted`, `Skipped`, `Planned`, or `InFlightUnknown`);
+/// 5. Independent post-action observation confirmed real change (`!verified_effect_evidence.is_empty()`),
+///    not `suspected_noop`, and not `SettleOutcome::Animating`.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_early_finish_signal(
+    finish_on_success: bool,
+    is_operator_mode: bool,
+    had_side_effect: bool,
+    interruption_none: bool,
+    ok: bool,
+    expected_steps: usize,
+    receipt: &BatchReceipt,
+    effect_label: &str,
+    settle_outcome: Option<SettleOutcome>,
+    verified_effect_evidence: &[String],
+    after_observation_id: Option<u64>,
+    screen_change: &str,
+    tool_call_id: Option<&str>,
+) -> Option<EarlyFinishSignal> {
+    if !finish_on_success || is_operator_mode || !had_side_effect || !interruption_none || !ok {
+        return None;
+    }
+    if receipt.items.is_empty() || receipt.items.len() != expected_steps {
+        return None;
+    }
+    if !receipt
+        .items
+        .iter()
+        .all(|item| item.outcome == StepOutcome::Executed)
+    {
+        return None;
+    }
+    if effect_label == "suspected_noop"
+        || settle_outcome == Some(SettleOutcome::Animating)
+        || verified_effect_evidence.is_empty()
+    {
+        return None;
+    }
+    let observation_id = after_observation_id?;
+    Some(EarlyFinishSignal {
+        call_id: tool_call_id.map(str::to_owned),
+        observation_id,
+        executed_steps: receipt.items.len(),
+        screen_change: screen_change.to_owned(),
+        evidence: verified_effect_evidence.to_vec(),
+        summary: format!(
+            "已完成操作（{} 步已执行，独立后置观察已证实变化：{}）。",
+            receipt.items.len(),
+            screen_change
+        ),
+    })
+}
+
+/// Extract optional top-level `finish_on_success` / `finishOnSuccess` boolean from
+/// `desktop_act` arguments while returning a stripped copy for `codec::decode_native_desktop_act`.
+fn extract_finish_on_success(args: &Value) -> Result<(bool, Value), String> {
+    let Some(obj) = args.as_object() else {
+        return Ok((false, args.clone()));
+    };
+    let read_bool = |key: &str| -> Result<Option<bool>, String> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Bool(v)) => Ok(Some(*v)),
+            Some(_) => Err(format!("desktop_act 字段 '{key}' 必须是布尔值 (true/false)。")),
+        }
+    };
+    let snake = read_bool("finish_on_success")?;
+    let camel = read_bool("finishOnSuccess")?;
+    if let (Some(a), Some(b)) = (snake, camel)
+        && a != b
+    {
+        return Err(
+            "desktop_act 字段 'finish_on_success' 与 'finishOnSuccess' 冲突，请只保留一个。".into(),
+        );
+    }
+    let requested = snake.or(camel).unwrap_or(false);
+    if !obj.contains_key("finish_on_success") && !obj.contains_key("finishOnSuccess") {
+        return Ok((requested, args.clone()));
+    }
+    let mut stripped = obj.clone();
+    stripped.remove("finish_on_success");
+    stripped.remove("finishOnSuccess");
+    Ok((requested, Value::Object(stripped)))
 }
 
 enum TargetTextSnap {
@@ -3345,6 +3817,7 @@ fn compact_observe_model_text(
     snapshot: &DesktopSnapshot,
     zoom_rect: Option<Norm1000Rect>,
     captured: bool,
+    include_ax: bool,
 ) -> String {
     let meta = &snapshot.meta;
     let mut obj = serde_json::Map::new();
@@ -3415,8 +3888,10 @@ fn compact_observe_model_text(
         }
         obj.insert("active".into(), active_json);
     }
-    if let Some(ax) = &meta.accessibility {
-        obj.insert("ax".into(), compact_ax_json(ax, meta.geometry.source_bounds));
+    if include_ax
+        && let Some(ax) = &meta.accessibility
+    {
+        obj.insert("ax".into(), compact_ax_json(ax, meta.geometry.source_bounds, true));
     }
     Value::Object(obj).to_string()
 }
@@ -3568,7 +4043,7 @@ async fn invoke_desktop_observe_with_call(
         .map_err(|error| CatalogToolError::InvalidArguments(error.to_string()))?;
     let include_accessibility = parsed
         .include_accessibility
-        .unwrap_or_else(|| !runtime.is_vision_enabled());
+        .unwrap_or_else(|| runtime.default_include_accessibility());
     let requested = parsed.monitor_id.as_deref().map(parse_monitor_focus);
     let wants_zoom = parsed.zoom.is_some() || parsed.legacy_roi.is_some();
 
@@ -3692,7 +4167,16 @@ async fn invoke_desktop_observe_with_call(
         (zoom_snap, norm_zoom, did_capture)
     };
 
-    let model_text = compact_observe_model_text(&snapshot, zoom_rect, captured);
+    let explicit_ax_requested = parsed.include_accessibility == Some(true);
+    let model_text =
+        compact_observe_model_text(&snapshot, zoom_rect, captured, explicit_ax_requested);
+    // Avoid duplicating the exact same AX node list in both the `desktop_observe` tool
+    // receipt and the `<desktop_turn>` tail for the same observation.
+    if explicit_ax_requested {
+        if let Some(full) = runtime.latest_snapshot() {
+            runtime.publish_tail_state_with_ax(Some(&full.meta), None, None, false);
+        }
+    }
     let mut payload = json!({
         "observation_id": snapshot.meta.observation_id,
         "session_id": snapshot.meta.session_id,
@@ -3751,9 +4235,37 @@ async fn invoke_desktop_act_with_call(
                 })?
         }
     };
+    let (finish_on_success, codec_args) = match extract_finish_on_success(&args) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            let (held, cleanup) = runtime.release_held_in_place().await;
+            let mut err_json = json!({
+                "ok": false,
+                "route": "global_input",
+                "state": "invalid_arguments",
+                "executed": 0,
+                "effect": "refused",
+                "error_code": "invalid_field",
+                "error": message,
+                "early_finish": false,
+            });
+            if !held.keys.is_empty() || !held.buttons.is_empty() {
+                err_json["held"] = json!(&held);
+            }
+            if let Some(c) = &cleanup {
+                err_json["cleanup"] = json!(c);
+            }
+            let model_text = err_json.to_string();
+            runtime.publish_tail_state(Some(&before.meta), Some(err_json.clone()), Some(&held));
+            if let Some(obj) = err_json.as_object_mut() {
+                obj.insert("_model_text".into(), json!(model_text));
+            }
+            return Ok(err_json);
+        }
+    };
     let active_zoom = runtime.active_zoom_meta();
     let mut decoded_batch =
-        match codec::decode_native_desktop_act(&args, &before.meta, active_zoom.as_ref()) {
+        match codec::decode_native_desktop_act(&codec_args, &before.meta, active_zoom.as_ref()) {
             Ok(batch) => batch,
             Err(decode_err) => {
                 let (held, cleanup) = runtime.release_held_in_place().await;
@@ -3914,7 +4426,7 @@ async fn invoke_desktop_act_with_call(
             _ => {}
         }
     }
-    let include_ax = !runtime.is_vision_enabled() || read_edit || read_scroll;
+    let include_ax = runtime.default_include_accessibility() || read_edit || read_scroll;
     let adaptive_result = if await_paint {
         runtime
             .wait_settle_after_action(
@@ -3929,6 +4441,7 @@ async fn invoke_desktop_act_with_call(
         Ok(None)
     };
 
+    let mut adaptive_settled_change = false;
     match adaptive_result {
         Ok(Some(settled)) => {
             let AdaptiveSettleSnapshot {
@@ -3938,6 +4451,8 @@ async fn invoke_desktop_act_with_call(
                 roi_changed,
                 full_changed,
             } = settled;
+            adaptive_settled_change =
+                settle == SettleOutcome::Stable && (meaningful_change || roi_changed);
             settle_outcome = Some(settle);
             let final_snap = if runtime.current_monitor_focus() == MonitorFocus::Automatic
                 && snap.meta.monitors.len() > 1
@@ -4198,6 +4713,7 @@ async fn invoke_desktop_act_with_call(
         }
     }
 
+    let post_observe_wall_ms = crate::replay::wall_clock_ms();
     if after_result.is_err() {
         runtime.invalidate_actionable_observation();
     }
@@ -4311,10 +4827,21 @@ async fn invoke_desktop_act_with_call(
     let mut auto_zoom_rect: Option<Norm1000Rect> = None;
     let mut miss_hint: Option<String> = None;
     let mut scroll_readback = Vec::new();
+    let mut scroll_changed = false;
+    let mut focused_edit_changed = false;
     if had_side_effect
         && interruption.is_none()
         && let Ok(after_snap) = &after_result
     {
+        let before_edit = focused_edit(&before.meta);
+        let after_edit = focused_edit(&after_snap.meta);
+        focused_edit_changed = match (before_edit, after_edit) {
+            (Some(prev), Some(curr)) => {
+                prev.node_ref != curr.node_ref || prev.value != curr.value
+            }
+            (None, Some(_)) => true,
+            _ => false,
+        };
         let missed = effect_label == "suspected_noop"
             && before.meta.active_window == after_snap.meta.active_window;
         let window_id = after_snap
@@ -4364,7 +4891,6 @@ async fn invoke_desktop_act_with_call(
         }
         // Hover tooltips and moving pointers can change pixels without scrolling.
         // Only compare published values at the same physical position and window.
-        let mut scroll_changed = false;
         if read_scroll && window_id == controls.active_window.as_ref().map(|w| w.id.as_str()) {
             for (bounds, value) in scrollbars(&after_snap.meta) {
                 if let Some((_, prior)) = scrollbars(controls).find(|(rect, _)| *rect == bounds)
@@ -4526,7 +5052,81 @@ async fn invoke_desktop_act_with_call(
     } else {
         "not_executed"
     };
-    let model_text = compact_act_model_text(
+    let roi_explicitly_unchanged = change_regions.is_some_and(|r| r.roi == Some(false));
+    let window_changed =
+        change_regions.is_some_and(|r| r.window_switched || r.window_title_changed);
+    let only_unrelated_full_change =
+        roi_explicitly_unchanged && !window_changed && !focused_edit_changed && !scroll_changed;
+    let mut verified_effect_evidence: Vec<String> = Vec::new();
+    if had_side_effect
+        && interruption.is_none()
+        && !any_planned
+        && !any_unverified
+        && after_result.is_ok()
+        && effect_label != "suspected_noop"
+        && settle_outcome != Some(SettleOutcome::Animating)
+        && !verify_roi_unchanged_elsewhere
+        && !verify_roi_unchanged_full_unknown
+        && !only_unrelated_full_change
+    {
+        if adaptive_settled_change && (!roi_explicitly_unchanged || window_changed) {
+            verified_effect_evidence.push("adaptive_settle".to_owned());
+        }
+        if screen_change == "meaningful_change"
+            || change_regions.is_some_and(|r| {
+                r.roi == Some(true) || (r.roi.is_none() && r.full == Some(true))
+            })
+        {
+            verified_effect_evidence.push("screen_or_roi_change".to_owned());
+        }
+        if window_changed {
+            verified_effect_evidence.push("window_change".to_owned());
+        }
+        if focused_edit_changed {
+            verified_effect_evidence.push("focused_edit_change".to_owned());
+        }
+        if scroll_changed {
+            verified_effect_evidence.push("scroll_change".to_owned());
+        }
+    }
+
+    if !verified_effect_evidence.is_empty()
+        && receipt
+            .items
+            .iter()
+            .any(|item| item.outcome == StepOutcome::Executed)
+    {
+        runtime
+            .telemetry
+            .record_verified_effect(post_observe_wall_ms);
+    }
+
+    let early_finish_signal = if runtime.is_early_finish_call_eligible(tool_call_id) {
+        evaluate_early_finish_signal(
+            finish_on_success,
+            runtime.is_operator_mode(),
+            had_side_effect,
+            interruption.is_none(),
+            ok,
+            actions.len(),
+            &receipt,
+            effect_label,
+            settle_outcome,
+            &verified_effect_evidence,
+            after_result.as_ref().ok().map(|s| s.meta.observation_id),
+            &screen_change,
+            tool_call_id,
+        )
+    } else {
+        None
+    };
+    if let Some(ref sig) = early_finish_signal {
+        runtime.record_early_finish(sig.clone());
+    } else {
+        runtime.clear_early_finish();
+    }
+
+    let mut model_text = compact_act_model_text(
         ok,
         model_state,
         executed_count,
@@ -4543,11 +5143,19 @@ async fn invoke_desktop_act_with_call(
         post_observe_error.as_deref(),
         effective_hint,
     );
+    if finish_on_success
+        && let Ok(mut parsed_text) = serde_json::from_str::<Value>(&model_text)
+        && let Some(obj) = parsed_text.as_object_mut()
+    {
+        obj.insert("early_finish".into(), json!(early_finish_signal.is_some()));
+        model_text = parsed_text.to_string();
+    }
     let last_tail = json!({
         "tool": "desktop_act",
         "ok": ok,
         "effect": effect_label,
         "executed": executed_count,
+        "early_finish": early_finish_signal.is_some(),
     });
     runtime.publish_tail_state(
         after_result.as_ref().ok().map(|s| &s.meta),
@@ -4562,6 +5170,7 @@ async fn invoke_desktop_act_with_call(
         "screen_change": screen_change,
         "rechecked": rechecked,
         "goal_verified": false,
+        "early_finish": early_finish_signal.is_some(),
         "observation_id": before.meta.observation_id,
         "after_observation_id": after_observation_id,
         "monitor_id": after_result
@@ -4573,6 +5182,13 @@ async fn invoke_desktop_act_with_call(
         "verification": verification,
         "_model_text": model_text,
     });
+    if finish_on_success {
+        response["finish_on_success"] = json!(true);
+    }
+    if let Some(ref sig) = early_finish_signal {
+        response["early_finish_evidence"] = json!(&sig.evidence);
+        response["early_finish_summary"] = json!(&sig.summary);
+    }
     if let Some(intr) = &interruption {
         response["error_code"] = json!(&intr.code);
         response["error"] = json!(&intr.message);
@@ -4598,6 +5214,15 @@ async fn invoke_desktop_act_with_call(
     Ok(response)
 }
 
+fn direct_outcome_records_verified_effect(outcome: &DesktopDirectOutcome) -> bool {
+    outcome.ok
+        && outcome.executed > 0
+        && !matches!(
+            outcome.effect.as_str(),
+            "suspected_noop" | "refused" | "planned" | "unverifiable" | "unknown"
+        )
+}
+
 async fn invoke_desktop_direct_with_call(
     runtime: &DesktopE1Runtime,
     tool_name: &str,
@@ -4617,6 +5242,7 @@ async fn invoke_desktop_direct_with_call(
         }
     };
     let mutating = !matches!(direct_req, DesktopDirect::ListWindows { .. });
+    let dispatch_wall_ms = crate::replay::wall_clock_ms();
     let outcome = match runtime.execute_direct(mutating, direct_req).await {
         Ok(outcome) => outcome,
         Err(error) => {
@@ -4624,6 +5250,9 @@ async fn invoke_desktop_direct_with_call(
             return Err(CatalogToolError::Internal(format!("{tool_name}_failed: {why}")));
         }
     };
+    if mutating && outcome.executed > 0 {
+        runtime.telemetry.record_action(dispatch_wall_ms);
+    }
     let mut post_observe_error: Option<String> = None;
     let mut refresh_hint: Option<String> = None;
     if mutating {
@@ -4648,7 +5277,7 @@ async fn invoke_desktop_direct_with_call(
             )
             || (outcome.state == "interrupted" && outcome.effect != "refused");
         if may_have_mutated {
-            let include_a11y = !runtime.is_vision_enabled();
+            let include_a11y = runtime.default_include_accessibility();
             if let Err(err) = runtime
                 .observe_focused_with_context(include_a11y, tool_name, tool_call_id)
                 .await
@@ -4658,6 +5287,10 @@ async fn invoke_desktop_direct_with_call(
                 refresh_hint = Some(
                     "Post-action refresh failed after direct action; call desktop_observe({}) before acting on coordinates.".into(),
                 );
+            } else if direct_outcome_records_verified_effect(&outcome) {
+                runtime
+                    .telemetry
+                    .record_verified_effect(crate::replay::wall_clock_ms());
             }
         }
     }
@@ -4682,15 +5315,17 @@ async fn invoke_desktop_direct_with_call(
         }
     }
     let model_text = compact.to_string();
-    runtime.publish_tail_state(
-        latest.as_ref(),
-        Some(json!({
-            "tool": tool_name,
-            "ok": effective_outcome.ok,
-            "effect": effective_outcome.effect,
-        })),
-        effective_outcome.held.as_ref(),
-    );
+    if mutating || !runtime.defers_readonly_tail_publish() {
+        runtime.publish_tail_state(
+            latest.as_ref(),
+            Some(json!({
+                "tool": tool_name,
+                "ok": effective_outcome.ok,
+                "effect": effective_outcome.effect,
+            })),
+            effective_outcome.held.as_ref(),
+        );
+    }
     let mut full = serde_json::to_value(&effective_outcome).unwrap_or_else(|_| compact.clone());
     if let Some(obj) = full.as_object_mut() {
         if let Some(err) = &post_observe_error {
@@ -4810,7 +5445,7 @@ pub fn register_native_desktop_tools_with_direct(
     let declarations = codec::native_desktop_declarations(capabilities, direct_capabilities);
     let channels = BTreeSet::from([ToolChannel::Zenpi]);
     let mut entries = Vec::with_capacity(declarations.len());
-    for declaration in declarations {
+    for mut declaration in declarations {
         let name = declaration
             .get("name")
             .and_then(Value::as_str)
@@ -4820,16 +5455,31 @@ pub fn register_native_desktop_tools_with_direct(
             continue;
         }
         let entry = match name.as_str() {
-            "desktop_act" => ToolEntry {
-                tool: Arc::new(DesktopActTool {
-                    runtime: Arc::clone(&runtime),
-                    declaration,
-                }),
-                required_capabilities: BTreeSet::new(),
-                supported_channels: channels.clone(),
-                root_session_only: false,
-                concurrency: ToolConcurrency::Sequential,
-            },
+            "desktop_act" => {
+                if let Some(props) = declaration
+                    .get_mut("parameters")
+                    .and_then(|p| p.get_mut("properties"))
+                    .and_then(Value::as_object_mut)
+                {
+                    props.insert(
+                        "finish_on_success".into(),
+                        json!({
+                            "type": "boolean",
+                            "description": "可选，默认 false。仅当本批动作就是最终目标且无需继续观察时设为 true；只有全部步骤 Executed 且独立后置观察证实有效变化才提前收尾。"
+                        }),
+                    );
+                }
+                ToolEntry {
+                    tool: Arc::new(DesktopActTool {
+                        runtime: Arc::clone(&runtime),
+                        declaration,
+                    }),
+                    required_capabilities: BTreeSet::new(),
+                    supported_channels: channels.clone(),
+                    root_session_only: false,
+                    concurrency: ToolConcurrency::Sequential,
+                }
+            }
             "desktop_observe" => ToolEntry {
                 tool: Arc::new(DesktopObserveTool {
                     runtime: Arc::clone(&runtime),
@@ -5533,6 +6183,11 @@ pub struct MountedTargets {
     /// Healthy `kiki.cua.provider.v1` remote bus clients already discovered while
     /// mounting remote targets (reused by SkyDive Mosaic `remote:*` surfaces).
     pub remote_providers: Vec<Arc<cua_targets::UuRemoteBusClient>>,
+    /// True only when remote provider bus discovery actually ran during this mount pass.
+    /// Keeps "not probed (e.g. `MountTargetScope.allow_remote == false`)" distinct from
+    /// "probed and genuinely found zero healthy providers" so SkyDive Operator remote
+    /// surface tiles are never short-circuited with a fake `Some([])`.
+    pub remote_providers_discovered: bool,
 }
 
 impl std::fmt::Debug for MountedTargets {
@@ -6054,6 +6709,133 @@ impl OperatorActionDeliveryTracker {
             });
     }
 
+    #[must_use]
+    pub fn allocate_call_id(&self, tool_name: &str) -> String {
+        let call_seq = self.next_call_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        format!("{tool_name}#{call_seq}")
+    }
+
+    pub fn record_surface_input_result(
+        &self,
+        call_id: &str,
+        target: &str,
+        outcome: &Result<Value, (String, String)>,
+    ) {
+        use deskdive::daemon::{ActionDeliveryRecord, ActionDeliveryStatus, ActionRetrySafety};
+        let (delivery, retry, next, detail) = match outcome {
+            Ok(val) => {
+                let accepted = val
+                    .get("accepted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let detail = val
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                if !accepted {
+                    (
+                        ActionDeliveryStatus::NotDelivered,
+                        ActionRetrySafety::Safe,
+                        None,
+                        detail,
+                    )
+                } else {
+                    let verified = val
+                        .get("verified")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                        || val
+                            .get("effect")
+                            .and_then(Value::as_str)
+                            .is_some_and(|e| e.eq_ignore_ascii_case("verified"));
+                    (
+                        if verified {
+                            ActionDeliveryStatus::DeliveredVerified
+                        } else {
+                            ActionDeliveryStatus::DeliveredUnverified
+                        },
+                        ActionRetrySafety::Unsafe,
+                        (!verified).then(|| "read_only_verify".to_owned()),
+                        detail,
+                    )
+                }
+            }
+            Err((code, msg)) => {
+                let detail = if msg.trim().is_empty() {
+                    Some(code.clone())
+                } else {
+                    Some(format!("{code}: {msg}"))
+                };
+                match code.as_str() {
+                    "invalid_arguments"
+                    | "not_found"
+                    | "target_not_found"
+                    | "refresh_required"
+                    | "unsupported_operation"
+                    | "unsupported_action"
+                    | "outside_canvas"
+                    | "outside_tile_content"
+                    | "select_only_surface"
+                    | "proposal_only_surface"
+                    | "surface_starting"
+                    | "surface_stale"
+                    | "cross_tile_drag"
+                    | "occluded_drag"
+                    | "focus_required"
+                    | "stale_binding"
+                    | "unbound_surface"
+                    | "mcp_server_disabled"
+                    | "mcp_server_disconnected"
+                    | "mcp_tool_not_allowed"
+                    | "program_not_started"
+                    | "script_serialize_failed"
+                    | "script_spawn_failed" => (
+                        ActionDeliveryStatus::NotDelivered,
+                        ActionRetrySafety::Safe,
+                        None,
+                        detail,
+                    ),
+                    "observe_only"
+                    | "read_only_surface"
+                    | "target_view_only"
+                    | "view_only"
+                    | "human_takeover"
+                    | "human_takeover_active"
+                    | "surface_revoked"
+                    | "target_unauthorized"
+                    | "unauthorized"
+                    | "surface_offline"
+                    | "target_offline" => (
+                        ActionDeliveryStatus::NotDelivered,
+                        ActionRetrySafety::Unsafe,
+                        Some("stop_and_inspect".to_owned()),
+                        detail,
+                    ),
+                    "timeout"
+                    | "cancelled"
+                    | "protocol_error"
+                    | "transport_error"
+                    | "execution_failed"
+                    | _ => (
+                        ActionDeliveryStatus::DeliveryUncertain,
+                        ActionRetrySafety::Unsafe,
+                        Some("read_only_verify_before_retry".to_owned()),
+                        detail,
+                    ),
+                }
+            }
+        };
+        self.push_record(ActionDeliveryRecord {
+            call_id: call_id.to_owned(),
+            action_index: 0,
+            target: target.to_owned(),
+            delivery,
+            retry,
+            next,
+            detail,
+        });
+    }
+
     pub fn push_record(&self, record: deskdive::daemon::ActionDeliveryRecord) {
         self.records
             .lock()
@@ -6386,6 +7168,7 @@ pub async fn mount_configured_targets_scoped(
                 }
                 mounted.uu_remote_targets = ids;
                 mounted.remote_providers = providers;
+                mounted.remote_providers_discovered = true;
             }
             Err(error) => {
                 tracing::warn!(%error, "Skipping UU remote bus targets due to catalog registration error");
@@ -6729,7 +7512,7 @@ mod r2_turn_delivery_tests {
 #[cfg(test)]
 mod hot_path_tests {
     use super::*;
-    use cua_contract::{GrantOwner, StepReceipt};
+    use cua_contract::GrantOwner;
     use deskdive::config::AppConfig as DeskAppConfig;
     use deskdive::control::{ControlConfig, ControlHandle, ControlRuntime};
     use deskdive::daemon::{DaemonServer, spawn_ipc_server};
@@ -7084,6 +7867,7 @@ mod hot_path_tests {
         inner: FakeDesktop,
         observed_monitor_ids: Arc<Mutex<Vec<Option<String>>>>,
         a11y_calls: Arc<AtomicUsize>,
+        a11y_configs: Arc<Mutex<Vec<EffectiveA11yConfig>>>,
     }
 
     impl RecordingMultiMonitorDesktop {
@@ -7132,6 +7916,7 @@ mod hot_path_tests {
                 inner,
                 observed_monitor_ids: Arc::new(Mutex::new(Vec::new())),
                 a11y_calls: Arc::new(AtomicUsize::new(0)),
+                a11y_configs: Arc::new(Mutex::new(Vec::new())),
             })
         }
     }
@@ -7178,9 +7963,10 @@ mod hot_path_tests {
         fn accessibility_summary_with_config(
             &self,
             window_id: Option<&str>,
-            _config: EffectiveA11yConfig,
+            config: EffectiveA11yConfig,
         ) -> BoxFuture<'_, cua_contract::AxSummary> {
             self.a11y_calls.fetch_add(1, Ordering::SeqCst);
+            self.a11y_configs.lock().unwrap().push(config);
             let win_id = window_id.map(str::to_owned);
             Box::pin(async move {
                 cua_contract::AxSummary {
@@ -7280,7 +8066,7 @@ mod hot_path_tests {
 
         // 1. Default observe_initial with foreground window on display_right focuses display_right,
         // NEVER captures the 6400x3200 virtual desktop (monitor_id == None), lists all 3 monitors,
-        // downscales to max_edge 1600, and skips UIA on the visual hot path.
+        // downscales to max_edge 1280, and requests compact vision UIA (40 nodes / depth 4 / 180ms).
         let init_meta = runtime.observe_initial().await.expect("observe_initial");
         assert_eq!(init_meta.monitor_id.as_deref(), Some("display_right"));
         assert_eq!(runtime.focused_monitor_id().as_deref(), Some("display_right"));
@@ -7293,12 +8079,18 @@ mod hot_path_tests {
                 height: 3200
             }
         );
-        assert_eq!(init_meta.geometry.image_width, 640);
-        assert_eq!(init_meta.geometry.image_height, 1600);
+        assert_eq!(init_meta.geometry.image_width, 512);
+        assert_eq!(init_meta.geometry.image_height, 1280);
         let monitor_ids: Vec<&str> = init_meta.monitors.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(monitor_ids, vec!["display_primary", "display_left", "display_right"]);
-        assert!(init_meta.accessibility.is_none());
-        assert_eq!(recording.a11y_calls.load(Ordering::SeqCst), 0);
+        assert!(init_meta.accessibility.is_some());
+        assert!(recording.a11y_calls.load(Ordering::SeqCst) >= 1);
+        {
+            let last_a11y = recording.a11y_configs.lock().unwrap().last().copied().expect("a11y config");
+            assert_eq!(last_a11y.max_nodes, 40);
+            assert_eq!(last_a11y.max_depth, 4);
+            assert_eq!(last_a11y.timeout_ms, 180);
+        }
         assert!(
             recording
                 .observed_monitor_ids
@@ -7309,8 +8101,8 @@ mod hot_path_tests {
             "default observe_initial must NEVER request virtual desktop (monitor_id: None)"
         );
 
-        // 2. desktop_act post-action observe stays on focused monitor (display_right) and keeps
-        // include_accessibility == false (zero UIA calls).
+        // 2. desktop_act post-action observe stays on focused monitor (display_right) and uses
+        // compact vision UIA by default.
         let act_res = invoke_desktop_act(
             &runtime,
             json!({"steps": [{"op": "click", "target": {"x": 0.5, "y": 0.5}}]}),
@@ -7319,7 +8111,6 @@ mod hot_path_tests {
         .expect("desktop_act");
         assert_eq!(act_res["ok"], true);
         assert_eq!(act_res["monitor_id"], "display_right");
-        assert_eq!(recording.a11y_calls.load(Ordering::SeqCst), 0);
         assert_eq!(
             recording.observed_monitor_ids.lock().unwrap().last().cloned(),
             Some(Some("display_right".to_owned()))
@@ -7338,9 +8129,13 @@ mod hot_path_tests {
         assert_eq!(after_switch["monitor_id"], "display_primary");
         assert_eq!(runtime.latest_observation().unwrap().geometry.source_bounds.x, 0);
 
-        // 3. Explicit desktop_observe({ monitor_id: "display_left" }) switches & remembers active screen,
-        // still lists all 3 shared monitors, and subsequent desktop_observe({}) stays on display_left.
-        let left_obs = invoke_desktop_observe(&runtime, json!({"monitor_id": "display_left"}))
+        // 3. Explicit desktop_observe({ monitor_id: "display_left", include_accessibility: false })
+        // switches & remembers active screen and skips UIA when explicitly opted out.
+        let a11y_before_opt_out = recording.a11y_calls.load(Ordering::SeqCst);
+        let left_obs = invoke_desktop_observe(
+            &runtime,
+            json!({"monitor_id": "display_left", "include_accessibility": false}),
+        )
             .await
             .expect("switch to display_left");
         assert_eq!(left_obs["monitor_id"], "display_left");
@@ -7349,12 +8144,14 @@ mod hot_path_tests {
         assert_eq!(left_obs["geometry"]["source_bounds"]["x"], -1280);
         assert_eq!(left_obs["geometry"]["source_bounds"]["y"], -709);
         assert!(left_obs.get("accessibility").is_none());
+        assert_eq!(recording.a11y_calls.load(Ordering::SeqCst), a11y_before_opt_out);
 
         let follow_obs = invoke_desktop_observe(&runtime, json!({}))
             .await
             .expect("follow-up observe stays on remembered monitor");
         assert_eq!(follow_obs["monitor_id"], "display_left");
-        assert_eq!(recording.a11y_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(follow_obs["accessibility"]["status"], "ok");
+        assert_eq!(recording.a11y_calls.load(Ordering::SeqCst), a11y_before_opt_out + 1);
 
         runtime.invalidate_actionable_observation();
         let count = recording.observed_monitor_ids.lock().unwrap().len();
@@ -7376,25 +8173,26 @@ mod hot_path_tests {
         assert_eq!(runtime.focused_monitor_id().as_deref(), Some("display_left"));
 
         // 4. Explicit include_accessibility: true returns the UIA tree.
+        let a11y_before_explicit = recording.a11y_calls.load(Ordering::SeqCst);
         let a11y_obs = invoke_desktop_observe(&runtime, json!({"include_accessibility": true}))
             .await
             .expect("explicit a11y observe");
         assert_eq!(a11y_obs["monitor_id"], "display_left");
         assert_eq!(a11y_obs["accessibility"]["status"], "ok");
         assert_eq!(a11y_obs["accessibility"]["nodes"][0]["label"], "Extra Cheese");
-        assert_eq!(recording.a11y_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(recording.a11y_calls.load(Ordering::SeqCst), a11y_before_explicit + 1);
 
-        // 5. Explicit monitor_id: "all" switches to virtual desktop (6400x3200 -> 1600x800).
+        // 5. Explicit monitor_id: "all" switches to virtual desktop (6400x3200 -> 1280x640).
         let all_obs = invoke_desktop_observe(&runtime, json!({"monitor_id": "all"}))
             .await
             .expect("explicit virtual desktop observe");
         assert!(all_obs["monitor_id"].is_null());
         assert_eq!(all_obs["geometry"]["source_bounds"]["width"], 6400);
         assert_eq!(all_obs["geometry"]["source_bounds"]["height"], 3200);
-        assert_eq!(all_obs["geometry"]["image_width"], 1600);
-        assert_eq!(all_obs["geometry"]["image_height"], 800);
+        assert_eq!(all_obs["geometry"]["image_width"], 1280);
+        assert_eq!(all_obs["geometry"]["image_height"], 640);
 
-        // 6. No active window -> default observe_initial falls back to display_primary (3840x2160 -> 1600x900).
+        // 6. No active window -> default observe_initial falls back to display_primary (3840x2160 -> 1280x720).
         recording.inner.set_active_window(None);
         recording.observed_monitor_ids.lock().unwrap().clear();
         let primary_runtime = DesktopE1Runtime::new(
@@ -7410,8 +8208,8 @@ mod hot_path_tests {
             .await
             .expect("primary fallback observe");
         assert_eq!(primary_meta.monitor_id.as_deref(), Some("display_primary"));
-        assert_eq!(primary_meta.geometry.image_width, 1600);
-        assert_eq!(primary_meta.geometry.image_height, 900);
+        assert_eq!(primary_meta.geometry.image_width, 1280);
+        assert_eq!(primary_meta.geometry.image_height, 720);
         assert_eq!(
             recording.observed_monitor_ids.lock().unwrap().as_slice(),
             &[Some("display_primary".to_owned())]
@@ -8134,5 +8932,857 @@ mod r2_verdict_and_chunk_tests {
             vec![(0, 2), (2, 5)],
             "visible card splits at WaitMs -> MouseDown so external mid-batch growth is re-checked"
         );
+    }
+}
+
+#[cfg(test)]
+mod byok_harness_policy_tests {
+    use super::*;
+    use cua_brain::tool_catalog::ViewFilter;
+    use cua_contract::{AxNodeSummary, AxStatus, GrantOwner};
+    use deskdive::config::AppConfig as DeskAppConfig;
+    use deskdive::control::{ControlConfig, ControlHandle, ControlRuntime};
+    use deskdive::daemon::{DaemonServer, spawn_ipc_server};
+    use deskdive::desktop::{
+        Capabilities, DesktopBackend, DesktopError, FakeDesktop, InputEvent, Primitive, Receipt,
+    };
+    use deskdive::overlay::NoopOverlay;
+    use deskdive::telemetry::JsonlLedger;
+    use futures::stream::BoxStream;
+
+    struct HarnessPolicyMockDesktop {
+        inner: FakeDesktop,
+        a11y_calls: Arc<AtomicUsize>,
+        a11y_configs: Arc<Mutex<Vec<EffectiveA11yConfig>>>,
+        a11y_response: Arc<Mutex<AxSummary>>,
+        mutate_frame_on_apply: Arc<AtomicBool>,
+        apply_counter: Arc<AtomicUsize>,
+    }
+
+    impl HarnessPolicyMockDesktop {
+        fn new(initial_ax: AxSummary) -> Arc<Self> {
+            let inner = FakeDesktop::new();
+            let base = image::RgbaImage::from_fn(1280, 720, |x, y| {
+                image::Rgba([(x % 256) as u8, (y % 256) as u8, 96, 255])
+            });
+            inner.set_frame(base).expect("set base frame");
+            inner.set_active_window(Some(WindowInfo {
+                id: "0x5555".into(),
+                title: "Harness Policy App".into(),
+                app: Some("policy.exe".into()),
+                editable: Some(true),
+                bounds: Some(Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1280,
+                    height: 720,
+                }),
+            }));
+            Arc::new(Self {
+                inner,
+                a11y_calls: Arc::new(AtomicUsize::new(0)),
+                a11y_configs: Arc::new(Mutex::new(Vec::new())),
+                a11y_response: Arc::new(Mutex::new(initial_ax)),
+                mutate_frame_on_apply: Arc::new(AtomicBool::new(false)),
+                apply_counter: Arc::new(AtomicUsize::new(0)),
+            })
+        }
+    }
+
+    impl DesktopBackend for HarnessPolicyMockDesktop {
+        fn observe(
+            &self,
+            request: CaptureRequest,
+        ) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+            self.inner.observe(request)
+        }
+
+        fn apply(
+            &self,
+            id: u64,
+            primitive: Primitive,
+            token: CancellationToken,
+        ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+            let n = self.apply_counter.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.mutate_frame_on_apply.load(Ordering::SeqCst) {
+                let shade = ((n * 60) % 200 + 40) as u8;
+                let next = image::RgbaImage::from_fn(1280, 720, |x, y| {
+                    image::Rgba([
+                        shade.wrapping_add((x % 64) as u8),
+                        220u8.saturating_sub(shade).wrapping_add((y % 32) as u8),
+                        210,
+                        255,
+                    ])
+                });
+                let _ = self.inner.set_frame(next);
+            }
+            self.inner.apply(id, primitive, token)
+        }
+
+        fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+            self.inner.events()
+        }
+
+        fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
+            self.inner.release_all_inputs()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            self.inner.capabilities()
+        }
+
+        fn display_topology(
+            &self,
+        ) -> BoxFuture<'_, Result<cua_contract::DisplayTopology, DesktopError>> {
+            self.inner.display_topology()
+        }
+
+        fn list_windows(
+            &self,
+        ) -> BoxFuture<'_, Result<Option<Vec<deskdive::desktop::FocusCandidate>>, DesktopError>> {
+            Box::pin(async {
+                Ok(Some(vec![
+                    deskdive::desktop::FocusCandidate {
+                        id: "0x5555".into(),
+                        title: "Harness Policy App".into(),
+                        app: Some("policy.exe".into()),
+                        class: None,
+                    },
+                    deskdive::desktop::FocusCandidate {
+                        id: "0x6666".into(),
+                        title: "Unconfirmed Target App".into(),
+                        app: Some("target.exe".into()),
+                        class: None,
+                    },
+                    deskdive::desktop::FocusCandidate {
+                        id: "0x7777".into(),
+                        title: "Confirmed Target App".into(),
+                        app: Some("confirmed.exe".into()),
+                        class: None,
+                    },
+                ]))
+            })
+        }
+
+        fn focus_window_by_id(&self, id: &str) -> BoxFuture<'_, Result<bool, DesktopError>> {
+            if id == "0x7777" {
+                self.inner.set_active_window(Some(WindowInfo {
+                    id: "0x7777".into(),
+                    title: "Confirmed Target App".into(),
+                    app: Some("confirmed.exe".into()),
+                    editable: Some(true),
+                    bounds: Some(Rect {
+                        x: 0,
+                        y: 0,
+                        width: 1280,
+                        height: 720,
+                    }),
+                }));
+            }
+            let ok = matches!(id, "0x5555" | "0x6666" | "0x7777");
+            Box::pin(async move { Ok(ok) })
+        }
+
+        fn accessibility_summary_with_config(
+            &self,
+            _window_id: Option<&str>,
+            config: EffectiveA11yConfig,
+        ) -> BoxFuture<'_, AxSummary> {
+            self.a11y_calls.fetch_add(1, Ordering::SeqCst);
+            self.a11y_configs.lock().unwrap().push(config);
+            let ax = self.a11y_response.lock().unwrap().clone();
+            Box::pin(async move { ax })
+        }
+    }
+
+    fn oversized_ax_summary(node_count: usize) -> AxSummary {
+        let long_label = "L".repeat(200);
+        let nodes = (0..node_count)
+            .map(|i| AxNodeSummary {
+                node_ref: format!("n{i}"),
+                role: if i % 2 == 0 { "Button" } else { "Pane" }.into(),
+                label: Some(format!("Control-{i}-{long_label}")),
+                value: None,
+                states: vec!["enabled".into()],
+                bounds: Some(Rect {
+                    x: (i as i32 * 4) % 300,
+                    y: 20,
+                    width: 24,
+                    height: 20,
+                }),
+                is_password: false,
+            })
+            .collect();
+        AxSummary {
+            status: AxStatus::Ok,
+            window_id: Some("0x5555".into()),
+            window_title: Some("Harness Policy App".into()),
+            sampled_at_ms: 1,
+            detail: None,
+            nodes,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn vision_mode_compact_uia_budget_truncation_disable_and_timeout_fallback() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pipe = if cfg!(windows) {
+            PathBuf::from(format!(
+                r"\\.\pipe\deskdive-vision-a11y-{}",
+                Uuid::new_v4().simple()
+            ))
+        } else {
+            tmp.path().join("daemon-vision-a11y.sock")
+        };
+
+        let app = DeskAppConfig::default();
+        let env_store = deskdive::config::EnvFileStore::new(tmp.path());
+        let models = deskdive::models::routing::build_models_for_app(&app, &env_store).unwrap();
+        let mock = HarnessPolicyMockDesktop::new(oversized_ax_summary(85));
+        let desktop: Arc<dyn DesktopBackend> = Arc::clone(&mock) as Arc<dyn DesktopBackend>;
+        let overlay: Arc<dyn deskdive::overlay::Overlay> = Arc::new(NoopOverlay::new());
+        let control = ControlHandle::start_with_runtime(
+            ControlConfig::from(&app),
+            Arc::clone(&desktop),
+            Arc::clone(&overlay),
+            None,
+            models,
+            ControlRuntime::default(),
+        )
+        .await
+        .expect("control");
+        let config_path = tmp.path().join("deskdive.toml");
+        std::fs::write(&config_path, "").unwrap();
+        let ledger = Arc::new(JsonlLedger::new(tmp.path().join("ledger")).unwrap());
+        let server = DaemonServer::new_with_options(
+            control,
+            overlay,
+            config_path,
+            &app,
+            ledger,
+            None,
+            None,
+            None,
+            Some(desktop),
+        )
+        .expect("daemon server");
+        let ipc_handle = spawn_ipc_server(pipe.clone(), server).expect("spawn ipc");
+
+        let client = E1Client::new(pipe);
+        let holder = ClientIdentity::new("test-vision-a11y", GrantOwner::Cli, None);
+        let snap = client.status_full().await.expect("status");
+        let lease = client
+            .acquire_lease(holder.clone(), InputDomain::local_desktop(), None)
+            .await
+            .expect("lease");
+        let vision_slot = VisionFrameSlot::new();
+        let runtime = DesktopE1Runtime::new(
+            client.clone(),
+            holder.clone(),
+            Uuid::new_v4(),
+            snap.capabilities,
+            true,
+            Some(lease.clone()),
+        )
+        .with_vision_slot(vision_slot.clone());
+
+        // 1. Vision observe_initial requests compact UIA (40/4/80/180) and truncates 85 nodes -> 40.
+        let init_meta = runtime.observe_initial().await.expect("observe_initial");
+        let init_ax = init_meta.accessibility.as_ref().expect("compact vision ax");
+        assert_eq!(init_ax.nodes.len(), 40);
+        assert!(init_ax.nodes.iter().all(|n| {
+            n.label
+                .as_deref()
+                .is_none_or(|label| label.chars().count() <= 80)
+        }));
+        {
+            let recorded = mock.a11y_configs.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].max_nodes, 40);
+            assert_eq!(recorded[0].max_depth, 4);
+            assert_eq!(recorded[0].text_cap_chars, 80);
+            assert_eq!(recorded[0].timeout_ms, 180);
+        }
+        runtime.publish_tail_state(Some(&init_meta), None, None);
+        let tail = vision_slot.tail_state().expect("tail state");
+        let tail_ax_nodes = tail["ax"]["nodes"].as_array().expect("tail ax nodes");
+        assert_eq!(tail_ax_nodes.len(), 40);
+        assert!(tail_ax_nodes[0].get("center").is_some());
+        assert!(tail_ax_nodes[0].get("rect").is_none(), "vision tail omits verbose rect");
+
+        // 2. Default desktop_observe({}) sends include_accessibility == true with compact budget.
+        let default_obs = invoke_desktop_observe(&runtime, json!({}))
+            .await
+            .expect("default desktop_observe");
+        assert_eq!(default_obs["accessibility"]["nodes"].as_array().map(Vec::len), Some(40));
+        assert_eq!(mock.a11y_calls.load(Ordering::SeqCst), 2);
+
+        // 3. Explicit include_accessibility: false skips UIA completely.
+        let opt_out = invoke_desktop_observe(&runtime, json!({"include_accessibility": false}))
+            .await
+            .expect("opt-out observe");
+        assert!(opt_out.get("accessibility").is_none());
+        assert_eq!(mock.a11y_calls.load(Ordering::SeqCst), 2);
+
+        // 4. Config-disabled vision_a11y (enabled=false or max_nodes=0) skips UIA on observe_initial & default observe.
+        let disabled_runtime = DesktopE1Runtime::new(
+            client.clone(),
+            holder.clone(),
+            Uuid::new_v4(),
+            snap.capabilities,
+            true,
+            Some(lease.clone()),
+        )
+        .with_vision_a11y(VisionA11ySettings {
+            max_nodes: 0,
+            ..VisionA11ySettings::default()
+        });
+        let disabled_meta = disabled_runtime
+            .observe_initial()
+            .await
+            .expect("disabled vision a11y observe_initial");
+        assert!(disabled_meta.accessibility.is_none());
+        let disabled_obs = invoke_desktop_observe(&disabled_runtime, json!({}))
+            .await
+            .expect("disabled default observe");
+        assert!(disabled_obs.get("accessibility").is_none());
+        assert_eq!(mock.a11y_calls.load(Ordering::SeqCst), 2);
+
+        // 5. Timeout / empty UIA tree degrades smoothly to pure vision (no error, no empty tail noise).
+        *mock.a11y_response.lock().unwrap() = AxSummary {
+            status: AxStatus::TimedOut,
+            window_id: Some("0x5555".into()),
+            window_title: Some("Harness Policy App".into()),
+            sampled_at_ms: 2,
+            detail: Some("timed out".into()),
+            nodes: Vec::new(),
+        };
+        let timeout_meta = runtime
+            .observe_initial()
+            .await
+            .expect("timeout must gracefully fall back to pure vision");
+        runtime.publish_tail_state(Some(&timeout_meta), None, None);
+        let timeout_tail = vision_slot.tail_state().expect("timeout tail");
+        assert!(
+            timeout_tail.get("ax").is_none(),
+            "timeout UIA must be omitted from vision tail: {timeout_tail:?}"
+        );
+
+        // 6. Non-vision mode keeps full EffectiveA11yConfig (64 / 5 / 160 / 1500).
+        let text_runtime = DesktopE1Runtime::new(
+            client,
+            holder,
+            Uuid::new_v4(),
+            snap.capabilities,
+            false,
+            Some(lease),
+        );
+        let _ = text_runtime
+            .observe_initial()
+            .await
+            .expect("non-vision observe_initial");
+        let text_cfg = mock.a11y_configs.lock().unwrap().last().copied().expect("text cfg");
+        assert_eq!(text_cfg.max_nodes, 64);
+        assert_eq!(text_cfg.max_depth, 5);
+        assert_eq!(text_cfg.text_cap_chars, 160);
+        assert_eq!(text_cfg.timeout_ms, 1500);
+
+        ipc_handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn finish_on_success_early_finish_positive_and_negative_gates() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pipe = if cfg!(windows) {
+            PathBuf::from(format!(
+                r"\\.\pipe\deskdive-early-finish-{}",
+                Uuid::new_v4().simple()
+            ))
+        } else {
+            tmp.path().join("daemon-early-finish.sock")
+        };
+
+        let app = DeskAppConfig::default();
+        let env_store = deskdive::config::EnvFileStore::new(tmp.path());
+        let models = deskdive::models::routing::build_models_for_app(&app, &env_store).unwrap();
+        let mock = HarnessPolicyMockDesktop::new(oversized_ax_summary(4));
+        let desktop: Arc<dyn DesktopBackend> = Arc::clone(&mock) as Arc<dyn DesktopBackend>;
+        let overlay: Arc<dyn deskdive::overlay::Overlay> = Arc::new(NoopOverlay::new());
+        let control = ControlHandle::start_with_runtime(
+            ControlConfig::from(&app),
+            Arc::clone(&desktop),
+            Arc::clone(&overlay),
+            None,
+            models,
+            ControlRuntime::default(),
+        )
+        .await
+        .expect("control");
+        let config_path = tmp.path().join("deskdive.toml");
+        std::fs::write(&config_path, "").unwrap();
+        let ledger = Arc::new(JsonlLedger::new(tmp.path().join("ledger")).unwrap());
+        let server = DaemonServer::new_with_options(
+            control,
+            overlay,
+            config_path,
+            &app,
+            ledger,
+            None,
+            None,
+            None,
+            Some(desktop),
+        )
+        .expect("daemon server");
+        let ipc_handle = spawn_ipc_server(pipe.clone(), server).expect("spawn ipc");
+
+        let client = E1Client::new(pipe);
+        let holder = ClientIdentity::new("test-early-finish", GrantOwner::Cli, None);
+        let snap = client.status_full().await.expect("status");
+        let lease = client
+            .acquire_lease(holder.clone(), InputDomain::local_desktop(), None)
+            .await
+            .expect("lease");
+        let started_ms = crate::replay::wall_clock_ms();
+        let runtime = Arc::new(
+            DesktopE1Runtime::new(
+                client.clone(),
+                holder.clone(),
+                Uuid::new_v4(),
+                snap.capabilities,
+                true,
+                Some(lease.clone()),
+            )
+            .with_post_action_policy(deskdive::config::PostActionSettings {
+                mode: deskdive::config::PostActionMode::Fixed,
+                settle_ms: 0,
+                recheck_unchanged_ms: 0,
+                ..Default::default()
+            }),
+        );
+
+        // Schema check: `desktop_act` declares optional boolean `finish_on_success`.
+        let mut catalog = DiveToolCatalog::new();
+        register_native_desktop_tools_with_direct(
+            &mut catalog,
+            Arc::clone(&runtime),
+            snap.capabilities,
+            DesktopDirectCapabilities::default(),
+        )
+        .expect("register desktop tools");
+        let view = catalog.freeze_view(&ViewFilter {
+            channel: ToolChannel::Zenpi,
+            device_capabilities: all_tool_capabilities(),
+            user_grants: all_tool_capabilities(),
+            is_root_session: true,
+        });
+        let act_decl = view
+            .declarations()
+            .into_iter()
+            .find(|decl| decl["name"] == "desktop_act")
+            .expect("desktop_act decl");
+        assert_eq!(
+            act_decl["parameters"]["properties"]["finish_on_success"]["type"],
+            "boolean"
+        );
+
+        runtime.observe_initial().await.expect("initial observe");
+
+        // 0. Non-boolean `finish_on_success` is rejected cleanly with 0 executed steps.
+        let bad_type = invoke_desktop_act(
+            &runtime,
+            json!({
+                "finish_on_success": "yes",
+                "steps": [{"op": "click", "target": {"x": 0.5, "y": 0.5}}]
+            }),
+        )
+        .await
+        .expect("structured invalid_field");
+        assert_eq!(bad_type["ok"], false);
+        assert_eq!(bad_type["error_code"], "invalid_field");
+        assert_eq!(bad_type["executed"], 0);
+        assert_eq!(bad_type["early_finish"], false);
+
+        // 1. Negative (`suspected_noop`): frame unchanged -> MUST NOT trigger early finish.
+        mock.mutate_frame_on_apply.store(false, Ordering::SeqCst);
+        let noop_res = invoke_desktop_act_with_call(
+            &runtime,
+            json!({
+                "finish_on_success": true,
+                "steps": [{"op": "click", "target": {"x": 0.5, "y": 0.5}}]
+            }),
+            Some("call-noop"),
+            None,
+        )
+        .await
+        .expect("noop act");
+        assert_eq!(noop_res["ok"], true);
+        assert_eq!(noop_res["early_finish"], false);
+        assert!(runtime.peek_early_finish().is_none());
+        assert!(
+            runtime
+                .telemetry()
+                .first_verified_effect_ms_since(started_ms)
+                .is_none(),
+            "unchanged suspected_noop must not anchor first_verified_effect_ms"
+        );
+
+        // 2. Positive: `finish_on_success: true` + `StepOutcome::Executed` + real screen change
+        // -> triggers early finish AND anchors `first_verified_effect_ms`.
+        mock.mutate_frame_on_apply.store(true, Ordering::SeqCst);
+        let ok_res = invoke_desktop_act_with_call(
+            &runtime,
+            json!({
+                "finish_on_success": true,
+                "steps": [{"op": "click", "target": {"x": 0.5, "y": 0.5}}]
+            }),
+            Some("call-ok"),
+            None,
+        )
+        .await
+        .expect("verified act");
+        assert_eq!(ok_res["ok"], true);
+        assert_eq!(ok_res["early_finish"], true);
+        let sig = runtime.take_early_finish().expect("early finish signal");
+        assert_eq!(sig.call_id.as_deref(), Some("call-ok"));
+        assert_eq!(sig.executed_steps, 1);
+        assert!(!sig.evidence.is_empty());
+        assert!(
+            runtime
+                .telemetry()
+                .first_verified_effect_ms_since(started_ms)
+                .is_some(),
+            "verified screen change must anchor first_verified_effect_ms"
+        );
+
+        // 3. Negative: Operator mode MUST NEVER trigger early finish even on Executed + screen change.
+        let op_runtime = DesktopE1Runtime::new(
+            client,
+            holder,
+            Uuid::new_v4(),
+            snap.capabilities,
+            true,
+            Some(lease),
+        )
+        .with_operator_mode(true)
+        .with_post_action_policy(deskdive::config::PostActionSettings {
+            mode: deskdive::config::PostActionMode::Fixed,
+            settle_ms: 0,
+            recheck_unchanged_ms: 0,
+            ..Default::default()
+        });
+        op_runtime.observe_initial().await.expect("op observe");
+        let op_res = invoke_desktop_act_with_call(
+            &op_runtime,
+            json!({
+                "finish_on_success": true,
+                "steps": [{"op": "click", "target": {"x": 0.5, "y": 0.5}}]
+            }),
+            Some("call-op"),
+            None,
+        )
+        .await
+        .expect("op act");
+        assert_eq!(op_res["ok"], true);
+        assert_eq!(op_res["early_finish"], false);
+        assert!(op_runtime.peek_early_finish().is_none());
+
+        // 4. Exhaustive negative gate checks on `StepOutcome::{AppliedUnverified, Failed, Interrupted, Planned}`
+        // and `SettleOutcome::Animating` and `suspected_noop`.
+        let evidence = vec!["screen_or_roi_change".to_owned()];
+        let make_receipt = |outcomes: &[StepOutcome]| BatchReceipt {
+            source_observation_id: 1,
+            items: outcomes
+                .iter()
+                .enumerate()
+                .map(|(index, &outcome)| StepReceipt {
+                    index,
+                    outcome,
+                    receipt: None,
+                    code: None,
+                    detail: None,
+                })
+                .collect(),
+            held: HeldInputs::default(),
+            cleanup: BatchCleanup::default(),
+        };
+        for forbidden in [
+            StepOutcome::AppliedUnverified,
+            StepOutcome::Failed,
+            StepOutcome::Interrupted,
+            StepOutcome::Skipped,
+            StepOutcome::Planned,
+            StepOutcome::InFlightUnknown,
+        ] {
+            assert!(
+                evaluate_early_finish_signal(
+                    true,
+                    false,
+                    true,
+                    true,
+                    true,
+                    1,
+                    &make_receipt(&[forbidden]),
+                    "unverifiable",
+                    Some(SettleOutcome::Stable),
+                    &evidence,
+                    Some(9),
+                    "meaningful_change",
+                    Some("c1"),
+                )
+                .is_none(),
+                "must reject non-Executed outcome {forbidden:?}"
+            );
+        }
+        // Partial batch (1 Executed + 1 AppliedUnverified) must be rejected.
+        assert!(
+            evaluate_early_finish_signal(
+                true,
+                false,
+                true,
+                true,
+                true,
+                2,
+                &make_receipt(&[StepOutcome::Executed, StepOutcome::AppliedUnverified]),
+                "unverifiable",
+                Some(SettleOutcome::Stable),
+                &evidence,
+                Some(9),
+                "meaningful_change",
+                Some("c2"),
+            )
+            .is_none()
+        );
+        // Animating settle or suspected_noop must be rejected.
+        assert!(
+            evaluate_early_finish_signal(
+                true,
+                false,
+                true,
+                true,
+                true,
+                1,
+                &make_receipt(&[StepOutcome::Executed]),
+                "unverifiable",
+                Some(SettleOutcome::Animating),
+                &evidence,
+                Some(9),
+                "meaningful_change",
+                Some("c3"),
+            )
+            .is_none()
+        );
+        assert!(
+            evaluate_early_finish_signal(
+                true,
+                false,
+                true,
+                true,
+                true,
+                1,
+                &make_receipt(&[StepOutcome::Executed]),
+                "suspected_noop",
+                Some(SettleOutcome::NoChange),
+                &evidence,
+                Some(9),
+                "unchanged",
+                Some("c4"),
+            )
+            .is_none()
+        );
+        // All-Executed + Stable + evidence -> accepted.
+        let accepted = evaluate_early_finish_signal(
+            true,
+            false,
+            true,
+            true,
+            true,
+            2,
+            &make_receipt(&[StepOutcome::Executed, StepOutcome::Executed]),
+            "unverifiable",
+            Some(SettleOutcome::Stable),
+            &evidence,
+            Some(9),
+            "meaningful_change",
+            Some("c5"),
+        )
+        .expect("strict all-Executed + verified change must trigger early finish");
+        assert_eq!(accepted.executed_steps, 2);
+        assert_eq!(accepted.observation_id, 9);
+
+        ipc_handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r2_f6_direct_action_telemetry_records_first_action_and_rejects_unverifiable_effect() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pipe = if cfg!(windows) {
+            PathBuf::from(format!(
+                r"\\.\pipe\deskdive-direct-tel-{}",
+                Uuid::new_v4().simple()
+            ))
+        } else {
+            tmp.path().join("daemon-direct-tel.sock")
+        };
+
+        let app = DeskAppConfig::default();
+        let env_store = deskdive::config::EnvFileStore::new(tmp.path());
+        let models = deskdive::models::routing::build_models_for_app(&app, &env_store).unwrap();
+        let mock = HarnessPolicyMockDesktop::new(oversized_ax_summary(4));
+        let desktop: Arc<dyn DesktopBackend> = Arc::clone(&mock) as Arc<dyn DesktopBackend>;
+        let overlay: Arc<dyn deskdive::overlay::Overlay> = Arc::new(NoopOverlay::new());
+        let default_exec_mode = ControlConfig::from(&app).execution_mode;
+        let control = ControlHandle::start_with_runtime(
+            ControlConfig::from(&app),
+            Arc::clone(&desktop),
+            Arc::clone(&overlay),
+            None,
+            models,
+            ControlRuntime::default(),
+        )
+        .await
+        .expect("control");
+        let control_for_mode = control.clone();
+        let config_path = tmp.path().join("deskdive.toml");
+        std::fs::write(&config_path, "").unwrap();
+        let ledger = Arc::new(JsonlLedger::new(tmp.path().join("ledger")).unwrap());
+        let server = DaemonServer::new_with_options(
+            control,
+            overlay,
+            config_path,
+            &app,
+            ledger,
+            None,
+            None,
+            None,
+            Some(desktop),
+        )
+        .expect("daemon server");
+        let ipc_handle = spawn_ipc_server(pipe.clone(), server).expect("spawn ipc");
+
+        let client = E1Client::new(pipe);
+        let holder = ClientIdentity::new("test-direct-tel", GrantOwner::Cli, None);
+        let snap = client.status_full().await.expect("status");
+        let lease = client
+            .acquire_lease(holder.clone(), InputDomain::local_desktop(), None)
+            .await
+            .expect("lease");
+        let started_ms = crate::replay::wall_clock_ms();
+        let runtime = DesktopE1Runtime::new(
+            client,
+            holder,
+            Uuid::new_v4(),
+            snap.capabilities,
+            true,
+            Some(lease),
+        );
+        runtime.observe_initial().await.expect("initial observe");
+
+        // 1. Password-box Direct outcome (`ok=true, executed=1, effect="unverifiable"`) must NOT
+        // record `first_verified_effect_ms`, whereas `effect="confirmed"` does.
+        let password_unverifiable = DesktopDirectOutcome {
+            ok: true,
+            route: "accessibility".into(),
+            state: "executed".into(),
+            executed: 1,
+            effect: "unverifiable".into(),
+            ..DesktopDirectOutcome::default()
+        };
+        assert!(!direct_outcome_records_verified_effect(&password_unverifiable));
+        let mut confirmed_direct = password_unverifiable.clone();
+        confirmed_direct.effect = "confirmed".into();
+        assert!(direct_outcome_records_verified_effect(&confirmed_direct));
+
+        // 2. Read-only `list_windows` anchors neither first_action_ms nor first_verified_effect_ms.
+        let _ = invoke_desktop_direct_with_call(&runtime, "list_windows", json!({}), Some("c-ro"))
+            .await
+            .expect("list_windows");
+        assert!(runtime.telemetry().first_action_ms_since(started_ms).is_none());
+        assert!(runtime.telemetry().first_verified_effect_ms_since(started_ms).is_none());
+
+        // 2b. Zero-execution `ok=true, executed=0` Direct calls (already foreground & dry_run)
+        // MUST NOT anchor `first_action_ms` or `first_verified_effect_ms`.
+        let already_fg = invoke_desktop_direct_with_call(
+            &runtime,
+            "focus_window",
+            json!({"window_id": "0x5555"}),
+            Some("c-fw-already-fg"),
+        )
+        .await
+        .expect("focus_window already foreground");
+        assert_eq!(already_fg["ok"], true, "{already_fg}");
+        assert_eq!(already_fg["executed"], 0, "{already_fg}");
+        assert!(
+            runtime.telemetry().first_action_ms_since(started_ms).is_none(),
+            "already-foreground ok=true executed=0 must NOT anchor first_action_ms"
+        );
+        assert!(runtime.telemetry().first_verified_effect_ms_since(started_ms).is_none());
+
+        control_for_mode
+            .set_execution_mode(deskdive::control::ExecutionMode::DryRun)
+            .await
+            .expect("set dry_run mode");
+        let dry_run_fw = invoke_desktop_direct_with_call(
+            &runtime,
+            "focus_window",
+            json!({"window_id": "0x7777"}),
+            Some("c-fw-dry-run"),
+        )
+        .await
+        .expect("focus_window dry_run");
+        assert_eq!(dry_run_fw["ok"], true, "{dry_run_fw}");
+        assert_eq!(dry_run_fw["executed"], 0, "{dry_run_fw}");
+        assert_eq!(dry_run_fw["state"], "planned", "{dry_run_fw}");
+        assert!(
+            runtime.telemetry().first_action_ms_since(started_ms).is_none(),
+            "dry_run ok=true executed=0 must NOT anchor first_action_ms"
+        );
+        assert!(runtime.telemetry().first_verified_effect_ms_since(started_ms).is_none());
+        control_for_mode
+            .set_execution_mode(default_exec_mode)
+            .await
+            .expect("restore execution mode");
+
+        // 3. Real IPC `focus_window` on `"0x6666"` executes (`executed=1`) with `effect="unverifiable"`
+        // because foreground remains `"0x5555"`: MUST record `first_action_ms` and leave
+        // `first_verified_effect_ms` None.
+        let unconfirmed = invoke_desktop_direct_with_call(
+            &runtime,
+            "focus_window",
+            json!({"window_id": "0x6666"}),
+            Some("c-fw-unconf"),
+        )
+        .await
+        .expect("focus_window unconfirmed");
+        assert_eq!(unconfirmed["executed"], 1, "{unconfirmed}");
+        assert_eq!(unconfirmed["effect"], "unverifiable", "{unconfirmed}");
+        let action_ms = runtime
+            .telemetry()
+            .first_action_ms_since(started_ms)
+            .expect("mutating Direct action must anchor first_action_ms");
+        assert!(
+            runtime.telemetry().first_verified_effect_ms_since(started_ms).is_none(),
+            "unverifiable Direct action must NOT anchor first_verified_effect_ms"
+        );
+
+        // 4. Real IPC `focus_window` switching to `"0x7777"` executes (`executed=1`) and confirms
+        // foreground match (`effect="confirmed"`) -> anchors verified >= action.
+        let confirmed = invoke_desktop_direct_with_call(
+            &runtime,
+            "focus_window",
+            json!({"window_id": "0x7777"}),
+            Some("c-fw-conf"),
+        )
+        .await
+        .expect("focus_window confirmed");
+        assert_eq!(confirmed["ok"], true, "{confirmed}");
+        assert_eq!(confirmed["executed"], 1, "{confirmed}");
+        assert_eq!(confirmed["effect"], "confirmed", "{confirmed}");
+        let verified_ms = runtime
+            .telemetry()
+            .first_verified_effect_ms_since(started_ms)
+            .expect("confirmed Direct action must anchor first_verified_effect_ms");
+        assert!(verified_ms >= action_ms);
+
+        ipc_handle.abort();
     }
 }

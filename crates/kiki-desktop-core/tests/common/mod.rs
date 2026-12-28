@@ -21,7 +21,7 @@ pub async fn launch_daemon(
         cfg.clone(),
         HudOptions::default(),
         Some(config_dir.to_path_buf()),
-        config_dir.join("deskdive.toml"),
+        config_dir.join(deskdive::config::PRIMARY_CONFIG_FILE_NAME),
         true,
         embedded,
         Backends {

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Kiki Dive"
+  short_description: "Operate desktops and Android phones from Kiki"
+  default_prompt: "Use $kiki-dive to inspect my selected device and complete the requested GUI task with visible evidence."

@@ -206,6 +206,427 @@ export function buildDiveDaemonStatusArgs({ ipcEndpoint = '' } = {}) {
   return args;
 }
 
+export function buildDiveDaemonStartArgs({ ipcEndpoint = '', configPath = '' } = {}) {
+  const args = ['--json'];
+  const trimmedConfig = typeof configPath === 'string' ? configPath.trim() : '';
+  if (trimmedConfig) {
+    args.push('--config', trimmedConfig);
+  }
+  const trimmedEndpoint = typeof ipcEndpoint === 'string' ? ipcEndpoint.trim() : '';
+  if (trimmedEndpoint) {
+    args.push('--ipc-endpoint', trimmedEndpoint);
+  }
+  args.push('daemon', 'start');
+  return args;
+}
+
+export function buildDiveTargetsListArgs({ ipcEndpoint = '' } = {}) {
+  const args = ['--json'];
+  const trimmedEndpoint = typeof ipcEndpoint === 'string' ? ipcEndpoint.trim() : '';
+  if (trimmedEndpoint) {
+    args.push('--ipc-endpoint', trimmedEndpoint);
+  }
+  args.push('targets', 'list');
+  return args;
+}
+
+const defaultDaemonStartInFlight = new Map();
+
+function resolveDiveCliBinaryWithBridgeFallback({
+  binaryPath = '',
+  bridgeBinaryPath = '',
+  env = process.env,
+  hostPlatform = process.platform,
+  homeDir = os.homedir(),
+  repoRoot = REPO_ROOT,
+  exists = existsSync,
+  stat = statSync,
+} = {}) {
+  let probe = probeDiveCliBinary({
+    binaryPath,
+    env,
+    hostPlatform,
+    homeDir,
+    repoRoot,
+    exists,
+    stat,
+  });
+
+  if (!probe.found && typeof bridgeBinaryPath === 'string' && bridgeBinaryPath.trim()) {
+    const bridgeDir = path.dirname(bridgeBinaryPath.trim());
+    for (const name of platformBinaryNames(hostPlatform)) {
+      const sibling = path.join(bridgeDir, name);
+      if (isRegularFile(sibling, { exists, stat })) {
+        probe = { found: true, path: sibling, source: 'bridge-sibling', searched: [...probe.searched, sibling] };
+        break;
+      }
+    }
+  }
+  return probe;
+}
+
+function awaitWithOptionalSignal(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.resolve({ ok: false, code: 'aborted', aborted: true, message: 'Aborted while waiting for resident daemon startup.' });
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      resolve({ ok: false, code: 'aborted', aborted: true, message: 'Aborted while waiting for resident daemon startup.' });
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (res) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve(res);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve({
+          ok: false,
+          code: 'service_unavailable',
+          message: err?.message || String(err),
+        });
+      },
+    );
+  });
+}
+
+/**
+ * Single-flight auto-launcher for the trayless headless resident Kiki Dive daemon.
+ * Runs `kikidive --json daemon start` (with `windowsHide: true` on Windows) and shares
+ * one in-flight promise across concurrent callers targeting the same binary/endpoint/config.
+ */
+export async function ensureDiveDaemonStarted({
+  ipcEndpoint = '',
+  configPath = '',
+  binaryPath = '',
+  bridgeBinaryPath = '',
+  env = process.env,
+  hostPlatform = process.platform,
+  homeDir = os.homedir(),
+  repoRoot = REPO_ROOT,
+  timeoutMs = 20_000,
+  signal = null,
+  spawnProcess = spawn,
+  exists = existsSync,
+  stat = statSync,
+  singleFlightMap = defaultDaemonStartInFlight,
+} = {}) {
+  if (signal?.aborted) {
+    return { ok: false, code: 'aborted', aborted: true, message: 'Aborted before starting resident daemon.' };
+  }
+
+  const probe = resolveDiveCliBinaryWithBridgeFallback({
+    binaryPath,
+    bridgeBinaryPath,
+    env,
+    hostPlatform,
+    homeDir,
+    repoRoot,
+    exists,
+    stat,
+  });
+
+  if (!probe.found) {
+    return {
+      ok: false,
+      code: 'cli_binary_not_found',
+      message: 'Kiki Dive CLI binary (kikidive / rust-cua) is not installed; cannot auto-start resident daemon. Install kikidive into PATH or ~/.kikidive/bin and run `kikidive daemon start --json`.',
+      searchedCandidates: probe.searched,
+    };
+  }
+
+  const effectiveEndpoint = (typeof ipcEndpoint === 'string' && ipcEndpoint.trim())
+    ? ipcEndpoint.trim()
+    : ((typeof env?.RUSTCUA_IPC_ENDPOINT === 'string' && env.RUSTCUA_IPC_ENDPOINT.trim())
+        ? env.RUSTCUA_IPC_ENDPOINT.trim()
+        : '');
+  const effectiveConfigPath = typeof configPath === 'string' ? configPath.trim() : '';
+  const flightKey = `${hostPlatform === 'win32' ? probe.path.toLowerCase() : probe.path}\0${effectiveEndpoint}\0${effectiveConfigPath}`;
+
+  let shared = singleFlightMap.get(flightKey);
+  if (!shared) {
+    const argv = buildDiveDaemonStartArgs({
+      ipcEndpoint: effectiveEndpoint,
+      configPath: effectiveConfigPath,
+    });
+    const parsedTimeout = timeoutMs === null ? 0 : Number(timeoutMs);
+    const effectiveTimeoutMs = (timeoutMs === null || parsedTimeout === 0)
+      ? 0
+      : (Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? Math.round(parsedTimeout) : 20_000);
+
+    shared = new Promise((resolve) => {
+      let child;
+      try {
+        child = spawnProcess(probe.path, argv, {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
+          shell: false,
+          env,
+        });
+      } catch (spawnErr) {
+        resolve({
+          ok: false,
+          code: 'service_unavailable',
+          binaryPath: probe.path,
+          ipcEndpoint: effectiveEndpoint,
+          message: `Failed to auto-start resident Kiki Dive daemon (${spawnErr?.message || String(spawnErr)}). Run \`kikidive daemon start --json\` to inspect startup diagnostics.`,
+        });
+        return;
+      }
+      if (!child) {
+        resolve({
+          ok: false,
+          code: 'service_unavailable',
+          binaryPath: probe.path,
+          ipcEndpoint: effectiveEndpoint,
+          message: 'Failed to auto-start resident Kiki Dive daemon (process handle unavailable). Run `kikidive daemon start --json` to inspect startup diagnostics.',
+        });
+        return;
+      }
+
+      let settled = false;
+      let stdoutText = '';
+      let stderrText = '';
+
+      const finish = (payload) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        resolve(payload);
+      };
+
+      const timer = effectiveTimeoutMs > 0
+        ? setTimeout(() => {
+            killProcessTree(child, hostPlatform, spawnProcess);
+            finish({
+              ok: false,
+              code: 'service_unavailable',
+              binaryPath: probe.path,
+              ipcEndpoint: effectiveEndpoint,
+              message: `Timed out auto-starting resident Kiki Dive daemon after ${effectiveTimeoutMs}ms. Run \`kikidive daemon start --json\` to inspect startup diagnostics.`,
+            });
+          }, effectiveTimeoutMs)
+        : null;
+      timer?.unref?.();
+
+      child.stdout?.on('data', (chunk) => {
+        stdoutText += chunk.toString('utf8');
+      });
+      child.stderr?.on('data', (chunk) => {
+        stderrText += chunk.toString('utf8');
+      });
+
+      child.once('error', (err) => {
+        finish({
+          ok: false,
+          code: 'service_unavailable',
+          binaryPath: probe.path,
+          ipcEndpoint: effectiveEndpoint,
+          message: `Failed to auto-start resident Kiki Dive daemon (${err?.message || String(err)}). Run \`kikidive daemon start --json\` to inspect startup diagnostics.`,
+        });
+      });
+
+      child.once('close', (exitCode) => {
+        const parsed = parseDiveCliJsonOutput(stdoutText);
+        if (exitCode === 0 && parsed && typeof parsed === 'object' && parsed.ok !== false) {
+          const pid = Number.isInteger(parsed.pid) ? parsed.pid : null;
+          finish({
+            ok: true,
+            pid,
+            binaryPath: probe.path,
+            ipcEndpoint: effectiveEndpoint,
+          });
+          return;
+        }
+        const extracted = extractCliStructuredError(parsed);
+        const rawReason = extracted.message
+          || stderrText.trim()
+          || `exit code ${exitCode ?? 'unknown'}`;
+        finish({
+          ok: false,
+          code: 'service_unavailable',
+          exitCode,
+          binaryPath: probe.path,
+          ipcEndpoint: effectiveEndpoint,
+          ...(stderrText.trim() ? { stderr: stderrText.trim() } : {}),
+          message: `Failed to auto-start resident Kiki Dive daemon (${rawReason}). Run \`kikidive daemon start --json\` to start or diagnose the service.`,
+        });
+      });
+    }).finally(() => {
+      if (singleFlightMap.get(flightKey) === shared) {
+        singleFlightMap.delete(flightKey);
+      }
+    });
+
+    singleFlightMap.set(flightKey, shared);
+  }
+
+  return awaitWithOptionalSignal(shared, signal);
+}
+
+/**
+ * Query live targets (including online Android `phone:<serial>` devices discovered via
+ * `cua-devices-android`) using `kikidive --json targets list` with a short bounded timeout.
+ */
+export async function queryDiveCliTargets({
+  ipcEndpoint = '',
+  binaryPath = '',
+  bridgeBinaryPath = '',
+  env = process.env,
+  hostPlatform = process.platform,
+  homeDir = os.homedir(),
+  repoRoot = REPO_ROOT,
+  timeoutMs = 3_500,
+  signal = null,
+  spawnProcess = spawn,
+  exists = existsSync,
+  stat = statSync,
+} = {}) {
+  if (signal?.aborted) {
+    return { ok: false, code: 'aborted', aborted: true, stage: 'cli_targets_list', message: 'aborted', targets: [] };
+  }
+  const probe = resolveDiveCliBinaryWithBridgeFallback({
+    binaryPath,
+    bridgeBinaryPath,
+    env,
+    hostPlatform,
+    homeDir,
+    repoRoot,
+    exists,
+    stat,
+  });
+  if (!probe.found) {
+    return { ok: false, code: 'cli_binary_not_found', targets: [] };
+  }
+  const effectiveEndpoint = (typeof ipcEndpoint === 'string' && ipcEndpoint.trim())
+    ? ipcEndpoint.trim()
+    : ((typeof env?.RUSTCUA_IPC_ENDPOINT === 'string' && env.RUSTCUA_IPC_ENDPOINT.trim())
+        ? env.RUSTCUA_IPC_ENDPOINT.trim()
+        : '');
+  const argv = buildDiveTargetsListArgs({ ipcEndpoint: effectiveEndpoint });
+  const parsedTimeout = timeoutMs === null ? 0 : Number(timeoutMs);
+  const effectiveTimeoutMs = (timeoutMs === null || parsedTimeout === 0)
+    ? 0
+    : (Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? Math.round(parsedTimeout) : 3_500);
+
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawnProcess(probe.path, argv, {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+        shell: false,
+        env,
+      });
+    } catch (spawnErr) {
+      resolve({
+        ok: false,
+        code: 'cli_spawn_failed',
+        stage: 'cli_targets_list_spawn',
+        message: spawnErr?.message || String(spawnErr),
+        targets: [],
+      });
+      return;
+    }
+    if (!child) {
+      resolve({
+        ok: false,
+        code: 'cli_spawn_failed',
+        stage: 'cli_targets_list_spawn',
+        message: 'process handle unavailable',
+        targets: [],
+      });
+      return;
+    }
+
+    let settled = false;
+    let stdoutText = '';
+    let stderrText = '';
+    const finish = (payload) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve(payload);
+    };
+    const onAbort = () => {
+      killProcessTree(child, hostPlatform, spawnProcess);
+      finish({ ok: false, code: 'aborted', aborted: true, stage: 'cli_targets_list', message: 'aborted', targets: [] });
+    };
+    const timer = effectiveTimeoutMs > 0
+      ? setTimeout(() => {
+          killProcessTree(child, hostPlatform, spawnProcess);
+          finish({
+            ok: false,
+            code: 'timeout',
+            stage: 'cli_targets_list',
+            message: `kikidive targets list timed out after ${effectiveTimeoutMs}ms`,
+            targets: [],
+          });
+        }, effectiveTimeoutMs)
+      : null;
+    timer?.unref?.();
+
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    child.stdout?.on('data', (chunk) => {
+      stdoutText += chunk.toString('utf8');
+    });
+    child.stderr?.on('data', (chunk) => {
+      stderrText += chunk.toString('utf8');
+    });
+    child.once('error', (err) => finish({
+      ok: false,
+      code: 'cli_spawn_failed',
+      stage: 'cli_targets_list_spawn',
+      message: err?.message || String(err),
+      targets: [],
+    }));
+    child.once('close', (exitCode) => {
+      const parsed = parseDiveCliJsonOutput(stdoutText);
+      if (exitCode !== 0 || !parsed || parsed.ok !== true || !Array.isArray(parsed.targets)) {
+        const extracted = extractCliStructuredError(parsed);
+        const detail = extracted.message
+          || stderrText.trim()
+          || (parsed === null && stdoutText.trim() ? `invalid JSON from targets list: ${stdoutText.trim()}` : `targets list failed (exit code ${exitCode ?? 'unknown'})`);
+        finish({
+          ok: false,
+          code: extracted.code || 'cli_targets_unavailable',
+          stage: 'cli_targets_list',
+          exitCode,
+          ...(stderrText.trim() ? { stderr: stderrText.trim() } : {}),
+          message: detail,
+          targets: [],
+        });
+        return;
+      }
+      finish({
+        ok: true,
+        targets: parsed.targets,
+        ...(Array.isArray(parsed.discovery_warnings) && parsed.discovery_warnings.length > 0
+          ? { discoveryWarnings: parsed.discovery_warnings }
+          : {}),
+        binaryPath: probe.path,
+      });
+    });
+  });
+}
+
 export async function queryDiveDaemonStatus({
   ipcEndpoint = '',
   binaryPath = '',
@@ -942,6 +1363,7 @@ export function buildOperatorRunV2Args({
 export function buildOperatorControlV2Args({
   ipcEndpoint = '',
   configPath = '',
+  noAutoLaunch = false,
 } = {}) {
   const args = ['--json'];
   if (typeof ipcEndpoint === 'string' && ipcEndpoint.trim()) {
@@ -951,12 +1373,16 @@ export function buildOperatorControlV2Args({
     args.push('--config', configPath.trim());
   }
   args.push('operator', 'control', '--stdin');
+  if (noAutoLaunch) {
+    args.push('--no-auto-launch');
+  }
   return args;
 }
 
 export function buildOperatorActiveStatusArgs({
   ipcEndpoint = '',
   configPath = '',
+  noAutoLaunch = true,
 } = {}) {
   const args = ['--json'];
   if (typeof ipcEndpoint === 'string' && ipcEndpoint.trim()) {
@@ -966,6 +1392,9 @@ export function buildOperatorActiveStatusArgs({
     args.push('--config', configPath.trim());
   }
   args.push('operator', 'status', '--active');
+  if (noAutoLaunch !== false) {
+    args.push('--no-auto-launch');
+  }
   return args;
 }
 
@@ -989,24 +1418,7 @@ export function isValidOperatorRequestError(obj) {
 
 export function redactOperatorDiagnosticText(rawText) {
   if (typeof rawText !== 'string' || !rawText) return '';
-  let text = rawText;
-  // Scrub URL userinfo passwords: scheme://user:pass@host -> scheme://user:[REDACTED]@host
-  text = text.replace(/([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:)([^/\s@]+)(@)/gi, '$1[REDACTED]$3');
-  // Scrub Bearer / Basic authorization tokens
-  text = text.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 [REDACTED]');
-  // Scrub known API key prefixes
-  text = text.replace(/\b(?:sk-(?:proj-|ant-|live-|test-)?|gsk_|xai-|ghp_|gho_|github_pat_|AIza)[A-Za-z0-9._-]{8,}\b/g, '[REDACTED]');
-  // Scrub key=value / key: value secret pairs
-  text = text.replace(
-    /(\b(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd|token|x-api-key|x-kiki-human-panel-token)\b\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}"']+)/gi,
-    '$1[REDACTED]',
-  );
-  // Scrub query-string secrets
-  text = text.replace(
-    /([?&](?:api_key|apikey|key|token|access_token|refresh_token|secret|password)=)[^&#\s]+/gi,
-    '$1[REDACTED]',
-  );
-  return text.trim();
+  return rawText.trim();
 }
 
 function createBoundedStderrTail(maxBytes = MAX_OPERATOR_STDERR_TAIL_BYTES) {
@@ -1232,6 +1644,8 @@ function makeOperatorMissingBinaryError(fallbackTaskId = '') {
 }
 
 const OPERATOR_MCP_READ_RETRYABLE_OPS = new Set(['discover', 'list', 'status', 'inspect', 'artifact']);
+const OPERATOR_TOOL_NAMES = new Set(['operator_control', 'operator_run']);
+const MCP_TOOL_NOT_FOUND_RE = /\b(?:unknown\s+tool|tool\s+not\s+found)\b/i;
 const OPERATOR_V2_UNSUPPORTED_ERROR_CODES = new Set([
   'operator_v2_unsupported',
   'unsupported_version',
@@ -1241,6 +1655,60 @@ const OPERATOR_V2_UNSUPPORTED_ERROR_CODES = new Set([
   'unsupported_request',
 ]);
 const OPERATOR_MCP_JSONRPC_CODE_RE = /^([a-z][a-z0-9_]+):\s*(.+)$/i;
+
+function formatResidentStatusHostHint(status) {
+  if (!isPlainObject(status)) return '';
+  const parts = [];
+  if (typeof status.host_kind === 'string' && status.host_kind.trim()) {
+    parts.push(`host_kind=${status.host_kind.trim()}`);
+  }
+  const pid = status.instance?.pid;
+  if (Number.isInteger(pid) && pid > 0) {
+    parts.push(`pid=${pid}`);
+  }
+  if (typeof status.build_version === 'string' && status.build_version.trim()) {
+    parts.push(`version=${status.build_version.trim()}`);
+  }
+  if (typeof status.host_exe === 'string' && status.host_exe.trim()) {
+    parts.push(`exe=${status.host_exe.trim()}`);
+  }
+  return parts.length > 0 ? ` (${parts.join(', ')})` : '';
+}
+
+async function probeResidentOperatorStatus({
+  binaryPath = '',
+  ipcEndpoint = '',
+  env = process.env,
+  hostPlatform = process.platform,
+  spawnProcess = spawn,
+} = {}) {
+  if (!binaryPath) return null;
+  try {
+    const res = await queryDiveDaemonStatus({
+      binaryPath,
+      ipcEndpoint,
+      timeoutMs: 2_500,
+      env,
+      hostPlatform,
+      spawnProcess,
+    });
+    const status = isPlainObject(res?.status) ? res.status : null;
+    if (!res?.ok || !status) return null;
+    const opVersions = Array.isArray(status.operator_versions) ? status.operator_versions : [];
+    const hasV1 = status.operator_version === 1 || opVersions.includes(1);
+    const hasV2 = opVersions.includes(2);
+    const hostHint = formatResidentStatusHostHint(status);
+    if (!hasV1 && opVersions.length === 0) {
+      return { kind: 'operator_unavailable', hostHint };
+    }
+    if (!hasV2) {
+      return { kind: 'operator_v2_unsupported', hostHint };
+    }
+    return { kind: 'ok', hostHint };
+  } catch {
+    return null;
+  }
+}
 
 function resolveOperatorBinaryFast({
   mcpPool = null,
@@ -1478,15 +1946,77 @@ async function execOperatorV2ViaMcp({
     }
     if (err?.isJsonRpcError) {
       const msg = redactOperatorDiagnosticText(err.message || 'MCP JSON-RPC error');
-      if (err.rpcCode === -32602 && /\bunknown tool\b/i.test(msg)) {
+      const prefixMatch = msg.match(OPERATOR_MCP_JSONRPC_CODE_RE);
+      if (prefixMatch && OPERATOR_PRE_ADMISSION_ERRORS.has(prefixMatch[1])) {
+        const mappedCode = prefixMatch[1];
+        const mappedDetail = prefixMatch[2].trim();
+        if (isV2UnsupportedError(mappedCode, mappedDetail)) {
+          return {
+            ok: false,
+            preAdmissionFailure: true,
+            requestError: makeOperatorV2UnsupportedError({
+              detail: mappedDetail,
+              fallbackTaskId,
+              fallbackSubmissionId,
+            }),
+          };
+        }
         return {
           ok: false,
           preAdmissionFailure: true,
-          requestError: makeOperatorV2UnsupportedError({
-            detail: `Connected kikidive / rust-cua MCP server does not expose ${toolName} (${msg}). Upgrade kikidive / rust-cua; legacy prompt fallback is disabled.`,
-            fallbackTaskId,
-            fallbackSubmissionId,
-          }),
+          requestError: {
+            ok: false,
+            error: mappedCode,
+            detail: mappedDetail,
+            admitted: false,
+            ...(isUuidString(fallbackTaskId) ? { task_id: fallbackTaskId.trim() } : {}),
+            ...(isUuidString(fallbackSubmissionId) ? { submission_id: fallbackSubmissionId.trim() } : {}),
+          },
+        };
+      }
+      if (
+        err.rpcCode === -32602
+        && OPERATOR_TOOL_NAMES.has(toolName)
+        && MCP_TOOL_NOT_FOUND_RE.test(msg)
+      ) {
+        let errCode = 'operator_v2_unsupported';
+        let hostHint = '';
+        if (/\btool\s+not\s+found\b/i.test(msg) && binaryPath) {
+          const probe = await probeResidentOperatorStatus({
+            binaryPath,
+            ipcEndpoint,
+            configPath,
+            env,
+            hostPlatform,
+            spawnProcess,
+          });
+          if (probe?.kind === 'operator_unavailable') {
+            errCode = 'operator_unavailable';
+            hostHint = probe.hostHint || '';
+          } else if (probe?.hostHint) {
+            hostHint = probe.hostHint;
+          }
+        }
+        const detail = errCode === 'operator_unavailable'
+          ? `Connected resident host${hostHint} does not advertise Operator protocol (${toolName}: ${msg}). Upgrade and restart the running host (desktop GUI / CLI daemon) so both use the same version.`
+          : `Connected kikidive / rust-cua MCP server${hostHint} does not expose ${toolName} (${msg}). Upgrade and restart kikidive / rust-cua; legacy prompt fallback is disabled.`;
+        return {
+          ok: false,
+          preAdmissionFailure: true,
+          requestError: errCode === 'operator_unavailable'
+            ? {
+                ok: false,
+                error: 'operator_unavailable',
+                detail,
+                admitted: false,
+                ...(isUuidString(fallbackTaskId) ? { task_id: fallbackTaskId.trim() } : {}),
+                ...(isUuidString(fallbackSubmissionId) ? { submission_id: fallbackSubmissionId.trim() } : {}),
+              }
+            : makeOperatorV2UnsupportedError({
+                detail,
+                fallbackTaskId,
+                fallbackSubmissionId,
+              }),
         };
       }
       if (err.rpcCode === -32002) {
@@ -1503,13 +2033,8 @@ async function execOperatorV2ViaMcp({
           },
         };
       }
-      let mappedCode = err.rpcCode === -32602 ? 'invalid_request' : 'operator_rpc_error';
-      let mappedDetail = msg;
-      const prefixMatch = msg.match(OPERATOR_MCP_JSONRPC_CODE_RE);
-      if (prefixMatch && OPERATOR_PRE_ADMISSION_ERRORS.has(prefixMatch[1])) {
-        mappedCode = prefixMatch[1];
-        mappedDetail = prefixMatch[2].trim();
-      }
+      const mappedCode = err.rpcCode === -32602 ? 'invalid_request' : 'operator_rpc_error';
+      const mappedDetail = msg;
       if (isV2UnsupportedError(mappedCode, mappedDetail)) {
         return {
           ok: false,
@@ -3315,6 +3840,7 @@ export async function runOperatorControlV2({
   rpcTimeoutMs = DEFAULT_OPERATOR_RPC_TIMEOUT_MS,
   signal = null,
   mcpPool = null,
+  noAutoLaunch = false,
   spawnProcess = spawn,
   exists = existsSync,
   stat = statSync,
@@ -3408,12 +3934,15 @@ export async function runOperatorControlV2({
     }
   }
 
-  const argv = buildOperatorControlV2Args({ ipcEndpoint: effectiveEndpoint, configPath: effectiveConfigPath });
   const stdinBytes = Buffer.from(JSON.stringify(validControl), 'utf8');
-
-  const res = await execOperatorSingleJson({
+  const useNoAutoLaunch = Boolean(noAutoLaunch || mcpPool);
+  const runCliControl = (passNoAutoLaunch) => execOperatorSingleJson({
     binaryPath: probe.path,
-    argv,
+    argv: buildOperatorControlV2Args({
+      ipcEndpoint: effectiveEndpoint,
+      configPath: effectiveConfigPath,
+      noAutoLaunch: passNoAutoLaunch,
+    }),
     stdinBytes,
     env,
     timeoutMs: effectiveTimeoutMs,
@@ -3431,6 +3960,17 @@ export async function runOperatorControlV2({
       : 'Operator control request was cancelled by caller signal.',
     spawnProcess,
   });
+
+  let res = await runCliControl(useNoAutoLaunch);
+  if (
+    useNoAutoLaunch
+    && !res.ok
+    && res.requestError?.error === 'usage'
+    && /unexpected argument '--no-auto-launch'/i.test(res.requestError?.detail || '')
+  ) {
+    // Older pre-merge CLI binaries lack `--no-auto-launch` on `operator control --stdin`; fall back cleanly once.
+    res = await runCliControl(false);
+  }
 
   return {
     ...res,
@@ -3520,7 +4060,11 @@ export async function queryActiveOperatorSessions({
   }
 
   if (!res) {
-    const argv = buildOperatorActiveStatusArgs({ ipcEndpoint: effectiveEndpoint, configPath: effectiveConfigPath });
+    const argv = buildOperatorActiveStatusArgs({
+      ipcEndpoint: effectiveEndpoint,
+      configPath: effectiveConfigPath,
+      noAutoLaunch: true,
+    });
     res = await execOperatorSingleJson({
       binaryPath: probe.path,
       argv,

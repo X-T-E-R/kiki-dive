@@ -224,7 +224,11 @@ mod tests {
             .expect("listed");
         assert!(unused.reason.is_some());
 
-        std::fs::write(dir.path().join("deskdive.toml"), "not toml [").expect("break it");
+        std::fs::write(
+            dir.path().join(deskdive::config::PRIMARY_CONFIG_FILE_NAME),
+            "not toml [",
+        )
+        .expect("break it");
         assert!(get_settings_applicability(&state).is_err());
     }
 }

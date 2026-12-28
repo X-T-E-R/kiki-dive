@@ -213,7 +213,7 @@ fn backend(
     support::watch_failures();
     let dir = tempfile::tempdir().unwrap();
     if !config.is_empty() {
-        std::fs::write(dir.path().join("deskdive.toml"), config).unwrap();
+        std::fs::write(dir.path().join("config.toml"), config).unwrap();
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -377,7 +377,7 @@ impl Running {
             let server = DaemonServer::new(
                 control,
                 overlay,
-                dir.join("deskdive.toml"),
+                dir.join("config.toml"),
                 &config,
                 JsonlLedger::new(dir.join("ledger")).unwrap(),
             )
@@ -418,7 +418,7 @@ impl Running {
             let server = DaemonServer::new(
                 control.clone(),
                 overlay,
-                dir.join("deskdive.toml"),
+                dir.join("config.toml"),
                 &AppConfig::default(),
                 JsonlLedger::new(dir.join("ledger")).unwrap(),
             )
@@ -1644,7 +1644,7 @@ fn a_choice_that_is_not_saved_says_so() {
     let mut on = capsule(CapsuleState::Expanded, CHAT);
     let app = on.app.clone();
     let before = app.assistant_power.snapshot().mic_mode;
-    std::fs::write(on.dir.path().join("deskdive.toml"), "ui = [").unwrap();
+    std::fs::write(on.dir.path().join("config.toml"), "ui = [").unwrap();
     let why = on
         .runtime
         .block_on(commands::set_assistant_mic_mode(&app, MicMode::Continuous))
@@ -1665,7 +1665,7 @@ fn an_engine_that_is_not_kept_or_does_not_start_says_so() {
     let mut on = capsule(CapsuleState::Expanded, CHAT);
     on.turned_on(AssistantEngineKind::Chat);
     on.sees("label:停止助手");
-    std::fs::write(on.dir.path().join("deskdive.toml"), "ui = [").unwrap();
+    std::fs::write(on.dir.path().join("config.toml"), "ui = [").unwrap();
     on.press("label:更多操作");
     on.press("role:radio[SkyDive]");
     on.sees("text:/^默认引擎没有保存：/");

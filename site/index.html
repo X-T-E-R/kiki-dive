@@ -3,107 +3,108 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Kiki Dive — Control Anything With a Screen | Open-Source OpenAI Skydive Alternative</title>
-  <meta name="description" content="Open-source OpenAI Skydive alternative built to control anything with a screen: Windows 4K desktops, logged-in browsers, Android phones, remote VMs &amp; MCP in one engine. Bring any model, watch the live HUD, and take over anytime with Alt+T.">
-  <link rel="canonical" href="https://x-t-e-r.github.io/kiki-dive/">
-  <link rel="alternate" hreflang="en" href="https://x-t-e-r.github.io/kiki-dive/">
-  <link rel="alternate" hreflang="zh-CN" href="https://x-t-e-r.github.io/kiki-dive/zh/">
-  <link rel="alternate" hreflang="ru" href="https://x-t-e-r.github.io/kiki-dive/ru/">
-  <link rel="alternate" hreflang="x-default" href="https://x-t-e-r.github.io/kiki-dive/">
-  <link rel="describedby" href="https://x-t-e-r.github.io/kiki-dive/llms.txt" type="text/plain">
-  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <meta name="google-site-verification" content="wHbsq7w4wn-YlZV2hksGELLNplgXBqSD2l8nhXQEMdk" />
+  <meta name="msvalidate.01" content="5C8EDDE38680F1A76D1F06BD2ED7DEDF" />
+  <title>DeskDive | Native Rust Open-Source Alternative to OpenAI Skydive</title>
+  <meta name="description" content="Single ~10–14 MB native Rust binary for real-time voice and screen desktop control. Use any model (DeepSeek, Gemini 4 Live, Ollama, OpenAI-compatible APIs, or local CUDA workers) with instant cursor takeover pause and local confirmation.">
+  <link rel="canonical" href="https://lymvista.github.io/DeskDive/">
+  <link rel="alternate" hreflang="en" href="https://lymvista.github.io/DeskDive/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lymvista.github.io/DeskDive/zh/">
+  <link rel="alternate" hreflang="ru" href="https://lymvista.github.io/DeskDive/ru/">
+  <link rel="alternate" hreflang="x-default" href="https://lymvista.github.io/DeskDive/">
+  <link rel="alternate" type="text/plain" href="https://lymvista.github.io/DeskDive/llms.txt" title="LLM Context Index">
+  <link rel="alternate" type="text/plain" href="https://lymvista.github.io/DeskDive/llms-full.txt" title="DeskDive Full LLM Context">
   <link rel="stylesheet" href="assets/fonts/fonts.css">
-  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="showcase.css">
 
+  <meta property="og:title" content="DeskDive | Native Rust Open-Source Alternative to OpenAI Skydive">
+  <meta property="og:description" content="~10–14 MB native Rust desktop control agent with click-through annotations, any-model routing, and local safety confirmation.">
   <meta property="og:type" content="website">
-  <meta property="og:site_name" content="Kiki Dive">
-  <meta property="og:title" content="Kiki Dive — Control Anything With a Screen">
-  <meta property="og:description" content="Open-source OpenAI Skydive alternative — desktops, logged-in browsers, Android phones, remote machines &amp; MCP in one engine.">
-  <meta property="og:url" content="https://x-t-e-r.github.io/kiki-dive/">
-  <meta property="og:image" content="https://x-t-e-r.github.io/kiki-dive/assets/kiki-dive-social-preview.png">
-  <meta property="og:image:width" content="1200">
-  <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Kiki Dive — Control Anything With a Screen. Open-source OpenAI Skydive alternative for Desktop, Browser, Phone, Remote &amp; MCP.">
+  <meta property="og:url" content="https://lymvista.github.io/DeskDive/">
+  <meta property="og:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
 
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Kiki Dive — Control Anything With a Screen">
-  <meta name="twitter:description" content="Open-source OpenAI Skydive alternative — desktops, logged-in browsers, Android phones, remote machines &amp; MCP in one engine.">
-  <meta name="twitter:image" content="https://x-t-e-r.github.io/kiki-dive/assets/kiki-dive-social-preview.png">
+  <meta name="twitter:title" content="DeskDive | Native Rust Open-Source Alternative to OpenAI Skydive">
+  <meta name="twitter:description" content="~10–14 MB Rust binary. Bring any model. Instant cursor takeover pause and local destructive confirmation.">
+  <meta name="twitter:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
 
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
     "@graph": [
       {
+        "@type": "WebSite",
+        "name": "DeskDive",
+        "url": "https://lymvista.github.io/DeskDive/",
+        "description": "Native Rust open-source alternative to OpenAI Skydive."
+      },
+      {
         "@type": "SoftwareApplication",
-        "@id": "https://x-t-e-r.github.io/kiki-dive/#app",
-        "name": "Kiki Dive",
-        "url": "https://x-t-e-r.github.io/kiki-dive/",
-        "sameAs": "https://github.com/X-T-E-R/kiki-dive",
-        "description": "Next-generation open-source computer use agent and OpenAI Skydive alternative for controlling desktops, logged-in browsers, Android phones, remote machines, and MCP tools with a live capture-excluded HUD and Alt+T handoff.",
-        "applicationCategory": "DesktopEnhancementApplication",
-        "operatingSystem": "Windows x64, macOS Apple Silicon (preview)",
-        "image": "https://x-t-e-r.github.io/kiki-dive/assets/kiki-dive-social-preview.png",
-        "featureList": [
-          "Multi-screen CUA across Desktop, Browser, Android Phone, Remote Desktop/VM, and External MCP",
-          "Visible dart cursor, trail, click ripples, and keystroke HUD requesting WDA_EXCLUDEFROMCAPTURE",
-          "Continuous stroke drawing primitive for canvas and creative apps",
-          "Alt+T same-turn human takeover and handback plus hardware emergency stop",
-          "Bring-your-own-model chat (DeepSeek, OpenAI, Anthropic, Gemini, Ollama) plus independent SkyDive realtime route",
-          "Standalone kikidive CLI and 6-tool stdio MCP server"
-        ],
-        "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
+        "name": "DeskDive",
+        "applicationCategory": "DeveloperApplication",
+        "operatingSystem": "Linux, macOS, Windows",
+        "softwareVersion": "0.4.1",
+        "license": "https://opensource.org/licenses/MIT",
+        "url": "https://github.com/lymvista/DeskDive",
+        "downloadUrl": "https://github.com/lymvista/DeskDive/releases/tag/v0.4.1",
+        "description": "Single ~10–14 MB Rust binary for real-time voice and screen desktop control with any model, click-through screen annotations, cursor takeover pause, and stdio MCP integration.",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        }
       },
       {
         "@type": "FAQPage",
-        "@id": "https://x-t-e-r.github.io/kiki-dive/#faq",
         "mainEntity": [
           {
             "@type": "Question",
-            "name": "How is Kiki Dive different from OpenAI Skydive?",
+            "name": "What is DeskDive?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "OpenAI Skydive lives inside the closed ChatGPT desktop app and is tied to OpenAI's models and account tiers. Kiki Dive is open source, lets you bring any model (DeepSeek, OpenAI, Anthropic, Gemini, Ollama, or compatible endpoints) alongside an independent SkyDive realtime route, reaches beyond a single desktop into logged-in Ego browsers, Android phones over ADB, and remote machines via kiki.cua.provider.v1, and ships a standalone kikidive MCP server so any external agent can use it as hands and eyes."
+              "text": "DeskDive is an MIT OR Apache-2.0 native Rust open-source alternative to OpenAI Skydive for Linux (X11 and Wayland), macOS, and Windows. It ships as a single ~10–14 MB binary with any-model 5-role routing, a 4-view terminal console, 19 JSON-capable CLI commands, physical takeover pause, local confirmation gating, and MCP integration."
             }
           },
           {
             "@type": "Question",
-            "name": "Does the on-screen dart cursor or HUD block the AI from seeing my screen?",
+            "name": "Which AI models can I use with DeskDive?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "No. On Windows, Kiki Dive renders its dart cursor, motion trail, click ripples, keystroke bubbles, and floating assistant card in separate overlay windows and requests WDA_EXCLUDEFROMCAPTURE so the model receives clean frames free of its own hints (subject to OS support and capture path)."
+              "text": "DeskDive routes across 5 swappable roles using DeepSeek, Google Gemini 4 Live, Qwen Omni Realtime, Anthropic, OpenAI-compatible HTTP endpoints, local Ollama, local Whisper STT, or optional CUDA workers (Dexter-1-0.8B, VLX-Decide-1.0-2B, strands-decider-E2B). Default motor and verification run with zero CUDA."
             }
           },
           {
             "@type": "Question",
-            "name": "How do Alt+T takeover, mouse-yield pause, and emergency stop work?",
+            "name": "Does DeskDive require a ChatGPT Pro subscription or specific OS?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Direct execution is on by default. Press Alt+T at any moment to pause queued actions, edit the screen yourself, and press Alt+T again to hand control back on the same turn. Pause-on-mouse-movement (auto_yield) is optional and off by default with a configurable threshold. Double-tap Esc or press Ctrl+Alt+Shift+Backspace for hardware-level emergency stop."
+              "text": "No. While OpenAI Skydive requires the macOS or Windows ChatGPT desktop app (no Linux) and a ChatGPT Pro ($100–$500/mo) or Business Premium ($125/mo) plan (with a 1 hr/week promo for eligible Plus and Business Standard users through Jan 2, 2027), DeskDive ships standalone v0.4.1 builds for Linux (X11 and Wayland), Windows, and macOS using $0 local inference or your own API keys."
             }
           },
           {
             "@type": "Question",
-            "name": "Does a DeepSeek or OpenAI API key unlock OpenAI Skydive realtime mode?",
+            "name": "How fast is DeskDive on real hardware?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "No. Bring-your-own-model chat and the optional SkyDive realtime WebRTC route are configured independently. A chat API key powers General Chat with any vision- and tool-capable model, while SkyDive realtime requires its own separate gateway access."
+              "text": "DeskDive measures 5.74 ms p50 1080p capture and 10.74 ms Stop acknowledgement on Linux X11 (i9-14900KF + RTX 4090), 21.24 ms median ScreenShot2 capture on virtual KWin Wayland, 5.57–10.63 ms p50 hardware takeover release on Apple M4 macOS, and ~872 ms daemon start from the terminal console on Windows 10."
             }
           },
           {
             "@type": "Question",
-            "name": "How do Claude Code, Cursor, or my own agent control the screen with Kiki Dive?",
+            "name": "How does DeskDive handle safety and native Wayland?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Build the standalone single-file kikidive CLI and run kikidive mcp. It exposes six stdio MCP tools — desktop_observe, desktop_act, overlay_annotate, session_status, session_resume (read-only state check), and session_stop — plus 12 CLI subcommands including targets, observe, act, and windows."
+              "text": "Physical mouse or keyboard input pauses execution immediately, double Escape or Stop halts the session, and risky actions require a local physical Confirm click unreachable via MCP. Official Linux releases include --features wayland; where a Wayland compositor does not verify physical input origin, confirmation stays fail-closed (Unavailable), and XWayland (--session x11) provides full interactive confirmation."
             }
           },
           {
             "@type": "Question",
-            "name": "What happens if a remote VM or UU Remote machine disconnects or a human takes over?",
+            "name": "Can coding agents control DeskDive over MCP?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Remote targets on kiki.cua.provider.v1 enforce strict state guards. Any HumanTakeover, Offline, Unauthorized, or ViewOnly state returns a structured refusal and never silently falls back to clicking your local desktop."
+              "text": "Yes. Run deskdive connect claude-code (or codex, opencode, cursor) to register DeskDive's 6 stdio MCP tools cleanly without modifying existing providers or environment variables, or point your agent to skills/deskdive/SKILL.md."
             }
           }
         ]
@@ -112,441 +113,204 @@
   }
   </script>
 </head>
-<body class="showcase-home">
-  <header class="site-header">
-    <div class="container header-inner">
-      <a class="brand-link" href="./" aria-label="Kiki Dive home">
-        <svg class="brand-mark" viewBox="0 0 64 64" fill="none" aria-hidden="true">
-          <rect x="2" y="2" width="60" height="60" rx="15" fill="#F2EFE9" stroke="#C7BFB1" stroke-width="2.5"/>
-          <path d="M11 11H36V22H22V36H11V11Z" fill="#141311"/>
-          <path d="M53 53H28V42H42V28H53V53Z" fill="#141311"/>
-          <rect x="24" y="24" width="16" height="16" fill="#D94626"/>
-        </svg>
-        <span>Kiki Dive</span>
-      </a>
-      <nav class="nav-links" aria-label="Primary">
-        <a class="nav-hide-mobile" href="#playground">Playground</a>
-        <a class="nav-hide-mobile" href="#beyond-skydive">Beyond Skydive</a>
-        <a class="nav-hide-mobile" href="#surfaces">Surfaces</a>
-        <a href="docs/">Docs</a>
-        <span class="nav-divider" aria-hidden="true"></span>
-        <a href="zh/">中文</a>
-        <a class="nav-hide-mobile" href="ru/">RU</a>
-        <a class="nav-cta" href="https://github.com/X-T-E-R/kiki-dive">GitHub</a>
-      </nav>
+<body>
+  <div id="stage-loader" aria-hidden="true"></div>
+
+  <header id="corner-header" class="is-light-scene" inert>
+    <button id="brand-home" class="brand-mark" type="button" aria-label="DeskDive top">DESKDIVE</button>
+    <div class="header-actions">
+      <a class="hdr-btn hdr-ghost hdr-notes" href="notes/">Notes</a>
+      <a class="hdr-btn hdr-ghost" href="https://github.com/lymvista/DeskDive">GitHub</a>
+      <button class="hdr-btn hdr-solid" type="button" data-open-install="windows">Download</button>
     </div>
   </header>
 
-  <main>
-    <section class="hero">
-      <div class="container">
-        <div class="hero-centered">
-          <div class="eyebrow-pill">
-            <span class="eyebrow-dot" aria-hidden="true"></span>
-            <span>Next-Gen Open-Source CUA · Beyond OpenAI Skydive</span>
-          </div>
-          <h1>Control Anything<br>With a <span class="accent-word">Screen.</span></h1>
-          <p class="lead">
-            <strong>Open-source OpenAI Skydive alternative</strong> — desktops, logged-in browsers, Android phones &amp; remote machines in one engine. Bring DeepSeek, OpenAI, Anthropic, Gemini, or Ollama. Watch the live HUD, press <span class="keycap">Alt+T</span> to step in, and hand control right back.
-          </p>
-          <div class="cta-row">
-            <a class="btn btn-primary" href="docs/">Docs &amp; Quick Start</a>
-            <a class="btn btn-secondary" href="https://github.com/X-T-E-R/kiki-dive/releases">GitHub Releases</a>
-            <a class="btn btn-ghost" href="openai-skydive-alternative/">Compare with Skydive &rarr;</a>
-          </div>
-          <div class="hero-meta">
-            <span>No Electron · No WebView2</span>
-            <span>·</span>
-            <span>6 Unified Target Surfaces</span>
-            <span>·</span>
-            <span>Standalone <code>kikidive mcp</code></span>
-            <span>·</span>
-            <span>MIT / Apache-2.0 Core</span>
-          </div>
+  <main id="stage" aria-label="DeskDive Interactive Showcase">
+    <div class="stage-canvas" id="stage-canvas">
+      <!-- Scene 1: Morning Limestone Studio (p = 0.00..0.16) -->
+      <section class="scene-layer" id="scene-1" aria-label="Introduction">
+        <img id="s1-scene" class="layer-img z-scene" src="assets/layers/s1-scene-3840.webp" alt="Minimalist sunlit limestone design studio wall" width="3840" height="2160">
+        <h1 id="cover-title" class="cover-title">DESKDIVE</h1>
+        <img id="s1-mid" class="layer-img z-mid" src="assets/layers/s1-mid-3840.webp" alt="Machined anodized aluminum desktop console silhouette" width="3840" height="2160">
+        <img id="s1-near" class="layer-img z-near" src="assets/layers/s1-near-3840.webp" alt="Near-lens studio lamp arm and walnut edge" width="3840" height="2160">
+      </section>
+
+      <!-- Transition 1: Brushed Aluminum Architectural Pier (p = 0.16..0.22) -->
+      <img id="wipe-1" class="layer-img z-wipe" src="assets/layers/w1-pier-3840.webp" alt="" width="3840" height="2160">
+
+      <!-- Scene 2: Charcoal Screening Room (p = 0.22..0.38) -->
+      <section class="scene-layer" id="scene-2" aria-label="Live Demonstrations">
+        <img id="s2-scene" class="layer-img z-scene" src="assets/layers/s2-scene-3840.webp" alt="Matte charcoal acoustic demonstration room" width="3840" height="2160">
+        <img id="s2-mid" class="layer-img z-mid" src="assets/layers/s2-mid-3840.webp" alt="Anodized dark console plinth" width="3840" height="2160">
+        <img id="s2-near-left" class="layer-img z-near" src="assets/layers/s2-near-left-3840.webp" alt="" width="3840" height="2160">
+        <img id="s2-near-right" class="layer-img z-near" src="assets/layers/s2-near-right-3840.webp" alt="" width="3840" height="2160">
+      </section>
+
+      <!-- Transition 2: Parting Steel Studio Doors (p = 0.38..0.44) -->
+      <img id="wipe-2-left" class="layer-img z-wipe" src="assets/layers/w2-door-left-3840.webp" alt="" width="3840" height="2160">
+      <img id="wipe-2-right" class="layer-img z-wipe" src="assets/layers/w2-door-right-3840.webp" alt="" width="3840" height="2160">
+
+      <!-- Scene 3: Warm Afternoon Plaster Safety Studio (p = 0.44..0.60) -->
+      <section class="scene-layer" id="scene-3" aria-label="Physical Takeover and Confirm Gate">
+        <img id="s3-scene" class="layer-img z-scene" src="assets/layers/s3-scene-3840.webp" alt="Afternoon sunlight across pale plaster studio wall" width="3840" height="2160">
+        <img id="s3-mid" class="layer-img z-mid" src="assets/layers/s3-mid-3840.webp" alt="Matte rust-vermilion tactile cutoff switch beside matte wireless mouse on walnut desk" width="3840" height="2160">
+        <img id="s3-near" class="layer-img z-near" src="assets/layers/s3-near-3840.webp" alt="Architectural window reveal and glass prism framing" width="3840" height="2160">
+      </section>
+
+      <!-- Transition 3: Walnut Desk Slab Ledge (p = 0.60..0.66) -->
+      <img id="wipe-3" class="layer-img z-wipe" src="assets/layers/w3-ledge-3840.webp" alt="" width="3840" height="2160">
+
+      <!-- Scene 4: Dusk Slate Terminal & Any-Model Studio (p = 0.66..0.82) -->
+      <section class="scene-layer" id="scene-4" aria-label="Speed, Any Model, and MCP">
+        <img id="s4-scene" class="layer-img z-scene" src="assets/layers/s4-scene-3840.webp" alt="Dusk charcoal-slate architectural room with warm walnut desk pool" width="3840" height="2160">
+        <img id="s4-mid" class="layer-img z-mid" src="assets/layers/s4-mid-3840.webp" alt="Low-profile mechanical keyboard edge with anodized copper rotary dial" width="3840" height="2160">
+        <img id="s4-near" class="layer-img z-near" src="assets/layers/s4-near-3840.webp" alt="Steel shelf upright along left margin" width="3840" height="2160">
+      </section>
+
+      <!-- Transition 4: Limestone and Steel Doorway Mullion (p = 0.82..0.88) -->
+      <img id="wipe-4" class="layer-img z-wipe" src="assets/layers/w4-mullion-3840.webp" alt="" width="3840" height="2160">
+
+      <!-- Scene 5: Overcast Architectural Terrace Finale (p = 0.88..1.00) -->
+      <section class="scene-layer" id="scene-5" aria-label="Download and Documentation">
+        <img id="s5-scene" class="layer-img z-scene" src="assets/layers/s5-scene-3840.webp" alt="Open overcast coastal horizon above honed limestone terrace" width="3840" height="2160">
+        <img id="s5-mid" class="layer-img z-mid" src="assets/layers/s5-mid-3840.webp" alt="Wide honed limestone terrace ledge" width="3840" height="2160">
+        <img id="s5-near-left" class="layer-img z-near" src="assets/layers/s5-near-left-3840.webp" alt="" width="3840" height="2160">
+        <img id="s5-near-right" class="layer-img z-near" src="assets/layers/s5-near-right-3840.webp" alt="" width="3840" height="2160">
+      </section>
+    </div>
+
+    <div class="copy-stage">
+      <article class="copy-beat copy-light copy-left" id="copy-1">
+        <h2>One ~10–14 MB binary runs your desktop.</h2>
+        <p>Open source under MIT and Apache-2.0 for Windows, macOS, and Linux. Bring your own model instead of paying $100 to $500 a month for a capped subscription with no Linux support.</p>
+      </article>
+
+      <article class="copy-beat copy-dark copy-center demo-beat" id="copy-2">
+        <h2>See it run on a real desktop.</h2>
+        <p>Live X11 capture driving Google Chrome and Excalidraw with click-through HUD exclusion, local Confirm gating, and 10.7 ms Stop.</p>
+        <div class="stage-screen-wrap">
+          <img id="inline-preview-gif" src="assets/deskdive-demo.gif" alt="DeskDive live X11 capture driving Google Chrome and Excalidraw with click-through HUD exclusion, Confirm gate, and instant stop" width="1280" height="720">
         </div>
-      </div>
-    </section>
-
-    <section id="playground" class="playground-section" aria-label="Interactive demo">
-      <div class="container">
-        <div class="playground-shell" data-lang="en">
-          <div class="pg-tabs" role="tablist" aria-label="Demo scenes">
-            <button type="button" class="pg-tab" role="tab" id="pg-mosaic" data-pg-scene="mosaic" aria-controls="pg-demo" aria-selected="true" aria-label="Multi-Screen Mosaic">
-              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h10v10H3zM17 4h4v16h-4zM3 18h10v2H3z"/></svg><span>Multi-Screen Mosaic</span><span class="pg-short">Mosaic</span>
-            </button>
-            <button type="button" class="pg-tab" role="tab" id="pg-desktop" data-pg-scene="desktop" aria-controls="pg-demo" aria-selected="false" aria-label="Desktop · 4K Studio">
-              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V6q0-2 2-2M12 18v3m-5 0h10"/></svg><span>Desktop · 4K Studio</span><span class="pg-short">Desktop</span>
-            </button>
-            <button type="button" class="pg-tab" role="tab" id="pg-browser" data-pg-scene="browser" aria-controls="pg-demo" aria-selected="false" aria-label="Browser · Logged-In">
-              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 3h16q2 0 2 2v14q0 2-2 2H4q-2 0-2-2V5q0-2 2-2M2 9h20M6 6h.1M9 6h.1"/></svg><span>Browser · Logged-In</span><span class="pg-short">Browser</span>
-            </button>
-            <button type="button" class="pg-tab" role="tab" id="pg-phone" data-pg-scene="phone" aria-controls="pg-demo" aria-selected="false" aria-label="Phone · Android ADB">
-              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M7 2h10q2 0 2 2v16q0 2-2 2H7q-2 0-2-2V4q0-2 2-2M10 18h4"/></svg><span>Phone · Android ADB</span><span class="pg-short">Phone</span>
-            </button>
-            <button type="button" class="pg-tab" role="tab" id="pg-remote" data-pg-scene="remote" aria-controls="pg-demo" aria-selected="false" aria-label="Remote &amp; VM · Safe Handoff">
-              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 15H4q-2 0-2-2V5q0-2 2-2h11q2 0 2 2v3M11 10h9q2 0 2 2v7q0 2-2 2h-9q-2 0-2-2v-7q0-2 2-2M12 14l2 2-2 2m4 0h3"/></svg><span>Remote &amp; VM · Safe Handoff</span><span class="pg-short">Remote</span>
-            </button>
-          </div>
-          <div role="tabpanel" id="pg-demo" aria-labelledby="pg-mosaic">
-            <div class="pg-command">
-              <span class="pg-caption">Interactive demo</span>
-              <span data-pg-prompt></span>
-              <span data-pg-status-badge role="status"></span>
-            </div>
-            <div class="pg-stage">
-              <canvas class="pg-scene" role="img" aria-label="Simulated screens"></canvas>
-              <canvas class="pg-draw-canvas" aria-label="Draw during takeover"></canvas>
-              <canvas class="pg-hud-layer" aria-hidden="true"></canvas>
-              <span class="pg-vision-banner">WDA_EXCLUDEFROMCAPTURE · No HUD</span>
-              <span class="pg-scan"></span>
-            </div>
-            <div class="pg-dock">
-              <div class="pg-player">
-                <button type="button" data-pg-play aria-label="Pause playback">
-                  <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></svg><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4l13 8-13 8z"/></svg>
-                </button>
-                <button type="button" data-pg-replay aria-label="Restart and clear ink" title="Restart and clear ink"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 10a9 9 0 1 1 2 8M3 4v6h6"/></svg></button>
-              </div>
-              <ol data-pg-steps></ol>
-              <span data-pg-hint></span>
-              <div class="pg-segmented" role="group" aria-label="Observation mode">
-                <button type="button" data-pg-vision="hud" aria-pressed="true">Human HUD</button>
-                <button type="button" data-pg-vision="model" aria-pressed="false">Model Vision</button>
-              </div>
-              <button type="button" data-pg-takeover aria-keyshortcuts="Alt+T">
-                <kbd>Alt+T</kbd><span data-pg-takeover-label>Take Over</span>
-              </button>
-              <button type="button" data-pg-clear hidden>Clear ink</button>
-            </div>
-          </div>
+        <div class="beat-actions">
+          <button class="btn-action btn-vermilion" type="button" data-open-install="windows">Download v0.4.1</button>
+          <a class="btn-action btn-outline-light" href="notes/v0-4-architecture/">Read v0.4.0 Notes</a>
         </div>
-      </div>
-    </section>
+      </article>
 
-    <section id="beyond-skydive" class="section">
-      <div class="container">
-        <div class="section-header">
-          <span class="section-kicker">Beyond Skydive</span>
-          <h2>Everything you wished OpenAI Skydive let you do — open, multi-screen, and model-agnostic.</h2>
-          <p>Skydive stays locked inside ChatGPT on a single desktop. Kiki Dive opens the entire stack: bring your own models, keep an optional SkyDive realtime route, reach across every screen you own, and wire straight into external agents over MCP.</p>
+      <article class="copy-beat copy-light copy-left" id="copy-3">
+        <h2>Move your mouse, and you are back in charge.</h2>
+        <p>Physical input pauses automation on contact, and double-tapping Escape stops execution in 10.7 ms. Risky actions open a local Confirm dialog that no model or MCP client can skip.</p>
+      </article>
+
+      <article class="copy-beat copy-dark copy-right" id="copy-4">
+        <h2>Fast on the metal, ready for any model.</h2>
+        <p>Capture runs in 5.7 ms with no CUDA required by default. Run Ollama locally for $0, DeepSeek for pennies an hour, Gemini Live for voice, or wire all 6 MCP tools into Claude Code and Codex.</p>
+      </article>
+
+      <article class="copy-beat copy-light copy-center finale-beat" id="copy-5">
+        <h2>One binary, sixty seconds to first run.</h2>
+        <p>Download the prebuilt release for Windows, macOS, or Linux, or inspect the source and measured benchmarks directly.</p>
+        <div class="beat-actions">
+          <button class="btn-action btn-vermilion" type="button" data-open-install="windows">Download DeskDive</button>
+          <a class="btn-action btn-outline-dark" href="notes/v0-4-architecture/">Read v0.4.0 Notes</a>
         </div>
-        <div class="compare-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Capability</th>
-                <th class="col-kiki">Kiki Dive (Open Source)</th>
-                <th>OpenAI Skydive</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td><strong>Models &amp; Billing</strong></td>
-                <td class="col-kiki"><span class="tag-yes">BYOK + Realtime</span>DeepSeek, OpenAI, Anthropic, Gemini, Ollama, or any compatible endpoint — plus an independent SkyDive realtime WebRTC route.</td>
-                <td><span class="tag-muted">Locked</span>Tied to OpenAI's ChatGPT desktop app, plan tiers, and regional rollout.</td>
-              </tr>
-              <tr>
-                <td><strong>Control Surfaces</strong></td>
-                <td class="col-kiki"><span class="tag-yes">6 Targets</span>Local 4K desktop, logged-in Ego Chromium browser, Android phones via ADB, remote desktops/VMs on <code>kiki.cua.provider.v1</code>, isolated seats, and external MCP servers.</td>
-                <td><span class="tag-muted">Single Desktop</span>Local desktop session only inside ChatGPT.</td>
-              </tr>
-              <tr>
-                <td><strong>Bidirectional MCP</strong></td>
-                <td class="col-kiki"><span class="tag-yes">Server + Client</span>Acts as a 6-tool stdio MCP server (<code>kikidive mcp</code>) for Claude Code / Cursor AND connects to external MCP tools.</td>
-                <td><span class="tag-muted">Consumer App</span>No standalone stdio MCP server or external MCP client pool.</td>
-              </tr>
-              <tr>
-                <td><strong>HUD &amp; Creative Precision</strong></td>
-                <td class="col-kiki"><span class="tag-yes">Clean Frame</span>Live dart cursor, comet trail, click ripples, keystroke bubbles requesting <code>WDA_EXCLUDEFROMCAPTURE</code>, plus continuous <code>stroke</code> drawing paths.</td>
-                <td><span class="tag-muted">Closed Pipeline</span>Black-box overlay and pointer handling inside ChatGPT.</td>
-              </tr>
-              <tr>
-                <td><strong>Takeover &amp; Safety</strong></td>
-                <td class="col-kiki"><span class="tag-yes">Configurable</span>Direct execution default, <code>Alt+T</code> same-turn handoff, optional <code>auto_yield</code> mouse pause, and double-<code>Esc</code> hardware emergency stop.</td>
-                <td><span class="tag-muted">Fixed Defaults</span>Built-in ChatGPT takeover rules with limited local configuration.</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <p style="margin-top: 16px; font-size: 0.9rem; color: var(--ink-muted);">
-          Deep dives: <a href="openai-skydive-alternative/">Full Skydive breakdown</a> · <a href="openai-skydive-alternative-eu-uk/">EEA / UK access guide</a> · <a href="skydive-cost-math/">BYOK vs subscription cost math</a> · <a href="local-first/">Local vs cloud data boundaries</a>
-        </p>
-      </div>
-    </section>
-
-    <section id="surfaces" class="section">
-      <div class="container">
-        <div class="section-header">
-          <span class="section-kicker">Unified Target Engine</span>
-          <h2>One engine, every screen you work on.</h2>
-          <p>Backed by the six canonical targets in <code>cua-targets</code>. Switch targets without rewriting prompts or juggling disconnected scripts.</p>
-        </div>
-
-        <div class="surfaces-list">
-          <div class="surface-row">
-            <div>
-              <span class="surface-id">01 · LocalDesktop</span>
-              <h3>Desktop &amp; 4K Multi-Monitor</h3>
-            </div>
-            <div class="surface-desc">
-              <p>Operates directly inside the apps already open on your Windows x64 machine — no VM sandbox, no Electron or WebView2 overhead. High-DPI 4K mixed-scaling coordinate mapping keeps clicks crisp across monitors.</p>
-              <p>Includes a continuous point-sequence <code>stroke</code> primitive for Photoshop, Paint, whiteboards, and precision dragging, paired with live dart cursor trails and keystroke HUD bubbles.</p>
-            </div>
-            <div class="surface-meta">
-              <span class="surface-chip">WDA_EXCLUDEFROMCAPTURE</span>
-              <span class="surface-chip">stroke continuous paths</span>
-              <span class="surface-chip">Alt+T · Esc×2 stop</span>
-            </div>
-          </div>
-
-          <div class="surface-row">
-            <div>
-              <span class="surface-id">02 · EgoBrowser</span>
-              <h3>Logged-In Browser Automation</h3>
-            </div>
-            <div class="surface-desc">
-              <p>Attaches straight into your logged-in Ego Chromium session — no brittle headless scrapers, no QR re-logins, and no cookie export gymnastics. Drive internal portals, billing tables, and dashboards side by side.</p>
-            </div>
-            <div class="surface-meta">
-              <span class="surface-chip">Existing login state</span>
-              <span class="surface-chip">DOM + visual loop</span>
-            </div>
-          </div>
-
-          <div class="surface-row">
-            <div>
-              <span class="surface-id">03 · AndroidPhone</span>
-              <h3>Real Android Devices via ADB</h3>
-            </div>
-            <div class="surface-desc">
-              <p>Connects directly to physical Android devices over official <code>adb</code> for verified PNG screen capture, tap, swipe, text input, and keyevents — zero custom phone APK boilerplate required.</p>
-            </div>
-            <div class="surface-meta">
-              <span class="surface-chip">phone_screenshot</span>
-              <span class="surface-chip">tap / swipe / text / key</span>
-            </div>
-          </div>
-
-          <div class="surface-row">
-            <div>
-              <span class="surface-id">04 · RemoteDesktop &amp; IsolatedSeat</span>
-              <h3>Remote PCs, UU Remote &amp; VMs</h3>
-            </div>
-            <div class="surface-desc">
-              <p>Discovers and controls remote workstations, NetEase UU Remote endpoints, and Proxmox/VNC virtual machines over the shared <code>kiki.cua.provider.v1</code> bus. Enforces strict state contracts: <code>HumanTakeover</code>, <code>Offline</code>, <code>Unauthorized</code>, or <code>ViewOnly</code> return structured refusals and <strong>never</strong> fall back to clicking your local machine.</p>
-            </div>
-            <div class="surface-meta">
-              <span class="surface-chip">kiki.cua.provider.v1</span>
-              <span class="surface-chip">Zero local fallback</span>
-            </div>
-          </div>
-
-          <div class="surface-row">
-            <div>
-              <span class="surface-id">05 · ExternalMcp + kikidive mcp</span>
-              <h3>Bidirectional MCP Ecosystem</h3>
-            </div>
-            <div class="surface-desc">
-              <p>Works in both directions: mount external stdio or Streamable HTTP/SSE MCP servers inside Kiki Dive's tool catalog, or run the standalone single-file <code>kikidive mcp</code> server to give Claude Code, Cursor, Codex, or your own orchestrator direct desktop hands and eyes.</p>
-            </div>
-            <div class="surface-meta">
-              <span class="surface-chip">6 stdio MCP tools</span>
-              <span class="surface-chip">12 CLI subcommands</span>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section id="architecture" class="section">
-      <div class="container">
-        <div class="section-header">
-          <span class="section-kicker">Architecture &amp; Control</span>
-          <h2>Built for humans who stay in the driver's seat.</h2>
-          <p>Lightweight floating Native Shell UI, clean capture separation, and decoupled model &amp; speech pipelines.</p>
-        </div>
-        <div class="arch-grid">
-          <div class="panel">
-            <h3>Human-First Control Loop</h3>
-            <p>Kiki Dive assumes you want fast execution without fighting the machine — and instant authority the second you want the wheel back.</p>
-            <ul class="spec-list">
-              <li><strong>Same-turn <code>Alt+T</code> handoff:</strong> Pause queued actions, fix a canvas stroke or form field yourself, and press <code>Alt+T</code> again to re-observe and resume without starting over.</li>
-              <li><strong>Hardware-level emergency stop:</strong> Double-tap <code>Esc</code> or press <code>Ctrl+Alt+Shift+Backspace</code> to halt immediately and release all held keys and buttons.</li>
-              <li><strong>Optional <code>auto_yield</code> mouse pause:</strong> Off by default so you decide when to step in; enable with any pixel deadband you prefer.</li>
-              <li><strong>Clean observation frames:</strong> Requests Windows <code>WDA_EXCLUDEFROMCAPTURE</code> on overlays so trails, ripples, and the floating assistant stay visible to you without polluting model vision.</li>
-            </ul>
-          </div>
-          <div class="panel-tinted">
-            <h3>Models, SkyDive &amp; Voice</h3>
-            <p>No vendor lock-in. Mix cloud vision models, local endpoints, realtime video, and local speech freely.</p>
-            <ul class="spec-list">
-              <li><strong>BYOK General Chat:</strong> DeepSeek, OpenAI, Anthropic, Gemini, Ollama, and custom OpenAI-compatible endpoints.</li>
-              <li><strong>SkyDive Realtime Route:</strong> Independent WebRTC video/audio pipeline (requires its own gateway access; BYOK keys do not unlock OpenAI Skydive accounts).</li>
-              <li><strong>Bundled Local Speech Runtime:</strong> Windows desktop package includes <code>voice-transcribe</code> and <code>sherpa-onnx</code> / <code>piper</code> runtimes; download speech models on demand.</li>
-              <li><strong>Plain-text Owned Config:</strong> Lives in <code>~/.kikidive/deskdive.toml</code>; keys stay isolated in <code>~/.kikidive/env</code>.</li>
-            </ul>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section id="quickstart" class="section">
-      <div class="container">
-        <div class="section-header">
-          <span class="section-kicker">Quick Start</span>
-          <h2>Run the desktop shell or attach <code>kikidive mcp</code> in 30 seconds.</h2>
-          <p>The desktop app is available as a pre-release source snapshot. The Windows x64 ZIP ships with tagged releases. Build locally or inspect the full setup guide in <a href="docs/#quick-start">Docs</a>.</p>
-        </div>
-
-        <div class="qs-grid">
-          <div class="code-card">
-            <div class="code-card-head">
-              <span>Windows x64 Desktop Bundle (PowerShell)</span>
-              <button type="button" class="copy-btn" data-copy-target="qs-desktop-code">Copy</button>
-            </div>
-            <pre><code id="qs-desktop-code"><span class="c-dim"># Package kiki-dive.exe + speech runtime (~43 MB ZIP)</span>
-<span class="c-cmd">.\scripts\package-desktop.ps1</span>
-
-<span class="c-dim"># Extract dist\kiki-dive-*-windows-x64.zip and launch</span>
-<span class="c-cmd">.\kiki-dive.exe</span>
-
-<span class="c-dim"># Try a real first task once your vision model is set:</span>
-<span class="c-dim"># "Open Paint or Photoshop and draw a minimalist rabbit</span>
-<span class="c-dim">#  using continuous stroke. Press Alt+T halfway to add a hat."</span></code></pre>
-          </div>
-
-          <div class="code-card">
-            <div class="code-card-head">
-              <span>Standalone CLI &amp; MCP Server (Single Binary)</span>
-              <button type="button" class="copy-btn" data-copy-target="qs-cli-code">Copy</button>
-            </div>
-            <pre><code id="qs-cli-code"><span class="c-dim"># Build zero-DLL standalone CLI &amp; stdio MCP server</span>
-<span class="c-cmd">cargo build --locked --no-default-features --release -p rust-cua --bin kikidive</span>
-
-<span class="c-dim"># Verify environment and print ready-to-paste MCP config</span>
-<span class="c-cmd">.\target\release\kikidive.exe doctor --json</span>
-<span class="c-cmd">.\target\release\kikidive.exe mcp --print-config</span>
-
-<span class="c-dim"># Or run atomic observation &amp; target inspection directly</span>
-<span class="c-cmd">.\target\release\kikidive.exe targets list</span></code></pre>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section id="matrix" class="section">
-      <div class="container">
-        <div class="section-header">
-          <span class="section-kicker">Capability Matrix</span>
-          <h2>Platform support at a glance.</h2>
-          <p>Exact current boundaries verified against this repository snapshot.</p>
-        </div>
-        <div class="compare-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Surface / Runtime</th>
-                <th>Status</th>
-                <th>Details &amp; Boundaries</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td><strong>Windows x64 Desktop</strong></td>
-                <td><span class="tag-yes">Primary</span></td>
-                <td>Native Shell floating assistant (no Electron / WebView2), 4K mixed-DPI input, live HUD requesting <code>WDA_EXCLUDEFROMCAPTURE</code>, continuous <code>stroke</code>, <code>Alt+T</code> handoff, double-<code>Esc</code> stop, companion speech runtime (desktop UI labels currently in Chinese).</td>
-              </tr>
-              <tr>
-                <td><strong>macOS Apple Silicon</strong></td>
-                <td><span class="tag-muted">Preview</span></td>
-                <td>Signed ad-hoc <code>.app</code> bundle (~36 MB); launch, rendering, and clean exit verified. No Windows-style on-screen input HUD yet.</td>
-              </tr>
-              <tr>
-                <td><strong>Ego Browser · Android · Remote/VM</strong></td>
-                <td><span class="tag-yes">Integrated</span></td>
-                <td>Logged-in Ego Chromium, Android via official <code>adb</code>, remote PCs/UU Remote/VMs over <code>kiki.cua.provider.v1</code>, and external MCP clients (<code>rmcp</code>).</td>
-              </tr>
-              <tr>
-                <td><strong><code>kikidive</code> CLI &amp; Stdio MCP</strong></td>
-                <td><span class="tag-yes">Standalone</span></td>
-                <td>Single-file <code>--no-default-features</code> binary with 12 subcommands and 6 local desktop MCP tools; separate from the GUI ZIP.</td>
-              </tr>
-              <tr>
-                <td><strong>Linux</strong></td>
-                <td><span class="tag-muted">Core / CLI</span></td>
-                <td>No GUI desktop bundle packaged; core crates &amp; CLI retain X11/Wayland backend support.</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </section>
-
-    <section id="faq" class="section">
-      <div class="container">
-        <div class="section-header">
-          <span class="section-kicker">FAQ</span>
-          <h2>Common questions</h2>
-        </div>
-        <div class="faq-list">
-          <details class="faq-item" open>
-            <summary>How is Kiki Dive different from OpenAI Skydive?</summary>
-            <div class="faq-answer">
-              <p>OpenAI Skydive lives inside the closed ChatGPT desktop app and is tied to OpenAI's models and account tiers. Kiki Dive is open source, lets you bring any model (DeepSeek, OpenAI, Anthropic, Gemini, Ollama, or compatible endpoints) alongside an independent SkyDive realtime route, reaches beyond a single desktop into logged-in Ego browsers, Android phones over ADB, and remote machines via <code>kiki.cua.provider.v1</code>, and ships a standalone <code>kikidive mcp</code> server so any external agent can use it as hands and eyes.</p>
-            </div>
-          </details>
-          <details class="faq-item">
-            <summary>Does the on-screen dart cursor or HUD block the AI from seeing my screen?</summary>
-            <div class="faq-answer">
-              <p>No. On Windows, Kiki Dive renders its dart cursor, motion trail, click ripples, keystroke bubbles, and floating assistant card in separate overlay windows and requests <code>WDA_EXCLUDEFROMCAPTURE</code> so the model receives clean frames free of its own hints (subject to OS support and capture path). Toggle <strong>Model Vision</strong> in the playground above to see the difference.</p>
-            </div>
-          </details>
-          <details class="faq-item">
-            <summary>How do Alt+T takeover, mouse-yield pause, and emergency stop work?</summary>
-            <div class="faq-answer">
-              <p>Direct execution is on by default. Press <code>Alt+T</code> at any moment to pause queued actions, edit the screen yourself, and press <code>Alt+T</code> again to hand control back on the same turn. Pause-on-mouse-movement (<code>auto_yield</code>) is optional and off by default with a configurable threshold. Double-tap <code>Esc</code> or press <code>Ctrl+Alt+Shift+Backspace</code> for hardware-level emergency stop.</p>
-            </div>
-          </details>
-          <details class="faq-item">
-            <summary>Does a DeepSeek or OpenAI API key unlock OpenAI Skydive realtime mode?</summary>
-            <div class="faq-answer">
-              <p>No. Bring-your-own-model chat and the optional SkyDive realtime WebRTC route are configured independently. A chat API key powers General Chat with any vision- and tool-capable model, while SkyDive realtime requires its own separate gateway access.</p>
-            </div>
-          </details>
-          <details class="faq-item">
-            <summary>How do Claude Code, Cursor, or my own agent control the screen with Kiki Dive?</summary>
-            <div class="faq-answer">
-              <p>Build the standalone single-file <code>kikidive</code> CLI and run <code>kikidive mcp</code>. It exposes six stdio MCP tools — <code>desktop_observe</code>, <code>desktop_act</code>, <code>overlay_annotate</code>, <code>session_status</code>, <code>session_resume</code> (read-only state check), and <code>session_stop</code> — plus 12 CLI subcommands including <code>targets</code>, <code>observe</code>, <code>act</code>, and <code>windows</code>.</p>
-            </div>
-          </details>
-          <details class="faq-item">
-            <summary>What happens if a remote VM or UU Remote machine disconnects or a human takes over?</summary>
-            <div class="faq-answer">
-              <p>Remote targets on <code>kiki.cua.provider.v1</code> enforce strict state guards. Any <code>HumanTakeover</code>, <code>Offline</code>, <code>Unauthorized</code>, or <code>ViewOnly</code> state returns a structured refusal and never silently falls back to clicking your local desktop.</p>
-            </div>
-          </details>
-        </div>
-      </div>
-    </section>
+        <nav class="finale-links" aria-label="Comparison and Reference Pages">
+          <a href="notes/">Notes</a>
+          <a href="openai-skydive-alternative/">vs Skydive</a>
+          <a href="skydive-cost-math/">Cost Math</a>
+          <a href="local-first/">Local-First</a>
+          <a href="openai-skydive-alternative-eu-uk/">EU and UK</a>
+          <a href="zh/">简体中文</a>
+          <a href="ru/">Русский</a>
+          <a href="https://github.com/lymvista/DeskDive">GitHub</a>
+        </nav>
+      </article>
+    </div>
   </main>
 
-  <footer class="site-footer">
-    <div class="container footer-inner">
-      <div>
-        <strong>Kiki Dive</strong> · Core dual-licensed <code>MIT OR Apache-2.0</code> · Built upon <a href="https://github.com/lymvista/DeskDive">DeskDive</a> &amp; <a href="https://github.com/longbridge/nsh">nsh</a>
+  <div id="scroll-track" aria-hidden="true"></div>
+
+  <dialog id="install-dialog" class="studio-dialog dialog-light" aria-labelledby="install-title">
+    <div class="dialog-shell">
+      <div class="dialog-topbar">
+        <h3 id="install-title">Install DeskDive</h3>
+        <button class="dialog-close" type="button" data-close-dialog="install-dialog" aria-label="Close install dialog">Close</button>
       </div>
-      <div class="footer-links">
-        <a href="docs/">Docs</a>
-        <a href="openai-skydive-alternative/">vs Skydive</a>
-        <a href="local-first/">Data Boundaries</a>
-        <a href="skydive-cost-math/">Cost Math</a>
+
+      <div class="tab-strip" role="tablist" aria-label="Platform Installer Tabs">
+        <button class="tab-btn is-active" type="button" role="tab" aria-selected="true" data-os="windows">Windows</button>
+        <button class="tab-btn" type="button" role="tab" aria-selected="false" data-os="macos">macOS</button>
+        <button class="tab-btn" type="button" role="tab" aria-selected="false" data-os="linux">Linux</button>
+        <button class="tab-btn" type="button" role="tab" aria-selected="false" data-os="mcp">Coding Agent MCP</button>
+        <button class="tab-btn" type="button" role="tab" aria-selected="false" data-os="source">Cargo Source</button>
+      </div>
+
+      <div class="os-panels">
+        <div class="os-panel is-active" data-os-panel="windows">
+          <div class="code-box">
+            <pre id="cmd-win">irm https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.ps1 | iex</pre>
+            <button class="copy-chip" type="button" data-copy-target="cmd-win">Copy</button>
+          </div>
+          <p class="panel-note">Direct archive: <a href="https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-x86_64-pc-windows-msvc.zip">deskdive-x86_64-pc-windows-msvc.zip</a> and <a href="https://github.com/lymvista/DeskDive/releases/download/v0.4.1/SHA256SUMS">SHA256SUMS</a>. Binaries are unsigned at this stage: click More info then Run anyway if SmartScreen prompts.</p>
+        </div>
+
+        <div class="os-panel" data-os-panel="macos" hidden>
+          <div class="code-box">
+            <pre id="cmd-mac">curl -fsSL https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.sh | sh</pre>
+            <button class="copy-chip" type="button" data-copy-target="cmd-mac">Copy</button>
+          </div>
+          <p class="panel-note">Direct downloads: <a href="https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-aarch64-apple-darwin.tar.gz">Apple Silicon</a>, <a href="https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-x86_64-apple-darwin.tar.gz">Intel x86_64</a>, <a href="https://github.com/lymvista/DeskDive/releases/download/v0.4.1/SHA256SUMS">SHA256SUMS</a>. Clear quarantine with <code>xattr -d com.apple.quarantine</code> and review the <a href="https://github.com/lymvista/DeskDive/blob/main/docs/macos.md">macOS permissions guide</a>.</p>
+        </div>
+
+        <div class="os-panel" data-os-panel="linux" hidden>
+          <div class="code-box">
+            <pre id="cmd-lin">curl -fsSL https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.sh | sh</pre>
+            <button class="copy-chip" type="button" data-copy-target="cmd-lin">Copy</button>
+          </div>
+          <p class="panel-note">Direct downloads: <a href="https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-x86_64-unknown-linux-gnu.tar.gz">Linux x86_64</a>, <a href="https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-aarch64-unknown-linux-gnu.tar.gz">Linux ARM64</a>, <a href="https://github.com/lymvista/DeskDive/releases/download/v0.4.1/SHA256SUMS">SHA256SUMS</a>. Release archives include --features wayland; see the <a href="https://github.com/lymvista/DeskDive/blob/main/docs/wayland.md">Wayland guide</a>.</p>
+        </div>
+
+        <div class="os-panel" data-os-panel="mcp" hidden>
+          <div class="code-box">
+            <pre id="cmd-mcp-agent">Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md and set up DeskDive for me. Install the binary, run `deskdive doctor --json`, and register it with `deskdive connect &lt;claude-code|codex|opencode|cursor&gt;` without changing existing providers or environment variables.</pre>
+            <button class="copy-chip" type="button" data-copy-target="cmd-mcp-agent">Copy</button>
+          </div>
+          <p class="panel-note">Exposes 6 stdio JSON-RPC tools: <code>desktop_observe</code>, <code>desktop_act</code>, <code>overlay_annotate</code>, <code>session_status</code>, <code>session_resume</code>, and <code>session_stop</code>.</p>
+        </div>
+
+        <div class="os-panel" data-os-panel="source" hidden>
+          <div class="code-box">
+            <pre id="cmd-cargo">cargo install --locked --git https://github.com/lymvista/DeskDive</pre>
+            <button class="copy-chip" type="button" data-copy-target="cmd-cargo">Copy</button>
+          </div>
+          <p class="panel-note">Requires Rust 1.89+. After installing, verify hardware readiness without any API keys using <code>deskdive doctor --json</code> and <code>deskdive bench --output runs/local --json</code>.</p>
+        </div>
+      </div>
+
+      <div class="dialog-sublinks">
+        <a href="https://github.com/lymvista/DeskDive/releases">All Releases</a>
+        <a href="notes/">Notes</a>
+        <a href="openai-skydive-alternative/">DeskDive vs OpenAI Skydive</a>
+        <a href="skydive-cost-math/">Cost Breakdown</a>
+        <a href="local-first/">Local-First Architecture</a>
+        <a href="zh/">简体中文</a>
+        <a href="ru/">Русский</a>
         <a href="llms.txt">llms.txt</a>
-        <a href="zh/">中文</a>
-        <a href="https://github.com/X-T-E-R/kiki-dive">GitHub</a>
+        <a href="llms-full.txt">llms-full.txt</a>
+        <a href="sitemap.xml">sitemap.xml</a>
+        <a href="https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md">SKILL.md</a>
       </div>
     </div>
-  </footer>
+  </dialog>
 
-  <script type="module" src="playground.js"></script>
+  <noscript>
+    <section style="max-width:760px;margin:48px auto;padding:24px;color:#141518;background:#F4F1EA;font-family:sans-serif;">
+      <h1>DeskDive: Native Rust Open-Source Alternative to OpenAI Skydive</h1>
+      <p>Single ~10–14 MB binary for Windows, macOS, and Linux. Bring any model with cursor takeover pause, Escape kill switch, and local Confirm gating.</p>
+      <p><a href="https://github.com/lymvista/DeskDive">GitHub Repository</a> | <a href="notes/">Notes</a> | <a href="openai-skydive-alternative/">Comparison</a> | <a href="zh/">Chinese</a> | <a href="ru/">Русский</a></p>
+    </section>
+  </noscript>
+
+  <script src="showcase.js"></script>
 </body>
 </html>

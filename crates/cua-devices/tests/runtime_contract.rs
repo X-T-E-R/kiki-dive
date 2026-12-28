@@ -4377,4 +4377,190 @@ async fn r2_delta_f03_f04_manual_lock_survives_pause_resume_and_window_stays_rea
     }
 }
 
+#[tokio::test]
+async fn r1_f1_saved_placeholder_phone_keeps_live_model_across_refresh_all_and_hot_reload() {
+    struct FakeAndroidAdapter;
+    impl DeviceAdapter for FakeAndroidAdapter {
+        fn adapter_id(&self) -> &'static str {
+            "android-phone"
+        }
+        fn owns_target(&self, target_key: &str) -> bool {
+            target_key.starts_with("phone:")
+        }
+        fn discover_targets(
+            &self,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, Result<Vec<TargetRecord>, DeviceError>> {
+            Box::pin(async {
+                let make = |serial: &str, model: &str| TargetRecord {
+                    key: format!("phone:{serial}"),
+                    aliases: vec![serial.to_owned()],
+                    kind: DeviceKind::AndroidPhone,
+                    label: model.to_owned(),
+                    origin: cua_devices::TargetOrigin::Discovered,
+                    saved: false,
+                    endpoints: Vec::new(),
+                    presence: cua_devices::TargetPresence::Online,
+                    connection: cua_devices::ConnectionState {
+                        phase: ConnectionPhase::Ready,
+                        generation: 1,
+                        live_ref: Some(serial.to_owned()),
+                        transport: Some("usb".into()),
+                        reason: None,
+                    },
+                    caps: cua_devices::CapabilityState {
+                        supported: vec!["observe".into(), "act".into()],
+                        usable: vec!["observe".into(), "act".into()],
+                        blocked_by: BTreeMap::new(),
+                    },
+                    last_verified_at_ms: Some(now_unix_ms()),
+                    stale_since_ms: None,
+                    geometry: None,
+                    input_domains: cua_devices::canonical_domains_for_target(&format!("phone:{serial}")),
+                    control: cua_devices::ControlState::default(),
+                    revision: 0,
+                };
+                Ok(vec![
+                    make("demo_phone_01", "ModelA_Pro"),
+                    make("demo_phone_02", "ModelB_Ultra"),
+                ])
+            })
+        }
+        fn connect(
+            &self,
+            _: &str,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, Result<AdapterConnectOutput, DeviceError>> {
+            Box::pin(async { Err(DeviceError::UnsupportedCapability { capability: "connect".into() }) })
+        }
+        fn disconnect(
+            &self,
+            _: &str,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, Result<(), DeviceError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn observe(
+            &self,
+            _: &str,
+            _: &ObserveOptions,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, Result<AdapterObserveOutput, DeviceError>> {
+            Box::pin(async { Err(DeviceError::UnsupportedCapability { capability: "observe".into() }) })
+        }
+        fn execute_steps(
+            &self,
+            _: &str,
+            _: &TargetGeometry,
+            _: u64,
+            _: Option<&FrameTransform>,
+            _: Option<&WriteFence>,
+            _: CoordinateMode,
+            _: &[ActionStep],
+            _: CancellationToken,
+        ) -> BoxFuture<'_, AdapterStepOutcome> {
+            Box::pin(async {
+                AdapterStepOutcome::FailedBeforeDispatch {
+                    completed_steps: 0,
+                    error_code: "unsupported".into(),
+                    error_message: "mock".into(),
+                }
+            })
+        }
+        fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DeviceError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let cfg_path = temp.path().join("deskdive.toml");
+    let state_path = temp.path().join("run").join("device-state.json");
+    let store = Arc::new(TomlConfigDeviceStore::new(cfg_path.clone(), state_path));
+
+    // Seed disk config with one auto-placeholder phone and one custom-nickname phone.
+    store
+        .upsert_device(SavedDeviceRecord {
+            table_key: Some("phone_placeholder".into()),
+            key: "phone:demo_phone_01".into(),
+            kind: DeviceKind::AndroidPhone,
+            label: "Android (demo_phone_01)".into(),
+            serial: Some("demo_phone_01".into()),
+            provider: Some("android".into()),
+            resource_id: None,
+            endpoints: Vec::new(),
+            metadata: BTreeMap::new(),
+        })
+        .expect("save placeholder phone");
+    store
+        .upsert_device(SavedDeviceRecord {
+            table_key: Some("phone_custom".into()),
+            key: "phone:demo_phone_02".into(),
+            kind: DeviceKind::AndroidPhone,
+            label: "My Lab Phone".into(),
+            serial: Some("demo_phone_02".into()),
+            provider: Some("android".into()),
+            resource_id: None,
+            endpoints: Vec::new(),
+            metadata: BTreeMap::new(),
+        })
+        .expect("save custom phone");
+
+    let rt = DeviceRuntime::with_store(
+        Uuid::new_v4(),
+        Arc::new(cua_devices::UnifiedDomainArbiter::new()),
+        store.clone(),
+    );
+    rt.register_adapter(Arc::new(FakeAndroidAdapter));
+
+    let label_of = |rt: &DeviceRuntime, key: &str| {
+        rt.snapshot(&CatalogScope::default())
+            .records
+            .into_iter()
+            .find(|r| r.key == key)
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .label
+    };
+
+    // 1. Steady-state `refresh_all` (runs adapter discovery + `reload_saved_devices_from_store`):
+    //    saved placeholder MUST NOT overwrite live ADB model; custom nickname MUST stay intact.
+    rt.refresh_all(CancellationToken::new()).await;
+    assert_eq!(label_of(&rt, "phone:demo_phone_01"), "ModelA_Pro");
+    assert_eq!(label_of(&rt, "phone:demo_phone_02"), "My Lab Phone");
+
+    // 2. Explicit `reload_saved_devices_from_store` (simulating hot config apply) keeps both stable.
+    rt.reload_saved_devices_from_store().expect("reload");
+    assert_eq!(label_of(&rt, "phone:demo_phone_01"), "ModelA_Pro");
+    assert_eq!(label_of(&rt, "phone:demo_phone_02"), "My Lab Phone");
+
+    // 3. Hot-edit placeholder phone to a custom nickname -> takes effect immediately and survives refresh.
+    let edited_custom = std::fs::read_to_string(&cfg_path)
+        .unwrap()
+        .replace("Android (demo_phone_01)", "Desk Test Phone");
+    std::fs::write(&cfg_path, edited_custom).unwrap();
+    rt.reload_saved_devices_from_store().expect("reload custom");
+    assert_eq!(label_of(&rt, "phone:demo_phone_01"), "Desk Test Phone");
+    rt.refresh_adapter("android-phone", CancellationToken::new())
+        .await
+        .expect("refresh custom");
+    assert_eq!(label_of(&rt, "phone:demo_phone_01"), "Desk Test Phone");
+    assert_eq!(label_of(&rt, "phone:demo_phone_02"), "My Lab Phone");
+
+    // 4. Hot-edit back to default placeholder -> immediately recovers discovered ADB model.
+    let edited_back = std::fs::read_to_string(&cfg_path)
+        .unwrap()
+        .replace("Desk Test Phone", "Android (demo_phone_01)");
+    std::fs::write(&cfg_path, edited_back).unwrap();
+    rt.reload_saved_devices_from_store().expect("reload placeholder");
+    assert_eq!(label_of(&rt, "phone:demo_phone_01"), "ModelA_Pro");
+    assert_eq!(label_of(&rt, "phone:demo_phone_02"), "My Lab Phone");
+
+    // 5. Hot-edit to empty label -> also recovers discovered ADB model.
+    let edited_empty = std::fs::read_to_string(&cfg_path)
+        .unwrap()
+        .replace("Android (demo_phone_01)", "");
+    std::fs::write(&cfg_path, edited_empty).unwrap();
+    rt.reload_saved_devices_from_store().expect("reload empty");
+    assert_eq!(label_of(&rt, "phone:demo_phone_01"), "ModelA_Pro");
+}
+
 

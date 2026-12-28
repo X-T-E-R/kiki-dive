@@ -39,7 +39,8 @@ use cua_brain::skydive::session::{
 };
 use cua_brain::skydive::transport::native_worker::{WORKER_BOOTSTRAP_ARG, run_stdio_worker_main};
 use cua_brain::skydive::transport::{
-    RtcTrackSelection, RtcTransportConfig, TransportError, TransportFuture, open_transport,
+    RtcHandshakeDiagnostics, RtcTrackSelection, RtcTransportConfig, TransportError,
+    TransportFuture, open_transport,
 };
 use cua_brain::catalog::{
     DeliveryPort, DiveToolCatalog, ToolCapability, ToolChannel, ViewFilter,
@@ -339,9 +340,68 @@ fn map_transport_error(error: TransportError, secret: Option<&str>) -> Error {
     ))
 }
 
-fn http_client(endpoint: &str) -> Result<(CprHttpClient, String), Error> {
+/// Resolve the effective SkyDive endpoint and credential env key name as a matched pair.
+///
+/// Precedence:
+/// - `SkydiveAccessMethod::Relay`: explicit `--endpoint` > non-empty
+///   `app.ui.skydive_gateway.base_url` > `SKYDIVE_DEFAULT_ENDPOINT`, paired with
+///   `app.ui.skydive_gateway.key_env` (default `CPR_SKYDIVE_CLIENT_KEY`).
+/// - `SkydiveAccessMethod::LocalOauth`: explicit `--endpoint` >
+///   `RUSTCUA_SKYDIVE_DIRECT_ENDPOINT` > `SKYDIVE_OFFICIAL_DIRECT_ENDPOINT`, paired with
+///   `SKYDIVE_OAUTH_TOKEN`.
+#[must_use]
+pub fn resolve_skydive_endpoint_and_key_env(
+    app: &DeskAppConfig,
+    explicit_endpoint: Option<&str>,
+) -> (String, String) {
+    let gateway = &app.ui.skydive_gateway;
+    let explicit = explicit_endpoint
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let gateway_key_name = gateway
+        .key_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(CPR_SKYDIVE_KEY_ENV)
+        .to_owned();
+    match app.skydive.access_method {
+        SkydiveAccessMethod::LocalOauth => {
+            let direct_endpoint = explicit
+                .or_else(|| {
+                    std::env::var(SKYDIVE_DIRECT_ENDPOINT_ENV)
+                        .ok()
+                        .map(|v| v.trim().to_owned())
+                        .filter(|v| !v.is_empty())
+                })
+                .unwrap_or_else(|| SKYDIVE_OFFICIAL_DIRECT_ENDPOINT.to_owned());
+            (direct_endpoint, SKYDIVE_OAUTH_TOKEN_ENV.to_owned())
+        }
+        SkydiveAccessMethod::Relay => {
+            let relay_endpoint = explicit
+                .or_else(|| {
+                    let configured = gateway.base_url.trim();
+                    (!configured.is_empty()).then(|| configured.to_owned())
+                })
+                .unwrap_or_else(|| SKYDIVE_DEFAULT_ENDPOINT.to_owned());
+            (relay_endpoint, gateway_key_name)
+        }
+    }
+}
+
+/// Resolve the effective SkyDive endpoint URL from explicit override, config, or default.
+#[must_use]
+pub fn resolve_skydive_endpoint(app: &DeskAppConfig, explicit_endpoint: Option<&str>) -> String {
+    resolve_skydive_endpoint_and_key_env(app, explicit_endpoint).0
+}
+
+fn http_client_with_key_env(
+    endpoint: &str,
+    key_env: Option<&str>,
+) -> Result<(CprHttpClient, String), Error> {
     let endpoint = validate_skydive_endpoint(endpoint)?;
-    let credential = skydive_credential()?;
+    let credential = skydive_credential_with_env(key_env)?;
     let secret = credential.expose().to_owned();
     let config = CprClientConfig::new(secret.clone()).with_base_url(endpoint);
     let client = CprHttpClient::new(config)
@@ -349,22 +409,38 @@ fn http_client(endpoint: &str) -> Result<(CprHttpClient, String), Error> {
     Ok((client, secret))
 }
 
-/// Fetch the primary TBO selection (P2).
-pub async fn fetch_primary_dot(endpoint: &str) -> Result<PrimaryDotResponse, Error> {
-    let (client, secret) = http_client(endpoint)?;
+/// Fetch the primary TBO selection (P2) using an optional custom credential env key.
+pub async fn fetch_primary_dot_with_key_env(
+    endpoint: &str,
+    key_env: Option<&str>,
+) -> Result<PrimaryDotResponse, Error> {
+    let (client, secret) = http_client_with_key_env(endpoint, key_env)?;
     client
         .fetch_primary_dot()
         .await
         .map_err(|error| map_cpr_error_with_secret(error, Some(&secret)))
 }
 
-/// Fetch the account usage snapshot (P3).
-pub async fn fetch_wham_usage(endpoint: &str) -> Result<WhamUsageResponse, Error> {
-    let (client, secret) = http_client(endpoint)?;
+/// Fetch the primary TBO selection (P2).
+pub async fn fetch_primary_dot(endpoint: &str) -> Result<PrimaryDotResponse, Error> {
+    fetch_primary_dot_with_key_env(endpoint, None).await
+}
+
+/// Fetch the account usage snapshot (P3) using an optional custom credential env key.
+pub async fn fetch_wham_usage_with_key_env(
+    endpoint: &str,
+    key_env: Option<&str>,
+) -> Result<WhamUsageResponse, Error> {
+    let (client, secret) = http_client_with_key_env(endpoint, key_env)?;
     client
         .fetch_wham_usage()
         .await
         .map_err(|error| map_cpr_error_with_secret(error, Some(&secret)))
+}
+
+/// Fetch the account usage snapshot (P3).
+pub async fn fetch_wham_usage(endpoint: &str) -> Result<WhamUsageResponse, Error> {
+    fetch_wham_usage_with_key_env(endpoint, None).await
 }
 
 /// What is sent. People paste logs into a description, and logs may hold keys.
@@ -381,6 +457,24 @@ fn feedback_request(
     FeedbackRequest::new(cause, redact_text(description), share_email, session)
 }
 
+/// Submit user feedback (P4) using an optional custom credential env key.
+pub async fn submit_feedback_with_key_env(
+    endpoint: &str,
+    key_env: Option<&str>,
+    cause: FeedbackCause,
+    description: &str,
+    share_email: bool,
+    session_id: Option<&str>,
+) -> Result<FeedbackReceipt, Error> {
+    let (client, secret) = http_client_with_key_env(endpoint, key_env)?;
+    let request = feedback_request(cause, description, share_email, session_id)
+        .map_err(|error| map_cpr_error_with_secret(error, Some(&secret)))?;
+    client
+        .submit_feedback(&request)
+        .await
+        .map_err(|error| map_cpr_error_with_secret(error, Some(&secret)))
+}
+
 /// Submit user feedback (P4).
 pub async fn submit_feedback(
     endpoint: &str,
@@ -389,13 +483,7 @@ pub async fn submit_feedback(
     share_email: bool,
     session_id: Option<&str>,
 ) -> Result<FeedbackReceipt, Error> {
-    let (client, secret) = http_client(endpoint)?;
-    let request = feedback_request(cause, description, share_email, session_id)
-        .map_err(|error| map_cpr_error_with_secret(error, Some(&secret)))?;
-    client
-        .submit_feedback(&request)
-        .await
-        .map_err(|error| map_cpr_error_with_secret(error, Some(&secret)))
+    submit_feedback_with_key_env(endpoint, None, cause, description, share_email, session_id).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1317,6 +1405,10 @@ pub struct SkydiveRuntimeOptions {
     pub mounted_phone_adapter: Option<Arc<cua_targets::AndroidPhoneAdapter>>,
     /// Shared healthy remote providers discovered during target wiring (reused by Mosaic `remote:*`).
     pub mounted_remote_providers: Option<Vec<Arc<cua_targets::UuRemoteBusClient>>>,
+    /// Optional override for `kiki.cua.provider.v1` bus directory used by Mosaic `remote:*` discovery.
+    pub remote_bus_dir_override: Option<PathBuf>,
+    /// Optional per-task target scope (carries Operator v2 `action_delivery_tracker` and `observe_only`).
+    pub mount_target_scope: Option<crate::tool_wiring::MountTargetScope>,
     /// Optional Operator-mode session guard enforcing observe_only, rev-gated input, and graceful final close.
     pub operator_guard: Option<cua_brain::skydive::OperatorSessionGuard>,
     /// Use an ephemeral in-memory `SkydiveStateStore` and skip shared `skydive-session.json` / process Ctrl-C.
@@ -1381,6 +1473,8 @@ impl From<SkydiveConnectOptions> for SkydiveRuntimeOptions {
             remote_desktop_enabled: true,
             mounted_phone_adapter: None,
             mounted_remote_providers: None,
+            remote_bus_dir_override: None,
+            mount_target_scope: None,
             operator_guard: None,
             in_memory_state_store: false,
             require_send_user_message: false,
@@ -1660,48 +1754,8 @@ pub async fn build_production_runtime_with_gate(
     let skydive = &app.skydive;
     let gateway = &app.ui.skydive_gateway;
 
-    // Resolve endpoint and credential as a matched pair based on `access_method`.
-    // Local OAuth NEVER pairs the user's OAuth token with a custom relay URL or
-    // silently falls back to a relay API key.
-    let gateway_key_name = gateway
-        .key_env
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .unwrap_or(CPR_SKYDIVE_KEY_ENV)
-        .to_owned();
-    let (endpoint_raw, credential_key_env) = match skydive.access_method {
-        SkydiveAccessMethod::LocalOauth => {
-            let direct_endpoint = overrides
-                .endpoint
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned)
-                .or_else(|| {
-                    std::env::var(SKYDIVE_DIRECT_ENDPOINT_ENV)
-                        .ok()
-                        .map(|v| v.trim().to_owned())
-                        .filter(|v| !v.is_empty())
-                })
-                .unwrap_or_else(|| SKYDIVE_OFFICIAL_DIRECT_ENDPOINT.to_owned());
-            (direct_endpoint, SKYDIVE_OAUTH_TOKEN_ENV.to_owned())
-        }
-        SkydiveAccessMethod::Relay => {
-            let relay_endpoint = overrides
-                .endpoint
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned)
-                .or_else(|| {
-                    let configured = gateway.base_url.trim();
-                    (!configured.is_empty()).then(|| configured.to_owned())
-                })
-                .unwrap_or_else(|| SKYDIVE_DEFAULT_ENDPOINT.to_owned());
-            (relay_endpoint, gateway_key_name)
-        }
-    };
+    let (endpoint_raw, credential_key_env) =
+        resolve_skydive_endpoint_and_key_env(app, overrides.endpoint.as_deref());
     let endpoint = validate_skydive_endpoint(&endpoint_raw)?;
     // Presence check up front so the caller reports `skydive_credential_missing`
     // before touching E1 or the network; key validity is still enforced by
@@ -2004,7 +2058,19 @@ pub async fn build_production_runtime_with_gate(
         android_device_enabled,
         remote_desktop_enabled,
         mounted_phone_adapter: mounted.android_adapter,
-        mounted_remote_providers: remote_desktop_enabled.then_some(mounted.remote_providers),
+        // S2: Only pass `Some(mounted.remote_providers)` when remote bus discovery actually
+        // ran during target wiring. When `MountTargetScope.allow_remote == false` (e.g.
+        // SkyDive Operator mode where remote tools stay unmounted while the authorized
+        // `remote:<canonical>` surface tile still needs live frames), keep `None` so
+        // `surfaces/mod.rs` discovers the authorized remote provider instead of treating
+        // an unprobed empty vec as `Some([])` -> `OfflineStubSource`.
+        mounted_remote_providers: (remote_desktop_enabled && mounted.remote_providers_discovered)
+            .then_some(mounted.remote_providers),
+        remote_bus_dir_override: overrides
+            .mount_scope
+            .as_ref()
+            .and_then(|s| s.remote_bus_dir_override.clone()),
+        mount_target_scope: overrides.mount_scope.clone(),
         operator_guard: None,
         in_memory_state_store: overrides.in_memory_state_store || overrides.operator_mode,
         require_send_user_message: overrides.operator_mode,
@@ -2335,6 +2401,29 @@ impl SkydiveRtcTransport for GracefulCancelTransport {
 
     fn stats(&self) -> TransportFuture<'_, TransportStats> {
         self.inner.stats()
+    }
+
+    fn handshake_diagnostics(&self) -> Option<RtcHandshakeDiagnostics> {
+        self.inner.handshake_diagnostics()
+    }
+
+    fn refresh_handshake_diagnostics(
+        &self,
+    ) -> TransportFuture<'_, Option<RtcHandshakeDiagnostics>> {
+        Box::pin(async move {
+            if self.cancel.is_cancelled() {
+                return Ok(self.inner.handshake_diagnostics());
+            }
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => Ok(self.inner.handshake_diagnostics()),
+                refreshed = self.inner.refresh_handshake_diagnostics() => refreshed,
+            }
+        })
+    }
+
+    fn flush_before_close(&self, max_wait: Duration) -> TransportFuture<'_, ()> {
+        self.inner.flush_before_close(max_wait)
     }
 
     fn close(&self) -> TransportFuture<'_, ()> {
@@ -2752,6 +2841,7 @@ pub(crate) async fn run_connect_with_runtime_with_e1_ready(
             wireless_phones: runtime.wireless_phones.clone(),
             remote_enabled: runtime.remote_desktop_enabled,
             remote_providers: runtime.mounted_remote_providers.clone(),
+            remote_bus_dir_override: runtime.remote_bus_dir_override.clone(),
         };
         let router = crate::surfaces::assemble_surface_router(
             plan,
@@ -2761,6 +2851,17 @@ pub(crate) async fn run_connect_with_runtime_with_e1_ready(
         )
         .await
         .map_err(|err| coded(ExitStatusCode::Config, "surface_router_init_failed", err))?;
+        if let Some((tile_id, reason)) = router.sole_required_remote_offline() {
+            router.shutdown().await;
+            if let Some(ref handle) = e1_handle {
+                let _ = handle.release_lease();
+            }
+            return Err(coded(
+                ExitStatusCode::Unavailable,
+                "remote_target_unavailable",
+                format!("Remote surface tile '{tile_id}' is unavailable: {reason}"),
+            ));
+        }
         dispatcher = dispatcher.with_surface_dispatch(
             Arc::clone(&router) as Arc<dyn cua_brain::skydive::SurfaceDispatch>,
         );
@@ -2837,9 +2938,25 @@ pub(crate) async fn run_connect_with_runtime_with_e1_ready(
         .map(|(name, reason)| format!("{name} ({reason})"))
         .collect();
     if let Some(ref router) = surface_router {
+        let scope = runtime.mount_target_scope.as_ref();
+        let observe_only = scope.is_some_and(|s| s.observe_only);
+        let controller: Arc<dyn cua_brain::skydive::SurfaceToolController> = match scope {
+            Some(scope) if scope.action_delivery_tracker.is_some() || scope.observe_only => {
+                Arc::new(
+                    TrackedSurfaceToolController::new(
+                        Arc::clone(router) as Arc<dyn cua_brain::skydive::SurfaceToolController>,
+                        scope.action_delivery_tracker.clone(),
+                        scope.observe_only,
+                        scope.target_label.clone(),
+                    )
+                    .with_tile_targets(router.tile_target_map()),
+                )
+            }
+            _ => Arc::clone(router) as Arc<dyn cua_brain::skydive::SurfaceToolController>,
+        };
         let surface_exec = Arc::new(cua_brain::skydive::SurfaceToolExecutor::new(
-            Arc::clone(router) as Arc<dyn cua_brain::skydive::SurfaceToolController>,
-            router.has_controllable_tile(),
+            controller,
+            router.has_controllable_tile() && !observe_only,
         ));
         tool_router
             .register_executor(surface_exec as Arc<dyn SkydiveToolExecutor>)
@@ -3251,6 +3368,139 @@ impl Drop for SessionFileGuard {
         if matches {
             let _ = std::fs::remove_file(&self.path);
         }
+    }
+}
+
+/// Thin [`cua_brain::skydive::SurfaceToolController`] decorator wiring SkyDive
+/// `surface_input` executions into the host-owned [`OperatorActionDeliveryTracker`]
+/// while passing `surface_manage` (view/zoom/list/focus) straight through without
+/// inflating `actions_executed`.
+pub(crate) struct TrackedSurfaceToolController {
+    inner: Arc<dyn cua_brain::skydive::SurfaceToolController>,
+    tracker: Option<Arc<crate::tool_wiring::OperatorActionDeliveryTracker>>,
+    observe_only: bool,
+    target_label: Option<String>,
+    tile_targets: std::collections::HashMap<String, String>,
+}
+
+impl TrackedSurfaceToolController {
+    pub(crate) fn new(
+        inner: Arc<dyn cua_brain::skydive::SurfaceToolController>,
+        tracker: Option<Arc<crate::tool_wiring::OperatorActionDeliveryTracker>>,
+        observe_only: bool,
+        target_label: Option<String>,
+    ) -> Self {
+        Self {
+            inner,
+            tracker,
+            observe_only,
+            target_label,
+            tile_targets: std::collections::HashMap::new(),
+        }
+    }
+
+    pub(crate) fn with_tile_targets(
+        mut self,
+        tile_targets: std::collections::HashMap<String, String>,
+    ) -> Self {
+        self.tile_targets = tile_targets;
+        self
+    }
+
+    fn resolve_target(&self, tile: &str) -> String {
+        if let Some(bound) = self
+            .tile_targets
+            .get(tile)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return bound.to_owned();
+        }
+        if !self.tile_targets.is_empty() {
+            return format!("tile:{tile}");
+        }
+        self.target_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("mosaic"))
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("tile:{tile}"))
+    }
+}
+
+struct InFlightSurfaceInputGuard {
+    tracker: Arc<crate::tool_wiring::OperatorActionDeliveryTracker>,
+    call_id: String,
+    target: String,
+    armed: bool,
+}
+
+impl Drop for InFlightSurfaceInputGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.tracker
+            .push_record(deskdive::daemon::ActionDeliveryRecord {
+                call_id: self.call_id.clone(),
+                action_index: 0,
+                target: self.target.clone(),
+                delivery: deskdive::daemon::ActionDeliveryStatus::DeliveryUncertain,
+                retry: deskdive::daemon::ActionRetrySafety::Unsafe,
+                next: Some("read_only_verify_before_retry".to_owned()),
+                detail: Some("surface_input interrupted while in flight".to_owned()),
+            });
+    }
+}
+
+impl cua_brain::skydive::SurfaceToolController for TrackedSurfaceToolController {
+    fn manage(
+        &self,
+        req: cua_brain::skydive::SurfaceManageRequest,
+    ) -> cua_brain::skydive::SessionFuture<'_, Result<serde_json::Value, (String, String)>> {
+        self.inner.manage(req)
+    }
+
+    fn input(
+        &self,
+        req: cua_brain::skydive::SurfaceInputRequest,
+    ) -> cua_brain::skydive::SessionFuture<'_, Result<serde_json::Value, (String, String)>> {
+        let target = self.resolve_target(&req.tile);
+        let op_name = format!("surface_input:{}", req.op);
+        let tracker = self.tracker.clone();
+        let observe_only = self.observe_only;
+        Box::pin(async move {
+            if observe_only {
+                let err = (
+                    "observe_only".to_owned(),
+                    format!(
+                        "surface_input rejected for tile '{}' in observe_only mode",
+                        req.tile
+                    ),
+                );
+                if let Some(ref t) = tracker {
+                    let call_id = t.allocate_call_id(&op_name);
+                    t.record_surface_input_result(&call_id, &target, &Err(err.clone()));
+                }
+                return Err(err);
+            }
+            if let Some(t) = tracker {
+                let call_id = t.allocate_call_id(&op_name);
+                let mut guard = InFlightSurfaceInputGuard {
+                    tracker: Arc::clone(&t),
+                    call_id: call_id.clone(),
+                    target: target.clone(),
+                    armed: true,
+                };
+                let res = self.inner.input(req).await;
+                guard.armed = false;
+                t.record_surface_input_result(&call_id, &target, &res);
+                res
+            } else {
+                self.inner.input(req).await
+            }
+        })
     }
 }
 
@@ -3868,5 +4118,197 @@ mod graceful_cancel_tests {
         );
         wrapped.close().await.expect("close delegates");
         assert!(inner_probe.closed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn resolve_skydive_endpoint_prefers_cli_then_gateway_config_then_default() {
+        let mut app = DeskAppConfig::default();
+        app.skydive.access_method = SkydiveAccessMethod::Relay;
+        app.ui.skydive_gateway.base_url = "https://relay.custom.test/v1".to_owned();
+        app.ui.skydive_gateway.key_env = Some("CUSTOM_SKYDIVE_KEY".to_owned());
+
+        // 1. Explicit --endpoint wins over config base_url
+        let (ep1, key1) =
+            resolve_skydive_endpoint_and_key_env(&app, Some("https://override.test/api"));
+        assert_eq!(ep1, "https://override.test/api");
+        assert_eq!(key1, "CUSTOM_SKYDIVE_KEY");
+
+        // 2. No --endpoint uses [ui.skydive_gateway].base_url (not relay.example.invalid)
+        let (ep2, key2) = resolve_skydive_endpoint_and_key_env(&app, None);
+        assert_eq!(ep2, "https://relay.custom.test/v1");
+        assert_eq!(key2, "CUSTOM_SKYDIVE_KEY");
+
+        // 3. Blank config base_url falls back to SKYDIVE_DEFAULT_ENDPOINT
+        app.ui.skydive_gateway.base_url = "   ".to_owned();
+        app.ui.skydive_gateway.key_env = Some("  ".to_owned());
+        let (ep3, key3) = resolve_skydive_endpoint_and_key_env(&app, None);
+        assert_eq!(ep3, SKYDIVE_DEFAULT_ENDPOINT);
+        assert_eq!(key3, CPR_SKYDIVE_KEY_ENV);
+
+        // 4. LocalOauth with explicit --endpoint overrides default direct endpoint
+        app.skydive.access_method = SkydiveAccessMethod::LocalOauth;
+        let (ep4, _) = resolve_skydive_endpoint_and_key_env(&app, Some("https://direct.test"));
+        assert_eq!(ep4, "https://direct.test");
+    }
+
+    struct DiagnosticsTransport {
+        cached: RtcHandshakeDiagnostics,
+        refreshed: RtcHandshakeDiagnostics,
+        block_refresh: AtomicBool,
+        refresh_calls: std::sync::atomic::AtomicUsize,
+        flush_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl SkydiveRtcTransport for DiagnosticsTransport {
+        fn selection(&self) -> RtcTrackSelection {
+            RtcTrackSelection::NativeRust
+        }
+
+        fn create_offer(&self) -> TransportFuture<'_, String> {
+            Box::pin(async { Ok("offer".to_owned()) })
+        }
+
+        fn set_answer(&self, _sdp: String) -> TransportFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn send_event(&self, _json: String) -> TransportFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn recv_event(&self) -> TransportFuture<'_, Option<TransportEvent>> {
+            Box::pin(std::future::pending())
+        }
+
+        fn push_video_rgb_or_i420(
+            &self,
+            _format: VideoPixelFormat,
+            _width: u32,
+            _height: u32,
+            _data: Vec<u8>,
+        ) -> TransportFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn push_audio_pcm16(&self, _samples: Vec<i16>) -> TransportFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn request_keyframe(&self) -> TransportFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn stats(&self) -> TransportFuture<'_, TransportStats> {
+            Box::pin(async { Ok(TransportStats::default()) })
+        }
+
+        fn handshake_diagnostics(&self) -> Option<RtcHandshakeDiagnostics> {
+            Some(self.cached.clone())
+        }
+
+        fn refresh_handshake_diagnostics(
+            &self,
+        ) -> TransportFuture<'_, Option<RtcHandshakeDiagnostics>> {
+            self.refresh_calls.fetch_add(1, Ordering::SeqCst);
+            if self.block_refresh.load(Ordering::SeqCst) {
+                return Box::pin(std::future::pending());
+            }
+            let snap = self.refreshed.clone();
+            Box::pin(async move { Ok(Some(snap)) })
+        }
+
+        fn flush_before_close(&self, _max_wait: Duration) -> TransportFuture<'_, ()> {
+            self.flush_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+
+        fn close(&self) -> TransportFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn graceful_cancel_transport_forwards_handshake_diagnostics_and_honors_cancel() {
+        let mut cached = RtcHandshakeDiagnostics::default();
+        cached.ice_connection_state = "checking".to_owned();
+        cached.dtls_state = "new".to_owned();
+        cached.ice_selected_pair = false;
+
+        let mut refreshed = cached.clone();
+        refreshed.ice_connection_state = "connected".to_owned();
+        refreshed.dtls_state = "connecting".to_owned();
+        refreshed.ice_selected_pair = true;
+
+        let inner = Arc::new(DiagnosticsTransport {
+            cached: cached.clone(),
+            refreshed: refreshed.clone(),
+            block_refresh: AtomicBool::new(false),
+            refresh_calls: std::sync::atomic::AtomicUsize::new(0),
+            flush_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let cancel = CancellationToken::new();
+        let wrapped = GracefulCancelTransport {
+            inner: Arc::clone(&inner) as Arc<dyn SkydiveRtcTransport>,
+            cancel: cancel.clone(),
+            injected_closed: AtomicBool::new(false),
+        };
+
+        // 1. Synchronous cached snapshot forwards inner snapshot instead of None.
+        let sync_snap = wrapped
+            .handshake_diagnostics()
+            .expect("wrapped handshake_diagnostics must forward inner snapshot");
+        assert_eq!(sync_snap.ice_connection_state, "checking");
+        assert_eq!(sync_snap.dtls_state, "new");
+        assert!(!sync_snap.ice_selected_pair);
+
+        // 2. Live async refresh forwards inner refreshed state (e.g. dtls=connecting, selected_pair=true).
+        let live_snap = wrapped
+            .refresh_handshake_diagnostics()
+            .await
+            .expect("refresh succeeds")
+            .expect("wrapped refresh_handshake_diagnostics must return live inner snapshot");
+        assert_eq!(live_snap.ice_connection_state, "connected");
+        assert_eq!(live_snap.dtls_state, "connecting");
+        assert!(live_snap.ice_selected_pair);
+        assert_eq!(inner.refresh_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Cancellation interrupts an in-flight slow refresh and returns cached snapshot immediately.
+        inner.block_refresh.store(true, Ordering::SeqCst);
+        let cancel_trigger = cancel.clone();
+        let trigger = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            cancel_trigger.cancel();
+        });
+        let cancelled_snap = tokio::time::timeout(
+            Duration::from_secs(1),
+            wrapped.refresh_handshake_diagnostics(),
+        )
+        .await
+        .expect("cancel must abort blocked refresh promptly")
+        .expect("cancelled refresh returns Ok")
+        .expect("cancelled refresh returns cached snapshot");
+        trigger.await.expect("cancel task");
+        assert_eq!(cancelled_snap, cached);
+        assert_eq!(inner.refresh_calls.load(Ordering::SeqCst), 2);
+
+        // 4. Already-cancelled transport returns cached snapshot immediately without calling inner refresh.
+        let post_cancel_snap = wrapped
+            .refresh_handshake_diagnostics()
+            .await
+            .expect("post-cancel refresh succeeds")
+            .expect("post-cancel refresh returns cached snapshot");
+        assert_eq!(post_cancel_snap, cached);
+        assert_eq!(
+            inner.refresh_calls.load(Ordering::SeqCst),
+            2,
+            "already-cancelled refresh must return cached snapshot without re-invoking inner refresh"
+        );
+
+        // 5. flush_before_close delegates to inner transport.
+        wrapped
+            .flush_before_close(Duration::from_millis(50))
+            .await
+            .expect("flush succeeds");
+        assert_eq!(inner.flush_calls.load(Ordering::SeqCst), 1);
     }
 }

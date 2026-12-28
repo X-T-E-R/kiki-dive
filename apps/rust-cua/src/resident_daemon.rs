@@ -158,12 +158,11 @@ fn bind_runtime(
 ///
 /// - `overlay_override`: test/explicit override wins.
 /// - `headless == true`: `NoopOverlay` (no GUI windows).
-/// - `embedded == true && !headless`: mounts the unified `deskdive::overlay::NativeOverlay`
-///   in `feedback_only = true` mode (single click-through `WDA_EXCLUDEFROMCAPTURE` canvas
-///   HWND backed by `HudOverlayEngine`, no pill or panel beside the app's own capsule).
-/// - `!embedded && !headless`: mounts the unified `deskdive::overlay::NativeOverlay` with
-///   both the standalone pill/panel and `HudOverlayEngine` sharing one worker thread and
-///   one canvas HWND (no duplicate HUD window or double rendering).
+/// - `!headless` (both embedded desktop app and standalone CLI daemon): mounts the unified
+///   `deskdive::overlay::NativeOverlay` in `feedback_only = true` mode (single click-through
+///   `WDA_EXCLUDEFROMCAPTURE` canvas HWND backed by `HudOverlayEngine`, never spawning the
+///   legacy DeskDive pill/panel window; desktop tray, floating orb, and floating bar belong
+///   exclusively to `kiki-dive`).
 ///
 /// If native overlay construction fails on a headless or constrained desktop session,
 /// logs a warning and degrades honestly to [`overlay::NoopOverlay`] instead of aborting
@@ -190,18 +189,21 @@ pub fn build_daemon_overlay(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DaemonOverlayMode {
     HeadlessNoop,
-    EmbeddedFeedbackOnly,
-    StandaloneUnified,
+    FeedbackOnly,
 }
 
-fn select_daemon_overlay_mode(headless: bool, embedded: bool) -> DaemonOverlayMode {
+fn select_daemon_overlay_mode(headless: bool, _embedded: bool) -> DaemonOverlayMode {
     if headless {
         DaemonOverlayMode::HeadlessNoop
-    } else if embedded {
-        DaemonOverlayMode::EmbeddedFeedbackOnly
     } else {
-        DaemonOverlayMode::StandaloneUnified
+        DaemonOverlayMode::FeedbackOnly
     }
+}
+
+/// Standalone CLI daemons never mount the legacy DeskDive Win32 tray; desktop tray,
+/// floating orb, floating bar, and settings UI belong exclusively to `kiki-dive`.
+const fn should_mount_legacy_tray(_headless: bool, _embedded: bool) -> bool {
+    false
 }
 
 /// Same as [`build_daemon_overlay`], additionally binding the shared resident
@@ -235,7 +237,7 @@ fn open_daemon_overlay(
     if mode == DaemonOverlayMode::HeadlessNoop {
         return (Arc::new(overlay::NoopOverlay::new()), None);
     }
-    hud.feedback_only = mode == DaemonOverlayMode::EmbeddedFeedbackOnly;
+    hud.feedback_only = true;
     hud.initial_feedback = Some(app.ui.feedback.clone());
     let (overlay, outcome) =
         overlay_or_reason(overlay::platform_overlay_with_options_and_hub(hud, event_hub));
@@ -320,6 +322,159 @@ pub struct Backends {
     pub desktop: Option<Arc<dyn desktop::DesktopBackend>>,
     /// Optional custom Operator runner (defaults to `FormBOperatorRunner::new()`).
     pub operator_runner: Option<Arc<dyn deskdive::daemon::OperatorRunner>>,
+}
+
+/// Normalize a filesystem path into a user-facing string, stripping the
+/// Windows `\\?\` verbatim extended-length prefix when present.
+#[must_use]
+pub fn clean_host_path_string(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{unc}");
+        }
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            return stripped.to_owned();
+        }
+    }
+    raw.into_owned()
+}
+
+/// Build [`deskdive::daemon::HostIdentityInfo`] for the current process with an explicit
+/// product/host version (e.g. `0.6.0` for `kiki-dive` desktop host vs `0.1.0` for `rust-cua` CLI).
+#[must_use]
+pub fn host_identity_with_version(
+    host_kind: &str,
+    build_version: impl Into<String>,
+) -> deskdive::daemon::HostIdentityInfo {
+    let host_exe = std::env::current_exe()
+        .ok()
+        .map(|exe| exe.canonicalize().unwrap_or(exe))
+        .map(|exe| clean_host_path_string(&exe));
+    deskdive::daemon::HostIdentityInfo {
+        host_kind: host_kind.to_owned(),
+        host_exe,
+        build_version: Some(build_version.into()),
+    }
+}
+
+/// Build the default [`deskdive::daemon::HostIdentityInfo`] for the `rust-cua` process.
+#[must_use]
+pub fn default_host_identity(host_kind: &str) -> deskdive::daemon::HostIdentityInfo {
+    host_identity_with_version(host_kind, env!("CARGO_PKG_VERSION"))
+}
+
+/// Mounted `cua-devices` sub-endpoint bound to a resident [`DaemonServer`],
+/// owning both its background listener task and its RAII `device-ipc.runtime.json` guard.
+pub struct MountedDeviceIpc {
+    pub endpoint: PathBuf,
+    pub runtime: Arc<cua_devices::DeviceRuntime>,
+    pub task: tokio::task::JoinHandle<std::io::Result<()>>,
+    runtime_file_guard: Option<crate::device_runtime_file::DeviceRuntimeFileGuard>,
+}
+
+impl MountedDeviceIpc {
+    /// Wait for the device IPC listener to stop (after the shared cancellation token
+    /// has fired), then deterministically remove `device-ipc.runtime.json` if still owned
+    /// by this runtime instance.
+    pub async fn shutdown(mut self, timeout: std::time::Duration) {
+        if tokio::time::timeout(timeout, &mut self.task).await.is_err() {
+            self.task.abort();
+            let _ = self.task.await;
+        }
+        drop(self.runtime_file_guard.take());
+    }
+
+    fn abort_and_cleanup(mut self) {
+        self.task.abort();
+        drop(self.runtime_file_guard.take());
+    }
+}
+
+/// Single shared assembly primitive used by both standalone CLI `daemon run` and
+/// embedded desktop GUI (`kiki-desktop-core`) to mount `DeviceIpcServer`, advertise
+/// its endpoint & live capabilities on `DaemonServer`, spawn its listener, and write
+/// `run/device-ipc.runtime.json`.
+pub fn mount_resident_device_ipc(
+    server: &DaemonServer,
+    device_runtime: Arc<cua_devices::DeviceRuntime>,
+    main_endpoint: &Path,
+    config_path: &Path,
+) -> Result<MountedDeviceIpc, Error> {
+    let device_endpoint = cua_devices::device_endpoint_for_main(main_endpoint);
+    // Generate a process-local trusted host token so untrusted external IPC clients
+    // cannot impersonate Human/System takeover or emergency-stop clears, while trusted
+    // local host UIs discover it via `run/device-ipc.runtime.json` (0o600 on Unix,
+    // never written to `deskdive.toml`, stdout, or logs).
+    let host_control_token = uuid::Uuid::new_v4().to_string();
+    let device_server = cua_devices::DeviceIpcServer::new(
+        device_endpoint.clone(),
+        Arc::clone(&device_runtime),
+        server.cancellation_token(),
+    )
+    .with_host_control_token(host_control_token.clone());
+    server.set_device_ipc_info(deskdive::daemon::DeviceIpcAdvertisedInfo {
+        endpoint: device_endpoint.to_string_lossy().into_owned(),
+        protocol_version: cua_devices::DEVICE_IPC_PROTOCOL_VERSION,
+        capabilities: device_server.capabilities(),
+        runtime_instance_id: device_runtime.runtime_instance().to_string(),
+    });
+    server.set_device_capabilities_provider(device_server.capabilities_provider());
+    let task = device_server.spawn()?;
+    let runtime_file_guard = match crate::device_runtime_file::DeviceRuntimeFileGuard::write_for_config(
+        config_path,
+        &device_endpoint,
+        device_runtime.runtime_instance(),
+        &host_control_token,
+    ) {
+        Ok(guard) => guard,
+        Err(err) => {
+            task.abort();
+            return Err(Box::new(err));
+        }
+    };
+    Ok(MountedDeviceIpc {
+        endpoint: device_endpoint,
+        runtime: device_runtime,
+        task,
+        runtime_file_guard: Some(runtime_file_guard),
+    })
+}
+
+/// Bind and spawn BOTH the main resident IPC server and the companion `cua-devices`
+/// sub-endpoint through one coordinated lifecycle handle.
+///
+/// When `server.cancellation_token()` is cancelled (or the main IPC loop exits), the
+/// returned task awaits the device IPC shutdown and deterministically cleans up
+/// `run/device-ipc.runtime.json` for this runtime instance.
+pub fn spawn_resident_ipc_servers(
+    main_endpoint: PathBuf,
+    server: DaemonServer,
+    device_runtime: Arc<cua_devices::DeviceRuntime>,
+    config_path: PathBuf,
+) -> Result<tokio::task::JoinHandle<std::io::Result<()>>, Error> {
+    let mounted = mount_resident_device_ipc(&server, device_runtime, &main_endpoint, &config_path)?;
+    let main_handle = match deskdive::daemon::spawn_ipc_server(main_endpoint, server.clone()) {
+        Ok(handle) => handle,
+        Err(err) => {
+            server.cancellation_token().cancel();
+            mounted.abort_and_cleanup();
+            return Err(Box::new(err));
+        }
+    };
+    let cancel = server.cancellation_token();
+    Ok(tokio::spawn(async move {
+        let main_res = match main_handle.await {
+            Ok(res) => res,
+            Err(join_err) => Err(std::io::Error::other(format!(
+                "resident main IPC task failed: {join_err}"
+            ))),
+        };
+        cancel.cancel();
+        mounted.shutdown(std::time::Duration::from_secs(10)).await;
+        main_res
+    }))
 }
 
 /// [`launch_resident_daemon`] with some of the devices replaced.
@@ -640,7 +795,7 @@ pub async fn launch_resident_daemon_with_device_runtime(
         &app,
         ledger,
         Some(&hud),
-        (!headless && !embedded).then(deskdive::tray::platform_tray),
+        should_mount_legacy_tray(headless, embedded).then(deskdive::tray::platform_tray),
         claim,
         Some(Arc::clone(&desktop)),
     )?
@@ -665,7 +820,8 @@ pub async fn launch_resident_daemon_with_device_runtime(
     if !migration.imported_keys.is_empty() {
         tracing::info!(
             count = migration.imported_keys.len(),
-            "imported non-secret legacy device records into deskdive.toml"
+            path = %device_config_path.display(),
+            "imported non-secret legacy device records into config.toml"
         );
     }
     if !migration.warnings.is_empty() {
@@ -701,12 +857,38 @@ pub async fn launch_resident_daemon_with_device_runtime(
         deadband_px: app.control.coexistence.deadband_px,
         last_actor_wins: false,
     });
-    // Refresh local desktop synchronously so `local:primary` is online before the first
-    // IPC connection; run full multi-family discovery in the background so slow external
-    // CLIs (`uuyc-cli`/`v42`/`adb`) never block daemon readiness.
-    let _ = device_runtime
+    // Refresh local desktop and a fast bounded Android ADB pass synchronously so
+    // `local:primary` and already-connected `phone:<serial>` devices are online on
+    // the first IPC connection; run full multi-family discovery in the background so
+    // slow external CLIs (`uuyc-cli`/`v42`) never block daemon readiness.
+    if let Err(err) = device_runtime
         .refresh_adapter("local-desktop", tokio_util::sync::CancellationToken::new())
-        .await;
+        .await
+    {
+        tracing::warn!(%err, "local-desktop startup refresh failed");
+    }
+    {
+        let android_cancel = tokio_util::sync::CancellationToken::new();
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(1_200),
+            device_runtime.refresh_adapter("android-phone", android_cancel.clone()),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(%err, "android-phone startup discovery failed");
+            }
+            Err(_) => {
+                device_runtime.note_adapter_refresh_error(
+                    "android-phone",
+                    "android-phone startup discovery timed out after 1200ms",
+                );
+                tracing::warn!("android-phone startup discovery timed out after 1200ms");
+            }
+        }
+        android_cancel.cancel();
+    }
     {
         let bg_runtime = Arc::clone(&device_runtime);
         let bg_cancel = server.cancellation_token();
@@ -928,9 +1110,12 @@ pub async fn launch_resident_daemon_with_device_runtime(
         }));
     }
     server = server.with_recording(recording_controller);
-    server = server.with_operator(
-        operator_override.unwrap_or_else(|| Arc::new(crate::operator::FormBOperatorRunner::new())),
-    );
+    server = server.with_operator(operator_override.unwrap_or_else(|| {
+        Arc::new(
+            crate::operator::FormBOperatorRunner::new()
+                .with_device_runtime(Arc::clone(&device_runtime)),
+        )
+    }));
     #[cfg(not(feature = "voice-hub"))]
     let _ = voice_runtime;
     #[cfg(feature = "voice-hub")]
@@ -1029,6 +1214,11 @@ pub async fn launch_resident_daemon_with_device_runtime(
     // Install non-blocking domain revocation hook AFTER all `.with_*` builder
     // methods finish (so `Arc::get_mut` above sees unique ownership).
     server.install_domain_revocation_hook();
+    server.set_host_identity(default_host_identity(if embedded {
+        "desktop_gui"
+    } else {
+        "cli_daemon"
+    }));
     tracing::info!(
         elapsed_ms = boot_start.elapsed().as_millis(),
         embedded,
@@ -1157,12 +1347,16 @@ mod tests {
         );
         assert_eq!(
             select_daemon_overlay_mode(false, true),
-            DaemonOverlayMode::EmbeddedFeedbackOnly
+            DaemonOverlayMode::FeedbackOnly
         );
         assert_eq!(
             select_daemon_overlay_mode(false, false),
-            DaemonOverlayMode::StandaloneUnified
+            DaemonOverlayMode::FeedbackOnly
         );
+        assert!(!should_mount_legacy_tray(false, false));
+        assert!(!should_mount_legacy_tray(false, true));
+        assert!(!should_mount_legacy_tray(true, false));
+        assert!(!should_mount_legacy_tray(true, true));
 
         // Headless mode creates zero Win32 windows and returns NoopOverlay.
         let app = AppConfig::default();

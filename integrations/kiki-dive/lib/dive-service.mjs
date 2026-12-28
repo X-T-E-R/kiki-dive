@@ -29,7 +29,9 @@ import {
 import {
   cancelOperatorTaskUntilSettled,
   createOperatorMcpPool,
+  ensureDiveDaemonStarted,
   queryActiveOperatorSessions,
+  queryDiveCliTargets,
   queryDiveDaemonStatus,
   redactOperatorDiagnosticText,
   resolveOperatorCliBinary,
@@ -728,6 +730,7 @@ export function createDiveService({
   let localTakeoverAbortController = new AbortController();
   const activeOperatorTasks = new Map();
   const activeOperatorFollowChildren = new Map();
+  const daemonStartInFlight = new Map();
   const ownsOperatorMcpPool = !injectedOperatorMcpPool;
   const parseOptNonNegMs = (val) => (
     val !== undefined && val !== null && val !== '' && Number.isFinite(Number(val)) && Number(val) >= 0
@@ -2530,6 +2533,7 @@ export function createDiveService({
                 rpcTimeoutMs: 4_000,
                 signal,
                 mcpPool: resolveOperatorMcpPool(settings),
+                noAutoLaunch: true,
                 ...(resolveCliSpawnProcess() ? { spawnProcess: resolveCliSpawnProcess() } : {}),
               })
             : await runOperatorControl({
@@ -4190,6 +4194,15 @@ export function createDiveService({
     };
   }
 
+  function makeDiscoveryAbortError(err, signal) {
+    if (err && (err.name === 'AbortError' || err.code === 'ABORT_ERR')) return err;
+    if (signal?.reason instanceof Error) return signal.reason;
+    const reasonMsg = (typeof signal?.reason === 'string' && signal.reason.trim())
+      ? signal.reason.trim()
+      : (err?.message || 'Target discovery aborted');
+    return Object.assign(new Error(reasonMsg), { name: 'AbortError', code: 'ABORT_ERR' });
+  }
+
   async function collectAllTargets({ context = null, signal = null, fast = false, providerTimeoutMs = null } = {}) {
     await ensureSelectionLoaded(context);
     const pendingWindowSelection = typeof selectedTargetId === 'string' && selectedTargetId.startsWith('local:window:');
@@ -4207,7 +4220,31 @@ export function createDiveService({
       }
     }
 
-    const localInv = await collectLocalTargets({ context, signal });
+    let localInv;
+    let localDiscoveryWarning = null;
+    try {
+      localInv = await collectLocalTargets({ context, signal });
+    } catch (err) {
+      if (signal?.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') {
+        throw makeDiscoveryAbortError(err, signal);
+      }
+      localDiscoveryWarning = {
+        stage: 'local_desktop_targets',
+        code: (typeof err?.code === 'string' && err.code.trim()) ? err.code.trim() : 'local_bridge_unavailable',
+        message: redactRuntimeMessage(err?.message || String(err)),
+      };
+      localInv = {
+        primaryMonitorId: knownPrimaryMonitorId || 'local:monitor-0',
+        virtualScreen: { x: 0, y: 0, width: 0, height: 0 },
+        cursor: { x: 0, y: 0 },
+        targets: [],
+        liveWindowsByHwnd: null,
+        localEnumerationFailed: true,
+        liveWindowEnumerationFailed: true,
+        driverCapabilities: [],
+        strictRustBridgeWindow: false,
+      };
+    }
     const localTargets = [...localInv.targets];
     const primaryId = localInv.primaryMonitorId;
 
@@ -4235,20 +4272,42 @@ export function createDiveService({
             ...(effectiveProviderTimeoutMs ? { timeoutMs: effectiveProviderTimeoutMs } : {}),
           });
           return items.map((t) => hydrateRemoteProviderTarget(provider, t));
-        } catch {
+        } catch (providerErr) {
+          if (signal?.aborted || providerErr?.name === 'AbortError' || providerErr?.code === 'ABORT_ERR') {
+            throw makeDiscoveryAbortError(providerErr, signal);
+          }
           return [];
         }
       }),
     );
 
     const remoteTargets = remoteTargetBatches.flat();
-    const allTargets = [...localTargets, ...remoteTargets];
+    const cliPhoneDiscovery = await discoverCliAndroidPhoneTargets({ context, signal });
+    if (signal?.aborted) {
+      throw makeDiscoveryAbortError(null, signal);
+    }
+    const allTargets = mergeUniqueTargets([...localTargets, ...remoteTargets], cliPhoneDiscovery.targets);
+    const discoveryWarnings = [
+      ...(localDiscoveryWarning ? [localDiscoveryWarning] : []),
+      ...(Array.isArray(cliPhoneDiscovery.discoveryWarnings) ? cliPhoneDiscovery.discoveryWarnings : []),
+      ...(!cliPhoneDiscovery.ok && cliPhoneDiscovery.error && cliPhoneDiscovery.error.code !== 'cli_binary_not_found'
+        ? [{
+            stage: cliPhoneDiscovery.error.stage || 'cli_targets_list',
+            code: cliPhoneDiscovery.error.code || 'cli_targets_unavailable',
+            message: cliPhoneDiscovery.error.message || 'CLI target discovery failed',
+          }]
+        : []),
+    ];
 
     if (!selectedTargetId) {
       selectedTargetId = 'local:primary';
     } else if (!allTargets.some((t) => t.id === selectedTargetId) && !findLocalTarget(localTargets, selectedTargetId)) {
       let retainedSelection = false;
-      if (selectedTargetId.startsWith('local:window:')) {
+      if (localInv.localEnumerationFailed && isLocalTargetId(selectedTargetId)) {
+        // Local desktop bridge enumeration failed (e.g. ECONNREFUSED); preserve the user's selected
+        // local display/window instead of treating an unreachable bridge as monitor removal.
+        retainedSelection = true;
+      } else if (selectedTargetId.startsWith('local:window:')) {
         if (localInv.liveWindowEnumerationFailed) {
           retainedSelection = true;
         } else {
@@ -4297,6 +4356,7 @@ export function createDiveService({
         capabilities: p.capabilities,
       })),
       rejectedLeases: discovery.rejected,
+      ...(discoveryWarnings.length > 0 ? { discoveryWarnings } : {}),
       busDir,
     };
 
@@ -5399,6 +5459,7 @@ export function createDiveService({
         const rustBridgeAvailable = activeBackend === 'rust-bridge' || Boolean(selection?.probe?.found);
         const hasCached = fastSummaryCache.value !== null;
         const inv = hasCached ? overlayLiveLedger(fastSummaryCache.value) : emptyTargetsSnapshot(context);
+        const listedTargets = inv.targets.map(stripInternalTargetFields);
         const freshness = hasCached
           ? ((Date.now() - fastSummaryCache.at < fastCacheTtlMs) ? 'fresh' : 'stale')
           : 'cold';
@@ -5413,13 +5474,15 @@ export function createDiveService({
             emergencyEpoch: emergencyState.epoch,
             selectedTargetId: inv.selectedTargetId,
             virtualScreen: inv.virtualScreen,
-            targets: inv.targets.map(stripInternalTargetFields),
+            targets: listedTargets,
             providers: inv.providers,
+            ...(Array.isArray(inv.discoveryWarnings) && inv.discoveryWarnings.length > 0
+              ? { discoveryWarnings: inv.discoveryWarnings }
+              : {}),
           }, null, 2),
         };
       }
       // Explicit refresh: actively probes local displays and live remote providers.
-      fastSummaryCache.at = 0;
       const inv = await collectAllTargets({
         context,
         signal,
@@ -5440,6 +5503,9 @@ export function createDiveService({
           virtualScreen: inv.virtualScreen,
           targets: inv.targets.map(stripInternalTargetFields),
           providers: inv.providers,
+          ...(Array.isArray(inv.discoveryWarnings) && inv.discoveryWarnings.length > 0
+            ? { discoveryWarnings: inv.discoveryWarnings }
+            : {}),
         }, null, 2),
       };
     }
@@ -10581,6 +10647,143 @@ export function createDiveService({
     return null;
   }
 
+  function normalizeCliAndroidPhoneTarget(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const rawId = typeof raw.id === 'string' ? raw.id.trim() : '';
+    if (!rawId) return null;
+    const isPhone = raw.kind === 'android_phone' || rawId.toLowerCase().startsWith('phone:');
+    if (!isPhone || raw.online === false) return null;
+    const id = canonicalizeTargetKey(rawId);
+    const serial = typeof raw.serial === 'string' && raw.serial.trim()
+      ? raw.serial.trim()
+      : (id.toLowerCase().startsWith('phone:') ? id.slice('phone:'.length) : id);
+    const rawControlledBy = typeof raw.controlled_by === 'string'
+      ? raw.controlled_by
+      : (typeof raw.controlledBy === 'string' ? raw.controlledBy : null);
+    const controlledBy = rawControlledBy || (raw.takeover_active === true ? 'human' : null);
+    const capabilities = Array.isArray(raw.capabilities) ? raw.capabilities : [];
+    return {
+      id,
+      kind: 'android_phone',
+      platform: 'android',
+      providerId: typeof raw.provider === 'string' && raw.provider.trim() ? raw.provider.trim() : 'android-adb',
+      label: typeof raw.label === 'string' && raw.label.trim() ? raw.label.trim() : id,
+      serial,
+      ...(typeof raw.model === 'string' && raw.model.trim() ? { model: raw.model.trim() } : {}),
+      online: true,
+      presence: 'online',
+      ...(typeof raw.takeover_active === 'boolean' ? { takeoverActive: raw.takeover_active } : {}),
+      ...(controlledBy ? { controlledBy } : {}),
+      ...(raw.control && typeof raw.control === 'object' ? { control: raw.control } : {}),
+      capabilities,
+    };
+  }
+
+  function mergeUniqueTargets(baseTargets, extraTargets) {
+    const out = [...baseTargets];
+    const seen = new Set(out.map((t) => String(t?.id || '').toLowerCase()));
+    for (const item of extraTargets) {
+      const key = String(item?.id || '').toLowerCase();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push(item);
+    }
+    return out;
+  }
+
+  async function discoverCliAndroidPhoneTargets({ context = null, signal = null } = {}) {
+    const settings = normalizeDiveSettings(context?.settings ?? activeSettings);
+    const bridgeBin = activeDriverSelection?.binaryPath || settings.bridgeBinaryPath || '';
+    let cliRes;
+    try {
+      cliRes = await queryDiveCliTargets({
+        ipcEndpoint: resolveEffectiveIpcEndpoint(),
+        binaryPath: settings.cliBinaryPath || '',
+        bridgeBinaryPath: bridgeBin,
+        env,
+        hostPlatform: platform,
+        ...(homeDir !== undefined ? { homeDir } : {}),
+        ...(cliRepoRoot !== undefined ? { repoRoot: cliRepoRoot } : {}),
+        timeoutMs: settings.cliTargetsTimeoutMs ?? 3_500,
+        signal,
+        ...(resolveCliSpawnProcess() ? { spawnProcess: resolveCliSpawnProcess() } : {}),
+      });
+    } catch (err) {
+      if (signal?.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') {
+        throw makeDiscoveryAbortError(err, signal);
+      }
+      return {
+        ok: false,
+        targets: [],
+        error: {
+          stage: 'cli_targets_list',
+          code: err?.code || 'cli_targets_failed',
+          message: err?.message || String(err),
+        },
+      };
+    }
+    if (signal?.aborted || cliRes?.aborted || cliRes?.code === 'aborted') {
+      throw makeDiscoveryAbortError(null, signal);
+    }
+    if (!cliRes?.ok || !Array.isArray(cliRes.targets)) {
+      return {
+        ok: false,
+        targets: [],
+        error: {
+          stage: cliRes?.stage || 'cli_targets_list',
+          code: cliRes?.code || 'cli_targets_unavailable',
+          message: cliRes?.message || 'kikidive targets list returned unavailable',
+          ...(cliRes?.exitCode !== undefined ? { exitCode: cliRes.exitCode } : {}),
+          ...(cliRes?.stderr ? { stderr: cliRes.stderr } : {}),
+        },
+      };
+    }
+    const phones = [];
+    for (const raw of cliRes.targets) {
+      const norm = normalizeCliAndroidPhoneTarget(raw);
+      if (norm) phones.push(norm);
+    }
+    return {
+      ok: true,
+      targets: phones,
+      ...(Array.isArray(cliRes.discoveryWarnings) ? { discoveryWarnings: cliRes.discoveryWarnings } : {}),
+    };
+  }
+
+  function isColdDaemonOfflineResult(res) {
+    if (!res || res.ok) return false;
+    if (res.aborted || res.timedOut) return false;
+    if (res.preAdmissionFailure === false) return false;
+    const code = res.requestError?.error;
+    // Only auto-launch when the resident daemon is actually offline (`service_unavailable`).
+    // `operator_unavailable` means a resident host is already online on the pipe without
+    // Operator support and must surface the R1/R4 upgrade diagnostic rather than spawning
+    // a competing daemon.
+    return code === 'service_unavailable';
+  }
+
+  async function maybeAutoStartOperatorDaemon({
+    ipcEndpoint = '',
+    configPath = '',
+    binaryPath = '',
+    bridgeBinaryPath = '',
+    signal = null,
+  } = {}) {
+    return ensureDiveDaemonStarted({
+      ipcEndpoint,
+      configPath,
+      binaryPath,
+      bridgeBinaryPath,
+      env,
+      hostPlatform: platform,
+      ...(homeDir !== undefined ? { homeDir } : {}),
+      ...(cliRepoRoot !== undefined ? { repoRoot: cliRepoRoot } : {}),
+      signal,
+      singleFlightMap: daemonStartInFlight,
+      ...(resolveCliSpawnProcess() ? { spawnProcess: resolveCliSpawnProcess() } : {}),
+    });
+  }
+
   async function executeOperatorContractRun({ contract, detach, taskId, configPath }, context = {}) {
     const signal = context?.signal || null;
     const settings = normalizeDiveSettings(context?.settings ?? activeSettings);
@@ -10602,7 +10805,7 @@ export function createDiveService({
     let trackedEntry = null;
     let currentFollowChild = null;
 
-    const runRes = await runOperatorContract({
+    const dispatchV1Contract = () => runOperatorContract({
       contract,
       detach,
       taskId,
@@ -10667,6 +10870,32 @@ export function createDiveService({
       },
       ...(resolveCliSpawnProcess() ? { spawnProcess: resolveCliSpawnProcess() } : {}),
     });
+
+    let runRes = await dispatchV1Contract();
+    if (isColdDaemonOfflineResult(runRes)) {
+      if (trackedEntry) {
+        deleteTrackedOperatorEntry(trackedEntry);
+        trackedEntry = null;
+      }
+      const startRes = await maybeAutoStartOperatorDaemon({
+        ipcEndpoint: effectiveEndpoint,
+        configPath,
+        binaryPath: settings.cliBinaryPath,
+        bridgeBinaryPath: bridgeBin,
+        signal,
+      });
+      if (startRes.ok) {
+        runRes = await dispatchV1Contract();
+      } else if (startRes.message) {
+        runRes = {
+          ...runRes,
+          requestError: {
+            ...runRes.requestError,
+            detail: startRes.message,
+          },
+        };
+      }
+    }
 
     if (currentFollowChild) {
       activeOperatorFollowChildren.delete(currentFollowChild);
@@ -10754,6 +10983,7 @@ export function createDiveService({
       rpcTimeoutMs: 2_000,
       signal,
       mcpPool: resolveOperatorMcpPool(settings),
+      noAutoLaunch: true,
       ...(resolveCliSpawnProcess() ? { spawnProcess: resolveCliSpawnProcess() } : {}),
     });
     if (!probeRes.ok) {
@@ -10831,7 +11061,7 @@ export function createDiveService({
     const configuredRpcTimeoutMs = resolveOperatorRpcTimeoutMs(settings);
     const normalizedConfigPath = typeof configPath === 'string' ? configPath.trim() : '';
 
-    const runRes = await runOperatorV2({
+    const dispatchV2Run = () => runOperatorV2({
       request,
       detach,
       taskId,
@@ -10950,6 +11180,32 @@ export function createDiveService({
       ...(resolveCliSpawnProcess() ? { spawnProcess: resolveCliSpawnProcess() } : {}),
     });
 
+    let runRes = await dispatchV2Run();
+    if (isColdDaemonOfflineResult(runRes)) {
+      if (trackedEntry) {
+        deleteTrackedOperatorEntry(trackedEntry);
+        trackedEntry = null;
+      }
+      const startRes = await maybeAutoStartOperatorDaemon({
+        ipcEndpoint: effectiveEndpoint,
+        configPath: normalizedConfigPath,
+        binaryPath: settings.cliBinaryPath,
+        bridgeBinaryPath: bridgeBin,
+        signal,
+      });
+      if (startRes.ok) {
+        runRes = await dispatchV2Run();
+      } else if (startRes.message) {
+        runRes = {
+          ...runRes,
+          requestError: {
+            ...runRes.requestError,
+            detail: startRes.message,
+          },
+        };
+      }
+    }
+
     if (currentFollowChild) {
       activeOperatorFollowChildren.delete(currentFollowChild);
       if (trackedEntry && trackedEntry.followChild === currentFollowChild) {
@@ -11061,23 +11317,23 @@ export function createDiveService({
       || tracked?.protocolVersion === 2
       || knownProto === 2;
 
-    let controlRes;
-    if (isExplicitOrKnownV1) {
-      controlRes = await runOperatorControl({
-        control: checked.control,
-        ipcEndpoint: effectiveEndpoint,
-        binaryPath,
-        bridgeBinaryPath: bridgeBin,
-        env,
-        hostPlatform: platform,
-        ...(homeDir !== undefined ? { homeDir } : {}),
-        ...(cliRepoRoot !== undefined ? { repoRoot: cliRepoRoot } : {}),
-        signal,
-        ...(resolveCliSpawnProcess() ? { spawnProcess: resolveCliSpawnProcess() } : {}),
-      });
-    } else {
+    const dispatchControl = async () => {
+      if (isExplicitOrKnownV1) {
+        return runOperatorControl({
+          control: checked.control,
+          ipcEndpoint: effectiveEndpoint,
+          binaryPath,
+          bridgeBinaryPath: bridgeBin,
+          env,
+          hostPlatform: platform,
+          ...(homeDir !== undefined ? { homeDir } : {}),
+          ...(cliRepoRoot !== undefined ? { repoRoot: cliRepoRoot } : {}),
+          signal,
+          ...(resolveCliSpawnProcess() ? { spawnProcess: resolveCliSpawnProcess() } : {}),
+        });
+      }
       const configuredRpcTimeoutMs = resolveOperatorRpcTimeoutMs(settings);
-      controlRes = await runOperatorControlV2({
+      let res = await runOperatorControlV2({
         control: checked.control,
         ipcEndpoint: effectiveEndpoint,
         configPath: tracked?.configPath || '',
@@ -11090,15 +11346,16 @@ export function createDiveService({
         ...(configuredRpcTimeoutMs !== undefined ? { rpcTimeoutMs: configuredRpcTimeoutMs } : {}),
         signal,
         mcpPool: resolveOperatorMcpPool(settings),
+        noAutoLaunch: true,
         ...(resolveCliSpawnProcess() ? { spawnProcess: resolveCliSpawnProcess() } : {}),
       });
       if (
-        !controlRes.ok
+        !res.ok
         && checked.protocolVersion === 'auto'
         && !isKnownV2
-        && controlRes.requestError?.error === 'operator_v2_unsupported'
+        && res.requestError?.error === 'operator_v2_unsupported'
       ) {
-        controlRes = await runOperatorControl({
+        res = await runOperatorControl({
           control: checked.control,
           ipcEndpoint: effectiveEndpoint,
           binaryPath,
@@ -11110,6 +11367,29 @@ export function createDiveService({
           signal,
           ...(resolveCliSpawnProcess() ? { spawnProcess: resolveCliSpawnProcess() } : {}),
         });
+      }
+      return res;
+    };
+
+    let controlRes = await dispatchControl();
+    if (isColdDaemonOfflineResult(controlRes)) {
+      const startRes = await maybeAutoStartOperatorDaemon({
+        ipcEndpoint: effectiveEndpoint,
+        configPath: tracked?.configPath || '',
+        binaryPath,
+        bridgeBinaryPath: bridgeBin,
+        signal,
+      });
+      if (startRes.ok) {
+        controlRes = await dispatchControl();
+      } else if (startRes.message) {
+        controlRes = {
+          ...controlRes,
+          requestError: {
+            ...controlRes.requestError,
+            detail: startRes.message,
+          },
+        };
       }
     }
 

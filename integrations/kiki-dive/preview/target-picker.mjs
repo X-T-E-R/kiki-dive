@@ -86,6 +86,8 @@ export function createTargetPicker({
 } = {}) {
   let records = [];
   let selectedKey = '';
+  let pendingSelectKey = null;
+  let selectGen = 0;
   let searchQuery = '';
   let lifecycleSupported = true;
   let frozenLostSelected = null;
@@ -146,6 +148,7 @@ export function createTargetPicker({
           group: g.id,
           protocolBadge: describeTargetProtocolBadge(r),
           isSelected: r.key === selectedKey,
+          isPending: r.key === pendingSelectKey,
           isFrozenLost: r.key === selectedKey && r.connection?.phase === 'lost',
           availableActions: computeRowActions(r, { lifecycleSupported }),
         }));
@@ -155,6 +158,7 @@ export function createTargetPicker({
     const selectedRecord = effectiveList.find((r) => r.key === selectedKey) || null;
     return {
       selectedKey,
+      pendingSelectKey,
       selectedRecord,
       searchQuery,
       lifecycleSupported,
@@ -225,18 +229,57 @@ export function createTargetPicker({
       emitChange();
     },
 
-    selectTarget(key) {
-      if (!key || typeof key !== 'string') return false;
-      selectedKey = key;
-      const found = records.find((r) => r.key === key);
+    async selectTarget(key) {
+      if (!key || typeof key !== 'string') return { ok: false, error: 'invalid_target_key' };
+      const gen = ++selectGen;
+      if (typeof onSelect !== 'function') {
+        selectedKey = key;
+        pendingSelectKey = null;
+        const found = records.find((r) => r.key === key);
+        if (found && found.connection?.phase !== 'lost') {
+          frozenLostSelected = null;
+        }
+        emitChange();
+        return { ok: true, targetKey: selectedKey };
+      }
+      pendingSelectKey = key;
+      emitChange();
+      let res;
+      try {
+        res = await onSelect(key, { gen, isCurrent: () => gen === selectGen });
+      } catch (err) {
+        if (gen !== selectGen) {
+          return { ok: false, stale: true, targetKey: key };
+        }
+        pendingSelectKey = null;
+        emitChange();
+        return {
+          ok: false,
+          targetKey: key,
+          error: err?.code || 'select_failed',
+          message: err?.message || String(err),
+        };
+      }
+      if (gen !== selectGen) {
+        // Stale completion from an older selection: never overwrite the newer selection/pending state.
+        return { ok: false, stale: true, targetKey: key };
+      }
+      pendingSelectKey = null;
+      if (res && res.ok === false) {
+        // Backend rejected selection: preserve the previously effective selectedKey.
+        emitChange();
+        return res;
+      }
+      const confirmedKey = (typeof res?.selectedTargetId === 'string' && res.selectedTargetId)
+        || (typeof res?.targetId === 'string' && res.targetId)
+        || key;
+      selectedKey = confirmedKey;
+      const found = records.find((r) => r.key === confirmedKey);
       if (found && found.connection?.phase !== 'lost') {
         frozenLostSelected = null;
       }
       emitChange();
-      if (typeof onSelect === 'function') {
-        onSelect(key);
-      }
-      return true;
+      return res || { ok: true, targetKey: selectedKey };
     },
 
     async triggerRowAction(key, op, extra = {}) {

@@ -11,7 +11,7 @@ use deskdive::{
     audio::AudioDuplexGate,
     config::{
         AppConfig, InvalidField, default_config_dir,
-        persist::{save_app_config_lenient, update_app_config},
+        persist::update_app_config,
     },
     control::ControlSurfaceState,
     daemon::ipc::default_ipc_endpoint,
@@ -209,6 +209,14 @@ impl DesktopAppState {
         self.config_dir.join(CONFIG_FILE_NAME)
     }
 
+    /// Returns the actual readable config path on disk (`config.toml` first, falling back
+    /// to legacy `deskdive.toml` / `~/.config/deskdive/{config,deskdive}.toml`), or `None`
+    /// when no file exists yet.
+    #[must_use]
+    pub fn config_source_path(&self) -> Option<(PathBuf, bool)> {
+        deskdive::config::resolve_readable_config_toml(&self.config_dir)
+    }
+
     pub fn active_session(&self) -> Option<ActiveEngineSession> {
         self.active_engine_session
             .lock()
@@ -316,7 +324,7 @@ impl DesktopAppState {
         }
     }
 
-    /// Loads `deskdive.toml` (or read-only fallback `config.toml` / `~/.config/deskdive`),
+    /// Loads `config.toml` (or read-only fallback `deskdive.toml` / `~/.config/deskdive`),
     /// returning the default configuration when the file is missing or invalid.
     pub fn load_config(&self) -> AppConfig {
         load_config_from_dir(&self.config_dir).0
@@ -378,18 +386,15 @@ impl DesktopAppState {
         }
         let path = self.config_path();
         let mut changed = edited.clone();
-        let written = if path.exists() {
-            update_app_config(&path, |on_disk| {
-                // Another program wrote it since it was read above.
-                let merged = (*on_disk != before)
-                    .then(|| UnsavedChanges::between(&before, &cfg).made_to(on_disk).ok())
-                    .flatten();
-                *on_disk = merged.unwrap_or_else(|| cfg.clone());
-                edited
-            })
-        } else {
-            save_app_config_lenient(&path, &cfg, &edited)
-        };
+        let written = update_app_config(&path, |on_disk| {
+            // Another program wrote the target (or modified the legacy seed) since it was
+            // read above; replay only this edit's delta onto the latest locked source.
+            let merged = (*on_disk != before)
+                .then(|| UnsavedChanges::between(&before, &cfg).made_to(on_disk).ok())
+                .flatten();
+            *on_disk = merged.unwrap_or_else(|| cfg.clone());
+            edited
+        });
         let report = match written {
             Ok(report) => report,
             Err(err) => {

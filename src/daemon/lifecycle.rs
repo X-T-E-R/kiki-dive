@@ -142,6 +142,26 @@ pub struct DaemonStatus {
     /// Stable runtime instance UUID shared between Form B daemon and `cua-devices`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_instance_id: Option<String>,
+    /// Host process role serving this resident daemon (e.g. `"desktop_gui"` or `"cli_daemon"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_kind: Option<String>,
+    /// Canonical path to the host executable owning this resident daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_exe: Option<String>,
+    /// Build version string advertised by the host executable owning this resident daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_version: Option<String>,
+}
+
+/// Host identity advertised on [`DaemonStatus`] so callers can identify which
+/// executable and host role own the resident IPC endpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostIdentityInfo {
+    pub host_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_exe: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_version: Option<String>,
 }
 
 /// Metadata describing a mounted `cua-devices` sub-endpoint hosted inside the

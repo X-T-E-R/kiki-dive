@@ -3,7 +3,7 @@
 //! A bad entry falls back to its default and is reported; everything else in
 //! the file still loads. Only a file that is not TOML at all is unreadable. A bad
 //! `local_only` counts as on: whoever wrote it wanted nothing sent out.
-use super::{AppConfig, FieldIssue, config_detail, is_v1, legacy, looks_secret};
+use super::{AppConfig, FieldIssue, config_detail, is_v1, legacy};
 use crate::models::{ModelError, RoutingConfig};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
@@ -44,9 +44,11 @@ pub struct LoadedConfig {
 /// Load `path`, isolating broken entries. Fails only when the file cannot be
 /// read or is not valid TOML.
 pub fn load_app_config_lenient(path: &Path) -> Result<LoadedConfig, ModelError> {
-    let source = fs::read_to_string(path)
-        .map_err(|e| ModelError::Config(format!("Cannot read configuration ({})", e.kind())))?;
+    let source = fs::read_to_string(path).map_err(|e| {
+        ModelError::Config(format!("Cannot read configuration {}: {e}", path.display()))
+    })?;
     load_app_config_lenient_str(&source)
+        .map_err(|e| ModelError::Config(format!("{}: {e}", path.display())))
 }
 
 /// [`load_app_config_lenient`] for text already in memory.
@@ -77,7 +79,7 @@ pub fn load_app_config_announced(path: &Path) -> Result<LoadedConfig, ModelError
 pub(super) fn parse_document(source: &str) -> Result<DocumentMut, ModelError> {
     source
         .parse::<DocumentMut>()
-        .map_err(|_| ModelError::Config("Invalid configuration TOML".into()))
+        .map_err(|err| ModelError::Config(format!("Invalid configuration TOML: {err}")))
 }
 
 /// Why one strict pass over a document failed.
@@ -496,18 +498,9 @@ pub fn human_rule(detail: &str) -> String {
     "取值无效".to_owned()
 }
 
-const VALUE_PREVIEW_CHARS: usize = 40;
-
-/// Render a rejected value for display. Anything that could be a credential is
-/// withheld; addresses keep only scheme and host.
-pub(super) fn safe_value(path: &[String], item: &Item) -> String {
-    const HIDDEN: &str = "（已隐藏）";
-    let sensitive_key = path.iter().any(|name| {
-        let name = name.to_ascii_lowercase();
-        ["key", "token", "secret", "password", "credential", "auth", "env", "header"]
-            .iter()
-            .any(|word| name.contains(word))
-    });
+/// Render a rejected value for local troubleshooting without mechanical hiding
+/// or arbitrary length truncation.
+pub(super) fn safe_value(_path: &[String], item: &Item) -> String {
     if let Some(table) = item.as_table_like() {
         return format!("（配置节，{} 项）", table.len());
     }
@@ -516,36 +509,8 @@ pub(super) fn safe_value(path: &[String], item: &Item) -> String {
     };
     match value {
         toml_edit::Value::Array(list) => format!("（列表，{} 项）", list.len()),
-        toml_edit::Value::String(text) => {
-            let text = text.value();
-            if sensitive_key || looks_secret(text) || super::prose_has_secret(text) {
-                return HIDDEN.to_owned();
-            }
-            if let Some((scheme, rest)) = text.split_once("://") {
-                let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
-                return if host.contains('@') {
-                    HIDDEN.to_owned()
-                } else {
-                    shorten(&format!("{scheme}://{host}"))
-                };
-            }
-            shorten(&cua_contract::sanitize_preserving_whitespace(text, true))
-        }
+        toml_edit::Value::String(text) => text.value().to_owned(),
         other => other.clone().decorated("", "").to_string(),
-    }
-}
-
-fn shorten(text: &str) -> String {
-    let flat: String = text
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    let mut chars = flat.chars();
-    let head: String = chars.by_ref().take(VALUE_PREVIEW_CHARS).collect();
-    if chars.next().is_some() {
-        format!("{head}…")
-    } else {
-        head
     }
 }
 
@@ -863,7 +828,7 @@ command = "d"
     }
 
     #[test]
-    fn reported_values_never_carry_credentials() {
+    fn secret_entries_are_isolated_and_local_preview_keeps_full_value() {
         let loaded = load(
             r#"version = 1
 [chat]
@@ -877,22 +842,23 @@ endpoint = "https://user:hunter2@example.com/v1?token=abc"
 kind = "openai-compat"
 model = "m"
 endpoint = "https://user:hunter2@example.com/v1?token=abc"
+[control]
+execution_mode = "this-is-a-very-long-invalid-execution-mode-value-that-exceeds-forty-characters-verbatim"
 "#,
         );
-        let report = serde_json::to_string(&loaded.invalid_fields).unwrap();
-        for secret in ["abcdef1234567890", "hunter2", "token=abc"] {
-            assert!(!report.contains(secret), "{report}");
-        }
         assert!(paths(&loaded).contains(&"chat.system_prompt"));
         for name in ["a", "b"] {
             assert!(!loaded.config.providers.contains_key(name));
         }
-        let strict = AppConfig::from_toml_str(
-            "version = 1\n[control]\nexecution_mode = \"sk-live-abcdef1234567890\"\n",
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(strict.contains("control.execution_mode") && !strict.contains("sk-live"), "{strict}");
+        let long_mode = loaded
+            .invalid_fields
+            .iter()
+            .find(|f| f.path == "control.execution_mode")
+            .expect("execution_mode issue");
+        assert_eq!(
+            long_mode.value,
+            "this-is-a-very-long-invalid-execution-mode-value-that-exceeds-forty-characters-verbatim"
+        );
     }
 
     #[test]

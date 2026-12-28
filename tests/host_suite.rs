@@ -372,7 +372,7 @@ async fn timeout_leaves_execution_uncertain_without_retrying_or_starting_an_owne
 }
 
 #[test]
-fn acting_launch_modes_cannot_bypass_a_live_claim() {
+fn live_claim_rejects_second_holder_until_released() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = dir.path().join(deskdive::config::HOME_DIR_NAME).join("run");
     let claim = DesktopClaim::try_acquire(&runtime).unwrap();
@@ -380,67 +380,8 @@ fn acting_launch_modes_cannot_bypass_a_live_claim() {
         DesktopClaim::try_acquire(&runtime),
         Err(ClaimError::Busy(_))
     ));
-    for args in [
-        &["run", "--text-only", "--headless"][..],
-        &["daemon", "run"],
-        &["mcp", "--headless"],
-        &["bench", "--gui", "--output", "unused"],
-    ] {
-        let result = std::process::Command::new(env!("CARGO_BIN_EXE_deskdive"))
-            .env("HOME", dir.path())
-            .env("USERPROFILE", dir.path())
-            .env_remove("KIKIDIVE_HOME")
-            .env_remove("RUSTCUA_CONFIG_DIR")
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
-            .args(args)
-            .output()
-            .unwrap();
-        assert_eq!(result.status.code(), Some(5), "{args:?} {result:?}");
-        assert!(
-            String::from_utf8_lossy(&result.stderr).contains("runtime.lock"),
-            "{args:?} {result:?}"
-        );
-    }
     drop(claim);
     DesktopClaim::try_acquire(&runtime).unwrap();
-}
-
-/// Run it by hand: it starts the resident service of the current user, which
-/// shows its HUD, and needs a desktop with a lit display.
-#[test]
-#[ignore = "starts the resident service with its HUD on the real desktop"]
-fn modes_that_never_act_start_next_to_a_live_claim() {
-    for mode in ["guide", "dry_run"] {
-        let dir = tempfile::tempdir().unwrap();
-        let runtime = dir.path().join(deskdive::config::HOME_DIR_NAME).join("run");
-        let _claim = DesktopClaim::try_acquire(&runtime).unwrap();
-        let config = dir.path().join("modes.toml");
-        std::fs::write(
-            &config,
-            format!("version=1\n[routing]\n[control]\nexecution_mode='{mode}'\n"),
-        )
-        .unwrap();
-        let run = |args: &[&str]| {
-            std::process::Command::new(env!("CARGO_BIN_EXE_deskdive"))
-                .env("HOME", dir.path())
-                .env("USERPROFILE", dir.path())
-                .env_remove("KIKIDIVE_HOME")
-                .env_remove("RUSTCUA_CONFIG_DIR")
-                .env_remove("DISPLAY")
-                .env_remove("WAYLAND_DISPLAY")
-                .arg("--config")
-                .arg(&config)
-                .args(args)
-                .output()
-                .unwrap()
-        };
-        let result = run(&["mcp", "--headless"]);
-        // The service outlives its client.
-        let stopped = run(&["daemon", "stop"]);
-        assert!(result.status.success(), "{mode}: {result:?}");
-        assert!(stopped.status.success(), "{mode}: {stopped:?}");
-    }
 }
 
 #[tokio::test]
@@ -473,76 +414,6 @@ async fn reviewing_a_block_retains_the_aborted_counts_and_excludes_competing_own
         assert!(f.io.applied.lock().unwrap().is_empty());
         f.close().await;
     }
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn attached_clients_share_the_resident_session_even_headless() {
-    use std::process::Stdio;
-    use tokio::{io::AsyncWriteExt, process::Command};
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join(deskdive::config::HOME_DIR_NAME);
-    let _claim = DesktopClaim::try_acquire(&root.join("run")).unwrap();
-    let io = Arc::new(Harness::default());
-    let server = DaemonServer::new(
-        io.start().await,
-        Arc::new(FakeOverlay::new()),
-        root.join("deskdive.toml"),
-        &AppConfig::default(),
-        JsonlLedger::new(root.join("ledger")).unwrap(),
-    )
-    .unwrap();
-    let task = spawn_ipc_server(root.join("run/deskdive.sock"), server.clone()).unwrap();
-    let client = |args: &[&str]| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_deskdive"));
-        cmd.args(args)
-            .env("HOME", dir.path())
-            .env_remove("KIKIDIVE_HOME")
-            .env_remove("RUSTCUA_CONFIG_DIR")
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        cmd
-    };
-    let mut mcp = client(&["mcp", "--headless"]).spawn().unwrap();
-    mcp.stdin.take().unwrap().write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"session_status\"}}\n").await.unwrap();
-    let output = mcp.wait_with_output().await.unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(
-        response["result"]["structuredContent"]["session_id"],
-        server.control().status().await.unwrap().session_id
-    );
-    let mut run = client(&["run", "--headless", "--text-only", "--prompt", "say hello"])
-        .spawn()
-        .unwrap();
-    drop(run.stdin.take());
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while io.brains.lock().unwrap().is_empty() {
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(
-            server.control().status().await.unwrap().grant_owner,
-            Some(GrantOwner::Cli)
-        );
-        io.brains.lock().unwrap()[0]
-            .1
-            .unbounded_send(deskdive::models::BrainEvent::Finished)
-            .unwrap();
-    })
-    .await
-    .unwrap();
-    let result = run.wait_with_output().await.unwrap();
-    assert!(result.status.success(), "{result:?}");
-    assert_eq!(
-        server.control().status().await.unwrap().state,
-        SessionState::Ready
-    );
-    server.cancellation_token().cancel();
-    task.await.unwrap().unwrap();
 }
 
 #[tokio::test]

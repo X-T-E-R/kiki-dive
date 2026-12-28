@@ -57,6 +57,7 @@ export function createScreenSession({
   let awaitingFirstFrame = true;
   let activeStreamHandle = null;
   let openToken = 0;
+  let opening = false;
   let pausedByUser = false;
 
   function snapshot() {
@@ -78,6 +79,9 @@ export function createScreenSession({
       slowFrames,
       bufferedBytes,
       awaitingFirstFrame,
+      hasActiveStream: Boolean(activeStreamHandle),
+      opening: Boolean(opening),
+      pausedByUser: Boolean(pausedByUser),
     };
   }
 
@@ -369,6 +373,7 @@ export function createScreenSession({
 
     async open(nextTargetKey, offerOptions = {}) {
       const token = ++openToken;
+      opening = true;
       inputRouter?.beginTargetSwitch();
       if (activeStreamHandle) {
         try { activeStreamHandle.close(); } catch {}
@@ -398,6 +403,7 @@ export function createScreenSession({
           },
           onClose: (reason) => {
             if (token !== openToken) return;
+            activeStreamHandle = null;
             if (phase !== 'lost' && phase !== 'closed') {
               enterLost(reason || 'stream_closed');
             }
@@ -407,6 +413,7 @@ export function createScreenSession({
           handle?.close?.();
           return snapshot();
         }
+        opening = false;
         activeStreamHandle = handle;
         if (handle?.headerFormat) headerFormat = handle.headerFormat;
         if (handle?.initialReady) {
@@ -415,9 +422,11 @@ export function createScreenSession({
         if (pausedByUser) {
           activeStreamHandle?.sendControl?.(createPauseControl(true));
         }
+        emitState();
         return snapshot();
       } catch (err) {
         if (token !== openToken) return snapshot();
+        opening = false;
         enterLost(err?.message || 'open_stream_failed');
         return snapshot();
       }
@@ -455,6 +464,17 @@ export function createScreenSession({
     setPaused(paused) {
       pausedByUser = Boolean(paused);
       if (phase === 'lost' || phase === 'closed') return;
+      if (!activeStreamHandle && !opening) {
+        // No live subscription exists yet: do not fabricate `connecting` on resume,
+        // and stay `idle` so callers can tell a real subscription still needs `open()`.
+        if (pausedByUser) {
+          inputRouter?.releaseAllActiveInputs?.('stream_paused');
+          setPhase('paused');
+        } else {
+          setPhase('idle');
+        }
+        return;
+      }
       activeStreamHandle?.sendControl?.(createPauseControl(pausedByUser));
       if (pausedByUser) {
         inputRouter?.releaseAllActiveInputs?.('stream_paused');
@@ -469,6 +489,7 @@ export function createScreenSession({
 
     close() {
       openToken += 1;
+      opening = false;
       inputRouter?.beginTargetSwitch();
       frameSink?.invalidateInFlight?.();
       if (activeStreamHandle) {

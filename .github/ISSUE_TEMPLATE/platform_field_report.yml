@@ -6,12 +6,12 @@ body:
   - type: markdown
     attributes:
       value: |
-        Kiki Dive's Windows desktop app (`0.6.0`) is the primary target, and the `kikidive` CLI and daemon are primary-tested on Linux X11. Real hardware field reports on Windows, macOS, and Wayland compositors help verify scaling, audio, and safety takeover across devices. Please strip private text, usernames, and credentials before submitting.
+        Real hardware field reports on Windows, macOS, and Wayland/X11 help verify DPI scaling, audio, and safety takeover across devices in Kiki Dive. Please strip private text, usernames, and credentials (never include `~/.kikidive/env` or literal keys from `~/.kikidive/config.toml`) before submitting.
   - type: input
     id: env
     attributes:
       label: OS build, compositor/window manager, and Kiki Dive version
-      placeholder: "Windows 11 24H2 (x64) / Kiki Dive 0.6.0"
+      placeholder: "Windows 11 24H2 (x64) / Kiki Dive v0.6.0"
     validations:
       required: true
   - type: input

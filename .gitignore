@@ -3,11 +3,6 @@
 /dist/
 **/*.rs.bk
 
-# Local scratch and superseded directories
-/.tmp/
-/evidence/
-/apps/rust-cua-desktop/
-
 # Environment and credentials
 .env
 *.env

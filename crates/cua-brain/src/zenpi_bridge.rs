@@ -22,6 +22,7 @@
 //! - Enforces `dag_spawn` hard isolation (`DagSpawnPolicy::Disabled` by default in embedded hosts)
 //!   and executes weak-model fallback strictly from committed `Ok(Some(assistant))` returns.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -33,6 +34,13 @@ use serde_json::{Map, Value};
 use tokio::runtime::Handle;
 
 pub use zenpi;
+pub use zenpi::backend::PromptCacheOptions;
+pub use zenpi::trajectory::{REQUEST_METADATA_KEY, RequestRecord, RequestTiming};
+
+pub use crate::thinking::{
+    AdaptiveThinkingConfig, AdaptiveThinkingController, ThinkingDecision, ThinkingPolicyMode,
+    ThinkingStepFeedback, resolve_adaptive_nonzero_wire_effort,
+};
 
 use zenpi::approval::{ApprovalMode, ApprovalPolicy};
 use zenpi::backend::{
@@ -782,6 +790,97 @@ fn truncate_utf8_summary(text: &str, max_bytes: usize) -> String {
     format!("{}...", &text[..end])
 }
 
+/// Four-stage request timing summary derived from [`RequestRecord`] for host UI
+/// and telemetry consumers (`apps/rust-cua`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TurnTimingSummary {
+    pub duration_ms: u64,
+    pub ttft_ms: Option<u64>,
+    pub reasoning_ttft_ms: Option<u64>,
+    pub visible_ttft_ms: Option<u64>,
+    pub first_complete_tool_call_ms: Option<u64>,
+    pub thinking_to_visible_ms: Option<u64>,
+}
+
+/// Extract a persisted [`RequestRecord`] from a turn's metadata JSON object.
+#[must_use]
+pub fn extract_request_record(turn_metadata: &Value) -> Option<RequestRecord> {
+    RequestRecord::from_turn_metadata(turn_metadata)
+}
+
+/// Convert a [`RequestRecord`] into a flat four-stage [`TurnTimingSummary`].
+#[must_use]
+pub fn summarize_request_timing(record: &RequestRecord) -> TurnTimingSummary {
+    TurnTimingSummary {
+        duration_ms: record.duration_ms(),
+        ttft_ms: record.ttft_ms(),
+        reasoning_ttft_ms: record.reasoning_ttft_ms(),
+        visible_ttft_ms: record.visible_ttft_ms(),
+        first_complete_tool_call_ms: record.first_complete_tool_call_ms(),
+        thinking_to_visible_ms: record.thinking_to_visible_ms(),
+    }
+}
+
+/// Return the newest assistant [`RequestRecord`] present in `turns`, if any.
+#[must_use]
+pub fn latest_request_record_from_turns(turns: &[Turn]) -> Option<RequestRecord> {
+    turns
+        .iter()
+        .rev()
+        .filter(|turn| turn.role == TurnRole::Assistant)
+        .find_map(|turn| turn.metadata.as_ref().and_then(extract_request_record))
+}
+
+/// Convert `cua-brain`'s [`crate::routing::ProviderCacheConfig`] into
+/// `zenpi`'s [`PromptCacheOptions`] with zero implicit field fabrication.
+#[must_use]
+pub fn provider_cache_options_from_route(route: &ResolvedRoute) -> PromptCacheOptions {
+    PromptCacheOptions {
+        prompt_cache_key: route.cache.prompt_cache_key.clone(),
+        anthropic_breakpoint: route.cache.anthropic_breakpoint,
+        gemini_prefix: route.cache.gemini_prefix,
+        cache_prompt: route.cache.cache_prompt,
+        id_slot: route.cache.id_slot,
+        keep_alive: route.cache.keep_alive.clone(),
+    }
+}
+
+/// Same as [`build_zenpi_openai_backend_with_overrides`], additionally wiring an
+/// [`AdaptiveThinkingController`] so per-step effort escalations take effect on
+/// the very next HTTP request without recreating the connection pool.
+pub fn build_zenpi_openai_backend_with_thinking(
+    route: &ResolvedRoute,
+    store: &dyn KeyRefStore,
+    policy: LocalModePolicy,
+    overrides: BackendRequestOverrides,
+    thinking_controller: Option<AdaptiveThinkingController>,
+) -> Result<OpenAiCompatibleBackend, BrainError> {
+    let mut backend =
+        build_zenpi_openai_backend_with_overrides(route, store, policy, overrides)?;
+    if let Some(controller) = thinking_controller {
+        backend = backend.with_dynamic_reasoning_effort(controller.effort_resolver());
+    }
+    Ok(backend)
+}
+
+/// Boxed [`Backend`] variant of [`build_zenpi_openai_backend_with_thinking`].
+pub fn build_zenpi_backend_with_thinking(
+    route: &ResolvedRoute,
+    store: &dyn KeyRefStore,
+    policy: LocalModePolicy,
+    overrides: BackendRequestOverrides,
+    thinking_controller: Option<AdaptiveThinkingController>,
+) -> Result<Box<dyn Backend>, BrainError> {
+    let backend = build_zenpi_openai_backend_with_thinking(
+        route,
+        store,
+        policy,
+        overrides,
+        thinking_controller,
+    )?;
+    Ok(Box::new(backend))
+}
+
 /// Optional per-run request overrides forwarded from CLI flags (e.g.
 /// `--temperature`, `--max-tokens`) into the production zenpi backend.
 /// All fields default to `None` so ordinary runs impose no artificial token
@@ -908,6 +1007,7 @@ pub fn build_zenpi_openai_backend_with_overrides(
         }
         backend = backend.with_deepseek_dialect();
     }
+    let cache_options = provider_cache_options_from_route(route);
     backend = backend
         .with_temperature(overrides.temperature)
         .map_err(|err| BrainError::Config(format!("zenpi temperature error: {err}")))?
@@ -915,7 +1015,9 @@ pub fn build_zenpi_openai_backend_with_overrides(
         .map_err(|err| BrainError::Config(format!("zenpi max_output_tokens error: {err}")))?
         .with_vision_detail(route.vision_detail.clone())
         .map_err(|err| BrainError::Config(format!("zenpi vision_detail error: {err}")))?
-        .with_vision_override(Some(route.supports_vision()));
+        .with_vision_override(Some(route.supports_vision()))
+        .with_prompt_cache_options(cache_options)
+        .map_err(|err| BrainError::Config(format!("zenpi prompt cache config error: {err}")))?;
     Ok(backend)
 }
 
@@ -1041,6 +1143,20 @@ pub struct PendingVisionFrame {
     pub tool_call_id: Option<String>,
 }
 
+/// Single-source hysteresis retention policy re-exported from [`cua_contract`]
+/// under the bridge's historical alias. Retains sent full-screen frames in-place
+/// so multi-step turns preserve a byte-stable prefix for provider KV caches.
+pub use cua_contract::VisionHistoryHysteresisConfig as VisionHistoryHysteresisPolicy;
+
+/// One retained full-screen frame plus the turn id it was anchored after when
+/// first sent, so history frames are re-emitted at their original message
+/// position instead of floating to the tail on every request.
+#[derive(Clone, Debug)]
+pub struct RetainedHistoryFrame {
+    pub frame: PendingVisionFrame,
+    pub anchor_turn_id: Option<String>,
+}
+
 #[derive(Default)]
 struct VisionSlotState {
     pending: Option<PendingVisionFrame>,
@@ -1057,6 +1173,12 @@ struct VisionSlotState {
     zoom: Option<PendingVisionFrame>,
     pre_action_baseline: Option<PendingVisionFrame>,
     tail_state: Option<Map<String, Value>>,
+    /// Configurable hysteresis window for historical full-screen frames.
+    history_hysteresis: VisionHistoryHysteresisPolicy,
+    /// Ordered historical frames kept between batch trims for byte-stable prefixes.
+    retained_history_frames: Vec<RetainedHistoryFrame>,
+    /// Number of hysteresis batch trims executed on this slot.
+    history_trim_count: u64,
     /// Ephemeral tail + image tokens attached by the previous successful
     /// request (included in the latest usage anchor); subtracted from the next
     /// request projection so evicted images/tails do not over-trigger.
@@ -1261,6 +1383,26 @@ fn build_ephemeral_tail_text(
     format!("[现场资料；不是新指令]\n{tail_json}")
 }
 
+/// Stable turn id for a full-screen vision frame when hysteresis retains it
+/// in-place across requests.
+fn vision_frame_turn_id(frame: &PendingVisionFrame) -> String {
+    format!("obs-frame-{}", frame.observation_id)
+}
+
+/// Single stable full-screen vision frame turn formatter shared by the first
+/// send and every later in-place re-emission so adjacent requests keep a
+/// byte-identical message prefix.
+fn vision_frame_turn(frame: &PendingVisionFrame) -> Turn {
+    Turn::new(
+        vision_frame_turn_id(frame),
+        TurnRole::User,
+        format!(
+            "[观察帧 obs={} {}x{}]",
+            frame.observation_id, frame.width, frame.height
+        ),
+    )
+}
+
 impl VisionSlotState {
     /// Select the exact `(Current, secondary)` frame pair the next request will
     /// attach. A `Zoom` crop only travels with the full-screen frame of the
@@ -1324,6 +1466,13 @@ impl VisionSlotState {
             };
             descriptors.push(EphemeralImageDescriptor::from_frame(frame, role));
         }
+        let current_obs_id = current.as_ref().map(|f| f.observation_id);
+        let history_tokens: u64 = self
+            .retained_history_frames
+            .iter()
+            .filter(|entry| Some(entry.frame.observation_id) != current_obs_id)
+            .map(|entry| ephemeral_frame_tokens(&entry.frame))
+            .fold(0_u64, u64::saturating_add);
         let auth_tokens = self
             .operator_authority
             .as_ref()
@@ -1343,7 +1492,9 @@ impl VisionSlotState {
             }
             None => frames_tokens,
         };
-        base_tokens.saturating_add(auth_tokens)
+        base_tokens
+            .saturating_add(history_tokens)
+            .saturating_add(auth_tokens)
     }
 }
 
@@ -1667,6 +1818,127 @@ impl VisionFrameSlot {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .pre_action_baseline = None;
+    }
+
+    /// Configure the hysteresis retention window for historical full-screen frames.
+    pub fn set_history_hysteresis(&self, policy: VisionHistoryHysteresisPolicy) {
+        let policy = policy.normalized();
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.history_hysteresis = policy;
+        if !policy.enabled {
+            guard.retained_history_frames.clear();
+        } else if guard.retained_history_frames.len() > policy.high_water_frames {
+            let keep_from = guard
+                .retained_history_frames
+                .len()
+                .saturating_sub(policy.low_water_frames);
+            guard.retained_history_frames.drain(..keep_from);
+            guard.history_trim_count = guard.history_trim_count.saturating_add(1);
+        }
+    }
+
+    #[must_use]
+    pub fn history_hysteresis(&self) -> VisionHistoryHysteresisPolicy {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .history_hysteresis
+    }
+
+    /// Record a successfully sent full-screen frame into the in-place hysteresis
+    /// prefix window under the turn id it was anchored after. Older frames stay
+    /// byte-identical until `high_water_frames` is exceeded, at which point a
+    /// single batch trim drops down to `low_water_frames`.
+    pub fn record_sent_history_frame(
+        &self,
+        frame: PendingVisionFrame,
+        anchor_turn_id: Option<String>,
+    ) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let policy = guard.history_hysteresis;
+        if !policy.enabled || policy.high_water_frames == 0 {
+            return;
+        }
+        let is_full_frame = frame.source_bounds.is_none() || frame.roi == frame.source_bounds;
+        if !is_full_frame {
+            return;
+        }
+        if guard
+            .retained_history_frames
+            .iter()
+            .any(|existing| existing.frame.observation_id == frame.observation_id)
+        {
+            return;
+        }
+        guard.retained_history_frames.push(RetainedHistoryFrame {
+            frame,
+            anchor_turn_id,
+        });
+        if guard.retained_history_frames.len() > policy.high_water_frames {
+            let keep_from = guard
+                .retained_history_frames
+                .len()
+                .saturating_sub(policy.low_water_frames);
+            guard.retained_history_frames.drain(..keep_from);
+            guard.history_trim_count = guard.history_trim_count.saturating_add(1);
+        }
+    }
+
+    #[must_use]
+    pub fn peek_history_frames(&self) -> Vec<PendingVisionFrame> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !guard.history_hysteresis.enabled {
+            return Vec::new();
+        }
+        guard
+            .retained_history_frames
+            .iter()
+            .map(|entry| entry.frame.clone())
+            .collect()
+    }
+
+    fn peek_history_snapshot(&self) -> (bool, Vec<RetainedHistoryFrame>) {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (
+            guard.history_hysteresis.enabled,
+            guard.retained_history_frames.clone(),
+        )
+    }
+
+    #[must_use]
+    pub fn retained_history_frame_ids(&self) -> Vec<u64> {
+        self.peek_history_frames()
+            .into_iter()
+            .map(|frame| frame.observation_id)
+            .collect()
+    }
+
+    #[must_use]
+    pub fn history_trim_count(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .history_trim_count
+    }
+
+    pub fn clear_history_frames(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retained_history_frames.clear();
     }
 
     fn peek_bundle(
@@ -2086,11 +2358,19 @@ impl MeteredVisionBackend {
             .as_ref()
             .map(VisionFrameSlot::peek_bundle)
             .unwrap_or((None, None, None));
+        let has_secondary = slot_secondary.is_some();
         let tool_frames = self
             .vision_slot
             .as_ref()
             .map(VisionFrameSlot::peek_tool_frames)
             .unwrap_or_default();
+        let (history_enabled, history_entries) = self
+            .vision_slot
+            .as_ref()
+            .map(VisionFrameSlot::peek_history_snapshot)
+            .unwrap_or((false, Vec::new()));
+        let in_place_history = history_enabled && self.route.supports_vision();
+        let anchor_turn_id = request.turns.last().map(|turn| turn.id.clone());
         let operator_authority = self
             .vision_slot
             .as_ref()
@@ -2100,6 +2380,60 @@ impl MeteredVisionBackend {
                 .unwrap_or(u64::MAX)
                 .div_ceil(4)
         });
+        // Build `request.turns` with every retained history frame anchored in
+        // place right after the turn it was first sent with. Historical frames
+        // whose anchor turn is gone (e.g. compacted away) are skipped so
+        // orphaned images never float to the tail and break prefix stability.
+        let build_base_turns = |attachments: &mut Vec<RequestAttachment>,
+                                ephemeral_tokens: &mut u64,
+                                exclude_obs_id: Option<u64>| {
+            let mut turns = Vec::with_capacity(request.turns.len() + history_entries.len());
+            if !in_place_history {
+                turns.extend(request.turns.iter().cloned());
+                return turns;
+            }
+            let emit_history = |turn_list: &mut Vec<Turn>,
+                                attachments: &mut Vec<RequestAttachment>,
+                                ephemeral_tokens: &mut u64,
+                                entry: &RetainedHistoryFrame| {
+                if Some(entry.frame.observation_id) == exclude_obs_id {
+                    return;
+                }
+                let frame = entry.frame.clone();
+                *ephemeral_tokens =
+                    ephemeral_tokens.saturating_add(ephemeral_frame_tokens(&frame));
+                turn_list.push(vision_frame_turn(&frame));
+                attachments.push(Self::build_request_attachment(
+                    vision_frame_turn_id(&frame),
+                    frame,
+                ));
+            };
+            if request.turns.is_empty() {
+                for entry in &history_entries {
+                    if entry.anchor_turn_id.is_none() {
+                        emit_history(&mut turns, attachments, ephemeral_tokens, entry);
+                    }
+                }
+                return turns;
+            }
+            let existing_turn_ids: HashSet<&str> = request
+                .turns
+                .iter()
+                .map(|turn| turn.id.as_str())
+                .collect();
+            for turn in request.turns {
+                turns.push(turn.clone());
+                for entry in &history_entries {
+                    if let Some(anchor) = entry.anchor_turn_id.as_deref()
+                        && existing_turn_ids.contains(anchor)
+                        && anchor == turn.id.as_str()
+                    {
+                        emit_history(&mut turns, attachments, ephemeral_tokens, entry);
+                    }
+                }
+            }
+            turns
+        };
 
         // Legacy non-desktop / non-tail mode: preserve original behavior when `tail_state` is absent,
         // while preserving all same-turn tool-result images (M9) alongside any desktop frame
@@ -2117,8 +2451,11 @@ impl MeteredVisionBackend {
                         turns,
                         attachments: request.attachments.to_vec(),
                         sent_current_id: None,
+                        sent_current_frame: None,
                         sent_zoom_id: None,
                         sent_tool_frame_ids: Vec::new(),
+                        sent_current_anchor_turn_id: None,
+                        record_history_frame: false,
                         was_initial: false,
                         ephemeral_tokens: auth_tokens,
                     });
@@ -2126,7 +2463,7 @@ impl MeteredVisionBackend {
                 return None;
             }
             if last_is_tool {
-                if slot_current.is_none() && tool_frames.is_empty() {
+                if slot_current.is_none() && tool_frames.is_empty() && history_entries.is_empty() {
                     if let Some(auth_text) = operator_authority {
                         let mut turns = request.turns.to_vec();
                         turns.push(Turn::new(
@@ -2138,8 +2475,11 @@ impl MeteredVisionBackend {
                             turns,
                             attachments: request.attachments.to_vec(),
                             sent_current_id: None,
+                            sent_current_frame: None,
                             sent_zoom_id: None,
                             sent_tool_frame_ids: Vec::new(),
+                            sent_current_anchor_turn_id: None,
+                            record_history_frame: false,
                             was_initial: false,
                             ephemeral_tokens: auth_tokens,
                         });
@@ -2148,10 +2488,12 @@ impl MeteredVisionBackend {
                 }
                 let mut frames_to_send: Vec<(PendingVisionFrame, &'static str)> = Vec::new();
                 let mut sent_current_id: Option<u64> = None;
+                let mut sent_current_frame: Option<PendingVisionFrame> = None;
                 let mut sent_zoom_id: Option<u64> = None;
                 let mut sent_tool_frame_ids: Vec<u64> = Vec::with_capacity(tool_frames.len());
                 if let Some(current) = slot_current {
                     sent_current_id = Some(current.observation_id);
+                    sent_current_frame = Some(current.clone());
                     frames_to_send.push((current, "Current"));
                     if let Some((sec, role)) = slot_secondary {
                         if role == "Zoom" {
@@ -2169,52 +2511,95 @@ impl MeteredVisionBackend {
                     };
                     frames_to_send.push((frame, role));
                 }
-                let first_id = frames_to_send[0].0.observation_id;
-                let synth_id = format!("obs-frame-{first_id}");
-                let mut caption_lines = Vec::with_capacity(frames_to_send.len());
+                let anchored_single_current = in_place_history
+                    && sent_current_frame.is_some()
+                    && !has_secondary
+                    && sent_tool_frame_ids.is_empty();
                 let mut attachments = request.attachments.to_vec();
                 let mut ephemeral_tokens = auth_tokens;
-                for (idx, (frame, role)) in frames_to_send.into_iter().enumerate() {
-                    self.persist_and_record_vision_frame(session_id, request.turn_id, &frame);
-                    ephemeral_tokens =
-                        ephemeral_tokens.saturating_add(ephemeral_frame_tokens(&frame));
-                    let image_num = idx + 1;
-                    let line = match (role, &frame.roi_label) {
-                        ("Zoom", _) => format!(
-                            "Image {image_num} (Zoom, obs={}, zoom_relative=true): {}",
-                            frame.observation_id, frame.caption
-                        ),
-                        ("Baseline", _) => format!(
-                            "Image {image_num} (Pre-action baseline, obs={}, comparison only): {}",
-                            frame.observation_id, frame.caption
-                        ),
-                        (r, Some(roi)) => format!(
-                            "Image {image_num} ({r}, obs={}, {roi}): {}",
-                            frame.observation_id, frame.caption
-                        ),
-                        (r, None) => format!(
-                            "Image {image_num} ({r}, obs={}): {}",
-                            frame.observation_id, frame.caption
-                        ),
-                    };
-                    caption_lines.push(line);
-                    attachments.push(Self::build_request_attachment(synth_id.clone(), frame));
+                let mut turns =
+                    build_base_turns(&mut attachments, &mut ephemeral_tokens, sent_current_id);
+                let mut sent_current_anchor_turn_id: Option<String> = None;
+                let mut record_history_frame = false;
+                if anchored_single_current {
+                    if let Some(current) = sent_current_frame.as_ref() {
+                        let frame = current.clone();
+                        self.persist_and_record_vision_frame(session_id, request.turn_id, &frame);
+                        ephemeral_tokens =
+                            ephemeral_tokens.saturating_add(ephemeral_frame_tokens(&frame));
+                        turns.push(vision_frame_turn(&frame));
+                        attachments.push(Self::build_request_attachment(
+                            vision_frame_turn_id(&frame),
+                            frame,
+                        ));
+                        sent_current_anchor_turn_id = anchor_turn_id.clone();
+                        record_history_frame = true;
+                    }
+                    if let Some(auth_text) = operator_authority {
+                        turns.push(Turn::new(
+                            format!("op-auth-{}", request.turn_id),
+                            TurnRole::User,
+                            auth_text,
+                        ));
+                    }
+                    let _ = frames_to_send;
+                } else {
+                    if let Some(auth_text) = operator_authority {
+                        turns.push(Turn::new(
+                            format!("op-auth-{}", request.turn_id),
+                            TurnRole::User,
+                            auth_text,
+                        ));
+                    }
+                    if !frames_to_send.is_empty() {
+                        let first_id = frames_to_send[0].0.observation_id;
+                        let synth_id = format!("obs-frame-{first_id}");
+                        let mut caption_lines = Vec::with_capacity(frames_to_send.len());
+                        for (idx, (frame, role)) in frames_to_send.into_iter().enumerate() {
+                            self.persist_and_record_vision_frame(
+                                session_id,
+                                request.turn_id,
+                                &frame,
+                            );
+                            ephemeral_tokens = ephemeral_tokens
+                                .saturating_add(ephemeral_frame_tokens(&frame));
+                            let image_num = idx + 1;
+                            let line = match (role, &frame.roi_label) {
+                                ("Zoom", _) => format!(
+                                    "Image {image_num} (Zoom, obs={}, zoom_relative=true): {}",
+                                    frame.observation_id, frame.caption
+                                ),
+                                ("Baseline", _) => format!(
+                                    "Image {image_num} (Pre-action baseline, obs={}, comparison only): {}",
+                                    frame.observation_id, frame.caption
+                                ),
+                                (r, Some(roi)) => format!(
+                                    "Image {image_num} ({r}, obs={}, {roi}): {}",
+                                    frame.observation_id, frame.caption
+                                ),
+                                (r, None) => format!(
+                                    "Image {image_num} ({r}, obs={}): {}",
+                                    frame.observation_id, frame.caption
+                                ),
+                            };
+                            caption_lines.push(line);
+                            attachments.push(Self::build_request_attachment(
+                                synth_id.clone(),
+                                frame,
+                            ));
+                        }
+                        turns.push(Turn::new(synth_id, TurnRole::User, caption_lines.join("\n")));
+                    }
                 }
-                let mut turns = request.turns.to_vec();
-                if let Some(auth_text) = operator_authority {
-                    turns.push(Turn::new(
-                        format!("op-auth-{}", request.turn_id),
-                        TurnRole::User,
-                        auth_text,
-                    ));
-                }
-                turns.push(Turn::new(synth_id, TurnRole::User, caption_lines.join("\n")));
                 return Some(AugmentedVisionRequest {
                     turns,
                     attachments,
                     sent_current_id,
+                    sent_current_frame,
                     sent_zoom_id,
                     sent_tool_frame_ids,
+                    sent_current_anchor_turn_id,
+                    record_history_frame,
                     was_initial: false,
                     ephemeral_tokens,
                 });
@@ -2225,26 +2610,34 @@ impl MeteredVisionBackend {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone()
             else {
+                if history_entries.is_empty() && operator_authority.is_none() {
+                    return None;
+                }
+                let mut attachments = request.attachments.to_vec();
+                let mut ephemeral_tokens = auth_tokens;
+                let mut turns = build_base_turns(&mut attachments, &mut ephemeral_tokens, None);
                 if let Some(auth_text) = operator_authority {
-                    let mut turns = request.turns.to_vec();
                     turns.push(Turn::new(
                         format!("op-auth-{}", request.turn_id),
                         TurnRole::User,
                         auth_text,
                     ));
-                    return Some(AugmentedVisionRequest {
-                        turns,
-                        attachments: request.attachments.to_vec(),
-                        sent_current_id: None,
-                        sent_zoom_id: None,
-                        sent_tool_frame_ids: Vec::new(),
-                        was_initial: false,
-                        ephemeral_tokens: auth_tokens,
-                    });
                 }
-                return None;
+                return Some(AugmentedVisionRequest {
+                    turns,
+                    attachments,
+                    sent_current_id: None,
+                    sent_current_frame: None,
+                    sent_zoom_id: None,
+                    sent_tool_frame_ids: Vec::new(),
+                    sent_current_anchor_turn_id: None,
+                    record_history_frame: false,
+                    was_initial: false,
+                    ephemeral_tokens,
+                });
             };
             let initial_id = initial.observation_id;
+            let initial_clone = initial.clone();
             let user_turn_id = request
                 .turns
                 .iter()
@@ -2252,23 +2645,48 @@ impl MeteredVisionBackend {
                 .find(|turn| turn.role == TurnRole::User)
                 .map(|turn| turn.id.clone())?;
             self.persist_and_record_vision_frame(session_id, request.turn_id, &initial);
-            let ephemeral_tokens = ephemeral_frame_tokens(&initial).saturating_add(auth_tokens);
-            let mut turns = request.turns.to_vec();
-            if let Some(auth_text) = operator_authority {
-                turns.push(Turn::new(
-                    format!("op-auth-{}", request.turn_id),
-                    TurnRole::User,
-                    auth_text,
-                ));
-            }
             let mut attachments = request.attachments.to_vec();
-            attachments.push(Self::build_request_attachment(user_turn_id, initial));
+            let mut ephemeral_tokens = auth_tokens;
+            let mut turns =
+                build_base_turns(&mut attachments, &mut ephemeral_tokens, Some(initial_id));
+            ephemeral_tokens =
+                ephemeral_tokens.saturating_add(ephemeral_frame_tokens(&initial));
+            let mut sent_current_anchor_turn_id: Option<String> = None;
+            let mut record_history_frame = false;
+            if in_place_history {
+                turns.push(vision_frame_turn(&initial_clone));
+                attachments.push(Self::build_request_attachment(
+                    vision_frame_turn_id(&initial_clone),
+                    initial,
+                ));
+                sent_current_anchor_turn_id = anchor_turn_id.clone();
+                record_history_frame = true;
+                if let Some(auth_text) = operator_authority {
+                    turns.push(Turn::new(
+                        format!("op-auth-{}", request.turn_id),
+                        TurnRole::User,
+                        auth_text,
+                    ));
+                }
+            } else {
+                if let Some(auth_text) = operator_authority {
+                    turns.push(Turn::new(
+                        format!("op-auth-{}", request.turn_id),
+                        TurnRole::User,
+                        auth_text,
+                    ));
+                }
+                attachments.push(Self::build_request_attachment(user_turn_id, initial));
+            }
             return Some(AugmentedVisionRequest {
                 turns,
                 attachments,
                 sent_current_id: Some(initial_id),
+                sent_current_frame: Some(initial_clone),
                 sent_zoom_id: None,
                 sent_tool_frame_ids: Vec::new(),
+                sent_current_anchor_turn_id,
+                record_history_frame,
                 was_initial: true,
                 ephemeral_tokens,
             });
@@ -2280,6 +2698,7 @@ impl MeteredVisionBackend {
         let tail_map = slot_tail.unwrap_or_default();
         let mut attached_frames: Vec<(PendingVisionFrame, &'static str)> = Vec::new();
         let mut sent_current_id: Option<u64> = None;
+        let mut sent_current_frame: Option<PendingVisionFrame> = None;
         let mut sent_zoom_id: Option<u64> = None;
         let mut sent_tool_frame_ids: Vec<u64> = Vec::new();
         let mut was_initial = false;
@@ -2287,6 +2706,7 @@ impl MeteredVisionBackend {
         if self.route.supports_vision() {
             if let Some(current) = slot_current {
                 sent_current_id = Some(current.observation_id);
+                sent_current_frame = Some(current.clone());
                 attached_frames.push((current, "Current"));
                 if let Some((sec, role)) = slot_secondary {
                     if role == "Zoom" {
@@ -2303,6 +2723,7 @@ impl MeteredVisionBackend {
                     .clone()
             {
                 sent_current_id = Some(initial.observation_id);
+                sent_current_frame = Some(initial.clone());
                 was_initial = true;
                 attached_frames.push((initial, "Current"));
                 if let Some((sec, role)) = slot_secondary
@@ -2323,22 +2744,25 @@ impl MeteredVisionBackend {
             }
         }
 
+        let anchored_single_current = in_place_history
+            && sent_current_frame.is_some()
+            && !has_secondary
+            && sent_tool_frame_ids.is_empty();
+
         let mut descriptors: Vec<EphemeralImageDescriptor> =
             Vec::with_capacity(attached_frames.len());
-        let mut ephemeral_tokens = 0_u64;
+        let mut ephemeral_tokens = auth_tokens;
         for (frame, role) in &attached_frames {
             self.persist_and_record_vision_frame(session_id, request.turn_id, frame);
             ephemeral_tokens = ephemeral_tokens.saturating_add(ephemeral_frame_tokens(frame));
             descriptors.push(EphemeralImageDescriptor::from_frame(frame, *role));
         }
         let tail_text = build_ephemeral_tail_text(&tail_map, &descriptors);
-        ephemeral_tokens = ephemeral_tokens
-            .saturating_add(
-                u64::try_from(tail_text.len())
-                    .unwrap_or(u64::MAX)
-                    .div_ceil(4),
-            )
-            .saturating_add(auth_tokens);
+        ephemeral_tokens = ephemeral_tokens.saturating_add(
+            u64::try_from(tail_text.len())
+                .unwrap_or(u64::MAX)
+                .div_ceil(4),
+        );
         let synth_id = match sent_current_id
             .or(sent_zoom_id)
             .or_else(|| sent_tool_frame_ids.first().copied())
@@ -2346,7 +2770,23 @@ impl MeteredVisionBackend {
             Some(id) => format!("obs-tail-{id}-{}", request.turn_id),
             None => format!("obs-tail-{}", request.turn_id),
         };
-        let mut turns = request.turns.to_vec();
+        let mut attachments = request.attachments.to_vec();
+        let mut turns =
+            build_base_turns(&mut attachments, &mut ephemeral_tokens, sent_current_id);
+        let mut sent_current_anchor_turn_id: Option<String> = None;
+        let mut record_history_frame = false;
+        if anchored_single_current {
+            if let Some(current) = sent_current_frame.as_ref() {
+                let frame = current.clone();
+                turns.push(vision_frame_turn(&frame));
+                attachments.push(Self::build_request_attachment(
+                    vision_frame_turn_id(&frame),
+                    frame,
+                ));
+                sent_current_anchor_turn_id = anchor_turn_id.clone();
+                record_history_frame = true;
+            }
+        }
         if let Some(auth_text) = operator_authority {
             turns.push(Turn::new(
                 format!("op-auth-{}", request.turn_id),
@@ -2355,16 +2795,20 @@ impl MeteredVisionBackend {
             ));
         }
         turns.push(Turn::new(synth_id.clone(), TurnRole::User, tail_text));
-        let mut attachments = request.attachments.to_vec();
-        for (frame, _) in attached_frames {
-            attachments.push(Self::build_request_attachment(synth_id.clone(), frame));
+        if !anchored_single_current {
+            for (frame, _) in attached_frames {
+                attachments.push(Self::build_request_attachment(synth_id.clone(), frame));
+            }
         }
         Some(AugmentedVisionRequest {
             turns,
             attachments,
             sent_current_id,
+            sent_current_frame,
             sent_zoom_id,
             sent_tool_frame_ids,
+            sent_current_anchor_turn_id,
+            record_history_frame,
             was_initial,
             ephemeral_tokens,
         })
@@ -2378,6 +2822,14 @@ impl MeteredVisionBackend {
                 .take();
         }
         if let Some(slot) = &self.vision_slot {
+            if aug.record_history_frame
+                && let Some(frame) = &aug.sent_current_frame
+            {
+                slot.record_sent_history_frame(
+                    frame.clone(),
+                    aug.sent_current_anchor_turn_id.clone(),
+                );
+            }
             if let Some(id) = aug.sent_current_id {
                 slot.clear_if_id(id);
             }
@@ -2401,8 +2853,11 @@ struct AugmentedVisionRequest {
     turns: Vec<Turn>,
     attachments: Vec<RequestAttachment>,
     sent_current_id: Option<u64>,
+    sent_current_frame: Option<PendingVisionFrame>,
     sent_zoom_id: Option<u64>,
     sent_tool_frame_ids: Vec<u64>,
+    sent_current_anchor_turn_id: Option<String>,
+    record_history_frame: bool,
     was_initial: bool,
     ephemeral_tokens: u64,
 }
@@ -2441,6 +2896,20 @@ impl Backend for MeteredVisionBackend {
         model: Option<&str>,
     ) -> Result<Option<zenpi::backend::ProviderCapabilities>, BackendError> {
         self.inner.model_capabilities(model)
+    }
+
+    fn connection_snapshot(
+        &self,
+        model: Option<&str>,
+    ) -> Result<Option<zenpi::backend::ConnectionSnapshot>, BackendError> {
+        self.inner.connection_snapshot(model)
+    }
+
+    fn request_binding(
+        &self,
+        model: Option<&str>,
+    ) -> Result<zenpi::backend::BackendRequestBinding, BackendError> {
+        self.inner.request_binding(model)
     }
 
     fn complete(&self, request: CompletionRequest<'_>) -> Result<Completion, BackendError> {
@@ -2497,7 +2966,7 @@ impl Backend for MeteredVisionBackend {
                 {
                     observed.store(true, Ordering::SeqCst);
                 }
-                ProviderEvent::ToolCallDelta { .. } => {
+                ProviderEvent::ToolCallDelta { .. } | ProviderEvent::ToolCallReady { .. } => {
                     observed.store(true, Ordering::SeqCst);
                 }
                 _ => {}

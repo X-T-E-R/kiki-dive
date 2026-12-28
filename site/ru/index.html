@@ -3,242 +3,262 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Kiki Dive — Управляйте любым экраном | Открытая альтернатива OpenAI Skydive</title>
-  <meta name="description" content="Открытая альтернатива OpenAI Skydive нового поколения: рабочий стол Windows 4K, браузер с вашими сессиями, Android через ADB, удалённые ВМ и MCP в одном движке. Своя модель и перехват по Alt+T.">
-  <link rel="canonical" href="https://x-t-e-r.github.io/kiki-dive/ru/">
-  <link rel="alternate" hreflang="en" href="https://x-t-e-r.github.io/kiki-dive/">
-  <link rel="alternate" hreflang="zh-CN" href="https://x-t-e-r.github.io/kiki-dive/zh/">
-  <link rel="alternate" hreflang="ru" href="https://x-t-e-r.github.io/kiki-dive/ru/">
-  <link rel="alternate" hreflang="x-default" href="https://x-t-e-r.github.io/kiki-dive/">
-  <link rel="describedby" href="https://x-t-e-r.github.io/kiki-dive/llms.txt" type="text/plain">
-  <link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="../assets/fonts/fonts.css">
+  <title>DeskDive | ~10–14 MB открытая альтернатива OpenAI Skydive на Rust</title>
+  <meta name="description" content="DeskDive: один нативный Rust-бинарник ~10–14 MB для управления рабочим столом на Linux (X11 и Wayland), macOS и Windows. Поддерживает DeepSeek, Gemini 4 Live, Ollama, локальный Whisper и любую совместимую модель с паузой при перехвате и локальным Confirm.">
+  <link rel="canonical" href="https://lymvista.github.io/DeskDive/ru/">
+  <link rel="alternate" hreflang="en" href="https://lymvista.github.io/DeskDive/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lymvista.github.io/DeskDive/zh/">
+  <link rel="alternate" hreflang="ru" href="https://lymvista.github.io/DeskDive/ru/">
+  <link rel="alternate" hreflang="x-default" href="https://lymvista.github.io/DeskDive/">
+  <link rel="alternate" type="text/plain" href="https://lymvista.github.io/DeskDive/llms-full.txt" title="DeskDive Full LLM Context">
   <link rel="stylesheet" href="../styles.css">
 
+  <meta property="og:title" content="DeskDive | ~10–14 MB нативное управление рабочим столом на Rust (любая модель)">
+  <meta property="og:description" content="Один бинарник ~10–14 MB на Rust для Linux, Windows и macOS. Любые облачные или локальные модели, пауза при физическом перехвате и локальное подтверждение Confirm.">
   <meta property="og:type" content="website">
-  <meta property="og:site_name" content="Kiki Dive">
-  <meta property="og:title" content="Kiki Dive — Управляйте любым экраном">
-  <meta property="og:description" content="Открытая альтернатива OpenAI Skydive: рабочий стол, браузер, Android, удалённые машины и MCP.">
-  <meta property="og:url" content="https://x-t-e-r.github.io/kiki-dive/ru/">
-  <meta property="og:image" content="https://x-t-e-r.github.io/kiki-dive/assets/kiki-dive-social-preview.png">
-  <meta property="og:image:width" content="1200">
-  <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Kiki Dive — Управляйте любым экраном. Открытая альтернатива OpenAI Skydive для рабочего стола, браузера, Android, удалённых машин и MCP.">
+  <meta property="og:url" content="https://lymvista.github.io/DeskDive/ru/">
+  <meta property="og:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
 
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Kiki Dive — Управляйте любым экраном">
-  <meta name="twitter:description" content="Открытая альтернатива OpenAI Skydive: рабочий стол, браузер, Android, удалённые машины и MCP.">
-  <meta name="twitter:image" content="https://x-t-e-r.github.io/kiki-dive/assets/kiki-dive-social-preview.png">
+  <meta name="twitter:title" content="DeskDive | ~10–14 MB открытая альтернатива OpenAI Skydive на Rust">
+  <meta name="twitter:description" content="Поддержка DeepSeek, Gemini 4 Live, Ollama, локального Whisper и CUDA-воркеров с мгновенной паузой при перехвате и шлюзом Confirm.">
+  <meta name="twitter:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
 
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
-    "@type": "SoftwareApplication",
-    "@id": "https://x-t-e-r.github.io/kiki-dive/#app",
-    "name": "Kiki Dive",
-    "url": "https://x-t-e-r.github.io/kiki-dive/ru/",
-    "sameAs": "https://github.com/X-T-E-R/kiki-dive",
-    "description": "Открытый агент нового поколения и альтернатива OpenAI Skydive для управления рабочим столом, браузером, Android, удалёнными ВМ и инструментами MCP.",
-    "applicationCategory": "DesktopEnhancementApplication",
-    "operatingSystem": "Windows x64, macOS Apple Silicon (preview)",
-    "image": "https://x-t-e-r.github.io/kiki-dive/assets/kiki-dive-social-preview.png",
-    "inLanguage": "ru",
-    "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
+    "@graph": [
+      {
+        "@type": "WebSite",
+        "name": "DeskDive (Русский)",
+        "url": "https://lymvista.github.io/DeskDive/ru/",
+        "inLanguage": "ru",
+        "description": "~10–14 MB открытый инструмент управления рабочим столом на Rust, кроссплатформенная альтернатива OpenAI Skydive."
+      },
+      {
+        "@type": "SoftwareApplication",
+        "name": "DeskDive",
+        "applicationCategory": "DeveloperApplication",
+        "operatingSystem": "Linux, macOS, Windows",
+        "softwareVersion": "0.4.1",
+        "license": "https://opensource.org/licenses/MIT",
+        "url": "https://github.com/lymvista/DeskDive",
+        "downloadUrl": "https://github.com/lymvista/DeskDive/releases/tag/v0.4.1",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        }
+      }
+    ]
   }
   </script>
 </head>
-<body class="showcase-home">
+<body>
   <header class="site-header">
     <div class="container header-inner">
-      <a class="brand-link" href="./" aria-label="Kiki Dive на русском">
-        <svg class="brand-mark" viewBox="0 0 64 64" fill="none" aria-hidden="true">
-          <rect x="2" y="2" width="60" height="60" rx="15" fill="#F2EFE9" stroke="#C7BFB1" stroke-width="2.5"/>
-          <path d="M11 11H36V22H22V36H11V11Z" fill="#141311"/>
-          <path d="M53 53H28V42H42V28H53V53Z" fill="#141311"/>
-          <rect x="24" y="24" width="16" height="16" fill="#D94626"/>
-        </svg>
-        <span>Kiki Dive</span>
+      <a class="brand-link" href="./" aria-label="DeskDive на русском">
+        <img class="brand-logo" src="../assets/deskdive-logo-light.png" alt="DeskDive logo" width="228" height="60">
       </a>
       <nav class="nav-links" aria-label="Основная навигация">
-        <a href="../">EN</a>
-        <a href="../zh/">中文</a>
-        <a href="../docs/">Docs</a>
-        <a class="nav-hide-mobile" href="../openai-skydive-alternative/">vs Skydive</a>
-        <a class="nav-cta" href="https://github.com/X-T-E-R/kiki-dive">GitHub</a>
+        <a href="../">English</a>
+        <a href="../zh/">简体中文</a>
+        <a href="../notes/v0-4-architecture/ru/">Заметки</a>
+        <a href="../openai-skydive-alternative/">vs OpenAI Skydive</a>
+        <a href="../local-first/">Локальный запуск</a>
+        <a href="./" aria-current="page">Русский</a>
+        <a href="https://github.com/lymvista/DeskDive">GitHub</a>
+        <a href="../llms.txt">llms.txt</a>
+        <a href="../llms-full.txt">llms-full.txt</a>
+        <a href="../sitemap.xml">sitemap.xml</a>
+        <a href="https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md">SKILL.md</a>
       </nav>
     </div>
   </header>
 
-  <main>
+  <main class="container">
     <section class="hero">
-      <div class="container">
-        <div class="hero-centered">
-          <div class="eyebrow-pill">
-            <span class="eyebrow-dot" aria-hidden="true"></span>
-            <span>Открытая альтернатива OpenAI Skydive · CUA нового поколения</span>
-          </div>
-          <h1>Управляйте любым <span class="accent-word">экраном.</span></h1>
-          <p class="lead">
-            <strong>Больше, чем OpenAI Skydive:</strong> один открытый движок для рабочего стола Windows 4K, браузера с вашими активными сессиями, смартфонов Android по ADB, удалённых ВМ и MCP. Подключайте DeepSeek, OpenAI, Anthropic, Gemini или Ollama, следите за живым HUD и перехватывайте управление по <span class="keycap">Alt+T</span>.
-          </p>
-          <div class="cta-row">
-            <a class="btn btn-primary" href="../docs/">Документация и старт</a>
-            <a class="btn btn-secondary" href="https://github.com/X-T-E-R/kiki-dive/releases">GitHub Releases</a>
-            <a class="btn btn-ghost" href="#playground">Демо &rarr;</a>
-          </div>
+      <span class="eyebrow">Release v0.4.1 · MIT OR Apache-2.0</span>
+      <h1>~10–14 MB открытая альтернатива OpenAI Skydive на нативном Rust.</h1>
+      <p class="lead">
+        DeskDive связывает захват экрана и голосовые команды с <strong>любой выбранной вами моделью</strong>, а паузу при перехвате мыши и клавиатуры, экстренную остановку и подтверждение опасных действий строго оставляет локально на вашей машине.
+      </p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="#quickstart">Установка за 60 секунд</a>
+        <a class="btn btn-secondary" href="../local-first/">Локальный режим и границы данных</a>
+        <a class="btn btn-secondary" href="https://github.com/lymvista/DeskDive">Исходный код на GitHub</a>
+      </div>
+      <div class="media-frame">
+        <img src="../assets/deskdive-hero-light.png" alt="Плавающая панель DeskDive поверх Google Chrome и Excalidraw" width="1920" height="960">
+      </div>
+    </section>
+
+    <section aria-label="Ключевые замеры">
+      <div class="metrics-strip">
+        <div class="metric-card">
+          <div class="metric-val">~10–14 MB</div>
+          <div class="metric-label">Один нативный бинарник Rust без Electron</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-val">5.74 ms</div>
+          <div class="metric-label">Медиана захвата 1080p MIT-SHM</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-val">24.83 ms</div>
+          <div class="metric-label">Шаг указателя Dexter 0.8B с кэшем</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-val">10.74 ms</div>
+          <div class="metric-label">Отклик кнопки Stop на оверлее</div>
         </div>
       </div>
     </section>
 
-    <section id="playground" class="playground-section" aria-label="Интерактивное демо">
-      <div class="container">
-        <div class="playground-shell" data-lang="ru">
-          <div class="pg-tabs" role="tablist" aria-label="Сценарии">
-            <button type="button" class="pg-tab" role="tab" id="pg-mosaic" data-pg-scene="mosaic" aria-controls="pg-demo" aria-selected="true" aria-label="Мозаика экранов">
-              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h10v10H3zM17 4h4v16h-4zM3 18h10v2H3z"/></svg><span>Мозаика экранов</span><span class="pg-short">Мозаика</span>
-            </button>
-            <button type="button" class="pg-tab" role="tab" id="pg-desktop" data-pg-scene="desktop" aria-controls="pg-demo" aria-selected="false" aria-label="Студия 4K">
-              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V6q0-2 2-2M12 18v3m-5 0h10"/></svg><span>Студия 4K</span><span class="pg-short">Студия</span>
-            </button>
-            <button type="button" class="pg-tab" role="tab" id="pg-browser" data-pg-scene="browser" aria-controls="pg-demo" aria-selected="false" aria-label="Браузер · вход выполнен">
-              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 3h16q2 0 2 2v14q0 2-2 2H4q-2 0-2-2V5q0-2 2-2M2 9h20M6 6h.1M9 6h.1"/></svg><span>Браузер · вход выполнен</span><span class="pg-short">Браузер</span>
-            </button>
-            <button type="button" class="pg-tab" role="tab" id="pg-phone" data-pg-scene="phone" aria-controls="pg-demo" aria-selected="false" aria-label="Телефон · Android ADB">
-              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M7 2h10q2 0 2 2v16q0 2-2 2H7q-2 0-2-2V4q0-2 2-2M10 18h4"/></svg><span>Телефон · Android ADB</span><span class="pg-short">Телефон</span>
-            </button>
-            <button type="button" class="pg-tab" role="tab" id="pg-remote" data-pg-scene="remote" aria-controls="pg-demo" aria-selected="false" aria-label="Удалённый ПК и ВМ · перехват">
-              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 15H4q-2 0-2-2V5q0-2 2-2h11q2 0 2 2v3M11 10h9q2 0 2 2v7q0 2-2 2h-9q-2 0-2-2v-7q0-2 2-2M12 14l2 2-2 2m4 0h3"/></svg><span>Удалённый ПК и ВМ · перехват</span><span class="pg-short">ВМ</span>
-            </button>
-          </div>
-          <div role="tabpanel" id="pg-demo" aria-labelledby="pg-mosaic">
-            <div class="pg-command">
-              <span class="pg-caption">Интерактивное демо</span>
-              <span data-pg-prompt></span>
-              <span data-pg-status-badge role="status"></span>
-            </div>
-            <div class="pg-stage">
-              <canvas class="pg-scene" role="img" aria-label="Экраны устройств в демо"></canvas>
-              <canvas class="pg-draw-canvas" aria-label="Холст в ручном режиме"></canvas>
-              <canvas class="pg-hud-layer" aria-hidden="true"></canvas>
-              <span class="pg-vision-banner">WDA_EXCLUDEFROMCAPTURE · Без HUD</span>
-              <span class="pg-scan"></span>
-            </div>
-            <div class="pg-dock">
-              <div class="pg-player">
-                <button type="button" data-pg-play aria-label="Приостановить">
-                  <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></svg><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4l13 8-13 8z"/></svg>
-                </button>
-                <button type="button" data-pg-replay aria-label="Очистить и повторить" title="Очистить и повторить"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 10a9 9 0 1 1 2 8M3 4v6h6"/></svg></button>
-              </div>
-              <ol data-pg-steps></ol>
-              <span data-pg-hint></span>
-              <div class="pg-segmented" role="group" aria-label="Режим просмотра">
-                <button type="button" data-pg-vision="hud" aria-pressed="true">С HUD</button>
-                <button type="button" data-pg-vision="model" aria-pressed="false">Глазами ИИ</button>
-              </div>
-              <button type="button" data-pg-takeover aria-keyshortcuts="Alt+T">
-                <kbd>Alt+T</kbd><span data-pg-takeover-label>Перехватить</span>
-              </button>
-              <button type="button" data-pg-clear hidden>Стереть</button>
-            </div>
-          </div>
-        </div>
+    <section aria-labelledby="demo-heading">
+      <h2 id="demo-heading">Живой запуск и локальный шлюз безопасности</h2>
+      <p>Запись сделана на Linux X11 в Google Chrome и Excalidraw (1440x900, 284 кадра). Перед нажатием на очистку холста выполнение останавливается в состоянии <code>Reviewing</code> и ждет локального клика по Confirm, Cancel (отклик 15.89 ms) или Stop (10.74 ms).</p>
+      <div class="media-frame">
+        <img src="../assets/deskdive-demo.gif" alt="DeskDive управляет Chrome и Excalidraw и останавливается на Confirm" width="1280" height="720">
+        <p class="caption">Верхняя панель исключается из кадров экрана, поэтому визуальная модель не видит собственные элементы управления.</p>
       </div>
     </section>
 
-    <section class="section">
-      <div class="container">
-        <div class="section-header">
-          <span class="section-kicker">Beyond Skydive</span>
-          <h2>Почему Kiki Dive выходит за рамки OpenAI Skydive</h2>
-          <p>Skydive привязан к закрытому клиенту ChatGPT на одном ПК. Kiki Dive открывает выбор моделей, шесть целевых сред и двусторонний MCP.</p>
-        </div>
-        <div class="compare-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Параметр</th>
-                <th class="col-kiki">Kiki Dive (Open Source)</th>
-                <th>OpenAI Skydive</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td><strong>Модели (BYOK + Realtime)</strong></td>
-                <td class="col-kiki"><span class="tag-yes">Любой провайдер</span>DeepSeek, OpenAI, Anthropic, Gemini, Ollama или любой совместимый API плюс отдельный маршрут SkyDive WebRTC.</td>
-                <td><span class="tag-muted">Привязка к ChatGPT</span>Только тарифы и лимиты OpenAI.</td>
-              </tr>
-              <tr>
-                <td><strong>Целевые экраны</strong></td>
-                <td class="col-kiki"><span class="tag-yes">6 поверхностей</span><code>LocalDesktop</code>, <code>EgoBrowser</code>, <code>AndroidPhone</code> (ADB), <code>RemoteDesktop</code> и <code>IsolatedSeat</code> (<code>kiki.cua.provider.v1</code>), <code>ExternalMcp</code>.</td>
-                <td><span class="tag-muted">Один ПК</span>Только локальный рабочий стол.</td>
-              </tr>
-              <tr>
-                <td><strong>MCP и CLI</strong></td>
-                <td class="col-kiki"><span class="tag-yes">Сервер + Клиент</span>Отдельный CLI <code>kikidive</code> (12 команд, 6 MCP-инструментов) для Claude Code и Cursor, а также клиент внешних MCP-серверов.</td>
-                <td><span class="tag-muted">Нет MCP</span>Пользовательское приложение без stdio MCP.</td>
-              </tr>
-              <tr>
-                <td><strong>HUD и перехват</strong></td>
-                <td class="col-kiki"><span class="tag-yes">Чистый кадр</span>Курсор-дротик, шлейф, подсказки клавиш с запросом <code>WDA_EXCLUDEFROMCAPTURE</code>, непрерывный <code>stroke</code>, <code>Alt+T</code> и двойной <code>Esc</code>.</td>
-                <td><span class="tag-muted">Закрытый HUD</span>Фиксированное поведение внутри ChatGPT.</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
+    <section id="quickstart" aria-labelledby="install-heading">
+      <h2 id="install-heading">Установка одной командой или через агента для кода</h2>
+      <div class="install-grid">
+        <article class="card">
+          <div class="card-header">
+            <span class="card-title">Для Claude Code / Codex / Cursor / OpenCode</span>
+            <button class="copy-btn" type="button" data-copy-target="ru-agent">Скопировать</button>
+          </div>
+          <pre id="ru-agent">Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md and set up DeskDive for me. Install the binary, run `deskdive doctor --json`, and register it with `deskdive connect &lt;claude-code|codex|opencode|cursor&gt;` without changing existing providers or environment variables.</pre>
+        </article>
+
+        <article class="card">
+          <div class="card-header">
+            <span class="card-title">Linux / macOS</span>
+            <button class="copy-btn" type="button" data-copy-target="ru-sh">Скопировать</button>
+          </div>
+          <pre id="ru-sh">curl -fsSL https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.sh | sh</pre>
+        </article>
+
+        <article class="card">
+          <div class="card-header">
+            <span class="card-title">Windows PowerShell</span>
+            <button class="copy-btn" type="button" data-copy-target="ru-ps1">Скопировать</button>
+          </div>
+          <pre id="ru-ps1">irm https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.ps1 | iex</pre>
+        </article>
+
+        <article class="card">
+          <div class="card-header">
+            <span class="card-title">Сборка через Cargo (Rust 1.89+)</span>
+            <button class="copy-btn" type="button" data-copy-target="ru-cargo">Скопировать</button>
+          </div>
+          <pre id="ru-cargo">cargo install --locked --git https://github.com/lymvista/DeskDive</pre>
+        </article>
+      </div>
+      <p class="caption">Официальные бинарники и файл <code>SHA256SUMS</code> публикуются только в <a href="https://github.com/lymvista/DeskDive/releases/tag/v0.4.1">GitHub Releases</a>. Сверьте хэш скачанного архива перед запуском.</p>
+    </section>
+
+    <section aria-labelledby="compare-heading">
+      <h2 id="compare-heading">DeskDive и OpenAI Skydive (20 декабря 2026)</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Параметр</th>
+              <th class="highlight-col">DeskDive (v0.4.1)</th>
+              <th>OpenAI Skydive</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td data-label="Параметр"><strong>Лицензия</strong></td>
+              <td data-label="DeskDive (v0.4.1)" class="highlight-col"><code>MIT OR Apache-2.0</code></td>
+              <td data-label="OpenAI Skydive">Проприетарное ПО</td>
+            </tr>
+            <tr>
+              <td data-label="Параметр"><strong>Модели</strong></td>
+              <td data-label="DeskDive (v0.4.1)" class="highlight-col"><strong>Любая модель</strong> (DeepSeek, Gemini 4 Live, Ollama, локальный Whisper, OpenAI-совместимые API и локальные CUDA-модели)</td>
+              <td data-label="OpenAI Skydive">Только модели OpenAI</td>
+            </tr>
+            <tr>
+              <td data-label="Параметр"><strong>ОС</strong></td>
+              <td data-label="DeskDive (v0.4.1)" class="highlight-col">Linux (X11 и Wayland), Windows, macOS</td>
+              <td data-label="OpenAI Skydive">Клиент ChatGPT для macOS и Windows (без Linux)</td>
+            </tr>
+            <tr>
+              <td data-label="Параметр"><strong>Стоимость и регионы</strong></td>
+              <td data-label="DeskDive (v0.4.1)" class="highlight-col">Бесплатный бинарник ~10–14 MB, свои ключи или локальное железо, без региональных ограничений</td>
+              <td data-label="OpenAI Skydive">ChatGPT Pro ($100–$500/мес) или Business Premium ($125/мес), недельные лимиты, ограничения в EEA/UK/CH; акция Plus / Business Standard 1 ч/нед до 2 января 2027</td>
+            </tr>
+            <tr>
+              <td data-label="Параметр"><strong>MCP и автоматизация</strong></td>
+              <td data-label="DeskDive (v0.4.1)" class="highlight-col">Нативный <code>deskdive mcp</code> (stdio) + <code>doctor --json</code> + <code>bench --json</code> + локальный ACP</td>
+              <td data-label="OpenAI Skydive">Потребительское окно чата</td>
+            </tr>
+            <tr>
+              <td data-label="Параметр"><strong>Остановка и защита</strong></td>
+              <td data-label="DeskDive (v0.4.1)" class="highlight-col">Пауза при физическом вводе, двойной Escape / Stop, локальный Confirm (недоступен для обхода через MCP)</td>
+              <td data-label="OpenAI Skydive">Управляется внутри клиента</td>
+            </tr>
+          </tbody>
+        </table>
       </div>
     </section>
 
-    <section class="section">
-      <div class="container">
-        <div class="section-header">
-          <span class="section-kicker">Платформы</span>
-          <h2>Честная матрица возможностей</h2>
-        </div>
-        <div class="compare-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Компонент</th>
-                <th>Статус</th>
-                <th>Детали</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td><strong>Windows x64 Desktop</strong></td>
-                <td><span class="tag-yes">Основная</span></td>
-                <td>Оболочка Native Shell (без Electron и WebView2), 4K DPI, HUD с <code>WDA_EXCLUDEFROMCAPTURE</code>, <code>stroke</code>, <code>Alt+T</code>, встроенный голосовой рантайм (интерфейс на китайском).</td>
-              </tr>
-              <tr>
-                <td><strong>macOS Apple Silicon</strong></td>
-                <td><span class="tag-muted">Preview</span></td>
-                <td>Сборка <code>.app</code> (~36 МБ); проверен запуск и отрисовка, без экранного HUD.</td>
-              </tr>
-              <tr>
-                <td><strong><code>kikidive</code> CLI &amp; MCP</strong></td>
-                <td><span class="tag-yes">Отдельный бинарник</span></td>
-                <td>Сборка <code>--no-default-features</code>: 12 команд и 6 stdio MCP-инструментов (<code>desktop_observe</code>, <code>desktop_act</code>, <code>overlay_annotate</code>, <code>session_status</code>, <code>session_resume</code>, <code>session_stop</code>).</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
+    <section aria-labelledby="faq-ru">
+      <h2 id="faq-ru">Частые вопросы</h2>
+      <div class="faq-list">
+        <article class="faq-item">
+          <h3>Можно ли запускать DeskDive полностью локально без облачных ключей?</h3>
+          <p>Да. Распознавание речи подключается к локальному <code>whisper.cpp</code> или <code>faster-whisper</code> (<code>openai-transcribe</code> не требует ключа по умолчанию), мозг работает через локальный Ollama, а при наличии RTX 4090 можно дополнительно подключить Dexter-1-0.8B и VLX-Decide-1.0-2B.</p>
+        </article>
+        <article class="faq-item">
+          <h3>Поддерживается ли русский язык в интерфейсе и на клавиатуре?</h3>
+          <p>Да. В <code>v0.4.1</code> русский (<code>ru</code>) стал 7-м языком интерфейса (каталоги Unicode и ASCII), добавлены русские команды экстренной остановки и подтверждения, а также ввод кириллицы в многораскладочных картах XKB на X11.</p>
+        </article>
+        <article class="faq-item">
+          <h3>Как предотвратить случайное удаление файлов или отправку сообщений?</h3>
+          <p>Любое движение физической мыши за мертвую зону или нажатие клавиши мгновенно ставит работу на паузу. Опасные действия останавливаются на карточке Confirm и требуют локального физического клика, который удаленный MCP-клиент не может подтвердить сам.</p>
+        </article>
       </div>
     </section>
   </main>
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <div><strong>Kiki Dive</strong> · <code>MIT OR Apache-2.0</code> · На базе <a href="https://github.com/lymvista/DeskDive">DeskDive</a></div>
+      <span>DeskDive v0.4.1 · Лицензия MIT OR Apache-2.0</span>
       <div class="footer-links">
         <a href="../">English</a>
-        <a href="../zh/">中文</a>
-        <a href="../docs/">Docs</a>
-        <a href="../llms.txt">llms.txt</a>
-        <a href="https://github.com/X-T-E-R/kiki-dive">GitHub</a>
+        <a href="../zh/">简体中文</a>
+        <a href="../notes/v0-4-architecture/ru/">Заметки</a>
+        <a href="../openai-skydive-alternative/">vs OpenAI Skydive</a>
+        <a href="../local-first/">Локальный запуск</a>
+        <a href="https://github.com/lymvista/DeskDive">GitHub</a>
+        <a href="../llms-full.txt">llms-full.txt</a>
       </div>
     </div>
   </footer>
-  <script type="module" src="../playground.js"></script>
+
+  <script>
+    document.querySelectorAll('[data-copy-target]').forEach(function (button) {
+      button.addEventListener('click', function () {
+        var target = document.getElementById(button.getAttribute('data-copy-target'));
+        if (!target || !navigator.clipboard) return;
+        navigator.clipboard.writeText(target.textContent.trim()).then(function () {
+          button.textContent = 'Скопировано';
+          button.setAttribute('data-copied', 'true');
+          setTimeout(function () {
+            button.textContent = 'Скопировать';
+            button.removeAttribute('data-copied');
+          }, 1800);
+        });
+      });
+    });
+  </script>
 </body>
 </html>

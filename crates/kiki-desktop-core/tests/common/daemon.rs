@@ -22,7 +22,7 @@ pub async fn launch_embedded_daemon(
     root: &Path,
     audio: Arc<dyn AudioBackend>,
 ) -> DaemonServer {
-    let config_path = root.join("deskdive.toml");
+    let config_path = root.join(deskdive::config::PRIMARY_CONFIG_FILE_NAME);
     let store = EnvFileStore::for_config_dir(root);
     if app.active_provider("brain", &app.routing.brain).is_ok_and(|provider| {
         provider.is_some_and(|p| matches!(store.resolve(&p), Err(ModelError::MissingEnv { .. })))
