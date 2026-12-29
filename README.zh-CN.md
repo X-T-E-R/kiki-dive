@@ -3,44 +3,49 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/deskdive-logo-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="assets/deskdive-logo-light.png">
-  <img alt="DeskDive" src="assets/deskdive-logo-light.png" width="300">
+  <img alt="Kiki Dive" src="assets/deskdive-logo-light.png" width="300">
 </picture>
 
-# DeskDive
+# Kiki Dive
 
-**原生 Rust 编写的开源跨平台桌面控制工具，支持 Linux、macOS 和 Windows。**
-**单个 10–14 MB 可执行文件，支持接入任意模型，操作直接执行，随时一键急停。**
-
-<sub>从 v0.3 升级请参考 <a href="https://github.com/lymvista/DeskDive/discussions">Discussions 中的 v0.4.0 升级与架构说明</a>。</sub>
+**原生 Rust 编写的个人桌面、Android 实体手机与远端电脑控制助手，支持 Windows、macOS 和 Linux。**
+**默认直接执行，随时一键急停；支持本地 BYOK、SkyDive 实时会话、CLI、stdio MCP 与原生桌面应用。**
 
 <p>
   <a href="README.md">English</a> |
-  简体中文 |
-  <a href="docs/i18n/README.ja.md">日本語</a> |
-  <a href="docs/i18n/README.ko.md">한국어</a> |
-  <a href="docs/i18n/README.es.md">Español</a> |
-  <a href="docs/i18n/README.pt-BR.md">Português</a> |
-  <a href="docs/i18n/README.ru.md">Русский</a>
+  简体中文
 </p>
 
 <p>
-  <a href="https://github.com/lymvista/DeskDive/releases/tag/v0.4.1"><img alt="Release v0.4.1" src="https://img.shields.io/badge/release-v0.4.1-D94E28?style=flat-square"></a>
+  <a href="https://github.com/X-T-E-R/kiki-dive/releases"><img alt="GitHub Releases" src="https://img.shields.io/badge/releases-kikidive-D94E28?style=flat-square"></a>
   <a href="LICENSE-MIT"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-111214?style=flat-square"></a>
-  <img alt="Platforms" src="https://img.shields.io/badge/platform-Linux%20|%20macOS%20|%20Windows-555555?style=flat-square">
+  <img alt="Platforms" src="https://img.shields.io/badge/platform-Windows%20|%20macOS%20|%20Linux-555555?style=flat-square">
   <a href="skills/kiki-dive/SKILL.md"><img alt="支持 Claude Code、Codex、OpenCode、Cursor" src="https://img.shields.io/badge/works%20with-Claude%20Code%20|%20Codex%20|%20OpenCode%20|%20Cursor-111214?style=flat-square"></a>
 </p>
 
-<img alt="DeskDive 驱动 Google Chrome 与 Excalidraw 的实机录制，包含点击演示、可选的逐步确认与急停" src="assets/deskdive-demo.gif" width="880">
-
-<sub>X11 实机演示（Google Chrome + Excalidraw）：悬浮窗自动避开屏幕抓帧，开启逐步确认时停在 `Confirm action?` 卡片，`Stop` 响应 `10.74 ms`，`Cancel` 响应 `15.89 ms`。</sub>
-
 </div>
 
-DeskDive 为任意大模型或现有 Coding Agent 提供低延迟截屏、键鼠控制和透明悬浮标注功能，无 Electron 依赖，默认纯 CPU 运行。所有操作默认直接执行，不弹确认；急停快捷键随时停下一切。动键鼠自动暂停、逐步确认都是可选设置。
+Kiki Dive 为任意大模型或现有 Coding Agent 提供低延迟截屏与原生键鼠/触控操作，统一覆盖本机桌面、物理 Android 手机（ADB + 随包 `scrcpy-server` v4.0）以及远端电脑（UU 远程、Proxmox VE RFB/QMP、VNC、V42），无 Electron 壳，支持全双工语音与透明悬浮标注。
 
 ---
 
-## 安装
+## 交付形态与版本对应
+
+| 交付形态 | 可执行文件 / 产物 | Crate 与版本 | 构建与打包方式 |
+| --- | --- | --- | --- |
+| **CLI、常驻守护进程与 stdio MCP** | `kikidive`（`kikidive.exe`） | `apps/rust-cua`（`0.1.0`） | `cargo build --release --locked -p rust-cua --bin kikidive` · 由 `.github/workflows/release.yml` 发布 `kikidive-*`、`SHA256SUMS`、运行时动态库及 `assets/scrcpy-server-v4.0.jar` |
+| **原生桌面应用** | `kiki-dive`（`kiki-dive.exe` / `Kiki Dive.app`） | `apps/kiki-dive`（`0.6.0`） | `scripts/package-desktop.ps1`（Windows x64）/ `scripts/package-desktop.sh`（macOS 13+）· 随包附带语音动态库、`voice-transcribe` 与 `assets/scrcpy-server-v4.0.jar` |
+| **形态 A 纯桌面兼容桥** | `deskdive` / `cua-kiki-bridge` | 根包 `deskdive`（`0.4.1`） | `cargo check -p cua-kiki-bridge --no-default-features` · 纯本机桌面桥（`cua-kiki-bridge` MCP 含 2 桌面 + 3 会话工具；兼容 JS 层为 4 桌面工具），不带模型、语音、手机与浏览器栈 |
+
+> **设备与能力分层**：受控设备层（本机桌面、远端电脑 `uu:*`/`pve:*`/`vnc:*`/`v42:*`、Android 手机 `phone:*`）统一由纯 Rust 设备库 `cua-devices` 承载（`cua-devices` 投影 4 项设备工具；Kiki Dive 插件共 6 项 = 4 设备工具 + 2 Operator 工具；`kikidive mcp` stdio 暴露 6 本机桌面工具 + 在线时条件暴露 `operator_run`/`operator_control`）。软件能力层（Ego 浏览器、工作区/终端、外部 MCP）独立于设备层，选中某台设备不代表自动开启软件能力。
+>
+> 判断服务实际支持的能力请直接运行 `kikidive doctor --no-hud --json` 与 `kikidive daemon status --json`，不要比较各 crate 的 SemVer 编号。
+
+---
+
+## 安装 `kikidive`
+
+Windows 与 macOS/Linux 安装脚本均默认安装到 `~/.kikidive/bin`（Windows 为 `%USERPROFILE%\.kikidive\bin`，可用 `KIKIDIVE_INSTALL_DIR` 覆盖）。脚本先将完整版本（可执行文件、动态库与 `assets/scrcpy-server-v4.0.jar`）解包至私有版本目录并校验完整，再原子切换命令入口；升级失败不会留下新旧混装文件，也不会改动同目录下其他程序的动态库。
 
 ### 通过 Coding Agent 安装并接入
 
@@ -53,118 +58,73 @@ Read https://raw.githubusercontent.com/X-T-E-R/kiki-dive/main/skills/kiki-dive/S
 ### 直接安装
 
 ```sh
-# Linux 或 macOS（Linux 发行包已包含 Wayland 支持）
-curl -fsSL https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.sh | sh
+# Linux 或 macOS（默认安装目录：~/.kikidive/bin）
+curl -fsSL https://raw.githubusercontent.com/X-T-E-R/kiki-dive/main/scripts/install.sh | sh
 
-# 源码构建（Rust 1.89+；Linux 可加 --features wayland）
-cargo install --locked --git https://github.com/lymvista/DeskDive
+# 源码构建 CLI（Rust 1.90+）
+cargo build --release --locked -p rust-cua --bin kikidive
 ```
 
 ```powershell
-# Windows（PowerShell）
-irm https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.ps1 | iex
+# Windows PowerShell（默认安装目录：$HOME\.kikidive\bin）
+irm https://raw.githubusercontent.com/X-T-E-R/kiki-dive/main/scripts/install.ps1 | iex
 ```
 
-官方预编译包与 `SHA256SUMS` 仅发布在 [GitHub Releases](https://github.com/lymvista/DeskDive/releases)，并通过 [lymvista.github.io/DeskDive](https://lymvista.github.io/DeskDive/zh/) 提供索引。第三方下载站及社区维护的软件源均与本项目无隶属关系，版本可能滞后；安装前请对照官方 `SHA256SUMS` 校验。
+官方预编译 CLI 归档（`kikidive-*`）与 `SHA256SUMS` 发布在 [GitHub Releases](https://github.com/X-T-E-R/kiki-dive/releases)：
 
-<details>
-<summary>v0.4.1 预编译包下载与各平台首次运行说明</summary>
-
-| 平台 | 压缩包（附 `SHA256SUMS`） | Target triple |
+| 平台 | 归档文件（附 `SHA256SUMS`） | Target triple |
 | --- | --- | --- |
-| Windows x64 | [`deskdive-x86_64-pc-windows-msvc.zip`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-x86_64-pc-windows-msvc.zip) | `x86_64-pc-windows-msvc` |
-| macOS Apple Silicon | [`deskdive-aarch64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-aarch64-apple-darwin.tar.gz) | `aarch64-apple-darwin` |
-| macOS Intel | [`deskdive-x86_64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-x86_64-apple-darwin.tar.gz) | `x86_64-apple-darwin` |
-| Linux x86_64 | [`deskdive-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-x86_64-unknown-linux-gnu.tar.gz) | `x86_64-unknown-linux-gnu` |
-| Linux ARM64 | [`deskdive-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-aarch64-unknown-linux-gnu.tar.gz) | `aarch64-unknown-linux-gnu` |
+| Windows x64 | `kikidive-x86_64-pc-windows-msvc.zip` | `x86_64-pc-windows-msvc` |
+| macOS Apple Silicon | `kikidive-aarch64-apple-darwin.tar.gz` | `aarch64-apple-darwin` |
+| macOS Intel | `kikidive-x86_64-apple-darwin.tar.gz` | `x86_64-apple-darwin` |
+| Linux x86_64 | `kikidive-x86_64-unknown-linux-gnu.tar.gz` | `x86_64-unknown-linux-gnu` |
+| Linux ARM64 | `kikidive-aarch64-unknown-linux-gnu.tar.gz` | `aarch64-unknown-linux-gnu` |
 
-- **Windows**：二进制尚未做 Authenticode 签名。校验 [`SHA256SUMS`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/SHA256SUMS) 后，如出现 SmartScreen 提示，可点击「更多信息 -> 仍要运行」。
-- **macOS**：校验后执行 `xattr -d com.apple.quarantine "$(command -v deskdive)"`，再授予「录屏」和「辅助功能」权限。详见 [docs/macos.md](docs/macos.md)。
-- **Linux X11 / Wayland**：发行包已启用 `--features wayland`，构建基线为 `GLIBC 2.39`（Ubuntu 24.04）。KDE Plasma 用户需先执行一次 `deskdive register`。详见 [docs/wayland.md](docs/wayland.md)。
-
-</details>
+- **Windows**：安装前校验 `SHA256SUMS`。压缩包已随附语音运行时 DLL 与 `assets\scrcpy-server-v4.0.jar`。
+- **macOS**：校验后执行 `xattr -d com.apple.quarantine "$(command -v kikidive)"`，并授予「录屏」和「辅助功能」权限。详见 [docs/macos.md](docs/macos.md)。
+- **Linux X11 / Wayland**：基于 Ubuntu 24.04（`GLIBC 2.39`）构建。详见 [docs/wayland.md](docs/wayland.md)。
 
 ---
 
 ## 常用方式
 
-| 使用方式 | 起始命令 | 功能说明 |
+| 使用场景 | 命令示例 | 说明 |
 | --- | --- | --- |
-| **独立运行** | `deskdive ui`<br>`deskdive run --text-only` | 首次三步配置向导、7 种界面语言（含俄语）、四视图终端控制台（实时、模型、记录、系统），支持可选本地录屏及语音/文本控制桌面。 |
-| **接入 Coding Agent (MCP)** | `deskdive connect claude-code`<br><sub>也支持 `codex`、`opencode`、`cursor`</sub> | 注册 `deskdive mcp` 且不改动现有提供商配置，提供 6 个工具：`desktop_observe`、`desktop_act`、`overlay_annotate`、`session_status`、`session_resume`、`session_stop`。 |
-| **CLI 与本地 ACP** | `deskdive doctor --json`<br>`deskdive uplink list` | 19 个支持 `--json` 的子命令（`provider`、`credential`、`daemon`、`session`、`record`、`memory`、`usage`、`history`），支持接入本机 `qwen`、`gemini`、`claude-agent-acp`、`codex-acp`、`qodercli`。 |
+| **环境诊断** | `kikidive doctor --no-hud --json` | 检查守护进程/IPC 就绪态、本机画面、Android ADB 与随包 `scrcpy-server` v4.0 及路由配置。 |
+| **原子 CLI（0–1000 坐标）** | `kikidive targets list --json`<br>`kikidive observe --target local:primary --json`<br>`kikidive act --target local:primary --click 500,500 --observe-after --json` | 单批支持 1–128 个有序动作，覆盖本机屏幕/窗口、Android 手机（`phone:<serial>`）与原生远端桌面（`uu:*`、`pve:*`、`vnc:*`、`v42:*`）。 |
+| **Operator v2 委派任务** | `kikidive operator discover --json`<br>`kikidive operator run --task task.json --detach --json` | 经 BYOK 或 SkyDive 执行有界任务（`observe` / `read_only` / `execute`），附独立宿主取证与在线纠偏。 |
+| **SkyDive 实时会话** | `kikidive skydive connect --surfaces "display:primary,phone:auto"` | 实时视频流、全双工语音与多端拼图控制。注意：`kikidive skydive replay` 默认会重放真实输入，只读离线排查请务必加 `--dry-run --no-sleep`。 |
+| **接入 Coding Agent MCP（0–1 坐标）** | `kikidive mcp --print-config --client claude` | 输出 `kikidive mcp` 启动配置（支持 `claude`、`codex`、`cursor`、`generic`）；桌面工具使用全源 0–1 坐标，Operator 在线时自动暴露 `operator_run` / `operator_control`。 |
 
-### 桌面应用 Kiki Dive
+### 原生桌面应用（`kiki-dive`）
 
-同一套引擎之上的设置窗口、悬浮助手和托盘图标，支持 Windows 与 macOS。目前从源码构建：
+包含悬浮胶囊、设置窗口、系统托盘与内嵌常驻服务，支持 Windows 和 macOS：
 
 ```sh
-cargo run -p kiki-dive             # 直接启动
+cargo run -p kiki-dive             # 从源码启动
 scripts/package-desktop.sh         # macOS：生成 dist/Kiki Dive.app
-scripts/package-desktop.ps1        # Windows：生成可在干净电脑上运行的文件夹和 zip
+scripts/package-desktop.ps1        # Windows：生成 dist/kiki-dive-<version>-windows-x64.zip
 ```
 
-结构说明见 [docs/architecture/desktop-app.md](docs/architecture/desktop-app.md)。
-
-详细命令与示例见 [docs/cli-and-tui.md](docs/cli-and-tui.md) 和 [docs/configuration.md](docs/configuration.md)。未配置 API Key 时也可以直接运行 `deskdive doctor --json` 或 `deskdive self-check` 检查本机环境。
+详细用法见 [docs/architecture/desktop-app.md](docs/architecture/desktop-app.md) 和 [skills/kiki-dive/SKILL.md](skills/kiki-dive/SKILL.md)。
 
 ---
 
-## 架构概览
+## 控制与数据边界
 
-![DeskDive v0.4 四层架构图](assets/deskdive-how-it-works.png)
-
-DeskDive 分为四层：交互入口层（`ui`、`cli`、`mcp`、`uplink`、原生 HUD 与托盘）、单写常驻服务与本地安全门控、五角色推理路由（`Speech`、`Brain`、`Decide`、`Motor`、`Verify`，仅 `Brain` 必填，默认动作与校验无需 CUDA），以及统一的四平台桌面后端（`X11`、`Wayland`、`macOS`、`Windows`）。具体模块边界与扩展位置见 [docs/architecture.md](docs/architecture.md) 和 [v0.4.0 架构说明](https://lymvista.github.io/DeskDive/notes/v0-4-architecture/zh-cn/)。
-
----
-
-## 安全与数据边界
-
-- **默认直接执行**：任何操作都不询问。需要逐步确认时设 `execution_mode = "step_confirm"`，每一步在本地卡片上点确认；这种模式下若无法显示卡片（例如 Wayland 指针后端无法确认输入来自物理设备），该步骤会被拒绝。
-- **即时停止**：双击 `Escape` 或点击悬浮窗 `Stop` 立即结束当前会话，并释放已按下的键鼠。
-- **可选的动键鼠暂停**：默认可以和你同时使用桌面。开启 `auto_yield` 后，鼠标移动超过死区或按下任意键会自动暂停。
-- **悬浮窗抓帧排除**：截屏时排除 DeskDive 自身的悬浮窗口。
-
-| 运行模式 | 离开本机的数据 | 发送去向 |
-| --- | --- | --- |
-| `doctor` / `self-check` / `bench` | 无（仅对已配置端点做连通探测） | 仅本机 |
-| 本地 `Ollama` + Whisper + `direct` / `os` | 无 | `127.0.0.1` 或局域网地址 |
-| 回合制 API（`DeepSeek`、OpenAI 兼容、Anthropic） | 不含 HUD 的截图与文本指令 | 配置的 API 地址 |
-| 实时语音加屏幕（`Gemini 4 Live`、`Qwen Omni`） | 麦克风音频与周期性画面 | 配置的实时接口 |
+- **默认直接执行**：所有操作不弹确认框；需要逐步确认时可在 `~/.kikidive/config.toml` 开启 `execution_mode = "step_confirm"`。
+- **全域急停、本机接管切换、短暂让权与普通 Stop 的区别**：
+  - **全域急停**（默认快捷键 `Ctrl+Alt+Shift+Backspace`，另支持可选双击 `Escape`）：立即中止本机桌面、Android 手机与远端桌面等所有活跃域的写入并原地释放已按下的键鼠，锁存至用户显式解除（`kikidive estop clear` 或悬浮胶囊「解除急停」）；只读观察不受阻断。
+  - **本机手动接管切换**（`Alt+T`）：仅对称切换本机桌面的 `ManualLock`（按一次暂停本机自动化，再按一次交还控制），不会触发手机或远端设备的全域急停。
+  - **短暂手势让权**：人工动鼠标/按键按可配置的 `auto_yield` 与 `deadband_px` 短暂让路（支持关闭）。
+  - **普通 Stop**（托盘 Stop / `kikidive daemon stop`）：停止本机任务或本机守护进程，不等同于远端设备全域急停。
+- **可配全双工语音**：语音双工参数均可在设置中自由配置，默认全双工不会在 AI 说话期间强制封麦。
+- **私有凭据隔离**：密钥仅保存在私有凭据文件或环境变量中，不以明文写入 `config.toml`，也不提交至 Git 仓库。
 
 ---
 
-## DeskDive 对比 OpenAI Skydive
+## 文档与治理
 
-![DeskDive v0.4 与 OpenAI Skydive 对比](assets/deskdive-benchmarks.png)
-
-| 维度 | DeskDive | OpenAI Skydive |
-| --- | --- | --- |
-| **开源协议** | `MIT OR Apache-2.0` | 闭源 |
-| **模型支持** | 任意模型，五个角色可独立配置 | 仅限 OpenAI 模型 |
-| **支持平台** | Linux（X11 和 Wayland）、macOS、Windows | macOS 与 Windows ChatGPT 桌面端（无 Linux） |
-| **分发与成本** | 单个 ~10–14 MB 可执行文件；本地零费用或自带 Key | ChatGPT Pro（`$100–$500/月`）或 Business Premium（`$125/月`）；Plus / Business Standard 限时每周 1 小时试用到 2027 年 1 月 2 日 |
-| **接入形态** | TUI（7 种语言）、19 个 CLI（`--json`）、MCP、本地 ACP | 消费级桌面界面 |
-
-*对比信息核对截至 2026 年 12 月 20 日。*
-
----
-
-## 四平台支持与实测
-
-| 环境 | 二进制体积 | 实测数据 | 支持范围与说明 |
-| --- | --- | --- | --- |
-| **Linux X11** | `13.8 MiB` | `5.74 ms` 1080p 截屏、`10.74 ms` Stop 响应、`24.83 ms` Dexter 指针 | 完整支持抓屏、输入、HUD 与本地确认；GPU Worker 为可选项 |
-| **Linux Wayland** | `13.8 MiB` | KWin `ScreenShot2` `21.24 ms`，Sway 动态缩放 `1.0 <-> 1.5` | 发行包已内置；未验证硬件指针来源的合成器保持 fail-closed（可用 `--session x11` 走 XWayland） |
-| **macOS Apple Silicon** | `10.2 MiB` | Apple M4 五类场景让权 `5.57–10.63 ms p50` | 首次运行清除隔离属性并授予录屏与辅助功能权限 |
-| **Windows 10/11** | `11.4 MiB` | 100%/150% DPI 分层 HUD、托盘重启恢复、`~872 ms` 从 TUI 启动后台 | 多屏同时混合 DPI 支持规划在 `v0.4.x` |
-
-完整测试方法、Decider 评测和已知限制见 [docs/benchmarks.md](docs/benchmarks.md)。
-
----
-
-## 文档与社区
-
-- **专题文档**：[架构与扩展](docs/architecture.md) · [配置指南（`v1` 与 `v0.3` 迁移）](docs/configuration.md) · [CLI、TUI 与 ACP](docs/cli-and-tui.md) · [基准与说明](docs/benchmarks.md) · [macOS](docs/macos.md) · [Wayland 与 X11](docs/wayland.md)
-- **站点与 AI 索引**：[官网](https://lymvista.github.io/DeskDive/zh/) · [v0.4.0 架构说明（7 语种）](https://lymvista.github.io/DeskDive/notes/v0-4-architecture/zh-cn/) · [`llms.txt`](https://lymvista.github.io/DeskDive/llms.txt) · [`SKILL.md`](skills/kiki-dive/SKILL.md)
-- **社区与治理**：[Discussions](https://github.com/lymvista/DeskDive/discussions) · [CONTRIBUTING.md](CONTRIBUTING.md) · [GOVERNANCE.md](GOVERNANCE.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) · [SECURITY.md](SECURITY.md) · [代码签名策略](SECURITY.md#code-signing-policy) · [NOTICE](NOTICE) · [`MIT`](LICENSE-MIT) OR [`Apache-2.0`](LICENSE-APACHE)
+- **Agent 技能**：[`skills/kiki-dive/SKILL.md`](skills/kiki-dive/SKILL.md)（[原子 CLI](skills/kiki-dive/references/atomic.md) · [Operator v2](skills/kiki-dive/references/operator.md) · [SkyDive](skills/kiki-dive/references/skydive.md) · [MCP](skills/kiki-dive/references/mcp.md) · [故障排查](skills/kiki-dive/references/troubleshooting.md)）
+- **专题文档**：[架构与扩展](docs/architecture.md) · [桌面应用架构](docs/architecture/desktop-app.md) · [配置指南](docs/configuration.md) · [macOS](docs/macos.md) · [Wayland 与 X11](docs/wayland.md)
+- **治理与许可**：[CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [NOTICE](NOTICE) · [`MIT`](LICENSE-MIT) OR [`Apache-2.0`](LICENSE-APACHE)

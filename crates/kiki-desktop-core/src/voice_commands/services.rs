@@ -156,31 +156,7 @@ pub async fn set_wake_words(
     change_config(app, |cfg| {
         cfg.control.wake_enabled = enabled;
         cfg.control.wake_words = words;
-        if enabled && turn_end_service_is_remote(cfg) {
-            return Err(
-                "配置文件里的句末判定服务（control.speech_eot）不在这台电脑上，而唤醒词要求声音不离开本机。请先关闭它或换成本机地址。"
-                    .to_owned(),
-            );
-        }
         Ok(())
     })
     .await
-}
-
-fn turn_end_service_is_remote(cfg: &AppConfig) -> bool {
-    let Some(endpoint) = cfg
-        .control
-        .speech_eot
-        .as_ref()
-        .filter(|eot| eot.enabled)
-        .and_then(|eot| eot.endpoint.as_deref())
-    else {
-        return false;
-    };
-    url::Url::parse(endpoint).is_ok_and(|url| match url.host() {
-        Some(url::Host::Ipv4(ip)) => !ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => !ip.is_loopback(),
-        Some(url::Host::Domain(name)) => name != "localhost",
-        None => true,
-    })
 }

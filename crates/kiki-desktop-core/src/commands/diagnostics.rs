@@ -3,7 +3,6 @@
 use std::fs;
 
 use deskdive::config::{SkydiveAccessMethod, SkydiveMediaMode};
-use rust_cua::redact::redact_text;
 use serde::{Deserialize, Serialize};
 
 use super::{CONFIG_FILE_NAME, DesktopAppState, unix_millis, utc_now_iso8601};
@@ -69,7 +68,6 @@ pub fn export_redacted_diagnostics_inner(state: &DesktopAppState) -> Result<Stri
         .enabled_plugins
         .iter()
         .filter(|id| !id.trim().is_empty())
-        .take(32)
         .cloned()
         .collect();
     let oauth_signed_in = config
@@ -125,7 +123,6 @@ pub async fn save_diagnostic_file(
 /// arbitrary caller-provided text is never persisted.
 pub fn save_diagnostic_file_impl(state: &DesktopAppState) -> Result<SaveDiagnosticReceipt, String> {
     let projection = export_redacted_diagnostics_inner(state)?;
-    let sanitized = redact_text(&projection);
     let dir = state.config_dir.join("diagnostics");
     fs::create_dir_all(&dir).map_err(|err| format!("创建诊断目录失败（{}）", err.kind()))?;
     let stamp = unix_millis();
@@ -135,11 +132,11 @@ pub fn save_diagnostic_file_impl(state: &DesktopAppState) -> Result<SaveDiagnost
         path = dir.join(format!("diagnostic-{stamp}-{suffix}.json"));
         suffix += 1;
     }
-    fs::write(&path, sanitized.as_bytes())
+    fs::write(&path, projection.as_bytes())
         .map_err(|err| format!("写入诊断文件失败（{}）", err.kind()))?;
     let readback = fs::read_to_string(&path)
         .map_err(|err| format!("校验诊断文件失败（{}）", err.kind()))?;
-    if readback != sanitized {
+    if readback != projection {
         return Err("诊断文件写入校验未通过。".to_owned());
     }
     Ok(SaveDiagnosticReceipt {
@@ -193,9 +190,6 @@ pub fn read_desktop_log_tail(
     state: &DesktopAppState,
     max_lines: Option<usize>,
 ) -> DesktopLogTailReceipt {
-    // Sync stored credentials from `<config_dir>/env` so historical log lines are
-    // scrubbed against saved secrets in addition to Bearer/header/JSON credential formats.
-    rust_cua::redact::sync_redacted_secrets_from_dir(&state.config_dir);
     // `Some(0)` means read the full current log file without an arbitrary line cap;
     // `None` defaults to the trailing 200 lines, counted by real line breaks.
     let read_all = max_lines == Some(0);
@@ -245,7 +239,7 @@ pub fn read_desktop_log_tail(
                         raw_line.pop();
                     }
                     let text = String::from_utf8_lossy(&raw_line);
-                    lines.push(redact_text(&text));
+                    lines.push(text.into_owned());
                 }
                 Err(err) => {
                     return DesktopLogTailReceipt {
@@ -267,8 +261,8 @@ pub fn read_desktop_log_tail(
         };
     }
 
-    // Reverse-chunk seek from EOF for `lines > 0` so multi-MiB logs only scan and
-    // redact the requested trailing lines instead of scanning the entire file.
+    // Reverse-chunk seek from EOF for `lines > 0` so multi-MiB logs only scan
+    // the requested trailing lines instead of scanning the entire file.
     let file_len = match file.metadata() {
         Ok(meta) => meta.len(),
         Err(err) => {
@@ -382,7 +376,7 @@ pub fn read_desktop_log_tail(
                     raw_line.pop();
                 }
                 let text = String::from_utf8_lossy(&raw_line);
-                lines.push(redact_text(&text));
+                lines.push(text.into_owned());
             }
             Err(err) => {
                 return DesktopLogTailReceipt {

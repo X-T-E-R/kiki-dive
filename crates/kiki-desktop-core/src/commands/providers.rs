@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     ConfigChangeReceipt, DesktopAppState, KeyRemoval, ModelProbe, ProbeError, change_config_impl, default_key_name,
     desktop_key_store, masked_gateway_status_from_dir, now_ms, probe_provider_models, remove_service_key,
-    save_secret_impl, shared_key_name, validate_config,
+    save_secret_impl, shared_key_name,
 };
 use crate::host::{DesktopApp, DesktopEvent};
 
@@ -445,6 +445,9 @@ pub async fn save_provider(
     if id.is_empty() {
         return Err("服务标识不能为空。".to_owned());
     }
+    if let Err(err) = provider.validate() {
+        return Err(format!("服务配置无效：{}", human_rule(&err.to_string())));
+    }
     let mut replaced = None;
     if let Some(key) = key.filter(|key| !key.trim().is_empty()) {
         let name = match (&provider.credential_name, &provider.api_key_env) {
@@ -463,15 +466,33 @@ pub async fn save_provider(
         replaced = Some((store, name, before));
     }
     let mut takes_new_tasks = false;
+    let provider_key = format!("providers.{id}");
     let saved = change_config_impl(app, Some(app), |config| {
         config.providers.insert(id.clone(), provider);
         if in_use {
             let skydive_ready = skydive_is_ready(app, config);
             takes_new_tasks = put_to_use(config, &id, skydive_ready);
         }
-        validate_config(config)
+        Ok(())
     })
-    .await;
+    .await
+    .and_then(|receipt| {
+        let relevant: Vec<_> = receipt
+            .rejected
+            .iter()
+            .filter(|f| {
+                f.path == provider_key
+                    || f.path.starts_with(&format!("{provider_key}."))
+                    || f.path.starts_with("routing.")
+            })
+            .cloned()
+            .collect();
+        if relevant.is_empty() {
+            Ok(receipt)
+        } else {
+            Err(super::rejection(&relevant))
+        }
+    });
     let receipt = match (saved, replaced) {
         (Ok(receipt), _) => receipt,
         (Err(why), None) => return Err(why),
@@ -515,6 +536,7 @@ pub async fn remove_provider(
 ) -> Result<ProviderRemoval, String> {
     let mut in_use = Vec::new();
     let mut asked = CredentialRef::Keyless;
+    let provider_key = format!("providers.{id}");
     let removed = change_config_impl(app, Some(app), |config| {
         in_use = uses_of(config, &id);
         if !in_use.is_empty() && !release_uses {
@@ -524,9 +546,26 @@ pub async fn remove_provider(
         if let Some(provider) = config.providers.remove(&id) {
             asked = credential_of(&id, &provider);
         }
-        validate_config(config)
+        Ok(())
     })
-    .await;
+    .await
+    .and_then(|receipt| {
+        let relevant: Vec<_> = receipt
+            .rejected
+            .iter()
+            .filter(|f| {
+                f.path == provider_key
+                    || f.path.starts_with(&format!("{provider_key}."))
+                    || f.path.starts_with("routing.")
+            })
+            .cloned()
+            .collect();
+        if relevant.is_empty() {
+            Ok(receipt)
+        } else {
+            Err(super::rejection(&relevant))
+        }
+    });
     if !release_uses && !in_use.is_empty() {
         return Ok(ProviderRemoval::InUse(in_use));
     }

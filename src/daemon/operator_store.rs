@@ -63,6 +63,8 @@ pub struct StoredQueuedTurn {
     pub mode: OperatorMode,
     pub created_at_ms: u64,
     pub frozen: bool,
+    /// Write domain control epochs captured at enqueue time (H2).
+    pub write_domain_epochs: Vec<(cua_contract::PhysicalDomainKey, u64)>,
 }
 
 /// Stored turn record used to serve `status`, `wait`, and `handoff_from` across restarts.
@@ -86,6 +88,22 @@ pub struct StoredTurnRecord {
 #[derive(Clone, Debug)]
 pub enum SubmissionCheck {
     New,
+    Replay(SubmissionRecordView),
+    Conflict,
+}
+
+/// Atomic submission reservation outcome (R4-01).
+#[derive(Clone, Debug)]
+pub enum SubmissionReservation {
+    Reserved,
+    Replay(SubmissionRecordView),
+    Conflict,
+}
+
+/// Atomic enqueue + submission reservation outcome (R4-01).
+#[derive(Clone, Debug)]
+pub enum EnqueueOutcome {
+    Enqueued(usize),
     Replay(SubmissionRecordView),
     Conflict,
 }
@@ -331,7 +349,8 @@ CREATE TABLE IF NOT EXISTS queued_turns (
     goal TEXT NOT NULL,
     mode TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL,
-    frozen INTEGER NOT NULL DEFAULT 0
+    frozen INTEGER NOT NULL DEFAULT 0,
+    write_domain_epochs_json TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE INDEX IF NOT EXISTS idx_queued_session ON queued_turns(session_id, id ASC);
@@ -451,6 +470,25 @@ impl OperatorStore {
         conn.execute_batch(SCHEMA_SQL).map_err(|e| {
             OperatorStoreError::new("store_unavailable", format!("sqlite schema: {e}"))
         })?;
+        // Smooth additive migration for existing SQLite databases created before H2.
+        let has_epoch_col = conn
+            .prepare("PRAGMA table_info(queued_turns)")
+            .and_then(|mut s| {
+                let mut names = s.query_map([], |r| r.get::<_, String>(1))?;
+                Ok(names.any(|n| n.as_deref() == Ok("write_domain_epochs_json")))
+            })
+            .map_err(|e| {
+                OperatorStoreError::new("store_unavailable", format!("sqlite pragma table_info: {e}"))
+            })?;
+        if !has_epoch_col {
+            conn.execute(
+                "ALTER TABLE queued_turns ADD COLUMN write_domain_epochs_json TEXT NOT NULL DEFAULT '[]'",
+                [],
+            )
+            .map_err(|e| {
+                OperatorStoreError::new("store_unavailable", format!("sqlite migrate queued_turns: {e}"))
+            })?;
+        }
         Ok(())
     }
 
@@ -483,11 +521,47 @@ impl OperatorStore {
         .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
 
         let now = now_ms();
-        let mut stale_turns: Vec<(String, String, u32, u64, String)> = Vec::new();
+
+        // R4-17 & H7: FIRST settle ALL queued (never-started) turns to `Cancelled`
+        // (`has_unknown_delivery = false`, `turns.state = 'finished'`) and clear `queued_turns`
+        // BEFORE scanning remaining in-flight `running`/`cancelling` turns. This guarantees
+        // queued follow-ups are never mislabelled as `interrupted` / `has_unknown_delivery=true`.
+        let mut queued_sessions: Vec<String> = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare("SELECT DISTINCT session_id FROM queued_turns ORDER BY session_id ASC")
+                .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+            for row in rows {
+                queued_sessions.push(
+                    row.map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?,
+                );
+            }
+        }
+        for queued_sess_str in queued_sessions {
+            let Ok(session_uuid) = Uuid::parse_str(&queued_sess_str) else {
+                continue;
+            };
+            let _ = abort_queued_turns_in_tx(
+                &tx,
+                session_uuid,
+                "daemon_restarted",
+                "Queued turn cancelled after daemon restart before execution.",
+                "Daemon restarted before this queued turn started; zero actions were executed.",
+                now as i64,
+            )?;
+        }
+
+        // SECOND, only genuinely in-flight `running`/`cancelling` turns remain in `turns`.
+        let mut stale_turns: Vec<(String, String, u32, u64, String, String, Option<String>)> =
+            Vec::new();
         {
             let mut stmt = tx
                 .prepare(
-                    "SELECT t.task_id, t.session_id, t.schema_version, t.rev, COALESCE(s.engine, 'byok')
+                    "SELECT t.task_id, t.session_id, t.schema_version, t.rev,
+                            COALESCE(s.engine, 'byok'), t.contract_json, t.binding_json
                      FROM turns t
                      LEFT JOIN sessions s ON s.session_id = t.session_id
                      WHERE t.state IN ('running', 'cancelling')",
@@ -501,6 +575,8 @@ impl OperatorStore {
                         row.get::<_, u32>(2)?,
                         row.get::<_, i64>(3)? as u64,
                         row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, Option<String>>(6)?,
                     ))
                 })
                 .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
@@ -511,19 +587,53 @@ impl OperatorStore {
             }
         }
 
-        for (task_id_str, session_id_str, schema_version, rev, engine_raw) in stale_turns {
+        for (
+            task_id_str,
+            session_id_str,
+            schema_version,
+            rev,
+            engine_raw,
+            contract_json,
+            binding_json,
+        ) in stale_turns
+        {
             let Ok(task_uuid) = Uuid::parse_str(&task_id_str) else {
                 continue;
             };
+            let recovered_targets = serde_json::from_str::<OperatorTaskContract>(&contract_json)
+                .ok()
+                .map(|c| {
+                    if let Some(ref surfaces) = c.surfaces {
+                        surfaces
+                            .tiles
+                            .iter()
+                            .map(|t| TargetBinding {
+                                tile: Some(t.id.clone()),
+                                target: t.tile_ref.clone(),
+                            })
+                            .collect::<Vec<_>>()
+                    } else if let Some(target) = c.target.flatten().filter(|s| !s.trim().is_empty()) {
+                        vec![TargetBinding { tile: None, target }]
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| {
+                    vec![TargetBinding {
+                        tile: None,
+                        target: "unknown".to_owned(),
+                    }]
+                });
+            let recovered_binding = binding_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<BindingReport>(s).ok());
             let receipt = OperatorReceipt {
                 schema_version: if schema_version == 0 { 2 } else { schema_version },
                 task_id: task_uuid,
                 session_id: Some(session_id_str.clone()),
                 engine: parse_engine(&engine_raw),
-                targets: vec![TargetBinding {
-                    tile: None,
-                    target: "unknown".to_owned(),
-                }],
+                targets: recovered_targets,
                 rev,
                 status: OperatorStatus::Blocked,
                 completed: false,
@@ -543,7 +653,7 @@ impl OperatorStore {
                 cost_micro_usd: None,
                 elapsed_ms: 0,
                 warnings: vec!["recovered_after_daemon_restart".to_owned()],
-                binding: None,
+                binding: recovered_binding,
                 action_deliveries: Vec::new(),
                 has_unknown_delivery: true,
             };
@@ -561,15 +671,6 @@ impl OperatorStore {
                 params![receipt.summary, receipt_json, now as i64, session_id_str],
             )
             .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
-            let session_uuid = parse_uuid(&session_id_str)?;
-            let _ = abort_queued_turns_in_tx(
-                &tx,
-                session_uuid,
-                "daemon_restarted",
-                "Queued turn aborted after daemon restart; inspect state before re-submitting.",
-                "Daemon restarted while predecessor turn was in flight; queued follow-up was never started.",
-                now as i64,
-            )?;
             tx.execute(
                 "INSERT INTO events(session_id, task_id, rev, kind, timestamp_ms, summary, artifact_ids_json)
                  VALUES(?1, ?2, ?3, 'interrupted', ?4, ?5, '[]')",
@@ -578,7 +679,7 @@ impl OperatorStore {
                     task_id_str,
                     rev as i64,
                     now as i64,
-                    "Turn marked interrupted/unknown after daemon restart; queued turns aborted."
+                    "Turn marked interrupted/unknown after daemon restart."
                 ],
             )
             .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
@@ -691,6 +792,105 @@ impl OperatorStore {
         }))
     }
 
+    /// Atomically reserve a `submission_id` inside a single `Immediate` SQLite transaction (R4-01).
+    /// Returns `Reserved` on first insert, `Replay` if the same fingerprint already exists,
+    /// or `Conflict` if a different payload already claimed this `submission_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reserve_submission_atomic(
+        &self,
+        submission_id: Uuid,
+        session_id: Uuid,
+        task_id: Uuid,
+        fingerprint: &str,
+        delivery_mode: DeliveryMode,
+        disposition: SubmissionDisposition,
+        delivery: SubmissionDelivery,
+        rev: Option<u64>,
+    ) -> Result<SubmissionReservation, OperatorStoreError> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+        let existing: Option<(String, String, String, String, String, String, Option<i64>, i64)> = tx
+            .query_row(
+                "SELECT session_id, task_id, fingerprint, delivery_mode, disposition, delivery, rev, created_at_ms
+                 FROM submissions WHERE submission_id = ?1",
+                params![submission_id.to_string()],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+
+        if let Some((sess_s, task_s, fp, dm, disp, deliv, existing_rev, created_ms)) = existing {
+            tx.commit()
+                .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+            if fp != fingerprint {
+                return Ok(SubmissionReservation::Conflict);
+            }
+            return Ok(SubmissionReservation::Replay(SubmissionRecordView {
+                submission_id,
+                session_id: parse_uuid(&sess_s)?,
+                task_id: parse_uuid(&task_s)?,
+                delivery_mode: parse_delivery_mode(&dm),
+                disposition: parse_disposition(&disp),
+                delivery: parse_sub_delivery(&deliv),
+                rev: existing_rev.map(|v| v as u64),
+                created_at_ms: created_ms as u64,
+            }));
+        }
+
+        tx.execute(
+            "INSERT INTO submissions(submission_id, session_id, task_id, fingerprint, delivery_mode, disposition, delivery, rev, created_at_ms)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                submission_id.to_string(),
+                session_id.to_string(),
+                task_id.to_string(),
+                fingerprint,
+                delivery_mode_str(delivery_mode),
+                disposition_str(disposition),
+                sub_delivery_str(delivery),
+                rev.map(|v| v as i64),
+                now_ms() as i64
+            ],
+        )
+        .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+        tx.commit()
+            .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+        Ok(SubmissionReservation::Reserved)
+    }
+
+    /// Release an unstarted submission reservation when pre-execution validation/arbitration fails
+    /// before any side effects occurred. Only deletes if `fingerprint` matches.
+    pub fn release_unstarted_submission(
+        &self,
+        submission_id: Uuid,
+        fingerprint: &str,
+    ) -> Result<(), OperatorStoreError> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+        tx.execute(
+            "DELETE FROM submissions WHERE submission_id = ?1 AND fingerprint = ?2",
+            params![submission_id.to_string(), fingerprint],
+        )
+        .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+        tx.commit()
+            .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn record_submission(
         &self,
@@ -707,6 +907,24 @@ impl OperatorStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+        let existing_fp: Option<String> = tx
+            .query_row(
+                "SELECT fingerprint FROM submissions WHERE submission_id = ?1",
+                params![submission_id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+        if let Some(fp) = existing_fp
+            && fp != fingerprint
+        {
+            return Err(OperatorStoreError::new(
+                "id_conflict",
+                format!(
+                    "submission_id {submission_id} was already used with a different request payload"
+                ),
+            ));
+        }
         tx.execute(
             "INSERT INTO submissions(submission_id, session_id, task_id, fingerprint, delivery_mode, disposition, delivery, rev, created_at_ms)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -765,6 +983,42 @@ impl OperatorStore {
         binding: Option<&BindingReport>,
         resources: &[ResourceReservation],
     ) -> Result<(), OperatorStoreError> {
+        self.upsert_session_and_start_turn_with_submission(
+            session_id,
+            task_id,
+            parent_task_id,
+            engine,
+            provider,
+            model,
+            reasoning_effort,
+            target_summary,
+            contract,
+            binding,
+            resources,
+            None,
+        )
+    }
+
+    /// Create or update a session row, register a newly started turn, and optionally record its
+    /// `Started / Applied` submission row inside ONE atomic `Immediate` SQLite transaction
+    /// (R4-01 & R4-02: prevents phantom `Started` rows before turn creation and eliminates
+    /// post-spawn silent `record_submission` failures).
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_session_and_start_turn_with_submission(
+        &self,
+        session_id: Uuid,
+        task_id: Uuid,
+        parent_task_id: Option<Uuid>,
+        engine: OperatorEngine,
+        provider: Option<&str>,
+        model: &str,
+        reasoning_effort: Option<&str>,
+        target_summary: &str,
+        contract: &OperatorTaskContract,
+        binding: Option<&BindingReport>,
+        resources: &[ResourceReservation],
+        submission: Option<(Uuid, &str, DeliveryMode)>,
+    ) -> Result<(), OperatorStoreError> {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -778,6 +1032,46 @@ impl OperatorStore {
             .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
         let resources_json = serde_json::to_string(resources)
             .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+
+        if let Some((submission_id, fingerprint, delivery_mode)) = submission {
+            let existing_fp: Option<String> = tx
+                .query_row(
+                    "SELECT fingerprint FROM submissions WHERE submission_id = ?1",
+                    params![submission_id.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+            if let Some(fp) = existing_fp
+                && fp != fingerprint
+            {
+                return Err(OperatorStoreError::new(
+                    "id_conflict",
+                    format!(
+                        "submission_id {submission_id} was already used with a different request payload"
+                    ),
+                ));
+            }
+            tx.execute(
+                "INSERT INTO submissions(submission_id, session_id, task_id, fingerprint, delivery_mode, disposition, delivery, rev, created_at_ms)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8)
+                 ON CONFLICT(submission_id) DO UPDATE SET
+                   disposition = excluded.disposition,
+                   delivery = excluded.delivery,
+                   rev = COALESCE(excluded.rev, submissions.rev)",
+                params![
+                    submission_id.to_string(),
+                    session_id.to_string(),
+                    task_id.to_string(),
+                    fingerprint,
+                    delivery_mode_str(delivery_mode),
+                    disposition_str(SubmissionDisposition::Started),
+                    sub_delivery_str(SubmissionDelivery::Applied),
+                    now
+                ],
+            )
+            .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+        }
 
         tx.execute(
             "INSERT INTO sessions(
@@ -964,11 +1258,13 @@ impl OperatorStore {
                 .as_ref()
                 .and_then(|c| c.model.as_deref())
                 .filter(|m| !m.is_empty())
+                .or_else(|| b.wire.model.as_deref().filter(|m| !m.is_empty()))
                 .unwrap_or(b.resolved.model.as_str());
             let eff_effort = b
                 .confirmed
                 .as_ref()
                 .and_then(|c| c.reasoning_effort.as_deref())
+                .or(b.wire.reasoning_effort.as_deref())
                 .or(b.resolved.reasoning_effort.as_deref());
             tx.execute(
                 "UPDATE sessions
@@ -1008,7 +1304,7 @@ impl OperatorStore {
                 OperatorSessionState::PausedHuman => (
                     "session_paused_human",
                     "Queued turn aborted because human takeover paused the session.",
-                    "Predecessor turn entered paused_human; inspect the scene and re-submit with reply_to once ready.",
+                    "Predecessor turn entered paused_human; inspect the scene and re-submit once ready.",
                 ),
                 OperatorSessionState::AwaitingInput => (
                     "session_awaiting_input",
@@ -1024,6 +1320,125 @@ impl OperatorStore {
             let _ = abort_queued_turns_in_tx(&tx, session_id, blocker_code, summary, detail, now)?;
         }
 
+        tx.commit()
+            .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))
+    }
+
+    /// Fallback durability settlement invoked ONLY when [`Self::settle_turn`] fails (e.g. a
+    /// `turns.receipt_json` update error/trigger). Transitions `turns.state = 'finished'` WITHOUT
+    /// touching `turns.receipt_json`, stores the failure-annotated receipt (preserving real
+    /// execution facts) in `meta` (`fallback_receipt:<task_id>`) and `sessions.last_receipt_json`,
+    /// clears `sessions.active_task_id`, and aborts queued turns if `freeze_queued` (R4-02).
+    #[allow(clippy::too_many_arguments)]
+    pub fn settle_turn_persistence_fallback(
+        &self,
+        session_id: Uuid,
+        task_id: Uuid,
+        rev: u64,
+        receipt: &OperatorReceipt,
+        next_session_state: OperatorSessionState,
+        pending_input: Option<&PendingHumanInput>,
+        freeze_queued: bool,
+    ) -> Result<(), OperatorStoreError> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+        let now = now_ms() as i64;
+        let receipt_json = serde_json::to_string(receipt)
+            .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+        let binding_json = receipt
+            .binding
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+        let pending_json = pending_input
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+
+        finish_turn_via_meta(&tx, task_id, rev, binding_json.as_deref(), &receipt_json, now)?;
+
+        tx.execute(
+            "UPDATE sessions
+             SET state = ?1,
+                 active_task_id = NULL,
+                 head_task_id = ?2,
+                 pending_input_json = ?3,
+                 last_summary = ?4,
+                 last_receipt_json = ?5,
+                 last_activity_ms = ?6
+             WHERE session_id = ?7",
+            params![
+                session_state_str(next_session_state),
+                task_id.to_string(),
+                pending_json,
+                receipt.summary,
+                receipt_json,
+                now,
+                session_id.to_string()
+            ],
+        )
+        .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+
+        if freeze_queued {
+            let _ = abort_queued_turns_in_tx(
+                &tx,
+                session_id,
+                "settlement_persist_failed",
+                "Queued turn aborted because predecessor turn ended without completing cleanly.",
+                "Predecessor turn required freezing queued turns while primary receipt persistence failed.",
+                now,
+            )?;
+        }
+
+        tx.commit()
+            .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))
+    }
+
+    /// Atomically commit a delivered steer's turn revision and submission delivery status in ONE
+    /// `Immediate` SQLite transaction (R4-02).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_steer_submission(
+        &self,
+        submission_id: Uuid,
+        session_id: Uuid,
+        task_id: Uuid,
+        fingerprint: &str,
+        delivery: SubmissionDelivery,
+        rev: u64,
+    ) -> Result<(), OperatorStoreError> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+        let now = now_ms() as i64;
+        tx.execute(
+            "UPDATE turns SET rev = ?1, updated_at_ms = ?2 WHERE task_id = ?3",
+            params![rev as i64, now, task_id.to_string()],
+        )
+        .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+        tx.execute(
+            "INSERT INTO submissions(submission_id, session_id, task_id, fingerprint, delivery_mode, disposition, delivery, rev, created_at_ms)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(submission_id) DO UPDATE SET
+               disposition = excluded.disposition,
+               delivery = excluded.delivery,
+               rev = COALESCE(excluded.rev, submissions.rev)",
+            params![
+                submission_id.to_string(),
+                session_id.to_string(),
+                task_id.to_string(),
+                fingerprint,
+                delivery_mode_str(DeliveryMode::Steer),
+                disposition_str(SubmissionDisposition::Steered),
+                sub_delivery_str(delivery),
+                rev as i64,
+                now
+            ],
+        )
+        .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
         tx.commit()
             .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))
     }
@@ -1049,6 +1464,17 @@ impl OperatorStore {
         submission_id: Uuid,
         contract: &OperatorTaskContract,
     ) -> Result<usize, OperatorStoreError> {
+        self.enqueue_turn_with_epochs(session_id, task_id, submission_id, contract, &[])
+    }
+
+    pub fn enqueue_turn_with_epochs(
+        &self,
+        session_id: Uuid,
+        task_id: Uuid,
+        submission_id: Uuid,
+        contract: &OperatorTaskContract,
+        write_domain_epochs: &[(cua_contract::PhysicalDomainKey, u64)],
+    ) -> Result<usize, OperatorStoreError> {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1056,9 +1482,11 @@ impl OperatorStore {
         let now = now_ms() as i64;
         let contract_json = serde_json::to_string(contract)
             .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+        let epochs_json = serde_json::to_string(write_domain_epochs)
+            .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
         tx.execute(
-            "INSERT INTO queued_turns(session_id, task_id, submission_id, contract_json, goal, mode, created_at_ms, frozen)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+            "INSERT INTO queued_turns(session_id, task_id, submission_id, contract_json, goal, mode, created_at_ms, frozen, write_domain_epochs_json)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8)",
             params![
                 session_id.to_string(),
                 task_id.to_string(),
@@ -1066,7 +1494,8 @@ impl OperatorStore {
                 contract_json,
                 contract.goal,
                 mode_str(contract.mode),
-                now
+                now,
+                epochs_json
             ],
         )
         .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
@@ -1101,22 +1530,28 @@ impl OperatorStore {
         Ok(pos as usize)
     }
 
-    /// Pop the next non-frozen FIFO queued turn for `session_id`, if any.
-    pub fn pop_next_queued_turn(
+    /// Atomically reserve `submission_id`, enqueue a FIFO queued turn (with write-domain epochs),
+    /// and pre-register its `turns` row inside a single `Immediate` SQLite transaction (R4-01 & H2).
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_turn_with_submission(
         &self,
         session_id: Uuid,
-    ) -> Result<Option<StoredQueuedTurn>, OperatorStoreError> {
+        task_id: Uuid,
+        submission_id: Uuid,
+        fingerprint: &str,
+        contract: &OperatorTaskContract,
+        resources: &[ResourceReservation],
+        write_domain_epochs: &[(cua_contract::PhysicalDomainKey, u64)],
+    ) -> Result<EnqueueOutcome, OperatorStoreError> {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
-        let row: Option<(i64, String, String, String, String, String, i64, i64)> = tx
+        let existing: Option<(String, String, String, String, String, String, Option<i64>, i64)> = tx
             .query_row(
-                "SELECT id, task_id, submission_id, contract_json, goal, mode, created_at_ms, frozen
-                 FROM queued_turns
-                 WHERE session_id = ?1 AND frozen = 0
-                 ORDER BY id ASC LIMIT 1",
-                params![session_id.to_string()],
+                "SELECT session_id, task_id, fingerprint, delivery_mode, disposition, delivery, rev, created_at_ms
+                 FROM submissions WHERE submission_id = ?1",
+                params![submission_id.to_string()],
                 |r| {
                     Ok((
                         r.get(0)?,
@@ -1133,7 +1568,139 @@ impl OperatorStore {
             .optional()
             .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
 
-        let Some((id, task_s, sub_s, contract_json, goal, mode_s, created_ms, frozen_i)) = row
+        if let Some((sess_s, task_s, fp, dm, disp, deliv, existing_rev, created_ms)) = existing {
+            tx.commit()
+                .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+            if fp != fingerprint {
+                return Ok(EnqueueOutcome::Conflict);
+            }
+            return Ok(EnqueueOutcome::Replay(SubmissionRecordView {
+                submission_id,
+                session_id: parse_uuid(&sess_s)?,
+                task_id: parse_uuid(&task_s)?,
+                delivery_mode: parse_delivery_mode(&dm),
+                disposition: parse_disposition(&disp),
+                delivery: parse_sub_delivery(&deliv),
+                rev: existing_rev.map(|v| v as u64),
+                created_at_ms: created_ms as u64,
+            }));
+        }
+
+        let now = now_ms() as i64;
+        let contract_json = serde_json::to_string(contract)
+            .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+        let epochs_json = serde_json::to_string(write_domain_epochs)
+            .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+        let resources_json = serde_json::to_string(resources)
+            .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+
+        tx.execute(
+            "INSERT INTO submissions(submission_id, session_id, task_id, fingerprint, delivery_mode, disposition, delivery, rev, created_at_ms)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)",
+            params![
+                submission_id.to_string(),
+                session_id.to_string(),
+                task_id.to_string(),
+                fingerprint,
+                delivery_mode_str(DeliveryMode::Queue),
+                disposition_str(SubmissionDisposition::Queued),
+                sub_delivery_str(SubmissionDelivery::Stored),
+                now
+            ],
+        )
+        .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+
+        tx.execute(
+            "INSERT INTO queued_turns(session_id, task_id, submission_id, contract_json, goal, mode, created_at_ms, frozen, write_domain_epochs_json)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8)",
+            params![
+                session_id.to_string(),
+                task_id.to_string(),
+                submission_id.to_string(),
+                contract_json,
+                contract.goal,
+                mode_str(contract.mode),
+                now,
+                epochs_json
+            ],
+        )
+        .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+
+        tx.execute(
+            "INSERT INTO turns(
+                task_id, session_id, parent_task_id, schema_version, state, rev,
+                contract_json, binding_json, resources_json, receipt_json,
+                created_at_ms, updated_at_ms
+             ) VALUES(?1, ?2, NULL, ?3, 'running', 0, ?4, NULL, ?5, NULL, ?6, ?6)",
+            params![
+                task_id.to_string(),
+                session_id.to_string(),
+                contract.schema_version as i64,
+                contract_json,
+                resources_json,
+                now
+            ],
+        )
+        .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+
+        let pos: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM queued_turns WHERE session_id = ?1 AND frozen = 0",
+                params![session_id.to_string()],
+                |r| r.get(0),
+            )
+            .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+
+        tx.commit()
+            .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+        Ok(EnqueueOutcome::Enqueued(pos as usize))
+    }
+
+    /// Pop the next non-frozen FIFO queued turn for `session_id`, if any.
+    pub fn pop_next_queued_turn(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Option<StoredQueuedTurn>, OperatorStoreError> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+        let row: Option<(i64, String, String, String, String, String, i64, i64, String)> = tx
+            .query_row(
+                "SELECT id, task_id, submission_id, contract_json, goal, mode, created_at_ms, frozen,
+                        COALESCE(write_domain_epochs_json, '[]')
+                 FROM queued_turns
+                 WHERE session_id = ?1 AND frozen = 0
+                 ORDER BY id ASC LIMIT 1",
+                params![session_id.to_string()],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+
+        let Some((
+            id,
+            task_s,
+            sub_s,
+            contract_json,
+            goal,
+            mode_s,
+            created_ms,
+            frozen_i,
+            epochs_json,
+        )) = row
         else {
             tx.commit()
                 .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
@@ -1146,6 +1713,7 @@ impl OperatorStore {
 
         let contract: OperatorTaskContract = serde_json::from_str(&contract_json)
             .map_err(|e| OperatorStoreError::new("store_corrupt", e.to_string()))?;
+        let write_domain_epochs = serde_json::from_str(&epochs_json).unwrap_or_default();
         Ok(Some(StoredQueuedTurn {
             id,
             session_id,
@@ -1156,6 +1724,7 @@ impl OperatorStore {
             mode: parse_mode(&mode_s),
             created_at_ms: created_ms as u64,
             frozen: frozen_i != 0,
+            write_domain_epochs,
         }))
     }
 
@@ -1208,11 +1777,6 @@ impl OperatorStore {
             return Ok(None);
         };
         let session_id = parse_uuid(&sess_s)?;
-        tx.execute(
-            "DELETE FROM queued_turns WHERE task_id = ?1",
-            params![task_id.to_string()],
-        )
-        .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
         let receipt = OperatorReceipt {
             schema_version: 2,
             task_id,
@@ -1242,11 +1806,10 @@ impl OperatorStore {
             action_deliveries: Vec::new(),
             has_unknown_delivery: false,
         };
-        let receipt_json = serde_json::to_string(&receipt)
-            .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+        finish_queued_turn_in_tx(&tx, &receipt, now_ms() as i64)?;
         tx.execute(
-            "UPDATE turns SET state = 'finished', receipt_json = ?1, updated_at_ms = ?2 WHERE task_id = ?3",
-            params![receipt_json, now_ms() as i64, task_id.to_string()],
+            "DELETE FROM queued_turns WHERE task_id = ?1",
+            params![task_id.to_string()],
         )
         .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
         tx.commit()
@@ -1538,18 +2101,35 @@ impl OperatorStore {
             .map_err(|e| OperatorStoreError::new("store_corrupt", e.to_string()))?;
         let resources = serde_json::from_str(&resources_json)
             .map_err(|e| OperatorStoreError::new("store_corrupt", e.to_string()))?;
-        let receipt = receipt_json
+        let state = parse_task_state(&state_s);
+        let mut receipt: Option<OperatorReceipt> = receipt_json
             .as_deref()
             .map(serde_json::from_str)
             .transpose()
             .map_err(|e| OperatorStoreError::new("store_corrupt", e.to_string()))?;
+        if receipt.is_none() && state == TaskState::Finished {
+            let fallback_json: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key = ?1",
+                    params![format!("fallback_receipt:{task_id}")],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+            if let Some(raw) = fallback_json {
+                receipt = Some(
+                    serde_json::from_str(&raw)
+                        .map_err(|e| OperatorStoreError::new("store_corrupt", e.to_string()))?,
+                );
+            }
+        }
 
         Ok(Some(StoredTurnRecord {
             task_id: parse_uuid(&tid_s)?,
             session_id: parse_uuid(&sid_s)?,
             parent_task_id: parent_s.as_deref().map(parse_uuid).transpose()?,
             schema_version: sv as u32,
-            state: parse_task_state(&state_s),
+            state,
             rev: rev as u64,
             contract,
             binding,
@@ -1561,6 +2141,10 @@ impl OperatorStore {
     }
 
     /// Reconstruct a [`TaskView`] directly from SQLite (survives >8 historical tasks & daemon restarts!).
+    ///
+    /// R4-18: Filters strictly to `kind = 'progress'` and projects 1-based per-task sequence numbers
+    /// (`1..=N`) matching the hot in-memory `JobProgress` cursor space 1:1 so eviction or daemon
+    /// restart never shifts cursor semantics or mixes in lifecycle/tool trace rows.
     pub fn load_task_view(
         &self,
         task_id: Uuid,
@@ -1572,34 +2156,9 @@ impl OperatorStore {
         };
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let max_rows = limit.unwrap_or(64).max(1);
-        let mut stmt = conn
-            .prepare(
-                "SELECT seq, timestamp_ms, summary
-                 FROM events
-                 WHERE task_id = ?1 AND seq > ?2
-                 ORDER BY seq ASC
-                 LIMIT ?3",
-            )
-            .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
-        let rows = stmt
-            .query_map(
-                params![task_id.to_string(), after_seq as i64, max_rows as i64],
-                |r| {
-                    Ok(TaskEvent {
-                        seq: r.get::<_, i64>(0)? as u64,
-                        timestamp_ms: r.get::<_, i64>(1)? as u64,
-                        message: r.get::<_, String>(2)?,
-                    })
-                },
-            )
-            .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
-        let mut events = Vec::new();
-        for r in rows {
-            events.push(r.map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?);
-        }
         let last_seq: u64 = conn
             .query_row(
-                "SELECT COALESCE(MAX(seq), 0) FROM events WHERE task_id = ?1",
+                "SELECT COUNT(*) FROM events WHERE task_id = ?1 AND kind = 'progress'",
                 params![task_id.to_string()],
                 |r| r.get::<_, i64>(0),
             )
@@ -1611,10 +2170,44 @@ impl OperatorStore {
                 format!("after_seq {after_seq} exceeds last_seq {last_seq}"),
             ));
         }
+        let mut stmt = conn
+            .prepare(
+                "SELECT timestamp_ms, summary
+                 FROM events
+                 WHERE task_id = ?1 AND kind = 'progress'
+                 ORDER BY seq ASC
+                 LIMIT ?2 OFFSET ?3",
+            )
+            .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+        let rows = stmt
+            .query_map(
+                params![task_id.to_string(), max_rows as i64, after_seq as i64],
+                |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?)),
+            )
+            .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+        let mut events = Vec::new();
+        for (idx, r) in rows.enumerate() {
+            let (timestamp_ms, message) =
+                r.map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+            events.push(TaskEvent {
+                seq: after_seq.saturating_add(1).saturating_add(idx as u64),
+                timestamp_ms,
+                message,
+            });
+        }
         let next_cursor = events
             .last()
             .map(|e| e.seq)
             .unwrap_or(after_seq);
+        let terminal_receipt = if turn.state == TaskState::Finished {
+            turn.receipt
+        } else {
+            None
+        };
+        let binding = terminal_receipt
+            .as_ref()
+            .and_then(|r| r.binding.clone())
+            .or(turn.binding);
         Ok(Some(TaskView {
             task_id: turn.task_id,
             state: turn.state,
@@ -1623,12 +2216,8 @@ impl OperatorStore {
             next_cursor,
             last_seq,
             gap: false,
-            receipt: if turn.state == TaskState::Finished {
-                turn.receipt
-            } else {
-                None
-            },
-            binding: turn.binding,
+            receipt: terminal_receipt,
+            binding,
             resources: turn.resources,
         }))
     }
@@ -2164,6 +2753,62 @@ impl OperatorStore {
     }
 }
 
+fn finish_turn_via_meta(
+    tx: &rusqlite::Transaction<'_>,
+    task_id: Uuid,
+    rev: u64,
+    binding_json: Option<&str>,
+    receipt_json: &str,
+    now: i64,
+) -> Result<(), OperatorStoreError> {
+    tx.execute(
+        "UPDATE turns SET state = 'finished', rev = ?1,
+             binding_json = COALESCE(?2, binding_json), updated_at_ms = ?3
+         WHERE task_id = ?4",
+        params![rev as i64, binding_json, now, task_id.to_string()],
+    )
+    .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+    tx.execute(
+        "INSERT INTO meta(key, value) VALUES(?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![format!("fallback_receipt:{task_id}"), receipt_json],
+    )
+    .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+    Ok(())
+}
+
+/// Queued cancellations must not change the session head or roll back its settlement.
+fn finish_queued_turn_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    receipt: &OperatorReceipt,
+    now: i64,
+) -> Result<(), OperatorStoreError> {
+    let task_id = receipt.task_id;
+    let json = serde_json::to_string(receipt)
+        .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+    match tx.execute(
+        "UPDATE turns SET state = 'finished', receipt_json = ?1, updated_at_ms = ?2 WHERE task_id = ?3",
+        params![json, now, task_id.to_string()],
+    ) {
+        Ok(0) => {
+            tx.execute(
+                "INSERT INTO turns(task_id, session_id, schema_version, state, rev, contract_json,
+                                   resources_json, receipt_json, created_at_ms, updated_at_ms)
+                 SELECT task_id, session_id, 2, 'finished', 0, contract_json, '[]', ?1, ?2, ?2
+                 FROM queued_turns WHERE task_id = ?3",
+                params![json, now, task_id.to_string()],
+            )
+            .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::error!(%task_id, %err, "persisting queued cancellation via fallback receipt");
+            finish_turn_via_meta(tx, task_id, receipt.rev, None, &json, now)?;
+        }
+    }
+    Ok(())
+}
+
 fn abort_queued_turns_in_tx(
     tx: &rusqlite::Transaction<'_>,
     session_id: Uuid,
@@ -2172,11 +2817,11 @@ fn abort_queued_turns_in_tx(
     detail: &str,
     now: i64,
 ) -> Result<Vec<Uuid>, OperatorStoreError> {
-    let mut queued_rows: Vec<(Uuid, String, String)> = Vec::new();
+    let mut queued_rows = Vec::new();
     {
         let mut stmt = tx
             .prepare(
-                "SELECT q.task_id, q.contract_json, COALESCE(s.engine, 'byok')
+                "SELECT q.task_id, COALESCE(s.engine, 'byok')
                  FROM queued_turns q
                  LEFT JOIN sessions s ON s.session_id = q.session_id
                  WHERE q.session_id = ?1
@@ -2185,22 +2830,18 @@ fn abort_queued_turns_in_tx(
             .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
         let rows = stmt
             .query_map(params![session_id.to_string()], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })
             .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
         for row in rows {
-            let (tid_s, contract_json, engine_s) =
+            let (tid_s, engine_s) =
                 row.map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
-            queued_rows.push((parse_uuid(&tid_s)?, contract_json, engine_s));
+            queued_rows.push((parse_uuid(&tid_s)?, engine_s));
         }
     }
 
     let mut ids = Vec::with_capacity(queued_rows.len());
-    for (tid, contract_json, engine_s) in queued_rows {
+    for (tid, engine_s) in queued_rows {
         let receipt = OperatorReceipt {
             schema_version: 2,
             task_id: tid,
@@ -2230,31 +2871,7 @@ fn abort_queued_turns_in_tx(
             action_deliveries: Vec::new(),
             has_unknown_delivery: false,
         };
-        let receipt_json = serde_json::to_string(&receipt)
-            .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
-        let updated = tx
-            .execute(
-                "UPDATE turns SET state = 'finished', receipt_json = ?1, updated_at_ms = ?2 WHERE task_id = ?3",
-                params![receipt_json, now, tid.to_string()],
-            )
-            .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
-        if updated == 0 {
-            tx.execute(
-                "INSERT INTO turns(
-                    task_id, session_id, parent_task_id, schema_version, state, rev,
-                    contract_json, binding_json, resources_json, receipt_json,
-                    created_at_ms, updated_at_ms
-                 ) VALUES(?1, ?2, NULL, 2, 'finished', 0, ?3, NULL, '[]', ?4, ?5, ?5)",
-                params![
-                    tid.to_string(),
-                    session_id.to_string(),
-                    contract_json,
-                    receipt_json,
-                    now
-                ],
-            )
-            .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
-        }
+        finish_queued_turn_in_tx(tx, &receipt, now)?;
         ids.push(tid);
     }
 
@@ -2264,4 +2881,134 @@ fn abort_queued_turns_in_tx(
     )
     .map_err(|e| OperatorStoreError::new("store_unavailable", e.to_string()))?;
     Ok(ids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::operator::{
+        AcceptanceCriterion, CriterionWhen, EvidenceMode, OperatorEnginePreference,
+    };
+
+    fn test_contract(goal: &str, mode: OperatorMode, target: &str) -> OperatorTaskContract {
+        OperatorTaskContract {
+            schema_version: 2,
+            goal: goal.to_owned(),
+            mode,
+            acceptance_criteria: vec![AcceptanceCriterion {
+                id: "c1".into(),
+                description: goal.to_owned(),
+                tile: None,
+                when: CriterionWhen::Final,
+                check: None,
+                wait_for: None,
+            }],
+            allowed_side_effects: if mode == OperatorMode::Execute {
+                vec!["click".into()]
+            } else {
+                Vec::new()
+            },
+            forbidden_actions: Vec::new(),
+            target: Some(Some(target.to_owned())),
+            surfaces: None,
+            engine: OperatorEnginePreference::Byok,
+            provider: Some("openai".into()),
+            model: Some("gpt-5".into()),
+            reasoning_effort: None,
+            context_mode: None,
+            tools: None,
+            skills: Vec::new(),
+            budget: None,
+            caller_context: None,
+            resume_from: None,
+            evidence_mode: EvidenceMode::Metadata,
+        }
+    }
+
+    #[test]
+    fn r4_17_restart_recovery_separates_queued_cancelled_from_active_interrupted_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_id = Uuid::new_v4();
+        let task_a = Uuid::new_v4();
+        let task_b = Uuid::new_v4();
+        let task_c = Uuid::new_v4();
+        let sub_b = Uuid::new_v4();
+        let sub_c = Uuid::new_v4();
+
+        {
+            let store = OperatorStore::open_for_config_dir(dir.path()).unwrap();
+            let c_a = test_contract("active turn A", OperatorMode::Execute, "phone:A1");
+            store
+                .upsert_session_and_start_turn(
+                    session_id,
+                    task_a,
+                    None,
+                    OperatorEngine::Byok,
+                    Some("openai"),
+                    "gpt-5",
+                    None,
+                    "phone:A1",
+                    &c_a,
+                    None,
+                    &[],
+                )
+                .unwrap();
+            let c_b = test_contract("queued turn B", OperatorMode::Execute, "phone:A1");
+            let c_c = test_contract("queued turn C", OperatorMode::ReadOnly, "phone:A1");
+            assert!(matches!(
+                store
+                    .enqueue_turn_with_submission(session_id, task_b, sub_b, "fp_b", &c_b, &[], &[])
+                    .unwrap(),
+                EnqueueOutcome::Enqueued(1)
+            ));
+            assert!(matches!(
+                store
+                    .enqueue_turn_with_submission(session_id, task_c, sub_c, "fp_c", &c_c, &[], &[])
+                    .unwrap(),
+                EnqueueOutcome::Enqueued(2)
+            ));
+        }
+
+        // Simulate daemon crash & cold restart by re-opening the same on-disk SQLite store.
+        let reopened = OperatorStore::open_for_config_dir(dir.path()).unwrap();
+        assert!(reopened.store_epoch() >= 2);
+        assert!(!reopened.is_task_queued(task_b).unwrap());
+        assert!(!reopened.is_task_queued(task_c).unwrap());
+
+        let turn_a = reopened.load_turn(task_a).unwrap().expect("turn A persisted");
+        assert_eq!(turn_a.state, TaskState::Finished);
+        let r_a = turn_a.receipt.expect("turn A receipt");
+        assert_eq!(r_a.status, OperatorStatus::Blocked);
+        assert_eq!(r_a.blocker.as_ref().unwrap().code, "interrupted");
+        assert!(
+            r_a.has_unknown_delivery,
+            "in-flight turn A must preserve has_unknown_delivery=true"
+        );
+        assert_eq!(r_a.targets.len(), 1);
+        assert_eq!(r_a.targets[0].target, "phone:A1");
+
+        for (label, tid) in [("queued B", task_b), ("queued C", task_c)] {
+            let t = reopened.load_turn(tid).unwrap().expect(label);
+            assert_eq!(t.state, TaskState::Finished, "{label} must finish");
+            let r = t.receipt.expect("queued turn receipt");
+            assert_eq!(
+                r.status,
+                OperatorStatus::Cancelled,
+                "R4-17/H7: {label} must settle as Cancelled, NOT interrupted"
+            );
+            assert_eq!(
+                r.blocker.as_ref().unwrap().code,
+                "daemon_restarted",
+                "{label} blocker must be daemon_restarted"
+            );
+            assert!(
+                !r.has_unknown_delivery,
+                "R4-17/H7: never-started {label} must have has_unknown_delivery=false"
+            );
+        }
+
+        let sess = reopened.load_session_summary(session_id).unwrap().unwrap();
+        assert_eq!(sess.state, OperatorSessionState::Idle);
+        assert!(sess.queued.is_empty());
+    }
 }

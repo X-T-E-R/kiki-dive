@@ -19,6 +19,13 @@ use cua_contract::{
 };
 use serde_json::{Value, json};
 
+/// Unified desktop batch step ceiling aligned with `ActionBlock::MAX_STEPS` / DeviceRuntime (128).
+const DESKTOP_ACT_MAX_STEPS: usize = if MAX_BATCH_STEPS > 128 {
+    MAX_BATCH_STEPS
+} else {
+    128
+};
+
 use crate::{
     browser_tools::{self, EGO_RUN_TOOL, EGO_STATUS_TOOL},
     routing::CuaDialect,
@@ -335,14 +342,14 @@ fn tools_declare(capabilities: ServiceCapabilities) -> DialectToolSpec {
     if capabilities.desktop_batch {
         tools.push(json!({
             "name": "desktop_act",
-            "description": "Execute 1..64 deterministic desktop actions as one flat batch bound to the current focused observation frame. Prefer batching multiple deterministic clicks, checkbox toggles, text inputs, and submit/confirm clicks on the same static form or screen into one steps array (1 turn instead of 1 step per turn). All target/from/to coordinates are normalized [0,1] fractions of the FULL focused source frame (never relative to a zoomed roi crop). Example: {\"steps\":[{\"op\":\"click\",\"target\":{\"x\":0.3,\"y\":0.4}},{\"op\":\"click\",\"target\":{\"x\":0.3,\"y\":0.5}},{\"op\":\"click\",\"target\":{\"x\":0.5,\"y\":0.8}}]}",
+            "description": "Execute 1..128 deterministic desktop actions as one flat batch bound to the current focused observation frame. Prefer batching multiple deterministic clicks, checkbox toggles, text inputs, and submit/confirm clicks on the same static form or screen into one steps array (1 turn instead of 1 step per turn). All target/from/to coordinates are normalized [0,1] fractions of the FULL focused source frame (never relative to a zoomed roi crop). Example: {\"steps\":[{\"op\":\"click\",\"target\":{\"x\":0.3,\"y\":0.4}},{\"op\":\"click\",\"target\":{\"x\":0.3,\"y\":0.5}},{\"op\":\"click\",\"target\":{\"x\":0.5,\"y\":0.8}}]}",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "steps": {
                         "type": "array",
                         "minItems": 1,
-                        "maxItems": MAX_BATCH_STEPS,
+                        "maxItems": DESKTOP_ACT_MAX_STEPS,
                         "items": {
                             "type": "object",
                             "description": "One strict action step: op plus op-specific fields.",
@@ -702,9 +709,9 @@ fn decode_tools_call(tool_name: &str, args: &Value) -> Result<DecodedIntent, Cod
                     "desktop_act.steps must contain at least one step".into(),
                 ));
             }
-            if steps.len() > MAX_BATCH_STEPS {
+            if steps.len() > DESKTOP_ACT_MAX_STEPS {
                 return Err(CodecError::InvalidCall(format!(
-                    "desktop_act.steps length {} exceeds maximum of {MAX_BATCH_STEPS}",
+                    "desktop_act.steps length {} exceeds maximum of {DESKTOP_ACT_MAX_STEPS}",
                     steps.len()
                 )));
             }
@@ -4267,9 +4274,9 @@ mod tests {
             .find(|t| t["name"] == "desktop_act")
             .expect("desktop_act declared");
         let act_desc = act["description"].as_str().unwrap_or_default();
-        assert!(act_desc.contains("1..64"));
+        assert!(act_desc.contains("1..128"));
         assert!(act_desc.contains("batch"));
-        assert_eq!(act["parameters"]["properties"]["steps"]["maxItems"], MAX_BATCH_STEPS);
+        assert_eq!(act["parameters"]["properties"]["steps"]["maxItems"], DESKTOP_ACT_MAX_STEPS);
 
         let obs = spec
             .tools
@@ -4300,5 +4307,28 @@ mod tests {
         assert!(decode_desktop_observe(&json!({"monitor_id": 123})).is_err());
         assert!(decode_desktop_observe(&json!({"include_accessibility": "yes"})).is_err());
         assert!(decode_desktop_observe(&json!({"unknown": 1})).is_err());
+    }
+
+    #[test]
+    fn f1_decode_desktop_act_allows_65_and_128_steps_and_rejects_129() {
+        assert_eq!(DESKTOP_ACT_MAX_STEPS, 128);
+        let mk = |n: usize| {
+            let steps: Vec<Value> = (0..n)
+                .map(|_| json!({"op": "move", "target": {"x": 0.5, "y": 0.5}}))
+                .collect();
+            json!({"steps": steps})
+        };
+        match decode_tools_call("desktop_act", &mk(65)).expect("65 steps allowed") {
+            DecodedIntent::Desktop(actions) => assert_eq!(actions.len(), 65),
+            other => panic!("unexpected intent: {other:?}"),
+        }
+        match decode_tools_call("desktop_act", &mk(128)).expect("128 steps allowed") {
+            DecodedIntent::Desktop(actions) => assert_eq!(actions.len(), 128),
+            other => panic!("unexpected intent: {other:?}"),
+        }
+        assert!(
+            decode_tools_call("desktop_act", &mk(129)).is_err(),
+            "129 steps must be rejected"
+        );
     }
 }

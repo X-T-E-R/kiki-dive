@@ -73,8 +73,6 @@ pub fn save_voice_definition_impl(
                 .with_field("expectedRevision"),
                 _ => err,
             })?;
-        // Refresh process redaction registry so any newly saved HTTP tokens/headers are scrubbed.
-        rust_cua::redact::sync_redacted_secrets_from_dir(&state.config_dir);
         emit_inventory_changed(app, vec![format!("def:{}", record.id)], Vec::new());
         Ok(record)
     }

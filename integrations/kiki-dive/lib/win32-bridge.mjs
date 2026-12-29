@@ -8,24 +8,6 @@ const HOST_PS1_PATH = path.join(LIB_DIR, 'win32-host.ps1');
 const NATIVE_CS_PATH = path.join(LIB_DIR, 'win32-native.cs');
 const DEFAULT_IDLE_TIMEOUT_MS = 180_000;
 
-export function parseKeyChordTokens(keyOrKeys) {
-  if (Array.isArray(keyOrKeys)) {
-    return keyOrKeys
-      .flatMap((part) => String(part).split('+'))
-      .map((s) => s.trim())
-      .filter(Boolean);
-  }
-  if (typeof keyOrKeys === 'string') {
-    const trimmed = keyOrKeys.trim();
-    if (trimmed === '+') return ['PLUS'];
-    return trimmed
-      .split('+')
-      .map((s) => s.trim())
-      .filter(Boolean);
-  }
-  return [];
-}
-
 export function createWin32Bridge({
   idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
   powershellExecutable = 'powershell.exe',
@@ -305,11 +287,8 @@ export function createWin32Bridge({
         resolve();
         return;
       }
-      const killTimer = setTimeout(() => {
-        killProcessTree(child);
-        resolve();
-      }, 600);
-      killTimer.unref?.();
+      child.ref();
+      const killTimer = setTimeout(() => killProcessTree(child), 600);
       child.once('exit', () => {
         clearTimeout(killTimer);
         resolve();
@@ -330,27 +309,7 @@ export function createWin32Bridge({
     listMonitors: (opts) => rpc('listMonitors', {}, opts),
     getCursorPos: (opts) => rpc('getCursorPos', {}, { timeoutMs: 3_000, ...opts }),
     listWindows: (query = '', opts = {}) => rpc('listWindows', { query }, opts),
-    focusWindow: (hwnd, opts = {}) => rpc('focusWindow', { hwnd: String(hwnd) }, opts),
-    restoreWindow: (hwnd, opts = {}) => rpc('restoreWindow', { hwnd: String(hwnd) }, opts),
     capture: (params, opts = {}) => rpc('capture', params, { timeoutMs: 12_000, ...opts }),
-    mouseMove: (screenX, screenY, opts = {}) => rpc('mouseMove', { screenX, screenY }, opts),
-    mouseClick: ({ screenX, screenY, button = 'left', count = 1, modifiers = [] }, opts = {}) =>
-      rpc('mouseClick', { screenX, screenY, button, count, modifiers }, opts),
-    mouseDown: ({ hasCoords = false, screenX = 0, screenY = 0, button = 'left' }, opts = {}) =>
-      rpc('mouseDown', { hasCoords, screenX, screenY, button }, opts),
-    mouseUp: ({ hasCoords = false, screenX = 0, screenY = 0, button = 'left' }, opts = {}) =>
-      rpc('mouseUp', { hasCoords, screenX, screenY, button }, opts),
-    mouseDrag: ({ startX, startY, endX, endY, button = 'left', durationMs = 220 }, opts = {}) =>
-      rpc('mouseDrag', { startX, startY, endX, endY, button, durationMs }, opts),
-    mouseScroll: ({ screenX, screenY, deltaX = 0, deltaY = 0 }, opts = {}) =>
-      rpc('mouseScroll', { screenX, screenY, deltaX, deltaY }, opts),
-    keyChord: (keys, opts = {}) => rpc('keyChord', { keys: parseKeyChordTokens(keys) }, opts),
-    holdKey: (key, durationMs = 250, opts = {}) => rpc('holdKey', { key: String(key), durationMs }, opts),
-    typeText: ({ text, mode = 'auto', submit = false }, opts = {}) =>
-      rpc('typeText', { text: String(text ?? ''), mode, submit }, opts),
-    clipboardGet: (opts = {}) => rpc('clipboardGet', {}, opts),
-    clipboardSet: (text, opts = {}) => rpc('clipboardSet', { text: String(text ?? ''), excludeFromHistory: false }, opts),
-    releaseAllInputs: (opts = {}) => rpc('releaseAll', {}, { timeoutMs: 3_000, ...opts }).catch(() => ({ ok: false })),
     dispose,
   };
 }

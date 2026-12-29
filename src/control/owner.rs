@@ -185,6 +185,7 @@ pub(super) struct Owner {
     browser_stop_hub: Arc<BrowserStopHub>,
     lease_end_hook: Arc<Mutex<Option<Arc<dyn Fn(GrantId) + Send + Sync>>>>,
     external_local_write_active: Arc<Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>>,
+    last_stop_was_physical_estop: Arc<AtomicBool>,
     idempotency: idempotency::IdempotencyLedger<ResultMsg>,
     active_job_applied: Arc<AtomicUsize>,
     active_job_in_flight: Arc<AtomicBool>,
@@ -368,6 +369,7 @@ impl Owner {
             browser_stop_hub,
             lease_end_hook: Arc::new(Mutex::new(None)),
             external_local_write_active: Arc::new(Mutex::new(None)),
+            last_stop_was_physical_estop: Arc::new(AtomicBool::new(false)),
             idempotency: idempotency::IdempotencyLedger::default(),
             active_job_applied: Arc::new(AtomicUsize::new(0)),
             active_job_in_flight: Arc::new(AtomicBool::new(false)),
@@ -411,6 +413,10 @@ impl Owner {
 
     pub(super) fn approvers(&self) -> Arc<AtomicUsize> {
         self.approvers.clone()
+    }
+
+    pub(super) fn last_stop_was_physical_estop(&self) -> Arc<AtomicBool> {
+        self.last_stop_was_physical_estop.clone()
     }
 
     /// Names match the keys of `[ui.feedback.scene_overrides]`.
@@ -1236,12 +1242,44 @@ impl Owner {
                         self.start_direct_job(reply, request, ctx, pending_idempotency);
                     }
                     Some(Request::Observe(enqueued_boundary, request, roi, reply)) => {
-                        if blocked(self.status.state)
-                            || enqueued_boundary.session_id != self.status.session_id
+                        if enqueued_boundary.session_id != self.status.session_id
                             || enqueued_boundary.generation_id != self.status.generation_id
-                            || enqueued_boundary.execution_epoch != self.authority.epoch()
                         {
                             let _ = reply.send(Err(ControlError::Blocked(self.status.state)));
+                            continue;
+                        }
+                        // H6: Read-only observation in Paused/Terminated/Editing/Reviewing
+                        // or after an epoch change succeeds via passive capture without
+                        // issuing a writable observation ticket.
+                        if blocked(self.status.state)
+                            || enqueued_boundary.execution_epoch != self.authority.epoch()
+                        {
+                            let desktop = Arc::clone(&self.desktop);
+                            let monitor_id = request.monitor_id.clone();
+                            tokio::spawn(async move {
+                                let res = desktop
+                                    .observe_passive(request)
+                                    .await
+                                    .map_err(ControlError::from)
+                                    .and_then(|frame| {
+                                        if let Some(roi) = roi {
+                                            let bounds = frame.bounds;
+                                            if roi.width == 0
+                                                || roi.height == 0
+                                                || !bounds.contains(roi.x, roi.y)
+                                                || roi.width > bounds.width - roi.x.abs_diff(bounds.x)
+                                                || roi.height > bounds.height - roi.y.abs_diff(bounds.y)
+                                            {
+                                                return Err(ControlError::InvalidRoi {
+                                                    monitor_id,
+                                                    bounds,
+                                                });
+                                            }
+                                        }
+                                        Ok(frame)
+                                    });
+                                let _ = reply.send(res);
+                            });
                             continue;
                         }
                         let mut work = self.client_work();
@@ -1664,6 +1702,7 @@ impl Owner {
                 let _ = reply.send(Ok(self.hotkey_events.subscribe()));
             }
             Control::Stop(reply) => {
+                self.last_stop_was_physical_estop.store(false, Ordering::Release);
                 self.refuse_pending(
                     "cancelled",
                     "Stop was requested before approval; the action was not executed",
@@ -1671,6 +1710,7 @@ impl Owner {
                 let _ = reply.send(self.interrupt(Terminated).await);
             }
             Control::StopReport(reply) => {
+                self.last_stop_was_physical_estop.store(false, Ordering::Release);
                 self.refuse_pending(
                     "cancelled",
                     "Stop was requested before approval; the action was not executed",
@@ -1688,6 +1728,7 @@ impl Owner {
                 let _ = reply.send(Ok(()));
             }
             Control::Resume(reply) => {
+                self.last_stop_was_physical_estop.store(false, Ordering::Release);
                 let _ = reply.send(self.resume().await);
             }
             Control::Interrupt(envelope, update, reply) => {
@@ -1699,6 +1740,7 @@ impl Owner {
             }
             Control::Command(origin, text, reply) => self.command(origin, text, Some(reply)).await,
             Control::ResetSession(reason, reply) => {
+                self.last_stop_was_physical_estop.store(false, Ordering::Release);
                 let _ = reply.send(self.reset_session(reason).await);
             }
             Control::Pause(reply) => {
@@ -1793,16 +1835,18 @@ impl Owner {
                     self.config.estop_hotkey.as_deref(),
                     self.config.double_escape_window,
                 );
-                let was_ptt_held = self
-                    .runtime
-                    .duplex_gate
-                    .as_ref()
-                    .is_some_and(|gate| gate.is_ptt_held());
-                if ptt_changed || was_ptt_held {
+                if ptt_changed {
+                    let was_ptt_held = self
+                        .runtime
+                        .duplex_gate
+                        .as_ref()
+                        .is_some_and(|gate| gate.is_ptt_held());
                     if let Some(gate) = &self.runtime.duplex_gate {
                         gate.ptt_release();
                     }
-                    let _ = self.hotkey_events.send(GlobalHotkeyEvent::PttReleased);
+                    if was_ptt_held {
+                        let _ = self.hotkey_events.send(GlobalHotkeyEvent::PttReleased);
+                    }
                 }
                 let _ = reply.send(Ok(()));
             }
@@ -2153,6 +2197,8 @@ impl Owner {
                     }
                 }
                 let is_estop_hotkey = hotkey == Some(GlobalHotkeyEvent::Estop);
+                self.last_stop_was_physical_estop
+                    .store(is_estop_hotkey, Ordering::Release);
                 if is_estop_hotkey {
                     self.browser_stop_hub.set_estop_in_progress(true);
                 }
@@ -2213,6 +2259,7 @@ impl Owner {
                 let _ = self.resume().await;
             }
             Stop | Quit => {
+                self.last_stop_was_physical_estop.store(false, Ordering::Release);
                 let _ = self.interrupt(Terminated).await;
             }
             ToggleMute => {
@@ -2738,7 +2785,7 @@ impl Owner {
             return;
         }
         if !self.desktop.capabilities().capture
-            && !matches!(update, Update::Ready(Action::Stop) | Update::Cancelled(_))
+            && !matches!(update, Update::Ready(Action::Stop | Action::Wait(_)) | Update::Cancelled(_))
         {
             self.respond(
                 reply,
@@ -2915,8 +2962,10 @@ impl Owner {
             self.respond(reply, Ok(self.nack("Stale observation")));
             return;
         }
+        let wait_only = pure_inplace_cleanup
+            && steps.iter().all(|step| matches!(step, cua_contract::CoreAction::WaitMs(_)));
         let caps = self.desktop.capabilities();
-        if !caps.capture {
+        if !wait_only && !caps.capture {
             self.active_submit_lease = None;
             self.respond(
                 reply,
@@ -2924,11 +2973,7 @@ impl Owner {
             );
             return;
         }
-        if !self
-            .config
-            .execution_mode
-            .is_stricter_than(ExecutionMode::StepConfirm)
-        {
+        if !wait_only && !self.config.execution_mode.is_stricter_than(ExecutionMode::StepConfirm) {
             if self.config.coexistence.is_background_strict()
                 && !self.desktop.supports_background_input()
             {

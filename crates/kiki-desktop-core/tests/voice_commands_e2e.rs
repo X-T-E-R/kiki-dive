@@ -907,6 +907,7 @@ async fn r2_b0_1_b0_2_b0_3_b5_1_skydive_routing_single_owner_sanitized_broadcast
                 text_tx: sd_tx,
                 overlay: None,
                 audio_gate: Some(Arc::clone(&gate)),
+                audio_uplink: None,
             },
         });
     }
@@ -1268,8 +1269,13 @@ async fn b0_1_b0_3_embedded_skydive_hot_switch_provider_a_to_b_and_unload_resume
         open_count: Arc::clone(&open_count),
     });
 
-    let cfg = AppConfig::default();
+    let mut cfg = AppConfig::default();
+    cfg.audio_input.mic_mode = Some(cua_contract::MicMode::Continuous);
     state.save_config(&cfg).expect("save initial config");
+    let power = &state.assistant_power;
+    power.sync_preferences_from_config(&cfg, false);
+    let (epoch, _, _) = power.begin_start(kiki_desktop_core::assistant_power::AssistantEngineKind::Skydive);
+    power.mark_started_with_capability(epoch, Default::default(), false).unwrap();
     let server = launch_embedded_daemon(cfg, tmp.path(), audio).await;
     let daemon_cancel = server.cancellation_token();
     let daemon_join =
@@ -1321,6 +1327,7 @@ async fn b0_1_b0_3_embedded_skydive_hot_switch_provider_a_to_b_and_unload_resume
                 text_tx: sd_tx,
                 overlay: None,
                 audio_gate: Some(Arc::clone(&session_gate)),
+                audio_uplink: None,
             },
         });
     }
@@ -1370,6 +1377,7 @@ async fn b0_1_b0_3_embedded_skydive_hot_switch_provider_a_to_b_and_unload_resume
         "B0-1: live hot-switch to SpeechText must immediately block SkyDive raw mic uplink on both daemon and active session gates"
     );
     let rt_a = server.control().assistant_runtime().await.expect("runtime A");
+    assert!(power.snapshot().actual.capturing_mic);
     assert!(
         rt_a.speech_listening,
         "B0-1: live hot-switch to SpeechText must immediately start controlled listening"
@@ -1434,6 +1442,7 @@ async fn b0_1_b0_3_embedded_skydive_hot_switch_provider_a_to_b_and_unload_resume
     .await
     .expect("unload unrelated chat scope");
     assert!(unrelated_unload.confirmed);
+    assert!(power.snapshot().actual.capturing_mic);
     let rt_after_unrelated = server
         .control()
         .assistant_runtime()
@@ -1470,6 +1479,21 @@ async fn b0_1_b0_3_embedded_skydive_hot_switch_provider_a_to_b_and_unload_resume
     assert!(unload_res.confirmed);
     assert_eq!(unload_res.slot_state.phase, VoiceSlotPhase::Paused);
     let rt_unloaded = server.control().assistant_runtime().await.expect("runtime unloaded");
+    assert!(!power.snapshot().actual.capturing_mic);
+    for system in [true, false, true] {
+        power.mark_audio_uplink_capturing(epoch, Some(false), Some(system));
+        let saved = kiki_desktop_core::commands::change_config_impl(&state, None, |cfg| {
+            cfg.ui.feedback.pointer_trail = !cfg.ui.feedback.pointer_trail;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(saved.not_applied.is_empty(), "{:?}", saved.not_applied);
+        let actual = power.snapshot().actual;
+        assert_eq!(actual.capturing_system_audio, system);
+        assert!(!actual.capturing_mic);
+        assert!(!server.control().assistant_runtime().await.unwrap().speech_listening);
+    }
     assert!(
         !rt_unloaded.speech_listening,
         "B0-3: Unload must stop controlled listening"
@@ -1494,6 +1518,9 @@ async fn b0_1_b0_3_embedded_skydive_hot_switch_provider_a_to_b_and_unload_resume
     assert!(resume_res.confirmed);
     assert_eq!(resume_res.slot_state.phase, VoiceSlotPhase::Active);
     let rt_resumed = server.control().assistant_runtime().await.expect("runtime resumed");
+    assert!(power.snapshot().actual.capturing_mic);
+    power.mark_audio_uplink_capturing(epoch, Some(false), Some(false));
+    assert!(power.snapshot().actual.capturing_mic);
     assert!(
         rt_resumed.speech_listening,
         "B0-3: Resume must genuinely reopen controlled capture listening"

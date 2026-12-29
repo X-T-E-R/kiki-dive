@@ -77,6 +77,12 @@ struct Resident {
     operator_store: std::sync::Mutex<Option<Result<Arc<OperatorStore>, String>>>,
     operator_notify: watch::Sender<u64>,
     operator_session_locks: std::sync::Mutex<std::collections::HashMap<uuid::Uuid, Arc<Mutex<()>>>>,
+    /// In-flight v2 submissions currently resolving targets/starting before SQLite commit (R4-01).
+    inflight_submissions:
+        std::sync::Mutex<std::collections::HashMap<uuid::Uuid, operator_v2::InFlightSubmissionEntry>>,
+    /// Fallback terminal settlement receipts kept in memory if SQLite settlement persistence fails (R4-02).
+    failed_settlements:
+        std::sync::Mutex<std::collections::HashMap<uuid::Uuid, operator_v2::FailedSettlementRecord>>,
     domain_arbiter: Arc<dyn cua_contract::DomainArbiter>,
     core_lease_domains: Arc<std::sync::Mutex<std::collections::HashMap<cua_contract::GrantId, jobs::DomainGrantGuard>>>,
     on_config_applied: std::sync::Mutex<Option<Arc<dyn Fn(&AppConfig) + Send + Sync>>>,
@@ -353,6 +359,8 @@ impl DaemonServer {
             operator_store: std::sync::Mutex::new(None),
             operator_notify: watch::channel(0u64).0,
             operator_session_locks: Default::default(),
+            inflight_submissions: Default::default(),
+            failed_settlements: Default::default(),
             domain_arbiter: Arc::new(cua_contract::UnifiedDomainArbiter::new()),
             core_lease_domains: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             on_config_applied: std::sync::Mutex::new(None),
@@ -630,9 +638,8 @@ impl DaemonServer {
             .unwrap_or_else(|e| e.into_inner()) = Some(hook);
     }
 
-    /// Register a callback invoked synchronously when the trusted host control
-    /// surface executes `Resume` (symmetrically clears host-session soft pause
-    /// and clears latched emergency stop via trusted host authority).
+    /// Resume local desktop ownership only. Global emergency-stop clear is an
+    /// explicit device request, never a side effect of host session recovery.
     pub fn set_on_host_resume(&self, hook: Arc<dyn Fn() + Send + Sync>) {
         *self
             .0
@@ -653,7 +660,14 @@ impl DaemonServer {
         }
     }
 
-    fn notify_host_resume(&self) {
+    async fn resume_local_control(&self) -> Result<(), ControlError> {
+        self.control().resume().await?;
+        if self.0.domain_arbiter.is_emergency_latched() {
+            // Keep global delivery suspended, but still release the local takeover below.
+            self.notify_host_session_state(SessionState::Ready);
+        } else if let Some(delivery) = &self.0.delivery {
+            delivery.resume_host_authority(self.control().browser_stop_hub().snapshot().epoch);
+        }
         let hook = self
             .0
             .on_host_resume
@@ -663,6 +677,7 @@ impl DaemonServer {
         if let Some(hook) = hook {
             hook();
         }
+        Ok(())
     }
 
     pub(crate) fn set_ipc_endpoint(&self, endpoint: PathBuf) {
@@ -1780,8 +1795,16 @@ impl DaemonServer {
                                     Some(server.cancel_local_with_reason(OperatorCancelReason::HumanTakeover).await)
                                 }
                                 SessionState::Terminated => {
-                                    // Emergency stop halts everything across all devices.
-                                    Some(server.cancel_all_with_reason(OperatorCancelReason::EmergencyStop).await)
+                                    // H5: Only genuine physical E-stop halts everything across all devices;
+                                    // normal session_stop / API stop only cancels Local tasks and never
+                                    // misclassifies as physical EmergencyStop or kills phone/PVE tasks.
+                                    if server.control().last_stop_was_physical_estop()
+                                        || server.0.domain_arbiter.is_emergency_latched()
+                                    {
+                                        Some(server.cancel_all_with_reason(OperatorCancelReason::EmergencyStop).await)
+                                    } else {
+                                        Some(server.cancel_local_with_reason(OperatorCancelReason::SessionStopped).await)
+                                    }
                                 }
                                 _ => None,
                             };
@@ -1806,9 +1829,17 @@ impl DaemonServer {
 
     async fn shutdown(&self) {
         // Revoke authority and release synthetic inputs before waiting for the encoder.
-        if let Err(e) = self.stop().await {
-            tracing::error!(?e, "Host shutdown failed");
+        self.revoke_active_delivery_sessions(false);
+        if let Err(e) = self.control().stop().await {
+            tracing::error!(?e, "Host shutdown control stop failed");
         }
+        if let Err(e) = self
+            .cancel_all_with_reason(OperatorCancelReason::SessionStopped)
+            .await
+        {
+            tracing::error!(?e, "Host shutdown task cancellation failed");
+        }
+        self.0.overlay.cancel_visual_replay();
         if let Some(recording) = &self.0.recording {
             recording.shutdown().await;
         }
@@ -1989,28 +2020,14 @@ impl DaemonServer {
         self.0.overlay.set_quick_panel(panel.clone());
     }
 
+    /// Normal local session stop (invoked by MCP `session_stop` / `IpcRequest::Stop`).
+    ///
+    /// H5: Stops only the local desktop session and local-writing tasks; NEVER latches
+    /// physical emergency stop or kills independent phone / PVE / remote tasks.
     async fn stop(&self) -> Result<(), Failure> {
-        // Synchronous 0 ms revocation + lock-free mute BEFORE E1 Stop (never await audio flush here).
-        self.revoke_active_delivery_sessions(true);
+        self.revoke_active_delivery_sessions(false);
         let stopped = self.control().stop().await;
-        // Avoid waiting on the business job mutex when neither uplink nor operator jobs exist.
-        let no_uplink = self
-            .0
-            .job
-            .try_lock()
-            .map(|g| g.is_none())
-            .unwrap_or(false);
-        let no_ops = self
-            .0
-            .operators
-            .try_lock()
-            .map(|g| g.active.is_empty())
-            .unwrap_or(false);
-        if no_uplink && no_ops {
-            self.0.overlay.cancel_visual_replay();
-            return stopped.map_err(Into::into);
-        }
-        self.cancel_all_with_reason(OperatorCancelReason::EmergencyStop)
+        self.cancel_local_with_reason(OperatorCancelReason::SessionStopped)
             .await?;
         self.0.overlay.cancel_visual_replay();
         stopped.map_err(Into::into)
@@ -2107,19 +2124,14 @@ impl DaemonServer {
                 match self.0.host.observe(capture, None).await {
                     Ok(obs) => {
                         let after = control.boundary_snapshot();
+                        // H6: Only reject on genuine session/generation reset; read-only
+                        // observations remain allowed across Paused / Terminated / Editing.
                         if after.session_id != before.session_id
                             || after.generation_id != before.generation_id
-                            || after.execution_epoch != before.execution_epoch
-                            || matches!(
-                                after.state,
-                                SessionState::Paused
-                                    | SessionState::Terminated
-                                    | SessionState::Editing
-                            )
                         {
                             CoreIpcResponse::Error {
                                 code: IpcErrorCode::Blocked,
-                                message: "Observation superseded by stop or session reset".into(),
+                                message: "Observation superseded by session reset".into(),
                             }
                         } else {
                             CoreIpcResponse::Observation {
@@ -2407,19 +2419,16 @@ impl DaemonServer {
                 Err(error) => form_b_control_error_to_core(error),
             },
             CoreIpcRequest::Stop => {
-                // Synchronous 0 ms authority revocation + lock-free mute so E1 key/mouse release
-                // is NEVER blocked by audio device teardown.
-                self.revoke_active_delivery_sessions(true);
+                // H5: Normal Core IPC Stop halts local desktop control & local tasks without
+                // latching physical emergency stop or cancelling independent phone/PVE tasks.
+                self.revoke_active_delivery_sessions(false);
                 let report = control.stop_with_report().await;
-                if let Ok(current) = self.0.job.try_lock()
-                    && current.is_some()
-                {
-                    drop(current);
-                    let server = self.clone();
-                    tokio::spawn(async move {
-                        let _ = server.cancel_active(None).await;
-                    });
-                }
+                let server = self.clone();
+                tokio::spawn(async move {
+                    let _ = server
+                        .cancel_local_with_reason(OperatorCancelReason::SessionStopped)
+                        .await;
+                });
                 self.0.overlay.cancel_visual_replay();
                 match report {
                     Ok(report) => CoreIpcResponse::Stopped(report),
@@ -2430,13 +2439,8 @@ impl DaemonServer {
                 Ok(_) => CoreIpcResponse::Accepted,
                 Err(error) => form_b_failure_to_core(error),
             },
-            CoreIpcRequest::Resume => match control.resume().await {
+            CoreIpcRequest::Resume => match self.resume_local_control().await {
                 Ok(()) => {
-                    if let Some(delivery) = &self.0.delivery {
-                        delivery
-                            .resume_host_authority(self.control().browser_stop_hub().snapshot().epoch);
-                    }
-                    self.notify_host_resume();
                     self.refresh_panel().await;
                     CoreIpcResponse::Accepted
                 }
@@ -2532,6 +2536,56 @@ impl DaemonServer {
                 update,
                 owner,
             } => {
+                // D1: Route ordinary `IpcRequest::Submit` (including MCP `desktop_act`) through
+                // the same shared `domain_arbiter` Local write-domain admission as `DesktopDirect`
+                // so Local `ManualLock` / human takeover / E-stop can NEVER be bypassed.
+                let _local_domain_guard = if !matches!(update, crate::control::Update::Cancelled(_))
+                {
+                    let holder = format!("ipc-submit:{:?}", owner.unwrap_or(GrantOwner::Cli));
+                    match self
+                        .try_acquire_domain_with_reclaim(
+                            &holder,
+                            &[cua_contract::DomainReservation::write(
+                                cua_contract::PhysicalDomainKey::Local,
+                            )],
+                        )
+                        .await
+                    {
+                        Ok(receipt) => Some(jobs::DomainGrantGuard::new(
+                            receipt.grant_id,
+                            holder,
+                            vec![cua_contract::PhysicalDomainKey::Local],
+                            Arc::clone(&self.0.domain_arbiter),
+                        )),
+                        Err(conflicts) => {
+                            if self.0.domain_arbiter.is_emergency_latched() {
+                                return Ok(IpcResponse::Submitted(
+                                    crate::host::SubmissionOutcome::Rejected(
+                                        crate::host::Rejection::Blocked(SessionState::Terminated),
+                                    ),
+                                ));
+                            }
+                            let is_human_blocked = conflicts.iter().any(|c| {
+                                let r = c.reason.to_ascii_lowercase();
+                                r.contains("human")
+                                    || r.contains("takeover")
+                                    || r.contains("manual")
+                                    || r.contains("lock")
+                                    || r.contains("paused")
+                            });
+                            if is_human_blocked {
+                                return Ok(IpcResponse::Submitted(
+                                    crate::host::SubmissionOutcome::Rejected(
+                                        crate::host::Rejection::Blocked(SessionState::Paused),
+                                    ),
+                                ));
+                            }
+                            return Err(Failure::Busy(GrantOwner::Cli));
+                        }
+                    }
+                } else {
+                    None
+                };
                 let outcome = self.0.host.submit(owner, envelope, update).await?;
                 return Ok(IpcResponse::Submitted(outcome));
             }
@@ -2546,14 +2600,7 @@ impl DaemonServer {
                 self.cancel_local_with_reason(OperatorCancelReason::HumanTakeover)
                     .await?;
             }
-            Resume => {
-                control.resume().await?;
-                if let Some(delivery) = &self.0.delivery {
-                    delivery
-                        .resume_host_authority(self.control().browser_stop_hub().snapshot().epoch);
-                }
-                self.notify_host_resume();
-            }
+            Resume => self.resume_local_control().await?,
             Stop => self.stop().await?,
             Shutdown => return Ok(IpcResponse::Accepted),
             ResetSession => {
@@ -2907,7 +2954,8 @@ impl DaemonServer {
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_millis() as u64)
                         .unwrap_or(0);
-                    delivery.duplex_gate().ptt_press(now_ms, 500);
+                    let hold_ms = delivery.duplex_gate().mic_priority_hold_ms();
+                    delivery.duplex_gate().ptt_press(now_ms, hold_ms);
                 } else {
                     delivery.duplex_gate().ptt_release();
                 }
@@ -3438,6 +3486,10 @@ impl DaemonServer {
         } else {
             std::time::Duration::ZERO
         };
+        let prev_ptt_norm = crate::control::normalize_hotkey_chord(&ptt(&before));
+        let next_ptt_norm = crate::control::normalize_hotkey_chord(&ptt_shortcut);
+        let ptt_binding_changed = prev_ptt_norm != next_ptt_norm;
+        let next_audio_eff = app.resolve_audio_input(None, None, false).ok().map(|r| r.effective);
         report.record(
             "ui.hotkeys",
             control
@@ -3452,9 +3504,15 @@ impl DaemonServer {
                 .map_err(control_reason),
         );
         if let Some(delivery) = &self.0.delivery {
-            // Release any held PTT latch when hotkeys are reloaded so a rebind
-            // mid-hold can never leave the gate permanently stuck open.
-            delivery.duplex_gate().ptt_release();
+            let gate = delivery.duplex_gate();
+            let lost_ptt_capability = next_audio_eff
+                .as_ref()
+                .is_some_and(|eff| eff.mic_mode != cua_contract::MicMode::Ptt);
+            // Release a held PTT latch ONLY when the PTT binding actually changed,
+            // mic mode left PTT, or microphone/session authorization was revoked.
+            if ptt_binding_changed || lost_ptt_capability || !gate.is_mic_authorized() {
+                gate.ptt_release();
+            }
         }
         let coexistence_applied = report.record(
             "control.coexistence",

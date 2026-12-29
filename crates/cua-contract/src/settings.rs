@@ -143,18 +143,8 @@ pub enum RefreshMode {
 
 impl RefreshMode {
     pub fn validate(self) -> Result<(), String> {
-        match self {
-            Self::Auto => Ok(()),
-            Self::Fixed { hz } => {
-                if hz == 0 || (MIN_FIXED_REFRESH_HZ..=MAX_FIXED_REFRESH_HZ).contains(&hz) {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "fixed refresh rate must be 0 (auto) or between {MIN_FIXED_REFRESH_HZ} and {MAX_FIXED_REFRESH_HZ} Hz"
-                    ))
-                }
-            }
-        }
+        // `Auto` and any `Fixed { hz }` (`0` = auto, positive = explicit cap) are physically valid.
+        Ok(())
     }
 }
 
@@ -421,22 +411,10 @@ impl MediaTransformConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.max_width.is_some_and(|w| w != 0 && !(1..=32768).contains(&w)) {
-            return Err("max_width must be 0 (unlimited) or between 1 and 32768".into());
-        }
-        if self.max_height.is_some_and(|h| h != 0 && !(1..=32768).contains(&h)) {
-            return Err("max_height must be 0 (unlimited) or between 1 and 32768".into());
-        }
-        if self.max_edge_px != 0 && !(1..=32768).contains(&self.max_edge_px) {
-            return Err("max_edge_px must be 0 (unlimited) or between 1 and 32768".into());
-        }
         if !(JPEG_QUALITY_MIN..=JPEG_QUALITY_MAX).contains(&self.jpeg_quality) {
             return Err(format!(
                 "jpeg_quality must be between {JPEG_QUALITY_MIN} and {JPEG_QUALITY_MAX}"
             ));
-        }
-        if self.target_fps.is_some_and(|fps| !(1..=360).contains(&fps)) {
-            return Err("target_fps must be between 1 and 360".into());
         }
         for (channel, patch) in &self.channel_overrides {
             if channel.trim().is_empty() {
@@ -1277,7 +1255,12 @@ mod tests {
         assert!(RefreshMode::Fixed { hz: 360 }.validate().is_ok());
         assert!(RefreshMode::Fixed { hz: 1000 }.validate().is_ok());
         assert!(RefreshMode::Fixed { hz: 0 }.validate().is_ok(), "0 aliases auto");
-        assert!(RefreshMode::Fixed { hz: 1001 }.validate().is_err());
+        assert!(RefreshMode::Fixed { hz: 1001 }.validate().is_ok());
+
+        let mut wide_media = MediaTransformConfig::default();
+        wide_media.max_width = Some(65536);
+        wide_media.target_fps = Some(1000);
+        assert!(wide_media.validate().is_ok());
     }
 
     #[test]

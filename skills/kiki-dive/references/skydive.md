@@ -26,3 +26,8 @@ Replace `<serial>` with the actual ADB serial. For the only online phone, `phone
 Use `display:primary` in surface lists, not the single-device ID `local:primary`. For a remote tile prefix its canonical target with `remote:`. Use `--surface-plan` with a JSON plan instead of `--surfaces` for custom layouts. Optional `--prompt` sets an initial instruction, `--model` overrides the configured model and `--timeout-secs` bounds session duration. For a machine-readable close summary add `--json` and inspect `session_id`, `frames_pushed`, `commands_failed`, `commands_skipped` and `close_reason`.
 
 Verify the changed field or receipt **in the intended tile**. Recheck tile identity and keyboard focus after rotation, reconnect or layout changes. A successful handshake and moving frames do not prove input took effect.
+
+## Visual history vs trace replay
+
+- `kikidive history` is read-only visual review.
+- `kikidive skydive replay <trace.jsonl>` defaults to **live re-execution** (`dry_run = false`) and sends real E1 desktop input for valid single-screen recordings (`--no-sleep` and `--headless` do **not** make it read-only). For safe read-only offline inspection, always pass `--dry-run --no-sleep`.

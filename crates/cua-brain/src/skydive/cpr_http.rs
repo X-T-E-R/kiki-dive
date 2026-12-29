@@ -17,7 +17,7 @@
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, TcpStream, ToSocketAddrs};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -1046,8 +1046,17 @@ struct DotCache {
     fetched_at: Option<Instant>,
 }
 
+/// P1 milestones, independent of WebRTC media and tool negotiation.
+pub enum SignalingEvent {
+    OfferDispatched,
+    SessionConfirmed(String),
+}
+
+pub type SignalingObserver = Arc<dyn Fn(SignalingEvent) + Send + Sync>;
+
 /// CPR Skydive control-plane HTTP client.
 pub struct CprHttpClient {
+    pub(super) signaling_observer: Option<SignalingObserver>,
     config: CprClientConfig,
     base_url: String,
     force_ipv4_direct: bool,
@@ -1074,6 +1083,7 @@ impl CprHttpClient {
             config,
             base_url,
             force_ipv4_direct: !loopback,
+            signaling_observer: None,
             p1_timeout: P1_TIMEOUT,
             dot_cache: Mutex::new(DotCache::default()),
         })
@@ -1237,7 +1247,17 @@ impl CprHttpClient {
                 } else {
                     req
                 };
-                req.body(body.clone())
+                let Some(observer) = self.signaling_observer.clone() else {
+                    return req.body(body.clone());
+                };
+                // Hyper pulls the offer from this stream on the connected request, not
+                // while resolving DNS, establishing TLS, or trying a failed proxy route.
+                let body = body.clone();
+                req.header(reqwest::header::CONTENT_LENGTH, body.len())
+                    .body(reqwest::Body::wrap_stream(futures::stream::once(async move {
+                        observer(SignalingEvent::OfferDispatched);
+                        Ok::<_, std::convert::Infallible>(body)
+                    })))
             })
             .await?
         };
@@ -1285,7 +1305,13 @@ impl CprHttpClient {
                     reason: format!("POST {request_url} expected HTTP 201 but received HTTP {status}"),
                 });
             }
-            return parse_signaling_answer(status, &body, echoed_media_mode, cache_expires_at);
+            return parse_signaling_answer(
+                status,
+                &body,
+                echoed_media_mode,
+                cache_expires_at,
+                self.signaling_observer.as_ref(),
+            );
         }
 
         let (code, message) = decode_error_body(read_error_body(response).await, secret);
@@ -1738,6 +1764,7 @@ fn parse_signaling_answer(
     body: &[u8],
     echoed_media_mode: Option<String>,
     cache_expires_at: Option<String>,
+    observer: Option<&SignalingObserver>,
 ) -> Result<SignalingAnswer, CprError> {
     let invalid = |reason: &str| CprError::InvalidResponse {
         endpoint: ENDPOINT_P1,
@@ -1747,6 +1774,16 @@ fn parse_signaling_answer(
     };
     let value: Value = serde_json::from_slice(body)
         .map_err(|_| invalid("response body is not valid JSON"))?;
+    let session_id = value
+        .get("session")
+        .and_then(|session| session.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| invalid("response is missing session.id"))?;
+    if let Some(observer) = observer {
+        observer(SignalingEvent::SessionConfirmed(session_id.to_owned()));
+    }
     let transport = value
         .get("transport")
         .filter(|v| v.is_object())
@@ -1765,13 +1802,6 @@ fn parse_signaling_answer(
         .and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| invalid("response is missing transport.sdp"))?;
-    let session_id = value
-        .get("session")
-        .and_then(|session| session.get("id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| invalid("response is missing session.id"))?;
     Ok(SignalingAnswer {
         http_status: status,
         session_id: session_id.to_owned(),
@@ -2064,6 +2094,36 @@ mod tests {
         );
         let serialized = serde_json::to_value(&parsed).expect("usage json");
         assert!(serialized.get("rate_limit_upsell").is_none());
+    }
+
+    #[tokio::test]
+    async fn micro_b_signaling_distinguishes_connect_failure_from_written_offer_without_response() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut client = CprHttpClient::new(
+            CprClientConfig::new("sk-test-only-loopback")
+                .with_proxy_override(Some("direct".into()))
+                .with_base_url(format!("http://{address}")),
+        ).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        client.signaling_observer = Some(Arc::new(move |event| tx.send(event).unwrap()));
+        let offer = br#"{"session":{"model":"test"}}"#;
+        let peer = async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(offer) {
+                assert!(socket.read_buf(&mut request).await.unwrap() > 0);
+            }
+            assert!(request.starts_with(b"POST /realtime/sd HTTP/1.1\r\n"));
+            assert!(matches!(rx.try_recv(), Ok(SignalingEvent::OfferDispatched)));
+            rx
+        };
+        let (result, mut rx) = tokio::join!(client.post_realtime_sd(offer), peer);
+        assert!(result.is_err());
+        assert!(rx.try_recv().is_err());
+        assert!(matches!(client.post_realtime_sd(offer).await, Err(CprError::Network { connect_failure: true, .. })));
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

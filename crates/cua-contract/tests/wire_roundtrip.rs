@@ -729,9 +729,13 @@ fn ipc_error_codes_roundtrip_json_and_msgpack() {
 }
 
 #[test]
-fn wire_envelope_rejects_unknown_json_fields() {
+fn wire_envelope_ignores_unknown_json_fields() {
     let top_level_extra = r#"{"protocol_version":2,"request":"status","extra":true}"#;
-    assert!(serde_json::from_str::<IpcWireEnvelope<CoreIpcRequest>>(top_level_extra).is_err());
+    assert_eq!(
+        serde_json::from_str::<IpcWireEnvelope<CoreIpcRequest>>(top_level_extra)
+            .expect("unknown top-level fields must be ignored for forward compatibility"),
+        IpcWireEnvelope::new(CoreIpcRequest::Status)
+    );
 
     let missing_field = r#"{"request":"status"}"#;
     assert!(serde_json::from_str::<IpcWireEnvelope<CoreIpcRequest>>(missing_field).is_err());
@@ -740,7 +744,10 @@ fn wire_envelope_rejects_unknown_json_fields() {
     assert!(serde_json::from_str::<IpcWireEnvelope<CoreIpcRequest>>(unknown_variant).is_err());
 
     let variant_extra = r#"{"protocol_version":2,"request":{"acquire_lease":{"holder":{"client_id":"cli-1","owner":"cli"},"domain":"local:desktop","extra":1}}}"#;
-    assert!(serde_json::from_str::<IpcWireEnvelope<CoreIpcRequest>>(variant_extra).is_err());
+    assert!(
+        serde_json::from_str::<IpcWireEnvelope<CoreIpcRequest>>(variant_extra).is_ok(),
+        "unknown fields inside request variants must be ignored for forward compatibility"
+    );
 
     let valid = r#"{"protocol_version":2,"request":"status"}"#;
     assert_eq!(
@@ -754,14 +761,16 @@ fn wire_envelope_rejects_unknown_json_fields() {
 }
 
 #[test]
-fn wire_envelope_rejects_unknown_msgpack_fields() {
+fn wire_envelope_ignores_unknown_msgpack_fields() {
     let extra_map = json!({
         "protocol_version": 2,
         "request": "status",
         "extra": true
     });
     let encoded = rmp_serde::to_vec(&extra_map).expect("encode map");
-    assert!(rmp_serde::from_slice::<IpcWireEnvelope<CoreIpcRequest>>(&encoded).is_err());
+    let decoded_extra: IpcWireEnvelope<CoreIpcRequest> =
+        rmp_serde::from_slice(&encoded).expect("unknown msgpack fields must be ignored");
+    assert_eq!(decoded_extra, IpcWireEnvelope::new(CoreIpcRequest::Status));
 
     let valid_map = json!({
         "protocol_version": 2,
@@ -788,12 +797,19 @@ fn session_reset_and_instance_metadata_enforce_clean_wire_shapes() {
     assert_roundtrip(&SessionResetReason::ProfileChanged);
 
     let unknown_reset = r#"{"reset":{"session_id":"sess-1","reason":"user_requested","extra":1}}"#;
-    assert!(serde_json::from_str::<SessionResetOutcome>(unknown_reset).is_err());
+    assert_eq!(
+        serde_json::from_str::<SessionResetOutcome>(unknown_reset)
+            .expect("unknown fields on SessionResetOutcome must be ignored"),
+        reset
+    );
 
     let instance = sample_instance();
     assert_roundtrip(&instance);
     let unknown_instance = r#"{"pid":1,"nonce":"00000000-0000-0000-0000-000000000000","protocol_version":2,"extra":1}"#;
-    assert!(serde_json::from_str::<InstanceMetadata>(unknown_instance).is_err());
+    assert!(
+        serde_json::from_str::<InstanceMetadata>(unknown_instance).is_ok(),
+        "unknown fields on InstanceMetadata must be ignored"
+    );
 }
 
 #[test]

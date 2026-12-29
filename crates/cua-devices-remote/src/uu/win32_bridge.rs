@@ -737,19 +737,11 @@ fn plan_input_events(
     Ok(planned)
 }
 
-/// Real batch execution entry for UU foreground input:
-/// 1. [`verify_write_preflight`] (`InputMode`, [`WindowInstanceId`], foreground,
-///    inner stage validity, UIPI).
-/// 2. Maps coordinate steps through [`StageCoordinateMapper`] (`frame_math` /
-///    captured frame geometry).
-/// 3. Before every delivered event runs [`verify_batch_step_focus`] (focus,
-///    instance, stage, UIPI, optional cancellation/revocation).
-/// 4. Delivers each event via [`UuWindowOps::send_input`], which records own
-///    held buttons/keys in the held-input tracker.
-/// 5. On focus loss, UIPI rejection, cancellation/revocation, delivery failure,
-///    or normal completion, releases ONLY inputs actually held by this driver
-///    in LIFO order.
-pub fn execute_input_batch(
+/// Real step-dispatch entry for UU foreground input that **preserves** currently held
+/// mouse buttons/keys across a normal step boundary so multi-step batches such as
+/// `[MouseDown, Wait, Move, MouseUp]` stay continuously held until an explicit `MouseUp`,
+/// `ReleaseAll`, cancellation, focus loss, instance mismatch, UIPI rejection, or error.
+pub fn execute_input_steps_preserving_held(
     ops: &dyn UuWindowOps,
     expected: &WindowInstanceId,
     expected_stage_hwnd: isize,
@@ -758,9 +750,22 @@ pub fn execute_input_batch(
     steps: &[UuInputStep],
     cancel: Option<&CancellationToken>,
 ) -> Result<Vec<UuInputEvent>, RemoteDriverError> {
-    verify_write_preflight(ops, expected, expected_stage_hwnd, mode)?;
+    if let Err(err) = verify_write_preflight(ops, expected, expected_stage_hwnd, mode) {
+        if !ops.held_inputs().is_empty() {
+            let _ = ops.release_held_inputs();
+        }
+        return Err(err);
+    }
 
-    let planned = plan_input_events(mapper, steps)?;
+    let planned = match plan_input_events(mapper, steps) {
+        Ok(planned) => planned,
+        Err(err) => {
+            if !ops.held_inputs().is_empty() {
+                let _ = ops.release_held_inputs();
+            }
+            return Err(err);
+        }
+    };
     let mut delivered = Vec::with_capacity(planned.len());
     let cancel_guard = BatchCancelGuard::enter(cancel);
     for event in planned {
@@ -784,7 +789,40 @@ pub fn execute_input_batch(
         delivered.push(event);
     }
     drop(cancel_guard);
-    // End of batch: release any still-held own inputs (e.g. unmatched down).
+    Ok(delivered)
+}
+
+/// Real batch execution entry for UU foreground input:
+/// 1. [`verify_write_preflight`] (`InputMode`, [`WindowInstanceId`], foreground,
+///    inner stage validity, UIPI).
+/// 2. Maps coordinate steps through [`StageCoordinateMapper`] (`frame_math` /
+///    captured frame geometry).
+/// 3. Before every delivered event runs [`verify_batch_step_focus`] (focus,
+///    instance, stage, UIPI, optional cancellation/revocation).
+/// 4. Delivers each event via [`UuWindowOps::send_input`], which records own
+///    held buttons/keys in the held-input tracker.
+/// 5. On focus loss, UIPI rejection, cancellation/revocation, delivery failure,
+///    or normal completion, releases ONLY inputs actually held by this driver
+///    in LIFO order.
+pub fn execute_input_batch(
+    ops: &dyn UuWindowOps,
+    expected: &WindowInstanceId,
+    expected_stage_hwnd: isize,
+    mode: InputMode,
+    mapper: Option<&StageCoordinateMapper>,
+    steps: &[UuInputStep],
+    cancel: Option<&CancellationToken>,
+) -> Result<Vec<UuInputEvent>, RemoteDriverError> {
+    let delivered = execute_input_steps_preserving_held(
+        ops,
+        expected,
+        expected_stage_hwnd,
+        mode,
+        mapper,
+        steps,
+        cancel,
+    )?;
+    // End of standalone batch: release any still-held own inputs (e.g. unmatched down).
     ops.release_held_inputs()?;
     Ok(delivered)
 }
@@ -1095,6 +1133,80 @@ pub trait UuWindowOps: Send + Sync {
     fn held_inputs(&self) -> Vec<HeldInput>;
     /// Releases ONLY inputs currently held by this driver in LIFO order.
     fn release_held_inputs(&self) -> Result<Vec<HeldInput>, RemoteDriverError>;
+}
+
+/// Ownership annotations for the window driver's physical held ledger. A single
+/// desktop can back several UU windows, each with multiple preview gestures.
+#[derive(Default)]
+pub struct UuInputOwners(Mutex<Vec<(HeldInput, String, String)>>);
+
+pub struct ScopedUuInputs<'a> {
+    pub ops: &'a dyn UuWindowOps,
+    pub owners: &'a UuInputOwners,
+    pub target: Option<&'a str>,
+    pub owner: Option<&'a str>,
+}
+
+impl ScopedUuInputs<'_> {
+    fn matches(&self, target: &str, owner: &str) -> bool {
+        self.target.is_none_or(|t| t == target) && self.owner.is_none_or(|o| o == owner)
+    }
+}
+
+impl UuWindowOps for ScopedUuInputs<'_> {
+    fn window_instance(&self, hwnd: isize) -> Option<WindowInstanceId> {
+        self.ops.window_instance(hwnd)
+    }
+    fn foreground_hwnd(&self) -> isize { self.ops.foreground_hwnd() }
+    fn is_window(&self, hwnd: isize) -> bool { self.ops.is_window(hwnd) }
+    fn check_uipi(&self, hwnd: isize) -> Result<(), RemoteDriverError> { self.ops.check_uipi(hwnd) }
+    fn apply_rescue_move(&self, spec: &RescueWindowSpec) -> Result<(), RemoteDriverError> {
+        self.ops.apply_rescue_move(spec)
+    }
+    fn window_bounds(&self, hwnd: isize) -> Result<Rect, RemoteDriverError> {
+        self.ops.window_bounds(hwnd)
+    }
+    fn send_input(&self, event: UuInputEvent) -> Result<(), RemoteDriverError> {
+        self.send_input_cancellable(event, None)
+    }
+    fn send_input_cancellable(&self, event: UuInputEvent, cancel: Option<&CancellationToken>) -> Result<(), RemoteDriverError> {
+        let input = match event {
+            UuInputEvent::MouseDown { button } | UuInputEvent::MouseUp { button } => HeldInput::MouseButton { button },
+            UuInputEvent::KeyDown { vk } | UuInputEvent::KeyUp { vk } => HeldInput::VirtualKey { vk },
+            UuInputEvent::MouseMove { .. } => return self.ops.send_input_cancellable(event, cancel),
+        };
+        let mut owners = self.owners.0.lock().unwrap_or_else(|e| e.into_inner());
+        let ours = |(i, t, o): &(HeldInput, String, String)| *i == input && self.matches(t, o);
+        if event == input.release_event() {
+            if !owners.iter().any(|entry| entry.0 == input && !ours(entry)) {
+                self.ops.send_input_cancellable(event, cancel)?;
+            }
+            owners.retain(|entry| !ours(entry));
+        } else {
+            self.ops.send_input_cancellable(event, cancel)?;
+            if !owners.iter().any(ours) {
+                owners.push((input, self.target.unwrap_or_default().to_owned(), self.owner.unwrap_or_default().to_owned()));
+            }
+        }
+        Ok(())
+    }
+    fn held_inputs(&self) -> Vec<HeldInput> {
+        let owners = self.owners.0.lock().unwrap_or_else(|e| e.into_inner());
+        self.ops.held_inputs().into_iter().filter(|input| {
+            owners.iter().any(|(i, target, owner)| i == input && self.matches(target, owner))
+        }).collect()
+    }
+    fn release_held_inputs(&self) -> Result<Vec<HeldInput>, RemoteDriverError> {
+        if self.target.is_none() && self.owner.is_none() {
+            let mut owners = self.owners.0.lock().unwrap_or_else(|e| e.into_inner());
+            let result = self.ops.release_held_inputs();
+            let remaining = self.ops.held_inputs();
+            owners.retain(|(input, _, _)| remaining.contains(input));
+            result
+        } else {
+            release_held_inputs_via_ops(self)
+        }
+    }
 }
 
 /// Rescues an offscreen/minimized window via [`UuWindowOps`]:
@@ -2029,5 +2141,196 @@ mod wgc_capture_tests {
             .expect("window source must succeed");
         assert_eq!(win_frame.source, CaptureSource::Window);
         assert_eq!((win_frame.width, win_frame.height), (16, 16));
+    }
+}
+
+#[cfg(test)]
+mod r3_05_preserving_held_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
+
+    struct HoldTrackingOps {
+        instance: WindowInstanceId,
+        foreground: AtomicIsize,
+        events: std::sync::Mutex<Vec<(UuInputEvent, Vec<HeldInput>)>>,
+        held: std::sync::Mutex<HeldInputTracker>,
+        release_calls: AtomicUsize,
+    }
+
+    impl UuWindowOps for HoldTrackingOps {
+        fn window_instance(&self, hwnd: isize) -> Option<WindowInstanceId> {
+            (hwnd == self.instance.hwnd).then_some(self.instance)
+        }
+        fn foreground_hwnd(&self) -> isize {
+            self.foreground.load(Ordering::SeqCst)
+        }
+        fn is_window(&self, hwnd: isize) -> bool {
+            hwnd == self.instance.hwnd
+        }
+        fn check_uipi(&self, _hwnd: isize) -> Result<(), RemoteDriverError> {
+            Ok(())
+        }
+        fn apply_rescue_move(&self, _spec: &RescueWindowSpec) -> Result<(), RemoteDriverError> {
+            Ok(())
+        }
+        fn window_bounds(&self, _hwnd: isize) -> Result<Rect, RemoteDriverError> {
+            Ok(Rect {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            })
+        }
+        fn send_input(&self, event: UuInputEvent) -> Result<(), RemoteDriverError> {
+            let snapshot = {
+                let mut tracker = self.held.lock().unwrap();
+                tracker.apply_event(&event);
+                tracker.held().to_vec()
+            };
+            self.events.lock().unwrap().push((event, snapshot));
+            Ok(())
+        }
+        fn held_inputs(&self) -> Vec<HeldInput> {
+            self.held.lock().unwrap().held().to_vec()
+        }
+        fn release_held_inputs(&self) -> Result<Vec<HeldInput>, RemoteDriverError> {
+            self.release_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.held.lock().unwrap().drain_release_order())
+        }
+    }
+
+    #[test]
+    fn r3_05_preserving_held_keeps_mouse_down_across_steps_and_releases_on_focus_loss() {
+        let inst = WindowInstanceId {
+            hwnd: 5001,
+            pid: 77,
+            process_start_time_100ns: 12345,
+            instance_generation: 1,
+        };
+        let ops = HoldTrackingOps {
+            instance: inst,
+            foreground: AtomicIsize::new(5001),
+            events: std::sync::Mutex::new(Vec::new()),
+            held: std::sync::Mutex::new(HeldInputTracker::new()),
+            release_calls: AtomicUsize::new(0),
+        };
+        let mapper = StageCoordinateMapper::new(
+            FrameGeometry {
+                left: 0,
+                top: 0,
+                width: 800,
+                height: 600,
+            },
+            Rect {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            },
+            CoordinateMode::TargetPixels,
+        );
+
+        // Step 1: MouseDown -> button stays held, release_held_inputs NOT called.
+        execute_input_steps_preserving_held(
+            &ops,
+            &inst,
+            5001,
+            InputMode::Foreground,
+            Some(&mapper),
+            &[
+                UuInputStep::Move { x: 100, y: 100 },
+                UuInputStep::MouseDown {
+                    button: MouseButton::Left,
+                },
+            ],
+            None,
+        )
+        .expect("mouse down");
+        assert_eq!(
+            ops.held_inputs(),
+            vec![HeldInput::MouseButton {
+                button: MouseButton::Left
+            }]
+        );
+        assert_eq!(ops.release_calls.load(Ordering::SeqCst), 0);
+
+        // Step 2: Move -> button is STILL held during MouseMove!
+        execute_input_steps_preserving_held(
+            &ops,
+            &inst,
+            5001,
+            InputMode::Foreground,
+            Some(&mapper),
+            &[UuInputStep::Move { x: 250, y: 260 }],
+            None,
+        )
+        .expect("move while held");
+        assert_eq!(
+            ops.held_inputs(),
+            vec![HeldInput::MouseButton {
+                button: MouseButton::Left
+            }]
+        );
+        assert_eq!(ops.release_calls.load(Ordering::SeqCst), 0);
+
+        // Step 3: MouseUp -> releases button cleanly (single UP event).
+        execute_input_steps_preserving_held(
+            &ops,
+            &inst,
+            5001,
+            InputMode::Foreground,
+            Some(&mapper),
+            &[UuInputStep::MouseUp {
+                button: MouseButton::Left,
+            }],
+            None,
+        )
+        .expect("mouse up");
+        assert!(ops.held_inputs().is_empty());
+
+        let events = ops.events.lock().unwrap().clone();
+        let move_while_held = events.iter().any(|(ev, held)| {
+            matches!(ev, UuInputEvent::MouseMove { x: 250, y: 260 })
+                && held.contains(&HeldInput::MouseButton {
+                    button: MouseButton::Left,
+                })
+        });
+        assert!(move_while_held, "MouseMove must observe Left held: {events:?}");
+        let up_count = events
+            .iter()
+            .filter(|(ev, _)| matches!(ev, UuInputEvent::MouseUp { button: MouseButton::Left }))
+            .count();
+        assert_eq!(up_count, 1, "exactly one MouseUp must be emitted");
+
+        // Negative control: focus loss mid-gesture releases own held input immediately.
+        execute_input_steps_preserving_held(
+            &ops,
+            &inst,
+            5001,
+            InputMode::Foreground,
+            Some(&mapper),
+            &[UuInputStep::MouseDown {
+                button: MouseButton::Left,
+            }],
+            None,
+        )
+        .expect("second down");
+        ops.foreground.store(9999, Ordering::SeqCst);
+        let err = execute_input_steps_preserving_held(
+            &ops,
+            &inst,
+            5001,
+            InputMode::Foreground,
+            Some(&mapper),
+            &[UuInputStep::Move { x: 300, y: 300 }],
+            None,
+        )
+        .expect_err("focus loss must fail");
+        assert!(matches!(err, RemoteDriverError::FocusFailed { .. }));
+        assert!(
+            ops.held_inputs().is_empty(),
+            "focus loss must release own held input immediately"
+        );
+        assert_eq!(ops.release_calls.load(Ordering::SeqCst), 1);
     }
 }

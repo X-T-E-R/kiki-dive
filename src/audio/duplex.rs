@@ -121,10 +121,18 @@ pub struct SpeechGateLease {
     pub acquired_at_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClosedIntervalKind {
+    HalfDuplexSpeech,
+    GlobalMute,
+    EmergencyStop,
+}
+
 struct ClosedInterval {
     start_ms: u64,
     /// `None` while still closed; `Some(reopen_ms)` once drain + echo_tail is known.
     end_ms: Option<u64>,
+    kind: ClosedIntervalKind,
 }
 
 struct DuplexState {
@@ -150,6 +158,7 @@ struct DuplexState {
     /// as an already-confirmed seal by subsequent utterances.
     pending_ack_leases: usize,
     echo_tail_ms: u64,
+    mic_priority_hold_ms: u64,
     earliest_reopen_ms: u64,
     near_end_voice_until_ms: Option<u64>,
     mic_priority_until_ms: Option<u64>,
@@ -190,6 +199,7 @@ impl Default for DuplexState {
             confirmed_speech_leases: 0,
             pending_ack_leases: 0,
             echo_tail_ms: 0,
+            mic_priority_hold_ms: cua_contract::EffectiveDuplex::default().mic_priority_hold_ms,
             earliest_reopen_ms: 0,
             near_end_voice_until_ms: None,
             mic_priority_until_ms: None,
@@ -331,23 +341,68 @@ impl AudioDuplexGate {
             .tx_generation
     }
 
+    pub fn mic_priority_hold_ms(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mic_priority_hold_ms
+    }
+
     pub fn apply_config(&self, cfg: &EffectiveAudioInput, aec_hardware_verified: bool) {
-        {
+        self.apply_config_inner(cfg, aec_hardware_verified, None);
+    }
+
+    /// Variant of [`Self::apply_config`] accepting the caller's monotonic/logical
+    /// millisecond clock so half-duplex -> full-duplex transitions close any
+    /// active half-duplex interval exactly at `now_ms`.
+    pub fn apply_config_at(
+        &self,
+        cfg: &EffectiveAudioInput,
+        aec_hardware_verified: bool,
+        now_ms: u64,
+    ) {
+        self.apply_config_inner(cfg, aec_hardware_verified, Some(now_ms));
+    }
+
+    fn apply_config_inner(
+        &self,
+        cfg: &EffectiveAudioInput,
+        aec_hardware_verified: bool,
+        now_ms: Option<u64>,
+    ) {
+        let commands = {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cmds = Vec::new();
             s.mic_mode = cfg.mic_mode;
-            if cfg.mic_mode != MicMode::Ptt {
+            if cfg.mic_mode != MicMode::Ptt && s.ptt_held {
+                s.ptt_held = false;
+                s.mic_priority_until_ms = None;
+                s.unclean_preroll_frames = 0;
+                s.capture_level = 0.0;
+                s.tx_generation += 1;
+                self.publish_telemetry_locked(&s);
+                cmds = Self::collect_uplink_commands(&s, GateCloseReason::PttReleased);
+            } else if cfg.mic_mode != MicMode::Ptt {
                 s.ptt_held = false;
                 s.mic_priority_until_ms = None;
             }
             s.echo_tail_ms = cfg.duplex.echo_tail_ms;
+            s.mic_priority_hold_ms = cfg.duplex.mic_priority_hold_ms;
+            if s.mic_priority_hold_ms == 0 {
+                s.mic_priority_until_ms = None;
+            }
             s.aec_hardware_verified = aec_hardware_verified;
             // Default (`DuplexMode::AecDuplex`) is full-duplex passthrough without requiring
             // hardware AEC verification; explicit `DuplexMode::Gate` enables opt-in half-duplex.
             s.duplex_mode = cfg.duplex.mode;
             s.speaker_half_duplex_gate = cfg.duplex.mode == DuplexMode::Gate;
-            if !s.speaker_half_duplex_gate {
-                s.earliest_reopen_ms = 0;
+            if !s.half_duplex_enforced() {
+                Self::release_half_duplex_seals_locked(&mut s, now_ms);
             }
+            cmds
+        };
+        for (tx, cmd) in commands {
+            let _ = tx.send(cmd);
         }
         self.auth_notify.notify_waiters();
     }
@@ -355,13 +410,43 @@ impl AudioDuplexGate {
     /// Explicitly enable or disable opt-in speaker half-duplex mic sealing.
     /// Defaults to `false` (full-duplex passthrough).
     pub fn set_speaker_half_duplex_gate(&self, enabled: bool) {
+        self.set_speaker_half_duplex_gate_inner(enabled, None);
+    }
+
+    pub fn set_speaker_half_duplex_gate_at(&self, enabled: bool, now_ms: u64) {
+        self.set_speaker_half_duplex_gate_inner(enabled, Some(now_ms));
+    }
+
+    fn set_speaker_half_duplex_gate_inner(&self, enabled: bool, now_ms: Option<u64>) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.speaker_half_duplex_gate = enabled;
         if enabled && s.duplex_mode == DuplexMode::AecDuplex {
             s.duplex_mode = DuplexMode::Gate;
         }
         if !enabled {
-            s.earliest_reopen_ms = 0;
+            s.duplex_mode = DuplexMode::AecDuplex;
+            Self::release_half_duplex_seals_locked(&mut s, now_ms);
+        }
+    }
+
+    fn release_half_duplex_seals_locked(s: &mut DuplexState, now_ms: Option<u64>) {
+        s.earliest_reopen_ms = 0;
+        match now_ms {
+            Some(at_ms) => {
+                for interval in &mut s.closed_intervals {
+                    if interval.kind == ClosedIntervalKind::HalfDuplexSpeech
+                        && interval.end_ms.is_none_or(|end| end > at_ms)
+                    {
+                        interval.end_ms = Some(at_ms.max(interval.start_ms));
+                    }
+                }
+            }
+            None => {
+                // Close/clear any open or echo-tail half-duplex intervals while keeping
+                // GlobalMute and EmergencyStop closed intervals intact.
+                s.closed_intervals
+                    .retain(|interval| interval.kind != ClosedIntervalKind::HalfDuplexSpeech);
+            }
         }
     }
 
@@ -524,10 +609,13 @@ impl AudioDuplexGate {
                 };
                 let reopen_ms = now_ms.saturating_add(tail_ms);
                 s.earliest_reopen_ms = s.earliest_reopen_ms.max(reopen_ms);
-                if let Some(last) = s.closed_intervals.back_mut() {
-                    if last.end_ms.is_none() {
-                        last.end_ms = Some(reopen_ms);
-                    }
+                if let Some(last) = s
+                    .closed_intervals
+                    .iter_mut()
+                    .rev()
+                    .find(|i| i.kind == ClosedIntervalKind::GlobalMute && i.end_ms.is_none())
+                {
+                    last.end_ms = Some(reopen_ms);
                 }
                 s.tx_generation += 1;
                 s.unclean_preroll_frames = 0;
@@ -539,7 +627,7 @@ impl AudioDuplexGate {
             s.mic_priority_until_ms = None;
             s.capture_level = 0.0;
             self.publish_telemetry_locked(&s);
-            Self::push_closed_interval(&mut s, now_ms);
+            Self::push_closed_interval(&mut s, now_ms, ClosedIntervalKind::GlobalMute);
             new_pb_gen = self.playback_generation.fetch_add(1, Ordering::AcqRel) + 1;
             listeners = s.stop_listeners.clone();
             commands = Self::collect_uplink_commands(&s, GateCloseReason::GlobalMute);
@@ -616,7 +704,13 @@ impl AudioDuplexGate {
                 return false;
             }
             s.ptt_held = true;
-            s.mic_priority_until_ms = Some(now_ms.saturating_add(mic_priority_hold_ms));
+            let effective_hold_ms = if s.mic_priority_hold_ms == 0 {
+                0
+            } else {
+                mic_priority_hold_ms
+            };
+            s.mic_priority_until_ms =
+                (effective_hold_ms > 0).then(|| now_ms.saturating_add(effective_hold_ms));
             self.publish_telemetry_locked(&s);
             let next_gen = self.playback_generation.fetch_add(1, Ordering::AcqRel) + 1;
             (true, next_gen, s.stop_listeners.clone())
@@ -637,6 +731,9 @@ impl AudioDuplexGate {
                 return;
             }
             s.ptt_held = false;
+            if s.mic_priority_hold_ms == 0 {
+                s.mic_priority_until_ms = None;
+            }
             s.unclean_preroll_frames = 0;
             s.capture_level = 0.0;
             self.publish_telemetry_locked(&s);
@@ -674,7 +771,7 @@ impl AudioDuplexGate {
             s.ptt_held = false;
             s.unclean_preroll_frames = 0;
             s.tx_generation += 1;
-            Self::push_closed_interval(&mut s, now_ms);
+            Self::push_closed_interval(&mut s, now_ms, ClosedIntervalKind::EmergencyStop);
             let next_gen = self.playback_generation.fetch_add(1, Ordering::AcqRel) + 1;
             let listeners = s.stop_listeners.clone();
             let cmds = Self::collect_uplink_commands(&s, GateCloseReason::EmergencyStop);
@@ -711,12 +808,13 @@ impl AudioDuplexGate {
     pub fn clear_emergency_stop_at(&self, now_ms: u64) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.estop_latched = false;
-        if s.total_speech_leases() == 0 && !s.global_muted {
-            if let Some(last) = s.closed_intervals.back_mut() {
-                if last.end_ms.is_none() {
-                    last.end_ms = Some(now_ms);
-                }
-            }
+        if let Some(last) = s
+            .closed_intervals
+            .iter_mut()
+            .rev()
+            .find(|i| i.kind == ClosedIntervalKind::EmergencyStop && i.end_ms.is_none())
+        {
+            last.end_ms = Some(now_ms);
         }
     }
 
@@ -768,8 +866,16 @@ impl AudioDuplexGate {
                 s.tx_generation += 1;
                 s.unclean_preroll_frames = 0;
                 s.mic_priority_until_ms = None;
-                if !s.closed_intervals.back().is_some_and(|i| i.end_ms.is_none()) {
-                    Self::push_closed_interval(&mut s, now_ms);
+                if !s
+                    .closed_intervals
+                    .iter()
+                    .any(|i| i.kind == ClosedIntervalKind::HalfDuplexSpeech && i.end_ms.is_none())
+                {
+                    Self::push_closed_interval(
+                        &mut s,
+                        now_ms,
+                        ClosedIntervalKind::HalfDuplexSpeech,
+                    );
                 }
                 let tx_gen = s.tx_generation;
                 let mut rxs = Vec::with_capacity(s.uplinks.len());
@@ -863,12 +969,8 @@ impl AudioDuplexGate {
                 pending_guard.active = false;
                 s.pending_ack_leases = s.pending_ack_leases.saturating_sub(1);
                 self.publish_telemetry_locked(&s);
-                if s.total_speech_leases() == 0 && !s.estop_latched && !s.global_muted {
-                    if let Some(last) = s.closed_intervals.back_mut() {
-                        if last.end_ms.is_none() {
-                            last.end_ms = Some(now_ms);
-                        }
-                    }
+                if s.total_speech_leases() == 0 {
+                    Self::close_open_half_duplex_intervals(&mut s, now_ms);
                 }
                 return Err(reason);
             }
@@ -892,12 +994,8 @@ impl AudioDuplexGate {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.pending_ack_leases = s.pending_ack_leases.saturating_sub(1);
         self.publish_telemetry_locked(&s);
-        if s.total_speech_leases() == 0 && !s.estop_latched && !s.global_muted {
-            if let Some(last) = s.closed_intervals.back_mut() {
-                if last.end_ms.is_none() {
-                    last.end_ms = Some(now_ms);
-                }
-            }
+        if s.total_speech_leases() == 0 {
+            Self::close_open_half_duplex_intervals(&mut s, now_ms);
         }
     }
 
@@ -905,12 +1003,8 @@ impl AudioDuplexGate {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.confirmed_speech_leases = s.confirmed_speech_leases.saturating_sub(1);
         self.publish_telemetry_locked(&s);
-        if s.total_speech_leases() == 0 && !s.estop_latched && !s.global_muted {
-            if let Some(last) = s.closed_intervals.back_mut() {
-                if last.end_ms.is_none() {
-                    last.end_ms = Some(now_ms);
-                }
-            }
+        if s.total_speech_leases() == 0 {
+            Self::close_open_half_duplex_intervals(&mut s, now_ms);
         }
     }
 
@@ -926,17 +1020,16 @@ impl AudioDuplexGate {
         s.confirmed_speech_leases = s.confirmed_speech_leases.saturating_sub(1);
         self.publish_telemetry_locked(&s);
         if !s.half_duplex_enforced() {
+            if s.total_speech_leases() == 0 {
+                Self::close_open_half_duplex_intervals(&mut s, drain_ms);
+            }
             return;
         }
         let reopen_at = drain_ms.saturating_add(echo_tail_ms);
         s.earliest_reopen_ms = s.earliest_reopen_ms.max(reopen_at);
         let earliest = s.earliest_reopen_ms;
         if s.total_speech_leases() == 0 {
-            if let Some(last) = s.closed_intervals.back_mut() {
-                if last.end_ms.is_none() {
-                    last.end_ms = Some(earliest);
-                }
-            }
+            Self::close_open_half_duplex_intervals(&mut s, earliest);
         }
     }
 
@@ -1032,13 +1125,22 @@ impl AudioDuplexGate {
         UplinkFrameDecision::Allow
     }
 
-    fn push_closed_interval(s: &mut DuplexState, start_ms: u64) {
+    fn close_open_half_duplex_intervals(s: &mut DuplexState, end_ms: u64) {
+        for interval in &mut s.closed_intervals {
+            if interval.kind == ClosedIntervalKind::HalfDuplexSpeech && interval.end_ms.is_none() {
+                interval.end_ms = Some(end_ms.max(interval.start_ms));
+            }
+        }
+    }
+
+    fn push_closed_interval(s: &mut DuplexState, start_ms: u64, kind: ClosedIntervalKind) {
         if s.closed_intervals.len() >= MAX_CLOSED_INTERVALS {
             s.closed_intervals.pop_front();
         }
         s.closed_intervals.push_back(ClosedInterval {
             start_ms,
             end_ms: None,
+            kind,
         });
     }
 
@@ -1361,6 +1463,146 @@ mod tests {
         // With echo_tail_ms == 0, post-release frames at t >= 250 are admitted immediately.
         assert_eq!(
             gate.admit_uplink_frame(UplinkAudioSource::Microphone, gate.tx_generation(), 260, 280, 280),
+            UplinkFrameDecision::Allow
+        );
+    }
+
+    #[tokio::test]
+    async fn r5_01_hot_switch_half_to_full_duplex_mid_playback_and_tail_reopens_mic_immediately() {
+        let gate = AudioDuplexGate::new();
+        let mut half_cfg = EffectiveAudioInput::default();
+        half_cfg.mic_mode = MicMode::Continuous;
+        half_cfg.duplex.mode = DuplexMode::Gate;
+        half_cfg.duplex.echo_tail_ms = 500;
+        gate.apply_config(&half_cfg, false);
+        gate.set_authorizations(true, true, false);
+
+        // 1. Pre-playback frame passes.
+        let gen_before = gate.tx_generation();
+        assert_eq!(
+            gate.admit_uplink_frame(UplinkAudioSource::Microphone, gen_before, 900, 920, 920),
+            UplinkFrameDecision::Allow
+        );
+
+        // 2. Start half-duplex TTS playback: pushes open HalfDuplexSpeech closed interval.
+        let lease = gate.acquire_speech_gate(1_000, 250).await.expect("half-duplex lease");
+        let gen_during = gate.tx_generation();
+        assert_ne!(gen_during, gen_before);
+        assert_eq!(
+            gate.admit_uplink_frame(UplinkAudioSource::Microphone, gen_during, 1_010, 1_030, 1_030),
+            UplinkFrameDecision::Drop(FrameDropReason::GateClosed)
+        );
+
+        // 3. Hot-switch to full-duplex mid-playback via apply_config(&full_cfg, true).
+        let mut full_cfg = half_cfg.clone();
+        full_cfg.duplex.mode = DuplexMode::AecDuplex;
+        full_cfg.duplex.echo_tail_ms = 0;
+        gate.apply_config(&full_cfg, true);
+
+        // Fresh, same-generation, authorized mic frames MUST pass immediately during playback.
+        assert_eq!(
+            gate.admit_uplink_frame(UplinkAudioSource::Microphone, gen_during, 1_040, 1_060, 1_060),
+            UplinkFrameDecision::Allow
+        );
+        // Stale pre-switch generation frames are STILL rejected.
+        assert_eq!(
+            gate.admit_uplink_frame(UplinkAudioSource::Microphone, gen_before, 1_040, 1_060, 1_060),
+            UplinkFrameDecision::Drop(FrameDropReason::StaleTxGeneration)
+        );
+
+        // 4. After release_speech_gate, fresh frames continue passing (no stale end_ms=None lock).
+        gate.release_speech_gate(lease, 1_200, 500);
+        assert_eq!(
+            gate.admit_uplink_frame(UplinkAudioSource::Microphone, gen_during, 1_250, 1_270, 1_270),
+            UplinkFrameDecision::Allow
+        );
+
+        // 5. Hot-switch during half-duplex echo tail also clears tail suppression immediately.
+        gate.apply_config(&half_cfg, false);
+        let tail_lease = gate.acquire_speech_gate(2_000, 250).await.expect("tail lease");
+        let tail_gen = gate.tx_generation();
+        gate.release_speech_gate(tail_lease, 2_100, 500);
+        assert_eq!(
+            gate.admit_uplink_frame(UplinkAudioSource::Microphone, tail_gen, 2_200, 2_220, 2_220),
+            UplinkFrameDecision::Drop(FrameDropReason::EchoTailActive)
+        );
+        gate.apply_config_at(&full_cfg, true, 2_250);
+        // Pre-switch tail frame [2200, 2220] remains filtered; post-switch [2260, 2280] passes immediately.
+        assert_eq!(
+            gate.admit_uplink_frame(UplinkAudioSource::Microphone, tail_gen, 2_200, 2_220, 2_260),
+            UplinkFrameDecision::Drop(FrameDropReason::CapturedDuringClosedInterval)
+        );
+        assert_eq!(
+            gate.admit_uplink_frame(UplinkAudioSource::Microphone, tail_gen, 2_260, 2_280, 2_280),
+            UplinkFrameDecision::Allow
+        );
+
+        // 6. Active global mute and emergency stop intervals remain enforced after switching to full-duplex.
+        gate.set_global_muted(true, 3_000);
+        gate.apply_config(&full_cfg, true);
+        assert_eq!(
+            gate.admit_uplink_frame(UplinkAudioSource::Microphone, gate.tx_generation(), 3_010, 3_030, 3_030),
+            UplinkFrameDecision::Drop(FrameDropReason::GlobalMuted)
+        );
+        gate.set_global_muted(false, 3_100);
+        assert_eq!(
+            gate.admit_uplink_frame(UplinkAudioSource::Microphone, gate.tx_generation(), 3_020, 3_040, 3_150),
+            UplinkFrameDecision::Drop(FrameDropReason::CapturedDuringClosedInterval)
+        );
+
+        gate.trigger_emergency_stop(4_000);
+        gate.apply_config(&full_cfg, true);
+        assert_eq!(
+            gate.admit_uplink_frame(UplinkAudioSource::Microphone, gate.tx_generation(), 4_010, 4_030, 4_030),
+            UplinkFrameDecision::Drop(FrameDropReason::EmergencyStopped)
+        );
+        gate.clear_emergency_stop_at(4_100);
+        assert_eq!(
+            gate.admit_uplink_frame(UplinkAudioSource::Microphone, gate.tx_generation(), 4_020, 4_040, 4_150),
+            UplinkFrameDecision::Drop(FrameDropReason::CapturedDuringClosedInterval)
+        );
+        assert_eq!(
+            gate.admit_uplink_frame(UplinkAudioSource::Microphone, gate.tx_generation(), 4_120, 4_140, 4_150),
+            UplinkFrameDecision::Allow
+        );
+    }
+
+    #[test]
+    fn r5_02_mic_priority_hold_ms_tracks_config_and_allows_zero() {
+        let gate = AudioDuplexGate::new();
+        assert_eq!(
+            gate.mic_priority_hold_ms(),
+            cua_contract::EffectiveDuplex::default().mic_priority_hold_ms
+        );
+        let mut cfg = EffectiveAudioInput::default();
+        cfg.mic_mode = MicMode::Ptt;
+        cfg.duplex.mic_priority_hold_ms = 0;
+        gate.apply_config(&cfg, false);
+        assert_eq!(gate.mic_priority_hold_ms(), 0);
+        gate.set_authorizations(true, true, true);
+        assert!(gate.ptt_press(100, gate.mic_priority_hold_ms()));
+        // While PTT is held, system audio is suppressed; immediately upon release with hold_ms=0, system audio passes.
+        assert_eq!(
+            gate.admit_uplink_frame(UplinkAudioSource::SystemLoopback, gate.tx_generation(), 100, 120, 120),
+            UplinkFrameDecision::Drop(FrameDropReason::MicPrioritySuppressesSystem)
+        );
+        gate.ptt_release();
+        assert_eq!(
+            gate.admit_uplink_frame(UplinkAudioSource::SystemLoopback, gate.tx_generation(), 100, 120, 100),
+            UplinkFrameDecision::Allow
+        );
+        // Even if an external caller passes a stale 500ms hold argument or an earlier barge-in set a hold
+        // deadline while configured `mic_priority_hold_ms == 0`, releasing PTT immediately clears the deadline
+        // so system audio passes right away (even at the exact press timestamp).
+        gate.trigger_local_barge_in(100, 500);
+        assert!(gate.ptt_press(100, 500));
+        assert_eq!(
+            gate.admit_uplink_frame(UplinkAudioSource::SystemLoopback, gate.tx_generation(), 100, 120, 110),
+            UplinkFrameDecision::Drop(FrameDropReason::MicPrioritySuppressesSystem)
+        );
+        gate.ptt_release();
+        assert_eq!(
+            gate.admit_uplink_frame(UplinkAudioSource::SystemLoopback, gate.tx_generation(), 110, 130, 110),
             UplinkFrameDecision::Allow
         );
     }

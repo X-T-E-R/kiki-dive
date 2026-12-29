@@ -14,16 +14,16 @@ use cua_brain::skydive::{
     OperatorSessionGuard, SkydiveRtcTransport, SurfaceLayoutKind, UserTextFollowUp,
 };
 use cua_brain::tool_catalog::DeliveryPort;
-use cua_contract::{ImageFormat, MonitorInfo, ObservationMeta};
+use cua_contract::{ImageFormat, MonitorInfo, ObservationMeta, strip_prefix_ascii_ci};
 use deskdive::config::{AppConfig, SkydiveAccessMethod};
 use deskdive::daemon::{
     ArtifactKind, BindingReport, ConfirmedBinding, ContextFidelity, DiscoverRequest,
-    DiscoverResponse, EvidenceMode, OperatorArtifact, OperatorBlocker, OperatorEngine,
-    OperatorMode, OperatorPreparedRun, OperatorReceipt, OperatorResourceKey, OperatorRunContext,
-    OperatorRunner, OperatorStartError, OperatorStatus, OperatorSteerCommand, OperatorSteerError,
-    OperatorSteerSink, OperatorSurfaces, OperatorTaskContract, OperatorTraceEventInput,
-    ResourceReservation, SteerDelivery, SurfaceLayoutPreference, TargetBinding,
-    normalize_resource_reservations,
+    DiscoverResponse, EvidenceMode, OperatorArtifact, OperatorBlocker, OperatorContextMode,
+    OperatorEngine, OperatorMode, OperatorPreparedRun, OperatorReceipt, OperatorResourceKey,
+    OperatorRunContext, OperatorRunner, OperatorStartError, OperatorStatus, OperatorSteerCommand,
+    OperatorSteerError, OperatorSteerSink, OperatorSurfaces, OperatorTaskContract,
+    OperatorTraceEventInput, ResourceReservation, SteerDelivery, SurfaceLayoutPreference,
+    TargetBinding, normalize_resource_reservations,
 };
 use uuid::Uuid;
 use deskdive::telemetry::JsonlLedger;
@@ -39,7 +39,7 @@ use crate::e1_client::E1Client;
 use crate::operator::delivery::{OperatorDeliveryPort, OperatorDeliveryState};
 use crate::operator::evidence::{
     HostObservationSample, SettlementInput, WaitForOutcome, evaluate_wait_for,
-    settle_operator_receipt, settle_operator_receipt_with_wait_for,
+    settle_operator_receipt, settle_operator_receipt_with_wait_for_and_tile_freshness,
 };
 use crate::redact::redact_text;
 use crate::skydive_cli::{
@@ -85,7 +85,11 @@ impl FormBOperatorRunner {
     /// live Android phones (`phone:<serial>`) and remote desktop targets directly.
     #[must_use]
     pub fn with_device_runtime(mut self, runtime: Arc<cua_devices::DeviceRuntime>) -> Self {
-        self.device_runtime = Some(runtime);
+        // A resident can lose ownership between runner construction and IPC mount.
+        // Only pin separately injected runtimes; resolve the resident slot at use time.
+        self.device_runtime = crate::resident_daemon::shared_device_runtime()
+            .is_none_or(|shared| !Arc::ptr_eq(&shared, &runtime))
+            .then_some(runtime);
         self
     }
 }
@@ -110,6 +114,7 @@ struct ResolvedTargetPlan {
 
 fn project_surface_plan(
     surfaces: &OperatorSurfaces,
+    resolved_resources: &[ResourceReservation],
     contract_mode: OperatorMode,
 ) -> Result<(SurfacePlan, Vec<TargetBinding>), OperatorStartError> {
     let layout = match surfaces.layout {
@@ -119,10 +124,53 @@ fn project_surface_plan(
         SurfaceLayoutPreference::Grid => SurfaceLayoutKind::Grid,
         SurfaceLayoutPreference::Strip => SurfaceLayoutKind::Strip,
     };
+    // R4-08: `resolve_contract_targets` pins each `phone:auto` tile directly onto
+    // `surfaces.tiles[*].tile_ref` BEFORE this runs, so explicit `phone:A` and dynamic
+    // `phone:auto` tiles never collide via sorted `BTreeMap` resource lookup. Only fall back
+    // to `resolved_resources` when there is a single unambiguous resolved phone resource and
+    // no explicit non-auto phone tile already claims it.
+    let explicit_phone_serials: std::collections::HashSet<String> = surfaces
+        .tiles
+        .iter()
+        .filter_map(|t| {
+            let trimmed = t.tile_ref.trim();
+            strip_prefix_ascii_ci(trimmed, "phone:")
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+                .map(str::to_owned)
+        })
+        .collect();
+    let fallback_auto_phone = {
+        let mut candidates: Vec<&str> = resolved_resources
+            .iter()
+            .filter_map(|r| match &r.key {
+                OperatorResourceKey::Phone(s)
+                    if !s.eq_ignore_ascii_case("auto")
+                        && !explicit_phone_serials.contains(s.as_str()) =>
+                {
+                    Some(s.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        if candidates.len() == 1 {
+            candidates.pop().map(str::to_owned)
+        } else {
+            None
+        }
+    };
     let mut tiles = Vec::with_capacity(surfaces.tiles.len());
     let mut bindings = Vec::with_capacity(surfaces.tiles.len());
     for tile in &surfaces.tiles {
-        let lower_ref = tile.tile_ref.trim().to_ascii_lowercase();
+        let trimmed_ref = tile.tile_ref.trim();
+        let lower_ref = trimmed_ref.to_ascii_lowercase();
+        let resolved_ref = if (lower_ref == "phone" || lower_ref == "phone:auto")
+            && let Some(ref serial) = fallback_auto_phone
+        {
+            format!("phone:{serial}")
+        } else {
+            tile.tile_ref.clone()
+        };
         let mode_str = if contract_mode == OperatorMode::Observe || lower_ref.starts_with("camera:")
         {
             "observe".to_owned()
@@ -131,11 +179,11 @@ fn project_surface_plan(
         };
         bindings.push(TargetBinding {
             tile: Some(tile.id.clone()),
-            target: tile.tile_ref.clone(),
+            target: resolved_ref.clone(),
         });
         tiles.push(SurfaceTileConfig {
             id: tile.id.clone(),
-            source_ref: tile.tile_ref.clone(),
+            source_ref: resolved_ref,
             label: None,
             mode: Some(mode_str),
             rotation: None,
@@ -168,7 +216,8 @@ fn resolve_target_plan(
     chosen_engine: OperatorEngine,
 ) -> Result<ResolvedTargetPlan, OperatorStartError> {
     if let Some(ref surfaces) = contract.surfaces {
-        let (plan, targets) = project_surface_plan(surfaces, contract.mode)?;
+        let (plan, targets) =
+            project_surface_plan(surfaces, resolved_resources, contract.mode)?;
         let includes_local = plan.includes_local_desktop();
         return Ok(ResolvedTargetPlan {
             includes_local_desktop: includes_local,
@@ -360,6 +409,7 @@ fn build_mount_target_scope(
     engine: OperatorEngine,
     delivery_tracker: Arc<OperatorActionDeliveryTracker>,
     remote_bus_dir_override: Option<std::path::PathBuf>,
+    lease_owner_id: Option<String>,
 ) -> MountTargetScope {
     let mut allow_ego = false;
     let mut mcp_servers = BTreeSet::new();
@@ -404,9 +454,13 @@ fn build_mount_target_scope(
         selected_mcp_servers: (!mcp_servers.is_empty()).then_some(mcp_servers),
         allowed_tool_names: None,
         observe_only: contract.mode == OperatorMode::Observe,
+        // R4-07: Lightweight follow-up (`ReadOnly`) strips mutating MCP tools
+        // (`read_only_hint == false`) while keeping read-only navigation/queries.
+        mcp_read_only: contract.mode != OperatorMode::Execute,
         target_label: Some(target_plan.single_target_label.clone()),
         action_delivery_tracker: Some(delivery_tracker),
         remote_bus_dir_override,
+        lease_owner_id,
     }
 }
 
@@ -429,16 +483,6 @@ pub(crate) fn skydive_available(app: &AppConfig, has_transport_override: bool) -
         return true;
     }
     has_transport_override && !app.ui.skydive_gateway.base_url.trim().is_empty()
-}
-
-fn strip_prefix_ascii_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
-    let bytes = input.as_bytes();
-    let pbytes = prefix.as_bytes();
-    if bytes.len() >= pbytes.len() && bytes[..pbytes.len()].eq_ignore_ascii_case(pbytes) {
-        Some(&input[pbytes.len()..])
-    } else {
-        None
-    }
 }
 
 fn is_local_display_target(target: &str) -> bool {
@@ -578,9 +622,14 @@ fn save_png_tile_screenshot(
                 }
             })
             .collect();
-        let art_id = format!("tile-{safe_tile}");
+        // R4-13: Append a per-artifact UUID so non-ASCII/same-length tile IDs (e.g. "甲机" vs "乙机")
+        // never collide on sanitized filenames or `(task_id, artifact_id)` DB keys.
+        let unique = Uuid::new_v4().simple();
+        let art_id = format!("tile-{safe_tile}-{unique}");
         let art_path = art_dir.join(format!("{}-{art_id}.png", task_uuid.simple()));
-        if std::fs::write(&art_path, png_bytes).is_ok() && std::fs::metadata(&art_path).is_ok() {
+        if std::fs::write(&art_path, png_bytes).is_ok()
+            && std::fs::metadata(&art_path).is_ok_and(|m| m.len() > 0)
+        {
             return (
                 Some(art_id.clone()),
                 Some(OperatorArtifact {
@@ -635,10 +684,12 @@ async fn save_skydive_tile_screenshot(
     tile_id: &str,
     target: &str,
     fallback_rgba: Option<&image::RgbaImage>,
+    fallback_captured_at_ms: Option<u64>,
     run_dir: &Path,
     task_uuid: Uuid,
     task_cancel: &tokio_util::sync::CancellationToken,
 ) -> (Option<String>, Option<OperatorArtifact>, Option<String>) {
+    let mut degrade_reason: Option<String> = None;
     if is_phone_target(target) && !task_cancel.is_cancelled() {
         let shot_cancel = task_cancel.child_token();
         let native_png = match tokio::time::timeout(
@@ -648,15 +699,16 @@ async fn save_skydive_tile_screenshot(
         .await
         {
             Ok(Some(png_bytes)) if !png_bytes.is_empty() => Some(png_bytes),
-            Ok(_) => None,
+            Ok(_) => {
+                degrade_reason = Some("native_capture_unavailable".to_owned());
+                None
+            }
             Err(_) => {
                 shot_cancel.cancel();
-                tracing::debug!(
-                    tile_id,
-                    target,
-                    timeout_ms = PHONE_EVIDENCE_SCREENSHOT_TIMEOUT.as_millis() as u64,
-                    "native high-res phone evidence screenshot timed out; falling back to tile frame"
-                );
+                degrade_reason = Some(format!(
+                    "native_capture_timeout_{}ms",
+                    PHONE_EVIDENCE_SCREENSHOT_TIMEOUT.as_millis()
+                ));
                 None
             }
         };
@@ -666,12 +718,37 @@ async fn save_skydive_tile_screenshot(
             if aid.is_some() {
                 return (aid, art, warn);
             }
+            degrade_reason = Some(
+                warn.unwrap_or_else(|| "native_png_save_failed".to_owned()),
+            );
         }
     }
     if let Some(rgba) = fallback_rgba {
-        save_rgba_tile_screenshot(rgba, run_dir, task_uuid, tile_id, target)
+        let (w, h) = rgba.dimensions();
+        let (aid, art, save_warn) =
+            save_rgba_tile_screenshot(rgba, run_dir, task_uuid, tile_id, target);
+        // R4-16: Always disclose HD-to-stream fallback with source, dimensions, timestamp,
+        // degradation reason, and whether the fallback artifact was registered.
+        let combined_warn = match (degrade_reason, save_warn) {
+            (Some(reason), Some(sw)) => Some(format!(
+                "tile '{tile_id}' ({target}) native HD screenshot degraded ({reason}); tile_stream_fallback {w}x{h} at_ms={} also failed: {sw}",
+                fallback_captured_at_ms.unwrap_or(0)
+            )),
+            (Some(reason), None) => Some(format!(
+                "tile '{tile_id}' ({target}) native HD screenshot degraded ({reason}); saved source=tile_stream_fallback size={w}x{h} captured_at_ms={} local_file_saved={}",
+                fallback_captured_at_ms.unwrap_or(0),
+                aid.is_some()
+            )),
+            (None, sw) => sw,
+        };
+        (aid, art, combined_warn)
     } else {
-        (None, None, None)
+        let warn = degrade_reason.map(|reason| {
+            format!(
+                "tile '{tile_id}' ({target}) screenshot unavailable ({reason}); no fallback frame"
+            )
+        });
+        (None, None, warn)
     }
 }
 
@@ -916,72 +993,138 @@ impl OperatorSteerSink for SkydiveOperatorSteerSink {
 }
 
 impl OperatorRunner for FormBOperatorRunner {
+    fn resolve_contract_targets(
+        &self,
+        contract: &OperatorTaskContract,
+        _config: &AppConfig,
+    ) -> BoxFuture<'static, Result<deskdive::daemon::ResolvedContractTargets, OperatorStartError>>
+    {
+        let mut pinned_contract = contract.clone();
+        let device_runtime = self
+            .device_runtime
+            .clone()
+            .or_else(crate::resident_daemon::shared_device_runtime);
+        Box::pin(async move {
+            use crate::surfaces::phone::{PhoneRuntimeHandle, find_phone_record, select_auto_phone_serial};
+            use cua_devices_android::adb::is_wireless_tcp_address;
+            let refs = pinned_contract.target.iter_mut().flatten().chain(
+                pinned_contract
+                    .surfaces
+                    .iter_mut()
+                    .flat_map(|s| s.tiles.iter_mut().map(|t| &mut t.tile_ref)),
+            );
+            let mut targets: Vec<_> = refs
+                .filter(|s| {
+                    s.eq_ignore_ascii_case("phone")
+                        || matches!(
+                            deskdive::daemon::canonical_resource_key_for_ref(s),
+                            OperatorResourceKey::Phone(_) | OperatorResourceKey::Remote(_)
+                        )
+                })
+                .collect();
+            let is_auto =
+                |s: &str| s.trim().eq_ignore_ascii_case("phone") || s.trim().eq_ignore_ascii_case("phone:auto");
+            let refresh = targets.iter().any(|s| {
+                is_auto(s) || strip_prefix_ascii_ci(s, "phone:").is_some_and(is_wireless_tcp_address)
+            });
+            let mut domains = HashMap::new();
+            if !targets.is_empty() {
+                let handle = device_runtime
+                    .map(PhoneRuntimeHandle::InProcess)
+                    .or_else(|| crate::surfaces::discover_external_device_ipc(None).map(PhoneRuntimeHandle::Ipc));
+                let mut records = match handle {
+                    Some(handle) => handle
+                        .catalog_records(refresh, tokio_util::sync::CancellationToken::new())
+                        .await
+                        .map_err(|err| {
+                            OperatorStartError::new(
+                                "target_unavailable",
+                                resolver::sanitize_discover_text(&err.to_string()),
+                            )
+                        })?,
+                    None => Vec::new(),
+                };
+                // An unverified discovery keeps its reusable TCP address as the catalog key.
+                // A verified phone has the hardware serial as key and TCP only as an endpoint.
+                records.retain(|r| {
+                    r.kind != cua_devices::DeviceKind::AndroidPhone
+                        || !is_wireless_tcp_address(strip_prefix_ascii_ci(&r.key, "phone:").unwrap_or(&r.key))
+                });
+                let auto = select_auto_phone_serial(&records);
+                for target in &mut targets {
+                    if is_auto(target) {
+                        let serial = auto.as_ref().ok_or_else(|| {
+                            OperatorStartError::new(
+                                "target_unavailable",
+                                "no online Android device found to resolve phone:auto",
+                            )
+                        })?;
+                        **target = format!("phone:{serial}");
+                    }
+                    let record = match deskdive::daemon::canonical_resource_key_for_ref(target) {
+                        OperatorResourceKey::Phone(serial) => {
+                            let rec = find_phone_record(&records, &serial);
+                            if rec.is_none() && is_wireless_tcp_address(&serial) {
+                                return Err(OperatorStartError::new(
+                                    "target_unavailable",
+                                    "wireless endpoint has no bound Android hardware",
+                                ));
+                            }
+                            rec
+                        }
+                        OperatorResourceKey::Remote(id) => records
+                            .iter()
+                            .filter(|r| crate::surfaces::remote::is_remote_desktop_kind(r.kind))
+                            .filter(|r| {
+                                r.key.eq_ignore_ascii_case(&id)
+                                    || r.aliases
+                                        .iter()
+                                        .any(|a| a.eq_ignore_ascii_case(&id) || a.eq_ignore_ascii_case(target))
+                            })
+                            .min_by_key(|r| !r.key.eq_ignore_ascii_case(&id)),
+                        _ => None,
+                    };
+                    if let Some(rec) = record {
+                        **target = if rec.kind == cua_devices::DeviceKind::AndroidPhone {
+                            rec.key.clone()
+                        } else {
+                            format!("remote:{}", rec.key)
+                        };
+                        if !rec.input_domains.is_empty() {
+                            domains.insert(
+                                deskdive::daemon::canonical_resource_key_for_ref(target),
+                                rec.input_domains.clone(),
+                            );
+                        }
+                    }
+                }
+            }
+            let mut resources = Vec::new();
+            for reservation in pinned_contract.static_resource_reservations() {
+                if let Some(keys) = domains.get(&reservation.key) {
+                    resources.extend(keys.iter().map(|key| ResourceReservation {
+                        key: OperatorResourceKey::from_physical_domain_key(key),
+                        access: reservation.access,
+                    }));
+                } else {
+                    resources.push(reservation);
+                }
+            }
+            let resources = normalize_resource_reservations(resources);
+            Ok(deskdive::daemon::ResolvedContractTargets {
+                contract: pinned_contract,
+                resources,
+            })
+        })
+    }
+
     fn resolve_resources(
         &self,
         contract: &OperatorTaskContract,
         config: &AppConfig,
     ) -> BoxFuture<'static, Result<Vec<ResourceReservation>, OperatorStartError>> {
-        let mut reservations = contract.static_resource_reservations();
-        let has_phone_auto = reservations
-            .iter()
-            .any(|r| matches!(&r.key, OperatorResourceKey::Phone(s) if s.eq_ignore_ascii_case("auto")));
-        if !has_phone_auto {
-            return Box::pin(async move { Ok(reservations) });
-        }
-        let wireless = crate::capability_report::saved_wireless_phones(&config.targets);
-        Box::pin(async move {
-            let runtime = crate::surfaces::phone::PhoneRuntimeHandle::attach_or_local();
-            let Some(adapter) = crate::surfaces::phone::build_unified_phone_adapter_if_available(
-                runtime,
-                wireless,
-            ) else {
-                return Err(OperatorStartError::new(
-                    "target_unavailable",
-                    "adb is unavailable; cannot resolve phone:auto target",
-                ));
-            };
-            let devices = adapter
-                .discover_devices(tokio_util::sync::CancellationToken::new())
-                .await
-                .map_err(|err| {
-                    OperatorStartError::new(
-                        "target_unavailable",
-                        resolver::sanitize_discover_text(&format!(
-                            "failed to enumerate connected phones for phone:auto: {err}"
-                        )),
-                    )
-                })?;
-            let online_devices: Vec<_> = devices
-                .into_iter()
-                .filter(|d| d.raw_state == "device")
-                .collect();
-            let online = match online_devices.len() {
-                0 => {
-                    return Err(OperatorStartError::new(
-                        "target_unavailable",
-                        "no online Android device found to resolve phone:auto",
-                    ));
-                }
-                1 => online_devices.into_iter().next().expect("single device"),
-                _ => {
-                    let ids: Vec<String> = online_devices.into_iter().map(|d| d.serial).collect();
-                    return Err(OperatorStartError::new(
-                        "ambiguous_target",
-                        format!(
-                            "multiple online Android devices found for phone:auto ({}); specify an exact phone:<serial>",
-                            ids.join(", ")
-                        ),
-                    ));
-                }
-            };
-            for r in &mut reservations {
-                if matches!(&r.key, OperatorResourceKey::Phone(s) if s.eq_ignore_ascii_case("auto"))
-                {
-                    r.key = OperatorResourceKey::Phone(online.serial.clone());
-                }
-            }
-            Ok(normalize_resource_reservations(reservations))
-        })
+        let fut = self.resolve_contract_targets(contract, config);
+        Box::pin(async move { Ok(fut.await?.resources) })
     }
 
     fn discover(
@@ -992,7 +1135,10 @@ impl OperatorRunner for FormBOperatorRunner {
         req: DiscoverRequest,
     ) -> BoxFuture<'static, Result<DiscoverResponse, OperatorStartError>> {
         let has_factory = self.skydive_transport_factory.is_some();
-        let device_runtime = self.device_runtime.clone();
+        let device_runtime = self
+            .device_runtime
+            .clone()
+            .or_else(crate::resident_daemon::shared_device_runtime);
         let remote_bus_dir = self.remote_bus_dir_override.clone();
         Box::pin(async move {
             resolver::discover_with_runtime(
@@ -1025,17 +1171,6 @@ impl OperatorRunner for FormBOperatorRunner {
             (None, Vec::new())
         };
 
-        let contract_timeout = ctx.contract.budget.as_ref().and_then(|b| b.timeout_ms);
-        let engine_timeout = match chosen_engine {
-            OperatorEngine::Byok => None,
-            OperatorEngine::Skydive => (ctx.config.skydive.timeout_secs > 0)
-                .then_some(ctx.config.skydive.timeout_secs.saturating_mul(1_000)),
-        };
-        let effective_timeout_ms = ctx
-            .config
-            .control
-            .effective_operator_timeout_ms(contract_timeout, engine_timeout);
-
         let task_rev = Arc::new(AtomicU64::new(0));
         let ack_rev = Arc::new(AtomicU64::new(0));
         let delivery_state = Arc::new(OperatorDeliveryState::new(
@@ -1046,12 +1181,21 @@ impl OperatorRunner for FormBOperatorRunner {
         ));
         let delivery_port = Arc::new(OperatorDeliveryPort::new(Arc::clone(&delivery_state)));
         let delivery_tracker = Arc::new(OperatorActionDeliveryTracker::new());
+        // R4-06 / D-03: Register the single authoritative delivery snapshot provider on
+        // `ctx.delivery_snapshot` so cleanup-grace timeout reads real delivered actions directly
+        // from `OperatorActionDeliveryTracker` for BOTH BYOK and SkyDive.
+        let tracker_for_snap = Arc::clone(&delivery_tracker);
+        ctx.delivery_snapshot.set(Arc::new(move || {
+            deskdive::daemon::OperatorDeliverySnapshot::from_records(tracker_for_snap.records())
+        }));
+        let lease_owner_id = format!("operator:{}", ctx.task_id.0);
         let mount_scope = build_mount_target_scope(
             &ctx.contract,
             &target_plan,
             chosen_engine,
             Arc::clone(&delivery_tracker),
             self.remote_bus_dir_override.clone(),
+            Some(lease_owner_id),
         );
         let binding_report = resolved_binding.binding_report;
 
@@ -1081,7 +1225,7 @@ impl OperatorRunner for FormBOperatorRunner {
                     binding: Some(binding_report),
                     steer_sink,
                     run,
-                    effective_timeout_ms: Some(effective_timeout_ms),
+                    effective_timeout_ms: None,
                 })
             }
             OperatorEngine::Skydive => {
@@ -1117,7 +1261,7 @@ impl OperatorRunner for FormBOperatorRunner {
                     binding: Some(binding_report),
                     steer_sink,
                     run,
-                    effective_timeout_ms: Some(effective_timeout_ms),
+                    effective_timeout_ms: None,
                 })
             }
         }
@@ -1286,31 +1430,61 @@ fn prepare_byok_future(
             }
         };
 
+        // R4-19: Honor `context_mode: summary` on BYOK follow-ups instead of always
+        // replaying the full raw journal whenever `resume_journal` is present.
+        let want_summary = ctx.contract.context_mode == Some(OperatorContextMode::Summary)
+            || ctx
+                .resume_journal
+                .as_ref()
+                .and_then(|rj| rj.context_mode)
+                == Some(OperatorContextMode::Summary);
+
         let mut binding_report = binding_report;
-        if ctx.resume_journal.is_some() {
+        let effective_handoff_summary = if want_summary {
+            let summary = ctx.handoff_summary.clone().or_else(|| {
+                ctx.resume_summary.as_ref().map(|prev| {
+                    format!(
+                        "Continuation summary (context_mode=summary): previous_task={} status={:?} summary={}",
+                        prev.task_id, prev.status, prev.summary
+                    )
+                })
+            });
+            binding_report.context_fidelity = if summary.is_some() {
+                ContextFidelity::Summary
+            } else {
+                ContextFidelity::None
+            };
+            summary
+        } else if ctx.resume_journal.is_some() {
             binding_report.context_fidelity = ContextFidelity::Full;
+            ctx.handoff_summary.clone()
         } else if ctx.handoff_summary.is_some() {
             binding_report.context_fidelity = ContextFidelity::Summary;
-        }
+            ctx.handoff_summary.clone()
+        } else {
+            binding_report.context_fidelity = ContextFidelity::None;
+            None
+        };
 
-        let (resume_session_path, resume_session_id, atomic_model_switch) =
-            if let Some(ref rj) = ctx.resume_journal {
-                let target_model = binding_report.resolved.model.clone();
-                let target_effort = binding_report.resolved.reasoning_effort.clone();
-                let wants_switch = (!rj.previous_model.is_empty()
-                    && !target_model.is_empty()
-                    && rj.previous_model != target_model)
-                    || rj.previous_reasoning_effort != target_effort;
-                let sw = wants_switch.then(|| ChatModelSwitchRequest {
-                    previous_model: rj.previous_model.clone(),
-                    previous_reasoning_effort: rj.previous_reasoning_effort.clone(),
-                    target_model,
-                    target_reasoning_effort: target_effort,
-                });
-                (Some(rj.path.clone()), Some(rj.journal_session_id.clone()), sw)
-            } else {
-                (None, None, None)
-            };
+        let (resume_session_path, resume_session_id, atomic_model_switch) = if want_summary {
+            (None, None, None)
+        } else if let Some(ref rj) = ctx.resume_journal {
+            let target_model = binding_report.resolved.model.clone();
+            let target_effort = binding_report.resolved.reasoning_effort.clone();
+            let wants_switch = (!rj.previous_model.is_empty()
+                && !target_model.is_empty()
+                && rj.previous_model != target_model)
+                || rj.previous_reasoning_effort != target_effort;
+            let sw = wants_switch.then(|| ChatModelSwitchRequest {
+                previous_model: rj.previous_model.clone(),
+                previous_reasoning_effort: rj.previous_reasoning_effort.clone(),
+                target_model,
+                target_reasoning_effort: target_effort,
+            });
+            (Some(rj.path.clone()), Some(rj.journal_session_id.clone()), sw)
+        } else {
+            (None, None, None)
+        };
 
         let on_journal_bound_hook = ctx.on_journal_bound.clone().map(|cb| {
             Box::new(move |binding: crate::brain_run::ChatJournalBinding| {
@@ -1322,11 +1496,12 @@ fn prepare_byok_future(
         let trace_sink = ctx.trace_sink.clone();
         let rev_state = Arc::clone(&delivery_state);
         let target_label_for_trace = target_plan.single_target_label.clone();
+        let has_resume_session = resume_session_path.is_some();
         let hooks = ChatSessionHooks {
             session_id: ctx.session_id,
             resume_session_path,
             resume_session_id,
-            clear_pending_input_queue_on_resume: ctx.resume_journal.is_some(),
+            clear_pending_input_queue_on_resume: has_resume_session,
             atomic_model_switch,
             on_journal_bound: on_journal_bound_hook,
             followup_rx: Some(followup_rx),
@@ -1385,6 +1560,7 @@ fn prepare_byok_future(
 
         let operator_ctx = OperatorByokRunContext {
             task_id: task_uuid,
+            lease_owner_id: Some(format!("operator:{task_uuid}")),
             session_id: ctx.session_id,
             contract: ctx.contract,
             delivery_state,
@@ -1403,7 +1579,7 @@ fn prepare_byok_future(
             execution_mode,
             cancel_reason: ctx.cancel_reason,
             resume_summary: ctx.resume_summary,
-            handoff_summary: ctx.handoff_summary,
+            handoff_summary: effective_handoff_summary,
         };
 
         let exec = execute_operator_byok(
@@ -1417,6 +1593,62 @@ fn prepare_byok_future(
         .await;
         exec.receipt
     })
+}
+
+pub(crate) fn tile_sample(
+    router: &SurfaceRouter,
+    tile_id: &str,
+    target: &str,
+) -> Option<(HostObservationSample, Option<Arc<image::RgbaImage>>)> {
+    let (id, source_seq, at_ms, is_placeholder, image) = router.operator_tile_snapshot_with_meta(tile_id)?;
+    Some((
+        HostObservationSample {
+            observation_id: evidence::ObservationId { id, source_seq },
+            at_ms: at_ms.unwrap_or_else(wall_clock_ms),
+            target: target.to_owned(),
+            tile: Some(tile_id.to_owned()),
+            derived_from_source: false,
+            is_placeholder,
+            active_window: None,
+            accessibility: None,
+            bound_monitor_id: None,
+            observed_monitor_id: None,
+            active_window_on_bound_monitor: None,
+            ax_text_cap_chars: None,
+            artifact_id: None,
+            windows: None,
+            ax_complete: false,
+            observed_text: None,
+        },
+        image,
+    ))
+}
+
+fn bind_operator_session(
+    runtime: &mut crate::skydive_cli::SkydiveRuntimeOptions,
+    ctx: &OperatorRunContext,
+    binding: BindingReport,
+) {
+    use cua_brain::skydive::cpr_http::SignalingEvent;
+    runtime.operator_timeout_ms = Some(*ctx.timeout_ms.get().expect("supervisor initialized run timeout"));
+    let wire = deskdive::daemon::WireBinding {
+        protocol: Some("skydive_realtime".to_owned()),
+        model: Some(runtime.connect.model.clone()),
+        reasoning_effort: Some(runtime.reasoning_effort.clone()),
+    };
+    let snapshot = ctx.binding_snapshot.clone();
+    runtime.signaling_observer = Some(Arc::new(move |event| {
+        snapshot.send_modify(|current| {
+            let report = current.get_or_insert_with(|| binding.clone());
+            report.wire = wire.clone();
+            if let SignalingEvent::SessionConfirmed(session_id) = event {
+                report.confirmed = Some(ConfirmedBinding {
+                    session_id: Some(session_id),
+                    ..Default::default()
+                });
+            }
+        });
+    }));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1557,6 +1789,7 @@ fn prepare_skydive_future(
         let prompt_json = serde_json::Value::Object(initial_payload).to_string();
 
         let overrides = SkydiveConnectCliOverrides {
+            config_path: Some(ctx.config_path.clone()),
             model: resolved_model,
             prompt: Some(prompt_json),
             headless: true,
@@ -1567,6 +1800,7 @@ fn prepare_skydive_future(
             mount_scope: Some(mount_scope),
             in_memory_state_store: true,
             operator_mode: true,
+            lease_owner_id: Some(format!("operator:{task_uuid}")),
             ..SkydiveConnectCliOverrides::default()
         };
 
@@ -1638,6 +1872,7 @@ fn prepare_skydive_future(
         runtime.user_text_rx = Some(Arc::new(tokio::sync::Mutex::new(Some(user_text_rx))));
         runtime.cancel_token = Some(ctx.cancel.clone());
         runtime.operator_guard = Some(operator_guard);
+        bind_operator_session(&mut runtime, &ctx, binding_report.clone());
         runtime.require_send_user_message = true;
         if let Some(factory) = transport_factory {
             runtime.transport_override = Some(factory());
@@ -1738,22 +1973,21 @@ fn prepare_skydive_future(
                         let router_opt =
                             router_ref.lock().unwrap_or_else(|e| e.into_inner()).clone();
                         if let Some(router) = router_opt
-                            && let Some((obs_id, _numeric_id, is_placeholder, rgba_opt)) =
-                                router.operator_tile_snapshot_with_image(&tile_id)
+                            && let Some((mut sample, rgba_opt)) = tile_sample(&router, &tile_id, &target_str)
                         {
-                            let mut artifact_id = None;
-                            if is_final && save_screenshots && !is_placeholder {
+                            if is_final && save_screenshots && !sample.is_placeholder {
                                 let (aid, art, warn) = save_skydive_tile_screenshot(
                                     &router,
                                     &tile_id,
                                     &target_str,
                                     rgba_opt.as_deref(),
+                                    Some(sample.at_ms),
                                     &run_dir_obs,
                                     task_uuid,
                                     &cancel_obs,
                                 )
                                 .await;
-                                artifact_id = aid;
+                                sample.artifact_id = aid;
                                 if let Some(a) = art {
                                     artifacts_obs
                                         .lock()
@@ -1767,24 +2001,7 @@ fn prepare_skydive_future(
                                         .push(w);
                                 }
                             }
-                            return Some(HostObservationSample {
-                                observation_id: obs_id,
-                                at_ms: wall_clock_ms(),
-                                target: target_str,
-                                tile: Some(tile_id),
-                                derived_from_source: false,
-                                is_placeholder,
-                                active_window: None,
-                                accessibility: None,
-                                bound_monitor_id: None,
-                                observed_monitor_id: None,
-                                active_window_on_bound_monitor: None,
-                                ax_text_cap_chars: None,
-                                artifact_id,
-                                windows: None,
-                                ax_complete: false,
-                                observed_text: None,
-                            });
+                            return Some(sample);
                         }
                         return None;
                     }
@@ -1828,6 +2045,7 @@ fn prepare_skydive_future(
         delivery_state.set_final_observer(make_skydive_hook(true));
 
         let connect_res = run_connect_with_runtime(runtime).await;
+        let binding_report = ctx.binding_snapshot.borrow().clone().unwrap_or(binding_report);
         let elapsed_ms = wall_clock_ms().saturating_sub(started_ms);
         let cancel_reason = *ctx
             .cancel_reason
@@ -1885,22 +2103,21 @@ fn prepare_skydive_future(
             }
             if let Some(ref tile_id) = binding.tile
                 && let Some(ref router) = router_opt
-                && let Some((obs_id, _numeric_id, is_placeholder, rgba_opt)) =
-                    router.operator_tile_snapshot_with_image(tile_id)
+                && let Some((mut sample, rgba_opt)) = tile_sample(router, tile_id, &binding.target)
             {
-                let mut artifact_id = None;
-                if save_screenshots && !is_placeholder {
+                if save_screenshots && !sample.is_placeholder {
                     let (aid, art, warn) = save_skydive_tile_screenshot(
                         router,
                         tile_id,
                         &binding.target,
                         rgba_opt.as_deref(),
+                        Some(sample.at_ms),
                         &run_dir,
                         task_uuid,
                         &ctx.cancel,
                     )
                     .await;
-                    artifact_id = aid;
+                    sample.artifact_id = aid;
                     if let Some(a) = art {
                         final_artifacts.push(a);
                     }
@@ -1908,24 +2125,7 @@ fn prepare_skydive_future(
                         final_warnings.push(w);
                     }
                 }
-                final_samples.push(HostObservationSample {
-                    observation_id: obs_id,
-                    at_ms: wall_clock_ms(),
-                    target: binding.target.clone(),
-                    tile: Some(tile_id.clone()),
-                    derived_from_source: false,
-                    is_placeholder,
-                    active_window: None,
-                    accessibility: None,
-                    bound_monitor_id: None,
-                    observed_monitor_id: None,
-                    active_window_on_bound_monitor: None,
-                    ax_text_cap_chars: None,
-                    artifact_id,
-                    windows: None,
-                    ax_complete: false,
-                    observed_text: None,
-                });
+                final_samples.push(sample);
             }
         }
 
@@ -1969,27 +2169,8 @@ fn prepare_skydive_future(
                         }
                         if let Some(ref tile_id) = b.tile
                             && let Some(ref router) = router_ref
-                            && let Some((obs_id, _numeric_id, is_placeholder, _rgba_opt)) =
-                                router.operator_tile_snapshot_with_image(tile_id)
                         {
-                            return Some(HostObservationSample {
-                                observation_id: obs_id,
-                                at_ms: wall_clock_ms(),
-                                target: b.target.clone(),
-                                tile: Some(tile_id.clone()),
-                                derived_from_source: false,
-                                is_placeholder,
-                                active_window: None,
-                                accessibility: None,
-                                bound_monitor_id: None,
-                                observed_monitor_id: None,
-                                active_window_on_bound_monitor: None,
-                                ax_text_cap_chars: None,
-                                artifact_id: None,
-                                windows: None,
-                                ax_complete: false,
-                                observed_text: None,
-                            });
+                            return tile_sample(router, tile_id, &b.target).map(|(sample, _)| sample);
                         }
                         None
                     }
@@ -2001,27 +2182,18 @@ fn prepare_skydive_future(
 
         let action_deliveries = delivery_tracker.records();
         let tracker_unknown = delivery_tracker.has_unknown_delivery();
+        let tile_watermarks = router_opt
+            .as_ref()
+            .map(|r| r.tile_action_freshness_watermarks())
+            .unwrap_or_default();
         match connect_res {
             Ok(summary) => {
-                // SkyDive native `computer.command` counters and `OperatorActionDeliveryTracker`
-                // (surface_input + scoped cross-target tool calls) are mutually exclusive, so sum
-                // them cleanly for mixed-screen (desktop + phone/remote) runs.
-                let actions_executed = (summary.commands_succeeded as u64)
-                    .saturating_add(delivery_tracker.executed_count());
-                let actions_planned = ((summary.commands_succeeded
-                    + summary.commands_failed
-                    + summary.commands_skipped) as u64)
-                    .saturating_add(delivery_tracker.planned_count());
+                let actions_executed = delivery_tracker.executed_count();
+                let actions_planned = delivery_tracker.planned_count();
                 let cleanup_confirmed = summary.stop_cleanup_confirmed.unwrap_or(true);
                 let mut warnings = summary.notices;
                 warnings.extend(final_warnings);
-                let mut final_binding = binding_report;
-                final_binding.confirmed = Some(ConfirmedBinding {
-                    model: Some(final_binding.resolved.model.clone()),
-                    reasoning_effort: Some(summary.reasoning_effort.clone()),
-                    session_id: Some(summary.session_id.clone()),
-                });
-                settle_operator_receipt_with_wait_for(
+                settle_operator_receipt_with_wait_for_and_tile_freshness(
                     SettlementInput {
                         schema_version: ctx.contract.schema_version,
                         task_id: task_uuid,
@@ -2037,7 +2209,7 @@ fn prepare_skydive_future(
                         rev: current_rev,
                         has_pending_steer: delivery_state.has_pending_steer(),
                         has_unknown_delivery: tracker_unknown,
-                        binding: Some(final_binding),
+                        binding: Some(binding_report),
                         action_deliveries,
                         accepted_report,
                         checkpoints: delivery_state.checkpoints_for_rev(current_rev),
@@ -2054,6 +2226,7 @@ fn prepare_skydive_future(
                         host_blocker: None,
                     },
                     &wait_for_outcomes,
+                    &tile_watermarks,
                 )
             }
             Err(err) => {
@@ -2061,57 +2234,65 @@ fn prepare_skydive_future(
                     .downcast_ref::<crate::error::CodedError>()
                     .map(|c| c.code)
                     .unwrap_or("transport_error");
-                let cleanup_confirmed = err_code != "e1_stop_unconfirmed"
-                    && err_code != "e1_lease_release_failed";
+                let is_cleanup_err = err_code == "e1_stop_unconfirmed"
+                    || err_code == "e1_lease_release_failed";
+                let cleanup_confirmed = !is_cleanup_err;
                 let blocker_code = match err_code {
                     "skydive_tool_unavailable" => "engine_error",
                     "e1_stop_unconfirmed" | "e1_lease_release_failed" => "cleanup_unconfirmed",
                     _ => "transport_error",
                 };
-                settle_operator_receipt(SettlementInput {
-                    schema_version: ctx.contract.schema_version,
-                    task_id: task_uuid,
-                    session_id: ctx.session_id.map(|s| s.to_string()),
-                    engine: OperatorEngine::Skydive,
-                    mode: ctx.contract.mode,
-                    execution_mode,
-                    criteria: ctx.contract.acceptance_criteria,
-                    targets: target_plan.targets,
-                    rev: current_rev,
-                    has_pending_steer: delivery_state.has_pending_steer(),
-                    has_unknown_delivery: tracker_unknown,
-                    binding: Some(binding_report),
-                    action_deliveries,
-                    accepted_report,
-                    checkpoints: delivery_state.checkpoints_for_rev(current_rev),
-                    final_samples,
-                    min_fresh_observation_id: None,
-                    actions_planned: delivery_tracker.planned_count(),
-                    actions_executed: delivery_tracker.executed_count(),
-                    cost_micro_usd: None,
-                    elapsed_ms,
-                    artifacts: final_artifacts,
-                    warnings: final_warnings,
-                    cleanup_confirmed,
-                    cancel_reason,
-                    host_blocker: if cancel_reason.is_some() {
-                        None
-                    } else {
-                        Some((
-                            OperatorStatus::Failed,
-                            OperatorBlocker {
-                                code: blocker_code.into(),
-                                detail: redact_text(&err.to_string()),
-                                next_step: "Inspect SkyDive session status and retry.".into(),
-                                screenshot_path: None,
-                            },
-                        ))
+                settle_operator_receipt_with_wait_for_and_tile_freshness(
+                    SettlementInput {
+                        schema_version: ctx.contract.schema_version,
+                        task_id: task_uuid,
+                        session_id: ctx.session_id.map(|s| s.to_string()),
+                        engine: OperatorEngine::Skydive,
+                        mode: ctx.contract.mode,
+                        execution_mode,
+                        criteria: ctx.contract.acceptance_criteria,
+                        targets: target_plan.targets,
+                        rev: current_rev,
+                        has_pending_steer: delivery_state.has_pending_steer(),
+                        has_unknown_delivery: tracker_unknown,
+                        binding: Some(binding_report),
+                        action_deliveries,
+                        accepted_report: accepted_report.clone(),
+                        checkpoints: delivery_state.checkpoints_for_rev(current_rev),
+                        final_samples,
+                        min_fresh_observation_id: None,
+                        actions_planned: delivery_tracker.planned_count(),
+                        actions_executed: delivery_tracker.executed_count(),
+                        cost_micro_usd: None,
+                        elapsed_ms,
+                        artifacts: final_artifacts,
+                        warnings: final_warnings,
+                        cleanup_confirmed,
+                        cancel_reason,
+                        host_blocker: if cancel_reason.is_some() || (is_cleanup_err && accepted_report.is_some()) {
+                            None
+                        } else {
+                            Some((
+                                OperatorStatus::Failed,
+                                OperatorBlocker {
+                                    code: blocker_code.into(),
+                                    detail: redact_text(&err.to_string()),
+                                    next_step: "Inspect SkyDive session status and retry.".into(),
+                                    screenshot_path: None,
+                                },
+                            ))
+                        },
                     },
-                })
+                    &wait_for_outcomes,
+                    &tile_watermarks,
+                )
             }
         }
     })
 }
+
+#[cfg(test)]
+mod signaling_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2397,6 +2578,7 @@ mod tests {
                 OperatorEngine::Skydive,
                 tracker,
                 Some(bus_dir.path().to_path_buf()),
+                None,
             );
             (cfg, target_plan, scope)
         };
@@ -2450,6 +2632,7 @@ mod tests {
                 config_path: runtime_ok.config_path.clone(),
                 remote_providers: runtime_ok.mounted_remote_providers.clone(),
                 remote_bus_dir_override: runtime_ok.remote_bus_dir_override.clone(),
+                lease_owner_id: runtime_ok.lease_owner_id.clone(),
             },
             tokio_util::sync::CancellationToken::new(),
         )
@@ -2522,6 +2705,7 @@ mod tests {
                 config_path: runtime_dis.config_path.clone(),
                 remote_providers: runtime_dis.mounted_remote_providers.clone(),
                 remote_bus_dir_override: runtime_dis.remote_bus_dir_override.clone(),
+                lease_owner_id: runtime_dis.lease_owner_id.clone(),
             },
             tokio_util::sync::CancellationToken::new(),
         )
@@ -2567,6 +2751,7 @@ mod tests {
                     config_path: runtime_off.config_path.clone(),
                     remote_providers: runtime_off.mounted_remote_providers.clone(),
                     remote_bus_dir_override: runtime_off.remote_bus_dir_override.clone(),
+                    lease_owner_id: runtime_off.lease_owner_id.clone(),
                 },
                 tokio_util::sync::CancellationToken::new(),
             )
@@ -2761,12 +2946,13 @@ mod tests {
         assert_eq!(tracker.planned_count(), 0);
         assert!(!tracker.has_unknown_delivery());
 
-        let blocked_zero = make_execute_receipt(&tracker, 0);
-        assert_eq!(blocked_zero.status, OperatorStatus::Blocked);
+        let completed_zero = make_execute_receipt(&tracker, 0);
         assert_eq!(
-            blocked_zero.blocker.as_ref().map(|b| b.code.as_str()),
-            Some("evidence_missing")
+            completed_zero.status,
+            OperatorStatus::Completed,
+            "Execute with 0 executed actions settles Completed when target state already matches"
         );
+        assert!(completed_zero.blocker.is_none());
 
         // 2. Real `surface_input` calls increment executed_count and settle Execute as Completed.
         for (cid, args) in [
@@ -3067,7 +3253,8 @@ mod tests {
             "mixed-screen deliveries must record each tile's true target instead of targets.first()"
         );
 
-        // 5. Symmetric negative: timeout -> DeliveryUncertain -> blocks settlement with delivery_uncertain.
+        // 5. Timeout is classified NotDelivered; genuine uncertain delivery (`clipboard_ack_unconfirmed`)
+        //    sets `has_unknown_delivery` and adds a warning without poisoning `Completed` to `Blocked`.
         inner.set_behavior(MockInputBehavior::ErrCode("timeout", "adb input timed out"));
         let timeout_out = exec
             .execute_tool(SkydiveToolCallRequest {
@@ -3078,14 +3265,43 @@ mod tests {
             })
             .await;
         assert!(matches!(timeout_out, SkydiveToolExecOutcome::Failed { .. }));
-        assert!(tracker.has_unknown_delivery());
+        assert!(
+            !tracker.has_unknown_delivery(),
+            "timeout is deterministic NotDelivered and must not poison has_unknown_delivery"
+        );
         assert_eq!(tracker.executed_count(), 2);
         assert_eq!(tracker.planned_count(), 3);
+
+        inner.set_behavior(MockInputBehavior::ErrCode(
+            "clipboard_ack_unconfirmed",
+            "clipboard paste unconfirmed",
+        ));
+        let unacked_out = exec
+            .execute_tool(SkydiveToolCallRequest {
+                call_id: "c-unacked".into(),
+                name: "surface_input".into(),
+                arguments: json!({ "tile": "P1", "token": "tok-1", "op": "text", "value": "hi" }),
+                input_video_capture_ntp_ms: None,
+            })
+            .await;
+        assert!(matches!(unacked_out, SkydiveToolExecOutcome::Failed { .. }));
+        assert!(tracker.has_unknown_delivery());
         let uncertain_receipt = make_execute_receipt(&tracker, 0);
-        assert_eq!(uncertain_receipt.status, OperatorStatus::Blocked);
         assert_eq!(
-            uncertain_receipt.blocker.as_ref().map(|b| b.code.as_str()),
-            Some("delivery_uncertain")
+            uncertain_receipt.status,
+            OperatorStatus::Completed,
+            "historical uncertain delivery must warn rather than force Completed -> Blocked"
+        );
+        assert!(uncertain_receipt.completed);
+        assert!(uncertain_receipt.blocker.is_none());
+        assert!(uncertain_receipt.has_unknown_delivery);
+        assert!(
+            uncertain_receipt
+                .warnings
+                .iter()
+                .any(|w| w.contains("delivery_uncertain")),
+            "expected delivery_uncertain warning: {:?}",
+            uncertain_receipt.warnings
         );
 
         // 6. Mid-flight dropped future -> RAII guard records DeliveryUncertain.
@@ -3293,12 +3509,16 @@ mod tests {
             "P1",
             "phone:demo_phone_01",
             Some(fallback_rgba.as_ref()),
+            Some(1_700_000_000_000),
             dir.path(),
             task_hi,
             &cancel,
         )
         .await;
-        assert_eq!(aid_hi.as_deref(), Some("tile-P1"));
+        assert!(
+            aid_hi.as_deref().is_some_and(|id| id.starts_with("tile-P1-")),
+            "expected unique tile-P1-<uuid> artifact id, got {aid_hi:?}"
+        );
         assert!(warn_hi.is_none());
         let hi_path = art_hi.expect("high-res artifact").path;
         let hi_bytes = std::fs::read(&hi_path).expect("read saved high-res PNG");
@@ -3309,7 +3529,7 @@ mod tests {
             "phone final evidence screenshot must preserve native 1080x2400 resolution"
         );
 
-        // 2. Native screenshot fails -> seamlessly falls back to 324x720 tile frame.
+        // 2. Native screenshot fails -> falls back to 324x720 tile frame with R4-16 disclosure warning.
         mock_adb.fail_screencap.store(true, Ordering::SeqCst);
         let task_fb = Uuid::new_v4();
         let (aid_fb, art_fb, warn_fb) = save_skydive_tile_screenshot(
@@ -3317,13 +3537,22 @@ mod tests {
             "P1",
             "phone:demo_phone_01",
             Some(fallback_rgba.as_ref()),
+            Some(1_700_000_000_123),
             dir.path(),
             task_fb,
             &cancel,
         )
         .await;
-        assert_eq!(aid_fb.as_deref(), Some("tile-P1"));
-        assert!(warn_fb.is_none());
+        assert!(
+            aid_fb.as_deref().is_some_and(|id| id.starts_with("tile-P1-")),
+            "expected unique tile-P1-<uuid> artifact id, got {aid_fb:?}"
+        );
+        assert!(
+            warn_fb.as_deref().is_some_and(|w| {
+                w.contains("tile_stream_fallback") && w.contains("324x720") && w.contains("1700000000123")
+            }),
+            "R4-16 fallback must disclose degradation source, dims, and timestamp, got {warn_fb:?}"
+        );
         let fb_path = art_fb.expect("fallback artifact").path;
         let fb_bytes = std::fs::read(&fb_path).expect("read saved fallback PNG");
         let fb_decoded = image::load_from_memory(&fb_bytes).expect("decode fallback PNG");
@@ -3334,5 +3563,456 @@ mod tests {
         );
 
         router.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn r4_13_same_length_cjk_tile_ids_produce_distinct_artifacts_and_pngs() {
+        use cua_brain::skydive::{HitRole, SurfaceLayoutKind, SurfaceRotation, TileId};
+        use crate::surfaces::plan::ScriptSourceConfig;
+        use crate::surfaces::router::{RegisteredSurface, SurfaceRouter, SurfaceRouterConfig};
+        use crate::surfaces::script::ScriptSource;
+        use crate::surfaces::TileSource as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing_bin = dir.path().join("nonexistent_tile_probe_bin");
+        let dummy_src = Arc::new(
+            ScriptSource::spawn(
+                "甲机",
+                "script:cjk_test",
+                Some("甲机".to_owned()),
+                SurfaceRotation::Deg0,
+                ScriptSourceConfig {
+                    capture_cmd: missing_bin.to_string_lossy().to_string(),
+                    capture_args: Vec::new(),
+                    action_cmd: None,
+                    action_args: Vec::new(),
+                    interval_ms: Some(60_000),
+                    timeout_ms: Some(1_000),
+                },
+                Some(60_000),
+                true,
+            )
+            .expect("spawn dummy tile"),
+        );
+        let rx = dummy_src.latest();
+        let router = SurfaceRouter::new(
+            SurfaceRouterConfig {
+                canvas: (1280, 720),
+                layout: SurfaceLayoutKind::Single,
+                main_tile: Some(TileId::new("甲机")),
+                split_ratio: None,
+                border_px: 2,
+                header_px: 24,
+                layout_script: None,
+            },
+            vec![RegisteredSurface {
+                tile_id: TileId::new("甲机"),
+                label: "甲机".to_owned(),
+                role: HitRole::ReadOnly,
+                rotation: SurfaceRotation::Deg0,
+                stale_after: Some(std::time::Duration::from_secs(10)),
+                custom_rect: None,
+                z: 0,
+                header_px: None,
+                surface: Arc::clone(&dummy_src) as Arc<dyn crate::surfaces::ControlSurface>,
+                rx,
+            }],
+            None,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .expect("router with dummy tile");
+
+        let task_id = Uuid::new_v4();
+        let cancel = tokio_util::sync::CancellationToken::new();
+
+        let red = image::RgbaImage::from_pixel(16, 16, image::Rgba([220, 20, 20, 255]));
+        let blue = image::RgbaImage::from_pixel(16, 16, image::Rgba([20, 40, 220, 255]));
+
+        let (aid_a, art_a, _warn_a) = save_skydive_tile_screenshot(
+            &router,
+            "甲机",
+            "remote:host-a",
+            Some(&red),
+            Some(1_700_000_001_000),
+            dir.path(),
+            task_id,
+            &cancel,
+        )
+        .await;
+        let (aid_b, art_b, _warn_b) = save_skydive_tile_screenshot(
+            &router,
+            "乙机",
+            "remote:host-b",
+            Some(&blue),
+            Some(1_700_000_002_000),
+            dir.path(),
+            task_id,
+            &cancel,
+        )
+        .await;
+
+        let aid_a = aid_a.expect("artifact id for 甲机");
+        let aid_b = aid_b.expect("artifact id for 乙机");
+        assert_ne!(
+            aid_a, aid_b,
+            "same-length CJK tile IDs must never collide on artifact_id"
+        );
+
+        let path_a = art_a.expect("artifact a").path;
+        let path_b = art_b.expect("artifact b").path;
+        assert_ne!(
+            path_a, path_b,
+            "same-length CJK tile IDs must write distinct PNG paths"
+        );
+
+        let img_a = image::open(&path_a).expect("decode a").to_rgba8();
+        let img_b = image::open(&path_b).expect("decode b").to_rgba8();
+        assert_eq!(img_a.get_pixel(0, 0).0, [220, 20, 20, 255]);
+        assert_eq!(img_b.get_pixel(0, 0).0, [20, 40, 220, 255]);
+
+        router.shutdown().await;
+    }
+
+    #[test]
+    fn w3b_r4_05_operator_session_uses_supervisor_remaining_milliseconds() {
+        use crate::skydive_cli::{SkydiveConnectOptions, SkydiveRuntimeOptions};
+        let mut runtime = SkydiveRuntimeOptions::from(SkydiveConnectOptions {
+            endpoint: "http://localhost".into(),
+            media_mode: None,
+            model: "sky".into(),
+            prompt: None,
+            ipc_endpoint: PathBuf::new(),
+            headless: true,
+            state_db: None,
+            primary_dot_lookup: false,
+            record_trace: None,
+            timeout_secs: Some(1),
+            video: Default::default(),
+        });
+        assert_eq!(runtime.session_timeout(), Some(Duration::from_secs(1)));
+        for (remaining, expected) in [(30_000, Some(30_000)), (26_999, Some(26_999)), (0, None)] {
+            runtime.operator_timeout_ms = Some(remaining);
+            assert_eq!(runtime.session_timeout(), expected.map(Duration::from_millis));
+        }
+    }
+
+    #[tokio::test]
+    async fn r4_08_resolve_contract_targets_pins_auto_without_clobbering_explicit_phone() {
+        use cua_devices::{
+            ActionStep, AdapterConnectOutput, AdapterObserveOutput, AdapterStepOutcome, CapabilityState, ConnectionPhase,
+            ConnectionState, ControlState, CoordinateMode, DeviceAdapter, DeviceError, DeviceKind, DeviceRuntime,
+            FrameTransform, ObserveOptions, TargetGeometry, TargetOrigin, TargetPresence, TargetRecord, WriteFence,
+            canonical_domains_for_target, now_unix_ms,
+        };
+        use deskdive::daemon::{
+            EvidenceMode, OperatorEnginePreference, OperatorMode, OperatorSurfaceTile, OperatorSurfaces,
+            OperatorTaskContract, SurfaceLayoutPreference, SurfaceTileMode,
+        };
+        use std::collections::BTreeMap;
+        use std::future::Future;
+        use std::pin::Pin;
+        use tokio_util::sync::CancellationToken;
+
+        type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+        struct TwoPhonesAdapter(Option<Arc<AtomicU64>>);
+        impl DeviceAdapter for TwoPhonesAdapter {
+            fn adapter_id(&self) -> &'static str {
+                "android-phone"
+            }
+
+            fn owns_target(&self, target_key: &str) -> bool {
+                target_key.starts_with("phone:") || target_key.starts_with("uu-device:")
+            }
+
+            fn discover_targets(
+                &self,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'_, Result<Vec<TargetRecord>, DeviceError>> {
+                Box::pin(async {
+                    let mk = |serial: &str, ready: bool| TargetRecord {
+                        key: format!("phone:{serial}"),
+                        aliases: vec![serial.to_owned()],
+                        kind: DeviceKind::AndroidPhone,
+                        label: format!("Phone {serial}"),
+                        origin: TargetOrigin::Discovered,
+                        saved: false,
+                        endpoints: Vec::new(),
+                        presence: TargetPresence::Online,
+                        connection: ConnectionState {
+                            phase: if ready {
+                                ConnectionPhase::Ready
+                            } else {
+                                ConnectionPhase::Detached
+                            },
+                            generation: 1,
+                            live_ref: Some(serial.to_owned()),
+                            transport: Some("usb".to_owned()),
+                            reason: None,
+                        },
+                        caps: CapabilityState {
+                            supported: vec!["observe".to_owned(), "act".to_owned()],
+                            usable: vec!["observe".to_owned(), "act".to_owned()],
+                            blocked_by: BTreeMap::new(),
+                        },
+                        last_verified_at_ms: Some(now_unix_ms()),
+                        stale_since_ms: None,
+                        geometry: None,
+                        input_domains: canonical_domains_for_target(&format!("phone:{serial}")),
+                        control: ControlState::default(),
+                        revision: 1,
+                    };
+                    let address = "10.0.0.2:5555";
+                    let generation = self.0.as_ref().map(|id| id.load(std::sync::atomic::Ordering::Acquire));
+                    let mut tcp = mk(if generation == Some(5) { "DEMO_PHONE_02" } else { address }, true);
+                    tcp.connection.live_ref = Some(address.into());
+                    tcp.connection.transport = Some("tcp".into());
+                    if let Some(generation) = generation {
+                        tcp.connection.generation = generation;
+                        return Ok(vec![tcp]);
+                    }
+                    // Alphabetically A < Z, but A is Disconnected while Z is Ready -> auto MUST pick Z!
+                    let mut wireless = mk("Z_READY", true);
+                    wireless.connection.live_ref = Some("192.168.1.50:5555".into());
+                    wireless.connection.transport = Some("tcp".into());
+                    let mut uu = mk("X", true);
+                    uu.kind = DeviceKind::UuRemote;
+                    uu.key = "uu-device:X".into();
+                    uu.input_domains = canonical_domains_for_target(&uu.key);
+                    Ok(vec![tcp, mk("A_FIRST", false), wireless, uu])
+                })
+            }
+
+            fn connect(
+                &self,
+                target_key: &str,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'_, Result<AdapterConnectOutput, DeviceError>> {
+                let key = target_key.to_owned();
+                Box::pin(async move {
+                    Err(DeviceError::UnsupportedCapability {
+                        capability: format!("connect:{key}"),
+                    })
+                })
+            }
+
+            fn disconnect(&self, _target_key: &str, _cancel: CancellationToken) -> BoxFuture<'_, Result<(), DeviceError>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn observe(
+                &self,
+                target_key: &str,
+                _options: &ObserveOptions,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'_, Result<AdapterObserveOutput, DeviceError>> {
+                let key = target_key.to_owned();
+                Box::pin(async move {
+                    Err(DeviceError::UnsupportedCapability {
+                        capability: format!("observe:{key}"),
+                    })
+                })
+            }
+
+            fn execute_steps(
+                &self,
+                _target_key: &str,
+                _geometry: &TargetGeometry,
+                _observation_id: u64,
+                _frame_transform: Option<&FrameTransform>,
+                _write_fence: Option<&WriteFence>,
+                _coordinate_mode: CoordinateMode,
+                _steps: &[ActionStep],
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'_, AdapterStepOutcome> {
+                Box::pin(async {
+                    AdapterStepOutcome::FailedBeforeDispatch {
+                        completed_steps: 0,
+                        error_code: "unsupported".to_owned(),
+                        error_message: "mock".to_owned(),
+                    }
+                })
+            }
+
+            fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DeviceError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let rt = DeviceRuntime::new_in_memory();
+        rt.register_adapter(Arc::new(TwoPhonesAdapter(None)));
+        rt.refresh_adapter("android-phone", CancellationToken::new())
+            .await
+            .expect("refresh mock adapter");
+
+        let runner = FormBOperatorRunner::new().with_device_runtime(Arc::clone(&rt));
+        let contract = OperatorTaskContract {
+            schema_version: deskdive::daemon::OPERATOR_SCHEMA_VERSION,
+            goal: "check both phones".into(),
+            mode: OperatorMode::Execute,
+            acceptance_criteria: Vec::new(),
+            allowed_side_effects: Vec::new(),
+            forbidden_actions: Vec::new(),
+            target: None,
+            surfaces: Some(OperatorSurfaces {
+                layout: SurfaceLayoutPreference::Split,
+                main: Some("P1".into()),
+                tiles: vec![
+                    OperatorSurfaceTile {
+                        id: "P1".into(),
+                        tile_ref: "phone:A_FIRST".into(),
+                        mode: SurfaceTileMode::Direct,
+                    },
+                    OperatorSurfaceTile {
+                        id: "P2".into(),
+                        tile_ref: "phone:auto".into(),
+                        mode: SurfaceTileMode::Direct,
+                    },
+                ],
+            }),
+            engine: OperatorEnginePreference::Auto,
+            provider: None,
+            model: None,
+            reasoning_effort: None,
+            context_mode: None,
+            tools: None,
+            skills: Vec::new(),
+            budget: None,
+            caller_context: None,
+            resume_from: None,
+            evidence_mode: EvidenceMode::default(),
+        };
+
+        let resolved = runner
+            .resolve_contract_targets(&contract, &AppConfig::default())
+            .await
+            .expect("resolve contract targets");
+        let tiles = &resolved.contract.surfaces.as_ref().expect("surfaces").tiles;
+        assert_eq!(tiles[0].tile_ref, "phone:A_FIRST");
+        assert_eq!(
+            tiles[1].tile_ref, "phone:Z_READY",
+            "phone:auto must pin to Z_READY rather than colliding with alphabetically first phone:A_FIRST"
+        );
+        let plan = resolve_target_plan(&resolved.contract, &resolved.resources, OperatorEngine::Skydive)
+            .expect("resolve target plan");
+        assert_eq!(plan.targets[0].target, "phone:A_FIRST");
+        assert_eq!(plan.targets[1].target, "phone:Z_READY");
+        let mut single = contract.clone();
+        single.surfaces = None;
+        single.target = Some(Some("phone:192.168.1.50:5555".into()));
+        let wireless = runner
+            .resolve_contract_targets(&single, &AppConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(wireless.contract.target_str(), Some("phone:Z_READY"));
+        assert_eq!(wireless.resources[0].key, OperatorResourceKey::Phone("Z_READY".into()));
+
+        let device = DeviceRuntime::new_in_memory();
+        let transport_id = Arc::new(AtomicU64::new(4));
+        device.register_adapter(Arc::new(TwoPhonesAdapter(Some(transport_id.clone()))));
+        let tcp_runner = FormBOperatorRunner::new().with_device_runtime(device);
+        for generation in [4, 5] {
+            transport_id.store(generation, std::sync::atomic::Ordering::Release);
+            for target in ["phone:auto", "phone:10.0.0.2:5555"] {
+                single.target = Some(Some(target.into()));
+                let result = tcp_runner.resolve_contract_targets(&single, &AppConfig::default()).await;
+                if generation == 4 {
+                    assert_eq!(result.unwrap_err().code, "target_unavailable");
+                } else {
+                    let resolved = result.unwrap();
+                    assert_eq!(resolved.contract.target_str(), Some("phone:DEMO_PHONE_02"));
+                    assert_eq!(resolved.resources.len(), 1);
+                    assert_eq!(resolved.resources[0].key, OperatorResourceKey::Phone("DEMO_PHONE_02".into()));
+                }
+            }
+        }
+
+        // RFB 3.8 handshake and one raw 8x6 frame (wave3a_assembly_contract.rs:320).
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.write_all(b"RFB 003.008\n").await.unwrap();
+            let mut version = [0; 12];
+            socket.read_exact(&mut version).await.unwrap();
+            assert_eq!(&version, b"RFB 003.008\n");
+            socket.write_all(&[1, 1]).await.unwrap();
+            assert_eq!(socket.read_u8().await.unwrap(), 1);
+            socket.write_u32(0).await.unwrap();
+            socket.read_u8().await.unwrap();
+            let mut init = vec![0, 8, 0, 6, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 0, 8, 16, 0, 0, 0];
+            init.extend_from_slice(b"\0\0\0\x04work");
+            socket.write_all(&init).await.unwrap();
+            loop {
+                match socket.read_u8().await.unwrap() {
+                    0 => {
+                        socket.read_exact(&mut [0; 19]).await.unwrap();
+                    }
+                    2 => {
+                        socket.read_u8().await.unwrap();
+                        let n = usize::from(socket.read_u16().await.unwrap());
+                        socket.read_exact(&mut vec![0; 4 * n]).await.unwrap();
+                    }
+                    3 => {
+                        socket.read_exact(&mut [0; 9]).await.unwrap();
+                        let mut frame = vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 8, 0, 6, 0, 0, 0, 0];
+                        frame.extend_from_slice(&[16, 144, 192, 255].repeat(48));
+                        socket.write_all(&frame).await.unwrap();
+                        return socket;
+                    }
+                    other => panic!("unexpected RFB client message {other}"),
+                }
+            }
+        });
+        rt.register_adapter(Arc::new(cua_devices::RfbPveDeviceAdapter::new(rt.store())));
+        let connected = rt
+            .lifecycle(
+                cua_devices::LifecycleRequest {
+                    target: "vnc:work-alias".into(),
+                    op: cua_devices::LifecycleOp::Connect,
+                    owner: "operator-test".into(),
+                    call_id: "connect".into(),
+                    scope: "default".into(),
+                    address: Some(address.to_string()),
+                    ssh_host: None,
+                    credential_ref: None,
+                    session_id: None,
+                    wait_ms: Some(5000),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let _socket = tokio::time::timeout(Duration::from_secs(5), peer)
+            .await
+            .unwrap()
+            .unwrap();
+        let record = connected.record.unwrap();
+        assert!(record.aliases.is_empty());
+        assert_eq!(
+            record.input_domains,
+            vec![cua_contract::PhysicalDomainKey::Remote(format!("vnc:{address}"))]
+        );
+        let mut remotes = contract;
+        let tiles = &mut remotes.surfaces.as_mut().unwrap().tiles;
+        tiles[0].tile_ref = "remote:X".into();
+        tiles[1].tile_ref = "remote:vnc:work-alias".into();
+        let resolved = runner
+            .resolve_contract_targets(&remotes, &AppConfig::default())
+            .await
+            .unwrap();
+        let plan = resolve_target_plan(&resolved.contract, &resolved.resources, OperatorEngine::Skydive).unwrap();
+        assert_eq!(plan.targets[0].target, "remote:uu-device:X");
+        assert_eq!(plan.targets[1].target, "remote:vnc:work-alias");
+        assert_eq!(
+            resolved.resources.into_iter().map(|r| r.key).collect::<Vec<_>>(),
+            vec![
+                OperatorResourceKey::Remote("uu-device:X".into()),
+                OperatorResourceKey::Local,
+                OperatorResourceKey::Remote(format!("vnc:{address}")),
+            ]
+        );
     }
 }

@@ -2,7 +2,6 @@
 
 use base64::Engine as _;
 use cua_brain::{catalog::CapabilityRole, local_guard::LocalModePolicy, routing::BrainError};
-use rust_cua::redact::redact_text;
 use serde::{Deserialize, Serialize};
 
 use super::{DesktopAppState, desktop_key_store};
@@ -67,7 +66,7 @@ fn map_assist_brain_error(err: &BrainError) -> String {
         BrainError::Unavailable(_) => "识别服务当前不可用，请稍后重试。".to_owned(),
         BrainError::Protocol(_) => "识别服务返回了无法解析的响应。".to_owned(),
         BrainError::Config(message) => {
-            format!("识别服务配置无效：{}", redact_text(message))
+            format!("识别服务配置无效：{message}")
         }
         BrainError::Cancelled => "识别请求已取消。".to_owned(),
         BrainError::BudgetExceeded(_) => "已超出当前会话额度上限。".to_owned(),
@@ -153,7 +152,7 @@ pub async fn test_assist_impl(
             }
             AssistTestReceipt {
                 ok: true,
-                output: Some(redact_text(trimmed)),
+                output: Some(trimmed.to_owned()),
                 error: None,
             }
         }

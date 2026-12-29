@@ -360,12 +360,12 @@ impl Default for EffectiveDelivery {
             progress_ttl_ms: 0,
             progress_min_interval_ms: 0,
             progress_dedupe_ms: 0,
-            max_text_bytes: 4_096,
+            max_text_bytes: 262_144,
             max_artifact_bytes: 32_768,
             pending_limit: 16,
             protected_reserve: 4,
             visible_items: 12,
-            visible_bytes: 16_384,
+            visible_bytes: 524_288,
             label_readout: false,
             label_match_ms: 2_000,
             tts: EffectiveTts::default(),
@@ -519,20 +519,11 @@ fn validate_device_id(field: &str, value: &str) -> Result<(), DeliveryValidation
 }
 
 impl EffectiveDelivery {
-    /// Strict validation of all §4 bounds; never silently clamps.
+    /// Validate delivery invariants; `0` means unlimited/auto on byte and timeout caps.
+    ///
+    /// Uninstalled or uncompiled TTS/sink backends are accepted at config-validation time
+    /// and probed/degraded honestly at runtime instead of rejecting the entire config.
     pub fn validate(&self) -> Result<(), DeliveryValidationError> {
-        if self.max_text_bytes == 0 {
-            return Err(DeliveryValidationError::new(
-                "delivery.max_text_bytes",
-                "must be greater than 0",
-            ));
-        }
-        if self.max_artifact_bytes == 0 {
-            return Err(DeliveryValidationError::new(
-                "delivery.max_artifact_bytes",
-                "must be greater than 0",
-            ));
-        }
         if self.pending_limit == 0 {
             return Err(DeliveryValidationError::new(
                 "delivery.pending_limit",
@@ -551,14 +542,18 @@ impl EffectiveDelivery {
                 "must be greater than 0",
             ));
         }
-        let min_visible_bytes = self
-            .max_text_bytes
-            .saturating_add(MIN_WINDOW_METADATA_BYTES);
-        if self.visible_bytes < min_visible_bytes {
-            return Err(DeliveryValidationError::new(
-                "delivery.visible_bytes",
-                format!("must be at least max_text_bytes + {MIN_WINDOW_METADATA_BYTES} ({min_visible_bytes})"),
-            ));
+        if self.max_text_bytes > 0 && self.visible_bytes > 0 {
+            let min_visible_bytes = self
+                .max_text_bytes
+                .saturating_add(MIN_WINDOW_METADATA_BYTES);
+            if self.visible_bytes < min_visible_bytes {
+                return Err(DeliveryValidationError::new(
+                    "delivery.visible_bytes",
+                    format!(
+                        "must be 0 (unlimited) or at least max_text_bytes + {MIN_WINDOW_METADATA_BYTES} ({min_visible_bytes})"
+                    ),
+                ));
+            }
         }
         if self.tts.synthesis_parallelism == 0 {
             return Err(DeliveryValidationError::new(
@@ -604,48 +599,15 @@ impl EffectiveDelivery {
                 ));
             }
         }
-        if matches!(
-            self.tts.backend,
-            TtsBackendKind::Elevenlabs | TtsBackendKind::Bridge
-        ) {
-            return Err(DeliveryValidationError::new(
-                "delivery.tts.backend",
-                "selected TTS backend is not installed in this build",
-            ));
-        }
-        if self.sinks.toast {
-            return Err(DeliveryValidationError::new(
-                "delivery.sinks.toast",
-                "toast sink backend is not installed",
-            ));
-        }
-        if self.sinks.chime {
-            return Err(DeliveryValidationError::new(
-                "delivery.sinks.chime",
-                "chime sink backend is not installed",
-            ));
-        }
-        if self.sinks.webhook {
-            return Err(DeliveryValidationError::new(
-                "delivery.sinks.webhook",
-                "webhook sink backend is not installed",
-            ));
-        }
-        if self.sinks.im {
-            return Err(DeliveryValidationError::new(
-                "delivery.sinks.im",
-                "im sink backend is not installed",
-            ));
-        }
         Ok(())
     }
 }
 
 impl EffectiveAudioInput {
-    /// Validate §4 audio-input and duplex bounds.
+    /// Validate audio-input and duplex invariants.
     ///
-    /// Full-duplex `DuplexMode::AecDuplex` and `echo_tail_ms == 0` are freely configurable
-    /// (for headphones and unconstrained barge-in) without requiring loopback hardware gating.
+    /// Full-duplex `DuplexMode::AecDuplex`, `echo_tail_ms == 0`, `max_frame_age_ms == 0`,
+    /// `onset_* == 0`, and arbitrary `near_end_rms_ratio_pct` values are freely configurable.
     pub fn validate(&self, _aec_hardware_verified: bool) -> Result<(), DeliveryValidationError> {
         validate_device_id("audio_input.mic_device", &self.mic_device)?;
         validate_device_id("audio_input.system_device", &self.system_device)?;
@@ -655,36 +617,12 @@ impl EffectiveAudioInput {
                 "must not contain control characters",
             ));
         }
-        if self.max_frame_age_ms < 20 {
-            return Err(DeliveryValidationError::new(
-                "audio_input.max_frame_age_ms",
-                "must be at least 20 ms (one 20 ms frame)",
-            ));
-        }
-        if !(MIN_OPUS_BITRATE_BPS..=MAX_OPUS_BITRATE_BPS).contains(&self.opus_bitrate_bps) {
+        if self.opus_bitrate_bps != 0
+            && !(MIN_OPUS_BITRATE_BPS..=MAX_OPUS_BITRATE_BPS).contains(&self.opus_bitrate_bps)
+        {
             return Err(DeliveryValidationError::new(
                 "audio_input.opus_bitrate_bps",
-                format!("must be within {MIN_OPUS_BITRATE_BPS}..={MAX_OPUS_BITRATE_BPS}"),
-            ));
-        }
-        // `gate_timeout_ms == 0` disables the hard gate timeout; `echo_tail_ms == 0` disables
-        // post-playback echo tail delay for full-duplex / headset usage.
-        if self.duplex.onset_window_ms == 0 {
-            return Err(DeliveryValidationError::new(
-                "audio_input.duplex.onset_window_ms",
-                "must be greater than 0",
-            ));
-        }
-        if self.duplex.onset_voiced_ms == 0 {
-            return Err(DeliveryValidationError::new(
-                "audio_input.duplex.onset_voiced_ms",
-                "must be greater than 0",
-            ));
-        }
-        if self.duplex.near_end_rms_ratio_pct < 100 {
-            return Err(DeliveryValidationError::new(
-                "audio_input.duplex.near_end_rms_ratio_pct",
-                "must be at least 100%",
+                format!("must be 0 (auto) or within {MIN_OPUS_BITRATE_BPS}..={MAX_OPUS_BITRATE_BPS}"),
             ));
         }
         Ok(())
@@ -1137,12 +1075,12 @@ mod tests {
         assert_eq!(d.progress_ttl_ms, 0);
         assert_eq!(d.progress_min_interval_ms, 0);
         assert_eq!(d.progress_dedupe_ms, 0);
-        assert_eq!(d.max_text_bytes, 4_096);
+        assert_eq!(d.max_text_bytes, 262_144);
         assert_eq!(d.max_artifact_bytes, 32_768);
         assert_eq!(d.pending_limit, 16);
         assert_eq!(d.protected_reserve, 4);
         assert_eq!(d.visible_items, 12);
-        assert_eq!(d.visible_bytes, 16_384);
+        assert_eq!(d.visible_bytes, 524_288);
         assert!(!d.label_readout);
         assert_eq!(d.label_match_ms, 2_000);
         assert_eq!(d.tts.backend, TtsBackendKind::Disabled);
@@ -1426,6 +1364,78 @@ mod tests {
             )
             .is_ok()
         );
+
+        // Unlimited byte caps (`0`) and uncompiled TTS/sink backends must pass config validation
+        // so runtime capability probing can degrade honestly instead of rejecting the whole config.
+        let uncompiled_and_unlimited = DeliveryPatch {
+            max_text_bytes: Some(0),
+            max_artifact_bytes: Some(0),
+            visible_bytes: Some(0),
+            tts: Some(TtsPatch {
+                backend: Some(TtsBackendKind::Elevenlabs),
+                ..Default::default()
+            }),
+            sinks: Some(SinksPatch {
+                toast: Some(true),
+                chime: Some(true),
+                webhook: Some(true),
+                im: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let resolved_uncompiled = resolve_delivery_with_sources(
+            Some(&uncompiled_and_unlimited),
+            &BTreeMap::new(),
+            None,
+            None,
+            false,
+        )
+        .expect("0 byte caps and uncompiled TTS/sink backends must be accepted");
+        assert_eq!(resolved_uncompiled.effective.max_text_bytes, 0);
+        assert_eq!(
+            resolved_uncompiled.effective.tts.backend,
+            TtsBackendKind::Elevenlabs
+        );
+        assert!(resolved_uncompiled.effective.sinks.toast);
+        assert!(resolved_uncompiled.effective.sinks.im);
+
+        let bridge_tts = DeliveryPatch {
+            tts: Some(TtsPatch {
+                backend: Some(TtsBackendKind::Bridge),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(
+            resolve_delivery_with_sources(Some(&bridge_tts), &BTreeMap::new(), None, None, false)
+                .is_ok()
+        );
+
+        // Audio input allows 0 / wide values for max_frame_age_ms, onset_*, near_end_rms_ratio_pct.
+        let wide_audio = AudioInputPatch {
+            max_frame_age_ms: Some(0),
+            opus_bitrate_bps: Some(0),
+            duplex: Some(DuplexPatch {
+                onset_window_ms: Some(0),
+                onset_voiced_ms: Some(0),
+                near_end_rms_ratio_pct: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let resolved_wide_audio = resolve_audio_input_with_sources(
+            Some(&wide_audio),
+            &BTreeMap::new(),
+            None,
+            None,
+            false,
+        )
+        .expect("audio input must accept 0 / unconstrained thresholds");
+        assert_eq!(resolved_wide_audio.effective.max_frame_age_ms, 0);
+        assert_eq!(resolved_wide_audio.effective.duplex.onset_window_ms, 0);
+        assert_eq!(resolved_wide_audio.effective.duplex.onset_voiced_ms, 0);
+        assert_eq!(resolved_wide_audio.effective.duplex.near_end_rms_ratio_pct, 0);
     }
 
     #[test]

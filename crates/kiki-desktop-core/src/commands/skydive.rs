@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     DesktopAppState, change_config_impl, desktop_key_store, is_loopback_http_url, iso8601_from_unix_secs, key_in_use,
-    source_name, validate_config,
+    source_name,
 };
 use crate::{
     host::DesktopApp,
@@ -363,9 +363,22 @@ async fn commit_verified_relay(
             "cpr_relay" => SkydiveMediaMode::CprRelay,
             _ => SkydiveMediaMode::ServiceDefault,
         };
-        validate_config(config)
+        Ok(())
     })
-    .await;
+    .await
+    .and_then(|receipt| {
+        let relevant: Vec<_> = receipt
+            .rejected
+            .iter()
+            .filter(|f| f.path.starts_with("ui.skydive_gateway"))
+            .cloned()
+            .collect();
+        if relevant.is_empty() {
+            Ok(receipt)
+        } else {
+            Err(super::rejection(&relevant))
+        }
+    });
     match saved {
         Ok(receipt) => Ok(receipt.not_applied),
         Err(err) => {

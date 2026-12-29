@@ -85,11 +85,11 @@ fn parse_feedback_cause(value: &str) -> Result<FeedbackCause, &'static str> {
 
 #[derive(Clone, Parser)]
 #[command(
-    name = "rust-cua",
+    name = "kikidive",
     version,
     color = clap::ColorChoice::Never,
-    about = "Control your desktop and browser from one local service.",
-    after_help = "EXAMPLES\n  rust-cua run --prompt \"Summarize the active window\"\n  rust-cua mcp --print-config\n  rust-cua history list\n  rust-cua doctor"
+    about = "Control your desktop, phones, and remote machines from one local service.",
+    after_help = "EXAMPLES\n  kikidive run --prompt \"Summarize the active window\"\n  kikidive targets list --json\n  kikidive mcp --print-config\n  kikidive history list\n  kikidive doctor"
 )]
 pub struct Cli {
     /// Emit one machine-readable JSON result.
@@ -164,9 +164,14 @@ pub enum Command {
         #[command(subcommand)]
         action: TargetsAction,
     },
+    /// Inspect or explicitly clear a latched global Emergency Stop on the resident service.
+    Estop {
+        #[command(subcommand)]
+        action: cua_cli::EstopAction,
+    },
     /// Capture a PNG screenshot (with optional high-DPI zoom, grid/som overlay, and a11y).
     Observe(ObserveArgs),
-    /// Execute 1..16 deterministic mouse, keyboard, wait, or clipboard actions.
+    /// Execute 1..128 deterministic mouse, keyboard, wait, or clipboard actions.
     Act(ActArgs),
     /// List, focus, restore, or pin visible local desktop windows.
     Windows {
@@ -671,8 +676,9 @@ async fn launch_resident(
     hud: HudOptions,
     config_path: PathBuf,
     headless: bool,
-) -> Result<(DaemonServer, Arc<cua_devices::DeviceRuntime>), Error> {
-    crate::resident_daemon::launch_resident_daemon_with_device_runtime(
+    main_endpoint: &Path,
+) -> Result<(DaemonServer, crate::resident_daemon::MountedDeviceIpc), Error> {
+    crate::resident_daemon::launch_resident_with_host(
         app,
         hud,
         None,
@@ -680,6 +686,7 @@ async fn launch_resident(
         headless,
         false,
         crate::resident_daemon::Backends::default(),
+        main_endpoint,
     )
     .await
 }
@@ -1586,11 +1593,7 @@ async fn run_skydive(cli: &Cli, action: SkydiveAction) -> Result<(), Error> {
                     plan.includes_local_desktop() && runtime.desktop_input_enabled
                 });
             let e1_ready = needs_e1.then(|| e1_ready_hook(cli, runtime.connect.headless));
-            let summary = skydive_cli::run_connect_with_runtime_with_e1_ready(
-                runtime,
-                e1_ready,
-            )
-            .await?;
+            let summary = skydive_cli::run_connect_with_runtime_with_e1_ready(runtime, e1_ready).await?;
             match serde_json::to_value(&summary) {
                 Ok(value) if cli.json => print_result_localized(&value, true, Locale::En)?,
                 _ => {
@@ -2183,6 +2186,12 @@ async fn run_command(cli: &Cli, args: RunArgs) -> Result<(), Error> {
 }
 
 async fn execute(cli: Cli) -> Result<(), Error> {
+    if cli.config.is_some()
+        && matches!(&cli.command, Command::Targets { .. } | Command::Estop { .. })
+        && let Ok(status) = resident_status(&ipc_endpoint(&cli)).await
+    {
+        check_operator_config_identity_with_json(&cli, cli.json, &status)?;
+    }
     match cli.command.clone() {
         Command::Doctor(args) => {
             let app = app_config(&cli)?;
@@ -2201,28 +2210,69 @@ async fn execute(cli: Cli) -> Result<(), Error> {
         }
         Command::Console(args) => return run_console(&cli, args.port).await,
         Command::Targets { action } => {
-            return cua_cli::run_targets(action, &ipc_endpoint(&cli), cli.json).await;
+            return cua_cli::run_targets_with_config(
+                action,
+                &ipc_endpoint(&cli),
+                cli.config.as_deref(),
+                cli.json,
+            )
+            .await;
+        }
+        Command::Estop { action } => {
+            return cua_cli::run_estop_with_config(
+                action,
+                &ipc_endpoint(&cli),
+                cli.config.as_deref(),
+                cli.json,
+            )
+            .await;
         }
         Command::Observe(args) => {
-            return cua_cli::run_observe(args, &ipc_endpoint(&cli), cli.json).await;
+            return cua_cli::run_observe_with_config(
+                args,
+                &ipc_endpoint(&cli),
+                cli.config.as_deref(),
+                cli.json,
+            )
+            .await;
         }
         Command::Act(args) => {
             let endpoint = ipc_endpoint(&cli);
-            return cua_cli::run_act(args, &endpoint, cli.json, || async {
-                if crate::e1_client::E1Client::new(endpoint.clone())
-                    .status_full()
-                    .await
-                    .is_ok()
-                {
-                    return Ok(());
-                }
-                let _ = ensure_e1_service(&cli, true).await?;
-                Ok(())
-            })
+            let cfg_opt = cli.config.clone();
+            return cua_cli::run_act_with_config(
+                args,
+                &endpoint,
+                cfg_opt.as_deref(),
+                cli.json,
+                || async {
+                    if let Ok(status) = resident_status(&endpoint).await {
+                        check_operator_config_identity_with_json(&cli, cli.json, &status)?;
+                        return Ok(());
+                    }
+                    let _ = ensure_e1_service(&cli, true).await?;
+                    Ok(())
+                },
+            )
             .await;
         }
         Command::Windows { action } => {
-            return cua_cli::run_windows(action, cli.json).await;
+            let endpoint = ipc_endpoint(&cli);
+            let cfg_opt = cli.config.clone();
+            return cua_cli::run_windows_with_config(
+                action,
+                &endpoint,
+                cfg_opt.as_deref(),
+                cli.json,
+                || async {
+                    if let Ok(status) = resident_status(&endpoint).await {
+                        check_operator_config_identity_with_json(&cli, cli.json, &status)?;
+                        return Ok(());
+                    }
+                    let _ = ensure_e1_service(&cli, true).await?;
+                    Ok(())
+                },
+            )
+            .await;
         }
         Command::History { action } => {
             match action {
@@ -2259,22 +2309,14 @@ async fn execute(cli: Cli) -> Result<(), Error> {
                 DaemonAction::Run { headless } => {
                     let (config_path, app) = management_app_config(&cli)?;
                     let hud = cli.hud_options(&app);
-                    let (server, device_runtime) =
-                        launch_resident(app, hud, config_path.clone(), headless).await?;
                     let main_endpoint = ipc_endpoint(&cli);
-                    let mounted_device_ipc = crate::resident_daemon::mount_resident_device_ipc(
-                        &server,
-                        device_runtime,
-                        &main_endpoint,
-                        &config_path,
-                    )?;
+                    let (server, mounted_device_ipc) =
+                        launch_resident(app, hud, config_path, headless, &main_endpoint).await?;
                     let run_res =
                         deskdive::daemon::run_server_until_signal(main_endpoint, server.clone())
                             .await;
                     server.cancellation_token().cancel();
-                    mounted_device_ipc
-                        .shutdown(std::time::Duration::from_secs(10))
-                        .await;
+                    mounted_device_ipc.shutdown().await?;
                     match run_res? {
                         Some(ShutdownSignal::SigInt) => Err(Box::new(CodedError::status(
                             ExitStatusCode::SigInt,
@@ -2595,6 +2637,47 @@ fn validate_resident_daemon_for_start(
     Ok(())
 }
 
+fn submission_error(
+    code: &str,
+    message: String,
+    task: Option<Uuid>,
+    submission: Option<Uuid>,
+) -> deskdive::daemon::RequestError {
+    let err = deskdive::daemon::RequestError::new(code, message);
+    let mut err = match code {
+        // The sink returned Stored/Forwarded before commit_steer_submission failed.
+        "steer_persist_failed" => err.with_admitted(true),
+        "invalid_request"
+        | "invalid_contract"
+        | "id_conflict"
+        | "task_exists"
+        | "resource_busy"
+        | "task_running"
+        | "resume_unavailable"
+        | "operator_unavailable"
+        | "handoff_source_not_found"
+        | "handoff_required"
+        | "session_not_found"
+        | "reply_to_required"
+        | "stale_reply_to"
+        | "task_not_found"
+        | "task_not_running"
+        | "target_unavailable"
+        | "busy"
+        | "steer_unsupported"
+        | "queue_full"
+        | "emergency_stop_latched" => err.with_admitted(false),
+        _ => err,
+    };
+    if let Some(id) = task {
+        err = err.with_task_id(id);
+    }
+    if let Some(id) = submission {
+        err = err.with_submission_id(id);
+    }
+    err
+}
+
 fn check_operator_config_identity_with_json(
     cli: &Cli,
     json_stdout: bool,
@@ -2798,18 +2881,18 @@ fn send_operator_ipc<'a>(
             // For mutating write submissions (`!transport_error_admitted_false`, e.g.
             // `operator_start` / `operator_run_v2`), once connected the request bytes may
             // already have reached the daemon. A post-connect EOF/broken-pipe/reset/timeout
-            // MUST NEVER auto-replay and MUST NEVER claim `service_unavailable` + `admitted:false`.
+            // MUST NEVER auto-replay, MUST NEVER claim `service_unavailable` / `operator_v2_unsupported`
+            // with `admitted:false`, and MUST NOT append `operator_v2_unsupported` into `detail`
+            // (which would mislead downstream classifiers into treating unknown admission as
+            // pre-admission rejection, R7-03).
             if !transport_error_admitted_false && !is_pre_connect {
-                if let Ok(status) = resident_status(endpoint).await {
-                    check_operator_capability_with_json(json_stdout, &status, require_v2)?;
-                }
+                let detail = format!(
+                    "{io_err} (post-send disconnect; original request admission remains unknown)"
+                );
                 return Err(emit_operator_request_error_with_json(
                     json_stdout,
                     transport_error_exit,
-                    decorate(RequestError::new(
-                        transport_error_code,
-                        format!("{io_err}"),
-                    )),
+                    decorate(RequestError::new(transport_error_code, detail)),
                 ));
             }
             // Probe resident_status ONCE on transport failure to distinguish:
@@ -3022,6 +3105,9 @@ async fn operator_command(
                 if req.task_id.is_none() {
                     req.task_id = task_id;
                 }
+                if req.submission_id.is_none() {
+                    req.submission_id = Some(Uuid::new_v4());
+                }
                 if let Err(verr) = req.validate() {
                     return Err(emit_operator_request_error(
                         cli,
@@ -3051,6 +3137,9 @@ async fn operator_command(
                 let client = LocalIpcClient::new(endpoint.clone());
                 let ack = match resp {
                     IpcResponse::OperatorRunV2(ack) => ack,
+                    IpcResponse::OperatorRunError(err) => {
+                        return Err(emit_operator_request_error(cli, operator_error_exit(&err.error), err));
+                    }
                     IpcResponse::Busy { owner } => {
                         return Err(emit_operator_request_error(
                             cli,
@@ -3063,10 +3152,11 @@ async fn operator_command(
                         ));
                     }
                     IpcResponse::Error { code, message } => {
+                        let req_err = submission_error(&code, message, req_task_id, req_sub_id);
                         return Err(emit_operator_request_error(
                             cli,
                             operator_error_exit(&code),
-                            RequestError::new(code, message).with_admitted(false),
+                            req_err,
                         ));
                     }
                     _ => {
@@ -3941,9 +4031,7 @@ fn dispatch(cli: Cli) -> Result<(), Error> {
         )
         .init();
     let runtime = tokio::runtime::Runtime::new()?;
-    let result = runtime.block_on(execute(cli));
-    runtime.shutdown_background();
-    result
+    runtime.block_on(execute(cli))
 }
 
 fn classify(error: &Error) -> ExitStatusCode {
@@ -3990,7 +4078,6 @@ pub fn run_main(bin_name: &'static str) -> ExitCode {
         return match tokio::runtime::Runtime::new() {
             Ok(runtime) => {
                 let result = runtime.block_on(skydive_cli::run_worker_main(&args));
-                runtime.shutdown_background();
                 match result {
                     Ok(()) => ExitCode::SUCCESS,
                     Err(error) => {
@@ -4123,13 +4210,20 @@ mod tests {
         let _env_guard = EnvRestore::capture(&[
             "KIKIDIVE_HOME",
             "RUSTCUA_CONFIG_DIR",
+            "KIKI_DIVE_DEVICE_RUNTIME_FILE",
             "CPR_SKYDIVE_CLIENT_KEY",
             "SKYDIVE_OAUTH_TOKEN",
         ]);
-        // SAFETY: isolated dummy key for offline `build_production_runtime` credential presence check.
+        let lock_dir = tempfile::tempdir().expect("isolated device host lock dir");
+        // SAFETY: isolated dummy key + per-test device host lock/discovery path so this unit test
+        // never collides with a live user resident daemon holding the per-user DeviceHost lock.
         unsafe {
             std::env::set_var("CPR_SKYDIVE_CLIENT_KEY", "test-dummy-skydive-key");
             std::env::set_var("SKYDIVE_OAUTH_TOKEN", "test-dummy-skydive-token");
+            std::env::set_var(
+                "KIKI_DIVE_DEVICE_RUNTIME_FILE",
+                lock_dir.path().join("device-ipc.runtime.json"),
+            );
             std::env::remove_var("RUSTCUA_CONFIG_DIR");
         }
 
@@ -4187,15 +4281,17 @@ mod tests {
             )
             .await
             .expect("build_production_runtime");
-            let profile = runtime
+            let phone_handle = runtime
                 .mounted_phone_runtime
-                .expect("mounted_phone_runtime")
+                .expect("mounted_phone_runtime");
+            let profile = phone_handle
                 .in_process_runtime()
                 .expect("in-process phone runtime")
                 .android_adapter()
                 .expect("android adapter")
                 .config()
                 .humanize_profile;
+            phone_handle.dispose().await;
             (mgmt_path, cfg_override, profile)
         }
 
@@ -4233,13 +4329,18 @@ mod tests {
         );
         // Falsifiability check: prove that forwarding `Some(&mgmt_d)` (the pre-fix bug) would
         // silently fall back to `Balanced` because `legacy_only_dir/config.toml` does not exist.
-        let buggy_profile = crate::surfaces::phone::PhoneRuntimeHandle::attach_for_config(&mgmt_d, false)
+        let buggy_handle =
+            crate::surfaces::phone::PhoneRuntimeHandle::open_or_attach_with_config(&mgmt_d, false)
+                .await
+                .expect("buggy handle");
+        let buggy_profile = buggy_handle
             .in_process_runtime()
             .expect("buggy in-process rt")
             .android_adapter()
             .expect("buggy adapter")
             .config()
             .humanize_profile;
+        buggy_handle.dispose().await;
         assert_eq!(
             buggy_profile,
             HumanizeProfile::Balanced,
@@ -4316,14 +4417,20 @@ mod tests {
             deskdive::config::resolve_readable_config_toml(both_dir.path())
                 .expect("resolve both_dir readable config");
         assert!(!is_legacy_c && readable_c == both_dir.path().join("config.toml"));
-        let profile_c =
-            crate::surfaces::phone::PhoneRuntimeHandle::attach_for_config(&readable_c, false)
-                .in_process_runtime()
-                .expect("both_dir in-process rt")
-                .android_adapter()
-                .expect("both_dir adapter")
-                .config()
-                .humanize_profile;
+        let handle_c = crate::surfaces::phone::PhoneRuntimeHandle::open_or_attach_with_config(
+            &readable_c,
+            false,
+        )
+        .await
+        .expect("both_dir handle");
+        let profile_c = handle_c
+            .in_process_runtime()
+            .expect("both_dir in-process rt")
+            .android_adapter()
+            .expect("both_dir adapter")
+            .config()
+            .humanize_profile;
+        handle_c.dispose().await;
         assert_eq!(
             profile_c,
             HumanizeProfile::Fast,
@@ -4796,10 +4903,224 @@ brain = "ds_flash"
         assert_eq!(coded.exit, ExitStatusCode::Unavailable);
     }
 
+    #[tokio::test]
+    async fn micro_b_steer_commit_failure_carries_the_receiving_task_through_cli_json() {
+        use deskdive::daemon::{
+            OperatorPreparedRun, OperatorRunContext, OperatorRunner, OperatorStartError, OperatorSteerCommand,
+            OperatorSteerError, OperatorSteerSink, SteerDelivery,
+        };
+        use futures::future::BoxFuture;
+
+        // Run the CLI in a child so its real stdout is independently observable under libtest.
+        if let Ok(pipe) = std::env::var("KIKIDIVE_STEER_TEST_PIPE") {
+            let cli = Cli::parse_from([
+                "kikidive", "--json", "--ipc-endpoint", &pipe, "operator", "--no-auto-launch", "run",
+                "--task", "steer.json",
+            ]);
+            assert_eq!(classify(&execute(cli).await.unwrap_err()), ExitStatusCode::Runtime);
+            return;
+        }
+        struct Sink(tokio::sync::mpsc::UnboundedSender<OperatorSteerCommand>);
+        impl OperatorSteerSink for Sink {
+            fn steer(&self, cmd: OperatorSteerCommand) -> BoxFuture<'_, Result<SteerDelivery, OperatorSteerError>> {
+                self.0.send(cmd).unwrap();
+                Box::pin(async { Ok(SteerDelivery::Forwarded) })
+            }
+        }
+        struct Runner(Arc<Sink>);
+        impl OperatorRunner for Runner {
+            fn prepare(&self, _: OperatorRunContext) -> Result<OperatorPreparedRun, OperatorStartError> {
+                Ok(OperatorPreparedRun {
+                    engine: deskdive::daemon::OperatorEngine::Skydive,
+                    binding: None,
+                    effective_timeout_ms: None,
+                    steer_sink: self.0.clone(),
+                    run: Box::pin(std::future::pending()),
+                })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let (server, pipe) = isolated_cli_server(dir.path().join("config.toml"), &AppConfig::default()).await;
+        let server = server.with_operator(Arc::new(Runner(Arc::new(Sink(tx)))));
+        let ipc = deskdive::daemon::spawn_ipc_server(pipe.clone(), server.clone()).unwrap();
+        let client = LocalIpcClient::new(pipe.clone());
+        let request = serde_json::from_value(json!({"contract": {
+            "schema_version": 2, "engine": "skydive", "goal": "receive steer", "mode": "observe",
+            "target": "phone:Z", "acceptance_criteria": [{"id":"c1", "description":"read status"}]
+        }})).unwrap();
+        let start = client.request(IpcRequest::OperatorRunV2(request)).await.unwrap();
+        let IpcResponse::OperatorRunV2(ack) = start else { panic!("{start:?}") };
+        let db = rusqlite::Connection::open(dir.path().join("run/operator/index.sqlite3")).unwrap();
+        db.execute_batch("CREATE TRIGGER fail_rev BEFORE UPDATE OF rev ON turns BEGIN SELECT RAISE(ABORT, 'rev_write_denied'); END;").unwrap();
+        for preallocate in [false, true] {
+            let submission = Uuid::new_v4();
+            let mut envelope = json!({
+                "session_id": ack.session_id, "expected_task_id": ack.task_id, "delivery_mode":"steer",
+                "message":"inspect status", "submission_id": submission,
+            });
+            if preallocate {
+                envelope["task_id"] = json!(Uuid::new_v4());
+            }
+            std::fs::write(dir.path().join("steer.json"), envelope.to_string()).unwrap();
+            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .current_dir(dir.path())
+                .kill_on_drop(true)
+                .args([
+                    "--exact",
+                    "cli_entry::tests::micro_b_steer_commit_failure_carries_the_receiving_task_through_cli_json",
+                    "--nocapture",
+                ])
+                .env("KIKIDIVE_STEER_TEST_PIPE", &pipe)
+                .env("KIKIDIVE_HOME", dir.path());
+            #[cfg(windows)]
+            child.creation_flags(0x0800_0000);
+            let out = tokio::time::timeout(std::time::Duration::from_secs(12), child.output())
+                .await
+                .unwrap()
+                .unwrap();
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            assert!(out.status.success(), "{stdout} {}", String::from_utf8_lossy(&out.stderr));
+            let result = stdout
+                .lines()
+                .find_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .unwrap_or_else(|| panic!("{stdout}"));
+            assert_eq!(result["error"], "steer_persist_failed");
+            assert_eq!(result["ok"], false);
+            assert_eq!(result["admitted"], true);
+            assert_eq!(result["task_id"], json!(ack.task_id));
+            assert_eq!(result["submission_id"], json!(submission));
+            assert!(result["detail"].as_str().unwrap().contains("rev_write_denied"));
+            assert_eq!(received.try_recv().unwrap().submission_id, submission);
+            assert!(received.try_recv().is_err());
+        }
+        server.cancellation_token().cancel();
+        ipc.await.unwrap().unwrap();
+        server.release_operator_store();
+    }
+
+    #[test]
+    fn w3c_steer_persist_failed_preserves_delivery_and_ids() {
+        let task = Uuid::new_v4();
+        let submission = Uuid::new_v4();
+        for (code, admitted) in [
+            ("steer_persist_failed", Some(true)),
+            ("steer_timeout", None),
+            ("task_cancelling", None),
+            ("invalid_request", Some(false)),
+            ("id_conflict", Some(false)),
+        ] {
+            let err = submission_error(code, "test".into(), Some(task), Some(submission));
+            assert_eq!(err.admitted, admitted);
+            assert_eq!(err.task_id, Some(task));
+            assert_eq!(err.submission_id, Some(submission));
+        }
+    }
+
+    #[tokio::test]
+    async fn w3c_explicit_config_and_local_release_never_clear_another_authority() {
+        use crate::resident_daemon::*;
+        use cua_contract::{DomainArbiter, PhysicalDomainKey};
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("A.toml");
+        let b = dir.path().join("B.toml");
+        for path in [&a, &b] {
+            std::fs::write(path, "version = 1\n").unwrap();
+        }
+        let pipe = if cfg!(windows) {
+            PathBuf::from(format!(r"\\.\pipe\w3c-cli-{}", Uuid::new_v4()))
+        } else {
+            dir.path().join("ipc.sock")
+        };
+        let (server, mounted) = launch_resident_with_host(
+            Default::default(),
+            Default::default(),
+            Some(dir.path().to_owned()),
+            a.clone(),
+            true,
+            false,
+            Backends {
+                desktop: Some(Arc::new(desktop::FakeDesktop::new())),
+                audio: Some(Arc::new(deskdive::audio::MockAudio::new())),
+                ..Default::default()
+            },
+            &pipe,
+        )
+        .await
+        .unwrap();
+        let host = mounted.host();
+        let rt = host.runtime().unwrap();
+        let task = spawn_resident_ipc_servers(pipe.clone(), server.clone(), mounted)
+            .await
+            .unwrap();
+        let invoke = |cfg: &Path, args: &[&str]| {
+            let mut cli = Cli::parse_from(["kikidive", "--json"].into_iter().chain(args.iter().copied()));
+            cli.config = Some(cfg.into());
+            cli.ipc_endpoint = Some(pipe.clone());
+            execute(cli)
+        };
+        let on = ["targets", "takeover", "on", "--target", "local:primary"];
+        let off = ["targets", "takeover", "off", "--target", "local:primary"];
+        let clear = ["estop", "clear"];
+        let initial = resident_status(&pipe).await.unwrap().session.state;
+        for legacy in [false, true] {
+            let mut doc = host.discovery().unwrap().clone();
+            if legacy {
+                doc.config_path = None;
+            }
+            doc.write_atomic(&crate::device_runtime_file::resolve_device_runtime_file_path(&a))
+                .unwrap();
+            for args in [
+                &on[..],
+                &off[..],
+                &clear[..],
+                &["estop", "status"],
+                &["targets", "takeover", "status"],
+            ] {
+                let err = invoke(&b, args).await.unwrap_err();
+                assert_eq!(classify(&err), ExitStatusCode::Config);
+                assert_eq!(resident_status(&pipe).await.unwrap().session.state, initial);
+            }
+            assert!(cua_cli::connect_trusted_device_ipc(&pipe, Some(&b)).await.is_none());
+        }
+        invoke(&a, &on).await.unwrap();
+        assert_eq!(
+            rt.arbiter().control_state(&PhysicalDomainKey::Local).holder,
+            cua_devices::ControlHolder::Human
+        );
+        rt.emergency_stop("test").await;
+        invoke(&a, &off).await.unwrap();
+        assert_ne!(
+            rt.arbiter().control_state(&PhysicalDomainKey::Local).holder,
+            cua_devices::ControlHolder::Human
+        );
+        assert!(rt.arbiter().is_emergency_latched());
+        LocalIpcClient::new(pipe.clone()).request(IpcRequest::Resume).await.unwrap();
+        assert!(rt.arbiter().is_emergency_latched(), "Resume must not clear the global latch");
+        invoke(&a, &clear).await.unwrap();
+        assert!(!rt.arbiter().is_emergency_latched());
+        dispose_host(&host).await.unwrap();
+        assert!(resident_status(&pipe).await.is_ok());
+        assert!(invoke(&a, &off).await.is_err());
+        assert!(invoke(&a, &clear).await.is_err());
+        server.cancellation_token().cancel();
+        task.await.unwrap().unwrap();
+    }
+
     async fn spawn_isolated_cli_daemon(
         config_path: PathBuf,
         app: &AppConfig,
     ) -> (tokio::task::JoinHandle<io::Result<()>>, PathBuf) {
+        let (server, pipe) = isolated_cli_server(config_path, app).await;
+        let handle = deskdive::daemon::spawn_ipc_server(pipe.clone(), server).expect("spawn ipc");
+        (handle, pipe)
+    }
+
+    async fn isolated_cli_server(
+        config_path: PathBuf,
+        app: &AppConfig,
+    ) -> (deskdive::daemon::DaemonServer, PathBuf) {
         let env_dir = config_path.parent().expect("config parent").to_path_buf();
         let desktop: Arc<dyn deskdive::desktop::DesktopBackend> =
             Arc::new(deskdive::desktop::FakeDesktop::new());
@@ -4841,8 +5162,7 @@ brain = "ds_flash"
         } else {
             env_dir.join(format!("daemon-{}.sock", uuid::Uuid::new_v4().simple()))
         };
-        let handle = deskdive::daemon::spawn_ipc_server(pipe.clone(), server).expect("spawn ipc");
-        (handle, pipe)
+        (server, pipe)
     }
 
     #[tokio::test]

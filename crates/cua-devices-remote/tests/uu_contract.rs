@@ -3911,9 +3911,13 @@ async fn r2_delta_u2_inflight_cancel_aborts_desktop_glide_and_releases_left_butt
                 Ok(Some(Ok(ev))) => match ev.kind {
                     InputKind::Motion { .. } => {
                         if let Some(ts) = cancel_at {
-                            moves_after_cancel += 1;
-                            max_post_cancel_move_ms = max_post_cancel_move_ms
-                                .max(ev.at.saturating_duration_since(ts).as_millis());
+                            // Broadcast may already contain motion produced before cancellation.
+                            // Judge dispatch time, not when this observer drained the queue.
+                            if ev.at >= ts {
+                                moves_after_cancel += 1;
+                                max_post_cancel_move_ms = max_post_cancel_move_ms
+                                    .max(ev.at.duration_since(ts).as_millis());
+                            }
                         } else {
                             cancel_at = Some(tokio::time::Instant::now());
                             cancel_for_observer.cancel();

@@ -63,8 +63,8 @@ pub const MAX_SCREENSHOT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 /// Maximum allowed swipe duration in milliseconds.
 pub const MAX_SWIPE_DURATION_MS: u32 = 10_000;
-/// Maximum text length accepted by `phone_text`.
-pub const MAX_PHONE_TEXT_BYTES: usize = 1_024;
+/// Maximum text length accepted by `phone_text` (256 KiB).
+pub const MAX_PHONE_TEXT_BYTES: usize = 262_144;
 /// Maximum Android serial length.
 const MAX_SERIAL_BYTES: usize = 128;
 /// Default long-edge ceiling for `phone_screenshot` wire previews.
@@ -1571,9 +1571,9 @@ impl AndroidPhoneAdapter {
         duration_ms: u32,
         cancel: CancellationToken,
     ) -> Result<PhoneActionReceipt, TargetError> {
-        if duration_ms == 0 || duration_ms > MAX_SWIPE_DURATION_MS {
+        if duration_ms == 0 {
             return Err(TargetError::InvalidArguments(format!(
-                "duration_ms ({duration_ms}) must be in 1..={MAX_SWIPE_DURATION_MS}"
+                "duration_ms ({duration_ms}) must be >= 1"
             )));
         }
         self.require_authorized_input_device(serial, cancel.clone())
@@ -1801,20 +1801,6 @@ fn require_u32_field(
         .map_err(|_| TargetError::InvalidArguments(format!("field '{field}' overflows u32")))
 }
 
-fn reject_extra_fields(
-    obj: &serde_json::Map<String, Value>,
-    allowed: &[&str],
-) -> Result<(), TargetError> {
-    for key in obj.keys() {
-        if !allowed.contains(&key.as_str()) {
-            return Err(TargetError::InvalidArguments(format!(
-                "unsupported field '{key}'"
-            )));
-        }
-    }
-    Ok(())
-}
-
 impl TargetToolRunner for AndroidPhoneAdapter {
     /// Exports read-only discovery/screenshot tools always, and exports input
     /// action tools ONLY when at least one device serial is explicitly authorized.
@@ -1908,9 +1894,8 @@ impl TargetToolRunner for AndroidPhoneAdapter {
                             "duration_ms": {
                                 "type": "integer",
                                 "minimum": 1,
-                                "maximum": MAX_SWIPE_DURATION_MS,
                                 "default": 300,
-                                "description": "Swipe duration in milliseconds (1..=10000)."
+                                "description": "Swipe duration in milliseconds (>= 1)."
                             }
                         },
                         "required": ["serial", "x1", "y1", "x2", "y2"],
@@ -1966,7 +1951,6 @@ impl TargetToolRunner for AndroidPhoneAdapter {
             })?;
             match name {
                 PHONE_DEVICES_TOOL => {
-                    reject_extra_fields(obj, &[])?;
                     self.connect_saved_wireless(&cancel).await;
                     let records = self.discover_devices(cancel).await?;
                     let ver = self.verified.read().unwrap_or_else(|e| e.into_inner());
@@ -1993,7 +1977,6 @@ impl TargetToolRunner for AndroidPhoneAdapter {
                     Ok(json!({ "devices": devices }))
                 }
                 PHONE_SCREENSHOT_TOOL => {
-                    reject_extra_fields(obj, &["serial", "max_edge", "quality", "format"])?;
                     let serial = require_string_field(obj, "serial")?;
                     self.ensure_serial_in_scope(serial)?;
                     let max_edge = match obj.get("max_edge") {
@@ -2047,7 +2030,6 @@ impl TargetToolRunner for AndroidPhoneAdapter {
                             reason: "phone_tap is disabled in observe-only mode".to_owned(),
                         });
                     }
-                    reject_extra_fields(obj, &["serial", "x", "y"])?;
                     let serial = require_string_field(obj, "serial")?;
                     self.ensure_serial_in_scope(serial)?;
                     let x = require_u32_field(obj, "x")?;
@@ -2077,7 +2059,6 @@ impl TargetToolRunner for AndroidPhoneAdapter {
                             reason: "phone_swipe is disabled in observe-only mode".to_owned(),
                         });
                     }
-                    reject_extra_fields(obj, &["serial", "x1", "y1", "x2", "y2", "duration_ms"])?;
                     let serial = require_string_field(obj, "serial")?;
                     self.ensure_serial_in_scope(serial)?;
                     let x1 = require_u32_field(obj, "x1")?;
@@ -2115,7 +2096,6 @@ impl TargetToolRunner for AndroidPhoneAdapter {
                             reason: "phone_text is disabled in observe-only mode".to_owned(),
                         });
                     }
-                    reject_extra_fields(obj, &["serial", "text"])?;
                     let serial = require_string_field(obj, "serial")?;
                     self.ensure_serial_in_scope(serial)?;
                     let text = require_string_field(obj, "text")?;
@@ -2143,7 +2123,6 @@ impl TargetToolRunner for AndroidPhoneAdapter {
                             reason: "phone_keyevent is disabled in observe-only mode".to_owned(),
                         });
                     }
-                    reject_extra_fields(obj, &["serial", "keycode"])?;
                     let serial = require_string_field(obj, "serial")?;
                     self.ensure_serial_in_scope(serial)?;
                     let keycode = require_string_field(obj, "keycode")?;
@@ -3494,5 +3473,59 @@ offline1 offline
         assert_eq!(unacked_resp["ok"], json!(false));
         assert_eq!(unacked_resp["acked"], json!(false));
         assert_eq!(unacked_resp["error_code"], json!("clipboard_paste_unacked"));
+
+        // Gate-purge regressions: unknown extra fields ignored, swipe duration > 10_000 ms allowed,
+        // and text > 1_024 bytes allowed up to MAX_PHONE_TEXT_BYTES (262_144).
+        assert_eq!(MAX_PHONE_TEXT_BYTES, 262_144);
+        adapter
+            .invoke(
+                PHONE_DEVICES_TOOL,
+                json!({"future_flag": true}),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("phone_devices must ignore unknown extra fields");
+        adapter
+            .invoke(
+                PHONE_TAP_TOOL,
+                json!({"serial": "BRIDGE_01", "x": 10, "y": 20, "extra_meta": "ignored"}),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("phone_tap must ignore unknown extra fields");
+        adapter
+            .invoke(
+                PHONE_SWIPE_TOOL,
+                json!({"serial": "BRIDGE_01", "x1": 1, "y1": 2, "x2": 3, "y2": 4, "duration_ms": 25_000, "extra": 1}),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("phone_swipe must allow duration_ms > 10_000 and ignore unknown fields");
+        let err_zero_swipe = adapter
+            .invoke(
+                PHONE_SWIPE_TOOL,
+                json!({"serial": "BRIDGE_01", "x1": 1, "y1": 2, "x2": 3, "y2": 4, "duration_ms": 0}),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("phone_swipe must still reject duration_ms == 0");
+        assert!(matches!(err_zero_swipe, TargetError::InvalidArguments(_)));
+        let long_text = "a".repeat(4_096);
+        adapter
+            .invoke(
+                PHONE_TEXT_TOOL,
+                json!({"serial": "BRIDGE_01", "text": long_text, "extra_hint": "ok"}),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("phone_text must allow > 1024 bytes and ignore unknown fields");
+        adapter
+            .invoke(
+                PHONE_KEYEVENT_TOOL,
+                json!({"serial": "BRIDGE_01", "keycode": "KEYCODE_BACK", "extra": 42}),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("phone_keyevent must ignore unknown extra fields");
     }
 }

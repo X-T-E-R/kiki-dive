@@ -113,7 +113,7 @@ async fn live_readonly_4k_multimonitor_topology_and_passive_capture() {
                 coordinate_mode: CoordinateMode::Normalized1000,
                 steps: vec![ActionStep::Move { x: 500.0, y: 500.0 }],
                 observe_after: false,
-                override_soft_takeover: false,
+                override_human_takeover: Some(false),
             },
             CancellationToken::new(),
         )

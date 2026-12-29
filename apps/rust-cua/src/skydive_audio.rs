@@ -15,7 +15,7 @@
 //! sends `audio_clear` and acknowledges the gate.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cua_brain::skydive::protocol::AUDIO_CLEAR_FRAME;
@@ -34,10 +34,10 @@ use tokio_util::sync::CancellationToken;
 
 /// One Opus uplink frame duration at 48 kHz (`960 / 48_000 = 20 ms`).
 pub const UPLINK_FRAME_DURATION_MS: u64 = 20;
-/// Absolute PCM peak threshold for local near-end barge-in detection.
+/// Default absolute PCM peak threshold for local near-end barge-in detection.
 pub const LOCAL_BARGE_IN_PEAK_THRESHOLD: i16 = 3_000;
-/// Hold window applied when local near-end voice triggers barge-in.
-pub const LOCAL_BARGE_IN_HOLD_MS: u64 = 500;
+/// Legacy default fallback hold window; production reuses `EffectiveAudioInput.duplex.mic_priority_hold_ms`.
+pub const LOCAL_BARGE_IN_HOLD_MS: u64 = 400;
 
 /// Retry-free configuration for one Skydive audio uplink.
 #[derive(Clone)]
@@ -46,6 +46,8 @@ pub struct SkydiveAudioUplinkConfig {
     /// Resolved effective audio input (mic/system mode, devices, typing pause,
     /// duplex barge-in and echo/gate timing) from the canonical config resolver.
     pub audio: EffectiveAudioInput,
+    /// Configurable absolute PCM peak threshold for local near-end barge-in detection.
+    pub barge_in_peak_threshold: u16,
     pub clock: Arc<dyn DeliveryClock>,
 }
 
@@ -54,6 +56,7 @@ impl Default for SkydiveAudioUplinkConfig {
         Self {
             session_id: String::new(),
             audio: EffectiveAudioInput::default(),
+            barge_in_peak_threshold: LOCAL_BARGE_IN_PEAK_THRESHOLD.unsigned_abs(),
             clock: Arc::new(SystemDeliveryClock::new()),
         }
     }
@@ -91,7 +94,14 @@ impl SkydiveAudioUplinkConfig {
     }
 }
 
-type InjectedStream = Arc<Mutex<Option<BoxStream<'static, Result<Pcm, AudioError>>>>>;
+type CaptureStream = BoxStream<'static, Result<Pcm, AudioError>>;
+type InjectedStream = Arc<Mutex<Option<CaptureStream>>>;
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UplinkActivity {
+    pub microphone: bool,
+    pub system: bool,
+}
 
 /// PCM source feeding the uplink: a real platform backend or a deterministic
 /// injected stream used by tests and replay harnesses.
@@ -127,13 +137,44 @@ pub enum AudioUplinkError {
     Transport(String),
 }
 
-/// Live counters for one uplink task.
-#[derive(Clone, Default)]
+/// Live configuration hot-update message for an active SkyDive audio uplink.
+#[derive(Debug)]
+pub struct AudioUplinkLiveUpdate {
+    pub audio: EffectiveAudioInput,
+    pub barge_in_peak_threshold: Option<u16>,
+    /// Optional completion channel receiving the exact outcome (`Ok(warning)` -> `None` on
+    /// clean rebind, `Some(msg)` when a device was rejected and the previous source kept).
+    pub reply: Option<tokio::sync::oneshot::Sender<Option<String>>>,
+}
+
+/// Live counters and hot-rebind channel for one uplink task.
+#[derive(Clone)]
 pub struct AudioUplinkController {
     frames_captured: Arc<AtomicU64>,
     frames_sent: Arc<AtomicU64>,
     frames_dropped: Arc<AtomicU64>,
     audio_clears_sent: Arc<AtomicU64>,
+    first_valid_uplink_seen: Arc<AtomicBool>,
+    first_valid_uplink_notify: Arc<tokio::sync::Notify>,
+    activity: tokio::sync::watch::Sender<UplinkActivity>,
+    update_tx: Arc<Mutex<Option<mpsc::UnboundedSender<AudioUplinkLiveUpdate>>>>,
+    last_rebind_warning: Arc<Mutex<Option<String>>>,
+}
+
+impl Default for AudioUplinkController {
+    fn default() -> Self {
+        Self {
+            frames_captured: Arc::new(AtomicU64::new(0)),
+            frames_sent: Arc::new(AtomicU64::new(0)),
+            frames_dropped: Arc::new(AtomicU64::new(0)),
+            audio_clears_sent: Arc::new(AtomicU64::new(0)),
+            first_valid_uplink_seen: Arc::new(AtomicBool::new(false)),
+            first_valid_uplink_notify: Arc::new(tokio::sync::Notify::new()),
+            activity: tokio::sync::watch::channel(UplinkActivity::default()).0,
+            update_tx: Arc::new(Mutex::new(None)),
+            last_rebind_warning: Arc::new(Mutex::new(None)),
+        }
+    }
 }
 
 impl AudioUplinkController {
@@ -157,12 +198,135 @@ impl AudioUplinkController {
         self.audio_clears_sent.load(Ordering::Relaxed)
     }
 
+    #[must_use]
+    pub fn has_first_valid_uplink(&self) -> bool {
+        self.first_valid_uplink_seen.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn has_first_valid_mic_uplink(&self) -> bool {
+        self.activity.borrow().microphone
+    }
+
+    #[must_use]
+    pub fn has_first_valid_system_uplink(&self) -> bool {
+        self.activity.borrow().system
+    }
+
+    /// Resolves once at least one valid audio uplink frame (either source) has been sent.
+    pub async fn wait_first_valid_uplink(&self) {
+        if self.first_valid_uplink_seen.load(Ordering::Acquire) {
+            return;
+        }
+        let notified = self.first_valid_uplink_notify.notified();
+        if self.first_valid_uplink_seen.load(Ordering::Acquire) {
+            return;
+        }
+        notified.await;
+    }
+
+    /// Resolves once at least one valid microphone frame has been captured and sent (R5-03).
+    pub async fn wait_first_valid_mic_uplink(&self) {
+        let _ = self.subscribe_activity().wait_for(|s| s.microphone).await;
+    }
+
+    /// Resolves once at least one valid system-loopback frame has been captured and sent (R5-03).
+    pub async fn wait_first_valid_system_uplink(&self) {
+        let _ = self.subscribe_activity().wait_for(|s| s.system).await;
+    }
+
+    pub fn subscribe_activity(&self) -> tokio::sync::watch::Receiver<UplinkActivity> {
+        self.activity.subscribe()
+    }
+
+    fn set_activity(&self, source: UplinkAudioSource, active: bool) {
+        self.activity.send_if_modified(|state| {
+            let value = match source {
+                UplinkAudioSource::Microphone => &mut state.microphone,
+                UplinkAudioSource::SystemLoopback => &mut state.system,
+            };
+            std::mem::replace(value, active) != active
+        });
+    }
+
+    /// Push a live audio config / device hot-rebind update without awaiting its outcome.
+    pub fn apply_live_audio_config(
+        &self,
+        audio: EffectiveAudioInput,
+        barge_in_peak_threshold: Option<u16>,
+    ) -> bool {
+        self.update_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|tx| {
+                tx.send(AudioUplinkLiveUpdate {
+                    audio,
+                    barge_in_peak_threshold,
+                    reply: None,
+                })
+                .is_ok()
+            })
+    }
+
+    /// Push a live audio config / device hot-rebind update and await THIS update's exact
+    /// rebind result (never reading a stale previous warning, R5-03).
+    pub async fn apply_live_audio_config_sync(
+        &self,
+        audio: EffectiveAudioInput,
+        barge_in_peak_threshold: Option<u16>,
+    ) -> Result<Option<String>, String> {
+        let (tx_reply, rx_reply) = tokio::sync::oneshot::channel();
+        let sent = self
+            .update_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|tx| {
+                tx.send(AudioUplinkLiveUpdate {
+                    audio,
+                    barge_in_peak_threshold,
+                    reply: Some(tx_reply),
+                })
+                .is_ok()
+            });
+        if !sent {
+            return Err("音频上行会话已结束，未能应用热切换".to_owned());
+        }
+        rx_reply
+            .await
+            .map_err(|_| "音频上行循环在应用热切换前已退出".to_owned())
+    }
+
+    #[must_use]
+    pub fn last_rebind_warning(&self) -> Option<String> {
+        self.last_rebind_warning
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn set_rebind_warning(&self, warning: Option<String>) {
+        *self
+            .last_rebind_warning
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = warning;
+    }
+
+    fn attach_update_sender(&self, tx: mpsc::UnboundedSender<AudioUplinkLiveUpdate>) {
+        *self.update_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    }
+
     fn record_captured(&self) {
         self.frames_captured.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn record_sent(&self) {
+    fn record_sent(&self, source: UplinkAudioSource) {
         self.frames_sent.fetch_add(1, Ordering::Relaxed);
+        if !self.first_valid_uplink_seen.swap(true, Ordering::AcqRel) {
+            self.first_valid_uplink_notify.notify_waiters();
+        }
+        self.set_activity(source, true);
     }
 
     fn record_dropped(&self) {
@@ -219,6 +383,7 @@ impl AudioUplinkHandle {
 impl Drop for AudioUplinkHandle {
     fn drop(&mut self) {
         self.cancel.cancel();
+        self.controller.activity.send_replace(Default::default());
         if let Some(task) = self.task.take() {
             task.abort();
         }
@@ -371,6 +536,8 @@ pub fn spawn_skydive_audio_uplink(
     let (uplink_id, gate_rx) = gate.register_uplink();
 
     let controller = AudioUplinkController::default();
+    let (update_tx, update_rx) = mpsc::unbounded_channel();
+    controller.attach_update_sender(update_tx);
     let child_cancel = cancel.child_token();
     let task_controller = controller.clone();
     let task_cancel = child_cancel.clone();
@@ -388,8 +555,10 @@ pub fn spawn_skydive_audio_uplink(
             explicit_system,
             system_stream,
             gate_rx,
+            update_rx,
             task_controller,
             task_cancel,
+            open_loopback,
         )
         .await;
     });
@@ -401,33 +570,6 @@ pub fn spawn_skydive_audio_uplink(
         cancel: child_cancel,
         task: Some(task),
     })
-}
-
-fn spawn_source_pump(
-    mut stream: BoxStream<'static, Result<Pcm, AudioError>>,
-    cancel: CancellationToken,
-) -> (
-    mpsc::UnboundedReceiver<Result<Pcm, AudioError>>,
-    JoinHandle<()>,
-) {
-    let (tx, rx) = mpsc::unbounded_channel();
-    let task = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => break,
-                item = stream.next() => match item {
-                    Some(chunk) => {
-                        if tx.send(chunk).is_err() {
-                            break;
-                        }
-                    }
-                    None => break,
-                },
-            }
-        }
-    });
-    (rx, task)
 }
 
 struct UplinkLoopState {
@@ -478,9 +620,10 @@ impl UplinkLoopState {
                 .map(|sample| sample.unsigned_abs())
                 .max()
                 .unwrap_or(0);
-            if peak >= LOCAL_BARGE_IN_PEAK_THRESHOLD.unsigned_abs() {
+            if peak >= self.config.barge_in_peak_threshold {
                 let now_ms = self.config.clock.now_ms();
-                self.gate.trigger_local_barge_in(now_ms, LOCAL_BARGE_IN_HOLD_MS);
+                let hold_ms = self.config.audio.duplex.mic_priority_hold_ms;
+                self.gate.trigger_local_barge_in(now_ms, hold_ms);
             }
         }
         let generation = self.gate.tx_generation();
@@ -541,7 +684,7 @@ impl UplinkLoopState {
                         self.gate.record_capture_pcm(&frame);
                     }
                     match self.transport.push_audio_pcm16(frame).await {
-                        Ok(()) => self.controller.record_sent(),
+                        Ok(()) => self.controller.record_sent(source),
                         Err(error) => {
                             tracing::warn!(%error, "Skydive uplink push_audio_pcm16 failed");
                         }
@@ -556,18 +699,115 @@ impl UplinkLoopState {
         &mut self,
         source: UplinkAudioSource,
         is_48k: bool,
-        chunk: Result<Pcm, AudioError>,
+        pcm: Pcm,
         gate_rx: &mut mpsc::UnboundedReceiver<UplinkGateCommand>,
     ) {
-        match chunk {
-            Ok(pcm) => self.queue_chunk(source, is_48k, pcm),
-            Err(error) => {
-                tracing::warn!(%error, "Skydive uplink capture error");
-                return;
-            }
-        }
+        self.queue_chunk(source, is_48k, pcm);
         self.drain_gate_commands(gate_rx).await;
         self.emit_pending(source, gate_rx).await;
+    }
+}
+
+type OpenResult = Result<CaptureStream, AudioError>;
+type OpenFuture = futures::future::BoxFuture<'static, OpenResult>;
+
+fn open_loopback(device: Option<String>) -> OpenFuture {
+    #[cfg(windows)]
+    {
+        Box::pin(deskdive::audio::loopback::open_system_loopback_16k(device, None))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = device;
+        Box::pin(async { Err(AudioError::Unavailable("system loopback requires Windows".into())) })
+    }
+}
+
+async fn open_microphone(
+    backend: Arc<dyn AudioBackend>,
+    device: Option<String>,
+    previous: Option<String>,
+) -> OpenResult {
+    let setup = backend.clone();
+    let candidate = tokio::task::spawn_blocking(move || {
+        setup.set_input_device(device)?;
+        Ok::<_, AudioError>(setup.capture_16k())
+    })
+    .await
+    .map_err(|err| AudioError::Capture(err.to_string()))?;
+    // The backend opens asynchronously. A first packet (including silence) is the
+    // readiness signal; keep that packet for the normal duplex admission path.
+    let result = async {
+        let mut stream = candidate?;
+        let first = stream
+            .next()
+            .await
+            .ok_or_else(|| AudioError::Capture("microphone stream closed before first frame".into()))??;
+        Ok(futures::stream::once(std::future::ready(Ok(first)))
+            .chain(stream)
+            .boxed())
+    }
+    .await;
+    if result.is_err() {
+        tokio::task::spawn_blocking(move || backend.set_input_device(previous))
+            .await
+            .map_err(|err| AudioError::Capture(err.to_string()))??;
+    }
+    result
+}
+
+struct CaptureSource {
+    kind: UplinkAudioSource,
+    device: Option<String>,
+    stream: Option<CaptureStream>,
+}
+
+impl CaptureSource {
+    async fn next(&mut self) -> Option<Result<Pcm, AudioError>> {
+        match &mut self.stream {
+            Some(stream) => stream.next().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn replace(&mut self, state: &mut UplinkLoopState, stream: Option<CaptureStream>) {
+        self.stream = stream;
+        state.controller.set_activity(self.kind, false);
+        match self.kind {
+            UplinkAudioSource::Microphone => {
+                state.resampler_mic.reset();
+                state.pending_mic.clear();
+            }
+            UplinkAudioSource::SystemLoopback => {
+                state.resampler_system.reset();
+                state.pending_system.clear();
+            }
+        }
+    }
+
+    fn apply(&mut self, state: &mut UplinkLoopState, device: Option<String>, result: OpenResult) -> Option<String> {
+        match result {
+            Ok(stream) => {
+                self.replace(state, Some(stream));
+                self.device = device;
+                None
+            }
+            Err(err) => {
+                let source = match self.kind {
+                    UplinkAudioSource::Microphone => "麦克风",
+                    UplinkAudioSource::SystemLoopback => "系统音频",
+                };
+                let actual = if self.stream.is_some() {
+                    self.device.as_deref().unwrap_or("default")
+                } else {
+                    "未采集"
+                };
+                Some(format!(
+                    "{source} '{}' 开流失败（{err}），当前：{actual}",
+                    device.as_deref().unwrap_or("default")
+                ))
+            }
+        }
     }
 }
 
@@ -577,43 +817,33 @@ async fn run_uplink_loop(
     gate: Arc<AudioDuplexGate>,
     config: SkydiveAudioUplinkConfig,
     mic_backend: Option<Arc<dyn AudioBackend>>,
-    mut deferred_mic_stream: Option<BoxStream<'static, Result<Pcm, AudioError>>>,
-    mic_stream: Option<BoxStream<'static, Result<Pcm, AudioError>>>,
+    mut deferred_mic_stream: Option<CaptureStream>,
+    mic_stream: Option<CaptureStream>,
     mic_is_48k: bool,
     explicit_system: Option<String>,
-    system_stream: Option<BoxStream<'static, Result<Pcm, AudioError>>>,
+    system_stream: Option<CaptureStream>,
     mut gate_rx: mpsc::UnboundedReceiver<UplinkGateCommand>,
+    mut update_rx: mpsc::UnboundedReceiver<AudioUplinkLiveUpdate>,
     controller: AudioUplinkController,
     cancel: CancellationToken,
+    loopback: impl Fn(Option<String>) -> OpenFuture,
 ) {
-    #[cfg(not(windows))]
-    let _ = &explicit_system;
-    let pump_cancel = cancel.child_token();
-    let (mut mic_rx, mut mic_keepalive, mut mic_pump) = match mic_stream {
-        Some(stream) => {
-            let (rx, task) = spawn_source_pump(stream, pump_cancel.clone());
-            (rx, None, Some(task))
-        }
-        None => {
-            let (tx, rx) = mpsc::unbounded_channel();
-            (rx, Some(tx), None)
-        }
+    use UplinkAudioSource::{Microphone, SystemLoopback};
+    let mut mic = CaptureSource {
+        kind: Microphone,
+        stream: mic_stream,
+        device: explicit_device(&config.audio.mic_device),
     };
-    let (mut system_rx, mut system_keepalive, mut system_pump) = match system_stream {
-        Some(stream) => {
-            let (rx, task) = spawn_source_pump(stream, pump_cancel.clone());
-            (rx, None, Some(task))
-        }
-        None => {
-            let (tx, rx) = mpsc::unbounded_channel();
-            (rx, Some(tx), None)
-        }
+    let mut system = CaptureSource {
+        kind: SystemLoopback,
+        stream: system_stream,
+        device: explicit_system,
     };
     let mut state = UplinkLoopState {
         last_end_ms: config.clock.now_ms(),
         min_tx_generation: gate.tx_generation(),
         transport,
-        gate,
+        gate: gate.clone(),
         config,
         controller,
         resampler_mic: Resampler16kTo48k::new(),
@@ -621,96 +851,287 @@ async fn run_uplink_loop(
         pending_mic: VecDeque::new(),
         pending_system: VecDeque::new(),
     };
-    let gate_for_notify = Arc::clone(&state.gate);
+    let mut reconcile = true;
+    let mut opening = futures::stream::FuturesUnordered::new();
+    let mut reply: Option<Option<tokio::sync::oneshot::Sender<Option<String>>>> = None;
+    let mut warnings = Vec::new();
     loop {
-        let auth_wait = gate_for_notify.auth_notified();
-        tokio::pin!(auth_wait);
+        let auth_wait = gate.auth_notified();
+        let want_mic = gate.is_raw_mic_uplink_allowed() && gate.mic_mode() != MicMode::Off;
+        let want_sys = gate.is_system_audio_authorized();
+        if reconcile {
+            if !want_mic && mic.stream.is_some() {
+                if mic_backend.is_none() {
+                    deferred_mic_stream = mic.stream.take();
+                }
+                mic.replace(&mut state, None);
+            }
+            if !want_sys && system.stream.is_some() {
+                system.replace(&mut state, None);
+            }
+            if opening.is_empty() {
+                reconcile = false;
+                let next_mic = explicit_device(&state.config.audio.mic_device);
+                let next_sys = explicit_device(&state.config.audio.system_device);
+                if want_mic && (mic.stream.is_none() || next_mic != mic.device) {
+                    if let Some(backend) = &mic_backend {
+                        let future = open_microphone(backend.clone(), next_mic.clone(), mic.device.clone());
+                        opening.push(open_source(Microphone, next_mic, Box::pin(future)));
+                    } else if next_mic.is_some() {
+                        warnings.push("注入音源不支持切换麦克风设备".into());
+                    } else if let Some(stream) = deferred_mic_stream.take() {
+                        mic.replace(&mut state, Some(stream));
+                    }
+                }
+                if want_sys && (system.stream.is_none() || next_sys != system.device) {
+                    opening.push(open_source(SystemLoopback, next_sys.clone(), loopback(next_sys)));
+                }
+            }
+        }
+        if opening.is_empty() && (reply.is_some() || !warnings.is_empty()) {
+            let warning = (!warnings.is_empty()).then(|| warnings.join("；"));
+            warnings.clear();
+            state.controller.set_rebind_warning(warning.clone());
+            if let Some(Some(tx)) = reply.take() {
+                let _ = tx.send(warning);
+            }
+        }
         tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
-            Some(command) = gate_rx.recv() => {
-                state.handle_gate_command(command).await;
-            }
-            () = &mut auth_wait => {
-                // Dynamically open/close capture pumps when mic mode or system audio
-                // authorization toggles mid-session (e.g., started with MicMode::Off
-                // and later switched to Continuous/Ptt).
-                let want_mic = state.gate.is_raw_mic_uplink_allowed()
-                    && state.gate.mic_mode() != MicMode::Off;
-                if want_mic && mic_pump.is_none() {
-                    let stream = if let Some(backend) = mic_backend.as_ref() {
-                        Some(backend.capture_16k())
-                    } else {
-                        deferred_mic_stream.take()
-                    };
-                    if let Some(stream) = stream {
-                        let (rx, task) = spawn_source_pump(stream, pump_cancel.clone());
-                        mic_rx = rx;
-                        mic_keepalive = None;
-                        mic_pump = Some(task);
-                    }
-                } else if !want_mic && mic_pump.is_some() && mic_backend.is_some() {
-                    if let Some(task) = mic_pump.take() {
-                        task.abort();
-                    }
-                    let (tx, rx) = mpsc::unbounded_channel();
-                    mic_rx = rx;
-                    mic_keepalive = Some(tx);
-                    state.resampler_mic.reset();
-                    state.pending_mic.clear();
+            Some(command) = gate_rx.recv() => state.handle_gate_command(command).await,
+            Some(update) = update_rx.recv(), if opening.is_empty() => {
+                reply = Some(update.reply);
+                state.config.audio = update.audio;
+                if let Some(threshold) = update.barge_in_peak_threshold {
+                    state.config.barge_in_peak_threshold = threshold;
                 }
-
-                #[cfg(windows)]
-                {
-                    let want_sys = state.gate.is_system_audio_authorized();
-                    if want_sys && system_pump.is_none() {
-                        let stream = deskdive::audio::loopback::capture_system_loopback_16k(
-                            explicit_system.clone(),
-                            None,
-                        );
-                        let (rx, task) = spawn_source_pump(stream, pump_cancel.clone());
-                        system_rx = rx;
-                        system_keepalive = None;
-                        system_pump = Some(task);
-                    } else if !want_sys && system_pump.is_some() {
-                        if let Some(task) = system_pump.take() {
-                            task.abort();
-                        }
-                        let (tx, rx) = mpsc::unbounded_channel();
-                        system_rx = rx;
-                        system_keepalive = Some(tx);
-                        state.resampler_system.reset();
-                        state.pending_system.clear();
-                    }
+                let effective = state.config.effective_audio_input();
+                gate.apply_config(&effective, false);
+                gate.set_authorizations(true, effective.mic_mode != MicMode::Off, effective.system_audio);
+                reconcile = true;
+            }
+            () = auth_wait => reconcile = true,
+            Some((kind, device, result)) = opening.next(), if !opening.is_empty() => {
+                let warning = match kind {
+                    Microphone if want_mic => mic.apply(&mut state, device, result),
+                    SystemLoopback if want_sys => system.apply(&mut state, device, result),
+                    _ => None,
+                };
+                if let Some(warning) = warning {
+                    tracing::warn!(%warning);
+                    warnings.push(warning);
                 }
             }
-            // Mic priority: when both sources have queued chunks in one tick,
-            // biased select always processes the microphone chunk first and each
-            // iteration drains exactly one source chunk.
-            Some(chunk) = mic_rx.recv() => {
-                state
-                    .process_chunk(
-                        UplinkAudioSource::Microphone,
-                        mic_is_48k,
-                        chunk,
-                        &mut gate_rx,
-                    )
-                    .await;
-            }
-            Some(chunk) = system_rx.recv() => {
-                state
-                    .process_chunk(UplinkAudioSource::SystemLoopback, false, chunk, &mut gate_rx)
-                    .await;
+            chunk = mic.next() => match chunk {
+                Some(Ok(pcm)) => state.process_chunk(Microphone, mic_is_48k, pcm, &mut gate_rx).await,
+                end => {
+                    tracing::warn!(?end, "microphone capture ended");
+                    mic.replace(&mut state, None);
+                }
+            },
+            chunk = system.next() => match chunk {
+                Some(Ok(pcm)) => state.process_chunk(SystemLoopback, false, pcm, &mut gate_rx).await,
+                end => {
+                    tracing::warn!(?end, "loopback capture ended");
+                    system.replace(&mut state, None);
+                }
             }
         }
     }
-    drop(mic_keepalive);
-    drop(system_keepalive);
-    if let Some(task) = mic_pump {
-        task.abort();
+    state.controller.activity.send_replace(Default::default());
+}
+
+async fn open_source(
+    kind: UplinkAudioSource,
+    device: Option<String>,
+    open: OpenFuture,
+) -> (UplinkAudioSource, Option<String>, OpenResult) {
+    (kind, device, open.await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cua_brain::skydive::transport::{
+        RtcTrackSelection, TransportEvent, TransportFuture, TransportStats, VideoPixelFormat,
+    };
+    use futures::future::BoxFuture;
+
+    struct Receiver(mpsc::UnboundedSender<Pcm>);
+    impl SkydiveRtcTransport for Receiver {
+        fn selection(&self) -> RtcTrackSelection {
+            RtcTrackSelection::NativeRust
+        }
+        fn create_offer(&self) -> TransportFuture<'_, String> {
+            unreachable!()
+        }
+        fn set_answer(&self, _: String) -> TransportFuture<'_, ()> {
+            unreachable!()
+        }
+        fn send_event(&self, event: String) -> TransportFuture<'_, ()> {
+            assert_eq!(event, AUDIO_CLEAR_FRAME);
+            Box::pin(async { Ok(()) })
+        }
+        fn recv_event(&self) -> TransportFuture<'_, Option<TransportEvent>> {
+            unreachable!()
+        }
+        fn push_video_rgb_or_i420(&self, _: VideoPixelFormat, _: u32, _: u32, _: Vec<u8>) -> TransportFuture<'_, ()> {
+            unreachable!()
+        }
+        fn push_audio_pcm16(&self, pcm: Pcm) -> TransportFuture<'_, ()> {
+            self.0.send(pcm).unwrap();
+            Box::pin(async { Ok(()) })
+        }
+        fn request_keyframe(&self) -> TransportFuture<'_, ()> {
+            unreachable!()
+        }
+        fn stats(&self) -> TransportFuture<'_, TransportStats> {
+            unreachable!()
+        }
+        fn close(&self) -> TransportFuture<'_, ()> {
+            unreachable!()
+        }
     }
-    if let Some(task) = system_pump {
-        task.abort();
+
+    fn input() -> (mpsc::UnboundedSender<Result<Pcm, AudioError>>, CaptureStream) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (
+            tx,
+            futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) }).boxed(),
+        )
     }
-    pump_cancel.cancel();
+
+    struct Inputs {
+        selected: Mutex<Option<String>>,
+        opened: mpsc::UnboundedSender<mpsc::UnboundedSender<Result<Pcm, AudioError>>>,
+    }
+    impl AudioBackend for Inputs {
+        fn set_input_device(&self, id: Option<String>) -> Result<(), AudioError> {
+            if id.as_deref() == Some("missing") {
+                return Err(AudioError::Unavailable("missing".into()));
+            }
+            *self.selected.lock().unwrap() = id;
+            Ok(())
+        }
+        fn capture_16k(&self) -> CaptureStream {
+            let (tx, rx) = input();
+            self.opened.send(tx).unwrap();
+            rx
+        }
+        fn play_24k(&self, _: Pcm) -> BoxFuture<'_, Result<(), AudioError>> {
+            unreachable!()
+        }
+        fn flush_playback(&self) -> BoxFuture<'_, Result<(), AudioError>> {
+            unreachable!()
+        }
+        fn is_playing(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn w3c_hot_open_waits_keeps_old_source_and_tracks_second_source() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (frames, mut received) = mpsc::unbounded_channel();
+            let (opened, mut opens) = mpsc::unbounded_channel();
+            let backend = Arc::new(Inputs {
+                selected: Mutex::new(Some("old".into())),
+                opened,
+            });
+            let (old, old_stream) = input();
+            let (loop_tx, loop_stream) = input();
+            let loop_slot = Mutex::new(Some(loop_stream));
+            let gate = AudioDuplexGate::new();
+            let mut audio = EffectiveAudioInput::default();
+            audio.mic_mode = MicMode::Continuous;
+            audio.mic_device = "old".into();
+            audio.system_audio = false;
+            gate.apply_config(&audio, false);
+            gate.set_authorizations(true, true, false);
+            let (_, commands) = gate.register_uplink();
+            let controller = AudioUplinkController::default();
+            let (updates, update_rx) = mpsc::unbounded_channel();
+            controller.attach_update_sender(updates);
+            let mut live = controller.subscribe_activity();
+            let cancel = CancellationToken::new();
+            let task = tokio::spawn(run_uplink_loop(
+                Arc::new(Receiver(frames)),
+                gate,
+                SkydiveAudioUplinkConfig::new(audio.clone()),
+                Some(backend.clone()),
+                None,
+                Some(old_stream),
+                false,
+                None,
+                None,
+                commands,
+                update_rx,
+                controller.clone(),
+                cancel.clone(),
+                move |_| {
+                    let stream = loop_slot.lock().unwrap().take().unwrap();
+                    Box::pin(async move { Ok(stream) })
+                },
+            ));
+            old.send(Ok(vec![700; 320])).unwrap();
+            assert_eq!(received.recv().await.unwrap().len(), 960);
+            live.wait_for(|s| s.microphone && !s.system).await.unwrap();
+            audio.mic_device = "missing".into();
+            assert!(
+                controller
+                    .apply_live_audio_config_sync(audio.clone(), None)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .contains("old")
+            );
+            audio.mic_device = "busy".into();
+            let ctrl = controller.clone();
+            let request = audio.clone();
+            let busy = tokio::spawn(async move { ctrl.apply_live_audio_config_sync(request, None).await });
+            let failing = opens.recv().await.unwrap();
+            assert!(!busy.is_finished());
+            old.send(Ok(vec![1010; 320])).unwrap();
+            assert!(received.recv().await.unwrap().contains(&1010));
+            failing.send(Err(AudioError::Capture("exclusive".into()))).unwrap();
+            let warning = busy.await.unwrap().unwrap().unwrap();
+            assert!(warning.contains("exclusive") && warning.contains("old"));
+            assert_eq!(backend.selected.lock().unwrap().as_deref(), Some("old"));
+            old.send(Ok(vec![2020; 320])).unwrap();
+            assert!(received.recv().await.unwrap().contains(&2020));
+            audio.mic_device = "valid".into();
+            let ctrl = controller.clone();
+            let request = audio.clone();
+            let valid = tokio::spawn(async move { ctrl.apply_live_audio_config_sync(request, None).await });
+            let next = opens.recv().await.unwrap();
+            next.send(Ok(vec![3030; 320])).unwrap();
+            assert_eq!(valid.await.unwrap().unwrap(), None);
+            assert!(old.is_closed());
+            assert!(received.recv().await.unwrap().contains(&3030));
+            assert!(controller.last_rebind_warning().is_none());
+            audio.system_audio = true;
+            assert_eq!(
+                controller
+                    .apply_live_audio_config_sync(audio.clone(), None)
+                    .await
+                    .unwrap(),
+                None
+            );
+            assert!(!live.borrow().system);
+            loop_tx.send(Ok(vec![4040; 320])).unwrap();
+            assert!(received.recv().await.unwrap().contains(&4040));
+            live.wait_for(|s| s.microphone && s.system).await.unwrap();
+            audio.system_audio = false;
+            controller.apply_live_audio_config_sync(audio, None).await.unwrap();
+            assert!(!live.borrow().system && live.borrow().microphone);
+            assert!(loop_tx.is_closed());
+            next.send(Err(AudioError::Capture("lost".into()))).unwrap();
+            live.wait_for(|s| !s.microphone).await.unwrap();
+            cancel.cancel();
+            task.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
 }

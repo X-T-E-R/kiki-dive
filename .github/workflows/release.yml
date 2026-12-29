@@ -71,6 +71,15 @@ jobs:
               cp -a "$lib" dist/
             fi
           done
+          # R7-01: Bundle verified scrcpy-server v4.0 JAR where assets.rs resolves it
+          # (<exe_dir>/assets/scrcpy-server-v4.0.jar) so clean hosts get native Android video.
+          scrcpy_jar="crates/cua-devices-android/assets/scrcpy-server-v4.0.jar"
+          [ -f "$scrcpy_jar" ] || { echo "Missing required $scrcpy_jar" >&2; exit 1; }
+          mkdir -p dist/assets
+          cp "$scrcpy_jar" dist/assets/
+          if [ -f "crates/cua-devices-android/assets/scrcpy-server-LICENSE" ]; then
+            cp "crates/cua-devices-android/assets/scrcpy-server-LICENSE" dist/assets/
+          fi
           cp -R LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_LICENSES dist/
           (cd dist && tar -czf "../${{ matrix.archive }}" *)
 
@@ -100,7 +109,18 @@ jobs:
           if ($missing.Count -gt 0) {
             throw "Missing required Windows runtime DLL(s) in ${releaseDir}: $($missing -join ', ')"
           }
-          $stageItems = @(Get-ChildItem -LiteralPath dist -File | ForEach-Object { $_.FullName })
+          # R7-01: Bundle verified scrcpy-server v4.0 JAR at <exe_dir>\assets\scrcpy-server-v4.0.jar
+          # so clean Windows hosts get native Android H.264 streaming without dev source trees.
+          $scrcpyJar = 'crates/cua-devices-android/assets/scrcpy-server-v4.0.jar'
+          if (-not (Test-Path -LiteralPath $scrcpyJar)) {
+            throw "Missing required Android scrcpy asset: $scrcpyJar"
+          }
+          New-Item -ItemType Directory -Force -Path (Join-Path dist 'assets') | Out-Null
+          Copy-Item -LiteralPath $scrcpyJar -Destination (Join-Path dist 'assets/scrcpy-server-v4.0.jar') -Force
+          if (Test-Path -LiteralPath 'crates/cua-devices-android/assets/scrcpy-server-LICENSE') {
+            Copy-Item -LiteralPath 'crates/cua-devices-android/assets/scrcpy-server-LICENSE' -Destination (Join-Path dist 'assets/scrcpy-server-LICENSE') -Force
+          }
+          $stageItems = @(Get-ChildItem -LiteralPath dist | ForEach-Object { $_.FullName })
           Compress-Archive -Path ($stageItems + @('LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE', 'THIRD_PARTY_LICENSES')) -DestinationPath "${{ matrix.archive }}" -Force
 
       - uses: actions/upload-artifact@v4

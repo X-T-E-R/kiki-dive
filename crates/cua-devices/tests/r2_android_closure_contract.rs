@@ -714,7 +714,7 @@ async fn r2_a02_stream_swap_avoids_lost_and_refresh_preserves_negotiated_blocked
                     keys: vec!["Back".to_owned()],
                 }],
                 observe_after: false,
-                override_soft_takeover: false,
+                override_human_takeover: Some(false),
             },
             CancellationToken::new(),
         )
@@ -758,7 +758,7 @@ async fn r2_a02_stream_swap_avoids_lost_and_refresh_preserves_negotiated_blocked
                     keys: vec!["Back".to_owned()],
                 }],
                 observe_after: false,
-                override_soft_takeover: false,
+                override_human_takeover: Some(false),
             },
             CancellationToken::new(),
         )
@@ -915,7 +915,7 @@ async fn r2_a02_stream_swap_avoids_lost_and_refresh_preserves_negotiated_blocked
                     keys: vec!["Back".to_owned()],
                 }],
                 observe_after: false,
-                override_soft_takeover: false,
+                override_human_takeover: Some(false),
             },
             CancellationToken::new(),
         )
@@ -989,7 +989,7 @@ async fn r2_a02_stream_swap_avoids_lost_and_refresh_preserves_negotiated_blocked
                     keys: vec!["Back".to_owned()],
                 }],
                 observe_after: false,
-                override_soft_takeover: false,
+                override_human_takeover: Some(false),
             },
             CancellationToken::new(),
         )
@@ -1203,6 +1203,7 @@ async fn r2_a03_store_metadata_roundtrip_per_device_isolation_and_observe_risk_w
         ok_out("")
     });
     let rw_missing_dir = tempfile::tempdir().expect("tempdir");
+    // 1. Default config (`risk_wall_handoff = false`) MUST NOT auto-lock writes on BaxiaPunishActivity!
     let adapter_rw = Arc::new(
         AndroidDeviceAdapter::with_adb_client(adb_rw).with_scrcpy_asset_options(
             ScrcpyAssetDiscoveryOptions {
@@ -1247,7 +1248,109 @@ async fn r2_a03_store_metadata_roundtrip_per_device_isolation_and_observe_risk_w
             .count()
     };
 
-    // Observe on BaxiaPunishActivity -> screenshot still returned, risk wall auto-latched!
+    // Under default config (`risk_wall_handoff = false`), observing BaxiaPunishActivity MUST NOT
+    // latch a risk wall or block subsequent automated actions.
+    let obs_default_rw = rt_rw
+        .observe(
+            "phone:RW_LIVE",
+            ObserveOptions {
+                passive: false,
+                encoding: FrameEncoding::Png,
+                quality: None,
+                max_size: None,
+                roi: None,
+                include_accessibility: false,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("observe on BaxiaPunishActivity under default config");
+    assert_eq!(
+        adapter_rw.vision_guard().risk_wall_stops_count(),
+        0,
+        "default risk_wall_handoff=false must NOT auto-trigger risk_wall_stops_count"
+    );
+    let default_lease = rt_rw
+        .claim(&["phone:RW_LIVE".to_owned()], "auto-agent-default", false)
+        .expect("claim default");
+    let default_act = rt_rw
+        .act(
+            ActionEnvelope {
+                binding: obs_default_rw.frame_ref.binding.clone(),
+                lease_epoch: default_lease.epoch,
+                lease_id: Some(default_lease.lease_id),
+                owner_id: "auto-agent-default".to_owned(),
+                frame_ref: Some(obs_default_rw.frame_ref.clone()),
+                call_id: "r2-a03-default-allowed".to_owned(),
+                coordinate_mode: CoordinateMode::TargetPixels,
+                steps: vec![ActionStep::Click {
+                    x: 20.0,
+                    y: 30.0,
+                    button: MouseButton::Left,
+                    count: 1,
+                    modifiers: Vec::new(),
+                }],
+                observe_after: false,
+                override_human_takeover: Some(false),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("default act");
+    assert_eq!(
+        default_act.delivery_status,
+        DeliveryStatus::Accepted,
+        "default risk_wall_handoff=false must allow writes even on risk-wall keyword activity"
+    );
+    let inputs_after_default = count_adb_inputs(&rw_calls);
+    assert!(
+        inputs_after_default >= 1,
+        "default write must dispatch to ADB"
+    );
+    rt_rw
+        .release_lease(default_lease.lease_id)
+        .await
+        .expect("release default");
+
+    // 2. F3: Default `risk_wall_keywords` is empty (no hardcoded built-in keyword blocklist),
+    //    so enabling `risk_wall_handoff = true` without explicit keywords emits 0 notices.
+    adapter_rw.update_config(AndroidAdapterConfig {
+        risk_wall_handoff: true,
+        ..AndroidAdapterConfig::default()
+    });
+    let _ = rt_rw
+        .observe(
+            "phone:RW_LIVE",
+            ObserveOptions {
+                passive: false,
+                encoding: FrameEncoding::Png,
+                quality: None,
+                max_size: None,
+                roi: None,
+                include_accessibility: false,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("observe with empty risk_wall_keywords");
+    assert!(
+        adapter_rw.last_handoff_notice("phone:RW_LIVE").is_none(),
+        "F3: empty default risk_wall_keywords must emit 0 handoff notices"
+    );
+    assert_eq!(adapter_rw.vision_guard().risk_wall_stops_count(), 0);
+
+    // Explicitly configure user keywords -> observe emits a handoff notice AND forwards
+    // the explicit user-configured handoff to UnifiedDomainArbiter via `bind_runtime ->
+    // trigger_soft_handoff`, revoking any active Agent grant and transitioning the domain
+    // into unified `Soft` takeover (with zero private driver shadow lock).
+    let auto_lease = rt_rw
+        .claim(&["phone:RW_LIVE".to_owned()], "auto-agent", false)
+        .expect("claim auto before explicit handoff");
+    adapter_rw.update_config(AndroidAdapterConfig {
+        risk_wall_handoff: true,
+        risk_wall_keywords: vec!["BaxiaPunish".to_owned()],
+        ..AndroidAdapterConfig::default()
+    });
     let obs_rw = rt_rw
         .observe(
             "phone:RW_LIVE",
@@ -1266,14 +1369,18 @@ async fn r2_a03_store_metadata_roundtrip_per_device_isolation_and_observe_risk_w
     assert!(!obs_rw.bytes.is_empty());
     assert!(
         adapter_rw.vision_guard().risk_wall_stops_count() >= 1,
-        "observe must trigger VisionGuard risk_wall_stops_count on BaxiaPunishActivity"
+        "observe must emit VisionGuard handoff notice on user-configured BaxiaPunish keyword"
+    );
+    assert!(
+        adapter_rw
+            .last_handoff_notice("phone:RW_LIVE")
+            .is_some_and(|n| n.require_human_handoff),
+        "F3: user-configured keyword must record handoff notice"
     );
 
-    // Negative: automated agent step MUST be blocked with `risk_wall_human_handoff` and 0 writes!
-    let auto_lease = rt_rw
-        .claim(&["phone:RW_LIVE".to_owned()], "auto-agent", false)
-        .expect("claim auto");
-    let halted = rt_rw
+    // Unified Soft takeover: the prior Agent grant MUST be revoked by UnifiedDomainArbiter
+    // so stale writes using `auto_lease` are rejected with 0 new ADB inputs.
+    let revoked_act = rt_rw
         .act(
             ActionEnvelope {
                 binding: obs_rw.frame_ref.binding.clone(),
@@ -1281,7 +1388,7 @@ async fn r2_a03_store_metadata_roundtrip_per_device_isolation_and_observe_risk_w
                 lease_id: Some(auto_lease.lease_id),
                 owner_id: "auto-agent".to_owned(),
                 frame_ref: Some(obs_rw.frame_ref.clone()),
-                call_id: "r2-a03-auto-blocked".to_owned(),
+                call_id: "r2-a03-auto-revoked-by-soft-handoff".to_owned(),
                 coordinate_mode: CoordinateMode::TargetPixels,
                 steps: vec![ActionStep::Click {
                     x: 20.0,
@@ -1291,31 +1398,30 @@ async fn r2_a03_store_metadata_roundtrip_per_device_isolation_and_observe_risk_w
                     modifiers: Vec::new(),
                 }],
                 observe_after: false,
-                override_soft_takeover: false,
+                override_human_takeover: Some(false),
             },
             CancellationToken::new(),
         )
         .await
-        .expect("structured refusal");
-    assert_eq!(halted.delivery_status, DeliveryStatus::NotDispatched);
-    assert_eq!(halted.completed_steps, 0);
+        .expect("revoked agent act");
     assert_eq!(
-        halted.error_code.as_deref(),
-        Some("risk_wall_human_handoff"),
-        "automated step must halt on risk wall, got {halted:?}"
+        revoked_act.delivery_status,
+        DeliveryStatus::NotDispatched,
+        "F3: explicit user-configured handoff must revoke prior agent grant via unified Soft takeover, got {revoked_act:?}"
     );
+    let inputs_after_notice = count_adb_inputs(&rw_calls);
     assert_eq!(
-        count_adb_inputs(&rw_calls),
-        0,
-        "automated step must produce 0 writes on risk wall"
+        inputs_after_notice, inputs_after_default,
+        "F3: revoked agent must produce 0 ADB inputs after unified Soft handoff"
     );
-    rt_rw
-        .release_lease(auto_lease.lease_id)
-        .await
-        .expect("release auto");
+    let soft_ctl = rt_rw
+        .arbiter()
+        .control_state(&PhysicalDomainKey::Phone("RW_LIVE".to_owned()));
+    assert_eq!(soft_ctl.holder, cua_contract::ControlHolder::Human);
+    assert_eq!(soft_ctl.kind, cua_contract::ControlKind::Soft);
 
-    // Positive: authenticated `ManualLock` trusted human click MUST pass through (1 write) on the
-    // EXACT SAME risk-wall target so the user can solve the CAPTCHA!
+    // Authority remains solely in UnifiedDomainArbiter: engaging ManualLock blocks untrusted agents
+    // with 0 new writes while allowing trusted human passthrough clicks to solve the CAPTCHA!
     let human_lock = rt_rw
         .takeover(
             "phone:RW_LIVE",
@@ -1341,8 +1447,39 @@ async fn r2_a03_store_metadata_roundtrip_per_device_isolation_and_observe_risk_w
         )
         .await
         .expect("human observe under risk wall");
+    let blocked_under_lock = rt_rw
+        .act(
+            ActionEnvelope {
+                binding: obs_human.frame_ref.binding.clone(),
+                lease_epoch: human_lock.revoked_epoch,
+                lease_id: None,
+                owner_id: "auto-agent".to_owned(),
+                frame_ref: Some(obs_human.frame_ref.clone()),
+                call_id: "r2-a03-auto-blocked-by-arbiter".to_owned(),
+                coordinate_mode: CoordinateMode::TargetPixels,
+                steps: vec![ActionStep::Click {
+                    x: 20.0,
+                    y: 30.0,
+                    button: MouseButton::Left,
+                    count: 1,
+                    modifiers: Vec::new(),
+                }],
+                observe_after: false,
+                override_human_takeover: Some(true),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("structured arbiter refusal");
+    assert_eq!(blocked_under_lock.delivery_status, DeliveryStatus::NotDispatched);
+    assert_eq!(
+        blocked_under_lock.error_code.as_deref(),
+        Some("human_takeover_active")
+    );
+    assert_eq!(count_adb_inputs(&rw_calls), inputs_after_notice);
+
     let human_click = rt_rw
-        .act_with_trust(
+        .act_with_origin(
             ActionEnvelope {
                 binding: obs_human.frame_ref.binding.clone(),
                 lease_epoch: human_lock.revoked_epoch,
@@ -1359,10 +1496,10 @@ async fn r2_a03_store_metadata_roundtrip_per_device_isolation_and_observe_risk_w
                     modifiers: Vec::new(),
                 }],
                 observe_after: false,
-                override_soft_takeover: false,
+                override_human_takeover: Some(false),
             },
             CancellationToken::new(),
-            true,
+            cua_contract::ActorOrigin::Human,
         )
         .await
         .expect("trusted human click under ManualLock");
@@ -1373,7 +1510,7 @@ async fn r2_a03_store_metadata_roundtrip_per_device_isolation_and_observe_risk_w
     );
     assert_eq!(
         count_adb_inputs(&rw_calls),
-        1,
+        inputs_after_notice + 1,
         "trusted human click MUST deliver 1 write while automated steps stay blocked"
     );
     rt_rw
@@ -1385,7 +1522,7 @@ async fn r2_a03_store_metadata_roundtrip_per_device_isolation_and_observe_risk_w
         .await
         .expect("release ManualLock");
 
-    // User resolves CAPTCHA -> foreground settles on MainActivity -> observe clears risk wall (0 cooldown).
+    // User resolves CAPTCHA -> foreground settles on MainActivity -> observe clears handoff notice.
     on_risk_wall.store(false, Ordering::SeqCst);
     let obs_clear = rt_rw
         .observe(
@@ -1402,6 +1539,10 @@ async fn r2_a03_store_metadata_roundtrip_per_device_isolation_and_observe_risk_w
         )
         .await
         .expect("observe normal page");
+    assert!(
+        adapter_rw.last_handoff_notice("phone:RW_LIVE").is_none(),
+        "normal foreground observe must clear handoff notice"
+    );
     let resume_lease = rt_rw
         .claim(&["phone:RW_LIVE".to_owned()], "auto-agent", false)
         .expect("claim resumed");
@@ -1419,7 +1560,7 @@ async fn r2_a03_store_metadata_roundtrip_per_device_isolation_and_observe_risk_w
                     keys: vec!["Back".to_owned()],
                 }],
                 observe_after: false,
-                override_soft_takeover: false,
+                override_human_takeover: Some(false),
             },
             CancellationToken::new(),
         )
@@ -1430,11 +1571,43 @@ async fn r2_a03_store_metadata_roundtrip_per_device_isolation_and_observe_risk_w
         DeliveryStatus::Accepted,
         "after normal foreground observe, automation must resume immediately with 0 cooldown, got {resumed:?}"
     );
-    assert_eq!(count_adb_inputs(&rw_calls), 2);
+    assert_eq!(count_adb_inputs(&rw_calls), inputs_after_notice + 2);
     rt_rw
         .release_lease(resume_lease.lease_id)
         .await
         .expect("release resumed");
+
+    // Part 4: `apply_preferences_map` exposes `allow_a11y_tree`, `risk_wall_handoff`, and
+    // `tier_s_packages` (and passing an empty string/array clears `tier_s_packages`).
+    let mut pref_cfg = AndroidAdapterConfig::default();
+    assert!(pref_cfg.vision_policy.allow_a11y_tree);
+    assert!(pref_cfg.vision_policy.tier_s_packages.is_empty());
+    assert!(!pref_cfg.risk_wall_handoff);
+    let mut prefs_enable = BTreeMap::new();
+    prefs_enable.insert("allow_a11y_tree".to_owned(), "false".to_owned());
+    prefs_enable.insert("risk_wall_handoff".to_owned(), "true".to_owned());
+    prefs_enable.insert(
+        "tier_s_packages".to_owned(),
+        "com.taobao.taobao, com.tencent.mm".to_owned(),
+    );
+    pref_cfg.apply_preferences_map(&prefs_enable);
+    assert!(!pref_cfg.vision_policy.allow_a11y_tree);
+    assert!(pref_cfg.risk_wall_handoff);
+    assert_eq!(
+        pref_cfg.vision_policy.tier_s_packages,
+        vec!["com.taobao.taobao".to_owned(), "com.tencent.mm".to_owned()]
+    );
+    let mut prefs_clear = BTreeMap::new();
+    prefs_clear.insert("allow_a11y_tree".to_owned(), "true".to_owned());
+    prefs_clear.insert("risk_wall_handoff".to_owned(), "false".to_owned());
+    prefs_clear.insert("tier_s_packages".to_owned(), String::new());
+    pref_cfg.apply_preferences_map(&prefs_clear);
+    assert!(pref_cfg.vision_policy.allow_a11y_tree);
+    assert!(!pref_cfg.risk_wall_handoff);
+    assert!(
+        pref_cfg.vision_policy.tier_s_packages.is_empty(),
+        "empty tier_s_packages preference must clear the package list"
+    );
 }
 
 #[tokio::test]
@@ -1494,7 +1667,9 @@ async fn r2_a04_clipboard_paste_submit_false_honest_unconfirmed_and_fenced_relea
     });
     assert!(!saw_enter, "submit=false must send 0 Enter keycodes");
 
-    // Part 1b: ACKed clipboard paste with submit=true returns Executed and sends KEYCODE_ENTER (66).
+    // Part 1b (R3-01): ACKed clipboard paste with submit=true MUST NOT blindly fire
+    // KEYCODE_ENTER (66) before visual verification; it returns UncertainAfterDispatch
+    // (`text_paste_needs_visual_verification`) with submit deferred and 0 Enter keycodes.
     pkts.lock().unwrap().clear();
     let out_submit = adapter
         .execute_steps(
@@ -1512,8 +1687,16 @@ async fn r2_a04_clipboard_paste_submit_false_honest_unconfirmed_and_fenced_relea
         )
         .await;
     assert!(
-        matches!(out_submit, AdapterStepOutcome::Executed { completed_steps: 1 }),
-        "submit=true ACKed clipboard paste must return Executed, got {out_submit:?}"
+        matches!(
+            out_submit,
+            AdapterStepOutcome::UncertainAfterDispatch {
+                completed_steps: 0,
+                first_unknown_step: 0,
+                ref error_code,
+                ..
+            } if error_code == "text_paste_needs_visual_verification"
+        ),
+        "R3-01: submit=true clipboard paste must defer Enter and return text_paste_needs_visual_verification, got {out_submit:?}"
     );
     tokio::time::sleep(Duration::from_millis(30)).await;
     let saw_enter_submit = pkts.lock().unwrap().iter().any(|p| {
@@ -1521,8 +1704,8 @@ async fn r2_a04_clipboard_paste_submit_false_honest_unconfirmed_and_fenced_relea
             && i32::from_be_bytes(p[2..6].try_into().unwrap()) == 66
     });
     assert!(
-        saw_enter_submit,
-        "submit=true ACKed clipboard paste must send KEYCODE_ENTER (66)"
+        !saw_enter_submit,
+        "R3-01: submit=true clipboard paste must send 0 blind KEYCODE_ENTER (66) keycodes before visual verification"
     );
 
     // Part 1c: Unacked clipboard paste (timeout, no ACK_CLIPBOARD) MUST still return
@@ -1600,6 +1783,7 @@ async fn r2_a04_clipboard_paste_submit_false_honest_unconfirmed_and_fenced_relea
         )
         .expect("claim A");
     let fence_a = WriteFence {
+        call_id: "a04-a".into(),
         lease_id: lease_a.receipt.grant_id,
         lease_epoch: lease_a.receipt.epoch,
         owner_id: "owner-A".to_owned(),
@@ -1648,6 +1832,7 @@ async fn r2_a04_clipboard_paste_submit_false_honest_unconfirmed_and_fenced_relea
         )
         .expect("claim B");
     let fence_b = WriteFence {
+        call_id: "a04-b".into(),
         lease_id: lease_b.receipt.grant_id,
         lease_epoch: lease_b.receipt.epoch,
         owner_id: "owner-B".to_owned(),
@@ -1809,7 +1994,7 @@ async fn r2_a04_clipboard_paste_submit_false_honest_unconfirmed_and_fenced_relea
                     button: MouseButton::Left,
                 }],
                 observe_after: false,
-                override_soft_takeover: false,
+                override_human_takeover: Some(false),
             },
             CancellationToken::new(),
         )
@@ -1845,7 +2030,7 @@ async fn r2_a04_clipboard_paste_submit_false_honest_unconfirmed_and_fenced_relea
                     },
                 ],
                 observe_after: false,
-                override_soft_takeover: false,
+                override_human_takeover: Some(false),
             },
             CancellationToken::new(),
         )
@@ -1879,7 +2064,7 @@ async fn r2_a04_clipboard_paste_submit_false_honest_unconfirmed_and_fenced_relea
                 coordinate_mode: CoordinateMode::TargetPixels,
                 steps: vec![ActionStep::ReleaseAll],
                 observe_after: false,
-                override_soft_takeover: false,
+                override_human_takeover: Some(false),
             },
             CancellationToken::new(),
         )
@@ -2058,7 +2243,7 @@ async fn r2_a05_passive_stream_no_freeze_and_rotation_invalidates_binding() {
             keys: vec!["Back".to_owned()],
         }],
         observe_after: false,
-        override_soft_takeover: false,
+        override_human_takeover: Some(false),
     };
     let act_receipt = rt
         .act(stale_env, CancellationToken::new())
@@ -2263,7 +2448,7 @@ async fn r2_a05_passive_stream_no_freeze_and_rotation_invalidates_binding() {
                     keys: vec!["Back".to_owned()],
                 }],
                 observe_after: false,
-                override_soft_takeover: false,
+                override_human_takeover: Some(false),
             },
             CancellationToken::new(),
         )
@@ -2346,6 +2531,215 @@ async fn r2_a05_passive_stream_no_freeze_and_rotation_invalidates_binding() {
         "observe #3 must reuse fresh post-action video frame without extra adb screencap"
     );
     rt_vid.release_lease(l_vid.lease_id).await.expect("release");
+    drop(vid_tx);
+    sess_vid.shutdown().await;
+}
+
+#[tokio::test]
+async fn gate_purge_post_action_barrier_timeout_falls_back_to_latest_valid_frame_when_screencap_fails() {
+    let red_idr = cua_devices_android::scrcpy::decoder::encode_solid_rgb_idr_for_test(
+        64,
+        64,
+        [255, 0, 0],
+    );
+    let (adb_vid, _) = MockAdb::new(move |args| {
+        if args.first().map(String::as_str) == Some("devices") {
+            return ok_out("List of devices attached\nBAR_FB\tdevice model:Mi14\n");
+        }
+        if args.iter().any(|a| a == "size") {
+            return ok_out("Physical size: 64x64\n");
+        }
+        if args.iter().any(|a| a == "power") {
+            return ok_out("mWakefulness=Awake\nDisplay Power: state=ON\n");
+        }
+        if args.iter().any(|a| a == "screencap") {
+            return Ok(AdbCommandOutput {
+                status_code: Some(1),
+                stdout: Vec::new(),
+                stderr: "screencap transiently failed".to_owned(),
+                stdout_exceeded_limit: false,
+            });
+        }
+        ok_out("")
+    });
+
+    let listener_vid = TcpListener::bind("127.0.0.1:0").await.expect("bind vid");
+    let addr_vid = listener_vid.local_addr().expect("addr vid");
+    let (vid_tx, mut vid_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    tokio::spawn(async move {
+        let Ok((mut vs, _)) = listener_vid.accept().await else {
+            return;
+        };
+        let _ = vs.set_nodelay(true);
+        let _ = vs.write_all(&[0x00]).await;
+        let Ok((mut cs, _)) = listener_vid.accept().await else {
+            return;
+        };
+        let _ = cs.set_nodelay(true);
+        let mut hdr = vec![0u8; 68];
+        hdr[..9].copy_from_slice(b"MockPhone");
+        hdr[64..68].copy_from_slice(b"h264");
+        let _ = vs.write_all(&hdr).await;
+        let mut sess_pkt = [0u8; 12];
+        sess_pkt[0..8].copy_from_slice(&(PACKET_FLAG_SESSION | 64u64).to_be_bytes());
+        sess_pkt[8..12].copy_from_slice(&64u32.to_be_bytes());
+        let _ = vs.write_all(&sess_pkt).await;
+
+        tokio::spawn(async move {
+            loop {
+                let mut typ = [0u8; 1];
+                if cs.read_exact(&mut typ).await.is_err() {
+                    break;
+                }
+                if typ[0] == ControlMsgType::InjectKeycode as u8 {
+                    let mut rest = [0u8; 13];
+                    if cs.read_exact(&mut rest).await.is_err() {
+                        break;
+                    }
+                } else if typ[0] != ControlMsgType::ResetVideo as u8 {
+                    break;
+                }
+            }
+        });
+
+        let mut pts = 1_000u64;
+        while let Some(nalu) = vid_rx.recv().await {
+            let mut kh = [0u8; 12];
+            kh[0..8].copy_from_slice(&(PACKET_FLAG_KEY_FRAME | pts).to_be_bytes());
+            kh[8..12].copy_from_slice(&(nalu.len() as u32).to_be_bytes());
+            if vs.write_all(&kh).await.is_err() || vs.write_all(&nalu).await.is_err() {
+                break;
+            }
+            pts += 33_333;
+        }
+    });
+
+    let sess_vid = Arc::new(
+        ScrcpyV4Session::connect_dual_socket_tcp(
+            "BAR_FB",
+            addr_vid,
+            ScrcpyLaunchConfig::active_control(),
+            Duration::from_secs(3),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("connect scrcpy vid"),
+    );
+    let _pixel_guard = sess_vid.ensure_pixel_decoder();
+    vid_tx.send(red_idr).expect("send red IDR");
+    for _ in 0..40 {
+        if sess_vid.latest_decoded_frame().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(sess_vid.latest_decoded_frame().is_some());
+
+    let mut cfg_vid = AndroidAdapterConfig::default();
+    cfg_vid.new_frame_budget_ms = 40;
+    let adapter_vid = Arc::new(AndroidDeviceAdapter::with_adb_client_and_config(
+        adb_vid.clone(),
+        cfg_vid,
+    ));
+    adapter_vid.attach_scrcpy_session_for_test(
+        "phone:BAR_FB",
+        "BAR_FB",
+        adb_vid,
+        Arc::clone(&sess_vid),
+    );
+    let rt = DeviceRuntime::new_in_memory();
+    rt.register_android_adapter(Arc::clone(&adapter_vid));
+    rt.refresh_adapter("android-phone", CancellationToken::new())
+        .await
+        .expect("discover BAR_FB");
+
+    let obs_pre = rt
+        .observe(
+            "phone:BAR_FB",
+            ObserveOptions {
+                passive: false,
+                encoding: FrameEncoding::Png,
+                quality: None,
+                max_size: None,
+                roi: None,
+                include_accessibility: false,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("pre-action observe");
+    let lease = rt
+        .claim(&["phone:BAR_FB".to_owned()], "barrier-fb", false)
+        .expect("claim");
+    rt.act(
+        ActionEnvelope {
+            binding: obs_pre.frame_ref.binding.clone(),
+            lease_epoch: lease.epoch,
+            lease_id: Some(lease.lease_id),
+            owner_id: "barrier-fb".to_owned(),
+            frame_ref: Some(obs_pre.frame_ref),
+            call_id: "barrier-fb-back".to_owned(),
+            coordinate_mode: CoordinateMode::TargetPixels,
+            steps: vec![ActionStep::Key {
+                keys: vec!["Back".to_owned()],
+            }],
+            observe_after: false,
+            override_human_takeover: Some(false),
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .expect("act");
+
+    // R3-02: No new video frame arrives AND adb screencap fails -> active post-action observe
+    // MUST return an explicit `post_action_frame_stale` error instead of silently returning the
+    // stale pre-action frame, while passive preview (`passive: true`) can still read cached frames!
+    let active_err = rt
+        .observe(
+            "phone:BAR_FB",
+            ObserveOptions {
+                passive: false,
+                encoding: FrameEncoding::Png,
+                quality: None,
+                max_size: None,
+                roi: None,
+                include_accessibility: false,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("R3-02: active post-action observe must fail with post_action_frame_stale");
+    assert!(
+        active_err.to_string().contains("post_action_frame_stale"),
+        "expected post_action_frame_stale error, got: {active_err}"
+    );
+
+    let obs_passive = rt
+        .observe(
+            "phone:BAR_FB",
+            ObserveOptions {
+                passive: true,
+                encoding: FrameEncoding::Png,
+                quality: None,
+                max_size: None,
+                roi: None,
+                include_accessibility: false,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("passive preview observe must still read latest cached decoded frame");
+    assert!(!obs_passive.bytes.is_empty());
+    let img = image::load_from_memory(&obs_passive.bytes)
+        .expect("decode passive fallback png")
+        .to_rgba8();
+    let px = img.get_pixel(32, 32).0;
+    assert!(
+        px[0] > 200 && px[1] < 50 && px[2] < 50,
+        "passive preview must return latest valid RED decoded frame, got {px:?}"
+    );
+
+    rt.release_lease(lease.lease_id).await.expect("release");
     drop(vid_tx);
     sess_vid.shutdown().await;
 }

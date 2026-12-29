@@ -121,11 +121,12 @@ impl Report {
         detail: impl Into<CheckText>,
         fix: impl Into<String>,
     ) {
+        let fix_str = fix.into();
         self.0.push(Check {
             name: name.into(),
             ok,
             detail: detail.into(),
-            fix: (!ok).then(|| fix.into()),
+            fix: (!fix_str.trim().is_empty()).then_some(fix_str),
         });
     }
 
@@ -133,14 +134,20 @@ impl Report {
         let mut out = io::stdout().lock();
         if json {
             let mut next = Vec::new();
-            for fix in self.0.iter().filter_map(|c| c.fix.as_deref()) {
+            let has_failures = self.0.iter().any(|c| !c.ok);
+            for fix in self
+                .0
+                .iter()
+                .filter(|c| !c.ok)
+                .filter_map(|c| c.fix.as_deref())
+            {
                 if !next.contains(&fix) {
                     next.push(fix);
                 }
             }
-            let status = if next.is_empty() { "ok" } else { "issues" };
+            let status = if !has_failures { "ok" } else { "issues" };
             if next.is_empty() {
-                next.push("rust-cua run");
+                next.push("kikidive run");
             }
             serde_json::to_writer(
                 &mut out,
@@ -906,29 +913,84 @@ pub(crate) async fn check_active_daemon_host(report: &mut Report, ipc_endpoint: 
                 .device_ipc_endpoint
                 .as_deref()
                 .unwrap_or("unmounted");
+            let device_handshake_state = if let Some(dev_ep) = status
+                .device_ipc_endpoint
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                let dev_client = cua_devices::DeviceIpcClient::new(std::path::PathBuf::from(dev_ep))
+                    .with_timeout(Duration::from_secs(2));
+                match dev_client.handshake("kikidive-doctor", Vec::new()).await {
+                    Ok(_) => "ready".to_owned(),
+                    Err(err) => format!("handshake_failed({err})"),
+                }
+            } else {
+                "unmounted".to_owned()
+            };
+            let config_path = status.config_path.as_deref().unwrap_or("unknown");
+            let ready = device_handshake_state == "ready" || device_ipc == "unmounted";
             report.check(
                 "resident_daemon",
-                true,
+                ready,
                 format!(
-                    "online (host_kind={host_kind}, pid={pid}, version={version}, operator_versions={op_vers}, device_ipc={device_ipc}, exe={exe})"
+                    "ready (host_kind={host_kind}, pid={pid}, version={version}, operator_versions={op_vers}, device_ipc={device_ipc}, device_handshake={device_handshake_state}, config={config_path}, exe={exe})"
                 ),
-                "",
+                if ready {
+                    ""
+                } else {
+                    "Restart the resident Kiki Dive daemon with `kikidive daemon stop --json` followed by `kikidive daemon start --json`"
+                },
+            );
+        }
+        Ok(deskdive::daemon::IpcResponse::Error { code, message }) => {
+            report.check(
+                "resident_daemon",
+                false,
+                format!(
+                    "protocol_mismatch on {} ({code}): {message}",
+                    ipc_endpoint.display()
+                ),
+                "Upgrade and restart the resident Kiki Dive daemon so CLI and host share the same protocol",
             );
         }
         Ok(other) => {
             report.check(
                 "resident_daemon",
                 false,
-                format!("unexpected status response on {}: {other:?}", ipc_endpoint.display()),
+                format!(
+                    "protocol_mismatch on {}: unexpected response {other:?}",
+                    ipc_endpoint.display()
+                ),
                 "Restart the resident Kiki Dive daemon or desktop app",
+            );
+        }
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            report.check(
+                "resident_daemon",
+                true,
+                format!("not_started on {} ({err})", ipc_endpoint.display()),
+                "Start with `kikidive daemon start --json` or launch Kiki Dive desktop app when needed",
+            );
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+            report.check(
+                "resident_daemon",
+                false,
+                format!("timeout probing {} ({err})", ipc_endpoint.display()),
+                "Inspect or restart the stalled Kiki Dive daemon with `kikidive daemon stop --json` followed by `kikidive daemon start --json`",
             );
         }
         Err(err) => {
             report.check(
                 "resident_daemon",
-                true,
-                format!("offline on {} ({err})", ipc_endpoint.display()),
-                "Start with `kikidive daemon start --json` or launch Kiki Dive desktop app when needed",
+                false,
+                format!("protocol_or_ipc_error on {} ({err})", ipc_endpoint.display()),
+                "Check resident Kiki Dive daemon logs or restart with `kikidive daemon stop --json` followed by `kikidive daemon start --json`",
             );
         }
     }
@@ -940,7 +1002,9 @@ pub(crate) async fn check_android_devices(
     all_routes: bool,
 ) {
     let android_enabled =
-        crate::tool_wiring::engine_permission(&config.tools, "skydive", "android_device");
+        crate::tool_wiring::engine_permission(&config.tools, "skydive", "android_device")
+            || crate::tool_wiring::engine_permission(&config.tools, "byok", "android_device")
+            || crate::tool_wiring::engine_permission(&config.tools, "chat", "android_device");
     if !android_enabled && !all_routes {
         return;
     }
@@ -973,12 +1037,11 @@ pub(crate) async fn check_android_devices(
             cua_devices_android::scrcpy::assets::resolve_scrcpy_v4_asset(
                 &cua_devices_android::scrcpy::assets::ScrcpyAssetDiscoveryOptions::default(),
             )
-            .ok()
         }),
     )
     .await;
     match scrcpy_res {
-        Ok(Ok(Some(resolved))) => {
+        Ok(Ok(Ok(resolved))) => {
             let ver = match resolved.version.patch {
                 Some(patch) => format!(
                     "{}.{}.{}",
@@ -993,19 +1056,27 @@ pub(crate) async fn check_android_devices(
                 "",
             );
         }
-        Ok(Ok(None)) | Ok(Err(_)) => {
+        Ok(Ok(Err(err))) => {
             report.check(
                 "android_scrcpy",
                 false,
-                "scrcpy / scrcpy-server not found",
-                "Install scrcpy (or set KIKI_SCRCPY_SERVER) for high-FPS Android phone streaming",
+                format!("scrcpy-server v4.0 asset unavailable: {err}"),
+                "Install Kiki Dive release bundle (with assets/scrcpy-server-v4.0.jar) or set KIKI_SCRCPY_SERVER",
+            );
+        }
+        Ok(Err(join_err)) => {
+            report.check(
+                "android_scrcpy",
+                false,
+                format!("scrcpy asset probe task failed: {join_err}"),
+                "Verify scrcpy-server v4.0 asset or set KIKI_SCRCPY_SERVER",
             );
         }
         Err(_) => {
             report.check(
                 "android_scrcpy",
                 false,
-                "scrcpy version probe timed out",
+                "scrcpy asset probe timed out",
                 "Verify scrcpy installation in PATH",
             );
         }

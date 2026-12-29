@@ -373,11 +373,11 @@ pub(super) async fn select_locked(
                             VOICE_IPC_CONTROL_TIMEOUT,
                         )
                         .await;
-                        sync_active_skydive_gate_from_voice_state(state).await;
+                        sync_active_skydive_gate_from_voice_state(state, app).await;
                         return Err(save_err);
                     }
                 }
-                sync_active_skydive_gate_from_voice_state(state).await;
+                sync_active_skydive_gate_from_voice_state(state, app).await;
             }
             res
         }
@@ -543,7 +543,7 @@ pub async fn set_voice_residency_impl(
             }
         };
 
-        sync_active_skydive_gate_from_voice_state(state).await;
+        sync_active_skydive_gate_from_voice_state(state, app).await;
         let live = fetch_voice_state(state).await;
         emit_runtime_state(app, &live);
         Ok(res)

@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,34 +11,8 @@ import {
   encodeRgbaPng,
   parsePngDimensions,
 } from './png-utils.mjs';
-import { parseKeyChordTokens } from './win32-bridge.mjs';
 
 const execFileAsync = promisify(execFile);
-
-const MAC_KEYCODES = {
-  RETURN: 36, ENTER: 36, TAB: 48, SPACE: 49, BACKSPACE: 51, ESCAPE: 53, ESC: 53,
-  LEFT: 123, RIGHT: 124, DOWN: 125, UP: 126, DELETE: 117, HOME: 115, END: 119,
-  PAGEUP: 116, PAGEDOWN: 121,
-  A: 0, S: 1, D: 2, F: 3, H: 4, G: 5, Z: 6, X: 7, C: 8, V: 9, B: 11, Q: 12,
-  W: 13, E: 14, R: 15, Y: 16, T: 17, '1': 18, '2': 19, '3': 20, '4': 21,
-  '6': 22, '5': 23, '=': 24, '9': 25, '7': 26, '-': 27, '8': 28, '0': 29,
-  ']': 30, O: 31, U: 32, '[': 33, I: 34, P: 35, L: 37, J: 38, "'": 39, K: 40,
-  ';': 41, '\\': 42, ',': 43, '/': 44, N: 45, M: 46, '.': 47,
-};
-
-async function runWithStdin(cmd, args, inputText) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { stdio: ['pipe', 'pipe', 'pipe'] });
-    let err = '';
-    child.stderr.on('data', (c) => { err += c.toString('utf8'); });
-    child.once('error', reject);
-    child.once('close', (code) => {
-      if (code === 0) resolve();
-      else reject(new Error(err.trim() || `${cmd} exited with ${code}`));
-    });
-    child.stdin.end(inputText, 'utf8');
-  });
-}
 
 export function createUnixDriver({ platform = process.platform } = {}) {
   async function listMonitorsDarwin() {
@@ -222,47 +196,6 @@ export function createUnixDriver({ platform = process.platform } = {}) {
     }
   }
 
-  async function macCgMouse(kind, x, y, button = 'left', count = 1, endX = x, endY = y, deltaX = 0, deltaY = 0) {
-    const script = `
-      ObjC.import('CoreGraphics');
-      const pt = $.CGPointMake(${Number(x)}, ${Number(y)});
-      const btn = ${button === 'right' ? '$.kCGMouseButtonRight' : button === 'middle' ? '$.kCGMouseButtonCenter' : '$.kCGMouseButtonLeft'};
-      const downType = ${button === 'right' ? '$.kCGEventRightMouseDown' : button === 'middle' ? '$.kCGEventOtherMouseDown' : '$.kCGEventLeftMouseDown'};
-      const upType = ${button === 'right' ? '$.kCGEventRightMouseUp' : button === 'middle' ? '$.kCGEventOtherMouseUp' : '$.kCGEventLeftMouseUp'};
-      const dragType = ${button === 'right' ? '$.kCGEventRightMouseDragged' : button === 'middle' ? '$.kCGEventOtherMouseDragged' : '$.kCGEventLeftMouseDragged'};
-      if (${JSON.stringify(kind)} === 'move') {
-        const ev = $.CGEventCreateMouseEvent($(), $.kCGEventMouseMoved, pt, btn);
-        $.CGEventPost($.kCGHIDEventTap, ev);
-      } else if (${JSON.stringify(kind)} === 'click') {
-        for (let c = 1; c <= ${Number(count)}; c++) {
-          const d = $.CGEventCreateMouseEvent($(), downType, pt, btn);
-          $.CGEventSetIntegerValueField(d, $.kCGMouseEventClickState, c);
-          $.CGEventPost($.kCGHIDEventTap, d);
-          const u = $.CGEventCreateMouseEvent($(), upType, pt, btn);
-          $.CGEventSetIntegerValueField(u, $.kCGMouseEventClickState, c);
-          $.CGEventPost($.kCGHIDEventTap, u);
-        }
-      } else if (${JSON.stringify(kind)} === 'down') {
-        const d = $.CGEventCreateMouseEvent($(), downType, pt, btn);
-        $.CGEventPost($.kCGHIDEventTap, d);
-      } else if (${JSON.stringify(kind)} === 'up') {
-        const u = $.CGEventCreateMouseEvent($(), upType, pt, btn);
-        $.CGEventPost($.kCGHIDEventTap, u);
-      } else if (${JSON.stringify(kind)} === 'drag') {
-        const endPt = $.CGPointMake(${Number(endX)}, ${Number(endY)});
-        $.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent($(), downType, pt, btn));
-        $.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent($(), dragType, endPt, btn));
-        $.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent($(), upType, endPt, btn));
-      } else if (${JSON.stringify(kind)} === 'scroll') {
-        $.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent($(), $.kCGEventMouseMoved, pt, $.kCGMouseButtonLeft));
-        const s = $.CGEventCreateScrollWheelEvent($(), $.kCGScrollEventUnitLine, 2, ${Math.round(-deltaY)}, ${Math.round(-deltaX)});
-        $.CGEventPost($.kCGHIDEventTap, s);
-      }
-    `;
-    await execFileAsync('osascript', ['-l', 'JavaScript', '-e', script], { timeout: 6_000 });
-    return { blocked: false, cursor: await getCursorPos() };
-  }
-
   return {
     platform,
     isReady: () => true,
@@ -334,126 +267,6 @@ export function createUnixDriver({ platform = process.platform } = {}) {
       });
       return { windows: q ? windows.filter((w) => w.title.toLowerCase().includes(q) || w.processName.toLowerCase().includes(q)) : windows };
     },
-    async focusWindow(windowId) {
-      if (platform === 'darwin') {
-        const procName = String(windowId).split(':')[0];
-        await execFileAsync('osascript', ['-e', `tell application ${JSON.stringify(procName)} to activate`], { timeout: 5_000 });
-        return { windowId: String(windowId), isForeground: true };
-      }
-      await execFileAsync('wmctrl', ['-i', '-a', String(windowId)], { timeout: 5_000 });
-      return { windowId: String(windowId), isForeground: true };
-    },
-    async restoreWindow(windowId) {
-      return this.focusWindow(windowId);
-    },
-    capture,
-    async mouseMove(screenX, screenY) {
-      if (platform === 'darwin') return (await macCgMouse('move', screenX, screenY)).cursor;
-      await execFileAsync('xdotool', ['mousemove', '--sync', String(screenX), String(screenY)], { timeout: 4_000 });
-      return getCursorPos();
-    },
-    async mouseClick({ screenX, screenY, button = 'left', count = 1 }) {
-      if (platform === 'darwin') return macCgMouse('click', screenX, screenY, button, count);
-      const btnNum = button === 'right' ? '3' : button === 'middle' ? '2' : '1';
-      await execFileAsync('xdotool', ['mousemove', '--sync', String(screenX), String(screenY), 'click', '--repeat', String(count), btnNum], { timeout: 5_000 });
-      return { blocked: false, cursor: await getCursorPos() };
-    },
-    async mouseDown({ hasCoords, screenX, screenY, button = 'left' }) {
-      const pos = hasCoords ? { x: screenX, y: screenY } : await getCursorPos();
-      if (platform === 'darwin') return macCgMouse('down', pos.x, pos.y, button);
-      const btnNum = button === 'right' ? '3' : button === 'middle' ? '2' : '1';
-      const args = hasCoords ? ['mousemove', '--sync', String(screenX), String(screenY), 'mousedown', btnNum] : ['mousedown', btnNum];
-      await execFileAsync('xdotool', args, { timeout: 4_000 });
-      return { blocked: false, cursor: await getCursorPos() };
-    },
-    async mouseUp({ hasCoords, screenX, screenY, button = 'left' }) {
-      const pos = hasCoords ? { x: screenX, y: screenY } : await getCursorPos();
-      if (platform === 'darwin') return macCgMouse('up', pos.x, pos.y, button);
-      const btnNum = button === 'right' ? '3' : button === 'middle' ? '2' : '1';
-      const args = hasCoords ? ['mousemove', '--sync', String(screenX), String(screenY), 'mouseup', btnNum] : ['mouseup', btnNum];
-      await execFileAsync('xdotool', args, { timeout: 4_000 });
-      return { blocked: false, cursor: await getCursorPos() };
-    },
-    async mouseDrag({ startX, startY, endX, endY, button = 'left' }) {
-      if (platform === 'darwin') return macCgMouse('drag', startX, startY, button, 1, endX, endY);
-      const btnNum = button === 'right' ? '3' : button === 'middle' ? '2' : '1';
-      await execFileAsync('xdotool', ['mousemove', '--sync', String(startX), String(startY), 'mousedown', btnNum, 'mousemove', '--sync', String(endX), String(endY), 'mouseup', btnNum], { timeout: 6_000 });
-      return { blocked: false, cursor: await getCursorPos() };
-    },
-    async mouseScroll({ screenX, screenY, deltaX = 0, deltaY = 0 }) {
-      if (platform === 'darwin') return macCgMouse('scroll', screenX, screenY, 'left', 1, screenX, screenY, deltaX, deltaY);
-      await execFileAsync('xdotool', ['mousemove', '--sync', String(screenX), String(screenY)], { timeout: 4_000 });
-      if (deltaY !== 0) {
-        const btn = deltaY > 0 ? '5' : '4';
-        const ticks = Math.max(1, Math.round(Math.abs(deltaY)));
-        await execFileAsync('xdotool', ['click', '--repeat', String(ticks), btn], { timeout: 4_000 });
-      }
-      return { blocked: false, cursor: await getCursorPos() };
-    },
-    async keyChord(keys) {
-      const tokens = parseKeyChordTokens(keys);
-      if (platform === 'darwin') {
-        let flags = 0;
-        let mainKey = null;
-        for (const t of tokens) {
-          const u = t.toUpperCase();
-          if (u === 'CMD' || u === 'COMMAND' || u === 'META' || u === 'WIN') flags |= 0x100000;
-          else if (u === 'SHIFT') flags |= 0x020000;
-          else if (u === 'ALT' || u === 'OPTION') flags |= 0x080000;
-          else if (u === 'CTRL' || u === 'CONTROL') flags |= 0x040000;
-          else mainKey = u;
-        }
-        const code = MAC_KEYCODES[mainKey] ?? 36;
-        const jxa = `
-          ObjC.import('CoreGraphics');
-          const d = $.CGEventCreateKeyboardEvent($(), ${code}, true);
-          const u = $.CGEventCreateKeyboardEvent($(), ${code}, false);
-          if (${flags} !== 0) { $.CGEventSetFlags(d, ${flags}); $.CGEventSetFlags(u, ${flags}); }
-          $.CGEventPost($.kCGHIDEventTap, d);
-          $.CGEventPost($.kCGHIDEventTap, u);
-        `;
-        await execFileAsync('osascript', ['-l', 'JavaScript', '-e', jxa], { timeout: 5_000 });
-        return { blocked: false };
-      }
-      await execFileAsync('xdotool', ['key', tokens.join('+')], { timeout: 5_000 });
-      return { blocked: false };
-    },
-    async holdKey(key, durationMs = 250) {
-      await this.keyChord([key]);
-      await new Promise((r) => setTimeout(r, Math.min(10000, Math.max(10, durationMs))));
-      return { blocked: false };
-    },
-    async typeText({ text, submit = false }) {
-      const str = String(text ?? '');
-      if (platform === 'darwin') {
-        await runWithStdin('pbcopy', [], str);
-        await this.keyChord(['Command', 'V']);
-        if (submit) await this.keyChord(['Enter']);
-        return { blocked: false, mode: 'clipboard', length: str.length };
-      }
-      await execFileAsync('xdotool', ['type', '--clearmodifiers', '--', str], { timeout: 8_000 });
-      if (submit) await execFileAsync('xdotool', ['key', 'Return'], { timeout: 4_000 });
-      return { blocked: false, mode: 'unicode', length: str.length };
-    },
-    async clipboardGet() {
-      if (platform === 'darwin') {
-        const { stdout } = await execFileAsync('pbpaste', [], { timeout: 4_000 });
-        const hasText = stdout.length > 0;
-        return { text: stdout, hasText, formats: hasText ? ['text/plain'] : [] };
-      }
-      const { stdout } = await execFileAsync('xclip', ['-selection', 'clipboard', '-o'], { timeout: 4_000 }).catch(() => ({ stdout: '' }));
-      const hasText = stdout.length > 0;
-      return { text: stdout, hasText, formats: hasText ? ['text/plain'] : [] };
-    },
-    async clipboardSet(text) {
-      if (platform === 'darwin') {
-        await runWithStdin('pbcopy', [], String(text ?? ''));
-        return { ok: true };
-      }
-      await runWithStdin('xclip', ['-selection', 'clipboard'], String(text ?? ''));
-      return { ok: true };
-    },
-    releaseAllInputs: async () => ({ ok: true }),
     dispose: async () => {},
   };
 }

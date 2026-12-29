@@ -16,7 +16,7 @@ import { createNativeDeviceIpcTransport } from '../lib/device-ipc-transport.mjs'
 import { createDeviceRuntimeAdapter } from '../lib/device-runtime-adapter.mjs';
 import { createDiveService } from '../lib/dive-service.mjs';
 import { buildOperatorMcpArgs } from '../lib/operator-mcp-client.mjs';
-import { createCuaProviderServer } from '../lib/provider-bus.mjs';
+import { createCuaProviderServer } from './loopback-provider.mjs';
 import { createDiveSlotHandlers } from '../lib/slots.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -1146,12 +1146,7 @@ test('3. Old binary & v1-only daemon fail honestly with operator_v2_unsupported 
     assert.equal(calls.some((c) => c.argv.includes('--prompt')), false, 'Must NEVER degrade to legacy --prompt');
 
     // No ghost lock left behind on local desktop
-    const actAfter = await svcA.executeTool('dive_act', {
-      targetId: 'local:primary',
-      actions: [{ kind: 'click', x: 500, y: 500 }],
-      observeAfter: false,
-    }, {});
-    assert.equal(Boolean(actAfter.isError), false, actAfter.output);
+    assert.equal((await svcA.peekOperatorContext({ noSpawn: true })).sessions.length, 0);
   } finally {
     await svcA.dispose();
     await rm(workDirA, { recursive: true, force: true });
@@ -1187,7 +1182,7 @@ test('3. Old binary & v1-only daemon fail honestly with operator_v2_unsupported 
   }
 });
 
-test('4. Multi-target isolation (local takeover does not kill phone/pure-tools), status --active recovery, and E5:prompt-context cold/active + byte truncation', async () => {
+test('4. Local cancellation does not kill phone/pure-tools, status --active recovery, and E5 context', async () => {
   const workDir = await makeIsolatedTmpDir('multi-e5');
   const fx = await setupFakeV2Fixture(workDir);
   const service = createDiveService({
@@ -1215,30 +1210,16 @@ test('4. Multi-target isolation (local takeover does not kill phone/pure-tools),
       detach: true,
     }, {})).output);
 
-    // Local dive_act blocked by local task
-    const busyAct = await service.executeTool('dive_act', {
-      targetId: 'local:primary',
-      actions: [{ kind: 'click', x: 500, y: 500 }],
-      observeAfter: false,
-    }, {});
+    const busyAct = await service.executeTool('dive_run', { prompt: 'conflicting local job' }, {});
     assert.equal(busyAct.isError, true);
     assert.equal(JSON.parse(busyAct.output).code, 'desktop_busy');
 
-    // Engage panel Human Takeover on local:primary -> ONLY cancels local task, NEVER cancels phone or pure-tools!
-    const tkRes = await service.handlePanelRequest('takeover', {
-      targetId: 'local:primary',
-      active: true,
-      reason: 'local human takeover',
-    }, {}, { fromHumanPanel: true });
-    assert.equal(tkRes.ok, true, JSON.stringify(tkRes));
+    await service.executeTool('dive_control', { op: 'cancel', task_id: localAck.task_id }, {});
 
     const stAfterTk = await fx.readState();
-    assert.ok(stAfterTk.cancelCalls.includes(localAck.task_id), 'Local task must be cancelled on local takeover');
-    assert.equal(stAfterTk.cancelCalls.includes(phoneAck.task_id), false, 'Parallel phone task MUST survive local takeover');
-    assert.equal(stAfterTk.cancelCalls.includes(pureAck.task_id), false, 'Parallel pure-tools task MUST survive local takeover');
-
-    // Release takeover
-    await service.handlePanelRequest('takeover', { targetId: 'local:primary', active: false }, {}, { fromHumanPanel: true });
+    assert.ok(stAfterTk.cancelCalls.includes(localAck.task_id), 'Local task must be cancelled on local cancel');
+    assert.equal(stAfterTk.cancelCalls.includes(phoneAck.task_id), false, 'Parallel phone task MUST survive local cancel');
+    assert.equal(stAfterTk.cancelCalls.includes(pureAck.task_id), false, 'Parallel pure-tools task MUST survive local cancel');
 
     // Start a fresh local task, then create a brand-new DiveService instance (simulating restart) and recover via operator status --active
     const restartedLocalAck = JSON.parse((await service.executeTool('dive_run', {
@@ -1262,12 +1243,7 @@ test('4. Multi-target isolation (local takeover does not kill phone/pure-tools),
       assert.equal(syncRes.ok, true);
       assert.equal(syncRes.activeSessions.length, 3, 'Should rebuild all 3 active sessions from daemon');
 
-      // Reloaded service now blocks local dive_act because local session was rebuilt from `operator status --active`!
-      const reloadedBusy = await reloadedService.executeTool('dive_act', {
-        targetId: 'local:primary',
-        actions: [{ kind: 'click', x: 100, y: 100 }],
-        observeAfter: false,
-      }, {});
+      const reloadedBusy = await reloadedService.executeTool('dive_run', { prompt: 'conflicting local job' }, {});
       assert.equal(reloadedBusy.isError, true);
       assert.equal(JSON.parse(reloadedBusy.output).code, 'desktop_busy');
       assert.equal(JSON.parse(reloadedBusy.output).activeTaskId, restartedLocalAck.task_id);
@@ -1436,13 +1412,7 @@ test(
       assert.equal(uncfgErr.admitted, false);
       assert.notEqual(uncfgErr.error, 'operator_v2_unsupported');
 
-      // Positive symmetry: local desktop is NOT ghost-locked after rejected v2 run
-      const actFree = await service.executeTool('dive_act', {
-        targetId: 'local:primary',
-        actions: [{ kind: 'click', x: 300, y: 300 }],
-        observeAfter: false,
-      }, ctx);
-      assert.equal(Boolean(actFree.isError), false, actFree.output);
+      assert.equal((await service.peekOperatorContext({ noSpawn: true })).sessions.length, 0);
     } finally {
       await service.dispose();
       try {
@@ -1541,58 +1511,10 @@ test('6. R2 regressions (OP2-PLUGIN-1, OP2-PLUGIN-2, zero extra daemon status sp
       'Must never spawn redundant daemon status subprocess on v2 calls',
     );
 
-    // 6b. OP2-PLUGIN-1: Brand-new reloaded plugin instance (NO manual syncActiveOperatorSessions call!):
-    // First dive_act immediately auto-syncs `operator status --active` and blocks with desktop_busy!
-    const reloadedForAct = makeSvc();
-    try {
-      const firstAct = await reloadedForAct.executeTool('dive_act', {
-        targetId: 'local:primary',
-        actions: [{ kind: 'click', x: 500, y: 500 }],
-        observeAfter: false,
-      }, {});
-      assert.equal(firstAct.isError, true, 'Reloaded plugin first dive_act must auto-sync and collide');
-      const busyBody = JSON.parse(firstAct.output);
-      assert.equal(busyBody.code, 'desktop_busy');
-      assert.equal(busyBody.activeTaskId, localAck.task_id);
-    } finally {
-      await reloadedForAct.dispose();
-    }
-
-    // 6c. OP2-PLUGIN-1: { session_id, message, reply_to? } pre-checks under local takeover, background_strict & remote takeover
     // Test on a FRESH reloaded instance with cold cache (resolving session target via status({session_id}))!
     const reloadedForFollowup = makeSvc();
     try {
-      await reloadedForFollowup.handlePanelRequest('takeover', {
-        targetId: 'local:primary',
-        active: true,
-        reason: 'human locked local before followup',
-      }, {}, { fromHumanPanel: true });
-
-      // Notice: takeover above ALSO auto-synced on reload and cancelled localAck WITHOUT cancelling phoneAck or remoteAck!
-      const stAfterReloadTk = await fx.readState();
-      assert.ok(stAfterReloadTk.cancelCalls.includes(localAck.task_id), 'First panel takeover after reload MUST auto-sync and cancel local v2 task');
-      assert.equal(stAfterReloadTk.cancelCalls.includes(phoneAck.task_id), false, 'Parallel phone task MUST survive reload local takeover');
-      assert.equal(stAfterReloadTk.cancelCalls.includes(remoteAck.task_id), false, 'Parallel remote task MUST survive reload local takeover');
-
-      // Now send { session_id, message } AND { session_id, message, reply_to } on that local session while local takeover is active -> MUST block BEFORE operator run!
       const runCallsBefore = (await fx.readState()).calls.filter((c) => c.kind === 'operator_run_v2').length;
-      const blockedMsg = await reloadedForFollowup.executeTool('dive_run', {
-        session_id: localAck.session_id,
-        message: '继续点击提交',
-      }, {});
-      assert.equal(blockedMsg.isError, true);
-      assert.equal(JSON.parse(blockedMsg.output).error, 'human_takeover_active');
-
-      const blockedReply = await reloadedForFollowup.executeTool('dive_run', {
-        session_id: localAck.session_id,
-        message: '回复并继续',
-        reply_to: 'pend-1',
-      }, {});
-      assert.equal(blockedReply.isError, true);
-      assert.equal(JSON.parse(blockedReply.output).error, 'human_takeover_active');
-
-      // Release local takeover, test background_strict blocks { session_id, message } on local session
-      await reloadedForFollowup.handlePanelRequest('takeover', { targetId: 'local:primary', active: false }, {}, { fromHumanPanel: true });
       const strictMsg = await reloadedForFollowup.executeTool('dive_run', {
         session_id: localAck.session_id,
         message: '继续操作本机',
@@ -1600,18 +1522,8 @@ test('6. R2 regressions (OP2-PLUGIN-1, OP2-PLUGIN-2, zero extra daemon status sp
       assert.equal(strictMsg.isError, true);
       assert.equal(JSON.parse(strictMsg.output).error, 'background_strict_denied');
 
-      // Engage remote takeover on provider -> { session_id, message } on remote session MUST be blocked BEFORE operator run!
-      remoteTakeoverActive = true;
-      const blockedRemoteMsg = await reloadedForFollowup.executeTool('dive_run', {
-        session_id: remoteAck.session_id,
-        message: '继续操作远端',
-      }, {});
-      assert.equal(blockedRemoteMsg.isError, true);
-      assert.equal(JSON.parse(blockedRemoteMsg.output).error, 'human_takeover_active');
-
       const runCallsAfter = (await fx.readState()).calls.filter((c) => c.kind === 'operator_run_v2').length;
       assert.equal(runCallsAfter, runCallsBefore, 'All blocked {session_id, message} calls must NOT spawn operator run');
-      remoteTakeoverActive = false;
     } finally {
       await reloadedForFollowup.dispose();
     }
@@ -2434,13 +2346,7 @@ rl.on('line', (line) => {
       assert.equal(initExitBody.admitted, false, 'Handshake exit must preserve admitted:false and never claim admission_unknown');
       assert.equal((await readFaultState()).cliFallbackCalls, 1, 'preStartFailure && !written must reach single-shot CLI fallback');
 
-      // Zero ghost lock check: immediate mutating local dive_act on local:primary MUST succeed (not blocked by operator_task_active)
-      const actAfterInitExit = await initExitSvc.executeTool('dive_act', {
-        targetId: 'local:primary',
-        actions: [{ kind: 'click', x: 500, y: 500 }],
-        observeAfter: false,
-      }, {});
-      assert.equal(Boolean(actAfterInitExit.isError), false, `Ghost lock left in activeOperatorTasks: ${actAfterInitExit.output}`);
+      assert.equal((await initExitSvc.peekOperatorContext({ noSpawn: true })).sessions.length, 0);
     } finally {
       await initExitSvc.dispose();
     }
@@ -2475,12 +2381,7 @@ rl.on('line', (line) => {
       assert.equal(timeoutBody.error, 'service_unavailable', `Boot timeout must not masquerade as admission_unknown: ${timeoutRes.output}`);
       assert.equal(timeoutBody.admitted, false);
 
-      const actAfterBootTimeout = await initTimeoutSvc.executeTool('dive_act', {
-        targetId: 'local:primary',
-        actions: [{ kind: 'click', x: 500, y: 500 }],
-        observeAfter: false,
-      }, {});
-      assert.equal(Boolean(actAfterBootTimeout.isError), false, `Ghost lock left after boot timeout: ${actAfterBootTimeout.output}`);
+      assert.equal((await initTimeoutSvc.peekOperatorContext({ noSpawn: true })).sessions.length, 0);
     } finally {
       await initTimeoutSvc.dispose();
     }
@@ -3325,7 +3226,7 @@ process.exit(0);
 
   try {
     // 1. Passive syncActiveOperatorSessions (used by E5 prompt-context & takeover pre-check) must pass --no-auto-launch and never spawn daemon start
-    const syncRes = await service.syncActiveOperatorSessions({ settings: { cliBinaryPath: fakeCliPath } });
+    const syncRes = await service.syncActiveOperatorSessions({ settings: { cliBinaryPath: fakeCliPath }, timeoutMs: 10_000 });
     assert.equal(syncRes.ok, false);
     assert.equal(syncRes.activeSessions.length, 0);
 
@@ -3908,6 +3809,7 @@ if (argv.includes('targets') && argv.includes('list')) {
   const svc = createDiveService({
     localDriver,
     bridgeIpcEndpoint: 'ipc-ms05-abort-17',
+    fastTargetsCacheTtlMs: 60_000, // Longer than both child-start deadlines; only invalidation should make this stale.
     env: { KIKI_CUA_BUS_DIR: path.join(workDir, 'bus'), PATH: binDir },
     homeDir: path.join(workDir, 'home'),
     cliRepoRoot: path.join(workDir, 'repo'),
@@ -4006,6 +3908,8 @@ if (argv.includes('targets') && argv.includes('list')) {
       'MS-05 overlap B must reject with AbortError',
     );
 
+    const started = (await readFile(startedFlag, 'utf8')).trim().split(/\r?\n/);
+    assert.equal(new Set(started).size, 2, 'Both phone probes must actually reach the hang point');
     const listAfterOverlap = await svc.executeTool(
       'dive_targets',
       { action: 'list' },

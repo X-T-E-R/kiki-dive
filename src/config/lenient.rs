@@ -1,8 +1,7 @@
 //! Field-level fault isolation for `AppConfig`.
 //!
 //! A bad entry falls back to its default and is reported; everything else in
-//! the file still loads. Only a file that is not TOML at all is unreadable. A bad
-//! `local_only` counts as on: whoever wrote it wanted nothing sent out.
+//! the file still loads. Only a file that is not TOML at all is unreadable.
 use super::{AppConfig, FieldIssue, config_detail, is_v1, legacy};
 use crate::models::{ModelError, RoutingConfig};
 use serde::{Deserialize, Serialize};
@@ -174,8 +173,6 @@ fn path_at_span(source: &str, span: &std::ops::Range<usize>) -> Option<Vec<Strin
     best.map(|(_, path)| path)
 }
 
-const LOCAL_ONLY: &str = "local_only";
-
 /// An entry taken out of the document, with the exact subtree that went.
 pub(super) struct Isolated {
     pub field: InvalidField,
@@ -209,11 +206,7 @@ pub(super) fn isolate(doc: &mut DocumentMut) -> Result<(AppConfig, Vec<Isolated>
                 (culprit, value.unwrap_or_default())
             }
         };
-        let mut reason = human_reason(&problem);
-        let shut = segments == [LOCAL_ONLY] && entry(doc, &segments).is_some_and(|item| item.as_bool().is_none());
-        if shut {
-            reason.push_str("；改好之前按已开启处理，模型只用本机服务");
-        }
+        let reason = human_reason(&problem);
         isolated.push(Isolated {
             field: InvalidField {
                 path: dotted(&path),
@@ -223,9 +216,7 @@ pub(super) fn isolate(doc: &mut DocumentMut) -> Result<(AppConfig, Vec<Isolated>
             },
             segments: segments.clone(),
         });
-        if shut {
-            doc[LOCAL_ONLY] = toml_edit::value(true);
-        } else if remove(doc, &segments).is_none() {
+        if remove(doc, &segments).is_none() {
             return Err(problem.into_strict_error());
         }
     }
@@ -587,20 +578,20 @@ system_prompt = "keep"
     }
 
     #[test]
-    fn a_broken_local_only_keeps_everything_local() {
+    fn a_broken_local_only_falls_back_to_default_false() {
         for bad in ["\"yes\"", "1", "\"flase\"", "[false]"] {
             let loaded = load(&format!(
                 "version = 1\nlocal_only = {bad}\n[control]\nexecution_mode = \"loose\"\n[routing]\nbrain = \"cloud\"\n[providers.cloud]\nkind = \"openai\"\nmodel = \"gpt-4o\"\n"
             ));
-            assert!(loaded.config.local_only, "{bad}");
+            assert!(!loaded.config.local_only, "{bad}");
             assert_eq!(paths(&loaded), ["control.execution_mode", "local_only"], "{bad}");
-            assert!(loaded.invalid_fields[1].reason.contains("按已开启处理"), "{bad}");
-            assert!(!loaded.invalid_fields[0].reason.contains("按已开启处理"));
+            assert!(!loaded.invalid_fields[1].reason.contains("按已开启处理"), "{bad}");
             assert_eq!(loaded.config.control.execution_mode, Default::default());
             assert_eq!(loaded.config.routing.brain.provider(), "cloud", "the choice itself is kept");
         }
         assert!(!load("version = 1\n").config.local_only);
         assert!(!load("version = 1\nlocal_only = false\n").config.local_only);
+        assert!(load("version = 1\nlocal_only = true\n").config.local_only);
     }
 
     #[test]
@@ -799,8 +790,16 @@ command = "d"
 
     #[test]
     fn a_partner_requirement_disables_the_dependent_switch() {
+        let remote_ok = load(
+            "version = 1\n[control]\nwake_enabled = true\n[control.speech_eot]\nenabled = true\nendpoint = \"https://example.com/eot\"\nthreshold = 0.4\n",
+        );
+        assert!(remote_ok.invalid_fields.is_empty(), "{:?}", remote_ok.invalid_fields);
+        let ok_eot = remote_ok.config.control.speech_eot.unwrap();
+        assert!(ok_eot.enabled);
+        assert_eq!(ok_eot.endpoint.as_deref(), Some("https://example.com/eot"));
+
         let loaded = load(
-            "version = 1\n[control]\nwake_enabled = true\n[control.speech_eot]\nenabled = true\nendpoint = \"http://example.com/eot\"\nthreshold = 0.4\n",
+            "version = 1\n[control]\nwake_enabled = true\n[control.speech_eot]\nenabled = true\nendpoint = \"ftp://example.com/eot\"\nthreshold = 0.4\n",
         );
         assert_eq!(
             paths(&loaded),

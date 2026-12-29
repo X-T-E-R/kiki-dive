@@ -1191,7 +1191,7 @@ test('4. Sync AbortSignal cancel races: pre-dispatch no-spawn, mid-admission dir
   }
 });
 
-test('5. Per-contract target takeover/background_strict checks (ignoring selectedTargetId), detached panel takeover + cleanup failure, and atomic-write collision guard', async () => {
+test('5. Offline panel does not consult the legacy bus; background_strict still blocks writes', async () => {
   const workDir = await makeIsolatedTmpDir('takeover-collision');
   const busDir = path.join(workDir, 'bus');
   const fx = await setupFakeCliFixture(workDir, 'verified_zh_split');
@@ -1209,60 +1209,10 @@ test('5. Per-contract target takeover/background_strict checks (ignoring selecte
   });
 
   try {
-    // 5a. Select remote target globally, engage LOCAL Human Takeover -> remote contract succeeds, local contract blocked (0 spawns)
     await service.executeTool('dive_targets', { action: 'select', targetId: 'uu:op-remote-1' }, {});
-    await service.handlePanelRequest('takeover', { targetId: 'local:primary', active: true, reason: 'local lock' }, {}, { fromHumanPanel: true });
-
-    const beforeLocalBlocked = fx.spawnedExes.length;
-    const localBlocked = await service.executeTool('dive_run', {
-      contract: makeSampleContract({ mode: 'read_only', target: undefined }), // omitted -> local:desktop (NOT selectedTargetId!)
-    }, {});
-    assert.equal(localBlocked.isError, true);
-    assert.equal(JSON.parse(localBlocked.output).error, 'human_takeover_active');
-    assert.equal(fx.spawnedExes.length, beforeLocalBlocked, 'Blocked local contract must not spawn CLI');
-
-    const remoteAllowed = await service.executeTool('dive_run', {
-      contract: makeSampleContract({ mode: 'read_only', target: 'uu:op-remote-1' }),
-      detach: true,
-      taskId: '55555555-6666-4777-8888-999999999901',
-    }, {});
-    assert.equal(Boolean(remoteAllowed.isError), false, remoteAllowed.output);
-
-    // 5b. Remote detached task blocks atomic dive_act on uu:op-remote-1 with target_busy, without blocking remote cleanup after cancel
-    const remoteBusyAct = await service.executeTool('dive_act', {
-      targetId: 'uu:op-remote-1',
-      actions: [{ kind: 'click', x: 500, y: 500 }],
-      observeAfter: false,
-    }, {});
-    assert.equal(remoteBusyAct.isError, true);
-    assert.equal(JSON.parse(remoteBusyAct.output).code, 'target_busy');
-    assert.equal(provider.calls.act.length, 0, 'Collision guard must block before hitting remote provider');
-
-    // Panel Human Takeover on remote target notifies real remote provider AND cancels detached remote Operator task!
-    const remotePanelTk = await service.handlePanelRequest('takeover', {
-      targetId: 'uu:op-remote-1',
-      active: true,
-      reason: 'panel remote takeover',
-    }, {}, { fromHumanPanel: true });
-    assert.equal(remotePanelTk.ok, true, JSON.stringify(remotePanelTk));
-    assert.equal(provider.calls.takeover.length, 1);
-    assert.equal(provider.calls.takeover[0].fromHumanPanelHeader, true);
-    assert.ok((await fx.readState()).cancelCalls.includes('55555555-6666-4777-8888-999999999901'));
-
-    // With remote provider takeover active and local unlocked + selectedTargetId=local:primary, remote contract MUST be blocked
-    await service.handlePanelRequest('takeover', { targetId: 'local:primary', active: false }, {}, { fromHumanPanel: true });
-    await service.executeTool('dive_targets', { action: 'select', targetId: 'local:primary' }, {});
-    const beforeRemoteBlocked = fx.spawnedExes.length;
-    const remoteBlocked = await service.executeTool('dive_run', {
-      contract: makeSampleContract({ mode: 'read_only', target: 'uu:op-remote-1' }),
-    }, {});
-    assert.equal(remoteBlocked.isError, true);
-    assert.equal(JSON.parse(remoteBlocked.output).error, 'human_takeover_active');
-    assert.equal(fx.spawnedExes.length, beforeRemoteBlocked);
-
-    // Release remote takeover for later tests
-    await service.handlePanelRequest('takeover', { targetId: 'uu:op-remote-1', active: false }, {}, { fromHumanPanel: true });
-
+    const rejected = await service.handlePanelRequest('takeover', { targetId: 'uu:op-remote-1', active: true }, {}, { fromHumanPanel: true });
+    assert.equal(rejected.code, 'device_runtime_unavailable');
+    assert.deepEqual(provider.calls.takeover, []);
     // 5c. background_strict denies local read_only/execute contract, allows pure observe
     const beforeStrict = fx.spawnedExes.length;
     const strictBlocked = await service.executeTool('dive_run', {
@@ -1272,116 +1222,6 @@ test('5. Per-contract target takeover/background_strict checks (ignoring selecte
     assert.equal(JSON.parse(strictBlocked.output).error, 'background_strict_denied');
     assert.equal(fx.spawnedExes.length, beforeStrict);
 
-    // 5d. Detached local Operator task blocks local dive_act & dive_windows focus (bypassing E1 via legacy driver) with desktop_busy, while unrelated remote dive_act works
-    const localDetachedId = '55555555-6666-4777-8888-999999999902';
-    const localDetachRes = await service.executeTool('dive_run', {
-      contract: makeSampleContract({ mode: 'read_only', target: 'local:primary' }),
-      detach: true,
-      taskId: localDetachedId,
-    }, {});
-    assert.equal(Boolean(localDetachRes.isError), false, localDetachRes.output);
-
-    const localBusyAct = await service.executeTool('dive_act', {
-      targetId: 'local:primary',
-      actions: [{ kind: 'click', x: 500, y: 500 }],
-      observeAfter: false,
-    }, {});
-    assert.equal(localBusyAct.isError, true);
-    assert.equal(JSON.parse(localBusyAct.output).code, 'desktop_busy');
-    assert.equal(JSON.parse(localBusyAct.output).activeTaskId, localDetachedId);
-    assert.equal(driver.clicks.length, 0, 'Collision guard must block local fallback driver clicks');
-
-    const localBusyWin = await service.executeTool('dive_windows', {
-      action: 'focus',
-      hwnd: '0x100',
-    }, {});
-    assert.equal(localBusyWin.isError, true);
-    assert.equal(JSON.parse(localBusyWin.output).code, 'desktop_busy');
-    assert.equal(driver.focuses.length, 0);
-
-    // Unrelated remote target is NOT blocked by local Operator task
-    const remoteActWhileLocalBusy = await service.executeTool('dive_act', {
-      targetId: 'uu:op-remote-1',
-      actions: [{ kind: 'click', x: 500, y: 500 }],
-      observeAfter: false,
-    }, {});
-    assert.equal(Boolean(remoteActWhileLocalBusy.isError), false, remoteActWhileLocalBusy.output);
-    assert.equal(provider.calls.act.length, 1);
-
-    // Panel Human Takeover cancels the ALREADY-DETACHED local task cleanly
-    const localPanelTk = await service.handlePanelRequest('takeover', {
-      targetId: 'local:primary',
-      active: true,
-      reason: 'panel local takeover detached',
-    }, {}, { fromHumanPanel: true });
-    assert.equal(localPanelTk.ok, true, JSON.stringify(localPanelTk));
-    assert.ok((await fx.readState()).cancelCalls.includes(localDetachedId));
-    await service.handlePanelRequest('takeover', { targetId: 'local:primary', active: false }, {}, { fromHumanPanel: true });
-
-    // Positive symmetry: once no active Operator task owns local desktop, dive_act succeeds cleanly
-    const localFreeAct = await service.executeTool('dive_act', {
-      targetId: 'local:primary',
-      actions: [{ kind: 'click', x: 500, y: 500 }],
-      observeAfter: false,
-    }, {});
-    assert.equal(Boolean(localFreeAct.isError), false, localFreeAct.output);
-    assert.equal(driver.clicks.length, 1);
-
-    // 5e. Unconfirmed cleanup on detached task cancel -> panel takeover MUST NOT report ok:true, and blocks handback until cleanup confirmed!
-    const dirtyTaskId = '55555555-6666-4777-8888-999999999903';
-    const dirtyDetach = await service.executeTool('dive_run', {
-      contract: makeSampleContract({ mode: 'read_only', target: 'local:primary' }),
-      detach: true,
-      taskId: dirtyTaskId,
-    }, {});
-    assert.equal(Boolean(dirtyDetach.isError), false, dirtyDetach.output);
-
-    await fx.updateState((s) => { s.scenario = 'cancel_cleanup_unconfirmed'; });
-    const badTk = await service.handlePanelRequest('takeover', {
-      targetId: 'local:primary',
-      active: true,
-      reason: 'panel takeover unconfirmed cleanup',
-    }, {}, { fromHumanPanel: true });
-    assert.equal(badTk.ok, false, 'Unconfirmed Operator cancel cleanup must never report ok:true');
-    assert.equal(badTk.code, 'takeover_cleanup_failed');
-    assert.equal(badTk.cleanupConfirmed, false);
-
-    // Handback without retryCleanup MUST be rejected with takeover_cleanup_unconfirmed
-    const blockedRelease = await service.handlePanelRequest('takeover', {
-      targetId: 'local:primary',
-      active: false,
-    }, {}, { fromHumanPanel: true });
-    assert.equal(blockedRelease.ok, false);
-    assert.equal(blockedRelease.code, 'takeover_cleanup_unconfirmed');
-
-    // Retry cleanup after daemon recovers succeeds and allows handback
-    await fx.updateState((s) => { s.scenario = 'verified_zh_split'; });
-    const recoveredRelease = await service.handlePanelRequest('takeover', {
-      targetId: 'local:primary',
-      active: false,
-      retryCleanup: true,
-    }, {}, { fromHumanPanel: true });
-    assert.equal(recoveredRelease.ok, true, JSON.stringify(recoveredRelease));
-    assert.equal(recoveredRelease.takeoverActive, false);
-
-    // 5f. Remote detached task takeover when CLI cancel fails -> refuses ok:true
-    const badRemoteTaskId = '55555555-6666-4777-8888-999999999904';
-    const badRemoteDetach = await service.executeTool('dive_run', {
-      contract: makeSampleContract({ mode: 'read_only', target: 'uu:op-remote-1' }),
-      detach: true,
-      taskId: badRemoteTaskId,
-    }, {});
-    assert.equal(Boolean(badRemoteDetach.isError), false, badRemoteDetach.output);
-
-    await fx.updateState((s) => { s.scenario = 'cancel_cli_error'; });
-    const badRemoteTk = await service.handlePanelRequest('takeover', {
-      targetId: 'uu:op-remote-1',
-      active: true,
-      reason: 'panel remote takeover fail',
-    }, {}, { fromHumanPanel: true });
-    assert.equal(badRemoteTk.ok, false, 'Remote takeover with failed Operator cancel must not report ok:true');
-    assert.equal(badRemoteTk.code, 'takeover_cleanup_failed');
-    assert.equal(badRemoteTk.cleanupConfirmed, false);
   } finally {
     await service.dispose();
     await provider.close();
@@ -1408,7 +1248,6 @@ test('6. R1 regressions (OP-PLUGIN-1 & OP-PLUGIN-2): pre-admission failures leav
 
   try {
     // 6a. OP-PLUGIN-1: pre-admission errors (service_unavailable, unsupported_check, busy, unknown code w/ admitted:false)
-    // must immediately clear activeOperatorTasks so dive_act and dive_windows never hit ghost desktop_busy locks.
     const preAdmissionCases = [
       ['pre_admission_service_unavailable', 'service_unavailable'],
       ['pre_admission_unsupported_check', 'unsupported_check'],
@@ -1431,36 +1270,11 @@ test('6. R1 regressions (OP-PLUGIN-1 & OP-PLUGIN-2): pre-admission failures leav
         assert.equal(errBody.admitted, false, 'admitted:false must be preserved in RequestError');
       }
 
-      const clicksBefore = driver.clicks.length;
-      const focusesBefore = driver.focuses.length;
-      const actRes = await service.executeTool('dive_act', {
-        targetId: 'local:primary',
-        actions: [{ kind: 'click', x: 400, y: 300 }],
-        observeAfter: false,
-      }, {});
-      assert.equal(Boolean(actRes.isError), false, `dive_act must succeed immediately after ${scenarioName}: ${actRes.output}`);
-      assert.equal(driver.clicks.length, clicksBefore + 1);
-
-      const winRes = await service.executeTool('dive_windows', {
-        action: 'focus',
-        hwnd: '0x100',
-      }, {});
-      assert.equal(Boolean(winRes.isError), false, `dive_windows focus must succeed immediately after ${scenarioName}: ${winRes.output}`);
-      assert.equal(driver.focuses.length, focusesBefore + 1);
+    const tracked = await service.peekOperatorContext({ noSpawn: true });
+    assert.equal(tracked.sessions.length, 0);
     }
 
-    // 6b. OP-PLUGIN-2: single-target "remote:uu:op-remote-1" strips remote: prefix for takeover check, collision guard & panel cancel
     await fx.updateState((s) => { s.scenario = 'verified_zh_split'; });
-    provider.setTakeover(true);
-    const spawnsBeforeRemotePrefixed = fx.spawnedExes.length;
-    const remotePrefixedBlocked = await service.executeTool('dive_run', {
-      contract: makeSampleContract({ mode: 'read_only', target: 'remote:uu:op-remote-1' }),
-    }, {});
-    assert.equal(remotePrefixedBlocked.isError, true);
-    assert.equal(JSON.parse(remotePrefixedBlocked.output).error, 'human_takeover_active');
-    assert.equal(fx.spawnedExes.length, spawnsBeforeRemotePrefixed, 'remote:uu:op-remote-1 must be blocked before spawning CLI');
-
-    provider.setTakeover(false);
     const remotePrefixedTaskId = '66666666-7777-4888-8999-000000000001';
     const remotePrefixedDetach = await service.executeTool('dive_run', {
       contract: makeSampleContract({ mode: 'read_only', target: 'REMOTE:uu:op-remote-1' }),
@@ -1469,23 +1283,7 @@ test('6. R1 regressions (OP-PLUGIN-1 & OP-PLUGIN-2): pre-admission failures leav
     }, {});
     assert.equal(Boolean(remotePrefixedDetach.isError), false, remotePrefixedDetach.output);
 
-    const remotePrefixedBusy = await service.executeTool('dive_act', {
-      targetId: 'uu:op-remote-1',
-      actions: [{ kind: 'click', x: 500, y: 500 }],
-      observeAfter: false,
-    }, {});
-    assert.equal(remotePrefixedBusy.isError, true);
-    assert.equal(JSON.parse(remotePrefixedBusy.output).code, 'target_busy');
-    assert.equal(JSON.parse(remotePrefixedBusy.output).activeTaskId, remotePrefixedTaskId);
-
-    const remotePrefixedPanelTk = await service.handlePanelRequest('takeover', {
-      targetId: 'uu:op-remote-1',
-      active: true,
-      reason: 'panel cancel remote: prefix task',
-    }, {}, { fromHumanPanel: true });
-    assert.equal(remotePrefixedPanelTk.ok, true, JSON.stringify(remotePrefixedPanelTk));
-    assert.ok((await fx.readState()).cancelCalls.includes(remotePrefixedTaskId), 'Panel takeover must cancel detached remote:<id> task');
-    await service.handlePanelRequest('takeover', { targetId: 'uu:op-remote-1', active: false }, {}, { fromHumanPanel: true });
+    await service.executeTool('dive_control', { op: 'cancel', task_id: remotePrefixedTaskId }, {});
 
     // 6c. OP-PLUGIN-2: mixed-case local targets ("Local:Primary", "LOCAL:WINDOW:0x1042A") and surfaces ref "Display:primary"
     const upperWindowRes = await service.executeTool('dive_run', {
@@ -1493,29 +1291,6 @@ test('6. R1 regressions (OP-PLUGIN-1 & OP-PLUGIN-2): pre-admission failures leav
     }, {});
     assert.equal(upperWindowRes.isError, true);
     assert.equal(JSON.parse(upperWindowRes.output).error, 'unsupported_target');
-
-    // Local Human Takeover blocks both target:"Local:Primary" and surfaces ref:"Display:primary"
-    await service.handlePanelRequest('takeover', { targetId: 'local:primary', active: true, reason: 'case test' }, {}, { fromHumanPanel: true });
-    const spawnsBeforeMixedLocal = fx.spawnedExes.length;
-    const mixedLocalBlocked = await service.executeTool('dive_run', {
-      contract: makeSampleContract({ mode: 'read_only', target: 'Local:Primary' }),
-    }, {});
-    assert.equal(mixedLocalBlocked.isError, true);
-    assert.equal(JSON.parse(mixedLocalBlocked.output).error, 'human_takeover_active');
-
-    const mixedSurfaceBlocked = await service.executeTool('dive_run', {
-      contract: makeSampleContract({
-        mode: 'read_only',
-        target: undefined,
-        surfaces: { tiles: [{ id: 'S1', ref: 'Display:primary', mode: 'direct' }] },
-        acceptance_criteria: [{ id: 'v', tile: 'S1', description: 'check' }],
-      }),
-    }, {});
-    assert.equal(mixedSurfaceBlocked.isError, true);
-    assert.equal(JSON.parse(mixedSurfaceBlocked.output).error, 'human_takeover_active');
-    assert.equal(fx.spawnedExes.length, spawnsBeforeMixedLocal, 'Mixed-case local takeover blocks must not spawn CLI');
-
-    await service.handlePanelRequest('takeover', { targetId: 'local:primary', active: false }, {}, { fromHumanPanel: true });
 
     // background_strict blocks both target:"Local:Primary" and surfaces ref:"Display:primary"
     const strictMixedLocal = await service.executeTool('dive_run', {
@@ -1543,11 +1318,7 @@ test('6. R1 regressions (OP-PLUGIN-1 & OP-PLUGIN-2): pre-admission failures leav
       taskId: mixedLocalTaskId,
     }, {});
     assert.equal(Boolean(mixedLocalDetach.isError), false, mixedLocalDetach.output);
-    const localBusy1 = await service.executeTool('dive_act', {
-      targetId: 'local:primary',
-      actions: [{ kind: 'click', x: 200, y: 200 }],
-      observeAfter: false,
-    }, {});
+    const localBusy1 = await service.executeTool('dive_run', { prompt: 'conflicting local job' }, {});
     assert.equal(localBusy1.isError, true);
     assert.equal(JSON.parse(localBusy1.output).code, 'desktop_busy');
     await service.executeTool('dive_control', { op: 'cancel', task_id: mixedLocalTaskId }, {});
@@ -1564,11 +1335,7 @@ test('6. R1 regressions (OP-PLUGIN-1 & OP-PLUGIN-2): pre-admission failures leav
       taskId: mixedSurfaceTaskId,
     }, {});
     assert.equal(Boolean(mixedSurfaceDetach.isError), false, mixedSurfaceDetach.output);
-    const localBusy2 = await service.executeTool('dive_act', {
-      targetId: 'local:primary',
-      actions: [{ kind: 'click', x: 200, y: 200 }],
-      observeAfter: false,
-    }, {});
+    const localBusy2 = await service.executeTool('dive_run', { prompt: 'conflicting local job' }, {});
     assert.equal(localBusy2.isError, true);
     assert.equal(JSON.parse(localBusy2.output).code, 'desktop_busy');
     await service.executeTool('dive_control', { op: 'cancel', task_id: mixedSurfaceTaskId }, {});

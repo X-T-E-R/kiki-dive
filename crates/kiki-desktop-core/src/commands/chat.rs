@@ -9,7 +9,7 @@ use deskdive::{
     delivery::{DeliverySubmitPayload, DeliverySubmitRequest},
     models::{CapabilityRole, Catalog},
 };
-use rust_cua::{brain_run::BrainConfig, redact::redact_text};
+use rust_cua::brain_run::BrainConfig;
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -24,7 +24,7 @@ use crate::{
 /// What a conversation with `config` runs on, or what to tell the user to change.
 pub(super) fn brain_config(config: &AppConfig) -> Result<BrainConfig, String> {
     BrainConfig::from_app(config).map_err(|err| {
-        tracing::warn!(error = %redact_text(&err.to_string()), "the model settings cannot be used");
+        tracing::warn!(error = %err, "the model settings cannot be used");
         let reason = config
             .broken_rule()
             .or_else(|| unusable_fallback(config))
@@ -241,7 +241,7 @@ pub(super) async fn submit_chat_task(
                 tell_user(state, &submission, "journal-unavailable", diag).await;
                 return submission.failed("chat_journal_unavailable", diag);
             }
-            let message = redact_text(&raw_err);
+            let message = raw_err;
             if input_source == rust_cua::brain_run::InputSource::VoiceAsr {
                 // Whoever speaks may not be looking.
                 tell_user(state, &submission, "voice-turn-failed", &format!("没能完成：{message}")).await;
@@ -268,7 +268,7 @@ async fn tell_user(state: &DesktopAppState, submission: &Submission<'_>, about: 
         }),
     };
     if let Err(err) = delivery.submit(request).await {
-        tracing::warn!(error = %redact_text(&err.to_string()), "alert_not_delivered");
+        tracing::warn!(error = %err, "alert_not_delivered");
     }
 }
 

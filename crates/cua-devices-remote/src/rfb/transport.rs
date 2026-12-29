@@ -376,10 +376,11 @@ pub fn is_valid_rfb_banner(bytes: &[u8]) -> bool {
         && bytes[11] == b'\n'
 }
 
-/// Redacts all secrets from a bridge diagnostic string.
+/// Redacts authentication secrets from a PVE SSH bridge stderr diagnostic string.
 ///
-/// Scrubs both the supplied ticket (if captured) and any
-/// `KIKI_PVE_TICKET:<hex>` token anywhere in the message/stderr tail.
+/// Dedicated to the PVE auth bridge channel: scrubs both the supplied ticket
+/// (if already parsed) and any inline `KIKI_PVE_TICKET:<hex>` emitted by the
+/// bridge's own ticket-generation helper on stderr.
 #[must_use]
 pub fn redact_bridge_diagnostic(
     message: &str,
@@ -392,7 +393,30 @@ pub fn redact_bridge_diagnostic(
     } else {
         format!("{message}: {trimmed}")
     };
-    crate::redact_diagnostic_text(&combined, ticket)
+    let after_explicit = crate::redact_diagnostic_text(&combined, ticket);
+    scrub_pve_bridge_ticket_line(&after_explicit)
+}
+
+fn scrub_pve_bridge_ticket_line(input: &str) -> String {
+    const PREFIX: &str = "KIKI_PVE_TICKET:";
+    if !input.contains(PREFIX) {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = rest.find(PREFIX) {
+        out.push_str(&rest[..idx]);
+        out.push_str(PREFIX);
+        out.push_str("[REDACTED]");
+        let after = &rest[idx + PREFIX.len()..];
+        let hex_len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_hexdigit())
+            .count();
+        rest = &after[hex_len..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn snapshot_stderr(shared: &Mutex<String>) -> String {

@@ -75,7 +75,7 @@ ${css}
 
     <div class="topbar-right">
       <span id="controlBadge" class="control-badge" data-tone="neutral">Free</span>
-      <button id="takeoverBtn" type="button" class="btn" title="Toggle Human Takeover (Alt+T)">Takeover</button>
+      <button id="takeoverBtn" type="button" class="btn" title="Toggle Human Takeover">Takeover</button>
       <button id="estopBtn" type="button" class="btn danger" title="Emergency Stop — halts all automation immediately" hidden>E-Stop</button>
       <span class="divider" aria-hidden="true"></span>
       <button id="gridBtn" type="button" class="btn icon-only" title="Toggle 0..1000 coordinate grid" aria-label="Toggle coordinate grid">

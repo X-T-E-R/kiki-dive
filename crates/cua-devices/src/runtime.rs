@@ -5,17 +5,19 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use cua_contract::{
     DomainArbiter, DomainReservation, ExecutionMode, PhysicalDomainKey,
     canonical_domains_for_target, canonicalize_target_key, strip_prefix_ascii_ci,
 };
+use futures::future::join_all;
 use futures::stream::{FuturesUnordered, StreamExt};
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use uuid::Uuid;
 use xxhash_rust::xxh3::xxh3_64;
 use zeroize::Zeroizing;
@@ -28,17 +30,15 @@ use crate::arbiter::UnifiedDomainArbiter;
 use crate::credentials::{CredentialVault, IssuedCredentialRef};
 use crate::model::{
     ActionEnvelope, ActionReceipt, ActorOrigin, Binding, CapabilityState, CatalogScope,
-    ConnectionPhase, ConnectionState, ControlKind, ControlPolicy, ControlState,
-    ControlTransitionReceipt, DeliveryStatus, DeviceError, DeviceKind, DeviceLease, FrameEncoding,
-    FrameRef,
-    FrameTransform, LifecycleOp, LifecycleReceipt, LifecycleRequest, LifecycleStatus,
-    LocalWindowEntry,
-    MAX_ACTION_BATCH_STEPS, ObserveOptions, ObservedFrame, RuntimeConfig, SnapshotFreshness,
-    SnapshotResponse, TargetOrigin, TargetPresence, TargetRecord, WatchEvent, normalize_scope,
-    now_unix_ms,
+    CleanupUnconfirmedInfo, ConnectionPhase, ConnectionState, ControlKind, ControlPolicy,
+    ControlState, ControlTransitionReceipt, DeliveryStatus, DeviceError, DeviceKind, DeviceLease,
+    FrameEncoding, FrameRef, FrameTransform, LifecycleOp, LifecycleReceipt, LifecycleRequest,
+    LifecycleStatus, LocalWindowEntry, MAX_ACTION_BATCH_STEPS, ObserveOptions, ObservedFrame,
+    RuntimeConfig, SnapshotFreshness, SnapshotResponse, TargetOrigin, TargetPresence, TargetRecord,
+    WatchEvent, normalize_scope, now_unix_ms,
 };
 use crate::store::{
-    DeviceStore, MemoryDeviceStore, PersistedManualLock, RuntimePersistedState, SavedDeviceRecord,
+    DeviceStore, MemoryDeviceStore, RuntimePersistedState, SavedDeviceRecord,
 };
 use crate::stream::{
     MediaKind, ScreenFrameHeader, ScreenFramePacket, ScreenHub, ScreenMeta, ScreenOffer,
@@ -333,6 +333,11 @@ struct CatalogState {
     selected_by_scope: BTreeMap<String, String>,
     /// Tracks the latest active writer observation ID per canonical target key.
     latest_writer_obs: HashMap<String, u64>,
+    /// Tracks the last observed `(source_seq, captured_at_ms)` per target key so
+    /// post-action `observe_after` never promotes an unchanged stale frame to `ExecutedWithEvidence`.
+    last_observed_frame: HashMap<String, (u64, u64)>,
+    /// Last polling screen producer capture failure reason per target key (63a).
+    last_screen_errors: HashMap<String, String>,
     /// Strictly monotonic highest `connection_generation` ever assigned to each target key
     /// so `Disconnect -> Refresh -> Connect` can never regress back to `(1, 1)` and resurrect
     /// stale bindings.
@@ -355,6 +360,8 @@ impl CatalogState {
             records: BTreeMap::new(),
             selected_by_scope: BTreeMap::new(),
             latest_writer_obs: HashMap::new(),
+            last_observed_frame: HashMap::new(),
+            last_screen_errors: HashMap::new(),
             max_generation_by_key: HashMap::new(),
             adapter_errors: BTreeMap::new(),
             discovered_labels: HashMap::new(),
@@ -481,6 +488,9 @@ impl CatalogWatcher {
 
 /// Single authoritative runtime for devices, leases, observations, and streams.
 pub struct DeviceRuntime {
+    self_ref: Weak<Self>,
+    tasks: TaskTracker,
+    stopping: CancellationToken,
     runtime_instance: Uuid,
     config: RuntimeConfig,
     arbiter: Arc<UnifiedDomainArbiter>,
@@ -493,6 +503,10 @@ pub struct DeviceRuntime {
     watch_tx: broadcast::Sender<WatchEvent>,
     in_flight_connects: Mutex<HashMap<String, InFlightConnect>>,
     disconnect_quarantines: Mutex<HashMap<String, Vec<u64>>>,
+    /// Unconfirmed held-input release records per target key (H3).
+    cleanup_unconfirmed: Mutex<HashMap<String, Vec<CleanupUnconfirmedInfo>>>,
+    /// Lease releases whose live adapter input release failed and may be retried by `lease_id` (H3).
+    unconfirmed_lease_releases: Mutex<HashMap<u64, (String, Vec<PhysicalDomainKey>)>>,
     lifecycle_dedup: Arc<Mutex<DedupLedger<LifecycleReceipt>>>,
     action_dedup: Arc<Mutex<DedupLedger<ActionReceipt>>>,
     credential_vault: CredentialVault,
@@ -509,10 +523,9 @@ pub struct DeviceRuntime {
     /// Cancellation token cancelled immediately on `emergency_stop` and refreshed on
     /// `clear_emergency_stop`, so even trusted-host human passthrough batches abort in-flight.
     estop_cancel: Mutex<CancellationToken>,
-    /// Per-domain cancellation tokens bound to active `trusted_human_passthrough` actions;
-    /// cancelled and rotated on `release_takeover` so returning control to agents aborts
-    /// any in-flight human drag/hold and flushes held inputs before releasing the lock.
-    human_lock_cancels: Mutex<HashMap<PhysicalDomainKey, CancellationToken>>,
+    /// An EOF cancels only that panel's pending input, while releasing the lock
+    /// cancels every human action on the domain.
+    human_lock_cancels: Mutex<HashMap<(PhysicalDomainKey, String), CancellationToken>>,
 }
 
 impl DeviceRuntime {
@@ -547,7 +560,10 @@ impl DeviceRuntime {
     ) -> Arc<Self> {
         let hist_cap = config.watch_history_capacity.max(16);
         let (watch_tx, _) = broadcast::channel(hist_cap);
-        let rt = Arc::new(Self {
+        let rt = Arc::new_cyclic(|weak| Self {
+            self_ref: weak.clone(),
+            tasks: TaskTracker::new(),
+            stopping: CancellationToken::new(),
             runtime_instance,
             config,
             arbiter,
@@ -560,6 +576,8 @@ impl DeviceRuntime {
             watch_tx,
             in_flight_connects: Mutex::new(HashMap::new()),
             disconnect_quarantines: Mutex::new(HashMap::new()),
+            cleanup_unconfirmed: Mutex::new(HashMap::new()),
+            unconfirmed_lease_releases: Mutex::new(HashMap::new()),
             lifecycle_dedup: Arc::new(Mutex::new(DedupLedger::new(config.dedup_capacity))),
             action_dedup: Arc::new(Mutex::new(DedupLedger::new(config.dedup_capacity))),
             credential_vault: CredentialVault::default(),
@@ -595,16 +613,16 @@ impl DeviceRuntime {
     fn load_persisted_state(&self) {
         match self.store.load_runtime_state() {
             Ok(state) => {
-                if state.emergency_latched || state.emergency_epoch > 0 {
-                    self.arbiter.restore_emergency_state(
-                        state.emergency_latched,
-                        state.emergency_epoch,
-                        state.emergency_reason,
+                // H7: Cross-restart zero ghost locks. Legacy `manual_locks` and
+                // `emergency_latched` fields are accepted on deserialize for backward
+                // compatibility with older `device-state.json` files, but NEVER
+                // resurrected on startup. Only harmless preferences (`selected_by_scope`) apply.
+                if state.emergency_latched || !state.manual_locks.is_empty() {
+                    tracing::info!(
+                        legacy_manual_locks = state.manual_locks.len(),
+                        legacy_emergency_latched = state.emergency_latched,
+                        "ignoring legacy persisted runtime control locks on fresh startup (H7)"
                     );
-                }
-                for lock in state.manual_locks.values() {
-                    self.arbiter
-                        .restore_manual_lock(lock.domain.clone(), lock.cause.clone());
                 }
                 let mut cat = self.catalog.lock();
                 cat.selected_by_scope = state
@@ -624,10 +642,7 @@ impl DeviceRuntime {
                 let mut cat = self.catalog.lock();
                 for dev in devices {
                     let domains = canonical_domains_for_target(&dev.key);
-                    let control = domains
-                        .first()
-                        .map(|d| self.arbiter.control_state(d))
-                        .unwrap_or_default();
+                    let control = self.arbiter.effective_control_state(&domains);
                     cat.rev = cat.rev.saturating_add(1);
                     let rev = cat.rev;
                     let record = TargetRecord {
@@ -660,28 +675,15 @@ impl DeviceRuntime {
     }
 
     fn persist_runtime_state(&self) -> Result<(), DeviceError> {
+        // H7: Persist ONLY harmless preferences (`selected_by_scope`); runtime
+        // `manual_locks` and `emergency_latched` are strictly in-memory per instance.
         let selected_by_scope = self.catalog.lock().selected_by_scope.clone();
-        let manual_locks = self
-            .arbiter
-            .persistent_manual_locks()
-            .into_iter()
-            .map(|(domain, ctrl)| {
-                (
-                    domain.display_label(),
-                    PersistedManualLock {
-                        domain,
-                        cause: ctrl.cause,
-                        updated_at_ms: now_unix_ms(),
-                    },
-                )
-            })
-            .collect();
         let state = RuntimePersistedState {
             selected_by_scope,
-            manual_locks,
-            emergency_latched: self.arbiter.is_emergency_latched(),
-            emergency_epoch: self.arbiter.emergency_epoch(),
-            emergency_reason: self.arbiter.emergency_reason(),
+            manual_locks: BTreeMap::new(),
+            emergency_latched: false,
+            emergency_epoch: 0,
+            emergency_reason: None,
         };
         if let Err(err) = self.store.save_runtime_state(&state) {
             let msg = format!("failed to persist device runtime state: {err}");
@@ -691,6 +693,343 @@ impl DeviceRuntime {
         }
         *self.last_persistence_error.lock() = None;
         Ok(())
+    }
+
+    fn release_inputs_timeout(&self) -> Option<Duration> {
+        (self.config.release_inputs_timeout_ms > 0)
+            .then(|| Duration::from_millis(self.config.release_inputs_timeout_ms))
+    }
+
+    fn record_cleanup_unconfirmed(&self, info: CleanupUnconfirmedInfo) {
+        let mut map = self.cleanup_unconfirmed.lock();
+        let list = map.entry(info.target_key.clone()).or_default();
+        list.retain(|existing| {
+            !(existing.adapter_id == info.adapter_id && existing.owner_id == info.owner_id)
+        });
+        list.push(info);
+    }
+
+    fn clear_cleanup_unconfirmed_entry(&self, target_key: &str, adapter_id: &str, owner: Option<&str>) {
+        let mut map = self.cleanup_unconfirmed.lock();
+        if let Some(list) = map.get_mut(target_key) {
+            list.retain(|existing| {
+                existing.adapter_id != adapter_id || (owner.is_some() && existing.owner_id.as_deref() != owner)
+            });
+            if list.is_empty() {
+                map.remove(target_key);
+            }
+        }
+    }
+
+    fn clear_cleanup_unconfirmed_for_target(&self, target_key: &str) {
+        self.cleanup_unconfirmed.lock().remove(target_key);
+        let domains = self.resolve_domains_for_target(target_key);
+        self.unconfirmed_lease_releases
+            .lock()
+            .retain(|_, (_, doms)| !doms.iter().any(|d| domains.contains(d)));
+    }
+
+    /// Inspect any unconfirmed held-input cleanup diagnostics currently pending on `target_key` (H3).
+    #[must_use]
+    pub fn cleanup_unconfirmed(&self, target_key: &str) -> Vec<CleanupUnconfirmedInfo> {
+        let canonical = {
+            let cat = self.catalog.lock();
+            Self::resolve_target_key_locked(&cat, target_key)
+                .unwrap_or_else(|| canonicalize_target_key(target_key))
+        };
+        self.cleanup_unconfirmed
+            .lock()
+            .get(&canonical)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Inspect all unconfirmed held-input cleanup diagnostics across all targets (H3).
+    #[must_use]
+    pub fn all_cleanup_unconfirmed(&self) -> Vec<CleanupUnconfirmedInfo> {
+        self.cleanup_unconfirmed
+            .lock()
+            .values()
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
+    /// Inspect the last polling screen capture failure recorded for `target_key` (63a).
+    #[must_use]
+    pub fn last_screen_error(&self, target_key: &str) -> Option<String> {
+        let canonical = {
+            let cat = self.catalog.lock();
+            Self::resolve_target_key_locked(&cat, target_key)
+                .unwrap_or_else(|| canonicalize_target_key(target_key))
+        };
+        self.catalog.lock().last_screen_errors.get(&canonical).cloned()
+    }
+
+    /// Concurrently flush `release_inputs_for_target` across all `(adapter, target_key, owner_id)`
+    /// pairs with the configured bounded timeout, recording honest `CleanupUnconfirmedInfo` on
+    /// any adapter failure or timeout (H3).
+    async fn flush_targets_concurrently(
+        &self,
+        jobs: Vec<(Arc<dyn DeviceAdapter>, String, Option<String>)>,
+    ) -> (Vec<String>, Vec<CleanupUnconfirmedInfo>) {
+        if jobs.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let timeout = self.release_inputs_timeout();
+        let futs = jobs.into_iter().map(|(adapter, tkey, owner_id)| async move {
+            let adapter_id = adapter.adapter_id().to_owned();
+            let call = adapter.release_inputs_for_target(&tkey, owner_id.as_deref());
+            let res = match timeout {
+                Some(dur) => match tokio::time::timeout(dur, call).await {
+                    Ok(inner) => inner,
+                    Err(_) => Err(DeviceError::AdapterFailure {
+                        message: format!(
+                            "release_inputs_for_target timed out after {}ms",
+                            dur.as_millis()
+                        ),
+                    }),
+                },
+                None => call.await,
+            };
+            (adapter_id, tkey, owner_id, res)
+        });
+        let results = join_all(futs).await;
+        let mut released_adapters = Vec::new();
+        let mut unconfirmed = Vec::new();
+        for (adapter_id, tkey, owner_id, res) in results {
+            match res {
+                Ok(()) => {
+                    self.clear_cleanup_unconfirmed_entry(&tkey, &adapter_id, owner_id.as_deref());
+                    if !released_adapters.contains(&adapter_id) {
+                        released_adapters.push(adapter_id);
+                    }
+                }
+                Err(err) => {
+                    let info = CleanupUnconfirmedInfo {
+                        target_key: tkey,
+                        adapter_id,
+                        owner_id,
+                        reason: err.to_string(),
+                        recorded_at_ms: now_unix_ms(),
+                    };
+                    self.record_cleanup_unconfirmed(info.clone());
+                    unconfirmed.push(info);
+                }
+            }
+        }
+        (released_adapters, unconfirmed)
+    }
+
+    /// Concurrently flush `release_all_inputs()` across every registered adapter with a
+    /// bounded timeout so a slow remote never delays local desktop or phone key release (H3).
+    async fn flush_all_adapters_concurrently(&self) -> (Vec<String>, Vec<CleanupUnconfirmedInfo>) {
+        let adapters: Vec<Arc<dyn DeviceAdapter>> = self.adapters.read().clone();
+        if adapters.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let timeout = self.release_inputs_timeout();
+        let futs = adapters.into_iter().map(|adapter| async move {
+            let adapter_id = adapter.adapter_id().to_owned();
+            let call = adapter.release_all_inputs();
+            let res = match timeout {
+                Some(dur) => match tokio::time::timeout(dur, call).await {
+                    Ok(inner) => inner,
+                    Err(_) => Err(DeviceError::AdapterFailure {
+                        message: format!(
+                            "release_all_inputs timed out after {}ms",
+                            dur.as_millis()
+                        ),
+                    }),
+                },
+                None => call.await,
+            };
+            (adapter_id, res)
+        });
+        let results = join_all(futs).await;
+        let mut released_adapters = Vec::new();
+        let mut unconfirmed = Vec::new();
+        for (adapter_id, res) in results {
+            match res {
+                Ok(()) => {
+                    if !released_adapters.contains(&adapter_id) {
+                        released_adapters.push(adapter_id);
+                    }
+                }
+                Err(err) => {
+                    let info = CleanupUnconfirmedInfo {
+                        target_key: "*".to_owned(),
+                        adapter_id,
+                        owner_id: None,
+                        reason: err.to_string(),
+                        recorded_at_ms: now_unix_ms(),
+                    };
+                    self.record_cleanup_unconfirmed(info.clone());
+                    unconfirmed.push(info);
+                }
+            }
+        }
+        (released_adapters, unconfirmed)
+    }
+
+    /// Immediately retry targeted held-input release for `target_key` (H3 recovery path).
+    pub async fn retry_release_inputs(&self, target_key: &str) -> Result<Vec<String>, DeviceError> {
+        let canonical = {
+            let cat = self.catalog.lock();
+            Self::resolve_target_key_locked(&cat, target_key)
+                .unwrap_or_else(|| canonicalize_target_key(target_key))
+        };
+        let domains = self.resolve_domains_for_target(&canonical);
+        let adapters: Vec<Arc<dyn DeviceAdapter>> = self.adapters.read().clone();
+        let mut jobs = Vec::new();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        let mut target_keys = vec![canonical.clone()];
+        for d in &domains {
+            let tk = domain_to_target_key(d);
+            if !target_keys.contains(&tk) {
+                target_keys.push(tk);
+            }
+        }
+        let pending: Vec<_> = target_keys
+            .iter()
+            .flat_map(|key| self.cleanup_unconfirmed(key))
+            .collect();
+        if pending.is_empty() {
+            for key in &target_keys {
+                for adapter in &adapters {
+                    if adapter.owns_target(key) && seen.insert((adapter.adapter_id().to_owned(), key.clone())) {
+                        jobs.push((Arc::clone(adapter), key.clone(), None));
+                    }
+                }
+            }
+        } else {
+            // A failed panel cleanup must never release a second owner's held input.
+            for entry in pending {
+                let Some(adapter) = adapters.iter().find(|a| a.adapter_id() == entry.adapter_id) else {
+                    return Err(DeviceError::AdapterFailure {
+                        message: format!("cleanup_unconfirmed: adapter {} no longer available", entry.adapter_id),
+                    });
+                };
+                jobs.push((Arc::clone(adapter), entry.target_key, entry.owner_id));
+            }
+        }
+        let (released, unconfirmed) = self.flush_targets_concurrently(jobs).await;
+        if let Some(first) = unconfirmed.first() {
+            return Err(DeviceError::AdapterFailure {
+                message: format!(
+                    "cleanup_unconfirmed on '{}' ({}): {}",
+                    first.target_key, first.adapter_id, first.reason
+                ),
+            });
+        }
+        self.clear_cleanup_unconfirmed_for_target(&canonical);
+        if let Some(qids) = self.disconnect_quarantines.lock().remove(&canonical) {
+            for qid in qids {
+                self.arbiter.release_quarantine(qid);
+            }
+        }
+        Ok(released)
+    }
+
+    fn enter_operation(&self) -> Result<tokio_util::task::task_tracker::TaskTrackerToken, DeviceError> {
+        let guard = self.tasks.token();
+        if self.stopping.is_cancelled() {
+            return Err(DeviceError::Cancelled {
+                reason: "device runtime disposed".into(),
+            });
+        }
+        Ok(guard)
+    }
+
+    pub(crate) fn begin_shutdown(&self) {
+        self.stopping.cancel();
+        self.tasks.close();
+    }
+
+    /// Deterministically stop all screen producers, cancel in-flight connects, and
+    /// release/disconnect active targets across registered adapters (used by `DeviceHost::dispose`).
+    pub async fn shutdown_all_adapters(&self) -> Vec<String> {
+        self.begin_shutdown();
+        // 1. Cancel all in-flight connects.
+        let connects: Vec<InFlightConnect> = self
+            .in_flight_connects
+            .lock()
+            .drain()
+            .map(|(_, entry)| entry)
+            .collect();
+        for entry in connects {
+            entry.superseded.store(true, Ordering::Release);
+            entry.cancel.cancel();
+        }
+        // 2. Stop all polling & native screen producers.
+        let poll_handles: Vec<ProducerHandle> = self
+            .screen_producers
+            .lock()
+            .drain()
+            .map(|(_, h)| h)
+            .collect();
+        for h in poll_handles {
+            h.cancel.cancel();
+        }
+        let native_handles: Vec<ProducerHandle> = self
+            .native_screen_producers
+            .lock()
+            .drain()
+            .map(|(_, h)| h)
+            .collect();
+        for h in native_handles {
+            h.cancel.cancel();
+        }
+        self.tasks.wait().await;
+        self.screen_hub.close_all_consumers();
+        self.arbiter.as_contract().revoke_runtime_grants();
+        // 3. Concurrently release held inputs & disconnect ready targets.
+        let active_keys: Vec<String> = {
+            let cat = self.catalog.lock();
+            cat.records
+                .iter()
+                .filter(|(_, r)| {
+                    matches!(
+                        r.connection.phase,
+                        ConnectionPhase::Ready | ConnectionPhase::Connecting | ConnectionPhase::Verifying
+                    )
+                })
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
+        let timeout = self.release_inputs_timeout();
+        let (_, unconfirmed) = self.flush_all_adapters_concurrently().await;
+        let mut disconnect_futs = Vec::new();
+        for key in active_keys {
+            if let Some(adapter) = self.find_adapter(&key) {
+                let k = key.clone();
+                disconnect_futs.push(async move {
+                    let call = adapter.disconnect(&k, CancellationToken::new());
+                    match timeout {
+                        Some(dur) => match tokio::time::timeout(dur, call).await {
+                            Ok(Ok(())) => None,
+                            Ok(Err(err)) => Some(format!("{k}: {err}")),
+                            Err(_) => Some(format!(
+                                "{k}: disconnect timed out after {}ms",
+                                dur.as_millis()
+                            )),
+                        },
+                        None => match call.await {
+                            Ok(()) => None,
+                            Err(err) => Some(format!("{k}: {err}")),
+                        },
+                    }
+                });
+            }
+        }
+        let mut errors: Vec<String> = join_all(disconnect_futs).await.into_iter().flatten().collect();
+        for u in unconfirmed {
+            errors.push(format!("{}: {}", u.adapter_id, u.reason));
+        }
+        self.adapters.write().clear();
+        #[cfg(feature = "android")]
+        self.android_adapter.write().take();
+        errors
     }
 
     /// Register an async host callback fired whenever `set_control_policy` updates the
@@ -895,10 +1234,7 @@ impl DeviceRuntime {
                     .get(&dev.key)
                     .cloned()
                     .unwrap_or_else(|| canonical_domains_for_target(&dev.key));
-                let control = domains
-                    .first()
-                    .map(|d| self.arbiter.control_state(d))
-                    .unwrap_or_default();
+                let control = self.arbiter.effective_control_state(&domains);
                 cat.rev = cat.rev.saturating_add(1);
                 let rev = cat.rev;
                 let discovered_label = cat.discovered_labels.get(&dev.key).cloned();
@@ -967,14 +1303,6 @@ impl DeviceRuntime {
             "credentials.transient_ref.v1".to_owned(),
         ];
         let adapters = self.adapters.read();
-        if let Some(local) = adapters.iter().find(|a| a.adapter_id() == "local-desktop") {
-            caps.push("local.desktop.v1".to_owned());
-            if local.is_write_allowed() {
-                caps.push("local.desktop.input.v1".to_owned());
-            } else {
-                caps.push("local.desktop.readonly.v1".to_owned());
-            }
-        }
         for adapter in adapters.iter() {
             for &cap in adapter.capabilities() {
                 if !caps.iter().any(|existing| existing == cap) {
@@ -1067,6 +1395,7 @@ impl DeviceRuntime {
     }
 
     pub fn register_adapter(&self, adapter: Arc<dyn DeviceAdapter>) {
+        adapter.bind_runtime(self.self_ref.clone());
         self.adapters.write().push(Arc::clone(&adapter));
         // Reconcile input_domains for any pre-loaded saved targets owned by this adapter
         // so aliases immediately share the canonical physical domain before connect.
@@ -1083,7 +1412,6 @@ impl DeviceRuntime {
             .filter_map(|k| {
                 adapter
                     .resolved_input_domains(&k)
-                    .filter(|d| !d.is_empty())
                     .map(|d| (k, d))
             })
             .collect();
@@ -1092,9 +1420,7 @@ impl DeviceRuntime {
             for (k, domains) in updates {
                 if let Some(rec) = cat.records.get_mut(&k) {
                     rec.input_domains = domains;
-                    if let Some(primary) = rec.input_domains.first() {
-                        rec.control = self.arbiter.control_state(primary);
-                    }
+                    rec.control = self.arbiter.effective_control_state(&rec.input_domains);
                 }
             }
         }
@@ -1109,7 +1435,6 @@ impl DeviceRuntime {
     fn resolve_domains_for_target(&self, target_key: &str) -> Vec<PhysicalDomainKey> {
         if let Some(adapter) = self.find_adapter(target_key)
             && let Some(domains) = adapter.resolved_input_domains(target_key)
-            && !domains.is_empty()
         {
             return domains;
         }
@@ -1125,7 +1450,6 @@ impl DeviceRuntime {
         if let Some(resolved_key) = catalog_key {
             if let Some(adapter) = self.find_adapter(&resolved_key)
                 && let Some(domains) = adapter.resolved_input_domains(&resolved_key)
-                && !domains.is_empty()
             {
                 return domains;
             }
@@ -1144,7 +1468,6 @@ impl DeviceRuntime {
     pub fn upsert_record(&self, mut record: TargetRecord) -> TargetRecord {
         if let Some(adapter) = self.find_adapter(&record.key)
             && let Some(domains) = adapter.resolved_input_domains(&record.key)
-            && !domains.is_empty()
         {
             record.input_domains = domains;
         } else if record.input_domains.is_empty() {
@@ -1153,9 +1476,7 @@ impl DeviceRuntime {
         let mut cat = self.catalog.lock();
         cat.rev = cat.rev.saturating_add(1);
         record.revision = cat.rev;
-        if let Some(primary_domain) = record.input_domains.first() {
-            record.control = self.arbiter.control_state(primary_domain);
-        }
+        record.control = self.arbiter.effective_control_state(&record.input_domains);
         let monotonic_gen = cat.note_generation(&record.key, record.connection.generation);
         if record.connection.generation < monotonic_gen {
             record.connection.generation = monotonic_gen;
@@ -1175,10 +1496,7 @@ impl DeviceRuntime {
     pub fn save_device(&self, saved: SavedDeviceRecord) -> Result<TargetRecord, DeviceError> {
         self.store.upsert_device(saved.clone())?;
         let domains = self.resolve_domains_for_target(&saved.key);
-        let control = domains
-            .first()
-            .map(|d| self.arbiter.control_state(d))
-            .unwrap_or_default();
+        let control = self.arbiter.effective_control_state(&domains);
         let (existing, discovered_label) = {
             let cat = self.catalog.lock();
             (
@@ -1270,9 +1588,7 @@ impl DeviceRuntime {
             .values()
             .map(|r| {
                 let mut cloned = r.clone();
-                if let Some(domain) = cloned.input_domains.first() {
-                    cloned.control = self.arbiter.control_state(domain);
-                }
+                cloned.control = self.arbiter.effective_control_state(&cloned.input_domains);
                 cloned
             })
             .collect();
@@ -1378,11 +1694,6 @@ impl DeviceRuntime {
         let mut seen_keys: HashSet<String> = HashSet::new();
         for mut rec in records {
             seen_keys.insert(rec.key.clone());
-            if let Some(domains) = adapter.resolved_input_domains(&rec.key)
-                && !domains.is_empty()
-            {
-                rec.input_domains = domains;
-            }
             let (existing, floor_gen, prev_discovered_label) = {
                 let mut cat = self.catalog.lock();
                 let prev_disc = if rec.kind == DeviceKind::AndroidPhone
@@ -1474,6 +1785,12 @@ impl DeviceRuntime {
             if generation_advanced {
                 let _ = self.screen_hub.emit_lost(&new_key, "generation_changed");
                 self.screen_hub.clear_lost(&new_key, new_gen);
+                if let Some(qids) = self.disconnect_quarantines.lock().remove(&new_key) {
+                    for qid in qids {
+                        self.arbiter.release_quarantine(qid);
+                    }
+                }
+                self.clear_cleanup_unconfirmed_for_target(&new_key);
             }
         }
 
@@ -1610,7 +1927,7 @@ impl DeviceRuntime {
         xxh3_64(canonical.to_string().as_bytes())
     }
 
-    fn fingerprint_action(env: &ActionEnvelope) -> u64 {
+    fn fingerprint_action(env: &ActionEnvelope, origin: ActorOrigin) -> u64 {
         let canonical = serde_json::json!({
             "binding": env.binding,
             "owner_id": env.owner_id,
@@ -1618,7 +1935,8 @@ impl DeviceRuntime {
             "coordinate_mode": env.coordinate_mode,
             "steps": env.steps,
             "observe_after": env.observe_after,
-            "override_soft_takeover": env.override_soft_takeover,
+            "override_human_takeover": env.override_human_takeover,
+            "actor_origin": origin,
         });
         xxh3_64(canonical.to_string().as_bytes())
     }
@@ -1630,6 +1948,7 @@ impl DeviceRuntime {
         req: LifecycleRequest,
         cancel: CancellationToken,
     ) -> Result<LifecycleReceipt, DeviceError> {
+        let _op = self.enter_operation()?;
         if req.call_id.trim().is_empty() || req.owner.trim().is_empty() {
             return Err(DeviceError::InvalidRequest {
                 message: "lifecycle requires non-empty owner and call_id".to_owned(),
@@ -1654,10 +1973,8 @@ impl DeviceRuntime {
                 let rt = Arc::clone(self);
                 let req_bg = req.clone();
                 let key_bg = dedup_key.clone();
-                tokio::spawn(async move {
-                    let result = rt
-                        .execute_lifecycle_leader(req_bg, op_cancel, key_bg.clone(), fp)
-                        .await;
+                self.tasks.spawn(async move {
+                    let result = rt.execute_lifecycle_leader(req_bg, op_cancel, key_bg.clone(), fp).await;
                     {
                         let mut ledger = rt.lifecycle_dedup.lock();
                         match &result {
@@ -1991,10 +2308,7 @@ impl DeviceRuntime {
         let (rec, ev) = {
             let mut cat = self.catalog.lock();
             let existing = cat.records.get(key).cloned();
-            let control = domains
-                .first()
-                .map(|d| self.arbiter.control_state(d))
-                .unwrap_or_default();
+            let control = self.arbiter.effective_control_state(&domains);
             cat.rev = cat.rev.saturating_add(1);
             let rev = cat.rev;
             let rec = match existing {
@@ -2076,10 +2390,7 @@ impl DeviceRuntime {
                 g.rev = prev_rev.saturating_add(1);
                 g
             });
-            let control = domains
-                .first()
-                .map(|d| self.arbiter.control_state(d))
-                .unwrap_or_default();
+            let control = self.arbiter.effective_control_state(&domains);
             cat.rev = cat.rev.saturating_add(1);
             let rev = cat.rev;
             let rec = match existing {
@@ -2145,6 +2456,14 @@ impl DeviceRuntime {
         // F06: Always clear lost state for the new generation even when 0 viewers
         // are subscribed so active `observe` + `act` works immediately after reconnect.
         self.screen_hub.clear_lost(key, next_gen);
+        // H3: A freshly established connection generation MUST NOT inherit stale
+        // `disconnect_quarantines` or unconfirmed cleanup state from a prior dead session.
+        if let Some(qids) = self.disconnect_quarantines.lock().remove(key) {
+            for qid in qids {
+                self.arbiter.release_quarantine(qid);
+            }
+        }
+        self.clear_cleanup_unconfirmed_for_target(key);
         let _ = self.watch_tx.send(ev);
         rec
     }
@@ -2181,7 +2500,7 @@ impl DeviceRuntime {
             } else {
                 let operation_id = Uuid::new_v4();
                 let (done_tx, done_rx) = watch::channel(None);
-                let op_cancel = CancellationToken::new();
+                let op_cancel = self.stopping.child_token();
                 let superseded = Arc::new(AtomicBool::new(false));
                 inflight.insert(
                     target_key.to_owned(),
@@ -2216,7 +2535,7 @@ impl DeviceRuntime {
                 }
                 let rt = Arc::clone(self);
                 let key = target_key.to_owned();
-                tokio::spawn(async move {
+                self.tasks.spawn(async move {
                     let result = adapter.connect_with_context(&key, ctx, op_cancel.clone()).await;
 
                     // F07: Distinguish "superseded by disconnect/newer op" (must NOT touch
@@ -2302,7 +2621,7 @@ impl DeviceRuntime {
                 let Some((dedup_key, dedup_fp)) = key_opt else {
                     return;
                 };
-                tokio::spawn(async move {
+                self.tasks.spawn(async move {
                     let final_res = loop {
                         if let Some(res) = rx.borrow().clone() {
                             break res;
@@ -2630,6 +2949,7 @@ impl DeviceRuntime {
         options: ObserveOptions,
         cancel: CancellationToken,
     ) -> Result<ObservedFrame, DeviceError> {
+        let _op = self.enter_operation()?;
         let (target_key, conn_gen, geom_rev) = {
             let cat = self.catalog.lock();
             let key = Self::resolve_target_key_locked(&cat, target_or_binding).ok_or_else(|| {
@@ -2691,6 +3011,7 @@ impl DeviceRuntime {
                     g.source_px != output.geometry.source_px
                         || g.origin_px != output.geometry.origin_px
                         || g.rotation != output.geometry.rotation
+                        || g.content_rect != output.geometry.content_rect
                 });
                 let next_rev = if geom_changed {
                     geom_rev.saturating_add(1)
@@ -2704,6 +3025,9 @@ impl DeviceRuntime {
                 rec.stale_since_ms = None;
                 (next_rev, geom_changed, g, rec.clone())
             };
+            cat.last_observed_frame
+                .insert(target_key.clone(), (output.source_seq, output.captured_at_ms));
+            cat.last_screen_errors.remove(&target_key);
             if !options.passive && output.observation_id > 0 {
                 cat.latest_writer_obs
                     .insert(target_key.clone(), output.observation_id);
@@ -2825,6 +3149,7 @@ impl DeviceRuntime {
         binding: Binding,
         offer: &ScreenOffer,
     ) -> Result<ScreenSubscription, DeviceError> {
+        let _op = self.enter_operation()?;
         if binding.runtime_instance != self.runtime_instance {
             return Err(DeviceError::StaleObservation {
                 reason: "runtime_instance mismatch".to_owned(),
@@ -2864,15 +3189,13 @@ impl DeviceRuntime {
                 ),
             });
         }
+        // 63a: Never fabricate JPEG/PNG when no adapter/producer owns this target;
+        // empty supported list flows into ScreenHub::negotiate_codec UnsupportedCapability.
         let supported_codecs = self
             .find_adapter(&rec.key)
             .map(|a| a.supported_codecs_for_offer(&rec.key, offer))
-            .unwrap_or_else(|| vec![MediaKind::Jpeg, MediaKind::Png]);
-        let control = rec
-            .input_domains
-            .first()
-            .map(|d| self.arbiter.control_state(d))
             .unwrap_or_default();
+        let control = self.arbiter.effective_control_state(&rec.input_domains);
         let sub = self.screen_hub.subscribe(
             binding,
             offer,
@@ -2918,10 +3241,12 @@ impl DeviceRuntime {
                 return;
             }
             let producer_id = Uuid::new_v4();
-            let native_cancel = CancellationToken::new();
+            let native_cancel = self.stopping.child_token();
             let rt_for_drop = Arc::downgrade(self);
             let drop_key = native_key.clone();
+            let producer = self.tasks.token();
             let guard = NativeStreamGuard::new(move || {
+                drop(producer);
                 if let Some(rt) = rt_for_drop.upgrade() {
                     let mut map = rt.native_screen_producers.lock();
                     if map
@@ -2971,7 +3296,7 @@ impl DeviceRuntime {
             old.cancel.cancel();
         }
         let producer_id = Uuid::new_v4();
-        let prod_cancel = CancellationToken::new();
+        let prod_cancel = self.stopping.child_token();
         producers.insert(
             target_key.to_owned(),
             ProducerHandle {
@@ -2991,9 +3316,8 @@ impl DeviceRuntime {
         let resync = self.screen_hub.resync_notify(&key);
         let sub_change = self.screen_hub.subscriber_change_notify(&key);
 
-        tokio::spawn(async move {
-            let mut last_published: HashMap<(MediaKind, Option<u32>), (u64, u32, u64)> =
-                HashMap::new();
+        self.tasks.spawn(async move {
+            let mut last_published: HashMap<(MediaKind, Option<u32>), (u64, u32, u64)> = HashMap::new();
             loop {
                 if prod_cancel.is_cancelled() || rt.screen_hub.subscriber_count(&key) == 0 {
                     break;
@@ -3031,7 +3355,11 @@ impl DeviceRuntime {
                     .max()
                     .unwrap_or(default_fps)
                     .max(1);
-                let interval = Duration::from_millis((1000 / u64::from(max_fps)).max(16));
+                // 63a: Schedule next frame from capture START time without an artificial 16ms floor
+                // or "capture then sleep full interval" double penalty.
+                let tick_start = tokio::time::Instant::now();
+                let interval = Duration::from_micros((1_000_000u64 / u64::from(max_fps)).max(1_000));
+                let mut fatal_capture_loss = false;
 
                 for spec in specs {
                     if prod_cancel.is_cancelled() {
@@ -3051,64 +3379,100 @@ impl DeviceRuntime {
                         include_accessibility: false,
                     };
                     let capture_seq = rt.screen_hub.begin_capture(&key);
-                    if let Ok(output) = adapter.observe(&key, &opts, prod_cancel.clone()).await {
-                        let spec_key = (spec.codec, spec.max_edge);
-                        let content_hash = xxhash_rust::xxh3::xxh3_64(&output.bytes);
-                        let sig = (output.source_seq, output.geometry.rev, content_hash);
-                        if output.source_seq > 0
-                            && last_published.get(&spec_key).copied() == Some(sig)
-                        {
-                            continue;
-                        }
-                        last_published.insert(spec_key, sig);
-                        let geom_rev = {
-                            let cat = rt.catalog.lock();
-                            cat.records
-                                .get(&key)
-                                .and_then(|r| r.geometry.as_ref())
-                                .map_or(output.geometry.rev.max(1), |g| g.rev.max(output.geometry.rev))
-                        };
-                        let media_kind = match output.encoding {
-                            FrameEncoding::Png => MediaKind::Png,
-                            FrameEncoding::Jpeg => MediaKind::Jpeg,
-                            FrameEncoding::RgbaRaw => MediaKind::RgbaRaw,
-                        };
-                        let hdr = ScreenFrameHeader::new(
-                            media_kind,
-                            media_flags::FULL_FRAME | media_flags::KEYFRAME,
-                            generation_to_wire_epoch(generation),
-                            geom_rev,
-                            output.source_seq as u32,
-                            0,
-                            output.captured_at_ms.saturating_mul(1000),
-                        );
-                        rt.screen_hub
-                            .publish_frame_for_generation_with_capture_and_size(
-                                &key,
-                                generation,
-                                capture_seq,
-                                Some(&output.geometry),
-                                Some((output.width, output.height)),
-                                Some(spec.max_edge),
-                                ScreenFramePacket {
-                                    header: hdr,
-                                    payload: output.bytes,
-                                },
+                    match adapter.observe(&key, &opts, prod_cancel.clone()).await {
+                        Ok(output) => {
+                            rt.catalog.lock().last_screen_errors.remove(&key);
+                            let spec_key = (spec.codec, spec.max_edge);
+                            let content_hash = xxhash_rust::xxh3::xxh3_64(&output.bytes);
+                            let sig = (output.source_seq, output.geometry.rev, content_hash);
+                            if output.source_seq > 0
+                                && last_published.get(&spec_key).copied() == Some(sig)
+                            {
+                                continue;
+                            }
+                            last_published.insert(spec_key, sig);
+                            let geom_rev = {
+                                let cat = rt.catalog.lock();
+                                cat.records
+                                    .get(&key)
+                                    .and_then(|r| r.geometry.as_ref())
+                                    .map_or(output.geometry.rev.max(1), |g| {
+                                        g.rev.max(output.geometry.rev)
+                                    })
+                            };
+                            let media_kind = match output.encoding {
+                                FrameEncoding::Png => MediaKind::Png,
+                                FrameEncoding::Jpeg => MediaKind::Jpeg,
+                                FrameEncoding::RgbaRaw => MediaKind::RgbaRaw,
+                            };
+                            let hdr = ScreenFrameHeader::new(
+                                media_kind,
+                                media_flags::FULL_FRAME | media_flags::KEYFRAME,
+                                generation_to_wire_epoch(generation),
+                                geom_rev,
+                                output.source_seq as u32,
+                                0,
+                                output.captured_at_ms.saturating_mul(1000),
                             );
+                            rt.screen_hub
+                                .publish_frame_for_generation_with_capture_and_size(
+                                    &key,
+                                    generation,
+                                    capture_seq,
+                                    Some(&output.geometry),
+                                    Some((output.width, output.height)),
+                                    Some(spec.max_edge),
+                                    ScreenFramePacket {
+                                        header: hdr,
+                                        payload: output.bytes,
+                                    },
+                                );
+                        }
+                        Err(err) => {
+                            let err_msg = err.to_string();
+                            tracing::warn!(
+                                target = %key,
+                                error = %err_msg,
+                                "screen polling producer capture failed"
+                            );
+                            rt.catalog
+                                .lock()
+                                .last_screen_errors
+                                .insert(key.clone(), err_msg.clone());
+                            if matches!(
+                                err,
+                                DeviceError::TargetUnavailable { .. }
+                                    | DeviceError::TargetNotFound { .. }
+                            ) {
+                                let _ = rt
+                                    .screen_hub
+                                    .emit_lost(&key, format!("capture_failed: {err_msg}"));
+                                fatal_capture_loss = true;
+                                break;
+                            }
+                        }
                     }
                 }
 
-                let next_tick = tokio::time::Instant::now() + interval;
-                tokio::select! {
-                    biased;
-                    _ = prod_cancel.cancelled() => break,
-                    _ = sub_change.notified() => {
-                        last_published.clear();
-                    },
-                    _ = resync.notified() => {
-                        last_published.clear();
-                    },
-                    _ = tokio::time::sleep_until(next_tick) => {},
+                if fatal_capture_loss {
+                    break;
+                }
+
+                let next_tick = tick_start + interval;
+                if next_tick > tokio::time::Instant::now() {
+                    tokio::select! {
+                        biased;
+                        _ = prod_cancel.cancelled() => break,
+                        _ = sub_change.notified() => {
+                            last_published.clear();
+                        },
+                        _ = resync.notified() => {
+                            last_published.clear();
+                        },
+                        _ = tokio::time::sleep_until(next_tick) => {},
+                    }
+                } else {
+                    tokio::task::yield_now().await;
                 }
             }
             // F04: Remove ONLY our exact `producer_id` slot so we never disturb a
@@ -3125,12 +3489,20 @@ impl DeviceRuntime {
 
     /// Surface 2: Atomically acquire physical write authority over all input
     /// domains required by `target_keys`.
+    ///
+    /// Legacy boolean signature kept for backward compatibility: `override_soft_takeover`
+    /// passes an explicit `Some(bool)`. For H2 domain-policy-driven `last_actor_wins`,
+    /// call [`Self::claim_with_policy`] with `None`.
     pub fn claim(
         &self,
         target_keys: &[String],
         owner_id: &str,
         override_soft_takeover: bool,
     ) -> Result<DeviceLease, DeviceError> {
+        self.claim_with_policy(target_keys, owner_id, Some(override_soft_takeover))
+    }
+
+    fn claim_reservations(&self, target_keys: &[String], owner_id: &str) -> Result<Vec<DomainReservation>, DeviceError> {
         if target_keys.is_empty() || owner_id.trim().is_empty() {
             return Err(DeviceError::InvalidRequest {
                 message: "claim requires non-empty target_keys and owner_id".to_owned(),
@@ -3138,42 +3510,29 @@ impl DeviceRuntime {
         }
         let mut reservations = Vec::new();
         for raw in target_keys {
-            for domain in self.resolve_domains_for_target(raw) {
-                reservations.push(DomainReservation::write(domain));
+            let domains = self.resolve_domains_for_target(raw);
+            if domains.is_empty() {
+                return Err(DeviceError::TargetNotFound { target: raw.clone() });
             }
+            reservations.extend(domains.into_iter().map(DomainReservation::write));
         }
+        Ok(reservations)
+    }
+
+    /// Surface 2 (v2): Atomically acquire physical write authority with tri-state
+    /// soft-takeover policy (`None` follows each domain's `ControlPolicy::last_actor_wins`).
+    pub fn claim_with_policy(
+        &self,
+        target_keys: &[String],
+        owner_id: &str,
+        soft_override: Option<bool>,
+    ) -> Result<DeviceLease, DeviceError> {
+        let _op = self.enter_operation()?;
+        let reservations = self.claim_reservations(target_keys, owner_id)?;
         let acquired = self
             .arbiter
-            .acquire_lease(owner_id, &reservations, override_soft_takeover)
-            .map_err(|conflicts| {
-                if conflicts.iter().any(|c| c.reason == "emergency_stop_latched") {
-                    return DeviceError::EmergencyStopLatched {
-                        epoch: self.arbiter.emergency_epoch(),
-                    };
-                }
-                if let Some(human) = conflicts
-                    .iter()
-                    .find(|c| c.reason.starts_with("human_"))
-                {
-                    return DeviceError::HumanTakeoverActive {
-                        domain: human.key.display_label(),
-                        reason: human.reason.clone(),
-                    };
-                }
-                let detail = conflicts
-                    .iter()
-                    .map(|c| {
-                        format!(
-                            "{} (held by {}, reason={})",
-                            c.key.display_label(),
-                            c.holder_id,
-                            c.reason
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                DeviceError::ResourceBusy { detail }
-            })?;
+            .acquire_lease_with_policy(owner_id, &reservations, soft_override)
+            .map_err(|conflicts| self.map_conflicts_to_error(&conflicts))?;
         let domains = acquired
             .receipt
             .domains
@@ -3190,15 +3549,45 @@ impl DeviceRuntime {
         })
     }
 
+    fn map_conflicts_to_error(&self, conflicts: &[cua_contract::DomainConflict]) -> DeviceError {
+        if conflicts.iter().any(|c| c.reason == "emergency_stop_latched") {
+            return DeviceError::EmergencyStopLatched {
+                epoch: self.arbiter.emergency_epoch(),
+            };
+        }
+        if let Some(human) = conflicts
+            .iter()
+            .find(|c| c.reason.starts_with("human_"))
+        {
+            return DeviceError::HumanTakeoverActive {
+                domain: human.key.display_label(),
+                reason: human.reason.clone(),
+            };
+        }
+        let detail = conflicts
+            .iter()
+            .map(|c| {
+                format!(
+                    "{} (held by {}, reason={})",
+                    c.key.display_label(),
+                    c.holder_id,
+                    c.reason
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        DeviceError::ResourceBusy { detail }
+    }
+
     async fn acquire_lease_with_reclaim(
         &self,
         owner_id: &str,
         reservations: &[DomainReservation],
-        override_soft_takeover: bool,
+        soft_override: Option<bool>,
     ) -> Result<crate::arbiter::AcquiredLease, Vec<cua_contract::DomainConflict>> {
         match self
             .arbiter
-            .acquire_lease(owner_id, reservations, override_soft_takeover)
+            .acquire_lease_with_policy(owner_id, reservations, soft_override)
         {
             Ok(acquired) => Ok(acquired),
             Err(conflicts) if conflicts.iter().any(|c| c.holder_id.starts_with("core:")) => {
@@ -3206,13 +3595,45 @@ impl DeviceRuntime {
                 if let Some(reclaim) = hook {
                     reclaim().await;
                     self.arbiter
-                        .acquire_lease(owner_id, reservations, override_soft_takeover)
+                        .acquire_lease_with_policy(owner_id, reservations, soft_override)
                 } else {
                     Err(conflicts)
                 }
             }
             Err(conflicts) => Err(conflicts),
         }
+    }
+
+    async fn acquire_ephemeral_lease_with_reclaim(
+        &self,
+        owner_id: &str,
+        reservations: &[DomainReservation],
+        soft_override: Option<bool>,
+        epochs: &BTreeMap<PhysicalDomainKey, u64>,
+    ) -> Result<crate::arbiter::AcquiredLease, Vec<cua_contract::DomainConflict>> {
+        let core = self.arbiter.as_contract();
+        let acquire = || core.acquire_ephemeral_lease_at_epochs(owner_id, reservations, soft_override, epochs);
+        let acquired = match acquire() {
+            Err(conflicts)
+                if conflicts
+                    .iter()
+                    .any(|c| c.holder_id.starts_with("core:") && c.reason == "resource_busy") =>
+            {
+                let hook = self.on_reclaim_stale_holders.read().clone();
+                let Some(reclaim) = hook else { return Err(conflicts) };
+                reclaim().await;
+                acquire()?
+            }
+            result => result?,
+        };
+        let cancel = CancellationToken::new();
+        let revoked = cancel.clone();
+        acquired.cancel.on_cancel(move || revoked.cancel());
+        Ok(crate::arbiter::AcquiredLease {
+            receipt: acquired.receipt,
+            emergency_epoch: acquired.emergency_epoch,
+            cancel,
+        })
     }
 
     /// Async variant of [`Self::claim`] that lazily reclaims exited TTL-less
@@ -3223,49 +3644,23 @@ impl DeviceRuntime {
         owner_id: &str,
         override_soft_takeover: bool,
     ) -> Result<DeviceLease, DeviceError> {
-        if target_keys.is_empty() || owner_id.trim().is_empty() {
-            return Err(DeviceError::InvalidRequest {
-                message: "claim requires non-empty target_keys and owner_id".to_owned(),
-            });
-        }
-        let mut reservations = Vec::new();
-        for raw in target_keys {
-            for domain in self.resolve_domains_for_target(raw) {
-                reservations.push(DomainReservation::write(domain));
-            }
-        }
-        let acquired = self
-            .acquire_lease_with_reclaim(owner_id, &reservations, override_soft_takeover)
+        self.claim_async_with_policy(target_keys, owner_id, Some(override_soft_takeover))
             .await
-            .map_err(|conflicts| {
-                if conflicts.iter().any(|c| c.reason == "emergency_stop_latched") {
-                    return DeviceError::EmergencyStopLatched {
-                        epoch: self.arbiter.emergency_epoch(),
-                    };
-                }
-                if let Some(human) = conflicts
-                    .iter()
-                    .find(|c| c.reason.starts_with("human_"))
-                {
-                    return DeviceError::HumanTakeoverActive {
-                        domain: human.key.display_label(),
-                        reason: human.reason.clone(),
-                    };
-                }
-                let detail = conflicts
-                    .iter()
-                    .map(|c| {
-                        format!(
-                            "{} (held by {}, reason={})",
-                            c.key.display_label(),
-                            c.holder_id,
-                            c.reason
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                DeviceError::ResourceBusy { detail }
-            })?;
+    }
+
+    /// Async v2 variant of [`Self::claim_with_policy`] supporting tri-state `soft_override`.
+    pub async fn claim_async_with_policy(
+        &self,
+        target_keys: &[String],
+        owner_id: &str,
+        soft_override: Option<bool>,
+    ) -> Result<DeviceLease, DeviceError> {
+        let _op = self.enter_operation()?;
+        let reservations = self.claim_reservations(target_keys, owner_id)?;
+        let acquired = self
+            .acquire_lease_with_reclaim(owner_id, &reservations, soft_override)
+            .await
+            .map_err(|conflicts| self.map_conflicts_to_error(&conflicts))?;
         let domains = acquired
             .receipt
             .domains
@@ -3283,69 +3678,179 @@ impl DeviceRuntime {
     }
 
     /// Release a previously acquired [`DeviceLease`], cancelling its grant token
-    /// and flushing `release_all_inputs()` on affected adapters BEFORE freeing
-    /// the domain for subsequent owners (F02).
+    /// and flushing held inputs on affected adapters BEFORE freeing the domain (F02/H3).
     pub async fn release_lease(&self, lease_id: u64) -> Result<(), DeviceError> {
-        let Some((qid, owner_id, domains)) = self.arbiter.quarantine_for_release(lease_id) else {
-            return Ok(());
+        self.release_lease_checked(lease_id, None, None).await
+    }
+
+    /// R6-02 + H3: Release a lease with optional `runtime_instance` and `owner_id`
+    /// verification. Prevents stale post-restart `lease_id=1` calls from killing
+    /// a new instance's lease #1, and records honest `cleanup_unconfirmed` state
+    /// for real retry if a live adapter input flush fails.
+    pub async fn release_lease_checked(
+        &self,
+        lease_id: u64,
+        expected_runtime_instance: Option<Uuid>,
+        expected_owner_id: Option<&str>,
+    ) -> Result<(), DeviceError> {
+        if let Some(expected_rt) = expected_runtime_instance
+            && expected_rt != self.runtime_instance
+        {
+            return Err(DeviceError::StaleObservation {
+                reason: format!(
+                    "release_lease runtime_instance mismatch: expected {expected_rt}, active {}",
+                    self.runtime_instance
+                ),
+            });
+        }
+        let quarantined = self
+            .arbiter
+            .quarantine_for_release_checked(lease_id, expected_owner_id)?;
+
+        let (qid_opt, owner_id, domains) = match quarantined {
+            Some((qid, owner_id, domains)) => (Some(qid), owner_id, domains),
+            None => {
+                // H3: If a previous live release attempt failed to confirm key release,
+                // retrying `release_lease(lease_id)` MUST retry the actual adapter flush
+                // instead of silently returning Ok(()).
+                let retry_entry = self.unconfirmed_lease_releases.lock().get(&lease_id).cloned();
+                match retry_entry {
+                    Some((owner_id, domains)) => {
+                        if let Some(expected) = expected_owner_id
+                            && owner_id != expected
+                        {
+                            return Err(DeviceError::NotPermitted {
+                                reason: format!(
+                                    "lease {lease_id} cleanup belongs to owner '{owner_id}', not '{expected}'"
+                                ),
+                            });
+                        }
+                        (None, owner_id, domains)
+                    }
+                    None => return Ok(()),
+                }
+            }
         };
+
+        // Keep quarantine until confirmation even if the caller drops its action
+        // while the adapter is already releasing inputs.
+        let runtime = self.self_ref.upgrade().expect("live runtime");
+        self.tasks
+            .spawn(async move { runtime.flush_lease_release(lease_id, qid_opt, owner_id, domains).await })
+            .await
+            .map_err(|err| DeviceError::AdapterFailure {
+                message: format!("lease cleanup task failed: {err}"),
+            })?
+    }
+
+    async fn flush_lease_release(
+        &self,
+        lease_id: u64,
+        qid_opt: Option<u64>,
+        owner_id: String,
+        domains: Vec<PhysicalDomainKey>,
+    ) -> Result<(), DeviceError> {
         let adapters: Vec<Arc<dyn DeviceAdapter>> = self.adapters.read().clone();
-        let mut first_err: Option<DeviceError> = None;
-        // F01: Release inputs strictly per affected target/domain so releasing target A
-        // never sends unsolicited button/key releases to an unrelated active target B
-        // served by the same multi-target adapter.
-        let mut released_pairs: HashSet<(String, String)> = HashSet::new();
+        let mut jobs = Vec::new();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
         for domain in &domains {
             let tkey = domain_to_target_key(domain);
             for adapter in &adapters {
                 if !adapter_covers_domain(adapter.as_ref(), domain) {
                     continue;
                 }
-                let pair = (adapter.adapter_id().to_owned(), tkey.clone());
-                if !released_pairs.insert(pair) {
-                    continue;
-                }
-                if let Err(err) = adapter
-                    .release_inputs_for_target(&tkey, Some(&owner_id))
-                    .await
-                {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
+                if seen.insert((adapter.adapter_id().to_owned(), tkey.clone())) {
+                    jobs.push((Arc::clone(adapter), tkey.clone(), Some(owner_id.clone())));
                 }
             }
         }
-        if let Some(err) = first_err {
-            // Keep domain quarantined when inputs could not be confirmed released!
-            return Err(err);
+        let (_released, unconfirmed) = self.flush_targets_concurrently(jobs).await;
+        if let Some(qid) = qid_opt {
+            self.arbiter.release_quarantine(qid);
         }
-        self.arbiter.release_quarantine(qid);
+        if let Some(first) = unconfirmed.first() {
+            self.unconfirmed_lease_releases
+                .lock()
+                .insert(lease_id, (owner_id.clone(), domains));
+            tracing::warn!(
+                lease_id,
+                owner_id = %owner_id,
+                target = %first.target_key,
+                adapter = %first.adapter_id,
+                reason = %first.reason,
+                "release_lease adapter input release unconfirmed; quarantine cleared to avoid deadlock and retry state retained (H3)"
+            );
+            return Err(DeviceError::AdapterFailure {
+                message: format!(
+                    "cleanup_unconfirmed on '{}' ({}): {}",
+                    first.target_key, first.adapter_id, first.reason
+                ),
+            });
+        }
+        self.unconfirmed_lease_releases.lock().remove(&lease_id);
         Ok(())
     }
 
-    /// Surface 2: Execute 1..16 micro-actions under strict binding, geometry,
-    /// epoch, and physical domain write arbitration.
+    // An atomic act has no public lease receipt. Keep failed releases addressable
+    // by target for retry or reconnect, even if the awaiting caller disappears.
+    async fn finish_action_cleanup(
+        &self,
+        binding: Binding,
+        owner_id: String,
+        call_id: String,
+        quarantine: Option<u64>,
+    ) -> Option<String> {
+        let target = &binding.key;
+        let jobs = self
+            .find_adapter(target)
+            .into_iter()
+            .map(|adapter| (adapter, target.clone(), Some(owner_id.clone())))
+            .collect();
+        let (_, failed) = self.flush_targets_concurrently(jobs).await;
+        let reason = failed.first().map(|info| info.reason.clone());
+        if let Some(qid) = quarantine {
+            let catalog = self.catalog.lock();
+            let same_generation = catalog
+                .records
+                .get(target)
+                .is_some_and(|r| r.connection.generation == binding.connection_generation);
+            if reason.is_some() && same_generation {
+                self.disconnect_quarantines
+                    .lock()
+                    .entry(target.clone())
+                    .or_default()
+                    .push(qid);
+            } else {
+                self.arbiter.release_quarantine(qid);
+            }
+        }
+        if let Some(DedupSlot::Completed { receipt, .. }) =
+            self.action_dedup.lock().entries.get_mut(&(owner_id, call_id))
+            && receipt.outcome == "caller_future_dropped"
+        {
+            receipt.cleanup_unconfirmed.clone_from(&reason);
+        }
+        reason
+    }
+
+    /// Automation always obeys manual locks, including when hosted in the UI process.
     pub async fn act(
         &self,
         envelope: ActionEnvelope,
         caller_cancel: CancellationToken,
     ) -> Result<ActionReceipt, DeviceError> {
-        self.act_with_trust(envelope, caller_cancel, false).await
+        self.act_with_origin(envelope, caller_cancel, ActorOrigin::Agent).await
     }
 
-    /// Execute micro-actions with explicit host-authentication trust level.
-    ///
-    /// When `is_trusted_host == true` (verified via same-user `host_token`), the host
-    /// human preview panel may send direct mouse/keyboard actions while the target is
-    /// under `Human` `ManualLock`/`Soft`, while still strictly enforcing `EmergencyStop`,
-    /// `binding`/`geometry_rev`/`frame_ref`/`lease_epoch`, local `DryRun`, and F01 abort.
-    /// Untrusted callers (`is_trusted_host == false`) remain 100% blocked under `ManualLock`.
-    pub async fn act_with_trust(
+    /// In-process callers select Human only for actual panel input. IPC authenticates
+    /// that origin before entering this method.
+    pub async fn act_with_origin(
         &self,
         envelope: ActionEnvelope,
         caller_cancel: CancellationToken,
-        is_trusted_host: bool,
+        actor_origin: ActorOrigin,
     ) -> Result<ActionReceipt, DeviceError> {
+        let _op = self.enter_operation()?;
         if envelope.call_id.trim().is_empty() || envelope.owner_id.trim().is_empty() {
             return Err(DeviceError::InvalidRequest {
                 message: "act requires non-empty owner_id and call_id".to_owned(),
@@ -3361,7 +3866,7 @@ impl DeviceRuntime {
         }
 
         // 1. `(owner, call_id)` in-flight + bounded LRU dedup check (F05).
-        let fp = Self::fingerprint_action(&envelope);
+        let fp = Self::fingerprint_action(&envelope, actor_origin);
         let dedup_key = (envelope.owner_id.clone(), envelope.call_id.clone());
         let acquired_slot = {
             self.action_dedup
@@ -3401,14 +3906,12 @@ impl DeviceRuntime {
         let ephemeral_lease_slot: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
         let guard_cancel = op_cancel.clone();
         struct ActInFlightGuard {
-            action_dedup: Arc<Mutex<DedupLedger<ActionReceipt>>>,
-            arbiter: Arc<UnifiedDomainArbiter>,
-            adapters: Arc<RwLock<Vec<Arc<dyn DeviceAdapter>>>>,
+            runtime: Arc<DeviceRuntime>,
+            handle: tokio::runtime::Handle,
             dedup_key: (String, String),
             fingerprint: u64,
             call_id: String,
-            owner_id: String,
-            target_key: String,
+            binding: Binding,
             dispatched: Arc<AtomicBool>,
             ephemeral_lease_slot: Arc<Mutex<Option<u64>>>,
             cancel: CancellationToken,
@@ -3425,6 +3928,7 @@ impl DeviceRuntime {
                 let terminal = if was_dispatched {
                     let receipt = ActionReceipt {
                         call_id: self.call_id.clone(),
+                        paste: None,
                         delivery_status: DeliveryStatus::Unknown,
                         outcome: "caller_future_dropped".to_owned(),
                         completed_steps: 0,
@@ -3435,15 +3939,17 @@ impl DeviceRuntime {
                         ),
                         evidence_ref: None,
                         deduplicated: false,
+                        observe_after_error: None,
+                        cleanup_unconfirmed: Some("input release pending after caller dropped".into()),
                     };
-                    self.action_dedup.lock().commit_completed(
+                    self.runtime.action_dedup.lock().commit_completed(
                         self.dedup_key.clone(),
                         self.fingerprint,
                         receipt.clone(),
                     );
                     Ok(receipt)
                 } else {
-                    self.action_dedup.lock().abort_in_flight(&self.dedup_key);
+                    self.runtime.action_dedup.lock().abort_in_flight(&self.dedup_key);
                     Err(DeviceError::Cancelled {
                         reason: "direct act future dropped before dispatch".to_owned(),
                     })
@@ -3452,45 +3958,30 @@ impl DeviceRuntime {
 
                 // Synchronously quarantine any ephemeral lease before spawning async key release.
                 let ephemeral_id = self.ephemeral_lease_slot.lock().take();
-                let quarantined = ephemeral_id.and_then(|id| self.arbiter.quarantine_for_release(id));
-                if was_dispatched || quarantined.is_some() {
-                    let adapters = self.adapters.read().clone();
-                    let arbiter = Arc::clone(&self.arbiter);
-                    let owner_id = self.owner_id.clone();
-                    let target_key = self.target_key.clone();
-                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                        handle.spawn(async move {
-                            for adapter in &adapters {
-                                if adapter.owns_target(&target_key)
-                                    || quarantined.as_ref().is_some_and(|(_, _, doms)| {
-                                        doms.iter().any(|d| adapter_covers_domain(adapter.as_ref(), d))
-                                    })
-                                {
-                                    let _ = adapter
-                                        .release_inputs_for_target(&target_key, Some(&owner_id))
-                                        .await;
-                                }
-                            }
-                            if let Some((qid, _, _)) = quarantined {
-                                arbiter.release_quarantine(qid);
-                            }
-                        });
-                    } else if let Some((qid, _, _)) = quarantined {
-                        arbiter.release_quarantine(qid);
-                    }
+                let quarantined = ephemeral_id.and_then(|id| self.runtime.arbiter.quarantine_for_release(id));
+                if (was_dispatched && ephemeral_id.is_none()) || quarantined.is_some() {
+                    let runtime = Arc::clone(&self.runtime);
+                    let (owner, call) = self.dedup_key.clone();
+                    let binding = self.binding.clone();
+                    self.runtime.tasks.spawn_on(
+                        async move {
+                            runtime
+                                .finish_action_cleanup(binding, owner, call, quarantined.map(|q| q.0))
+                                .await
+                        },
+                        &self.handle,
+                    );
                 }
             }
         }
 
         let mut in_flight_guard = ActInFlightGuard {
-            action_dedup: Arc::clone(&self.action_dedup),
-            arbiter: Arc::clone(&self.arbiter),
-            adapters: Arc::clone(&self.adapters),
+            runtime: self.self_ref.upgrade().expect("live runtime"),
+            handle: tokio::runtime::Handle::current(),
             dedup_key: dedup_key.clone(),
             fingerprint: fp,
             call_id: envelope.call_id.clone(),
-            owner_id: envelope.owner_id.clone(),
-            target_key: envelope.binding.key.clone(),
+            binding: envelope.binding.clone(),
             dispatched: Arc::clone(&dispatched),
             ephemeral_lease_slot: Arc::clone(&ephemeral_lease_slot),
             cancel: guard_cancel.clone(),
@@ -3498,7 +3989,7 @@ impl DeviceRuntime {
             completed: false,
         };
 
-        let merged_cancel = CancellationToken::new();
+        let merged_cancel = self.stopping.child_token();
         if caller_cancel.is_cancelled() || guard_cancel.is_cancelled() {
             merged_cancel.cancel();
         }
@@ -3513,13 +4004,7 @@ impl DeviceRuntime {
         });
 
         let result = self
-            .execute_act_leader(
-                envelope,
-                merged_cancel,
-                dispatched,
-                ephemeral_lease_slot,
-                is_trusted_host,
-            )
+            .execute_act_leader(envelope, merged_cancel, dispatched, ephemeral_lease_slot, actor_origin)
             .await;
         cancel_bridge.abort();
         in_flight_guard.completed = true;
@@ -3544,7 +4029,7 @@ impl DeviceRuntime {
         caller_cancel: CancellationToken,
         dispatched: Arc<AtomicBool>,
         ephemeral_lease_slot: Arc<Mutex<Option<u64>>>,
-        is_trusted_host: bool,
+        actor_origin: ActorOrigin,
     ) -> Result<ActionReceipt, DeviceError> {
         // 2. Validate binding & target state.
         if envelope.binding.runtime_instance != self.runtime_instance {
@@ -3555,7 +4040,7 @@ impl DeviceRuntime {
             ));
         }
 
-        let (rec, latest_writer_obs) = {
+        let (rec, latest_writer_obs, last_observed_seq) = {
             let cat = self.catalog.lock();
             let Some(rec) = cat.records.get(&envelope.binding.key).cloned() else {
                 return Err(DeviceError::TargetNotFound {
@@ -3563,7 +4048,11 @@ impl DeviceRuntime {
                 });
             };
             let obs_id = cat.latest_writer_obs.get(&rec.key).copied().unwrap_or(0);
-            (rec, obs_id)
+            let last_seq = cat
+                .last_observed_frame
+                .get(&rec.key)
+                .map_or(0, |(seq, _)| *seq);
+            (rec, obs_id, last_seq)
         };
 
         if rec.connection.phase != ConnectionPhase::Ready || self.screen_hub.is_target_lost(&rec.key)
@@ -3623,19 +4112,16 @@ impl DeviceRuntime {
                     "passive frame_ref cannot authorize mutating action",
                 ));
             }
-            // F04: Never accept a foreign/unrecorded observation_id on a target that
-            // has no matching active writer observation.
-            if latest_writer_obs == 0 || fref.observation_id != latest_writer_obs {
-                return Ok(Self::not_dispatched(
-                    &envelope.call_id,
-                    "stale_observation",
-                    format!(
-                        "observation_id {} is stale (current writer observation_id for '{}' is {latest_writer_obs})",
-                        fref.observation_id, rec.key
-                    ),
-                ));
+            if let Err(err) =
+                fref.transform
+                    .verify_source_geometry(geometry.source_px.0, geometry.source_px.1, geometry.rotation)
+            {
+                return Ok(Self::not_dispatched(&envelope.call_id, err.code(), err.to_string()));
             }
             supplied_obs_id = fref.observation_id;
+        } else if actor_origin == ActorOrigin::Human {
+            // Preview is full-frame, not the last caller's observation or ROI.
+            supplied_obs_id = 0;
         }
 
         // 3. Physical domain write arbitration & epoch check.
@@ -3670,93 +4156,135 @@ impl DeviceRuntime {
                 }
             }
         } else {
-            if self.arbiter.is_emergency_latched() {
-                return Ok(Self::not_dispatched(
-                    &envelope.call_id,
-                    "emergency_stop_latched",
-                    format!(
-                        "emergency stop is latched at epoch {}",
-                        self.arbiter.emergency_epoch()
-                    ),
-                ));
-            }
-            let mut max_domain_epoch = 0u64;
-            for d in &domains {
-                max_domain_epoch = max_domain_epoch.max(self.arbiter.domain_epoch(d));
-            }
-            if !domains.is_empty() && envelope.lease_epoch != max_domain_epoch {
-                return Ok(Self::not_dispatched(
-                    &envelope.call_id,
-                    "epoch_revoked",
-                    format!(
-                        "domain epoch revoked (current {max_domain_epoch}, supplied {})",
-                        envelope.lease_epoch
-                    ),
-                ));
-            }
-            // B09: Trusted host human preview panels (authenticated with `host_token`) may
-            // dispatch human mouse/keyboard events while the target is under Human ManualLock/Soft,
-            // without releasing ManualLock (so untrusted agents remain 100% locked out).
-            let human_locked_passthrough = is_trusted_host
-                && !domains.is_empty()
-                && domains.iter().any(|d| {
-                    let cs = self.arbiter.control_state(d);
-                    cs.holder == cua_contract::ControlHolder::Human
-                        && matches!(cs.kind, ControlKind::ManualLock | ControlKind::Soft)
-                })
-                && domains.iter().all(|d| {
-                    let cs = self.arbiter.control_state(d);
-                    cs.holder == cua_contract::ControlHolder::Free
-                        || (cs.holder == cua_contract::ControlHolder::Human
-                            && matches!(cs.kind, ControlKind::ManualLock | ControlKind::Soft))
-                });
-            if human_locked_passthrough {
-                trusted_human_passthrough = true;
-                let estop_tok = self.estop_cancel.lock().clone();
-                {
-                    let mut hmap = self.human_lock_cancels.lock();
-                    for d in &domains {
-                        extra_cancels.push(hmap.entry(d.clone()).or_default().clone());
+            // Borrow an already-active outer write grant owned by the same `owner_id`
+            // (e.g. Operator v2 holding `operator:<task_id>` across SkyDive/BYOK actions)
+            // without re-acquiring or releasing that outer lease on step completion.
+            match self
+                .arbiter
+                .active_grant_for_owner(&envelope.owner_id, &domains)
+            {
+                Ok(Some((gid, gep, gtok))) => {
+                    if envelope.lease_epoch == 0 || envelope.lease_epoch == gep {
+                        (gid, gep, gtok)
+                    } else {
+                        return Ok(Self::not_dispatched(
+                            &envelope.call_id,
+                            "epoch_revoked",
+                            format!(
+                                "lease epoch revoked (current {gep}, supplied {})",
+                                envelope.lease_epoch
+                            ),
+                        ));
                     }
                 }
-                (0u64, max_domain_epoch, estop_tok)
-            } else {
-                let reservations: Vec<DomainReservation> = domains
-                    .iter()
-                    .cloned()
-                    .map(DomainReservation::write)
-                    .collect();
-                match self
-                    .acquire_lease_with_reclaim(
-                        &envelope.owner_id,
-                        &reservations,
-                        envelope.override_soft_takeover,
-                    )
-                    .await
-                {
-                    Ok(acquired) => {
-                        ephemeral_lease_id = Some(acquired.receipt.grant_id);
-                        *ephemeral_lease_slot.lock() = ephemeral_lease_id;
-                        (
-                            acquired.receipt.grant_id,
-                            acquired.receipt.epoch,
-                            acquired.cancel,
-                        )
+                Err(err) => {
+                    return Ok(Self::not_dispatched(
+                        &envelope.call_id,
+                        err.code(),
+                        err.to_string(),
+                    ));
+                }
+                Ok(None) => {
+                    if self.arbiter.is_emergency_latched() {
+                        return Ok(Self::not_dispatched(
+                            &envelope.call_id,
+                            "emergency_stop_latched",
+                            format!(
+                                "emergency stop is latched at epoch {}",
+                                self.arbiter.emergency_epoch()
+                            ),
+                        ));
                     }
-                    Err(conflicts) => {
-                        let code = if conflicts.iter().any(|c| c.reason == "emergency_stop_latched") {
-                            "emergency_stop_latched"
-                        } else if conflicts.iter().any(|c| c.reason.starts_with("human_")) {
-                            "human_takeover_active"
-                        } else {
-                            "resource_busy"
-                        };
-                        let detail = conflicts
-                            .iter()
-                            .map(|c| format!("{} ({})", c.key.display_label(), c.reason))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        return Ok(Self::not_dispatched(&envelope.call_id, code, detail));
+                    let domain_epochs = self.arbiter.domain_epochs(&domains);
+                    let current_epoch: u64 = domain_epochs.values().sum();
+                    if !domains.is_empty() && envelope.lease_epoch != current_epoch {
+                        return Ok(Self::not_dispatched(
+                            &envelope.call_id,
+                            "epoch_revoked",
+                            format!(
+                                "domain epoch revoked (current {current_epoch}, supplied {})",
+                                envelope.lease_epoch
+                            ),
+                        ));
+                    }
+                    // B09/H1: Trusted host human preview panels (authenticated with `host_token`)
+                    // may dispatch human mouse/keyboard events while the target is under Human
+                    // ManualLock/Soft or an active human gesture, without releasing ManualLock
+                    // (so untrusted agents remain 100% locked out) and without attaching an
+                    // ephemeral lease that would prematurely release held buttons on DOWN.
+                    let human_locked_passthrough = actor_origin == ActorOrigin::Human
+                        && !domains.is_empty()
+                        && domains.iter().all(|d| {
+                            let cs = self.arbiter.control_state(d);
+                            cs.holder == cua_contract::ControlHolder::Free
+                                || self.arbiter.has_active_human_gesture(d)
+                                || (cs.holder == cua_contract::ControlHolder::Human
+                                    && matches!(
+                                        cs.kind,
+                                        ControlKind::ManualLock | ControlKind::Soft
+                                    ))
+                        });
+                    if human_locked_passthrough {
+                        trusted_human_passthrough = true;
+                        let estop_tok = self.estop_cancel.lock().clone();
+                        {
+                            let mut hmap = self.human_lock_cancels.lock();
+                            for d in &domains {
+                                let key = (d.clone(), envelope.owner_id.clone());
+                                extra_cancels.push(hmap.entry(key).or_default().clone());
+                            }
+                        }
+                        (0u64, current_epoch, estop_tok)
+                    } else {
+                        let reservations: Vec<DomainReservation> =
+                            domains.iter().cloned().map(DomainReservation::write).collect();
+                        // Keep the exact per-domain ticket through any asynchronous reclamation.
+                        match self
+                            .acquire_ephemeral_lease_with_reclaim(
+                                &envelope.owner_id,
+                                &reservations,
+                                envelope.override_human_takeover,
+                                &domain_epochs,
+                            )
+                            .await
+                        {
+                            Ok(acquired) => {
+                                ephemeral_lease_id = Some(acquired.receipt.grant_id);
+                                *ephemeral_lease_slot.lock() = ephemeral_lease_id;
+                                (
+                                    acquired.receipt.grant_id,
+                                    acquired.receipt.epoch,
+                                    acquired.cancel,
+                                )
+                            }
+                            Err(conflicts) => {
+                                let code = if conflicts.iter().any(|c| c.reason == "epoch_revoked") {
+                                    "epoch_revoked"
+                                } else if conflicts.iter().any(|c| c.reason == "emergency_stop_latched") {
+                                    "emergency_stop_latched"
+                                } else if conflicts
+                                    .iter()
+                                    .any(|c| c.reason.starts_with("human_"))
+                                {
+                                    "human_takeover_active"
+                                } else {
+                                    "resource_busy"
+                                };
+                                let detail = conflicts
+                                    .iter()
+                                    .map(|c| {
+                                        format!(
+                                            "{} (held by {}, reason={})",
+                                            c.key.display_label(),
+                                            c.holder_id,
+                                            c.reason
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                return Ok(Self::not_dispatched(&envelope.call_id, code, detail));
+                            }
+                        }
                     }
                 }
             }
@@ -3805,6 +4333,7 @@ impl DeviceRuntime {
         });
 
         let write_fence = WriteFence {
+            call_id: envelope.call_id.clone(),
             owner_id: envelope.owner_id.clone(),
             lease_id: active_lease_id,
             lease_epoch: active_lease_epoch,
@@ -3812,6 +4341,14 @@ impl DeviceRuntime {
             arbiter: Arc::clone(&self.arbiter),
             trusted_human_passthrough,
         };
+        // Record pre-action frame baseline BEFORE dispatch so `observe_after` can
+        // detect stale cached pre-action frames (R3-04 / F4).
+        let pre_action_seq = envelope
+            .frame_ref
+            .as_ref()
+            .map_or(last_observed_seq, |f| f.source_seq.max(last_observed_seq));
+        let action_started_at_ms = now_unix_ms();
+
         // Mark dispatch entry BEFORE awaiting adapter execution so a Future drop
         // mid-batch commits `Unknown` and flushes held keys instead of leaving
         // `InFlight` wedged forever.
@@ -3831,9 +4368,21 @@ impl DeviceRuntime {
 
         watch_cancel.abort();
 
-        let receipt = match step_outcome {
+        let paste = if rec.kind == DeviceKind::AndroidPhone
+            && envelope.steps.iter().any(|s| matches!(s, crate::model::ActionStep::Type { .. }))
+        {
+            adapter.pending_paste(&rec.key).await.filter(|p| {
+                p.owner_id == envelope.owner_id && p.call_id == envelope.call_id
+            })
+        } else {
+            None
+        };
+        let mut receipt = match step_outcome {
             AdapterStepOutcome::Executed { completed_steps } => {
-                let evidence_ref = if envelope.observe_after {
+                let mut evidence_ref = None;
+                let mut observe_after_error = None;
+                let mut delivery_status = DeliveryStatus::Accepted;
+                if envelope.observe_after {
                     match self
                         .observe(
                             &rec.key,
@@ -3846,19 +4395,34 @@ impl DeviceRuntime {
                         )
                         .await
                     {
-                        Ok(obs) => Some(obs.frame_ref),
-                        Err(_) => None,
+                        Ok(obs) => {
+                            let stale_by_seq = pre_action_seq > 0
+                                && obs.frame_ref.source_seq > 0
+                                && obs.frame_ref.source_seq <= pre_action_seq;
+                            let stale_by_time = obs.frame_ref.captured_at_ms > 0
+                                && obs.frame_ref.captured_at_ms < action_started_at_ms;
+                            if stale_by_seq || stale_by_time {
+                                observe_after_error = Some(format!(
+                                    "stale_post_action_frame: source_seq={} (pre={pre_action_seq}), captured_at_ms={} (action_started_at_ms={action_started_at_ms})",
+                                    obs.frame_ref.source_seq, obs.frame_ref.captured_at_ms
+                                ));
+                                evidence_ref = Some(obs.frame_ref);
+                                delivery_status = DeliveryStatus::Accepted;
+                            } else {
+                                evidence_ref = Some(obs.frame_ref);
+                                delivery_status = DeliveryStatus::ExecutedWithEvidence;
+                            }
+                        }
+                        Err(err) => {
+                            observe_after_error = Some(err.to_string());
+                            delivery_status = DeliveryStatus::Accepted;
+                        }
                     }
-                } else {
-                    None
-                };
+                }
                 ActionReceipt {
                     call_id: envelope.call_id.clone(),
-                    delivery_status: if evidence_ref.is_some() {
-                        DeliveryStatus::ExecutedWithEvidence
-                    } else {
-                        DeliveryStatus::Accepted
-                    },
+                    paste,
+                    delivery_status,
                     outcome: "executed".to_owned(),
                     completed_steps,
                     first_unknown_step: None,
@@ -3866,6 +4430,8 @@ impl DeviceRuntime {
                     error_message: None,
                     evidence_ref,
                     deduplicated: false,
+                    observe_after_error,
+                    cleanup_unconfirmed: None,
                 }
             }
             AdapterStepOutcome::FailedBeforeDispatch {
@@ -3874,6 +4440,7 @@ impl DeviceRuntime {
                 error_message,
             } => ActionReceipt {
                 call_id: envelope.call_id.clone(),
+                paste,
                 delivery_status: if completed_steps == 0 {
                     DeliveryStatus::NotDispatched
                 } else {
@@ -3886,6 +4453,8 @@ impl DeviceRuntime {
                 error_message: Some(error_message),
                 evidence_ref: None,
                 deduplicated: false,
+                observe_after_error: None,
+                cleanup_unconfirmed: None,
             },
             AdapterStepOutcome::UncertainAfterDispatch {
                 completed_steps,
@@ -3894,6 +4463,7 @@ impl DeviceRuntime {
                 error_message,
             } => ActionReceipt {
                 call_id: envelope.call_id.clone(),
+                paste,
                 delivery_status: DeliveryStatus::Unknown,
                 outcome: "unknown_after_dispatch".to_owned(),
                 completed_steps,
@@ -3902,15 +4472,24 @@ impl DeviceRuntime {
                 error_message: Some(error_message),
                 evidence_ref: None,
                 deduplicated: false,
+                observe_after_error: None,
+                cleanup_unconfirmed: None,
             },
         };
 
-        // F02: Ephemeral batches (`lease_id == None`) MUST release held keys
-        // BEFORE releasing the write domain lock (via `self.release_lease`),
-        // so orphan held buttons/keys can never survive across leases.
-        if let Some(id) = ephemeral_lease_id {
-            *ephemeral_lease_slot.lock() = None;
-            let _ = self.release_lease(id).await;
+        if let Some(id) = ephemeral_lease_id
+            && let Some((qid, owner, _)) = self.arbiter.quarantine_for_release(id)
+        {
+            let runtime = self.self_ref.upgrade().expect("live runtime");
+            receipt.cleanup_unconfirmed = self
+                .tasks
+                .spawn(async move {
+                    runtime
+                        .finish_action_cleanup(envelope.binding, owner, envelope.call_id, Some(qid))
+                        .await
+                })
+                .await
+                .unwrap_or_else(|err| Some(format!("input cleanup task failed: {err}")));
         }
 
         Ok(receipt)
@@ -3919,6 +4498,7 @@ impl DeviceRuntime {
     fn not_dispatched(call_id: &str, code: &str, msg: impl Into<String>) -> ActionReceipt {
         ActionReceipt {
             call_id: call_id.to_owned(),
+            paste: None,
             delivery_status: DeliveryStatus::NotDispatched,
             outcome: "rejected".to_owned(),
             completed_steps: 0,
@@ -3927,12 +4507,217 @@ impl DeviceRuntime {
             error_message: Some(msg.into()),
             evidence_ref: None,
             deduplicated: false,
+            observe_after_error: None,
+            cleanup_unconfirmed: None,
+        }
+    }
+
+    /// Surface 2 (H1): Real human input preempt begin (pointer DOWN / key DOWN / touch DOWN).
+    /// Immediately revokes any in-flight agent write grants on the target's physical domains,
+    /// flushes those revoked agents' held keys/buttons concurrently with a bounded timeout,
+    /// preserves any pre-existing `ManualLock` without downgrading it, and pins an active
+    /// human gesture session (`human_gesture_active`) with NO artificial 10s expiry.
+    pub async fn human_preempt_begin(
+        &self,
+        target_key: &str,
+        session_id: &str,
+        owner_id: &str,
+        cause: Option<String>,
+    ) -> Result<ControlTransitionReceipt, DeviceError> {
+        self.begin_gesture(target_key, session_id, owner_id, cause, None).await
+    }
+
+    pub(crate) async fn begin_gesture(
+        &self,
+        target_key: &str,
+        session_id: &str,
+        owner_id: &str,
+        cause: Option<String>,
+        connection: Option<u64>,
+    ) -> Result<ControlTransitionReceipt, DeviceError> {
+        let canonical = {
+            let cat = self.catalog.lock();
+            Self::resolve_target_key_locked(&cat, target_key)
+                .unwrap_or_else(|| canonicalize_target_key(target_key))
+        };
+        let domains = self.resolve_domains_for_target(&canonical);
+        let (control, revoked_epoch, revoked_grants) = self
+            .arbiter
+            .as_contract()
+            .begin_gesture_on_connection(&domains, session_id, owner_id, cause, connection)?;
+
+        Ok(self
+            .finish_preemption(canonical, domains, control, revoked_epoch, revoked_grants)
+            .await)
+    }
+
+    /// Called by an adapter only after a user-configured handoff has matched.
+    /// Preserve a stronger manual lock, and stop the old task without creating a gesture.
+    pub async fn trigger_soft_handoff(
+        &self,
+        target_key: &str,
+        reason: impl Into<String>,
+    ) -> Option<ControlTransitionReceipt> {
+        let canonical = {
+            let cat = self.catalog.lock();
+            Self::resolve_target_key_locked(&cat, target_key).unwrap_or_else(|| canonicalize_target_key(target_key))
+        };
+        let domains = self.resolve_domains_for_target(&canonical);
+        let (control, epoch, grants) =
+            self.arbiter
+                .engage_host_soft_pause(&domains, "explicit_handoff", Some(reason.into()))?;
+        Some(self.finish_preemption(canonical, domains, control, epoch, grants).await)
+    }
+
+    async fn finish_preemption(
+        &self,
+        canonical: String,
+        domains: Vec<PhysicalDomainKey>,
+        control: ControlState,
+        revoked_epoch: u64,
+        revoked_grants: Vec<cua_contract::RevokedGrantSummary>,
+    ) -> ControlTransitionReceipt {
+        let (released_adapters, unconfirmed) = if revoked_grants.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            let mut affected_domains = domains.clone();
+            for grant in &revoked_grants {
+                for k in &grant.write_keys {
+                    if !affected_domains.contains(k) {
+                        affected_domains.push(k.clone());
+                    }
+                }
+            }
+            let adapters: Vec<Arc<dyn DeviceAdapter>> = self.adapters.read().clone();
+            let mut target_keys: Vec<String> = vec![canonical.clone()];
+            for d in &affected_domains {
+                let tk = domain_to_target_key(d);
+                if !target_keys.contains(&tk) {
+                    target_keys.push(tk);
+                }
+            }
+            {
+                let cat = self.catalog.lock();
+                for (k, rec) in &cat.records {
+                    if rec
+                        .input_domains
+                        .iter()
+                        .any(|d| affected_domains.contains(d))
+                        && !target_keys.contains(k)
+                    {
+                        target_keys.push(k.clone());
+                    }
+                }
+            }
+            let mut jobs = Vec::new();
+            let mut seen: HashSet<(String, String, Option<String>)> = HashSet::new();
+            for grant in &revoked_grants {
+                for tkey in &target_keys {
+                    for adapter in &adapters {
+                        if !adapter.owns_target(tkey) {
+                            continue;
+                        }
+                        let key = (
+                            adapter.adapter_id().to_owned(),
+                            tkey.clone(),
+                            Some(grant.owner_id.clone()),
+                        );
+                        if seen.insert(key) {
+                            jobs.push((
+                                Arc::clone(adapter),
+                                tkey.clone(),
+                                Some(grant.owner_id.clone()),
+                            ));
+                        }
+                    }
+                }
+            }
+            self.flush_targets_concurrently(jobs).await
+        };
+
+        self.screen_hub.publish_takeover(&canonical, control.clone());
+        self.sync_control_into_catalog(&domains);
+
+        ControlTransitionReceipt {
+            target_key: Some(canonical),
+            domains,
+            control: Some(control),
+            emergency_latched: self.arbiter.is_emergency_latched(),
+            emergency_epoch: self.arbiter.emergency_epoch(),
+            revoked_epoch,
+            released_adapters,
+            cleanup_unconfirmed: unconfirmed
+                .into_iter()
+                .map(|u| format!("{} ({}): {}", u.target_key, u.adapter_id, u.reason))
+                .collect(),
+        }
+    }
+
+    /// Surface 2 (H1): Real human gesture end (pointer UP / key UP / touch UP).
+    /// Removes `session_id` from active gestures; once all active human gestures on a
+    /// domain finish, the domain rests in `Soft` (naturally reclaimable by the next
+    /// agent intent under `last_actor_wins = true`) or preserves `ManualLock` if locked.
+    pub async fn human_gesture_end(
+        &self,
+        target_key: &str,
+        session_id: &str,
+        cause: Option<String>,
+    ) -> Result<ControlTransitionReceipt, DeviceError> {
+        Ok(self.end_gesture(target_key, session_id, cause, None).await)
+    }
+
+    pub(crate) async fn end_gesture(
+        &self,
+        target_key: &str,
+        session_id: &str,
+        cause: Option<String>,
+        connection: Option<u64>,
+    ) -> ControlTransitionReceipt {
+        let canonical = {
+            let cat = self.catalog.lock();
+            Self::resolve_target_key_locked(&cat, target_key)
+                .unwrap_or_else(|| canonicalize_target_key(target_key))
+        };
+        let domains = self.resolve_domains_for_target(&canonical);
+        let (control, epoch, ended, release_owner) = self
+            .arbiter
+            .as_contract()
+            .end_gesture_with_owner(&domains, session_id, cause, connection);
+        let mut jobs = Vec::new();
+        if let Some(owner) = release_owner {
+            let mut pending = self.human_lock_cancels.lock();
+            for key in &domains {
+                if let Some(token) = pending.remove(&(key.clone(), owner.clone())) {
+                    token.cancel();
+                }
+            }
+            if let Some(adapter) = self.find_adapter(&canonical) {
+                jobs.push((adapter, canonical.clone(), Some(owner)));
+            }
+        }
+        if ended {
+            self.screen_hub.publish_takeover(&canonical, control.clone());
+            self.sync_control_into_catalog(&domains);
+        }
+        let (released_adapters, unconfirmed) = self.flush_targets_concurrently(jobs).await;
+        ControlTransitionReceipt {
+            target_key: Some(canonical),
+            domains,
+            control: Some(control),
+            emergency_latched: self.arbiter.is_emergency_latched(),
+            emergency_epoch: self.arbiter.emergency_epoch(),
+            revoked_epoch: epoch,
+            released_adapters,
+            cleanup_unconfirmed: unconfirmed
+                .into_iter()
+                .map(|u| format!("{} ({}): {}", u.target_key, u.adapter_id, u.reason))
+                .collect(),
         }
     }
 
     /// Surface 2 (High-Priority): Engage human takeover (ManualLock or Soft) or
     /// agent pause, immediately revoking active epochs and releasing held inputs
-    /// in-place without waiting for slow upper-layer model exit.
+    /// concurrently with a bounded timeout (H3). Runtime locks are strictly in-memory (H7).
     pub async fn takeover(
         &self,
         target_key: &str,
@@ -3951,10 +4736,8 @@ impl DeviceRuntime {
             self.arbiter
                 .engage_takeover_detailed(&domains, actor, kind, owner_id, cause)?;
 
-        // F02: Release held inputs across ALL adapters covering ANY affected
-        // domain (e.g. taking over `uu-device:*` revokes both `[Remote, Local]`,
-        // so `LocalDesktopAdapter` MUST release held local keys even if no UU
-        // adapter is registered).
+        // F02/H3: Release held inputs concurrently across ALL adapters covering ANY
+        // affected domain with bounded timeout.
         let mut affected_domains = domains.clone();
         for grant in &revoked_grants {
             for k in &grant.write_keys {
@@ -3964,9 +4747,7 @@ impl DeviceRuntime {
             }
         }
         let adapters: Vec<Arc<dyn DeviceAdapter>> = self.adapters.read().clone();
-        let mut released_adapters = Vec::new();
-        let mut target_keys: Vec<String> = Vec::new();
-        target_keys.push(canonical.clone());
+        let mut target_keys: Vec<String> = vec![canonical.clone()];
         for d in &affected_domains {
             let tk = domain_to_target_key(d);
             if !target_keys.contains(&tk) {
@@ -3986,25 +4767,22 @@ impl DeviceRuntime {
                 }
             }
         }
+        let mut jobs = Vec::new();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
         for tkey in &target_keys {
             for adapter in &adapters {
                 if !adapter.owns_target(tkey) {
                     continue;
                 }
-                if adapter.release_inputs_for_target(tkey, None).await.is_ok() {
-                    let id = adapter.adapter_id().to_owned();
-                    if !released_adapters.contains(&id) {
-                        released_adapters.push(id);
-                    }
+                if seen.insert((adapter.adapter_id().to_owned(), tkey.clone())) {
+                    jobs.push((Arc::clone(adapter), tkey.clone(), None));
                 }
             }
         }
+        let (released_adapters, unconfirmed) = self.flush_targets_concurrently(jobs).await;
 
         self.screen_hub.publish_takeover(&canonical, control.clone());
         self.sync_control_into_catalog(&domains);
-        if kind == ControlKind::ManualLock {
-            let _ = self.persist_runtime_state();
-        }
 
         Ok(ControlTransitionReceipt {
             target_key: Some(canonical),
@@ -4014,6 +4792,10 @@ impl DeviceRuntime {
             emergency_epoch: self.arbiter.emergency_epoch(),
             revoked_epoch,
             released_adapters,
+            cleanup_unconfirmed: unconfirmed
+                .into_iter()
+                .map(|u| format!("{} ({}): {}", u.target_key, u.adapter_id, u.reason))
+                .collect(),
         })
     }
 
@@ -4028,7 +4810,7 @@ impl DeviceRuntime {
             .await
     }
 
-    /// Owner-checked release of takeover / agent pause (F03).
+    /// Owner-checked release of takeover / agent pause (F03/H3/H7).
     pub async fn release_takeover_for_owner(
         &self,
         target_key: &str,
@@ -4043,27 +4825,29 @@ impl DeviceRuntime {
         };
         let domains = self.resolve_domains_for_target(&canonical);
 
-        // B09/F01: When releasing a Human takeover lock, abort any in-flight trusted
-        // human passthrough action and flush held inputs in-place BEFORE freeing the
-        // domain back to agents, so a mid-drag human gesture cannot leak stuck buttons
-        // or keep writing after control returns to Free.
-        let mut released_adapters = Vec::new();
+        // B09/F01/H3: When releasing a Human takeover lock, abort any in-flight trusted
+        // human passthrough action and flush held inputs concurrently BEFORE freeing
+        // the domain back to agents.
         let releasing_human_lock = actor == ActorOrigin::Human
             && domains.iter().any(|d| {
                 let cs = self.arbiter.control_state(d);
-                cs.holder == cua_contract::ControlHolder::Human
-                    && owner_id
-                        .map(|expected| cs.owner_id.as_deref() == Some(expected))
-                        .unwrap_or(true)
+                self.arbiter.has_active_human_gesture(d)
+                    || (cs.holder == cua_contract::ControlHolder::Human
+                        && owner_id
+                            .map(|expected| cs.owner_id.as_deref() == Some(expected))
+                            .unwrap_or(true))
             });
-        if releasing_human_lock {
+        let (released_adapters, unconfirmed) = if releasing_human_lock {
             {
                 let mut hmap = self.human_lock_cancels.lock();
-                for d in &domains {
-                    if let Some(tok) = hmap.remove(d) {
-                        tok.cancel();
+                hmap.retain(|(domain, _), token| {
+                    if domains.contains(domain) {
+                        token.cancel();
+                        false
+                    } else {
+                        true
                     }
-                }
+                });
             }
             let adapters: Vec<Arc<dyn DeviceAdapter>> = self.adapters.read().clone();
             let mut target_keys: Vec<String> = vec![canonical.clone()];
@@ -4083,27 +4867,28 @@ impl DeviceRuntime {
                     }
                 }
             }
+            let mut jobs = Vec::new();
+            let mut seen: HashSet<(String, String)> = HashSet::new();
             for tkey in &target_keys {
                 for adapter in &adapters {
                     if !adapter.owns_target(tkey) {
                         continue;
                     }
-                    if adapter.release_inputs_for_target(tkey, None).await.is_ok() {
-                        let id = adapter.adapter_id().to_owned();
-                        if !released_adapters.contains(&id) {
-                            released_adapters.push(id);
-                        }
+                    if seen.insert((adapter.adapter_id().to_owned(), tkey.clone())) {
+                        jobs.push((Arc::clone(adapter), tkey.clone(), None));
                     }
                 }
             }
-        }
+            self.flush_targets_concurrently(jobs).await
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         let (control, revoked_epoch) =
             self.arbiter
                 .release_takeover_for_owner(&domains, actor, owner_id, cause)?;
         self.screen_hub.publish_takeover(&canonical, control.clone());
         self.sync_control_into_catalog(&domains);
-        let _ = self.persist_runtime_state();
 
         Ok(ControlTransitionReceipt {
             target_key: Some(canonical),
@@ -4113,6 +4898,10 @@ impl DeviceRuntime {
             emergency_epoch: self.arbiter.emergency_epoch(),
             revoked_epoch,
             released_adapters,
+            cleanup_unconfirmed: unconfirmed
+                .into_iter()
+                .map(|u| format!("{} ({}): {}", u.target_key, u.adapter_id, u.reason))
+                .collect(),
         })
     }
 
@@ -4227,26 +5016,18 @@ impl DeviceRuntime {
         }
     }
 
-    /// Surface 2 (High-Priority Global Estop): Latch `emergency_latched`, revoke
-    /// all active leases/epochs immediately, release all held inputs on every
-    /// registered adapter BEFORE any disk persistence I/O (so slow disk never
-    /// blocks physical key release), persist across restart, notify host, and
-    /// broadcast `WatchEvent::Emergency`.
+    /// Surface 2 (High-Priority Global Estop): Latch `emergency_latched` in-memory (H7),
+    /// revoke all active leases/epochs immediately, concurrently release all held inputs
+    /// on every registered adapter with a bounded timeout (H3), notify host, and broadcast
+    /// `WatchEvent::Emergency`.
     pub async fn emergency_stop(&self, reason: impl Into<String>) -> ControlTransitionReceipt {
         let reason = reason.into();
         self.estop_cancel.lock().cancel();
         let (estop_epoch, affected_domains) = self.arbiter.engage_emergency_stop(reason.clone());
 
-        // F03: Release held physical keys/buttons FIRST before any disk I/O!
-        let adapters: Vec<Arc<dyn DeviceAdapter>> = self.adapters.read().clone();
-        let mut released_adapters = Vec::new();
-        for adapter in adapters {
-            if adapter.release_all_inputs().await.is_ok() {
-                released_adapters.push(adapter.adapter_id().to_owned());
-            }
-        }
-
-        let _ = self.persist_runtime_state();
+        // F03/H3: Release held physical keys/buttons CONCURRENTLY with bounded timeout
+        // so a hung remote never delays local desktop or phone key release!
+        let (released_adapters, unconfirmed) = self.flush_all_adapters_concurrently().await;
 
         if let Some(cb) = self.on_emergency_stop.read().clone() {
             cb(reason.clone());
@@ -4274,18 +5055,20 @@ impl DeviceRuntime {
             emergency_epoch: estop_epoch,
             revoked_epoch: estop_epoch,
             released_adapters,
+            cleanup_unconfirmed: unconfirmed
+                .into_iter()
+                .map(|u| format!("{}: {}", u.adapter_id, u.reason))
+                .collect(),
         }
     }
 
-    /// Explicitly clear latched global emergency stop (Human / System origin only)
-    /// and persist the cleared state.
+    /// Explicitly clear latched global emergency stop (Human / System origin only).
     pub fn clear_emergency_stop(
         &self,
         actor: ActorOrigin,
     ) -> Result<ControlTransitionReceipt, DeviceError> {
         let estop_epoch = self.arbiter.clear_emergency_stop(actor)?;
         *self.estop_cancel.lock() = CancellationToken::new();
-        self.persist_runtime_state()?;
         {
             let mut cat = self.catalog.lock();
             cat.rev = cat.rev.saturating_add(1);
@@ -4307,6 +5090,7 @@ impl DeviceRuntime {
             emergency_epoch: estop_epoch,
             revoked_epoch: estop_epoch,
             released_adapters: Vec::new(),
+            cleanup_unconfirmed: Vec::new(),
         })
     }
 
@@ -4324,9 +5108,7 @@ impl DeviceRuntime {
                 cat.rev = cat.rev.saturating_add(1);
                 let rev = cat.rev;
                 let cloned = if let Some(rec) = cat.records.get_mut(&key) {
-                    if let Some(primary_domain) = rec.input_domains.first() {
-                        rec.control = self.arbiter.control_state(primary_domain);
-                    }
+                    rec.control = self.arbiter.effective_control_state(&rec.input_domains);
                     rec.revision = rev;
                     Some(rec.clone())
                 } else {
@@ -4367,6 +5149,7 @@ impl DeviceRuntime {
         action: &str,
         window_id: &str,
     ) -> Result<bool, DeviceError> {
+        let _op = self.enter_operation()?;
         let key = target_key.unwrap_or("local:primary");
         let adapter = self
             .find_adapter(key)
@@ -4380,27 +5163,14 @@ impl DeviceRuntime {
             .map(DomainReservation::write)
             .collect();
         let acquired = self
-            .acquire_lease_with_reclaim("window_action", &reservations, false)
+            .acquire_ephemeral_lease_with_reclaim(
+                "window_action",
+                &reservations,
+                None,
+                &self.arbiter.domain_epochs(&domains),
+            )
             .await
-            .map_err(|conflicts| {
-                if conflicts.iter().any(|c| c.reason == "emergency_stop_latched") {
-                    return DeviceError::EmergencyStopLatched {
-                        epoch: self.arbiter.emergency_epoch(),
-                    };
-                }
-                if let Some(human) = conflicts.iter().find(|c| c.reason.starts_with("human_")) {
-                    return DeviceError::HumanTakeoverActive {
-                        domain: human.key.display_label(),
-                        reason: human.reason.clone(),
-                    };
-                }
-                let detail = conflicts
-                    .iter()
-                    .map(|c| format!("{} ({})", c.key.display_label(), c.reason))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                DeviceError::ResourceBusy { detail }
-            })?;
+            .map_err(|conflicts| self.map_conflicts_to_error(&conflicts))?;
         let res = adapter.window_action(action, window_id).await;
         self.arbiter.release(acquired.receipt.grant_id);
         res

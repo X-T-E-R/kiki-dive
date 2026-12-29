@@ -7,13 +7,12 @@ use deskdive::daemon::{
     DaemonIpc,
     ipc::{CoreLocalIpcClient, IpcRequest, IpcResponse, LocalIpcClient},
 };
-use rust_cua::redact::redact_text;
 
 use super::{
     CONTROL_IPC_TIMEOUT, ControlActionReceipt, DaemonLifecycleState, DesktopAppState, emit_assistant_snapshot,
-    emit_daemon_lifecycle, power_off_request, stop_voice_preview,
+    emit_daemon_lifecycle, power_off_request, recover_local_daemon, stop_voice_preview,
 };
-use crate::{assistant_power::{AssistantControlState, ESTOP_NOTICE}, host::DesktopApp};
+use crate::{assistant_power::AssistantControlState, host::DesktopApp};
 
 /// Dispatch an authoritative E1 Stop via local IPC first, falling back to an
 /// explicitly configured loopback console `POST /api/stop`. Never reports
@@ -156,13 +155,9 @@ pub async fn dispatch_takeover_toggle_with_task(
         },
         Ok(_) => ControlActionReceipt {
             state: target_state,
-            delivered: true,
+            delivered: false,
             transport: "daemon-ipc".to_owned(),
-            detail: if entering_takeover {
-                "已同步接管状态至本地守护服务".to_owned()
-            } else {
-                "已同步恢复状态至本地守护服务".to_owned()
-            },
+            detail: "本地守护服务返回了意外的切换响应".to_owned(),
         },
         Err(err) => ControlActionReceipt {
             state: target_state,
@@ -216,7 +211,7 @@ pub async fn trigger_estop(app: &DesktopApp) -> Result<ControlActionReceipt, Str
         }
         Ok(IpcResponse::Error { code, message }) => (
             false,
-            Some(format!("守护服务未确认撤权（{code}）：{}", redact_text(&message))),
+            Some(format!("守护服务未确认撤权（{code}）：{message}")),
         ),
         Ok(_) => (false, Some("守护服务撤权返回异常响应。".to_owned())),
         Err(err) => (false, Some(format!("守护服务撤权失败：{err}"))),
@@ -244,12 +239,33 @@ pub async fn trigger_estop(app: &DesktopApp) -> Result<ControlActionReceipt, Str
     Ok(receipt)
 }
 
+/// Reads the authoritative local domain lock and L3 emergency-stop latch directly from
+/// the resident [`cua_devices::DeviceRuntime`] when mounted in-process (H4).
+#[must_use]
+pub fn resident_local_authority_state() -> (bool, bool) {
+    let Some(rt) = rust_cua::resident_daemon::shared_device_runtime() else {
+        return (false, false);
+    };
+    let estop = cua_contract::DomainArbiter::is_emergency_latched(rt.arbiter().as_ref());
+    let local_locked = rt
+        .arbiter()
+        .control_state(&cua_contract::PhysicalDomainKey::Local)
+        .holder
+        == cua_contract::ControlHolder::Human;
+    (local_locked, estop)
+}
+
 /// Hands the keyboard and mouse to the user, or back.
-/// Whether there is an assistant to take over from, or a takeover to end. After
-/// an emergency stop there is neither.
+/// `ManualLock` (`Takeover`) and `EstopLatched` (from either app state or the authoritative
+/// resident `DeviceRuntime`) remain clickable even when the assistant is powered off so the
+/// user can always release local locks or clear emergency stop (H4).
 pub fn can_toggle_takeover(state: &DesktopAppState) -> bool {
+    let (rt_locked, rt_estop) = resident_local_authority_state();
+    if rt_locked || rt_estop {
+        return true;
+    }
     match state.assistant_power.snapshot().control {
-        AssistantControlState::EstopLatched => false,
+        AssistantControlState::EstopLatched => true,
         AssistantControlState::Takeover => true,
         AssistantControlState::Normal => state.assistant_power.is_powered_on(),
     }
@@ -258,15 +274,119 @@ pub fn can_toggle_takeover(state: &DesktopAppState) -> bool {
 pub async fn toggle_takeover(app: &DesktopApp) -> Result<ControlActionReceipt, String> {
     let state = app;
     let current_snap = state.assistant_power.snapshot();
-    if current_snap.control == AssistantControlState::EstopLatched {
-        let receipt = ControlActionReceipt {
-            state: OverlaySessionState::Stopped,
-            delivered: false,
-            transport: "estop-latched".to_owned(),
-            detail: ESTOP_NOTICE.to_owned(),
+    let (rt_locked, rt_estop) = resident_local_authority_state();
+
+    let authority = state.device_authority.lock().unwrap().clone();
+    if current_snap.control == AssistantControlState::EstopLatched || rt_estop {
+        if let Some((id, client)) = &authority {
+            let before = client
+                .snapshot(Default::default())
+                .await
+                .map_err(|err| err.to_string())?;
+            if before.runtime_instance != *id {
+                return Err("设备服务已更换，请重试".into());
+            }
+            if before.emergency_latched {
+                client
+                    .clear_emergency_stop(rust_cua::cua_devices::ActorOrigin::System)
+                    .await
+                    .map_err(|err| format!("解除设备急停失败：{err}"))?;
+                let after = client
+                    .snapshot(Default::default())
+                    .await
+                    .map_err(|err| err.to_string())?;
+                if after.runtime_instance != *id || after.emergency_latched {
+                    return Err("设备急停尚未确认解除".into());
+                }
+            }
+        }
+        let resume_client =
+            LocalIpcClient::new(state.ipc_endpoint.clone()).with_timeout(CONTROL_IPC_TIMEOUT);
+        let mut resume_err: Option<String> = None;
+        match resume_client.request(IpcRequest::Resume).await {
+            Ok(IpcResponse::Accepted) => {}
+            Ok(IpcResponse::Error { code, message }) => {
+                resume_err = Some(format!("{code}: {message}"));
+            }
+            Ok(other) => {
+                resume_err = Some(format!("unexpected resume reply: {other:?}"));
+            }
+            Err(err) => {
+                resume_err = Some(err.to_string());
+            }
+        }
+        if let Some(rt) = rust_cua::resident_daemon::shared_device_runtime()
+            && cua_contract::DomainArbiter::is_emergency_latched(rt.arbiter().as_ref())
+        {
+            if let Err(err) =
+                rt.clear_emergency_stop(rust_cua::cua_devices::ActorOrigin::System)
+            {
+                let msg = format!("解除设备急停失败：{err}");
+                let snap = state.assistant_power.snapshot();
+                emit_assistant_snapshot(app, app, &snap);
+                return Ok(ControlActionReceipt {
+                    state: OverlaySessionState::Stopped,
+                    delivered: false,
+                    transport: "device-runtime".to_owned(),
+                    detail: msg,
+                });
+            }
+        }
+        // Independent readback: confirm the authoritative DeviceRuntime latch is actually cleared.
+        if let Some(rt) = rust_cua::resident_daemon::shared_device_runtime()
+            && cua_contract::DomainArbiter::is_emergency_latched(rt.arbiter().as_ref())
+        {
+            let snap = state.assistant_power.snapshot();
+            emit_assistant_snapshot(app, app, &snap);
+            return Ok(ControlActionReceipt {
+                state: OverlaySessionState::Stopped,
+                delivered: false,
+                transport: "estop-latched".to_owned(),
+                detail: "解除急停后回读仍处于急停锁定状态".to_owned(),
+            });
+        }
+        if let Some(err) = resume_err {
+            // If E1 itself was terminated, recover_local_daemon restarts/reconciles it; otherwise
+            // surface the real Resume failure instead of discarding it.
+            match recover_local_daemon(app).await {
+                Ok(_) => {
+                    return Ok(ControlActionReceipt {
+                        state: OverlaySessionState::Idle,
+                        delivered: true,
+                        transport: "daemon-ipc".to_owned(),
+                        detail: "已解除急停并恢复本地控制权".to_owned(),
+                    });
+                }
+                Err(recover_err) => {
+                    let snap = state.assistant_power.snapshot();
+                    emit_assistant_snapshot(app, app, &snap);
+                    return Ok(ControlActionReceipt {
+                        state: OverlaySessionState::Stopped,
+                        delivered: false,
+                        transport: "estop-latched".to_owned(),
+                        detail: format!("解除急停失败：{err}；恢复服务失败：{recover_err}"),
+                    });
+                }
+            }
+        }
+        return match recover_local_daemon(app).await {
+            Ok(_) => Ok(ControlActionReceipt {
+                state: OverlaySessionState::Idle,
+                delivered: true,
+                transport: "daemon-ipc".to_owned(),
+                detail: "已解除急停并恢复本地控制权".to_owned(),
+            }),
+            Err(err) => {
+                let snap = state.assistant_power.snapshot();
+                emit_assistant_snapshot(app, app, &snap);
+                Ok(ControlActionReceipt {
+                    state: OverlaySessionState::Stopped,
+                    delivered: false,
+                    transport: "estop-latched".to_owned(),
+                    detail: format!("解除急停失败：{err}"),
+                })
+            }
         };
-        emit_assistant_snapshot(app, app, &current_snap);
-        return Ok(receipt);
     }
     if !can_toggle_takeover(app) {
         return Ok(ControlActionReceipt {
@@ -276,12 +396,123 @@ pub async fn toggle_takeover(app: &DesktopApp) -> Result<ControlActionReceipt, S
             detail: "助手没有开启，不需要接管。".to_owned(),
         });
     }
-    let entering_takeover = current_snap.control != AssistantControlState::Takeover
-        && state
+    let currently_taken = current_snap.control == AssistantControlState::Takeover
+        || rt_locked
+        || state
             .session_state
             .lock()
-            .map(|g| *g != OverlaySessionState::Takeover)
-            .unwrap_or(true);
+            .map(|g| *g == OverlaySessionState::Takeover)
+            .unwrap_or(false);
+    let entering_takeover = !currently_taken;
+
+    if !entering_takeover && let Some((id, client)) = authority {
+        let before = client
+            .snapshot(Default::default())
+            .await
+            .map_err(|err| err.to_string())?;
+        if before.runtime_instance != id {
+            return Err("设备服务已更换，请重试".into());
+        }
+        if rust_cua::resident_daemon::local_manual_lock(&before) {
+            let receipt = client
+                .release_takeover(
+                    "local:primary",
+                    rust_cua::cua_devices::ActorOrigin::Human,
+                    None,
+                    Some("capsule_unlock".into()),
+                )
+                .await
+                .map_err(|err| format!("解除人工接管失败：{err}"))?;
+            if !receipt.cleanup_unconfirmed.is_empty() {
+                return Err(receipt.cleanup_unconfirmed.join("; "));
+            }
+            let after = client
+                .snapshot(Default::default())
+                .await
+                .map_err(|err| err.to_string())?;
+            if after.runtime_instance != id
+                || rust_cua::resident_daemon::local_manual_lock(&after)
+                || after.emergency_latched
+            {
+                return Err("设备端尚未确认交还控制权".into());
+            }
+            if super::query_daemon_status_detail(&state.ipc_endpoint).await?.1 != cua_contract::SessionState::Paused {
+                let snap = state.assistant_power.apply_takeover(false);
+                emit_assistant_snapshot(app, app, &snap);
+                *state.session_state.lock().unwrap() = OverlaySessionState::Idle;
+                return Ok(ControlActionReceipt {
+                    state: OverlaySessionState::Idle,
+                    delivered: true,
+                    transport: "device-ipc".into(),
+                    detail: "已交还本地控制权".into(),
+                });
+            }
+        }
+    }
+
+    // When releasing a local `ManualLock` that exists on the resident DeviceRuntime (including
+    // when the assistant is powered Off), release it directly on the authoritative runtime and
+    // verify via independent arbiter readback so unlocking never requires turning the assistant on.
+    if !entering_takeover
+        && let Some(rt) = rust_cua::resident_daemon::shared_device_runtime()
+        && rt
+            .arbiter()
+            .control_state(&cua_contract::PhysicalDomainKey::Local)
+            .holder
+            == cua_contract::ControlHolder::Human
+    {
+        if let Err(err) = rt
+            .release_takeover(
+                "local:primary",
+                rust_cua::cua_devices::ActorOrigin::Human,
+                Some("capsule_unlock".to_owned()),
+            )
+            .await
+        {
+            let snap = state.assistant_power.snapshot();
+            emit_assistant_snapshot(app, app, &snap);
+            return Ok(ControlActionReceipt {
+                state: OverlaySessionState::Takeover,
+                delivered: false,
+                transport: "device-runtime".to_owned(),
+                detail: format!("解除人工接管失败：{err}"),
+            });
+        }
+        // Best-effort sync E1 if paused; ignore when assistant is powered off / idle.
+        let resume_client =
+            LocalIpcClient::new(state.ipc_endpoint.clone()).with_timeout(CONTROL_IPC_TIMEOUT);
+        let _ = resume_client.request(IpcRequest::Resume).await;
+        // Independent readback from the authoritative arbiter.
+        let still_locked = rt
+            .arbiter()
+            .control_state(&cua_contract::PhysicalDomainKey::Local)
+            .holder
+            == cua_contract::ControlHolder::Human;
+        if still_locked {
+            let snap = state.assistant_power.snapshot();
+            emit_assistant_snapshot(app, app, &snap);
+            return Ok(ControlActionReceipt {
+                state: OverlaySessionState::Takeover,
+                delivered: false,
+                transport: "device-runtime".to_owned(),
+                detail: "解除人工接管后回读仍处于锁定状态".to_owned(),
+            });
+        }
+        let snap = state.assistant_power.apply_takeover(false);
+        emit_assistant_snapshot(app, app, &snap);
+        if let Ok(mut guard) = state.session_state.lock() {
+            *guard = OverlaySessionState::Idle;
+        }
+        state.set_lifecycle(DaemonLifecycleState::Ready, None);
+        emit_daemon_lifecycle(&state, app).await;
+        return Ok(ControlActionReceipt {
+            state: OverlaySessionState::Idle,
+            delivered: true,
+            transport: "device-runtime".to_owned(),
+            detail: "已交还本地控制权".to_owned(),
+        });
+    }
+
     let has_active_task =
         current_snap.actual.in_flight_requests > 0 || state.active_session().is_some();
     let receipt = dispatch_takeover_toggle_with_task(
@@ -358,6 +589,34 @@ mod tests {
             query_daemon_status_detail(&daemon.endpoint).await,
             Ok((_, state)) if state != cua_contract::SessionState::Paused
         ));
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn h3_symmetric_takeover_release_clears_manual_lock_even_when_off() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (app, _) = test_app(dir.path());
+        let daemon = TestDaemon::start_at(app.ipc_endpoint.clone(), false).await;
+
+        // Assistant is powered Off, yet ManualLock (Takeover) is still engaged.
+        assert!(!app.assistant_power.is_powered_on());
+        let locked = app.assistant_power.apply_takeover(true);
+        assert_eq!(locked.control, AssistantControlState::Takeover);
+        assert!(
+            can_toggle_takeover(&app),
+            "H3: ManualLock must remain releasable even when assistant is powered Off"
+        );
+
+        let receipt = toggle_takeover(&app).await.expect("toggle takeover off");
+        assert!(
+            receipt.delivered,
+            "release takeover must deliver Resume to local daemon, got {receipt:?}"
+        );
+        assert_eq!(receipt.state, OverlaySessionState::Idle);
+        assert_eq!(
+            app.assistant_power.snapshot().control,
+            AssistantControlState::Normal
+        );
         daemon.shutdown().await;
     }
 }

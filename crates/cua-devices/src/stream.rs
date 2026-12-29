@@ -933,13 +933,18 @@ impl ScreenHub {
     /// Gracefully close active consumers subscribed to `codec` on `target_key` without
     /// marking the target itself as `lost`. Used when a device downgrades video streaming
     /// (e.g. scrcpy -> ADB fallback) while remaining connected and writable.
-    pub fn close_codec_consumers(
-        &self,
-        target_key: &str,
-        codec: MediaKind,
-        reason: impl Into<String>,
-    ) {
-        let reason = reason.into();
+    pub fn close_codec_consumers(&self, target_key: &str, codec: MediaKind, reason: impl Into<String>) {
+        self.close_consumers(target_key, Some(codec), reason.into());
+    }
+
+    pub(crate) fn close_all_consumers(&self) {
+        let keys: Vec<_> = self.targets.lock().keys().cloned().collect();
+        for key in keys {
+            self.close_consumers(&key, None, "device_host_disposed".into());
+        }
+    }
+
+    fn close_consumers(&self, target_key: &str, codec: Option<MediaKind>, reason: String) {
         let (matching, notify): (Vec<Arc<Mutex<ConsumerQueue>>>, Option<Arc<Notify>>) = {
             let mut guard = self.targets.lock();
             let Some(entry) = guard.get_mut(target_key) else {
@@ -948,7 +953,7 @@ impl ScreenHub {
             let mut matched_ids = Vec::new();
             let mut matched = Vec::new();
             for (&sub_id, consumer) in &entry.consumers {
-                if consumer.lock().codec == codec {
+                if codec.is_none_or(|kind| consumer.lock().codec == kind) {
                     matched_ids.push(sub_id);
                     matched.push(Arc::clone(consumer));
                 }
@@ -1036,6 +1041,27 @@ impl ScreenSubscription {
         self.queue.lock().pop()
     }
 
+    /// Non-consuming wait until at least one event is queued (`true`) or the
+    /// subscription is closed and completely drained (`false`) (R6-04).
+    ///
+    /// Never pops from the queue, enabling single-slot TSFN wakeups paired with
+    /// explicit pull (`try_recv()` / `nextFrame()`).
+    pub async fn wait_readable(&self) -> bool {
+        loop {
+            let notify = {
+                let q = self.queue.lock();
+                if !q.events.is_empty() {
+                    return true;
+                }
+                if q.closed {
+                    return false;
+                }
+                Arc::clone(&q.notify)
+            };
+            notify.notified().await;
+        }
+    }
+
     /// Await the next event (`Frame`, `Meta`, `Lost`, `Takeover`, or `Closed`).
     pub async fn recv(&self) -> Option<ScreenEvent> {
         loop {
@@ -1064,6 +1090,8 @@ impl ScreenSubscription {
             q.push_control_event(ScreenEvent::Closed {
                 reason: "consumer_closed".to_owned(),
             });
+        } else {
+            q.notify.notify_waiters();
         }
         drop(q);
         self.hub.unsubscribe(&self.target_key, self.ready.subscription_id);

@@ -51,16 +51,73 @@ struct LegacyImportMarker {
     schema_version: u32,
     #[serde(default = "default_true")]
     completed: bool,
+    #[serde(default)]
+    plugins_completed: bool,
+    #[serde(default)]
+    phone_completed: bool,
     completed_at_ms: u64,
     imported_keys: Vec<String>,
 }
 
 fn marker_path_for_config(config_path: &Path) -> PathBuf {
+    let (primary, legacy) = marker_paths_for_config(config_path);
+    if !primary.is_file()
+        && let Some(old) = legacy
+        && old.is_file()
+    {
+        return old;
+    }
+    primary
+}
+
+fn marker_paths_for_config(config_path: &Path) -> (PathBuf, Option<PathBuf>) {
     let base_dir = config_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    base_dir.join("run").join("legacy-import.v1.json")
+    let file_name = config_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(deskdive::config::PRIMARY_CONFIG_FILE_NAME);
+    if file_name.eq_ignore_ascii_case(deskdive::config::PRIMARY_CONFIG_FILE_NAME)
+        || file_name.eq_ignore_ascii_case("deskdive.toml")
+    {
+        return (base_dir.join("run").join("legacy-import.v1.json"), None);
+    }
+    let stem = config_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config");
+    let safe_stem: String = stem
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+        .take(24)
+        .collect();
+    let hash = format!(
+        "{:016x}",
+        xxhash_rust::xxh3::xxh3_64(file_name.as_bytes())
+    );
+    let primary = base_dir
+        .join("run")
+        .join(format!("legacy-import-{safe_stem}-{hash}.v1.json"));
+    // Read-only compatibility path for pre-xxhash FNV marker files.
+    let mut fnv: u32 = 0x811c_9dc5;
+    for &b in file_name.as_bytes() {
+        fnv ^= u32::from(b);
+        fnv = fnv.wrapping_mul(0x0100_0193);
+    }
+    let legacy = base_dir
+        .join("run")
+        .join(format!("legacy-import-{safe_stem}-{fnv:08x}.v1.json"));
+    (primary, Some(legacy))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SourceImportStatus {
+    Imported,
+    NotConfigured,
+    TemporarilyUnavailable(String),
+    RepairableError(Vec<String>),
 }
 
 fn is_isolated_config_override() -> bool {
@@ -256,6 +313,8 @@ pub fn migrate_legacy_ledgers_once_with_dirs(
 
     let mut prior_keys: Vec<String> = Vec::new();
     let mut previously_imported: HashSet<String> = HashSet::new();
+    let mut prior_plugins_completed = false;
+    let mut prior_phone_completed = false;
     if marker_path.is_file() {
         match std::fs::read(&marker_path) {
             Ok(bytes) => match serde_json::from_slice::<LegacyImportMarker>(&bytes) {
@@ -267,6 +326,8 @@ pub fn migrate_legacy_ledgers_once_with_dirs(
                     };
                 }
                 Ok(marker) => {
+                    prior_plugins_completed = marker.plugins_completed;
+                    prior_phone_completed = marker.phone_completed;
                     for k in &marker.imported_keys {
                         previously_imported.insert(cua_devices::canonicalize_target_key(k));
                     }
@@ -306,12 +367,26 @@ pub fn migrate_legacy_ledgers_once_with_dirs(
         return LegacyMigrationSummary::default();
     }
 
-    let mut summary = migrate_legacy_ledgers_from_dirs_skipping(
-        plugins_dir,
-        phone_dir,
+    let (mut summary, plugins_status, phone_status) = migrate_legacy_ledgers_structured(
+        if prior_plugins_completed { None } else { plugins_dir },
+        if prior_phone_completed { None } else { phone_dir },
         store,
         &previously_imported,
     );
+
+    let plugins_done = prior_plugins_completed
+        || matches!(
+            plugins_status,
+            SourceImportStatus::Imported | SourceImportStatus::NotConfigured
+        );
+    let phone_done = prior_phone_completed
+        || matches!(
+            phone_status,
+            SourceImportStatus::Imported | SourceImportStatus::NotConfigured
+        );
+    if !plugins_done || !phone_done {
+        summary.recoverable_failure = true;
+    }
 
     let mut merged_keys = prior_keys;
     let mut seen_merged: HashSet<String> = merged_keys
@@ -325,17 +400,29 @@ pub fn migrate_legacy_ledgers_once_with_dirs(
         }
     }
 
-    // F09: Always persist already-imported keys into the marker even when another source
-    // hit a recoverable I/O error (`completed: false`), so targets deleted via `Forget`
-    // before the retry are NEVER resurrected while still retrying the failed source.
-    if summary.recoverable_failure && summary.imported_keys.is_empty() {
+    // Do not seal an empty completed marker when explicit legacy source directories are
+    // currently unavailable/unmounted (e.g. external drive not yet mounted), or when a source
+    // failed with a repairable error and nothing was imported.
+    let nothing_configured_or_available = matches!(
+        plugins_status,
+        SourceImportStatus::NotConfigured | SourceImportStatus::TemporarilyUnavailable(_)
+    ) && matches!(
+        phone_status,
+        SourceImportStatus::NotConfigured | SourceImportStatus::TemporarilyUnavailable(_)
+    );
+    if nothing_configured_or_available && !prior_plugins_completed && !prior_phone_completed {
+        return summary;
+    }
+    if summary.recoverable_failure && summary.imported_keys.is_empty() && merged_keys.is_empty() {
         return summary;
     }
 
-    let completed = !summary.recoverable_failure;
+    let completed = !summary.recoverable_failure && plugins_done && phone_done;
     let marker = LegacyImportMarker {
         schema_version: 1,
         completed,
+        plugins_completed: plugins_done,
+        phone_completed: phone_done,
         completed_at_ms: cua_devices::now_unix_ms(),
         imported_keys: merged_keys,
     };
@@ -386,15 +473,27 @@ fn migrate_legacy_ledgers_from_dirs_skipping(
     store: &dyn DeviceStore,
     previously_imported: &HashSet<String>,
 ) -> LegacyMigrationSummary {
+    migrate_legacy_ledgers_structured(plugins_data_dir, phone_data_dir, store, previously_imported).0
+}
+
+fn migrate_legacy_ledgers_structured(
+    plugins_data_dir: Option<&Path>,
+    phone_data_dir: Option<&Path>,
+    store: &dyn DeviceStore,
+    previously_imported: &HashSet<String>,
+) -> (LegacyMigrationSummary, SourceImportStatus, SourceImportStatus) {
     let mut summary = LegacyMigrationSummary::default();
     let existing_devices = match store.load_devices() {
         Ok(devs) => devs,
         Err(err) => {
+            let msg = format!("failed to load existing device store before migration: {err}");
             summary.recoverable_failure = true;
-            summary
-                .warnings
-                .push(format!("failed to load existing device store before migration: {err}"));
-            return summary;
+            summary.warnings.push(msg.clone());
+            return (
+                summary,
+                SourceImportStatus::RepairableError(vec![msg.clone()]),
+                SourceImportStatus::RepairableError(vec![msg]),
+            );
         }
     };
     let mut existing_keys: HashSet<String> = existing_devices
@@ -403,9 +502,20 @@ fn migrate_legacy_ledgers_from_dirs_skipping(
         .collect();
     existing_keys.extend(previously_imported.iter().cloned());
 
-    if let Some(dir) = plugins_data_dir.filter(|p| p.is_dir()) {
-        match MigrationSources::load_legacy_plugins_data_dir(dir) {
+    let plugins_status = match plugins_data_dir {
+        None => SourceImportStatus::NotConfigured,
+        Some(dir) if !dir.is_dir() => {
+            let msg = format!(
+                "explicit legacy plugins-data directory '{}' is currently unavailable",
+                dir.display()
+            );
+            summary.recoverable_failure = true;
+            summary.warnings.push(msg.clone());
+            SourceImportStatus::TemporarilyUnavailable(msg)
+        }
+        Some(dir) => match MigrationSources::load_legacy_plugins_data_dir(dir) {
             Ok(sources) => {
+                let mut source_errors = Vec::new();
                 let catalog = build_existing_catalog(&existing_devices);
                 let dry_run = sources.dry_run(&catalog);
                 for skipped in &dry_run.skipped {
@@ -428,83 +538,245 @@ fn migrate_legacy_ledgers_from_dirs_skipping(
                             summary.imported_keys.push(saved.key);
                         }
                         Err(err) => {
+                            let msg = format!("failed to save migrated '{}': {err}", saved.key);
                             summary.recoverable_failure = true;
-                            summary
-                                .warnings
-                                .push(format!("failed to save migrated '{}': {err}", saved.key));
+                            summary.warnings.push(msg.clone());
+                            source_errors.push(msg);
+                        }
+                    }
+                }
+                if source_errors.is_empty() {
+                    SourceImportStatus::Imported
+                } else {
+                    SourceImportStatus::RepairableError(source_errors)
+                }
+            }
+            Err(err) => {
+                let msg = format!("legacy plugins-data read failed: {err}");
+                summary.recoverable_failure = true;
+                summary.warnings.push(msg.clone());
+                SourceImportStatus::RepairableError(vec![msg])
+            }
+        },
+    };
+
+    let phone_status = match phone_data_dir {
+        None => SourceImportStatus::NotConfigured,
+        Some(dir) if !dir.is_dir() => {
+            let msg = format!(
+                "explicit legacy phone directory '{}' is currently unavailable",
+                dir.display()
+            );
+            summary.recoverable_failure = true;
+            summary.warnings.push(msg.clone());
+            SourceImportStatus::TemporarilyUnavailable(msg)
+        }
+        Some(dir) => {
+            // R7-02: Single canonical reader in `cua_devices_android::adb::import_legacy_phone_config`
+            // (all read/JSON-parse errors are returned directly in `phone_import.warnings`).
+            let phone_import = import_legacy_phone_config(dir);
+            let mut source_errors = phone_import.warnings.clone();
+            summary.warnings.extend(phone_import.warnings);
+            if !source_errors.is_empty() {
+                summary.recoverable_failure = true;
+            }
+            if let Some(selected_id) = phone_import
+                .selected_device_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let key = if selected_id.starts_with("phone:") {
+                    selected_id.to_owned()
+                } else {
+                    format!("phone:{selected_id}")
+                };
+                let canon = cua_devices::canonicalize_target_key(&key);
+                if existing_keys.contains(&canon) {
+                    summary.skipped_existing += 1;
+                } else {
+                    let serial = canon
+                        .strip_prefix("phone:")
+                        .unwrap_or(selected_id)
+                        .to_owned();
+                    let saved = SavedDeviceRecord {
+                        key: canon.clone(),
+                        table_key: None,
+                        kind: DeviceKind::AndroidPhone,
+                        label: format!("Android ({serial})"),
+                        serial: Some(serial.clone()),
+                        provider: Some("android".to_owned()),
+                        resource_id: Some(canon.clone()),
+                        endpoints: vec![TargetEndpoint {
+                            kind: "adb".to_owned(),
+                            address: serial,
+                            ssh_host: None,
+                            route_id: None,
+                        }],
+                        metadata: BTreeMap::new(),
+                    };
+                    match store.upsert_device(saved) {
+                        Ok(()) => {
+                            existing_keys.insert(canon.clone());
+                            summary.imported_keys.push(canon);
+                        }
+                        Err(err) => {
+                            let msg = format!("failed to save migrated phone '{key}': {err}");
+                            summary.recoverable_failure = true;
+                            summary.warnings.push(msg.clone());
+                            source_errors.push(msg);
                         }
                     }
                 }
             }
-            Err(err) => {
-                summary.recoverable_failure = true;
-                summary
-                    .warnings
-                    .push(format!("legacy plugins-data read failed: {err}"));
+            if source_errors.is_empty() {
+                SourceImportStatus::Imported
+            } else {
+                SourceImportStatus::RepairableError(source_errors)
             }
         }
+    };
+
+    (summary, plugins_status, phone_status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cua_devices::MemoryDeviceStore;
+
+    #[test]
+    fn r7_02_malformed_selected_device_json_does_not_seal_completed_and_imports_after_repair() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let config_path = tmp.path().join("deskdive.toml");
+        let plugins_dir = tmp.path().join("legacy-plugins");
+        let phone_dir = tmp.path().join("legacy-phone");
+        std::fs::create_dir_all(&plugins_dir).expect("mkdir plugins");
+        std::fs::create_dir_all(&phone_dir).expect("mkdir phone");
+
+        // 1. Corrupt `selected-device.json` -> must report recoverable_failure and MUST NOT seal `completed=true`.
+        let selected_path = phone_dir.join("selected-device.json");
+        std::fs::write(&selected_path, "{broken json").expect("write corrupt json");
+
+        let store = MemoryDeviceStore::default();
+        let first = migrate_legacy_ledgers_once_with_dirs(
+            &config_path,
+            Some(&plugins_dir),
+            Some(&phone_dir),
+            &store,
+        );
+        assert!(
+            first.recoverable_failure,
+            "corrupt selected-device.json must set recoverable_failure=true, got {first:?}"
+        );
+        assert!(first.imported_keys.is_empty());
+        assert!(
+            first
+                .warnings
+                .iter()
+                .any(|w| w.contains("selected-device.json")),
+            "warnings must mention selected-device.json: {:?}",
+            first.warnings
+        );
+
+        let marker_path = marker_path_for_config(&config_path);
+        assert!(
+            !first.marker_written && !marker_path.exists(),
+            "corrupt phone ledger with zero imported keys must NOT write completion marker"
+        );
+
+        // 2. Repair `selected-device.json` and re-run -> phone is imported and marker seals `completed=true`.
+        std::fs::write(&selected_path, r#"{"id":"ZX1G22","platform":"android"}"#)
+            .expect("write valid json");
+        let second = migrate_legacy_ledgers_once_with_dirs(
+            &config_path,
+            Some(&plugins_dir),
+            Some(&phone_dir),
+            &store,
+        );
+        assert!(
+            !second.recoverable_failure,
+            "repaired migration must succeed cleanly: {second:?}"
+        );
+        assert!(!second.already_imported);
+        assert!(
+            second.imported_keys.contains(&"phone:ZX1G22".to_owned()),
+            "expected phone:ZX1G22 imported, got {:?}",
+            second.imported_keys
+        );
+        let saved = store.load_devices().expect("list store");
+        assert!(saved.iter().any(|d| d.key == "phone:ZX1G22"));
+
+        let marker_after: LegacyImportMarker = serde_json::from_slice(
+            &std::fs::read(&marker_path).expect("read marker after repair"),
+        )
+        .expect("parse marker after repair");
+        assert!(marker_after.completed);
+        assert!(marker_after.phone_completed);
+
+        // 3. Third run is a no-op because migration is now sealed complete.
+        let third = migrate_legacy_ledgers_once_with_dirs(
+            &config_path,
+            Some(&plugins_dir),
+            Some(&phone_dir),
+            &store,
+        );
+        assert!(third.already_imported);
+        assert!(third.imported_keys.is_empty());
     }
 
-    if let Some(dir) = phone_data_dir.filter(|p| p.is_dir()) {
-        let phone_import = import_legacy_phone_config(dir);
-        if phone_import
-            .warnings
-            .iter()
-            .any(|w| w.starts_with("failed reading "))
-        {
-            summary.recoverable_failure = true;
-        }
-        summary.warnings.extend(phone_import.warnings);
-        if let Some(selected_id) = phone_import
-            .selected_device_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let key = if selected_id.starts_with("phone:") {
-                selected_id.to_owned()
-            } else {
-                format!("phone:{selected_id}")
-            };
-            let canon = cua_devices::canonicalize_target_key(&key);
-            if existing_keys.contains(&canon) {
-                summary.skipped_existing += 1;
-            } else {
-                let serial = canon
-                    .strip_prefix("phone:")
-                    .unwrap_or(selected_id)
-                    .to_owned();
-                let saved = SavedDeviceRecord {
-                    key: canon.clone(),
-                    table_key: None,
-                    kind: DeviceKind::AndroidPhone,
-                    label: format!("Android ({serial})"),
-                    serial: Some(serial.clone()),
-                    provider: Some("android".to_owned()),
-                    resource_id: Some(canon.clone()),
-                    endpoints: vec![TargetEndpoint {
-                        kind: "adb".to_owned(),
-                        address: serial,
-                        ssh_host: None,
-                        route_id: None,
-                    }],
-                    metadata: BTreeMap::new(),
-                };
-                match store.upsert_device(saved) {
-                    Ok(()) => {
-                        existing_keys.insert(canon.clone());
-                        summary.imported_keys.push(canon);
-                    }
-                    Err(err) => {
-                        summary.recoverable_failure = true;
-                        summary
-                            .warnings
-                            .push(format!("failed to save migrated phone '{key}': {err}"));
-                    }
-                }
-            }
-        }
-    }
+    #[test]
+    fn r7_02_explicit_missing_phone_dir_does_not_seal_completed_until_mounted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("deskdive.toml");
+        let plugins_dir = dir.path().join("plugins-data");
+        let uu_dir = plugins_dir.join("kiki-uu-remote");
+        std::fs::create_dir_all(&uu_dir).expect("mkdir uu");
+        std::fs::write(
+            uu_dir.join("pve-targets.json"),
+            r#"{"targets":[{"id":"pve:lab:201","sshHost":"lab","vmid":201,"label":"LabVM"}]}"#,
+        )
+        .expect("write pve ledger");
+        let phone_dir = dir.path().join("unmounted-kiki-phone");
+        let store = MemoryDeviceStore::default();
 
-    summary
+        // 1. Plugins dir exists, explicit phone dir does NOT exist yet -> plugins imported,
+        //    marker MUST NOT seal `completed = true` or `phone_completed = true`.
+        let first = migrate_legacy_ledgers_once_with_dirs(
+            &config_path,
+            Some(&plugins_dir),
+            Some(&phone_dir),
+            &store,
+        );
+        assert!(first.recoverable_failure);
+        assert!(!first.marker_written);
+        assert!(first.imported_keys.iter().any(|k| k.contains("pve:lab:201")));
+
+        let marker_path = marker_path_for_config(&config_path);
+        let marker_mid: LegacyImportMarker = serde_json::from_slice(
+            &std::fs::read(&marker_path).expect("read partial marker"),
+        )
+        .expect("parse partial marker");
+        assert!(!marker_mid.completed, "must not seal completed while explicit phone dir is missing");
+        assert!(marker_mid.plugins_completed);
+        assert!(!marker_mid.phone_completed);
+
+        // 2. Mount phone dir -> second run imports phone without duplicating PVE and seals complete.
+        std::fs::create_dir_all(&phone_dir).expect("mount phone dir");
+        std::fs::write(
+            phone_dir.join("selected-device.json"),
+            r#"{"id":"MOUNTED99","platform":"android"}"#,
+        )
+        .expect("write phone selected");
+        let second = migrate_legacy_ledgers_once_with_dirs(
+            &config_path,
+            Some(&plugins_dir),
+            Some(&phone_dir),
+            &store,
+        );
+        assert!(!second.already_imported);
+        assert!(!second.recoverable_failure);
+        assert!(second.marker_written);
+        assert_eq!(second.imported_keys, vec!["phone:MOUNTED99".to_owned()]);
+    }
 }

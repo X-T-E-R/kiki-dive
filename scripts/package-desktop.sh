@@ -34,8 +34,16 @@ fi
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' apps/kiki-dive/Cargo.toml | head -1)
 app="$PWD/dist/Kiki Dive.app"
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/Resources"
+mkdir -p "$app/Contents/MacOS/assets" "$app/Contents/Frameworks" "$app/Contents/Resources"
 cp "$target/$dir/kiki-dive" "$worker_target/$dir/voice-transcribe" "$app/Contents/MacOS/"
+# R7-01: Bundle verified scrcpy-server v4.0 JAR at <exe_dir>/assets/scrcpy-server-v4.0.jar
+scrcpy_jar="crates/cua-devices-android/assets/scrcpy-server-v4.0.jar"
+[ -f "$scrcpy_jar" ] || { echo "Missing required $scrcpy_jar" >&2; exit 1; }
+cp "$scrcpy_jar" "$app/Contents/MacOS/assets/scrcpy-server-v4.0.jar"
+if [ -f "crates/cua-devices-android/assets/scrcpy-server-LICENSE" ]; then
+  cp "crates/cua-devices-android/assets/scrcpy-server-LICENSE" "$app/Contents/MacOS/assets/scrcpy-server-LICENSE"
+  cp "crates/cua-devices-android/assets/scrcpy-server-LICENSE" "$app/Contents/Resources/scrcpy-server-LICENSE"
+fi
 cp LICENSE-MIT LICENSE-APACHE NOTICE "$app/Contents/Resources/"
 cp -R THIRD_PARTY_LICENSES "$app/Contents/Resources/"
 
@@ -94,7 +102,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 PLIST
 
 identity=${KIKIDIVE_SIGN_IDENTITY:--}
-find "$app/Contents/Frameworks" "$app/Contents/MacOS" -type f -print0 |
+find "$app/Contents/Frameworks" "$app/Contents/MacOS" -maxdepth 1 -type f -print0 |
   xargs -0 codesign --force --timestamp=none --sign "$identity"
 codesign --force --timestamp=none --sign "$identity" "$app"
 codesign --verify --deep --strict "$app"

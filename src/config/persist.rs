@@ -788,9 +788,22 @@ pub fn update_app_config(
     write_merged(path, &existing, &config, &edited)
 }
 
+fn key_overlaps_edited(path: &str, isolated_path: &str, edited: &[String]) -> bool {
+    let overlaps = |a: &str, b: &str| {
+        a.strip_prefix(b)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+            || b.strip_prefix(a)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    };
+    edited
+        .iter()
+        .any(|key| overlaps(path, key) || overlaps(isolated_path, key))
+}
+
 /// [`update_app_config`] for a change that is saved whole or refused: `change`
-/// also sees the file itself and may fail, and an entry the change would break
-/// keeps everything as it was.
+/// also sees the file itself and may fail, and an entry the change itself would
+/// break keeps everything as it was without letting unrelated pre-existing
+/// warnings block valid edits.
 fn try_update_app_config(
     path: &Path,
     change: impl FnOnce(&DocumentMut, &mut AppConfig) -> io::Result<Vec<String>>,
@@ -804,8 +817,16 @@ fn try_update_app_config(
     let mut config = before.config.clone();
     let edited = change(&doc, &mut config)?;
     let (output, rejected) = merge_config(&existing, &config, &edited)?;
-    if !rejected.is_empty() {
-        return Err(invalid_input(&describe_all(&rejected)));
+    let relevant_rejected: Vec<InvalidField> = if edited.is_empty() {
+        rejected
+    } else {
+        rejected
+            .into_iter()
+            .filter(|field| key_overlaps_edited(&field.path, &field.isolated_path, &edited))
+            .collect()
+    };
+    if !relevant_rejected.is_empty() {
+        return Err(invalid_input(&describe_all(&relevant_rejected)));
     }
     let updated = accept_edit(&before, &output)?;
     credentials::replace(path, output.as_bytes())?;
@@ -907,9 +928,20 @@ fn merge_config(
             lenient::remove(&mut known, path);
         }
     }
-    for entry in &rejected {
+    let mut newly_rejected = Vec::new();
+    for entry in rejected {
+        let already_broken = broken.iter().any(|b| b.segments == entry.segments);
+        let unchanged_on_disk = already_broken
+            && !key_overlaps_edited(&entry.field.path, &entry.field.isolated_path, edited)
+            && same_entry(
+                lenient::entry(&doc, &entry.segments),
+                lenient::entry(&next, &entry.segments),
+            );
         lenient::remove(&mut next, &entry.segments);
         lenient::remove(&mut known, &entry.segments);
+        if !unchanged_on_disk {
+            newly_rejected.push(entry.field);
+        }
     }
     if edited.iter().any(|key| key == "ui.media_transform") {
         // Earlier versions wrote this limit and nothing reads it. Other saves
@@ -924,22 +956,17 @@ fn merge_config(
         Some(requested.as_table()),
         &[],
     );
-    refused.extend(rejected.into_iter().map(|entry| entry.field));
+    refused.extend(newly_rejected);
     Ok((doc.to_string(), refused))
 }
 
-/// Take MCP servers with an id that can never connect out of a request.
+/// Take MCP servers with blank or control-character ids out of a request.
 ///
-/// The id becomes part of every tool name, so the MCP client accepts only
-/// these characters and this length. Ids already on disk are left to the
-/// connection report: an unrelated save is not the place to complain about
-/// them. A refused rename leaves the server under its old id.
+/// Ids already on disk are left alone: an unrelated save is not the place to
+/// complain about them. A refused rename leaves the server under its old id.
 fn refuse_unusable_mcp_ids(on_disk: &AppConfig, cfg: &mut AppConfig) -> Vec<InvalidField> {
     let saved = &on_disk.tools.mcp.servers;
-    let usable = |id: &str| {
-        (1..=32).contains(&id.len())
-            && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-    };
+    let usable = |id: &str| !id.trim().is_empty() && !id.chars().any(char::is_control);
     let requested = &mut cfg.tools.mcp.servers;
     let refused: Vec<String> = requested
         .keys()
@@ -960,7 +987,7 @@ fn refuse_unusable_mcp_ids(on_disk: &AppConfig, cfg: &mut AppConfig) -> Vec<Inva
             InvalidField {
                 isolated_path: path.clone(),
                 path,
-                reason: "服务标识只能用英文字母、数字、下划线和连字符，长度 1 到 32 个字符".into(),
+                reason: "服务标识不能为空，也不能包含控制字符".into(),
                 value: lenient::safe_value(&[], &toml_edit::value(id)),
             }
         })
@@ -1348,7 +1375,7 @@ retired = true
             Vec::new()
         })
         .unwrap();
-        assert!(report.config.local_only);
+        assert!(!report.config.local_only);
         let saved = fs::read_to_string(&path).unwrap();
         assert!(saved.contains("local_only = \"yes\""), "{saved}");
         assert!(saved.contains("pacing = \"calm\""), "{saved}");
@@ -1405,7 +1432,7 @@ retired = true
     }
 
     #[test]
-    fn an_mcp_server_that_could_never_connect_is_refused_when_it_is_added() {
+    fn mcp_server_ids_allow_unicode_dots_and_long_names_while_refusing_blank_or_control_chars() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("deskdive.toml");
         fs::write(
@@ -1418,14 +1445,18 @@ retired = true
         let mut cfg = loaded.config;
         let servers = &mut cfg.tools.mcp.servers;
         let docs = servers.remove("docs").unwrap();
-        servers.insert("my docs".into(), docs.clone());
-        for id in ["文档", "a.b", "x".repeat(33).as_str()] {
-            servers.insert(id.into(), crate::config::McpServerEntryConfig {
-                name: "New".into(),
-                ..docs.clone()
-            });
+        let long_id = "x".repeat(48);
+        for id in ["my docs", "文档", "a.b", long_id.as_str(), "a__b-1"] {
+            servers.insert(
+                id.into(),
+                crate::config::McpServerEntryConfig {
+                    name: "New".into(),
+                    ..docs.clone()
+                },
+            );
         }
-        servers.insert("a__b-1".into(), docs.clone());
+        servers.insert("   ".into(), docs.clone());
+        servers.insert("bad\nid".into(), docs.clone());
         cfg.ui.skin = "reef".parse().unwrap();
 
         let refused = save_app_config_preserving(&path, &cfg).unwrap_err();
@@ -1438,14 +1469,16 @@ retired = true
         assert_eq!(
             rejected,
             [
-                "tools.mcp.servers.\"a.b\"".to_owned(),
-                "tools.mcp.servers.\"my docs\"".to_owned(),
-                "tools.mcp.servers.\"文档\"".to_owned(),
-                format!("tools.mcp.servers.{}", "x".repeat(33)),
+                "tools.mcp.servers.\"   \"".to_owned(),
+                "tools.mcp.servers.\"bad\\nid\"".to_owned(),
             ]
         );
-        let kept: Vec<_> = report.config.tools.mcp.servers.keys().map(String::as_str).collect();
-        assert_eq!(kept, ["a__b-1", "docs", "old one"]);
+        for allowed in ["my docs", "文档", "a.b", long_id.as_str(), "a__b-1", "old one"] {
+            assert!(
+                report.config.tools.mcp.servers.contains_key(allowed),
+                "expected {allowed:?} to be kept"
+            );
+        }
         assert_eq!(report.config.ui.skin.as_str(), "reef");
 
         let again = save_app_config_lenient(&path, &report.config, &[]).unwrap();

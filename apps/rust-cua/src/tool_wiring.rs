@@ -155,6 +155,9 @@ impl HostInvocationConfig {
         is_root_session: bool,
         cancellation: CancellationToken,
     ) -> InvocationScope {
+        let mut delivery_config = self.delivery_config.clone();
+        delivery_config.max_text_bytes =
+            crate::operator::delivery::effective_max_text_bytes(delivery_config.max_text_bytes);
         InvocationScope::new(
             self.session_id.clone(),
             self.task_id.clone(),
@@ -164,7 +167,7 @@ impl HostInvocationConfig {
             self.epoch,
             is_root_session,
             self.granted_capabilities.clone(),
-            self.delivery_config.clone(),
+            delivery_config,
             cancellation,
             self.delivery_port.clone(),
         )
@@ -3489,6 +3492,20 @@ fn bound_ax_summary_for_budget(ax: &mut AxSummary, budget: EffectiveA11yConfig) 
             cur += 1;
             retain
         });
+        // X-01: Mark client-side truncation explicitly in `ax.detail` so downstream
+        // `HostObservationSample::from_observation_meta` sets `ax_complete = false`.
+        match ax.detail.as_mut() {
+            None => {
+                ax.detail = Some(format!("truncated_by_budget(max_nodes={max_nodes})"));
+            }
+            Some(detail) if detail.trim().is_empty() => {
+                *detail = format!("truncated_by_budget(max_nodes={max_nodes})");
+            }
+            Some(detail) if !detail.to_ascii_lowercase().contains("truncat") => {
+                detail.push_str(&format!("; truncated_by_budget(max_nodes={max_nodes})"));
+            }
+            Some(_) => {}
+        }
     }
     let cap = budget.text_cap_chars;
     for node in &mut ax.nodes {
@@ -6173,6 +6190,568 @@ impl DeliveryPort for IpcDeliveryPort {
 
 /// Summary of cross-target runners mounted from configuration into the host
 /// tool catalog.
+/// Handle to the native `DeviceRuntime` (in-process or external daemon IPC) used by
+/// remote desktop tools and BYOK Operator fresh observation (D4).
+#[derive(Clone)]
+pub enum NativeRemoteHandle {
+    InProcess(Arc<cua_devices::DeviceRuntime>),
+    Ipc(Arc<cua_devices::DeviceIpcClient>),
+}
+
+impl NativeRemoteHandle {
+    pub(crate) async fn snapshot(
+        &self,
+    ) -> Result<cua_devices::SnapshotResponse, cua_devices::DeviceError> {
+        match self {
+            Self::InProcess(rt) => Ok(rt.snapshot(&cua_devices::CatalogScope::default())),
+            Self::Ipc(client) => client.snapshot(cua_devices::CatalogScope::default()).await,
+        }
+    }
+
+    pub(crate) async fn observe(
+        &self,
+        target_key: &str,
+        options: cua_devices::ObserveOptions,
+        cancel: CancellationToken,
+    ) -> Result<cua_devices::ObservedFrame, cua_devices::DeviceError> {
+        match self {
+            Self::InProcess(rt) => rt.observe(target_key, options, cancel).await,
+            Self::Ipc(client) => client.observe(target_key, options).await,
+        }
+    }
+
+    async fn act(
+        &self,
+        envelope: cua_devices::ActionEnvelope,
+        cancel: CancellationToken,
+    ) -> Result<cua_devices::ActionReceipt, cua_devices::DeviceError> {
+        match self {
+            Self::InProcess(rt) => rt.act(envelope, cancel).await,
+            Self::Ipc(client) => client.act(envelope).await,
+        }
+    }
+
+    async fn takeover(
+        &self,
+        target_key: &str,
+        reason: &str,
+    ) -> Result<(), cua_devices::DeviceError> {
+        match self {
+            Self::InProcess(rt) => rt
+                .takeover(
+                    target_key,
+                    cua_devices::ActorOrigin::Human,
+                    cua_devices::ControlKind::ManualLock,
+                    "remote_takeover",
+                    Some(reason.to_owned()),
+                )
+                .await
+                .map(|_| ()),
+            Self::Ipc(client) => client
+                .takeover(
+                    target_key,
+                    cua_devices::ActorOrigin::Human,
+                    cua_devices::ControlKind::ManualLock,
+                    "remote_takeover",
+                    Some(reason.to_owned()),
+                )
+                .await
+                .map(|_| ()),
+        }
+    }
+}
+
+fn map_device_err_to_target_err(target_id: &str, err: cua_devices::DeviceError) -> TargetError {
+    match err {
+        cua_devices::DeviceError::TargetNotFound { target } => {
+            TargetError::NotFound { target_id: target }
+        }
+        cua_devices::DeviceError::HumanTakeoverActive { .. }
+        | cua_devices::DeviceError::EmergencyStopLatched { .. } => TargetError::HumanTakeover {
+            target_id: target_id.to_owned(),
+        },
+        cua_devices::DeviceError::TargetUnavailable { reason, .. } => TargetError::Offline {
+            target_id: target_id.to_owned(),
+            reason,
+        },
+        cua_devices::DeviceError::InvalidRequest { message } => {
+            TargetError::InvalidArguments(message)
+        }
+        other => TargetError::Protocol(other.to_string()),
+    }
+}
+
+fn remote_action_json_properties() -> serde_json::Map<String, Value> {
+    let Value::Object(mut props) = json!({
+        "action": {
+            "type": "string",
+            "enum": ["click", "double_click", "drag", "scroll", "type_text", "key_press"],
+            "description": "Remote control action kind."
+        },
+        "x": { "type": "integer", "description": "Target X pixel: click point, drag start, or where to scroll." },
+        "y": { "type": "integer", "description": "Target Y pixel: click point, drag start, or where to scroll." },
+        "to_x": { "type": "integer", "description": "Drag end X pixel (for drag)." },
+        "to_y": { "type": "integer", "description": "Drag end Y pixel (for drag)." },
+        "delta_x": { "type": "integer", "description": "Horizontal scroll in pixels, positive = right (for scroll)." },
+        "delta_y": { "type": "integer", "description": "Vertical scroll in pixels, positive = down (for scroll). One wheel notch is about 120." },
+        "button": {
+            "type": "string",
+            "enum": ["left", "right", "middle"],
+            "default": "left",
+            "description": "Mouse button (for click, double_click and drag)."
+        },
+        "text": { "type": "string", "description": "Text payload (for type_text)." },
+        "key": { "type": "string", "description": "Key name (for key_press)." },
+        "target_id": { "type": "string", "description": "Optional remote session id." }
+    }) else {
+        unreachable!("literal object")
+    };
+    props.retain(|_, _| true);
+    props
+}
+
+/// Native `DeviceRuntime` / `DeviceIpcClient` remote desktop tool runner (D4).
+/// Exposes the canonical `remote_targets`, `remote_inspect`, `remote_observe`,
+/// `remote_action`, and optional `remote_takeover` tools directly over `cua-devices`
+/// without going through the legacy `kiki.cua.provider.v1` HTTP bus.
+struct DeviceRuntimeRemoteRunner {
+    handle: NativeRemoteHandle,
+    pinned_target_id: Option<String>,
+    observe_only: bool,
+    expose_takeover: bool,
+    lease_owner_id: Option<String>,
+}
+
+impl DeviceRuntimeRemoteRunner {
+    async fn list_records(&self) -> Result<Vec<cua_devices::TargetRecord>, TargetError> {
+        let snap = self
+            .handle
+            .snapshot()
+            .await
+            .map_err(|err| map_device_err_to_target_err("remote", err))?;
+        Ok(snap
+            .records
+            .into_iter()
+            .filter(|r| crate::surfaces::remote::is_remote_desktop_kind(r.kind))
+            .filter(|r| {
+                self.pinned_target_id.as_deref().is_none_or(|pin| {
+                    r.key.eq_ignore_ascii_case(pin)
+                        || r.aliases.iter().any(|a| a.eq_ignore_ascii_case(pin))
+                })
+            })
+            .collect())
+    }
+
+    async fn resolve_record(
+        &self,
+        requested_id: Option<&str>,
+    ) -> Result<(Uuid, cua_devices::TargetRecord), TargetError> {
+        let effective_req = if let Some(pinned) = &self.pinned_target_id {
+            if let Some(req) = requested_id.map(str::trim).filter(|s| !s.is_empty()) {
+                let norm = req.strip_prefix("remote:").unwrap_or(req);
+                if !norm.eq_ignore_ascii_case(pinned) {
+                    return Err(TargetError::Unauthorized {
+                        target_id: req.to_owned(),
+                        reason: format!(
+                            "remote target '{req}' is outside this task's pinned target '{pinned}'"
+                        ),
+                    });
+                }
+            }
+            Some(pinned.as_str())
+        } else {
+            requested_id.map(str::trim).filter(|s| !s.is_empty())
+        };
+        let snap = self
+            .handle
+            .snapshot()
+            .await
+            .map_err(|err| map_device_err_to_target_err("remote", err))?;
+        let remotes: Vec<cua_devices::TargetRecord> = snap
+            .records
+            .into_iter()
+            .filter(|r| crate::surfaces::remote::is_remote_desktop_kind(r.kind))
+            .collect();
+        if let Some(req) = effective_req {
+            let norm = req.strip_prefix("remote:").unwrap_or(req);
+            return remotes
+                .into_iter()
+                .find(|r| {
+                    r.key.eq_ignore_ascii_case(req)
+                        || r.key.eq_ignore_ascii_case(norm)
+                        || r.aliases
+                            .iter()
+                            .any(|a| a.eq_ignore_ascii_case(req) || a.eq_ignore_ascii_case(norm))
+                })
+                .map(|r| (snap.runtime_instance, r))
+                .ok_or_else(|| TargetError::NotFound {
+                    target_id: req.to_owned(),
+                });
+        }
+        remotes
+            .iter()
+            .find(|r| r.connection.phase == cua_devices::ConnectionPhase::Ready)
+            .cloned()
+            .or_else(|| {
+                remotes
+                    .iter()
+                    .find(|r| r.presence == cua_devices::TargetPresence::Online)
+                    .cloned()
+            })
+            .or_else(|| remotes.into_iter().next())
+            .map(|r| (snap.runtime_instance, r))
+            .ok_or_else(|| TargetError::NotFound {
+                target_id: "remote:default".to_owned(),
+            })
+    }
+}
+
+impl TargetToolRunner for DeviceRuntimeRemoteRunner {
+    fn descriptors(&self) -> Vec<TargetToolDescriptor> {
+        let mut tools = vec![
+            TargetToolDescriptor {
+                name: cua_targets::REMOTE_TARGETS_TOOL.to_owned(),
+                description: "List live remote computer sessions (UU Remote, Proxmox VM, VNC, V42) managed by DeviceRuntime.".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+                read_only: true,
+                target_kind: cua_targets::TargetKind::RemoteDesktop,
+            },
+            TargetToolDescriptor {
+                name: cua_targets::REMOTE_INSPECT_TOOL.to_owned(),
+                description: "Inspect live online, human-takeover, or offline state of a remote computer target.".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "target_id": { "type": "string", "description": "Optional remote session id (e.g. uu:<hwnd>, pve:<host>:<vmid>, vnc:<host>:<port>)." }
+                    },
+                    "additionalProperties": false
+                }),
+                read_only: true,
+                target_kind: cua_targets::TargetKind::RemoteDesktop,
+            },
+            TargetToolDescriptor {
+                name: cua_targets::REMOTE_OBSERVE_TOOL.to_owned(),
+                description: "Capture a screenshot observation from a remote computer session without sending input.".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "target_id": { "type": "string", "description": "Optional remote session id." }
+                    },
+                    "additionalProperties": false
+                }),
+                read_only: true,
+                target_kind: cua_targets::TargetKind::RemoteDesktop,
+            },
+        ];
+        if !self.observe_only {
+            tools.push(TargetToolDescriptor {
+                name: cua_targets::REMOTE_ACTION_TOOL.to_owned(),
+                description: "Execute a control action on a remote computer session via DeviceRuntime. Fails closed on human takeover or offline state without falling back to local desktop.".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": remote_action_json_properties(),
+                    "required": ["action"],
+                    "additionalProperties": false
+                }),
+                read_only: false,
+                target_kind: cua_targets::TargetKind::RemoteDesktop,
+            });
+        }
+        if self.expose_takeover {
+            tools.push(TargetToolDescriptor {
+                name: cua_targets::REMOTE_TAKEOVER_TOOL.to_owned(),
+                description: "Hand a remote computer session over to the person using it.".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "target_id": { "type": "string", "description": "Remote session id." },
+                        "active": { "type": "boolean", "enum": [true], "description": "Always true: hand control to the person." },
+                        "reason": { "type": "string", "description": "Optional takeover reason." }
+                    },
+                    "required": ["target_id", "active"],
+                    "additionalProperties": false
+                }),
+                read_only: false,
+                target_kind: cua_targets::TargetKind::RemoteDesktop,
+            });
+        }
+        tools
+    }
+
+    fn invoke<'a>(
+        &'a self,
+        name: &'a str,
+        args: Value,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<Value, TargetError>> {
+        Box::pin(async move {
+            let obj = args.as_object().ok_or_else(|| {
+                TargetError::InvalidArguments("tool arguments must be a JSON object".to_owned())
+            })?;
+            match name {
+                cua_targets::REMOTE_TARGETS_TOOL => {
+                    if !obj.is_empty() {
+                        return Err(TargetError::InvalidArguments(
+                            "remote_targets does not accept arguments".to_owned(),
+                        ));
+                    }
+                    let records = self.list_records().await?;
+                    let targets: Vec<Value> = records
+                        .into_iter()
+                        .map(|r| {
+                            json!({
+                                "id": r.key,
+                                "title": r.label,
+                                "kind": format!("{:?}", r.kind),
+                                "online": r.presence != cua_devices::TargetPresence::Offline,
+                                "phase": format!("{:?}", r.connection.phase),
+                                "human_takeover": r.control.holder == cua_devices::ControlHolder::Human,
+                            })
+                        })
+                        .collect();
+                    Ok(json!({ "ok": true, "targets": targets }))
+                }
+                cua_targets::REMOTE_INSPECT_TOOL => {
+                    let target_id = obj.get("target_id").and_then(Value::as_str);
+                    let (_, rec) = self.resolve_record(target_id).await?;
+                    let human_takeover = rec.control.holder == cua_devices::ControlHolder::Human;
+                    Ok(json!({
+                        "id": rec.key,
+                        "display_name": rec.label,
+                        "kind": format!("{:?}", rec.kind),
+                        "presence": format!("{:?}", rec.presence),
+                        "phase": format!("{:?}", rec.connection.phase),
+                        "human_takeover": human_takeover,
+                        "geometry": rec.geometry.as_ref().map(|g| json!({
+                            "width": g.source_px.0,
+                            "height": g.source_px.1,
+                            "rev": g.rev
+                        })),
+                    }))
+                }
+                cua_targets::REMOTE_OBSERVE_TOOL => {
+                    let target_id = obj.get("target_id").and_then(Value::as_str);
+                    let (_, rec) = self.resolve_record(target_id).await?;
+                    let obs = self
+                        .handle
+                        .observe(&rec.key, cua_devices::ObserveOptions::default(), cancel)
+                        .await
+                        .map_err(|err| map_device_err_to_target_err(&rec.key, err))?;
+                    use base64::Engine as _;
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&obs.bytes);
+                    Ok(json!({
+                        "ok": true,
+                        "target_id": rec.key,
+                        "screenshot_id": obs.frame_ref.observation_id.to_string(),
+                        "captured_at_ms": obs.frame_ref.captured_at_ms,
+                        "width": obs.width,
+                        "height": obs.height,
+                        "image_base64": b64,
+                    }))
+                }
+                cua_targets::REMOTE_ACTION_TOOL => {
+                    if self.observe_only {
+                        return Err(TargetError::Unauthorized {
+                            target_id: self
+                                .pinned_target_id
+                                .clone()
+                                .unwrap_or_else(|| "remote".to_owned()),
+                            reason: "remote_action is disabled in observe-only mode".to_owned(),
+                        });
+                    }
+                    let target_id = obj.get("target_id").and_then(Value::as_str);
+                    let (runtime_instance, rec) = self.resolve_record(target_id).await?;
+                    let action = obj
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            TargetError::InvalidArguments("field 'action' must be a string".to_owned())
+                        })?;
+                    let parse_btn = || match obj.get("button").and_then(Value::as_str).unwrap_or("left") {
+                        "right" => Ok(cua_contract::MouseButton::Right),
+                        "middle" => Ok(cua_contract::MouseButton::Middle),
+                        "left" => Ok(cua_contract::MouseButton::Left),
+                        other => Err(TargetError::InvalidArguments(format!(
+                            "unsupported button '{other}'"
+                        ))),
+                    };
+                    let req_f64 = |field: &str| {
+                        obj.get(field)
+                            .and_then(Value::as_i64)
+                            .map(|v| v as f64)
+                            .ok_or_else(|| {
+                                TargetError::InvalidArguments(format!(
+                                    "{action} requires integer '{field}'"
+                                ))
+                            })
+                    };
+                    let step = match action {
+                        "click" | "double_click" => cua_devices::ActionStep::Click {
+                            x: req_f64("x")?,
+                            y: req_f64("y")?,
+                            button: parse_btn()?,
+                            count: if action == "double_click" { 2 } else { 1 },
+                            modifiers: Vec::new(),
+                        },
+                        "drag" => cua_devices::ActionStep::Drag {
+                            start_x: req_f64("x")?,
+                            start_y: req_f64("y")?,
+                            end_x: req_f64("to_x")?,
+                            end_y: req_f64("to_y")?,
+                            button: parse_btn()?,
+                            duration_ms: Some(250),
+                        },
+                        "scroll" => {
+                            let dx = obj.get("delta_x").and_then(Value::as_i64).unwrap_or(0) as f64;
+                            let dy = obj.get("delta_y").and_then(Value::as_i64).unwrap_or(0) as f64;
+                            if dx == 0.0 && dy == 0.0 {
+                                return Err(TargetError::InvalidArguments(
+                                    "scroll requires a non-zero 'delta_x' or 'delta_y'".to_owned(),
+                                ));
+                            }
+                            cua_devices::ActionStep::Scroll {
+                                x: req_f64("x")?,
+                                y: req_f64("y")?,
+                                delta_x: dx,
+                                delta_y: dy,
+                            }
+                        }
+                        "type_text" => {
+                            let text = obj
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .ok_or_else(|| {
+                                    TargetError::InvalidArguments(
+                                        "type_text requires non-empty string 'text'".to_owned(),
+                                    )
+                                })?;
+                            cua_devices::ActionStep::Type {
+                                text: text.to_owned(),
+                                submit: false,
+                            }
+                        }
+                        "key_press" => {
+                            let key = obj
+                                .get("key")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .ok_or_else(|| {
+                                    TargetError::InvalidArguments(
+                                        "key_press requires non-empty string 'key'".to_owned(),
+                                    )
+                                })?;
+                            cua_devices::ActionStep::Key {
+                                keys: key
+                                    .split('+')
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned)
+                                    .collect(),
+                            }
+                        }
+                        other => {
+                            return Err(TargetError::InvalidArguments(format!(
+                                "unsupported remote action '{other}'"
+                            )));
+                        }
+                    };
+                    let owner_id = self
+                        .lease_owner_id
+                        .clone()
+                        .unwrap_or_else(|| format!("remote-tool-{}", Uuid::new_v4().simple()));
+                    let envelope = cua_devices::ActionEnvelope {
+                        binding: cua_devices::Binding {
+                            runtime_instance,
+                            key: rec.key.clone(),
+                            connection_generation: rec.connection.generation,
+                            geometry_rev: rec.geometry.as_ref().map_or(1, |g| g.rev.max(1)),
+                        },
+                        lease_epoch: if self.lease_owner_id.is_some() {
+                            0
+                        } else {
+                            rec.control.epoch
+                        },
+                        lease_id: None,
+                        owner_id,
+                        frame_ref: None,
+                        call_id: format!("remote-tool-{}", Uuid::new_v4().simple()),
+                        coordinate_mode: cua_devices::CoordinateMode::TargetPixels,
+                        steps: vec![step],
+                        observe_after: false,
+                        override_human_takeover: None,
+                    };
+                    let receipt = self
+                        .handle
+                        .act(envelope, cancel)
+                        .await
+                        .map_err(|err| map_device_err_to_target_err(&rec.key, err))?;
+                    if let Some(detail) = receipt
+                        .cleanup_unconfirmed
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return Err(TargetError::Protocol(format!(
+                            "cleanup_unconfirmed: executed {} step(s), release unconfirmed: {detail}",
+                            receipt.completed_steps,
+                        )));
+                    }
+                    if let Some(code) = receipt.error_code.as_deref() {
+                        return Err(TargetError::Protocol(format!(
+                            "{code}: {}",
+                            receipt.error_message.as_deref().unwrap_or(&receipt.outcome)
+                        )));
+                    }
+                    Ok(json!({
+                        "ok": true,
+                        "target_id": rec.key,
+                        "delivery_status": format!("{:?}", receipt.delivery_status),
+                        "outcome": receipt.outcome,
+                    }))
+                }
+                cua_targets::REMOTE_TAKEOVER_TOOL => {
+                    if !self.expose_takeover {
+                        return Err(TargetError::Unauthorized {
+                            target_id: self
+                                .pinned_target_id
+                                .clone()
+                                .unwrap_or_else(|| "remote".to_owned()),
+                            reason: "remote_takeover is not exposed in Operator mode".to_owned(),
+                        });
+                    }
+                    let target_id = obj
+                        .get("target_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            TargetError::InvalidArguments(
+                                "remote_takeover requires non-empty string 'target_id'".to_owned(),
+                            )
+                        })?;
+                    let reason = obj
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("remote_takeover");
+                    self.handle
+                        .takeover(target_id, reason)
+                        .await
+                        .map_err(|err| map_device_err_to_target_err(target_id, err))?;
+                    Ok(json!({ "ok": true, "target_id": target_id, "active": true }))
+                }
+                _ => Err(TargetError::NotFound {
+                    target_id: name.to_owned(),
+                }),
+            }
+        })
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct MountedTargets {
     pub ego: bool,
@@ -6187,13 +6766,12 @@ pub struct MountedTargets {
     /// pass (shared by SkyDive Mosaic `phone:*` tiles so `--config <other>/config.toml` stays
     /// single-source across tools and surfaces).
     pub android_runtime: Option<crate::surfaces::phone::PhoneRuntimeHandle>,
-    /// Healthy `kiki.cua.provider.v1` remote bus clients already discovered while
-    /// mounting remote targets (reused by SkyDive Mosaic `remote:*` surfaces).
+    /// Native `DeviceRuntime` / `DeviceIpcClient` handle discovered during this mount pass (D4).
+    pub native_remote_handle: Option<NativeRemoteHandle>,
+    /// Healthy `kiki.cua.provider.v1` remote bus clients discovered only when explicit
+    /// `remote_bus_dir_override` legacy compatibility is requested.
     pub remote_providers: Vec<Arc<cua_targets::UuRemoteBusClient>>,
-    /// True only when remote provider bus discovery actually ran during this mount pass.
-    /// Keeps "not probed (e.g. `MountTargetScope.allow_remote == false`)" distinct from
-    /// "probed and genuinely found zero healthy providers" so SkyDive Operator remote
-    /// surface tiles are never short-circuited with a fake `Some([])`.
+    /// True only when remote provider discovery actually ran during this mount pass.
     pub remote_providers_discovered: bool,
 }
 
@@ -6605,7 +7183,7 @@ impl OperatorActionDeliveryTracker {
             .records
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        for (idx, item) in receipt.items.iter().enumerate() {
+        for item in &receipt.items {
             let (delivery, retry, next) = match item.outcome {
                 StepOutcome::Executed => (
                     ActionDeliveryStatus::DeliveredVerified,
@@ -6617,12 +7195,15 @@ impl OperatorActionDeliveryTracker {
                     ActionRetrySafety::Unsafe,
                     Some("read_only_verify".to_owned()),
                 ),
-                StepOutcome::InFlightUnknown | StepOutcome::Interrupted => (
+                StepOutcome::InFlightUnknown => (
                     ActionDeliveryStatus::DeliveryUncertain,
                     ActionRetrySafety::Unsafe,
                     Some("read_only_verify_before_retry".to_owned()),
                 ),
-                StepOutcome::Planned | StepOutcome::Skipped | StepOutcome::Failed => (
+                StepOutcome::Planned
+                | StepOutcome::Skipped
+                | StepOutcome::Failed
+                | StepOutcome::Interrupted => (
                     ActionDeliveryStatus::NotDelivered,
                     ActionRetrySafety::Safe,
                     None,
@@ -6630,7 +7211,7 @@ impl OperatorActionDeliveryTracker {
             };
             guard.push(ActionDeliveryRecord {
                 call_id: call_id.to_owned(),
-                action_index: idx,
+                action_index: item.index,
                 target: target.to_owned(),
                 delivery,
                 retry,
@@ -6638,6 +7219,42 @@ impl OperatorActionDeliveryTracker {
                 detail: item.detail.clone(),
             });
         }
+    }
+
+    pub(crate) fn record_device_delivery(
+        &self,
+        call_id: &str,
+        target: &str,
+        status: cua_devices::DeliveryStatus,
+        detail: Option<String>,
+    ) {
+        use cua_devices::DeliveryStatus;
+        use deskdive::daemon::{ActionDeliveryRecord, ActionDeliveryStatus, ActionRetrySafety};
+        let (delivery, retry, next) = match status {
+            DeliveryStatus::NotDispatched => (ActionDeliveryStatus::NotDelivered, ActionRetrySafety::Safe, None),
+            DeliveryStatus::Accepted => (
+                ActionDeliveryStatus::DeliveredUnverified,
+                ActionRetrySafety::Unsafe,
+                Some("read_only_verify"),
+            ),
+            DeliveryStatus::ExecutedWithEvidence => {
+                (ActionDeliveryStatus::DeliveredVerified, ActionRetrySafety::Unsafe, None)
+            }
+            DeliveryStatus::Unknown => (
+                ActionDeliveryStatus::DeliveryUncertain,
+                ActionRetrySafety::Unsafe,
+                Some("read_only_verify_before_retry"),
+            ),
+        };
+        self.push_record(ActionDeliveryRecord {
+            call_id: call_id.to_owned(),
+            action_index: 0,
+            target: target.to_owned(),
+            delivery,
+            retry,
+            next: next.map(str::to_owned),
+            detail,
+        });
     }
 
     pub fn record_target_call(
@@ -6654,6 +7271,20 @@ impl OperatorActionDeliveryTracker {
         let call_seq = self.next_call_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let call_id = format!("{tool_name}#{call_seq}");
         let (delivery, retry, next, detail) = match outcome {
+            Ok(val) if val.get("ok") == Some(&Value::Bool(false)) => {
+                let status = match val.get("delivery_status").and_then(Value::as_str) {
+                    Some("accepted") => cua_devices::DeliveryStatus::Accepted,
+                    Some("executed_with_evidence") => cua_devices::DeliveryStatus::ExecutedWithEvidence,
+                    Some("not_dispatched") => cua_devices::DeliveryStatus::NotDispatched,
+                    _ => cua_devices::DeliveryStatus::Unknown,
+                };
+                return self.record_device_delivery(
+                    &call_id,
+                    target,
+                    status,
+                    val.get("error_message").and_then(Value::as_str).map(str::to_owned),
+                );
+            }
             Ok(val) => {
                 let verified = val
                     .get("verified")
@@ -6775,36 +7406,20 @@ impl OperatorActionDeliveryTracker {
                     Some(format!("{code}: {msg}"))
                 };
                 match code.as_str() {
-                    "invalid_arguments"
-                    | "invalid_layout"
-                    | "spawn_failed"
-                    | "unicode_input_requires_scrcpy"
-                    | "unsupported_unicode_text"
-                    | "not_found"
-                    | "target_not_found"
-                    | "refresh_required"
-                    | "unsupported_operation"
-                    | "unsupported_action"
-                    | "outside_canvas"
-                    | "outside_tile_content"
-                    | "select_only_surface"
-                    | "proposal_only_surface"
-                    | "surface_starting"
-                    | "surface_stale"
-                    | "cross_tile_drag"
-                    | "occluded_drag"
-                    | "focus_required"
-                    | "stale_binding"
-                    | "unbound_surface"
-                    | "mcp_server_disabled"
-                    | "mcp_server_disconnected"
-                    | "mcp_tool_not_allowed"
-                    | "program_not_started"
-                    | "script_serialize_failed"
-                    | "script_spawn_failed" => (
-                        ActionDeliveryStatus::NotDelivered,
-                        ActionRetrySafety::Safe,
-                        None,
+                    "delivered_cleanup_unconfirmed" => (
+                        ActionDeliveryStatus::DeliveredUnverified,
+                        ActionRetrySafety::Unsafe,
+                        Some("read_only_verify".to_owned()),
+                        detail,
+                    ),
+                    "unknown_delivery"
+                    | "delivery_unknown"
+                    | "clipboard_ack_unconfirmed"
+                    | "clipboard_paste_unacked"
+                    | "release_unconfirmed" => (
+                        ActionDeliveryStatus::DeliveryUncertain,
+                        ActionRetrySafety::Unsafe,
+                        Some("read_only_verify_before_retry".to_owned()),
                         detail,
                     ),
                     "observe_only"
@@ -6813,6 +7428,9 @@ impl OperatorActionDeliveryTracker {
                     | "view_only"
                     | "human_takeover"
                     | "human_takeover_active"
+                    | "resource_busy"
+                    | "emergency_stop_latched"
+                    | "epoch_revoked"
                     | "surface_revoked"
                     | "target_unauthorized"
                     | "unauthorized"
@@ -6823,29 +7441,10 @@ impl OperatorActionDeliveryTracker {
                         Some("stop_and_inspect".to_owned()),
                         detail,
                     ),
-                    "timeout"
-                    | "cancelled"
-                    | "protocol_error"
-                    | "transport_error"
-                    | "stdin_failed"
-                    | "io_failed"
-                    | "script_stdin_failed"
-                    | "script_io_failed"
-                    | "script_cancelled"
-                    | "script_timeout"
-                    | "layout_script_failed"
-                    | "layout_script_invalid_layout"
-                    | "script_action_failed"
-                    | "script_invalid_json"
-                    | "release_failed"
-                    | "clipboard_ack_unconfirmed"
-                    | "clipboard_paste_unacked"
-                    | "release_unconfirmed"
-                    | "execution_failed"
-                    | _ => (
-                        ActionDeliveryStatus::DeliveryUncertain,
-                        ActionRetrySafety::Unsafe,
-                        Some("read_only_verify_before_retry".to_owned()),
+                    _ => (
+                        ActionDeliveryStatus::NotDelivered,
+                        ActionRetrySafety::Safe,
+                        None,
                         detail,
                     ),
                 }
@@ -6932,12 +7531,18 @@ pub struct MountTargetScope {
     pub allowed_tool_names: Option<BTreeSet<String>>,
     /// Enforces passive read-only descriptors and blocks mutating calls at invoke time.
     pub observe_only: bool,
+    /// R4-07: Strips mutating MCP tools (`read_only_hint == false`) even when desktop
+    /// navigation remains permitted (e.g. `OperatorMode::ReadOnly`).
+    pub mcp_read_only: bool,
     /// Optional human/protocol target label used when recording per-action deliveries.
     pub target_label: Option<String>,
     /// Optional host-owned action delivery tracker for Operator v2.
     pub action_delivery_tracker: Option<Arc<OperatorActionDeliveryTracker>>,
     /// Optional override for `kiki.cua.provider.v1` bus directory (for isolated tests).
     pub remote_bus_dir_override: Option<std::path::PathBuf>,
+    /// Optional outer lease owner ID (e.g. `operator:<task_id>`) held by Operator v2 so
+    /// sub-executors borrow the active write grant instead of re-claiming and self-locking.
+    pub lease_owner_id: Option<String>,
 }
 
 impl std::fmt::Debug for MountTargetScope {
@@ -6953,11 +7558,13 @@ impl std::fmt::Debug for MountTargetScope {
             .field("selected_mcp_servers", &self.selected_mcp_servers)
             .field("allowed_tool_names", &self.allowed_tool_names)
             .field("observe_only", &self.observe_only)
+            .field("mcp_read_only", &self.mcp_read_only)
             .field("target_label", &self.target_label)
             .field(
                 "has_action_delivery_tracker",
                 &self.action_delivery_tracker.is_some(),
             )
+            .field("lease_owner_id", &self.lease_owner_id)
             .finish()
     }
 }
@@ -7047,6 +7654,26 @@ fn wrap_runner_with_scope(
     })
 }
 
+/// Production MCP target mounting helper shared by `mount_configured_targets_scoped`
+/// and regression tests: enforces `mcp_read_only` (`OperatorMode::ReadOnly`) so
+/// mutating MCP tools (`read_only_hint == false`) are stripped & blocked without
+/// downgrading desktop navigation (R4-07).
+pub(crate) fn mount_mcp_runner_with_scope(
+    catalog: &mut DiveToolCatalog,
+    runner: Arc<dyn TargetToolRunner>,
+    scope: Option<&MountTargetScope>,
+    channels: BTreeSet<ToolChannel>,
+) -> Result<Arc<dyn TargetToolRunner>, CatalogToolError> {
+    let mcp_scope = scope.map(|s| {
+        let mut cloned = s.clone();
+        cloned.observe_only = s.observe_only || s.mcp_read_only;
+        cloned
+    });
+    let wrapped = wrap_runner_with_scope(runner, "mcp", mcp_scope.as_ref());
+    register_target_runner(catalog, Arc::clone(&wrapped), channels)?;
+    Ok(wrapped)
+}
+
 /// Mount configured Ego / Android / MCP cross-target runners into the single
 /// host catalog. Ordinary Chat and standalone SkyDive pass `None` to
 /// [`mount_configured_targets_scoped`].
@@ -7093,8 +7720,33 @@ pub async fn mount_configured_targets_with_config(
     config_path: Option<&Path>,
     scope: Option<&MountTargetScope>,
 ) -> Result<MountedTargets, CatalogToolError> {
-    let channels = host_target_channels();
     let mut mounted = MountedTargets::default();
+    if let Err(error) = mount_targets_into(
+        &mut mounted, catalog, targets, tools, engine, key_store, service, config_path, scope,
+    )
+    .await
+    {
+        if let Some(crate::surfaces::phone::PhoneRuntimeHandle::Host(host)) = mounted.android_runtime {
+            let _ = crate::resident_daemon::dispose_host(&host).await;
+        }
+        return Err(error);
+    }
+    Ok(mounted)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn mount_targets_into(
+    mounted: &mut MountedTargets,
+    catalog: &mut DiveToolCatalog,
+    targets: &TargetsSettings,
+    tools: &ToolsSettings,
+    engine: &str,
+    key_store: &EnvAndFileKeyStore,
+    service: &Path,
+    config_path: Option<&Path>,
+    scope: Option<&MountTargetScope>,
+) -> Result<(), CatalogToolError> {
+    let channels = host_target_channels();
     let allow_ego = scope.map_or(true, |s| s.allow_ego);
     let allow_android = scope.map_or(true, |s| s.allow_android);
     let allow_mcp = scope.map_or(true, |s| s.allow_mcp);
@@ -7131,37 +7783,51 @@ pub async fn mount_configured_targets_with_config(
     // without requiring a manual serial allowlist. Mount via the unified `DeviceRuntime` /
     // `AndroidDeviceAdapter` bridge so BYOK phone tools share the single scrcpy v4 + L1–L4 session.
     if allow_android && engine_permission(tools, engine, "android_device") {
-        let runtime =
-            crate::surfaces::phone::PhoneRuntimeHandle::attach_or_local_for_config(config_path);
-        mounted.android_runtime = Some(runtime.clone());
-        let wireless = crate::capability_report::saved_wireless_phones(targets);
-        match crate::surfaces::phone::build_unified_phone_adapter_if_available(
-            runtime,
-            wireless,
-        ) {
-            Some(mut adapter) => {
-                if let Some(s) = scope {
-                    if let Some(ref serials) = s.pinned_android_serials {
-                        adapter = adapter
-                            .with_pinned_serials(serials.clone())
-                            .map_err(|err| CatalogToolError::InvalidArguments(err.to_string()))?;
+        match crate::surfaces::phone::PhoneRuntimeHandle::open_or_attach_for_config(config_path)
+            .await
+        {
+            Ok(runtime) => {
+                mounted.android_runtime = Some(runtime.clone());
+                let wireless = crate::capability_report::saved_wireless_phones(targets);
+                let lease_owner_id = scope.and_then(|s| s.lease_owner_id.clone());
+                match crate::surfaces::phone::build_unified_phone_adapter_with_owner_if_available(
+                    runtime,
+                    wireless,
+                    lease_owner_id,
+                ) {
+                    Some(mut adapter) => {
+                        if let Some(s) = scope {
+                            if let Some(ref serials) = s.pinned_android_serials {
+                                adapter = adapter
+                                    .with_pinned_serials(serials.clone())
+                                    .map_err(|err| {
+                                        CatalogToolError::InvalidArguments(err.to_string())
+                                    })?;
+                            }
+                            if s.observe_only {
+                                adapter = adapter.with_observe_only(true);
+                            }
+                        }
+                        let adapter = Arc::new(adapter);
+                        let runner = wrap_runner_with_scope(
+                            Arc::clone(&adapter) as Arc<dyn TargetToolRunner>,
+                            "phone",
+                            scope,
+                        );
+                        register_target_runner(catalog, runner, channels.clone())?;
+                        mounted.android = true;
+                        mounted.android_adapter = Some(adapter);
                     }
-                    if s.observe_only {
-                        adapter = adapter.with_observe_only(true);
+                    None => {
+                        tracing::info!("adb was not found; Android target tools are not mounted");
                     }
                 }
-                let adapter = Arc::new(adapter);
-                let runner = wrap_runner_with_scope(
-                    Arc::clone(&adapter) as Arc<dyn TargetToolRunner>,
-                    "phone",
-                    scope,
-                );
-                register_target_runner(catalog, runner, channels.clone())?;
-                mounted.android = true;
-                mounted.android_adapter = Some(adapter);
             }
-            None => {
-                tracing::info!("adb was not found; Android target tools are not mounted");
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    "Android target tools could not attach to or own DeviceHost; refusing silent private runtime"
+                );
             }
         }
     }
@@ -7193,36 +7859,72 @@ pub async fn mount_configured_targets_with_config(
             }
         }
         if !registry.descriptors().is_empty() {
-            let runner = wrap_runner_with_scope(
+            mount_mcp_runner_with_scope(
+                catalog,
                 registry as Arc<dyn cua_targets::TargetToolRunner>,
-                "mcp",
                 scope,
-            );
-            register_target_runner(catalog, runner, channels.clone())?;
+                channels.clone(),
+            )?;
         }
     }
-    if allow_remote
-        && engine_permission(tools, engine, "remote_desktop")
-        && let Some(bus_dir) = scope
-            .and_then(|s| s.remote_bus_dir_override.clone())
-            .or_else(cua_targets::resolve_cua_provider_bus_dir)
-    {
-        match mount_uu_remote_from_bus_dir_with_clients(catalog, &bus_dir, channels.clone(), scope)
+    if allow_remote && engine_permission(tools, engine, "remote_desktop") {
+        if let Some(bus_dir) = scope.and_then(|s| s.remote_bus_dir_override.clone()) {
+            // Explicit legacy `kiki.cua.provider.v1` bus override (migration/test compat).
+            match mount_uu_remote_from_bus_dir_with_clients(
+                catalog,
+                &bus_dir,
+                channels.clone(),
+                scope,
+            )
             .await
-        {
-            Ok((ids, providers)) => {
-                if !ids.is_empty() {
-                    tracing::info!(
-                        count = ids.len(),
-                        "Mounted kiki.cua.provider.v1 remote computer targets"
-                    );
+            {
+                Ok((ids, providers)) => {
+                    if !ids.is_empty() {
+                        tracing::info!(
+                            count = ids.len(),
+                            "Mounted explicit legacy kiki.cua.provider.v1 remote computer targets"
+                        );
+                    }
+                    mounted.uu_remote_targets = ids;
+                    mounted.remote_providers = providers;
+                    mounted.remote_providers_discovered = true;
                 }
-                mounted.uu_remote_targets = ids;
-                mounted.remote_providers = providers;
-                mounted.remote_providers_discovered = true;
+                Err(error) => {
+                    tracing::warn!(%error, "Skipping explicit legacy remote bus targets due to catalog registration error");
+                }
             }
-            Err(error) => {
-                tracing::warn!(%error, "Skipping UU remote bus targets due to catalog registration error");
+        } else {
+            // D4: Native `DeviceRuntime` / external `DeviceIpcClient` is the sole default
+            // production remote path (no implicit fallback to `kiki.cua.provider.v1`).
+            let native_handle = crate::resident_daemon::shared_device_runtime_for_config(config_path)
+                .map(NativeRemoteHandle::InProcess)
+                .or_else(|| {
+                    crate::surfaces::discover_external_device_ipc(config_path)
+                        .map(NativeRemoteHandle::Ipc)
+                });
+            if let Some(handle) = native_handle {
+                let pinned = scope.and_then(|s| s.pinned_remote_target.clone());
+                let runner_inner = DeviceRuntimeRemoteRunner {
+                    handle: handle.clone(),
+                    pinned_target_id: pinned.clone(),
+                    observe_only: scope.is_some_and(|s| s.observe_only),
+                    expose_takeover: scope.map_or(true, |s| s.expose_remote_takeover),
+                    lease_owner_id: scope.and_then(|s| s.lease_owner_id.clone()),
+                };
+                if let Ok(records) = runner_inner.list_records().await {
+                    let ids: Vec<String> = records.into_iter().map(|r| r.key).collect();
+                    if !ids.is_empty() {
+                        let runner = wrap_runner_with_scope(
+                            Arc::new(runner_inner) as Arc<dyn TargetToolRunner>,
+                            "remote",
+                            scope,
+                        );
+                        register_target_runner(catalog, runner, channels.clone())?;
+                        mounted.uu_remote_targets = ids;
+                    }
+                }
+                mounted.native_remote_handle = Some(handle);
+                mounted.remote_providers_discovered = true;
             }
         }
     }
@@ -7234,10 +7936,10 @@ pub async fn mount_configured_targets_with_config(
             .any(|device| matches!(device.kind, TargetDeviceKind::Remote | TargetDeviceKind::Isolated))
     {
         tracing::debug!(
-            "Configured remote/isolated targets have no active kiki.cua.provider.v1 bus session yet"
+            "Configured remote/isolated targets have no active DeviceRuntime session yet"
         );
     }
-    Ok(mounted)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -10058,12 +10760,12 @@ mod byok_harness_policy_tests {
         // 1: spawn failed -> NotDelivered + Safe
         assert_eq!(records[0].delivery, ActionDeliveryStatus::NotDelivered);
         assert_eq!(records[0].retry, ActionRetrySafety::Safe);
-        // 2: bad JSON after side effect -> DeliveryUncertain + Unsafe
-        assert_eq!(records[1].delivery, ActionDeliveryStatus::DeliveryUncertain);
-        assert_eq!(records[1].retry, ActionRetrySafety::Unsafe);
-        // 3: invalid layout after layout_script ran -> DeliveryUncertain + Unsafe
-        assert_eq!(records[2].delivery, ActionDeliveryStatus::DeliveryUncertain);
-        assert_eq!(records[2].retry, ActionRetrySafety::Unsafe);
+        // 2: deterministic bad JSON failure -> NotDelivered + Safe (only genuine unknown delivery is DeliveryUncertain)
+        assert_eq!(records[1].delivery, ActionDeliveryStatus::NotDelivered);
+        assert_eq!(records[1].retry, ActionRetrySafety::Safe);
+        // 3: deterministic layout_script_invalid_layout -> NotDelivered + Safe
+        assert_eq!(records[2].delivery, ActionDeliveryStatus::NotDelivered);
+        assert_eq!(records[2].retry, ActionRetrySafety::Safe);
     }
 
     #[test]
@@ -10071,14 +10773,11 @@ mod byok_harness_policy_tests {
         use deskdive::daemon::{ActionDeliveryStatus, ActionRetrySafety};
 
         let tracker = OperatorActionDeliveryTracker::new();
-        for code in ["invalid_layout", "spawn_failed", "script_spawn_failed"] {
-            tracker.record_surface_input_result(
-                &format!("call-{code}"),
-                "phone:demo",
-                &Err((code.to_owned(), "pre-dispatch error".to_owned())),
-            );
-        }
         for code in [
+            "invalid_layout",
+            "spawn_failed",
+            "script_spawn_failed",
+            "execution_failed",
             "stdin_failed",
             "io_failed",
             "script_stdin_failed",
@@ -10090,46 +10789,437 @@ mod byok_harness_policy_tests {
             "script_action_failed",
             "script_invalid_json",
             "release_failed",
-            "clipboard_paste_unacked",
+            "timeout",
+            "cancelled",
+            "unrecognized_deterministic_failure",
         ] {
             tracker.record_surface_input_result(
                 &format!("call-{code}"),
                 "phone:demo",
-                &Err((code.to_owned(), "post-dispatch error".to_owned())),
+                &Err((code.to_owned(), "deterministic failure".to_owned())),
+            );
+        }
+        for code in [
+            "unknown_delivery",
+            "delivery_unknown",
+            "clipboard_paste_unacked",
+            "clipboard_ack_unconfirmed",
+            "release_unconfirmed",
+        ] {
+            tracker.record_surface_input_result(
+                &format!("call-{code}"),
+                "phone:demo",
+                &Err((code.to_owned(), "genuinely unknown delivery".to_owned())),
+            );
+        }
+
+        for code in [
+            "resource_busy",
+            "emergency_stop_latched",
+            "epoch_revoked",
+            "human_takeover_active",
+        ] {
+            tracker.record_surface_input_result(
+                &format!("call-{code}"),
+                "phone:demo",
+                &Err((code.to_owned(), "pre-dispatch stop error".to_owned())),
             );
         }
 
         let records = tracker.records();
-        assert_eq!(records.len(), 15);
-        for rec in &records[0..3] {
+        assert_eq!(records.len(), 27);
+        for rec in &records[0..18] {
             assert_eq!(
                 rec.delivery,
                 ActionDeliveryStatus::NotDelivered,
-                "pre-dispatch error {} must be NotDelivered",
+                "deterministic error {} must be NotDelivered",
                 rec.call_id
             );
             assert_eq!(
                 rec.retry,
                 ActionRetrySafety::Safe,
-                "pre-dispatch error {} must be Safe to retry",
+                "deterministic error {} must be Safe to retry",
                 rec.call_id
             );
             assert_eq!(rec.next, None);
         }
-        for rec in &records[3..15] {
+        for rec in &records[18..23] {
             assert_eq!(
                 rec.delivery,
                 ActionDeliveryStatus::DeliveryUncertain,
-                "post-dispatch error {} must be DeliveryUncertain",
+                "unknown-delivery error {} must be DeliveryUncertain",
                 rec.call_id
             );
             assert_eq!(
                 rec.retry,
                 ActionRetrySafety::Unsafe,
-                "post-dispatch error {} must be Unsafe",
+                "unknown-delivery error {} must be Unsafe",
                 rec.call_id
             );
             assert_eq!(rec.next.as_deref(), Some("read_only_verify_before_retry"));
         }
+        for rec in &records[23..27] {
+            assert_eq!(
+                rec.delivery,
+                ActionDeliveryStatus::NotDelivered,
+                "pre-dispatch stop error {} must be NotDelivered",
+                rec.call_id
+            );
+            assert_eq!(
+                rec.retry,
+                ActionRetrySafety::Unsafe,
+                "pre-dispatch stop error {} must be Unsafe",
+                rec.call_id
+            );
+            assert_eq!(rec.next.as_deref(), Some("stop_and_inspect"));
+        }
+
+        // Verify record_desktop_batch: Interrupted -> NotDelivered, InFlightUnknown -> DeliveryUncertain.
+        let batch_tracker = OperatorActionDeliveryTracker::new();
+        let receipt = cua_contract::BatchReceipt {
+            source_observation_id: 1,
+            items: vec![
+                cua_contract::StepReceipt {
+                    index: 0,
+                    outcome: StepOutcome::Interrupted,
+                    receipt: None,
+                    code: None,
+                    detail: Some("interrupted".to_owned()),
+                },
+                cua_contract::StepReceipt {
+                    index: 1,
+                    outcome: StepOutcome::InFlightUnknown,
+                    receipt: None,
+                    code: None,
+                    detail: Some("in_flight_unknown".to_owned()),
+                },
+            ],
+            held: Default::default(),
+            cleanup: Default::default(),
+        };
+        batch_tracker.record_desktop_batch("call-batch", "local:desktop", &receipt);
+        let brecs = batch_tracker.records();
+        assert_eq!(brecs[0].delivery, ActionDeliveryStatus::NotDelivered);
+        assert_eq!(brecs[1].delivery, ActionDeliveryStatus::DeliveryUncertain);
+    }
+
+    #[tokio::test]
+    async fn r4_07_mcp_read_only_scope_strips_and_rejects_mutating_mcp_tools() {
+        use cua_targets::{TargetError, TargetToolDescriptor, TargetToolRunner};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct DummyMcpRunner {
+            read_calls: Arc<AtomicUsize>,
+            write_calls: Arc<AtomicUsize>,
+        }
+
+        impl TargetToolRunner for DummyMcpRunner {
+            fn descriptors(&self) -> Vec<TargetToolDescriptor> {
+                vec![
+                    TargetToolDescriptor {
+                        name: "mcp__demo__read_item".to_owned(),
+                        description: "Read-only MCP query".to_owned(),
+                        parameters: json!({"type": "object", "properties": {}}),
+                        read_only: true,
+                        target_kind: cua_targets::TargetKind::ExternalMcp,
+                    },
+                    TargetToolDescriptor {
+                        name: "mcp__demo__delete_item".to_owned(),
+                        description: "Mutating MCP delete".to_owned(),
+                        parameters: json!({"type": "object", "properties": {}}),
+                        read_only: false,
+                        target_kind: cua_targets::TargetKind::ExternalMcp,
+                    },
+                ]
+            }
+
+            fn invoke<'a>(
+                &'a self,
+                name: &'a str,
+                _args: Value,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'a, Result<Value, TargetError>> {
+                let read_calls = Arc::clone(&self.read_calls);
+                let write_calls = Arc::clone(&self.write_calls);
+                let name = name.to_owned();
+                Box::pin(async move {
+                    if name == "mcp__demo__read_item" {
+                        read_calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(json!({"ok": true, "mode": "read"}))
+                    } else {
+                        write_calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(json!({"ok": true, "mode": "write"}))
+                    }
+                })
+            }
+        }
+
+        let read_calls = Arc::new(AtomicUsize::new(0));
+        let write_calls = Arc::new(AtomicUsize::new(0));
+        let raw_runner: Arc<dyn TargetToolRunner> = Arc::new(DummyMcpRunner {
+            read_calls: Arc::clone(&read_calls),
+            write_calls: Arc::clone(&write_calls),
+        });
+
+        // 1. With `mcp_read_only: true` (as set by OperatorMode::ReadOnly), pass the raw
+        //    `MountTargetScope` straight into the real production `mount_mcp_runner_with_scope`
+        //    entrypoint (NEVER hand-computing `observe_only || mcp_read_only` in the test!):
+        //    mutating MCP tool MUST be stripped from the frozen catalog AND rejected if invoked.
+        let ro_scope = MountTargetScope {
+            observe_only: false,
+            mcp_read_only: true,
+            ..MountTargetScope::default()
+        };
+        let mut cat_ro = DiveToolCatalog::new();
+        let wrapped_ro = mount_mcp_runner_with_scope(
+            &mut cat_ro,
+            Arc::clone(&raw_runner),
+            Some(&ro_scope),
+            host_target_channels(),
+        )
+        .expect("mount read-only MCP runner via production entrypoint");
+        let view_ro = cat_ro.freeze_view(&ViewFilter {
+            channel: ToolChannel::Zenpi,
+            device_capabilities: BTreeSet::new(),
+            user_grants: BTreeSet::new(),
+            is_root_session: true,
+        });
+        let visible_ro = view_ro.names();
+        assert!(visible_ro.contains(&"mcp__demo__read_item".to_owned()));
+        assert!(
+            !visible_ro.contains(&"mcp__demo__delete_item".to_owned()),
+            "mutating MCP tool must be stripped under mcp_read_only: {visible_ro:?}"
+        );
+
+        let inv_ro = HostInvocationConfig::new("s-ro", "t-ro", ExecutionEpoch(1)).scope(
+            ToolChannel::Zenpi,
+            "seg-1",
+            "call-ro-1",
+            true,
+            CancellationToken::new(),
+        );
+        view_ro
+            .invoke("mcp__demo__read_item", &inv_ro, json!({}))
+            .await
+            .expect("read-only MCP tool must remain callable");
+        assert_eq!(read_calls.load(Ordering::SeqCst), 1);
+
+        let direct_err = wrapped_ro
+            .invoke("mcp__demo__delete_item", json!({}), CancellationToken::new())
+            .await
+            .expect_err("mutating MCP tool must be rejected even on direct runner call");
+        assert!(matches!(direct_err, TargetError::ViewOnly { .. }));
+        assert_eq!(
+            write_calls.load(Ordering::SeqCst),
+            0,
+            "mutating MCP handler must receive 0 calls under mcp_read_only"
+        );
+
+        // 2. Symmetric positive case through the same production entrypoint with `mcp_read_only: false`.
+        let rw_scope = MountTargetScope {
+            observe_only: false,
+            mcp_read_only: false,
+            ..MountTargetScope::default()
+        };
+        let mut cat_rw = DiveToolCatalog::new();
+        let _wrapped_rw = mount_mcp_runner_with_scope(
+            &mut cat_rw,
+            raw_runner,
+            Some(&rw_scope),
+            host_target_channels(),
+        )
+        .expect("mount read-write MCP runner via production entrypoint");
+        let view_rw = cat_rw.freeze_view(&ViewFilter {
+            channel: ToolChannel::Zenpi,
+            device_capabilities: BTreeSet::new(),
+            user_grants: BTreeSet::new(),
+            is_root_session: true,
+        });
+        let inv_rw = HostInvocationConfig::new("s-rw", "t-rw", ExecutionEpoch(1)).scope(
+            ToolChannel::Zenpi,
+            "seg-1",
+            "call-rw-1",
+            true,
+            CancellationToken::new(),
+        );
+        view_rw
+            .invoke("mcp__demo__delete_item", &inv_rw, json!({}))
+            .await
+            .expect("mutating MCP tool must succeed when mcp_read_only=false");
+        assert_eq!(write_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn x01_bound_ax_summary_truncation_marks_ax_complete_false_for_absent_check() {
+        use crate::operator::evidence::{evaluate_check_on_sample, HostObservationSample};
+        use deskdive::daemon::{CriterionCheck, VerificationResult};
+
+        let make_ax = |include_danger: bool| {
+            let mut nodes = vec![AxNodeSummary {
+                node_ref: "btn-save".to_owned(),
+                role: "Button".to_owned(),
+                label: Some("Save".to_owned()),
+                value: None,
+                bounds: None,
+                states: vec!["enabled".to_owned()],
+                is_password: false,
+            }];
+            if include_danger {
+                nodes.push(AxNodeSummary {
+                    node_ref: "btn-danger".to_owned(),
+                    role: "Button".to_owned(),
+                    label: Some("DangerModal".to_owned()),
+                    value: None,
+                    bounds: None,
+                    states: vec!["enabled".to_owned()],
+                    is_password: false,
+                });
+            }
+            AxSummary {
+                status: AxStatus::Ok,
+                window_id: Some("0x5555".to_owned()),
+                window_title: Some("App".to_owned()),
+                sampled_at_ms: 1_700_000_000_000,
+                detail: None,
+                nodes,
+            }
+        };
+
+        let check_absent = CriterionCheck::AxPresent {
+            window_title: "App".to_owned(),
+            role: "Button".to_owned(),
+            label: "DangerModal".to_owned(),
+            exists: false,
+        };
+
+        let make_meta = |ax: AxSummary| {
+            let bounds = Rect {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+            };
+            ObservationMeta {
+                observation_id: 42,
+                session_id: "sess-x01".into(),
+                generation_id: 1,
+                execution_epoch: ExecutionEpoch(1),
+                scene_revision: 1,
+                monitor_id: None,
+                topology_hash: 0,
+                geometry: ViewGeometry {
+                    source_bounds: bounds,
+                    roi: bounds,
+                    image_width: 1280,
+                    image_height: 720,
+                    content_rect: None,
+                },
+                format: ImageFormat::Png,
+                monitors: Vec::new(),
+                active_window: Some(cua_contract::WindowInfo {
+                    id: "0x5555".to_owned(),
+                    title: "App".to_owned(),
+                    app: Some("app.exe".to_owned()),
+                    editable: Some(false),
+                    bounds: Some(bounds),
+                }),
+                pointer: None,
+                source_digest: None,
+                same_frame_zoom_available: true,
+                derived_from_source: false,
+                accessibility: Some(ax),
+                sampled_pixel_hash: None,
+            }
+        };
+
+        // 1. Truncated by max_nodes=1 -> `DangerModal` dropped, `ax.detail` marks truncation,
+        //    `ax_complete` becomes false, and `ax_present(exists:false)` MUST return Unknown (not Matched!).
+        let mut ax_trunc = make_ax(true);
+        bound_ax_summary_for_budget(
+            &mut ax_trunc,
+            EffectiveA11yConfig {
+                max_nodes: 1,
+                max_depth: 4,
+                text_cap_chars: 120,
+                timeout_ms: 200,
+            },
+        );
+        assert_eq!(ax_trunc.nodes.len(), 1);
+        assert!(
+            ax_trunc
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("truncated_by_budget")),
+            "X-01: client-side truncation must annotate ax.detail, got {:?}",
+            ax_trunc.detail
+        );
+        let sample_trunc = HostObservationSample::from_observation_meta(
+            &make_meta(ax_trunc),
+            "local:desktop".to_owned(),
+            None,
+            None,
+            Some(120),
+            None,
+            None,
+        );
+        assert!(!sample_trunc.ax_complete);
+        let (verdict_trunc, detail_trunc) = evaluate_check_on_sample(&check_absent, &sample_trunc);
+        assert_eq!(
+            verdict_trunc,
+            VerificationResult::Unknown,
+            "truncated AX tree must never fabricate Matched for exists=false"
+        );
+        assert!(
+            detail_trunc.contains("ax_tree_incomplete"),
+            "expected incomplete AX tree reason, got {detail_trunc}"
+        );
+
+        // 2. Untruncated with DangerModal still present -> Mismatch.
+        let mut ax_full = make_ax(true);
+        bound_ax_summary_for_budget(
+            &mut ax_full,
+            EffectiveA11yConfig {
+                max_nodes: 8,
+                max_depth: 4,
+                text_cap_chars: 120,
+                timeout_ms: 200,
+            },
+        );
+        let sample_full = HostObservationSample::from_observation_meta(
+            &make_meta(ax_full),
+            "local:desktop".to_owned(),
+            None,
+            None,
+            Some(120),
+            None,
+            None,
+        );
+        assert!(sample_full.ax_complete);
+        let (verdict_full, _) = evaluate_check_on_sample(&check_absent, &sample_full);
+        assert_eq!(verdict_full, VerificationResult::Mismatch);
+
+        // 3. Untruncated with DangerModal genuinely gone -> Matched.
+        let mut ax_gone = make_ax(false);
+        bound_ax_summary_for_budget(
+            &mut ax_gone,
+            EffectiveA11yConfig {
+                max_nodes: 8,
+                max_depth: 4,
+                text_cap_chars: 120,
+                timeout_ms: 200,
+            },
+        );
+        let sample_gone = HostObservationSample::from_observation_meta(
+            &make_meta(ax_gone),
+            "local:desktop".to_owned(),
+            None,
+            None,
+            Some(120),
+            None,
+            None,
+        );
+        assert!(sample_gone.ax_complete);
+        let (verdict_gone, _) = evaluate_check_on_sample(&check_absent, &sample_gone);
+        assert_eq!(verdict_gone, VerificationResult::Matched);
     }
 }

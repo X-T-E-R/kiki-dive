@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -18,8 +18,6 @@ export { createOperatorMcpPool };
 const LIB_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(LIB_DIR, '..', '..', '..');
 const DEFAULT_CLI_TIMEOUT_MS = 180_000;
-const MIN_CLI_TIMEOUT_MS = 1_000;
-const MAX_CLI_TIMEOUT_MS = 600_000;
 const DEFAULT_OPERATOR_RPC_TIMEOUT_MS = 30_000;
 const DEFAULT_OPERATOR_CANCEL_WAIT_MS = 10_000;
 const MAX_OPERATOR_STDOUT_BYTES = 16 * 1024 * 1024;
@@ -120,7 +118,7 @@ function platformBinaryNames(hostPlatform) {
  * 1) explicit cliBinaryPath setting
  * 2) env.KIKI_DIVE_CLI_BIN / env.RUSTCUA_CLI_BIN
  * 3) PATH directories
- * 4) ~/.kikidive/bin and ~/.cargo/bin
+ * 4) ~/.kikidive/bin, $XDG_BIN_HOME / ~/.local/bin (Unix/Linux/macOS), and ~/.cargo/bin
  * 5) repo-relative target/{release,debug}
  */
 export function probeDiveCliBinary({
@@ -164,16 +162,24 @@ export function probeDiveCliBinary({
     }
   }
 
+  const xdgBinHome = hostPlatform !== 'win32' && typeof env?.XDG_BIN_HOME === 'string' && env.XDG_BIN_HOME.trim()
+    ? env.XDG_BIN_HOME.trim()
+    : '';
+  const userBinDirs = [];
   if (typeof homeDir === 'string' && homeDir.trim()) {
-    const userBinDirs = [
-      path.join(homeDir, '.kikidive', 'bin'),
-      path.join(homeDir, '.cargo', 'bin'),
-    ];
-    for (const dir of userBinDirs) {
-      for (const name of names) {
-        const hit = checkCandidate(path.join(dir, name), 'home');
-        if (hit) return hit;
-      }
+    userBinDirs.push(path.join(homeDir, '.kikidive', 'bin'));
+    if (xdgBinHome) userBinDirs.push(xdgBinHome);
+    if (hostPlatform !== 'win32') {
+      userBinDirs.push(path.join(homeDir, '.local', 'bin'));
+    }
+    userBinDirs.push(path.join(homeDir, '.cargo', 'bin'));
+  } else if (xdgBinHome) {
+    userBinDirs.push(xdgBinHome);
+  }
+  for (const dir of userBinDirs) {
+    for (const name of names) {
+      const hit = checkCandidate(path.join(dir, name), 'home');
+      if (hit) return hit;
     }
   }
 
@@ -954,14 +960,15 @@ export async function runDiveCli({
       code: 'cli_binary_not_found',
       message: msg,
       error: msg,
-      searchedCandidates: probe.searched.slice(0, 12),
+      searchedCandidates: [...probe.searched],
       expectedBinaries: [...DIVE_CLI_BINARY_NAMES],
     };
   }
 
-  const effectiveTimeoutMs = Number.isFinite(Number(timeoutMs))
-    ? Math.min(MAX_CLI_TIMEOUT_MS, Math.max(MIN_CLI_TIMEOUT_MS, Math.round(Number(timeoutMs))))
-    : DEFAULT_CLI_TIMEOUT_MS;
+  const parsedTimeout = timeoutMs === null ? 0 : Number(timeoutMs);
+  const effectiveTimeoutMs = (timeoutMs === null || parsedTimeout === 0)
+    ? 0
+    : (Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? Math.round(parsedTimeout) : DEFAULT_CLI_TIMEOUT_MS);
   const argv = buildDiveCliArgs({
     prompt: trimmedPrompt,
     configPath,
@@ -1036,11 +1043,13 @@ export async function runDiveCli({
       killProcessTree(child, hostPlatform, spawnProcess);
     };
 
-    const timer = setTimeout(() => {
-      timedOut = true;
-      killProcessTree(child, hostPlatform, spawnProcess);
-    }, effectiveTimeoutMs);
-    timer.unref?.();
+    const timer = effectiveTimeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          killProcessTree(child, hostPlatform, spawnProcess);
+        }, effectiveTimeoutMs)
+      : null;
+    timer?.unref?.();
 
     if (signal) {
       if (signal.aborted) {
@@ -1722,9 +1731,20 @@ function resolveOperatorBinaryFast({
   return probe;
 }
 
-function isV2UnsupportedError(code, detail) {
-  return OPERATOR_V2_UNSUPPORTED_ERROR_CODES.has(code)
-    || DAEMON_V2_UNSUPPORTED_DETAIL_RE.test(String(detail || ''));
+const STRUCTURED_V2_DETAIL_FALLBACK_CODES = new Set(['', 'operator_error', 'invalid_request']);
+
+function isStructuredV2UnsupportedError(parsedObj, reqErr) {
+  if (parsedObj?.admitted === true || reqErr?.admitted === true) return false;
+  const code = String(reqErr?.error || '').trim();
+  if (OPERATOR_V2_UNSUPPORTED_ERROR_CODES.has(code)) {
+    return true;
+  }
+  // Never let a diagnostic detail regex overwrite an explicit structured error code
+  // such as `admission_unknown` (post-dispatch unknown) into `operator_v2_unsupported` / `admitted: false`.
+  if (STRUCTURED_V2_DETAIL_FALLBACK_CODES.has(code)) {
+    return DAEMON_V2_UNSUPPORTED_DETAIL_RE.test(String(reqErr?.detail || ''));
+  }
+  return false;
 }
 
 function extractMcpToolPayload(result, { toolName, op = '' } = {}) {
@@ -2002,7 +2022,7 @@ async function execOperatorV2ViaMcp({
       }
       const mappedCode = err.rpcCode === -32602 ? 'invalid_request' : 'operator_rpc_error';
       const mappedDetail = msg;
-      if (isV2UnsupportedError(mappedCode, mappedDetail)) {
+      if (isStructuredV2UnsupportedError(null, { error: mappedCode, detail: mappedDetail })) {
         return {
           ok: false,
           preAdmissionFailure: true,
@@ -2062,7 +2082,7 @@ async function execOperatorV2ViaMcp({
   const payload = extractMcpToolPayload(callRes.result, { toolName, op: args?.op || '' });
   if (callRes.result?.isError === true || isValidOperatorRequestError(payload)) {
     const reqErr = normalizeOperatorRequestError(payload, { fallbackTaskId, fallbackSubmissionId });
-    if (isV2UnsupportedError(reqErr.error, reqErr.detail)) {
+    if (isStructuredV2UnsupportedError(payload, reqErr)) {
       return {
         ok: false,
         preAdmissionFailure: true,
@@ -2210,14 +2230,19 @@ function execOperatorSingleJson({
       }
     };
 
-    const effectiveTimeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
-      ? Math.round(Number(timeoutMs))
-      : DEFAULT_OPERATOR_RPC_TIMEOUT_MS;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      gentleStopSingleCliChild(child);
-    }, effectiveTimeoutMs);
-    timer.unref?.();
+    const isExplicitUnlimited = timeoutMs === 0 || timeoutMs === null || timeoutMs === '0';
+    const effectiveTimeoutMs = isExplicitUnlimited
+      ? 0
+      : (timeoutMs !== undefined && timeoutMs !== '' && Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+          ? Math.round(Number(timeoutMs))
+          : DEFAULT_OPERATOR_RPC_TIMEOUT_MS);
+    const timer = effectiveTimeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          gentleStopSingleCliChild(child);
+        }, effectiveTimeoutMs)
+      : null;
+    timer?.unref?.();
 
     if (signal && abortKillsChild) {
       if (signal.aborted) {
@@ -2316,15 +2341,7 @@ function execOperatorSingleJson({
       // Always inspect valid structured protocol responses first, even on non-zero business exits (e.g. exit 5).
       if (isValidOperatorRequestError(parsed)) {
         const reqErr = normalizeOperatorRequestError(parsed, { fallbackTaskId, fallbackSubmissionId });
-        if (
-          isV2
-          && (
-            reqErr.error === 'operator_v2_unsupported'
-            || reqErr.error === 'unsupported_version'
-            || reqErr.error === 'unsupported_protocol_version'
-            || DAEMON_V2_UNSUPPORTED_DETAIL_RE.test(reqErr.detail)
-          )
-        ) {
+        if (isV2 && isStructuredV2UnsupportedError(parsed, reqErr)) {
           finish({
             ok: false,
             exitCode,
@@ -3279,6 +3296,18 @@ export async function runOperatorContract({
   };
 }
 
+export function deriveStableTaskIdForSubmission(submissionId) {
+  const bytes = createHash('sha256')
+    .update(`kiki-dive:operator-v2:submission-task:${String(submissionId || '').trim().toLowerCase()}`)
+    .digest()
+    .subarray(0, 16);
+  // RFC 4122 version 5 + variant 10xx so isUuidString() and Rust Uuid::parse_str() always accept it.
+  bytes[6] = (bytes[6] & 0x0f) | 0x50;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
 export async function runOperatorV2({
   request,
   detach = false,
@@ -3318,7 +3347,7 @@ export async function runOperatorV2({
   const explicitTaskId = isUuidString(taskId)
     ? taskId.trim()
     : (isUuidString(request.task_id) ? request.task_id.trim() : '');
-  const effectiveTaskId = explicitTaskId || (isSteerMessage ? '' : randomUUID());
+  const effectiveTaskId = explicitTaskId || (isSteerMessage ? '' : deriveStableTaskIdForSubmission(effectiveSubmissionId));
 
   if (signal?.aborted) {
     return {
@@ -3861,9 +3890,12 @@ export async function runOperatorControlV2({
 
   const isWait = validControl.op === 'wait';
   const isCancel = validControl.op === 'cancel';
-  const effectiveTimeoutMs = isWait
-    ? Math.max(rpcTimeoutMs, (Number(validControl.wait_ms) || 0) + 15_000)
-    : rpcTimeoutMs;
+  const isExplicitUnlimitedRpc = rpcTimeoutMs === 0 || rpcTimeoutMs === null || rpcTimeoutMs === '0';
+  const effectiveTimeoutMs = isExplicitUnlimitedRpc
+    ? 0
+    : (isWait
+        ? Math.max(Number(rpcTimeoutMs) || DEFAULT_OPERATOR_RPC_TIMEOUT_MS, (Number(validControl.wait_ms) || 0) + 15_000)
+        : rpcTimeoutMs);
 
   if (mcpPool) {
     const mcpRes = await execOperatorV2ViaMcp({

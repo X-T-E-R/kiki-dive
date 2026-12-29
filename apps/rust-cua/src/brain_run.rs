@@ -70,7 +70,7 @@ use crate::replay::{
 use crate::screen_reader::{HelperRoutes, READ_SCREEN_TOOL, register_read_screen};
 use crate::tool_wiring::{
     DeliveryFallbackPort, DesktopE1Runtime, FrozenViewZenpiCatalog, HostInvocationConfig,
-    IpcDeliveryPort, engine_permission, mount_configured_targets, permitted_direct_capabilities,
+    IpcDeliveryPort, engine_permission, permitted_direct_capabilities,
     register_delivery_tools_filtered, register_native_desktop_tools_with_direct,
 };
 
@@ -2635,6 +2635,10 @@ fn is_host_delivery_tool(name: &str) -> bool {
 #[derive(Default)]
 struct TurnReporter {
     listener: Option<ChatTurnListener>,
+    inference: Mutex<(
+        deskdive::daemon::WireBinding,
+        Option<deskdive::daemon::ConfirmedBinding>,
+    )>,
     running: Mutex<Vec<RunningTool>>,
     calls: AtomicUsize,
     non_delivery_planned: AtomicU64,
@@ -2642,6 +2646,42 @@ struct TurnReporter {
 }
 
 impl TurnReporter {
+    fn track_inference(
+        self: &Arc<Self>,
+        backend: zenpi::backend::OpenAiCompatibleBackend,
+        protocol: &'static str,
+    ) -> zenpi::backend::OpenAiCompatibleBackend {
+        let reporter = Arc::clone(self);
+        backend.with_inference_observer(move |event| {
+            use zenpi::backend::InferenceEvent;
+            let mut binding = reporter.inference.lock().unwrap_or_else(|e| e.into_inner());
+            match event {
+                InferenceEvent::Sent {
+                    model,
+                    reasoning_effort,
+                } => {
+                    binding.0 = deskdive::daemon::WireBinding {
+                        protocol: Some(protocol.to_owned()),
+                        model: Some(model),
+                        reasoning_effort,
+                    };
+                    binding.1 = None;
+                }
+                InferenceEvent::ModelEcho(model) => {
+                    binding.1 = Some(deskdive::daemon::ConfirmedBinding {
+                        model: Some(model),
+                        ..Default::default()
+                    });
+                }
+            }
+        })
+    }
+
+    fn binding(&self, mut report: deskdive::daemon::BindingReport) -> deskdive::daemon::BindingReport {
+        (report.wire, report.confirmed) = self.inference.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        report
+    }
+
     fn non_delivery_planned(&self) -> u64 {
         self.non_delivery_planned.load(Ordering::Acquire)
     }
@@ -3189,6 +3229,7 @@ pub async fn execute_prompt_with_hooks(
 /// Optional Operator-mode run context attached to [`execute_operator_byok`].
 pub struct OperatorByokRunContext {
     pub task_id: Uuid,
+    pub lease_owner_id: Option<String>,
     pub session_id: Option<Uuid>,
     pub contract: deskdive::daemon::OperatorTaskContract,
     pub delivery_state: Arc<crate::operator::delivery::OperatorDeliveryState>,
@@ -3220,6 +3261,7 @@ async fn capture_non_local_byok_sample(
     phone_serial: Option<&str>,
     android_adapter: Option<&Arc<cua_targets::AndroidPhoneAdapter>>,
     remote_target_id: Option<&str>,
+    native_remote_handle: Option<&crate::tool_wiring::NativeRemoteHandle>,
     remote_providers: &[Arc<cua_targets::UuRemoteBusClient>],
     target_label: &str,
     save_screenshot: bool,
@@ -3265,7 +3307,10 @@ async fn capture_non_local_byok_sample(
                 };
                 return Some((
                     crate::operator::evidence::HostObservationSample {
-                        observation_id: obs_id,
+                        observation_id: crate::operator::evidence::ObservationId {
+                            id: obs_id,
+                            source_seq: None,
+                        },
                         at_ms,
                         target: target_label.to_owned(),
                         tile: None,
@@ -3294,6 +3339,85 @@ async fn capture_non_local_byok_sample(
     }
 
     if let Some(remote_id) = remote_target_id {
+        // D4: Prefer native DeviceRuntime / DeviceIpcClient observation first.
+        if let Some(handle) = native_remote_handle {
+            match handle
+                .observe(
+                    remote_id,
+                    cua_devices::ObserveOptions::default(),
+                    CancellationToken::new(),
+                )
+                .await
+            {
+                Ok(obs) => {
+                    let at_ms = obs.frame_ref.captured_at_ms;
+                    let screenshot_id = if obs.frame_ref.observation_id > 0 {
+                        format!("remote:{remote_id}:{}", obs.frame_ref.observation_id)
+                    } else {
+                        format!("remote:{remote_id}:{}", obs.frame_ref.source_seq)
+                    };
+                    let mut artifact_id = None;
+                    let mut artifact = None;
+                    let mut warn = None;
+                    if save_screenshot && !obs.bytes.is_empty() {
+                        let dir = run_dir.join("operator-artifacts").join(task_id.to_string());
+                        let id = format!("final-remote-{at_ms}-{}", Uuid::new_v4().simple());
+                        let ext = if obs.bytes.starts_with(b"\x89PNG") {
+                            "png"
+                        } else {
+                            "jpg"
+                        };
+                        let path = dir.join(format!("{id}.{ext}"));
+                        match std::fs::create_dir_all(&dir)
+                            .and_then(|_| std::fs::write(&path, &obs.bytes))
+                        {
+                            Ok(()) => {
+                                artifact_id = Some(id.clone());
+                                artifact = Some(deskdive::daemon::OperatorArtifact {
+                                    id,
+                                    kind: deskdive::daemon::ArtifactKind::Screenshot,
+                                    path: path.display().to_string(),
+                                    target: target_label.to_owned(),
+                                });
+                            }
+                            Err(err) => {
+                                warn = Some(format!(
+                                    "Could not save native remote screenshot artifact: {err}"
+                                ));
+                            }
+                        }
+                    }
+                    return Some((
+                        crate::operator::evidence::HostObservationSample {
+                            observation_id: crate::operator::evidence::ObservationId {
+                                id: screenshot_id,
+                                source_seq: Some(obs.frame_ref.source_seq),
+                            },
+                            at_ms,
+                            target: target_label.to_owned(),
+                            tile: None,
+                            derived_from_source: false,
+                            is_placeholder: false,
+                            active_window: None,
+                            accessibility: None,
+                            bound_monitor_id: None,
+                            observed_monitor_id: None,
+                            active_window_on_bound_monitor: None,
+                            ax_text_cap_chars: None,
+                            artifact_id,
+                            windows: None,
+                            ax_complete: false,
+                            observed_text: None,
+                        },
+                        artifact,
+                        warn,
+                    ));
+                }
+                Err(err) => {
+                    tracing::debug!(%err, remote_id, "Native DeviceRuntime remote observe failed");
+                }
+            }
+        }
         let req = cua_targets::UuObserveRequest {
             target_id: Some(remote_id.to_owned()),
             ..Default::default()
@@ -3357,7 +3481,10 @@ async fn capture_non_local_byok_sample(
                     });
                     return Some((
                         crate::operator::evidence::HostObservationSample {
-                            observation_id: screenshot_id,
+                            observation_id: crate::operator::evidence::ObservationId {
+                                id: screenshot_id,
+                                source_seq: None,
+                            },
                             at_ms,
                             target: target_label.to_owned(),
                             tile: None,
@@ -3415,9 +3542,14 @@ pub async fn execute_operator_byok(
         serde_json::to_value(&contract).unwrap_or_else(|_| json!({})),
     );
     initial_payload.insert("rev".to_owned(), json!(0));
+    let advertised_max_text_bytes = if selection.delivery.max_text_bytes == 0 {
+        0
+    } else {
+        crate::operator::delivery::effective_max_text_bytes(selection.delivery.max_text_bytes)
+    };
     initial_payload.insert(
         "max_text_bytes".to_owned(),
-        json!(selection.delivery.max_text_bytes),
+        json!(advertised_max_text_bytes),
     );
     if !operator_ctx.skill_bodies.is_empty() {
         let skills_json: Vec<Value> = operator_ctx
@@ -3885,26 +4017,40 @@ async fn execute_prompt_with_telemetry_inner(
             meter.clone(),
         )
         .map_err(|error| config_error("tool_catalog_invalid", error.to_string()))?;
+    let resolved_config_path = run_dir
+        .parent()
+        .and_then(|dir| {
+            deskdive::config::resolve_readable_config_toml(dir)
+                .map(|(p, _)| p)
+                .or_else(|| Some(dir.join(deskdive::config::PRIMARY_CONFIG_FILE_NAME)))
+        });
     let mounted_targets = if let Some(ref op_ctx) = operator_ctx {
-        crate::tool_wiring::mount_configured_targets_scoped(
+        let mut effective_scope = op_ctx.mount_scope.clone();
+        if effective_scope.lease_owner_id.is_none() {
+            effective_scope.lease_owner_id = op_ctx.lease_owner_id.clone();
+        }
+        crate::tool_wiring::mount_configured_targets_with_config(
             &mut catalog,
             &selection.targets,
             &selection.tools,
             "chat",
             &store,
             ipc_endpoint,
-            Some(&op_ctx.mount_scope),
+            resolved_config_path.as_deref(),
+            Some(&effective_scope),
         )
         .await
         .map_err(|error| config_error("tool_catalog_invalid", error.to_string()))?
     } else {
-        mount_configured_targets(
+        crate::tool_wiring::mount_configured_targets_with_config(
             &mut catalog,
             &selection.targets,
             &selection.tools,
             "chat",
             &store,
             ipc_endpoint,
+            resolved_config_path.as_deref(),
+            None,
         )
         .await
         .map_err(|error| config_error("tool_catalog_invalid", error.to_string()))?
@@ -3956,12 +4102,14 @@ async fn execute_prompt_with_telemetry_inner(
             let obs_phone_serial = op_ctx.phone_serial.clone();
             let obs_phone_adapter = mounted_targets.android_adapter.clone();
             let obs_remote_id = op_ctx.remote_target_id.clone();
+            let obs_native_remote = mounted_targets.native_remote_handle.clone();
             let obs_remote_providers = mounted_targets.remote_providers.clone();
             let obs_run_dir = run_dir.to_path_buf();
             let make_non_local_hook = move || -> crate::operator::delivery::HostObserveHook {
                 let phone_serial = obs_phone_serial.clone();
                 let phone_adapter = obs_phone_adapter.clone();
                 let remote_id = obs_remote_id.clone();
+                let native_remote = obs_native_remote.clone();
                 let remote_providers = obs_remote_providers.clone();
                 let target = obs_target.clone();
                 let rd = obs_run_dir.clone();
@@ -3969,6 +4117,7 @@ async fn execute_prompt_with_telemetry_inner(
                     let phone_serial = phone_serial.clone();
                     let phone_adapter = phone_adapter.clone();
                     let remote_id = remote_id.clone();
+                    let native_remote = native_remote.clone();
                     let remote_providers = remote_providers.clone();
                     let target = target.clone();
                     let rd = rd.clone();
@@ -3977,6 +4126,7 @@ async fn execute_prompt_with_telemetry_inner(
                             phone_serial.as_deref(),
                             phone_adapter.as_ref(),
                             remote_id.as_deref(),
+                            native_remote.as_ref(),
                             &remote_providers,
                             &target,
                             false,
@@ -4364,7 +4514,17 @@ async fn execute_prompt_with_telemetry_inner(
                     task_request_overrides,
                     Some(candidate_thinking_controller.clone()),
                 ) {
-                    Ok(backend) => Arc::new(backend) as Arc<dyn zenpi::backend::Backend>,
+                    Ok(backend) => {
+                        let backend = if is_operator {
+                            task_reporter.track_inference(
+                                backend,
+                                crate::operator::resolver::protocol_wire_label(candidate_route.protocol),
+                            )
+                        } else {
+                            backend
+                        };
+                        Arc::new(backend) as Arc<dyn zenpi::backend::Backend>
+                    }
                     Err(brain_err) => {
                         let safe_err = redact_text(&brain_err.to_string());
                         if task_model_switch.is_some() {
@@ -5236,6 +5396,7 @@ async fn execute_prompt_with_telemetry_inner(
                                 op_ctx.phone_serial.as_deref(),
                                 mounted_targets.android_adapter.as_ref(),
                                 op_ctx.remote_target_id.as_deref(),
+                                mounted_targets.native_remote_handle.as_ref(),
                                 &mounted_targets.remote_providers,
                                 &op_ctx.target_label,
                                 false,
@@ -5308,6 +5469,7 @@ async fn execute_prompt_with_telemetry_inner(
                 op_ctx.phone_serial.as_deref(),
                 mounted_targets.android_adapter.as_ref(),
                 op_ctx.remote_target_id.as_deref(),
+                mounted_targets.native_remote_handle.as_ref(),
                 &mounted_targets.remote_providers,
                 &op_ctx.target_label,
                 save_shot,
@@ -5539,14 +5701,7 @@ async fn execute_prompt_with_telemetry_inner(
                 let total_executed = (actions_executed as u64)
                     .max(op_ctx.delivery_tracker.executed_count())
                     .max(non_delivery_succeeded);
-                let binding_report = op_ctx.binding.map(|mut b| {
-                    b.confirmed = Some(deskdive::daemon::ConfirmedBinding {
-                        model: Some(used_model.clone()),
-                        reasoning_effort: effective_effort.clone(),
-                        session_id: Some(work_session_id.clone()),
-                    });
-                    b
-                });
+                let binding_report = op_ctx.binding.map(|b| turn_reporter.binding(b));
                 let receipt_session_id = op_ctx
                     .session_id
                     .map(|s| s.to_string())
@@ -5741,6 +5896,7 @@ async fn execute_prompt_with_telemetry_inner(
                     .session_id
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| work_session_id.clone());
+                let binding_report = op_ctx.binding.map(|b| turn_reporter.binding(b));
                 let receipt = crate::operator::evidence::settle_operator_receipt(
                     crate::operator::evidence::SettlementInput {
                         schema_version: op_ctx.contract.schema_version,
@@ -5754,7 +5910,7 @@ async fn execute_prompt_with_telemetry_inner(
                         rev: current_rev,
                         has_pending_steer: op_ctx.delivery_state.has_pending_steer(),
                         has_unknown_delivery,
-                        binding: op_ctx.binding,
+                        binding: binding_report,
                         action_deliveries,
                         accepted_report: op_ctx.delivery_state.accepted_final(),
                         checkpoints: op_ctx.delivery_state.checkpoints_for_rev(current_rev),
@@ -6082,6 +6238,110 @@ mod chat_settings_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w3b_r4_09_inference_binding_tracks_http_writes_and_upstream_model() {
+        use deskdive::daemon::{BindingReport, RequestedBinding, ResolvedBinding, WireBinding};
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use zenpi::backend::{Backend, CompletionRequest, OpenAiCompatibleBackend, OpenAiWireApi};
+        let run = |reply: Option<&'static str>, success: bool, expected: Option<&str>| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let receiver = match reply {
+                None => {
+                    drop(listener);
+                    None
+                }
+                Some(body) => Some(std::thread::spawn(move || {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    socket.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+                    let mut request = BufReader::new(&mut socket);
+                    let mut headers = String::new();
+                    while !headers.ends_with("\r\n\r\n") {
+                        assert!(request.read_line(&mut headers).unwrap() > 0);
+                    }
+                    assert!(headers.starts_with("POST /v1/chat/completions "), "{headers}");
+                    let n: usize = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (key, value) = line.split_once(':')?;
+                            key.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse().unwrap())
+                        })
+                        .unwrap();
+                    let mut buf = vec![0; n];
+                    request.read_exact(&mut buf).unwrap();
+                    let payload: Value = serde_json::from_slice(&buf).unwrap();
+                    assert_eq!(payload["model"], "requested");
+                    if !body.is_empty() {
+                        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                    }
+                })),
+            };
+            let reporter = Arc::new(TurnReporter::default());
+            let backend = reporter.track_inference(
+                OpenAiCompatibleBackend::new_with_wire_api(
+                    format!("http://{addr}/v1"),
+                    None,
+                    "requested",
+                    OpenAiWireApi::ChatCompletions,
+                )
+                .unwrap(),
+                "openai_chat",
+            );
+            let result = backend.complete(CompletionRequest::new("test-turn", &[], None, &[]));
+            assert_eq!(result.is_ok(), success, "{result:?}");
+            if let Some(receiver) = receiver {
+                receiver.join().unwrap();
+            }
+            let report = reporter.binding(BindingReport {
+                requested: RequestedBinding {
+                    engine: deskdive::daemon::OperatorEnginePreference::Byok,
+                    provider: None,
+                    model: None,
+                    reasoning_effort: None,
+                    context_mode: None,
+                },
+                resolved: ResolvedBinding {
+                    engine: deskdive::daemon::OperatorEngine::Byok,
+                    provider: None,
+                    model: "requested".into(),
+                    reasoning_effort: None,
+                    source: "explicit".into(),
+                },
+                wire: WireBinding::default(),
+                confirmed: None,
+                adjustments: Vec::new(),
+                context_fidelity: Default::default(),
+            });
+            assert_eq!(report.wire.model.as_deref(), reply.map(|_| "requested"));
+            assert_eq!(report.wire.protocol.as_deref(), reply.map(|_| "openai_chat"));
+            assert_eq!(report.confirmed.as_ref().and_then(|b| b.model.as_deref()), expected);
+            assert!(report.confirmed.is_none_or(|b| b.session_id.is_none()));
+        };
+        run(None, false, None);
+        run(Some(""), false, None);
+        run(
+            Some("data: {\"id\":\"resp-7\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n"),
+            false,
+            None,
+        );
+        run(
+            Some(
+                "data: {\"id\":\"resp-8\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            ),
+            true,
+            None,
+        );
+        run(
+            Some(
+                "data: {\"id\":\"resp-9\",\"model\":\"upstream-alias\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            ),
+            true,
+            Some("upstream-alias"),
+        );
+    }
 
     #[test]
     fn bp_s1_brain_config_from_app_wires_media_a11y_and_host_tool_settings() {

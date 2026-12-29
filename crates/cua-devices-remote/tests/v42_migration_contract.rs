@@ -493,19 +493,40 @@ async fn v42_control_handshake_correlation_allowlist_human_lock_and_disconnect()
                     }
                 }
                 "drag" => {
-                    let resp = json!({
-                        "id": id,
-                        "ok": false,
-                        "error": {
-                            "code": "conflict",
-                            "message": "external lock",
-                            "details": {"status": 409}
-                        }
-                    });
-                    server_write
-                        .write_all(format!("{resp}\n").as_bytes())
-                        .await
-                        .expect("write drag conflict");
+                    if request.get("x1").and_then(Value::as_f64) == Some(9.0) {
+                        // Generic 409 whose message happens to contain "human" must stay v42_conflict.
+                        let resp = json!({
+                            "id": id,
+                            "ok": false,
+                            "error": {
+                                "code": "conflict",
+                                "message": "cannot modify human-resources lock",
+                                "details": {"status": 409}
+                            }
+                        });
+                        server_write
+                            .write_all(format!("{resp}\n").as_bytes())
+                            .await
+                            .expect("write generic 409 conflict");
+                    } else {
+                        let resp = json!({
+                            "id": id,
+                            "ok": false,
+                            "error": {
+                                "code": "conflict",
+                                "message": "external lock",
+                                "details": {
+                                    "status": 409,
+                                    "controlledBy": "human",
+                                    "takeoverActive": true
+                                }
+                            }
+                        });
+                        server_write
+                            .write_all(format!("{resp}\n").as_bytes())
+                            .await
+                            .expect("write drag human lock");
+                    }
                 }
                 "close" => {
                     if let Some(tx) = close_tx.take() {
@@ -606,11 +627,11 @@ async fn v42_control_handshake_correlation_allowlist_human_lock_and_disconnect()
     // Session remains usable and never emitted a lock-clearing command.
     let after_lock = session.status().await.expect("status still works");
     assert_eq!(after_lock.get("alive").and_then(Value::as_bool), Some(true));
-    // Details-only 409 also maps to HumanTakeoverActive.
+    // Structured details 409 (`controlledBy="human"`, `takeoverActive=true`) maps to HumanTakeoverActive.
     let details_lock = session
         .drag(1.0, 1.0, 2.0, 2.0, "left", 4)
         .await
-        .expect_err("details 409");
+        .expect_err("details 409 human takeover");
     assert!(matches!(
         details_lock,
         RemoteDriverError::HumanTakeoverActive {
@@ -618,6 +639,19 @@ async fn v42_control_handshake_correlation_allowlist_human_lock_and_disconnect()
             ..
         }
     ));
+    // Generic 409 conflict (even if message contains "human") stays NotDispatched("v42_conflict").
+    let generic_conflict = session
+        .drag(9.0, 1.0, 2.0, 2.0, "left", 4)
+        .await
+        .expect_err("generic 409 conflict");
+    assert!(
+        matches!(
+            generic_conflict,
+            RemoteDriverError::NotDispatched { ref reason }
+                if reason.starts_with("v42_conflict")
+        ),
+        "generic 409 must not be guessed as human takeover: {generic_conflict:?}"
+    );
 
     // Disconnect closes the local stream only and emits the `close` op.
     session.disconnect().await.expect("disconnect");
@@ -3437,13 +3471,14 @@ async fn v3_stream_and_control_preserve_local_diagnostics_and_redact_explicit_se
         "stream closed_reason must preserve local diagnostic text verbatim: {closed}"
     );
 
-    // Explicit KIKI_PVE_TICKET tokens and caller-supplied secrets are still scrubbed.
+    // Only explicit caller-supplied runtime secrets are scrubbed; arbitrary local diagnostics
+    // are preserved verbatim without speculative prefix/regex scanning.
     assert_eq!(
         cua_devices_remote::redact_diagnostic_text(
             "err pw=MY_EXPLICIT_PW ticket=KIKI_PVE_TICKET:deadbeef",
             ["MY_EXPLICIT_PW"],
         ),
-        "err pw=[REDACTED] ticket=KIKI_PVE_TICKET:[REDACTED]"
+        "err pw=[REDACTED] ticket=KIKI_PVE_TICKET:deadbeef"
     );
 
     // Actual stream child stderr drain: tail + status closed_reason preserve full diagnostics.

@@ -90,6 +90,13 @@ function normalizeNonNegativeMs(value, fallback) {
   return Number.isFinite(num) && num >= 0 ? Math.round(num) : fallback;
 }
 
+function normalizeOptionalRpcTimeoutMs(value, fallback) {
+  if (value === undefined || value === '') return fallback;
+  if (value === null) return 0;
+  const num = Number(value);
+  return Number.isFinite(num) && num >= 0 ? Math.round(num) : fallback;
+}
+
 function normalizePositiveMs(value, fallback) {
   if (value === undefined || value === null || value === '') return fallback;
   const num = Number(value);
@@ -187,7 +194,7 @@ function createOperatorMcpConnection({
   function failAllPending(errorFactory) {
     for (const [id, entry] of pending.entries()) {
       pending.delete(id);
-      clearTimeout(entry.timer);
+      if (entry.timer) clearTimeout(entry.timer);
       entry.cleanupAbort?.();
       entry.reject(errorFactory(entry));
     }
@@ -218,7 +225,7 @@ function createOperatorMcpConnection({
 
     const id = ++nextId;
     const isToolCall = method === 'tools/call';
-    const effectiveTimeoutMs = normalizePositiveMs(timeoutMs, effectiveRpcTimeoutMs());
+    const effectiveTimeoutMs = normalizeOptionalRpcTimeoutMs(timeoutMs, effectiveRpcTimeoutMs());
 
     return new Promise((resolve, reject) => {
       let settled = false;
@@ -233,7 +240,7 @@ function createOperatorMcpConnection({
         resolve: (val) => {
           if (settled) return;
           settled = true;
-          clearTimeout(entry.timer);
+          if (entry.timer) clearTimeout(entry.timer);
           entry.cleanupAbort?.();
           touchIdle();
           resolve(val);
@@ -241,7 +248,7 @@ function createOperatorMcpConnection({
         reject: (err) => {
           if (settled) return;
           settled = true;
-          clearTimeout(entry.timer);
+          if (entry.timer) clearTimeout(entry.timer);
           entry.cleanupAbort?.();
           touchIdle();
           reject(err);
@@ -272,18 +279,20 @@ function createOperatorMcpConnection({
         entry.cleanupAbort = () => signal.removeEventListener('abort', onAbort);
       }
 
-      entry.timer = setTimeout(() => {
-        if (settled || !pending.has(id)) return;
-        pending.delete(id);
-        syncChildRef();
-        sendNotification('notifications/cancelled', { requestId: id, reason: timeoutErrorCode });
-        const err = new Error(`Operator MCP request "${method}" timed out after ${effectiveTimeoutMs}ms.`);
-        err.code = timeoutErrorCode;
-        err.timedOut = true;
-        err.written = Boolean(entry.isToolCall && entry.written);
-        entry.reject(err);
-      }, effectiveTimeoutMs);
-      entry.timer.unref?.();
+      if (effectiveTimeoutMs > 0) {
+        entry.timer = setTimeout(() => {
+          if (settled || !pending.has(id)) return;
+          pending.delete(id);
+          syncChildRef();
+          sendNotification('notifications/cancelled', { requestId: id, reason: timeoutErrorCode });
+          const err = new Error(`Operator MCP request "${method}" timed out after ${effectiveTimeoutMs}ms.`);
+          err.code = timeoutErrorCode;
+          err.timedOut = true;
+          err.written = Boolean(entry.isToolCall && entry.written);
+          entry.reject(err);
+        }, effectiveTimeoutMs);
+        entry.timer.unref?.();
+      }
 
       clearIdleTimer();
       pending.set(id, entry);
@@ -582,7 +591,7 @@ export function createOperatorMcpPool({
     idleTimeoutMs: normalizeNonNegativeMs(idleTimeoutMs, DEFAULT_IDLE_TIMEOUT_MS),
     bootTimeoutMs: normalizePositiveMs(bootTimeoutMs, DEFAULT_BOOT_TIMEOUT_MS),
     shutdownGraceMs: normalizeNonNegativeMs(shutdownGraceMs, DEFAULT_SHUTDOWN_GRACE_MS),
-    rpcTimeoutMs: normalizePositiveMs(rpcTimeoutMs, DEFAULT_RPC_TIMEOUT_MS),
+    rpcTimeoutMs: normalizeOptionalRpcTimeoutMs(rpcTimeoutMs, DEFAULT_RPC_TIMEOUT_MS),
   };
   const connections = new Map();
   const unsupportedKeys = new Set();
@@ -606,7 +615,7 @@ export function createOperatorMcpPool({
       poolConfig.shutdownGraceMs = normalizeNonNegativeMs(next.shutdownGraceMs, poolConfig.shutdownGraceMs);
     }
     if (next.rpcTimeoutMs !== undefined) {
-      poolConfig.rpcTimeoutMs = normalizePositiveMs(next.rpcTimeoutMs, poolConfig.rpcTimeoutMs);
+      poolConfig.rpcTimeoutMs = normalizeOptionalRpcTimeoutMs(next.rpcTimeoutMs, poolConfig.rpcTimeoutMs);
     }
     if (idleChanged) {
       for (const conn of connections.values()) {

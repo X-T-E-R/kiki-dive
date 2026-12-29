@@ -36,6 +36,7 @@ thread_local! {
     /// Request-scoped cancellation waker installed by `with_cancel_waker` on
     /// the calling thread, used to wake idle socket waits immediately.
     static CANCEL_WAKER: RefCell<Option<CancelWaker>> = const { RefCell::new(None) };
+    static FIRST_HTTP_WRITE: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
 }
 
 /// Bound transport reads on this thread until `deadline`. Reads still wake
@@ -287,12 +288,69 @@ impl Cancellation {
         if cancelled { Err(cancelled_error()) } else { Ok(()) }
     }
 }
+/// Scope the callback to this blocking send, not the lifetime of a pooled connection.
+pub(super) fn on_first_http_write<T>(notify: impl FnOnce() + 'static, send: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Box<dyn FnOnce()>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FIRST_HTTP_WRITE.set(self.0.take());
+        }
+    }
+    let _restore = Restore(FIRST_HTTP_WRITE.replace(Some(Box::new(notify))));
+    send()
+}
+
+/// Observe the HTTP side of the TLS connector: proxy CONNECT and TLS handshake
+/// bytes alone are not evidence that an inference request was dispatched.
+#[derive(Debug)]
+struct HttpWriteObserver;
+
+impl<T: Transport> Connector<T> for HttpWriteObserver {
+    type Out = ObservedHttp<T>;
+
+    fn connect(&self, _: &ConnectionDetails, chained: Option<T>) -> Result<Option<Self::Out>, ureq::Error> {
+        Ok(chained.map(ObservedHttp))
+    }
+}
+
+#[derive(Debug)]
+struct ObservedHttp<T>(T);
+
+impl<T: Transport> Transport for ObservedHttp<T> {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.0.buffers()
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        self.0.transmit_output(amount, timeout)?;
+        if amount > 0
+            && let Some(notify) = FIRST_HTTP_WRITE.take()
+        {
+            notify();
+        }
+        Ok(())
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        self.0.await_input(timeout)
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.0.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.0.is_tls()
+    }
+}
+
 /// One agent per backend: its connections are reused across requests.
 pub(crate) fn client(config: Config) -> ureq::Agent {
     let connector =
         ().chain(ConnectProxyConnector::default())
             .chain(CancelConnector(Cancellation))
-            .chain(RustlsConnector::default());
+            .chain(RustlsConnector::default())
+            .chain(HttpWriteObserver);
     ureq::Agent::with_parts(config, connector, CancelResolver(Cancellation))
 }
 /// Send on the calling thread; DNS, TCP, TLS and header waits all observe

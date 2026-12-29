@@ -136,10 +136,18 @@ pub(super) fn from_ipc<T: Send + 'static>(rx: io::Result<mpsc::Receiver<T>>) -> 
 }
 
 async fn hotkeys(service: Service) -> Option<BoxStream<'static, GlobalHotkeyEvent>> {
-    match service {
-        Service::Embedded(server) => server.control().hotkey_events().await.ok().map(from_broadcast),
-        Service::External(client) => from_ipc(client.subscribe_hotkey_events().await),
-    }
+    let stream = match service {
+        Service::Embedded(server) => server.control().hotkey_events().await.ok().map(from_broadcast)?,
+        Service::External(client) => from_ipc(client.subscribe_hotkey_events().await)?,
+    };
+    // `Alt+T` (`GlobalHotkeyEvent::Takeover`) is owned exclusively by `resident_daemon`
+    // as the single authoritative symmetric toggle; the desktop UI mirrors state via
+    // control/feed streams instead of issuing a second Pause/Resume command.
+    Some(
+        stream
+            .filter(|ev| std::future::ready(!matches!(ev, GlobalHotkeyEvent::Takeover)))
+            .boxed(),
+    )
 }
 
 /// The service's own controls, then `None` once it is gone. The app shows what
@@ -307,6 +315,72 @@ async fn apply_feed(app: &DesktopApp, item: Feed) {
     }
 }
 
+/// Syncs the authoritative resident `DeviceRuntime` local domain lock (`ManualLock`) and L3
+/// `EmergencyStop` state into `app.assistant_power` so the capsule reflects real lock/estop
+/// state even when the assistant is powered off (H4).
+fn sync_resident_authority_into_app(app: &DesktopApp, snapshot: &rust_cua::cua_devices::SnapshotResponse) {
+    let estop_latched = snapshot.emergency_latched;
+    let human_manual_lock = rust_cua::resident_daemon::local_manual_lock(snapshot);
+    let cur = app.assistant_power.snapshot();
+
+    if estop_latched {
+        if cur.control != AssistantControlState::EstopLatched {
+            let snap = app.assistant_power.apply_estop(true, None);
+            emit_assistant_snapshot(app, app, &snap);
+        }
+        return;
+    }
+
+    if cur.control == AssistantControlState::EstopLatched && cur.confirmed {
+        let snap = app.assistant_power.release_estop();
+        emit_assistant_snapshot(app, app, &snap);
+    }
+
+    let cur_after = app.assistant_power.snapshot();
+    if human_manual_lock && cur_after.control != AssistantControlState::Takeover {
+        let snap = app.assistant_power.apply_takeover(true);
+        emit_assistant_snapshot(app, app, &snap);
+    } else if !human_manual_lock && cur_after.control == AssistantControlState::Takeover {
+        let snap = app.assistant_power.apply_takeover(false);
+        emit_assistant_snapshot(app, app, &snap);
+    }
+}
+
+async fn authority_stream(app: DesktopApp) -> Option<BoxStream<'static, rust_cua::cua_devices::SnapshotResponse>> {
+    use rust_cua::cua_devices::{CatalogScope, WatchEvent};
+    let scope = CatalogScope::default();
+    if let Some(rt) = rust_cua::resident_daemon::shared_device_runtime_for_config(Some(&app.config_path())) {
+        let first = rt.snapshot(&scope);
+        let watcher = rt.watch(first.rev, &scope);
+        *app.device_authority.lock().unwrap() = None;
+        let changes = stream::unfold(watcher, move |mut watcher| {
+            let rt = rt.clone();
+            async move {
+                watcher.recv().await?;
+                Some((rt.snapshot(&CatalogScope::default()), watcher))
+            }
+        });
+        return Some(stream::once(std::future::ready(first)).chain(changes).boxed());
+    }
+    let client = rust_cua::cua_cli::connect_resident_ui(&app.ipc_endpoint).await?;
+    let first = client.snapshot(scope.clone()).await.ok()?;
+    let id = first.runtime_instance;
+    let events = client.watch(first.rev, scope).await.ok()?;
+    *app.device_authority.lock().unwrap() = Some((id, client.clone()));
+    let changes = stream::unfold((client, events), move |(client, mut events)| async move {
+        loop {
+            match events.recv().await? {
+                WatchEvent::Upsert { record, .. } if record.key != "local:primary" => continue,
+                WatchEvent::Selection { .. } => continue,
+                _ => break,
+            }
+        }
+        let snapshot = client.snapshot(Default::default()).await.ok()?;
+        (snapshot.runtime_instance == id).then_some((snapshot, (client, events)))
+    });
+    Some(stream::once(std::future::ready(first)).chain(changes).boxed())
+}
+
 pub(super) fn power_on_request(snapshot: &AssistantSnapshot) -> IpcRequest {
     IpcRequest::SetAssistantPower {
         active: true,
@@ -389,14 +463,32 @@ impl DesktopAppState {
                 let voice_app = app.clone();
                 tokio::spawn(follow(source.clone(), cancel.clone(), voice_state, move |state| {
                     crate::voice_commands::emit_runtime_state(Some(&voice_app), &state);
-                    std::future::ready(())
+                    let app = voice_app.clone();
+                    async move {
+                        let _guard = app.voice_mutation_lock.lock().await;
+                        super::refresh_skydive_listener(&app, Some(&app)).await;
+                    }
                 }));
             }
             let feed_app = app.clone();
-            tokio::spawn(follow(source, cancel.clone(), feed, move |item| {
+            tokio::spawn(follow(source.clone(), cancel.clone(), feed, move |item| {
                 let app = feed_app.clone();
                 async move { apply_feed(&app, item).await }
             }));
+            // H4: Mirror authoritative resident DeviceRuntime Local lock (`ManualLock`) and
+            // L3 `EmergencyStop` state back into `assistant_power` even when the assistant
+            // is powered Off, so `Alt+T` and physical E-stop immediately reflect on the capsule.
+            let authority_app = app.clone();
+            let consumer = app.clone();
+            tokio::spawn(follow(
+                source,
+                cancel.clone(),
+                move |_| authority_stream(authority_app.clone()),
+                move |snapshot| {
+                    sync_resident_authority_into_app(&consumer, &snapshot);
+                    std::future::ready(())
+                },
+            ));
         }
         *links = Some(ServiceLinks {
             stop: cancel.drop_guard(),
@@ -405,6 +497,7 @@ impl DesktopAppState {
     }
 
     pub(super) fn stop_service_links(&self) {
+        self.device_authority.lock().unwrap().take();
         let links = self.service_links.lock().unwrap_or_else(|e| e.into_inner()).take();
         let Some(ServiceLinks { stop, app }) = links else {
             return;
@@ -429,7 +522,7 @@ impl DesktopAppState {
             Ok(IpcResponse::AssistantPowerState { active: true, .. }) | Err(_) => return,
             _ => match client.request(power_on_request(&snap)).await {
                 Ok(IpcResponse::AssistantPowerState { active: true, .. } | IpcResponse::Accepted) => None,
-                Ok(IpcResponse::Error { message, .. }) => Some(rust_cua::redact::redact_text(&message)),
+                Ok(IpcResponse::Error { message, .. }) => Some(message),
                 Ok(_) => Some("服务返回了意外的结果。".to_owned()),
                 Err(err) => Some(err.to_string()),
             },
@@ -482,6 +575,57 @@ mod tests {
         assistant_power::AssistantActualActivity,
         test_support::{TestDaemon, eventually, next_event, test_app},
     };
+
+    #[tokio::test]
+    async fn w3c_external_authority_watches_alt_t_and_unlocks_when_off() {
+        use rust_cua::{cua_devices::*, resident_daemon::*};
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = test_app(dir.path());
+        let (server, mounted) = launch_resident_with_host(
+            Default::default(),
+            Default::default(),
+            Some(dir.path().into()),
+            app.config_path(),
+            true,
+            false,
+            Backends {
+                desktop: Some(Arc::new(deskdive::desktop::FakeDesktop::new())),
+                audio: Some(Arc::new(deskdive::audio::MockAudio::default())),
+                ..Default::default()
+            },
+            &app.ipc_endpoint,
+        )
+        .await
+        .unwrap();
+        let rt = mounted.host().runtime().unwrap().clone();
+        clear_shared_device_runtime_if_instance(rt.runtime_instance());
+        let task = spawn_resident_ipc_servers(app.ipc_endpoint.clone(), server.clone(), mounted)
+            .await
+            .unwrap();
+        app.ensure_embedded_daemon(Some(&app)).await.unwrap();
+        eventually("external watch", || {
+            std::future::ready(app.device_authority.lock().unwrap().is_some())
+        })
+        .await;
+        assert!(!app.assistant_power.is_powered_on());
+        assert!(!super::super::can_toggle_takeover(&app));
+        toggle_local_takeover_hotkey(&rt).await.unwrap();
+        eventually("external manual lock", || {
+            std::future::ready(super::super::can_toggle_takeover(&app))
+        })
+        .await;
+        let receipt = super::super::toggle_takeover(&app).await.unwrap();
+        assert!(receipt.delivered);
+        assert_eq!(receipt.transport, "device-ipc");
+        assert_ne!(
+            rt.arbiter().control_state(&PhysicalDomainKey::Local).holder,
+            ControlHolder::Human
+        );
+        assert!(!app.assistant_power.is_powered_on());
+        app.shutdown_embedded_daemon_async().await;
+        server.cancellation_token().cancel();
+        task.await.unwrap().unwrap();
+    }
 
     async fn daemon_active(app: &DesktopApp) -> bool {
         let client = LocalIpcClient::new(app.ipc_endpoint.clone()).with_timeout(CONTROL_IPC_TIMEOUT);

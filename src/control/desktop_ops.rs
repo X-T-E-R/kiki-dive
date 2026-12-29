@@ -124,8 +124,8 @@ pub fn core_action_to_primitive(action: &CoreAction) -> Result<ResolvedCoreOp, S
             button: cua_contract::MouseButton::Left,
         }])),
         CoreAction::Scroll { target, delta } => {
-            if *delta == 0 || !(-20..=20).contains(delta) {
-                return Err("scroll.delta must be a nonzero integer in [-20, 20]".into());
+            if *delta == 0 || !(-1000..=1000).contains(delta) {
+                return Err("scroll.delta must be a nonzero integer in [-1000, 1000]".into());
             }
             Ok(ResolvedCoreOp::Primitives(vec![Primitive::Scroll {
                 target: grounded("target", target)?,
@@ -225,9 +225,20 @@ pub enum BatchValidationFailure {
     StepInvalid(BatchReceipt),
 }
 
+/// Effective maximum flat steps per desktop batch, unified with `ActionBlock::MAX_STEPS` (128)
+/// so E1 does not reject 65..=128 step batches admitted by CLI / DeviceRuntime (F1).
+pub const EFFECTIVE_MAX_BATCH_STEPS: usize = if 128 > MAX_BATCH_STEPS {
+    128
+} else {
+    MAX_BATCH_STEPS
+};
+
+#[cfg(feature = "byok")]
+const _: () = assert!(EFFECTIVE_MAX_BATCH_STEPS == crate::control::ActionBlock::MAX_STEPS);
+
 /// Parses and validates an entire flat [`CoreAction::Batch`] upfront.
 ///
-/// Rejects empty batches, batches over [`MAX_BATCH_STEPS`] (64), nested `Batch`,
+/// Rejects empty batches, batches over [`EFFECTIVE_MAX_BATCH_STEPS`] (128), nested `Batch`,
 /// embedded `Stop`, `Inspect` (requires fresh observation), and `Target::Query`.
 pub fn validate_batch(
     steps: &[CoreAction],
@@ -239,9 +250,9 @@ pub fn validate_batch(
             "Batch must contain at least 1 step".into(),
         ));
     }
-    if steps.len() > MAX_BATCH_STEPS {
+    if steps.len() > EFFECTIVE_MAX_BATCH_STEPS {
         return Err(BatchValidationFailure::Envelope(format!(
-            "Batch length {} exceeds maximum of {MAX_BATCH_STEPS} steps",
+            "Batch length {} exceeds maximum of {EFFECTIVE_MAX_BATCH_STEPS} steps",
             steps.len()
         )));
     }
@@ -3195,3 +3206,39 @@ mod direct {
 
 #[cfg(feature = "byok")]
 pub use direct::*;
+
+#[cfg(test)]
+mod f1_batch_limit_tests {
+    use super::*;
+
+    #[test]
+    fn f1_effective_max_batch_steps_allows_65_and_128_and_rejects_129() {
+        assert_eq!(EFFECTIVE_MAX_BATCH_STEPS, 128);
+        let mk_steps = |n: usize| -> Vec<CoreAction> {
+            (0..n)
+                .map(|_| CoreAction::Move {
+                    target: Target::Point(NormPoint { x: 0.5, y: 0.5 }),
+                })
+                .collect()
+        };
+        assert_eq!(
+            validate_batch(&mk_steps(65), 1, HeldInputs::default())
+                .expect("65 steps allowed")
+                .len(),
+            65
+        );
+        assert_eq!(
+            validate_batch(&mk_steps(128), 1, HeldInputs::default())
+                .expect("128 steps allowed")
+                .len(),
+            128
+        );
+        assert!(
+            matches!(
+                validate_batch(&mk_steps(129), 1, HeldInputs::default()),
+                Err(BatchValidationFailure::Envelope(_))
+            ),
+            "129 steps must be rejected"
+        );
+    }
+}

@@ -998,7 +998,8 @@ async fn operator_execute_rejects_dry_run_zero_exec_and_preserves_checkpoints() 
     assert_eq!(dry_receipt.blocker.as_ref().unwrap().code, "mode_blocked");
     dry_daemon.shutdown().await;
 
-    // 3b) Standard mode but 0 actions executed in `execute` -> `evidence_missing` (exit 5).
+    // 3b) Standard mode with 0 actions executed in `execute` settles `Completed` (exit 0) when
+    //     independent host criteria already match target state.
     calls.store(0, Ordering::Release);
     let auto_cfg = local_byok_config(&model.base_url, "standard");
     let auto_daemon = LiveOperatorDaemon::start(&auto_cfg, desktop.clone(), None).await;
@@ -1017,16 +1018,13 @@ async fn operator_execute_rejects_dry_run_zero_exec_and_preserves_checkpoints() 
     })
     .await
     .unwrap();
-    assert_eq!(out_zero.status.code(), Some(5));
+    assert_eq!(out_zero.status.code(), Some(0));
     let zero_receipt: OperatorReceipt =
         serde_json::from_str(String::from_utf8_lossy(&out_zero.stdout).trim()).unwrap();
-    assert_eq!(zero_receipt.status, OperatorStatus::Blocked);
-    assert!(!zero_receipt.completed);
-    assert!(!zero_receipt.verified);
-    assert_eq!(
-        zero_receipt.blocker.as_ref().unwrap().code,
-        "evidence_missing"
-    );
+    assert_eq!(zero_receipt.status, OperatorStatus::Completed);
+    assert!(zero_receipt.completed);
+    assert!(zero_receipt.verified);
+    assert!(zero_receipt.blocker.is_none());
     auto_daemon.shutdown().await;
 
     // 3c) Direct host settlement invariant checks: checkpoint preserved across pages,

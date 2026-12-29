@@ -5,7 +5,6 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
-import { parseKeyChordTokens } from './win32-bridge.mjs';
 
 const LIB_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(LIB_DIR, '..', '..', '..');
@@ -138,23 +137,6 @@ export function resolveConfiguredRustBridgeBinary(options = {}) {
   return probeRustBridgeBinary(options).path;
 }
 
-export function buildExecuteBatchParams(steps, opts = {}) {
-  const params = { steps: Array.isArray(steps) ? steps : [] };
-  if (opts?.sourceObservationId !== undefined && opts?.sourceObservationId !== null) {
-    params.sourceObservationId = opts.sourceObservationId;
-  }
-  if (opts?.coordinateMode !== undefined && opts?.coordinateMode !== null) {
-    params.coordinateMode = opts.coordinateMode;
-  }
-  if (opts?.zoomRelative !== undefined) {
-    params.zoomRelative = Boolean(opts.zoomRelative);
-  }
-  if (opts?.viewGeometry !== undefined && opts?.viewGeometry !== null) {
-    params.viewGeometry = opts.viewGeometry;
-  }
-  return params;
-}
-
 export function createRustBridge({
   binaryPath = '',
   ipcEndpoint = '',
@@ -181,8 +163,6 @@ export function createRustBridge({
   let backendMode = null;
   let backendInstance = null;
   let backendSession = null;
-  let humanPanelToken = null;
-  let lastCoexistencePolicy = null;
 
   function buildSpawnArgs() {
     const args = [];
@@ -281,7 +261,7 @@ export function createRustBridge({
       if (!probe.found) {
         const err = new Error('cua-kiki-bridge binary not found. Download/install cua-kiki-bridge into PATH or ~/.kikidive/bin, or set bridgeBinaryPath / KIKI_DIVE_BRIDGE_BIN / RUSTCUA_KIKI_BRIDGE_BIN.');
         err.code = 'bridge_binary_not_found';
-        err.searchedCandidates = probe.searched.slice(0, 12);
+        err.searchedCandidates = [...probe.searched];
         reject(err);
         return;
       }
@@ -333,7 +313,6 @@ export function createRustBridge({
             capabilities: capabilitiesFromReady,
             ...publicReadyParams
           } = rawParams;
-          humanPanelToken = typeof tokenFromReady === 'string' && tokenFromReady ? tokenFromReady : null;
           if (Array.isArray(capabilitiesFromReady)) {
             readyCapabilities = capabilitiesFromReady.slice();
           }
@@ -347,25 +326,9 @@ export function createRustBridge({
             proc = child;
             syncChildRef();
             touchIdle();
-            const finishReady = () => {
-              if (readyResolved) return;
-              readyResolved = true;
-              clearTimeout(bootTimer);
-              resolve(child);
-            };
-            if (lastCoexistencePolicy) {
-              rawRpcOnChild(child, 'setCoexistence', { ...lastCoexistencePolicy }, { timeoutMs: 5_000 })
-                .then(() => finishReady())
-                .catch((replayError) => {
-                  if (readyResolved) return;
-                  readyResolved = true;
-                  clearTimeout(bootTimer);
-                  killAndDetachWorker(child, replayError);
-                  reject(replayError);
-                });
-            } else {
-              finishReady();
-            }
+            readyResolved = true;
+            clearTimeout(bootTimer);
+            resolve(child);
           }
           return;
         }
@@ -395,7 +358,6 @@ export function createRustBridge({
         backendMode = null;
         backendInstance = null;
         backendSession = null;
-        humanPanelToken = null;
         if (!readyResolved) {
           readyResolved = true;
           reject(new Error(`cua-kiki-bridge exited during startup (code=${code}, signal=${signal}): ${stderrTail.trim()}`));
@@ -412,7 +374,6 @@ export function createRustBridge({
         backendMode = null;
         backendInstance = null;
         backendSession = null;
-        humanPanelToken = null;
         if (!readyResolved) {
           readyResolved = true;
           reject(err);
@@ -491,7 +452,6 @@ export function createRustBridge({
     backendMode = null;
     backendInstance = null;
     backendSession = null;
-    humanPanelToken = null;
     const cleanupErrors = [];
     if (!child) {
       rejectAllPending(new Error('cua-kiki-bridge stopped'));
@@ -532,67 +492,6 @@ export function createRustBridge({
   async function dispose() {
     disposed = true;
     await stopWorker();
-  }
-
-  function normalizeCoexistencePolicy(policy = {}) {
-    const src = policy && typeof policy === 'object' ? policy : {};
-    const modeInput = src.operationMode ?? src.operation_mode;
-    const mode = ['preferred', 'background_strict', 'foreground', 'isolated'].includes(modeInput)
-      ? modeInput
-      : 'preferred';
-    const autoYieldInput = src.autoYield ?? src.auto_yield;
-    const rawThresholdInput = src.takeoverThresholdPx ?? src.takeover_threshold_px ?? src.deadband_px ?? src.deadbandPx;
-    const hasExplicitThreshold = rawThresholdInput !== undefined && rawThresholdInput !== null && rawThresholdInput !== '';
-    const rawThreshold = hasExplicitThreshold ? Number(rawThresholdInput) : NaN;
-    const hasValidExplicitThreshold = hasExplicitThreshold && Number.isFinite(rawThreshold);
-    const configuredThreshold = hasValidExplicitThreshold ? Math.max(0, Math.round(rawThreshold)) : 0;
-    const explicitAutoYield = typeof autoYieldInput === 'boolean' ? autoYieldInput : undefined;
-    const autoYield = explicitAutoYield === undefined
-      ? (configuredThreshold > 0 && configuredThreshold !== 48)
-      : explicitAutoYield;
-    const deadbandPx = autoYield ? (hasValidExplicitThreshold ? configuredThreshold : 48) : 0;
-    return {
-      operation_mode: mode,
-      auto_yield: autoYield,
-      deadband_px: deadbandPx,
-    };
-  }
-
-  function setCoexistence(policy = {}, opts = {}) {
-    const params = normalizeCoexistencePolicy(policy);
-    return rpc('setCoexistence', params, opts).then((res) => {
-      lastCoexistencePolicy = { ...params };
-      return res;
-    });
-  }
-
-  function panelAuthParams(params, opts) {
-    const out = params && typeof params === 'object' ? { ...params } : {};
-    if (opts?.fromHumanPanel === true && humanPanelToken) {
-      out.humanPanelToken = humanPanelToken;
-    }
-    if (typeof opts?.expectedGenerationId === 'number' && Number.isFinite(opts.expectedGenerationId)) {
-      out.expectedGenerationId = opts.expectedGenerationId;
-    }
-    if (typeof opts?.expectedExecutionEpoch === 'number' && Number.isFinite(opts.expectedExecutionEpoch)) {
-      out.expectedExecutionEpoch = opts.expectedExecutionEpoch;
-    }
-    return out;
-  }
-
-  function stop(reasonOrParams = null, opts = {}) {
-    const params = {};
-    if (typeof reasonOrParams === 'string') {
-      params.reason = reasonOrParams;
-    } else if (reasonOrParams && typeof reasonOrParams === 'object') {
-      Object.assign(params, reasonOrParams);
-    }
-    return rpc('stop', params, { timeoutMs: 3_000, ...opts });
-  }
-
-  function releaseRemoteLease(lease = {}, opts = {}) {
-    const params = typeof lease === 'string' ? { leaseId: lease } : (lease && typeof lease === 'object' ? lease : {});
-    return rpc('releaseRemoteLease', params, { timeoutMs: 5_000, ...opts });
   }
 
   async function status(opts = {}) {
@@ -640,12 +539,9 @@ export function createRustBridge({
     },
     warmup: (opts) => rpc('ping', {}, opts),
     status,
-    setCoexistence,
     listMonitors: (opts) => rpc('listMonitors', {}, opts),
     getCursorPos: (opts) => rpc('getCursorPos', {}, { timeoutMs: 3_000, ...opts }),
     listWindows: (query = '', opts = {}) => rpc('listWindows', { query }, opts),
-    focusWindow: (hwnd, opts = {}) => rpc('focusWindow', panelAuthParams({ hwnd: String(hwnd) }, opts), opts),
-    restoreWindow: (hwnd, opts = {}) => rpc('restoreWindow', panelAuthParams({ hwnd: String(hwnd) }, opts), opts),
     capture: (params, opts = {}) => {
       const out = params && typeof params === 'object' ? { ...params } : {};
       if (out.sourceObservationId === undefined && out.source_observation_id !== undefined) {
@@ -654,33 +550,6 @@ export function createRustBridge({
       delete out.source_observation_id;
       return rpc('capture', out, { timeoutMs: 12_000, ...opts });
     },
-    executeBatch: (steps, opts = {}) =>
-      rpc('executeBatch', panelAuthParams(buildExecuteBatchParams(steps, opts), opts), opts),
-    mouseMove: (screenX, screenY, opts = {}) => rpc('mouseMove', panelAuthParams({ screenX, screenY }, opts), opts),
-    mouseClick: ({ screenX, screenY, button = 'left', count = 1, modifiers = [] }, opts = {}) =>
-      rpc('mouseClick', panelAuthParams({ screenX, screenY, button, count, modifiers }, opts), opts),
-    mouseDown: ({ hasCoords = false, screenX = 0, screenY = 0, button = 'left' }, opts = {}) =>
-      rpc('mouseDown', panelAuthParams({ hasCoords, screenX, screenY, button }, opts), opts),
-    mouseUp: ({ hasCoords = false, screenX = 0, screenY = 0, button = 'left' }, opts = {}) =>
-      rpc('mouseUp', panelAuthParams({ hasCoords, screenX, screenY, button }, opts), opts),
-    mouseDrag: ({ startX, startY, endX, endY, button = 'left', durationMs = 220 }, opts = {}) =>
-      rpc('mouseDrag', panelAuthParams({ startX, startY, endX, endY, button, durationMs }, opts), opts),
-    mouseScroll: ({ screenX, screenY, deltaX = 0, deltaY = 0 }, opts = {}) =>
-      rpc('mouseScroll', panelAuthParams({ screenX, screenY, deltaX, deltaY }, opts), opts),
-    keyChord: (keys, opts = {}) => rpc('keyChord', panelAuthParams({ keys: parseKeyChordTokens(keys) }, opts), opts),
-    holdKey: (key, durationMs = 250, opts = {}) =>
-      rpc('holdKey', panelAuthParams({ key: String(key), durationMs }, opts), opts),
-    typeText: ({ text, mode = 'auto', submit = false }, opts = {}) =>
-      rpc('typeText', panelAuthParams({ text: String(text ?? ''), mode, submit }, opts), opts),
-    clipboardGet: (opts = {}) => rpc('clipboardGet', {}, opts),
-    clipboardSet: (text, opts = {}) =>
-      rpc('clipboardSet', panelAuthParams({ text: String(text ?? ''), excludeFromHistory: false }, opts), opts),
-    releaseAllInputs: (opts = {}) => rpc('releaseAll', {}, { timeoutMs: 3_000, ...opts }),
-    acquireRemoteLease: (request = {}, opts = {}) =>
-      rpc('acquireRemoteLease', request && typeof request === 'object' ? request : {}, { timeoutMs: 5_000, ...opts }),
-    releaseRemoteLease,
-    stop,
-    resume: (opts = {}) => rpc('resume', panelAuthParams({}, opts), { timeoutMs: 3_000, ...opts }),
     dispose,
   };
 }

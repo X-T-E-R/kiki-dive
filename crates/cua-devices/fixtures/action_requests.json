@@ -1,0 +1,77 @@
+[
+  {
+    "actor_origin": "agent",
+    "envelope": {
+      "binding": {
+        "connection_generation": 1,
+        "geometry_rev": 1,
+        "key": "local:primary",
+        "runtime_instance": "11111111-2222-4333-8444-555555555555"
+      },
+      "call_id": "act",
+      "coordinate_mode": "normalized1000",
+      "lease_epoch": 3,
+      "observe_after": false,
+      "override_human_takeover": null,
+      "owner_id": "fixture",
+      "steps": [
+        {
+          "kind": "move",
+          "x": 30.0,
+          "y": 40.0
+        }
+      ]
+    },
+    "op": "act"
+  },
+  {
+    "actor_origin": "agent",
+    "envelope": {
+      "binding": {
+        "connection_generation": 1,
+        "geometry_rev": 1,
+        "key": "local:primary",
+        "runtime_instance": "11111111-2222-4333-8444-555555555555"
+      },
+      "call_id": "act",
+      "coordinate_mode": "normalized1000",
+      "lease_epoch": 3,
+      "observe_after": false,
+      "override_human_takeover": false,
+      "owner_id": "fixture",
+      "steps": [
+        {
+          "kind": "move",
+          "x": 30.0,
+          "y": 40.0
+        }
+      ]
+    },
+    "op": "act"
+  },
+  {
+    "actor_origin": "agent",
+    "envelope": {
+      "binding": {
+        "connection_generation": 1,
+        "geometry_rev": 1,
+        "key": "local:primary",
+        "runtime_instance": "11111111-2222-4333-8444-555555555555"
+      },
+      "call_id": "act",
+      "coordinate_mode": "normalized1000",
+      "lease_epoch": 3,
+      "observe_after": false,
+      "override_human_takeover": true,
+      "owner_id": "fixture",
+      "steps": [
+        {
+          "kind": "move",
+          "x": 30.0,
+          "y": 40.0
+        }
+      ]
+    },
+    "op": "act"
+  }
+]

@@ -40,5 +40,3 @@ while ($true) {
   $outWriter.WriteLine($resp)
   if ($shouldExit) { break }
 }
-
-[KikiCua.NativeBridge]::ReleaseAllInputs()

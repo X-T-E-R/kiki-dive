@@ -58,6 +58,8 @@ pub enum Problem {
     Failed(SharedString),
     /// The settings are saved, but the running service did not take all of them.
     NotApplied(Vec<String>),
+    /// The settings are saved while the local service is offline; will apply on next start.
+    Deferred(SharedString),
 }
 
 /// The state every window shares. `Copy`: closures capture it as they do a signal.
@@ -494,6 +496,9 @@ impl Store {
         } else if !receipt.not_applied.is_empty() {
             self.problem
                 .set(Some(Problem::NotApplied(receipt.not_applied)));
+        } else if let Some(notice) = receipt.deferred_notice {
+            self.problem
+                .set(Some(Problem::Deferred(SharedString::from(notice))));
         }
         self.take_snapshot(Arc::new(receipt.snapshot));
     }
@@ -531,6 +536,9 @@ impl Store {
             if !saved.not_applied.is_empty() {
                 self.problem
                     .set(Some(Problem::NotApplied(saved.not_applied)));
+            } else if let Some(notice) = saved.deferred_notice {
+                self.problem
+                    .set(Some(Problem::Deferred(SharedString::from(notice))));
             }
             match saved.snapshot {
                 Some(snapshot) => self.take_snapshot(snapshot),
@@ -629,6 +637,7 @@ struct Saved {
     snapshot: Option<Arc<DesktopConfigSnapshot>>,
     failed: Vec<(SharedString, String)>,
     not_applied: Vec<String>,
+    deferred_notice: Option<String>,
 }
 
 /// Saves `edits` together. When part of them is refused, each is asked on its
@@ -638,6 +647,7 @@ async fn save(app: &DesktopApp, edits: Vec<Edit>) -> Saved {
         snapshot: None,
         failed: Vec::new(),
         not_applied: Vec::new(),
+        deferred_notice: None,
     };
     let together = commands::change_config(app, |config| {
         edits.iter().try_for_each(|edit| (edit.apply)(config))
@@ -647,6 +657,7 @@ async fn save(app: &DesktopApp, edits: Vec<Edit>) -> Saved {
         Ok(receipt) if receipt.rejected.is_empty() => {
             saved.snapshot = Some(Arc::new(receipt.snapshot));
             saved.not_applied = receipt.not_applied;
+            saved.deferred_notice = receipt.deferred_notice;
             return saved;
         }
         outcome if edits.len() == 1 => saved.take(edits[0].field.clone(), outcome),
@@ -673,6 +684,9 @@ impl Saved {
                     if !self.not_applied.contains(&part) {
                         self.not_applied.push(part);
                     }
+                }
+                if self.deferred_notice.is_none() {
+                    self.deferred_notice = receipt.deferred_notice;
                 }
             }
             Err(message) => self.failed.push((field, message)),

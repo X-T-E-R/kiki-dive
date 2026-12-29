@@ -35,8 +35,8 @@ use super::{
     ControlSurface, ProviderObservation, RefreshCause, SurfaceAction, TileState, rgba_to_i420,
 };
 
-/// Default stale threshold for polled sources (configurable per tile).
-pub const DEFAULT_STALE_AFTER_MS: u64 = 8_000;
+/// Default stale threshold for polled sources (`0` = disabled unless explicitly configured per tile).
+pub const DEFAULT_STALE_AFTER_MS: u64 = 0;
 
 /// One registered surface slot owned by [`SurfaceRouter`].
 pub struct RegisteredSurface {
@@ -161,7 +161,10 @@ struct RouterState {
     /// Last observed per-tile signature used to detect genuine state transitions (M6).
     last_tile_sigs: HashMap<TileId, TileLayoutSignature>,
     /// External tiles that have dispatched stateful input and may require `ReleaseAll` (M4).
-    held_external_tiles: HashSet<TileId>,
+    held_external_tiles: HashMap<TileId, Option<ProviderObservation>>,
+    /// Per-tile latest frame sequence observed before/at the most recent mutating action
+    /// so post-action evidence settlement rejects pre-action stale keepalives on that tile (R4-10).
+    tile_action_watermarks: HashMap<TileId, u64>,
     /// Cached `layout_script` overrides (populated at startup or layout reload).
     script_rects: HashMap<TileId, (CustomTileRect, i32, Option<u32>)>,
 }
@@ -174,6 +177,7 @@ pub struct SurfaceRouter {
     rt_handle: Handle,
     cancel: CancellationToken,
     baseline_seq: AtomicU64,
+    native_tracker: std::sync::OnceLock<Arc<crate::tool_wiring::OperatorActionDeliveryTracker>>,
     state: RwLock<RouterState>,
 }
 
@@ -294,7 +298,8 @@ impl SurfaceRouter {
             initial_scene,
             frozen_slots,
             last_tile_sigs: initial_sigs,
-            held_external_tiles: HashSet::new(),
+            held_external_tiles: HashMap::new(),
+            tile_action_watermarks: HashMap::new(),
             script_rects,
         };
 
@@ -305,6 +310,7 @@ impl SurfaceRouter {
             rt_handle,
             cancel,
             baseline_seq: AtomicU64::new(1),
+            native_tracker: std::sync::OnceLock::new(),
             state: RwLock::new(state),
         })
     }
@@ -421,6 +427,47 @@ impl SurfaceRouter {
         &self,
         tile_id: &str,
     ) -> Option<(String, Option<u64>, bool, Option<Arc<RgbaImage>>)> {
+        self.operator_tile_snapshot_with_meta(tile_id)
+            .map(|(id, num, _at_ms, stale, img)| (id, num, stale, img))
+    }
+
+    /// Snapshot per-tile pre-action frame sequence watermarks (`tile_id -> seq`) for all tiles
+    /// that received mutating input during this session (R4-10).
+    #[must_use]
+    pub fn tile_action_freshness_watermarks(&self) -> HashMap<String, u64> {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .tile_action_watermarks
+            .iter()
+            .map(|(tile, seq)| (tile.0.clone(), *seq))
+            .collect()
+    }
+
+    fn record_tile_action_watermark(&self, tile_id: &TileId) {
+        let seq = self
+            .operator_tile_snapshot_with_meta(tile_id.as_str())
+            .and_then(|(_, num, _, stale, _)| (!stale).then_some(num).flatten());
+        if let Some(seq) = seq
+            && let Ok(mut guard) = self.state.write()
+        {
+            let entry = guard
+                .tile_action_watermarks
+                .entry(tile_id.clone())
+                .or_insert(seq);
+            if seq > *entry {
+                *entry = seq;
+            }
+        }
+    }
+
+    /// Snapshot the latest published source frame proof, true capture timestamp (`captured_at_ms`),
+    /// and decoded live RGBA image for one tile without stamping `now` onto stale keepalives (R4-10).
+    /// Returns `(observation_id_str, numeric_id, captured_at_ms, is_placeholder_or_stale, live_rgba)`.
+    #[must_use]
+    pub fn operator_tile_snapshot_with_meta(
+        &self,
+        tile_id: &str,
+    ) -> Option<(String, Option<u64>, Option<u64>, bool, Option<Arc<RgbaImage>>)> {
         let slot = self.slots.iter().find(|s| s.tile_id.0 == tile_id)?;
         let raw_state = slot.rx.borrow().clone();
         let effective = apply_staleness_check(&raw_state, slot.stale_after, Instant::now());
@@ -430,25 +477,32 @@ impl SurfaceRouter {
                     ProviderObservation::LocalE1 { observation_id, .. } => {
                         (observation_id.to_string(), Some(*observation_id))
                     }
-                    ProviderObservation::AndroidPhone { serial, seq } => {
+                    ProviderObservation::AndroidPhone { serial, seq, .. } => {
                         (format!("phone:{serial}:{seq}"), Some(*seq))
                     }
                     ProviderObservation::RemoteBus {
                         target_id,
                         screenshot_id,
+                        seq,
                         ..
                     } => (
                         screenshot_id
                             .clone()
-                            .unwrap_or_else(|| format!("remote:{target_id}:live")),
-                        None,
+                            .unwrap_or_else(|| format!("remote:{target_id}:{seq}")),
+                        Some(*seq),
                     ),
                     ProviderObservation::Camera { seq } => (format!("camera:{seq}"), Some(*seq)),
                     ProviderObservation::Script { seq } => (format!("script:{seq}"), Some(*seq)),
                 };
-                Some((id_str, numeric, false, Some(Arc::clone(&frame.image))))
+                Some((
+                    id_str,
+                    numeric,
+                    Some(frame.captured_at_ms),
+                    false,
+                    Some(Arc::clone(&frame.image)),
+                ))
             }
-            _ => Some((String::new(), None, true, None)),
+            _ => Some((String::new(), None, None, true, None)),
         }
     }
 
@@ -829,8 +883,29 @@ impl SurfaceRouter {
         ))
     }
 
+    pub(crate) fn track_native_deliveries(&self, tracker: Arc<crate::tool_wiring::OperatorActionDeliveryTracker>) {
+        let _ = self.native_tracker.set(tracker);
+    }
+
+    fn external_failure(command_id: &str, tile: &TileId, error: super::SurfaceError) -> SurfaceRouteDecision {
+        if error.delivery == cua_devices::DeliveryStatus::NotDispatched {
+            return SurfaceRouteDecision::Rejected {
+                result: CommandResult::failed(command_id, error.code).with_message(error.message),
+                release_desktop_held: false,
+            };
+        }
+        SurfaceRouteDecision::ExternalExecuted {
+            result: CommandResult::interrupted(command_id, error.code)
+                .with_message(error.message)
+                .with_output(json!({ "tile": tile.as_str(), "delivery_status": error.delivery })),
+            cursor: None,
+            release_desktop_held: false,
+        }
+    }
+
     fn execute_external_action_sync(
         &self,
+        command_id: &str,
         tile_id: &TileId,
         action: SurfaceAction,
         proof_entry: Option<&TileProofEntry>,
@@ -859,13 +934,28 @@ impl SurfaceRouter {
         let is_release = matches!(action, SurfaceAction::ReleaseAll);
         // M4: Record external tile as potentially holding state BEFORE invoking
         // `ctrl.execute` so an in-flight cancel/timeout still triggers `stop_owned`.
-        if !is_release
-            && let Ok(mut guard) = self.state.write()
-        {
-            guard.held_external_tiles.insert(tile_id.clone());
+        if !is_release {
+            self.record_tile_action_watermark(tile_id);
+            if let Ok(mut guard) = self.state.write() {
+                guard.held_external_tiles.insert(tile_id.clone(), proof.clone());
+            }
         }
         let cancel = self.cancel.child_token();
         let res = self.block_on_surface(ctrl.execute(action, proof.as_ref(), src_size, cancel));
+        if !is_release && let Some(tracker) = self.native_tracker.get() {
+            use cua_devices::DeliveryStatus;
+            let (status, detail) = match &res {
+                Ok(r) if r.accepted => (DeliveryStatus::Accepted, r.detail.clone()),
+                Ok(r) => (DeliveryStatus::NotDispatched, r.detail.clone()),
+                Err(err) => (err.delivery, Some(err.to_string())),
+            };
+            let target = match &proof {
+                Some(ProviderObservation::AndroidPhone { serial, .. }) => format!("phone:{serial}"),
+                Some(ProviderObservation::RemoteBus { target_id, .. }) => target_id.clone(),
+                _ => slot.surface.surface_id().as_str().to_owned(),
+            };
+            tracker.record_device_delivery(command_id, &target, status, detail);
+        }
         if is_release
             && res.is_ok()
             && !ctrl.has_held_state()
@@ -883,25 +973,20 @@ impl SurfaceRouter {
         let Some(ctrl) = slot.surface.control() else {
             return Ok(false);
         };
-        let is_held = {
+        let (proof, src_size) = {
             let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
-            guard.held_external_tiles.contains(tile_id) || ctrl.has_held_state()
-        };
-        if !is_held {
-            return Ok(false);
-        }
-        let src_size = {
-            let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
-            guard
-                .published
-                .proofs
-                .get(tile_id)
+            let held = guard.held_external_tiles.get(tile_id);
+            if held.is_none() && !ctrl.has_held_state() {
+                return Ok(false);
+            }
+            let size = guard.published.proofs.get(tile_id)
                 .map(|e| e.source_size)
-                .unwrap_or_else(|| default_placeholder_size(slot.surface.kind()))
+                .unwrap_or_else(|| default_placeholder_size(slot.surface.kind()));
+            (held.cloned().flatten(), size)
         };
         match self.block_on_surface(ctrl.execute(
             SurfaceAction::ReleaseAll,
-            None,
+            proof.as_ref(),
             src_size,
             self.cancel.child_token(),
         )) {
@@ -1322,6 +1407,7 @@ impl SurfaceDispatch for SurfaceRouter {
             };
 
             return match self.execute_external_action_sync(
+                command_id,
                 &tile.tile,
                 ext_action,
                 latest_proofs.get(&tile.tile),
@@ -1337,10 +1423,7 @@ impl SurfaceDispatch for SurfaceRouter {
                     cursor: None,
                     release_desktop_held: false,
                 },
-                Err(err) => SurfaceRouteDecision::Rejected {
-                    result: CommandResult::failed(command_id, err.code).with_message(err.message),
-                    release_desktop_held: false,
-                },
+                Err(err) => Self::external_failure(command_id, &tile.tile, err),
             };
         }
 
@@ -1452,6 +1535,7 @@ impl SurfaceDispatch for SurfaceRouter {
                         .and_then(|v| u32::try_from(v).ok())
                         .unwrap_or(300);
                     match self.execute_external_action_sync(
+                        command_id,
                         &ticket.tile,
                         SurfaceAction::Swipe {
                             x1: first.x,
@@ -1478,11 +1562,7 @@ impl SurfaceDispatch for SurfaceRouter {
                                 release_desktop_held: prev_was_local,
                             }
                         }
-                        Err(err) => SurfaceRouteDecision::Rejected {
-                            result: CommandResult::failed(command_id, err.code)
-                                .with_message(err.message),
-                            release_desktop_held: false,
-                        },
+                        Err(err) => Self::external_failure(command_id, &ticket.tile, err),
                     }
                 }
                 Err((reason, tile)) => SurfaceRouteDecision::Rejected {
@@ -1770,6 +1850,7 @@ impl SurfaceDispatch for SurfaceRouter {
 
                     let grants_focus = matches!(parsed.kind, CommandKind::Click | CommandKind::Hold);
                     match self.execute_external_action_sync(
+                        command_id,
                         &ticket.tile,
                         action,
                         latest_proofs.get(&ticket.tile),
@@ -1794,11 +1875,7 @@ impl SurfaceDispatch for SurfaceRouter {
                                 release_desktop_held: prev_was_local && grants_focus,
                             }
                         }
-                        Err(err) => SurfaceRouteDecision::Rejected {
-                            result: CommandResult::failed(command_id, err.code)
-                                .with_message(err.message),
-                            release_desktop_held: false,
-                        },
+                        Err(err) => Self::external_failure(command_id, &ticket.tile, err),
                     }
                 }
             }
@@ -1806,6 +1883,7 @@ impl SurfaceDispatch for SurfaceRouter {
     }
 
     fn on_local_desktop_command_succeeded(&self, tile_id: &TileId, grants_focus: bool) {
+        self.record_tile_action_watermark(tile_id);
         if !grants_focus {
             return;
         }
@@ -1864,56 +1942,12 @@ impl SurfaceDispatch for SurfaceRouter {
     }
 
     fn release_external_held_inputs(&self) -> Result<usize, String> {
-        let mut to_release: Vec<TileId> = {
-            let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
-            guard.held_external_tiles.iter().cloned().collect()
-        };
-        for slot in &self.slots {
-            if let Some(ctrl) = slot.surface.control()
-                && ctrl.has_held_state()
-                && !to_release.contains(&slot.tile_id)
-            {
-                to_release.push(slot.tile_id.clone());
-            }
-        }
-        if to_release.is_empty() {
-            return Ok(0);
-        }
         let mut count = 0usize;
         let mut errors = Vec::new();
-        for tile_id in to_release {
-            let Some(slot) = self.slot_by_id(&tile_id) else {
-                continue;
-            };
-            let Some(ctrl) = slot.surface.control() else {
-                continue;
-            };
-            let src_size = {
-                let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
-                guard
-                    .published
-                    .proofs
-                    .get(&tile_id)
-                    .map(|e| e.source_size)
-                    .unwrap_or_else(|| default_placeholder_size(slot.surface.kind()))
-            };
-            match self.block_on_surface(ctrl.execute(
-                SurfaceAction::ReleaseAll,
-                None,
-                src_size,
-                self.cancel.child_token(),
-            )) {
-                Ok(_) => {
-                    if !ctrl.has_held_state()
-                        && let Ok(mut guard) = self.state.write()
-                    {
-                        guard.held_external_tiles.remove(&tile_id);
-                    }
-                    count += 1;
-                }
-                Err(err) => {
-                    errors.push(format!("{}: {}", tile_id.as_str(), err));
-                }
+        for slot in &self.slots {
+            match self.release_external_tile_if_held(&slot.tile_id) {
+                Ok(released) => count += usize::from(released),
+                Err(err) => errors.push(format!("{}: {}", slot.tile_id.as_str(), err)),
             }
         }
         if errors.is_empty() {
@@ -2617,13 +2651,20 @@ impl SurfaceToolController for SurfaceRouter {
                 .unwrap_or_else(|| (None, default_placeholder_size(slot.surface.kind())));
             // M4: Mark tile held BEFORE dispatching external side-effect so cancellation
             // mid-flight still triggers `stop_owned` during emergency stop.
+            self.record_tile_action_watermark(&tile.tile);
             if let Ok(mut guard) = self.state.write() {
-                guard.held_external_tiles.insert(tile.tile.clone());
+                guard.held_external_tiles.insert(tile.tile.clone(), proof.clone());
             }
             let receipt = ctrl
                 .execute(action, proof.as_ref(), src_size, self.cancel.child_token())
                 .await
-                .map_err(|e| (e.code, e.message))?;
+                .map_err(|e| match e.delivery {
+                    cua_devices::DeliveryStatus::Unknown => ("unknown_delivery".to_owned(), e.to_string()),
+                    cua_devices::DeliveryStatus::Accepted | cua_devices::DeliveryStatus::ExecutedWithEvidence => {
+                        ("delivered_cleanup_unconfirmed".to_owned(), e.to_string())
+                    }
+                    cua_devices::DeliveryStatus::NotDispatched => (e.code, e.message),
+                })?;
             // M2: Explicit tool `surface_input(tap/long_press/swipe)` transfers `active_focus`
             // for subsequent explicit `surface_input(key/text)` WITHOUT opening unaddressed
             // native keyboard routing to this tile (`allow_native_keyboard = false`).
@@ -2658,7 +2699,7 @@ impl EmergencyStopPort for SurfaceRouter {
             let held_snapshot: HashSet<TileId> = {
                 let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
                 guard.active_pointer_hold = None;
-                guard.held_external_tiles.clone()
+                guard.held_external_tiles.keys().cloned().collect()
             };
 
             // M4: Execute local E1 emergency stop IMMEDIATELY FIRST so slow or stuck
@@ -3074,11 +3115,14 @@ mod tests {
                 },
                 seq: 1,
                 received_at: Instant::now(),
+                captured_at_ms: cua_devices::now_unix_ms(),
                 image: Arc::new(RgbaImage::from_pixel(w, h, image::Rgba([20, 40, 80, 255]))),
                 geometry: Arc::new(SourceGeometry::full_screen(w, h)),
                 proof: ProviderObservation::AndroidPhone {
                     serial: name.to_owned(),
                     seq: 1,
+                    binding: None,
+                    source_dims: (w, h),
                 },
             });
             let (tx, rx) = watch::channel(Arc::new(TileState::Live(frame)));
@@ -3108,11 +3152,14 @@ mod tests {
                 },
                 seq: geom_rev,
                 received_at: Instant::now(),
+                captured_at_ms: cua_devices::now_unix_ms(),
                 image: Arc::new(RgbaImage::from_pixel(w, h, image::Rgba([20, 40, 80, 255]))),
                 geometry: Arc::new(SourceGeometry::full_screen(w, h)),
                 proof: ProviderObservation::AndroidPhone {
                     serial: self.id.as_str().to_owned(),
                     seq: geom_rev,
+                    binding: None,
+                    source_dims: (w, h),
                 },
             });
             let _ = self.tx.send(Arc::new(TileState::Live(frame)));
@@ -3591,6 +3638,7 @@ mod tests {
                 },
                 seq: 1,
                 received_at: Instant::now(),
+                captured_at_ms: cua_devices::now_unix_ms(),
                 image: Arc::new(img),
                 geometry: Arc::new(geom),
                 proof: ProviderObservation::LocalE1 {
@@ -4630,6 +4678,7 @@ mod tests {
                 config_path: None,
                 remote_providers: None,
                 remote_bus_dir_override: None,
+                lease_owner_id: None,
             },
             CancellationToken::new(),
         )
@@ -5951,6 +6000,7 @@ else:
                 config_path: None,
                 remote_providers: Some(vec![bus_client]),
                 remote_bus_dir_override: None,
+                lease_owner_id: None,
             },
             CancellationToken::new(),
         )
@@ -6042,6 +6092,7 @@ else:
                 config_path: None,
                 remote_providers: None,
                 remote_bus_dir_override: None,
+                lease_owner_id: None,
             },
             CancellationToken::new(),
         )
@@ -6074,6 +6125,7 @@ else:
                 config_path: None,
                 remote_providers: None,
                 remote_bus_dir_override: None,
+                lease_owner_id: None,
             },
             CancellationToken::new(),
         )
@@ -6713,6 +6765,7 @@ else:
                 config_path: None,
                 remote_providers: None,
                 remote_bus_dir_override: None,
+                lease_owner_id: None,
             },
             CancellationToken::new(),
         )

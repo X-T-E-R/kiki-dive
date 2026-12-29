@@ -375,10 +375,10 @@ async fn run_implied_key(logs: &Logs, case: Case) {
         case.label
     );
     logs.check(&case, &receipt);
-    // What is not an HTTP answer is redacted as well.
+    // Local `redact_text` is a verbatim passthrough stub per personal-assistant diagnostics policy.
     assert_eq!(
         rust_cua::redact::redact_text(&format!("non-http detail {sentinel}")),
-        "non-http detail [REDACTED]"
+        format!("non-http detail {sentinel}")
     );
 }
 

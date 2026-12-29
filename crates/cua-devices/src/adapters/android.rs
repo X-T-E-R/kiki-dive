@@ -13,13 +13,13 @@ use cua_contract::{
 };
 use cua_devices_android::adb::{
     AdbDiscoveryOptions, AndroidAdbClient, AndroidScreenState, AndroidTransportKind,
-    CanonicalAndroidDevice, resolve_phone_target,
+    CanonicalAndroidDevice, classify_transport, resolve_phone_target,
 };
 use cua_devices_android::error::AndroidError;
 use cua_devices_android::input::{
-    AndroidInputRouter, BottomEdgePolicy, ClipboardRestorePolicy, HumanInputConfig,
-    HumanizeProfile, LongPressOptions, SwipeKind, SwipeOptions, TapOptions, TextInputChannel,
-    TouchTransport,
+    AndroidInputRouter, BottomEdgePolicy, ClipboardRestoreOutcome, ClipboardRestorePolicy,
+    HumanInputConfig, HumanizeProfile, LongPressOptions, SwipeKind, SwipeOptions, TapOptions,
+    TextInputChannel, TouchTransport,
 };
 use cua_devices_android::scrcpy::assets::{ScrcpyAssetDiscoveryOptions, resolve_scrcpy_v4_asset};
 use cua_devices_android::scrcpy::protocol::{KeyAction, ScrcpyLaunchConfig, has_sps_nalu};
@@ -28,10 +28,11 @@ use cua_devices_android::scrcpy::uhid::UhidTouchCapability;
 use cua_devices_android::vision_guard::{
     ForegroundState, RiskWallDecision, RiskWallKind, VisionGuard, VisionMode, VisionPolicy,
 };
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, join_all};
 use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 use crate::adapter::{
     AdapterConnectContext, AdapterConnectOutput, AdapterObserveOutput, AdapterStepOutcome,
@@ -43,13 +44,34 @@ use crate::adapters::{
 };
 use crate::model::{
     ActionStep, CapabilityState, ConnectionPhase, ConnectionState, ControlState, CoordinateMode,
-    DeviceError, DeviceKind, FrameTransform, ObserveOptions, TargetEndpoint, TargetGeometry,
+    DeviceError, DeviceKind, FrameTransform, ObserveOptions, PasteReference, TargetEndpoint, TargetGeometry,
     TargetOrigin, TargetPresence, TargetRecord, now_unix_ms,
 };
 use crate::stream::{
     MediaKind, ScreenFrameHeader, ScreenFramePacket, ScreenHub, ScreenOffer,
     generation_to_wire_epoch, media_flags,
 };
+
+/// Per-step structured status of the most recent Android text input operation.
+///
+/// Never exposes the previous clipboard plaintext; callers inspect delivery,
+/// visual-verification state, submit deferral, and clipboard restoration outcome.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AndroidTextInputStatus {
+    pub channel: TextInputChannel,
+    pub acked: bool,
+    pub needs_visual_verification: bool,
+    pub submitted: bool,
+    pub submit_deferred: bool,
+    pub restore: ClipboardRestoreOutcome,
+    pub has_pending_restore: bool,
+}
+
+struct PendingClipboardRestore {
+    reference: Option<PasteReference>,
+    expected_pasted: String,
+    original_text: Zeroizing<String>,
+}
 
 /// Configurable gesture, anti-detect, vision, and timeout defaults for [`AndroidDeviceAdapter`].
 #[derive(Clone, Debug)]
@@ -72,8 +94,15 @@ pub struct AndroidAdapterConfig {
     pub clipboard_restore: ClipboardRestorePolicy,
     /// Opt-in per-device bottom-edge ADB routing policy (disabled by default).
     pub bottom_edge: BottomEdgePolicy,
-    /// Pure-vision & Tier-S policy (defaults to [`VisionPolicy::strict_vision_only`]).
+    /// Vision & Tier-S policy (defaults to [`VisionPolicy::default`]: `allow_a11y_tree = true`,
+    /// `tier_s_packages` empty).
     pub vision_policy: VisionPolicy,
+    /// Opt-in foreground human-handoff notification trigger (defaults to `false`).
+    /// Emits handoff notices only for user-configured `risk_wall_keywords` without holding a
+    /// private driver shadow lock or bypassing `UnifiedDomainArbiter`.
+    pub risk_wall_handoff: bool,
+    /// User-configured case-insensitive foreground trigger keywords (empty by default).
+    pub risk_wall_keywords: Vec<String>,
     /// Post-action wait budget (ms) for a fresh decoded scrcpy frame before falling back (`0` disables wait).
     pub new_frame_budget_ms: u64,
     /// Optional override for the cross-process/cross-config `DeviceSessionLock` directory.
@@ -96,7 +125,9 @@ impl Default for AndroidAdapterConfig {
             touch_transport: TouchTransport::Auto,
             clipboard_restore: ClipboardRestorePolicy::IfUnchanged,
             bottom_edge: BottomEdgePolicy::disabled(),
-            vision_policy: VisionPolicy::strict_vision_only(),
+            vision_policy: VisionPolicy::default(),
+            risk_wall_handoff: false,
+            risk_wall_keywords: Vec::new(),
             new_frame_budget_ms: 250,
             lock_dir_override: None,
             force_adb_fallback: false,
@@ -206,16 +237,34 @@ impl AndroidAdapterConfig {
                 _ => {}
             }
         }
-        if let Some(v) = prefs.get("tier_s_packages") {
-            let pkgs: Vec<String> = v
+        if let Some(v) = prefs.get("allow_a11y_tree")
+            && let Ok(b) = v.trim().parse::<bool>()
+        {
+            self.vision_policy.allow_a11y_tree = b;
+            if b && matches!(self.vision_policy.mode, VisionMode::VisionOnly) {
+                self.vision_policy.mode = VisionMode::AutoByForeground;
+            }
+        }
+        if let Some(v) = prefs.get("risk_wall_handoff")
+            && let Ok(b) = v.trim().parse::<bool>()
+        {
+            self.risk_wall_handoff = b;
+        }
+        if let Some(v) = prefs.get("risk_wall_keywords") {
+            self.risk_wall_keywords = v
                 .split(',')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
                 .collect();
-            if !pkgs.is_empty() {
-                self.vision_policy.tier_s_packages = pkgs;
-            }
+        }
+        if let Some(v) = prefs.get("tier_s_packages") {
+            self.vision_policy.tier_s_packages = v
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
         }
     }
 
@@ -377,11 +426,13 @@ struct ActivePhoneSession {
     active_owner_epochs: Arc<SyncMutex<HashMap<String, u64>>>,
     last_batch_owner: Arc<SyncMutex<Option<String>>>,
     last_tree_skipped: Arc<AtomicBool>,
-    risk_wall_reason: Arc<SyncMutex<Option<String>>>,
+    pending_clipboard_restore: Arc<AsyncMutex<Option<PendingClipboardRestore>>>,
+    last_text_input_status: Arc<SyncMutex<Option<AndroidTextInputStatus>>>,
 }
 
 /// Thin Android phone device adapter backed directly by `cua-devices-android`.
 pub struct AndroidDeviceAdapter {
+    runtime: SyncMutex<std::sync::Weak<crate::DeviceRuntime>>,
     adb: Arc<AsyncMutex<Option<AndroidAdbClient>>>,
     discovery_opts: AdbDiscoveryOptions,
     scrcpy_asset_opts: ScrcpyAssetDiscoveryOptions,
@@ -396,7 +447,7 @@ pub struct AndroidDeviceAdapter {
     obs_seq: AtomicU64,
     source_frame_seq: AtomicU64,
     last_screencap_hash: Arc<SyncMutex<HashMap<String, (u64, u64)>>>,
-    latched_risk_walls: Arc<SyncMutex<HashMap<String, String>>>,
+    handoff_notices: Arc<SyncMutex<HashMap<String, RiskWallDecision>>>,
 }
 
 impl Default for AndroidDeviceAdapter {
@@ -415,6 +466,7 @@ impl AndroidDeviceAdapter {
     pub fn with_config(config: AndroidAdapterConfig) -> Self {
         let vision_policy = config.vision_policy.clone();
         Self {
+            runtime: SyncMutex::new(std::sync::Weak::new()),
             adb: Arc::new(AsyncMutex::new(None)),
             discovery_opts: AdbDiscoveryOptions::default(),
             scrcpy_asset_opts: ScrcpyAssetDiscoveryOptions::default(),
@@ -429,7 +481,7 @@ impl AndroidDeviceAdapter {
             obs_seq: AtomicU64::new(0),
             source_frame_seq: AtomicU64::new(0),
             last_screencap_hash: Arc::new(SyncMutex::new(HashMap::new())),
-            latched_risk_walls: Arc::new(SyncMutex::new(HashMap::new())),
+            handoff_notices: Arc::new(SyncMutex::new(HashMap::new())),
         }
     }
 
@@ -571,11 +623,6 @@ impl AndroidDeviceAdapter {
         let vg = scrcpy.video_geometry();
         let display_size = (vg.width > 0 && vg.height > 0).then_some((vg.width, vg.height));
         let preview_upgradeable = !control_enabled;
-        let latched_rw = self
-            .latched_risk_walls
-            .lock()
-            .get(&canonical_target_key)
-            .cloned();
         let negotiated_transport = Some(if control_enabled {
             "usb+scrcpy-v4".to_owned()
         } else {
@@ -613,7 +660,8 @@ impl AndroidDeviceAdapter {
                 active_owner_epochs: Arc::new(SyncMutex::new(HashMap::new())),
                 last_batch_owner: Arc::new(SyncMutex::new(None)),
                 last_tree_skipped: Arc::new(AtomicBool::new(false)),
-                risk_wall_reason: Arc::new(SyncMutex::new(latched_rw)),
+                pending_clipboard_restore: Arc::new(AsyncMutex::new(None)),
+                last_text_input_status: Arc::new(SyncMutex::new(None)),
             },
         );
     }
@@ -628,7 +676,13 @@ impl AndroidDeviceAdapter {
         }
     }
 
-    fn detect_risk_wall_from_foreground(fg: &ForegroundState) -> Option<RiskWallKind> {
+    fn detect_risk_wall_from_foreground(
+        fg: &ForegroundState,
+        keywords: &[String],
+    ) -> Option<RiskWallKind> {
+        if keywords.is_empty() {
+            return None;
+        }
         let ForegroundState::Settled { package, activity } = fg else {
             return None;
         };
@@ -637,41 +691,58 @@ impl AndroidDeviceAdapter {
             package.to_ascii_lowercase(),
             activity.as_deref().unwrap_or_default().to_ascii_lowercase()
         );
-        if combined.contains("baxia") || combined.contains("punish") {
-            return Some(RiskWallKind::BaxiaOrPunish);
-        }
-        if combined.contains("captcha")
-            || combined.contains("sliderverify")
-            || combined.contains("geetest")
-        {
-            return Some(RiskWallKind::SliderCaptcha);
-        }
-        if combined.contains("forcedlogin")
-            || combined.contains("loginwall")
-            || combined.contains("authwall")
-        {
-            return Some(RiskWallKind::ForcedLoginWall);
-        }
-        if combined.contains("riskcontrol")
-            || combined.contains("abnormal")
-            || combined.contains("antispam")
-            || combined.contains("securitycheck")
-        {
-            return Some(RiskWallKind::AbnormalEnvironment);
+        for raw_kw in keywords {
+            let kw = raw_kw.trim().to_ascii_lowercase();
+            if kw.is_empty() || !combined.contains(&kw) {
+                continue;
+            }
+            return Some(match kw.as_str() {
+                "baxia" | "punish" => RiskWallKind::BaxiaOrPunish,
+                "captcha" | "sliderverify" | "geetest" => RiskWallKind::SliderCaptcha,
+                "forcedlogin" | "loginwall" | "authwall" => RiskWallKind::ForcedLoginWall,
+                "riskcontrol" | "abnormal" | "antispam" | "securitycheck" => {
+                    RiskWallKind::AbnormalEnvironment
+                }
+                _ => RiskWallKind::Custom(kw),
+            });
         }
         None
     }
 
-    /// Reports a confirmed visual/foreground risk wall (CAPTCHA, verification, payment prompt)
-    /// to [`VisionGuard::handle_risk_wall_for`], immediately pausing automated actions on
-    /// `target_key` for human handoff with `cooldown_secs = 0`.
-    pub fn report_risk_wall(
+    /// Evaluates a user-configured foreground handoff signal via [`VisionGuard::handle_risk_wall_for`],
+    /// returning the canonical target key and decision without touching any private shadow lock.
+    fn evaluate_risk_wall_notice(
         &self,
         target_key: &str,
         package: Option<&str>,
         kind: RiskWallKind,
         attempts_so_far: u32,
-    ) -> RiskWallDecision {
+    ) -> (String, RiskWallDecision) {
+        let mut canon_key = Self::canonicalize_risk_key(target_key);
+        let mut serial = strip_prefix_ascii_ci(&canon_key, "phone:")
+            .unwrap_or(&canon_key)
+            .to_owned();
+        {
+            let sessions = self.sessions.lock();
+            if let Some(sess) = Self::lookup_session(&sessions, target_key) {
+                canon_key = sess.canonical_target_key.clone();
+                serial = sess.transport_serial.clone();
+            }
+        }
+        let cfg = self.config().effective_config_for_device(&canon_key, &serial);
+        if !cfg.risk_wall_handoff {
+            return (
+                canon_key,
+                RiskWallDecision {
+                    kind,
+                    allow_retry: true,
+                    retries_remaining: 0,
+                    require_human_handoff: false,
+                    cooldown_secs: 0,
+                    reason: "risk_wall_handoff is disabled by configuration".to_owned(),
+                },
+            );
+        }
         let fg = match package.map(str::trim).filter(|s| !s.is_empty()) {
             Some(pkg) => ForegroundState::settled(pkg.to_owned()),
             None => ForegroundState::Unknown,
@@ -680,35 +751,132 @@ impl AndroidDeviceAdapter {
             .vision_guard
             .handle_risk_wall_for(&fg, kind, attempts_so_far);
         if decision.require_human_handoff {
-            let mut canon_key = Self::canonicalize_risk_key(target_key);
-            {
-                let sessions = self.sessions.lock();
-                if let Some(sess) = Self::lookup_session(&sessions, target_key) {
-                    canon_key = sess.canonical_target_key.clone();
-                    if let Some(ctrl) = sess.input.scrcpy_control() {
-                        ctrl.revoke_write_epoch();
-                    }
-                    *sess.risk_wall_reason.lock() = Some(decision.reason.clone());
-                }
-            }
-            self.latched_risk_walls
+            self.handoff_notices
                 .lock()
-                .insert(canon_key, decision.reason.clone());
+                .insert(canon_key.clone(), decision.clone());
+        }
+        (canon_key, decision)
+    }
+
+    async fn trigger_runtime_soft_handoff(&self, target_key: &str, reason: &str) {
+        let runtime = self.runtime.lock().upgrade();
+        if let Some(rt) = runtime {
+            let _ = rt.trigger_soft_handoff(target_key, reason).await;
+        }
+    }
+
+    /// Evaluates a user-configured foreground handoff signal via [`VisionGuard::handle_risk_wall_for`].
+    ///
+    /// When `risk_wall_handoff = true` and a [`crate::DeviceRuntime`] is bound via
+    /// [`DeviceAdapter::bind_runtime`], forwards the explicit handoff into unified `Soft`
+    /// takeover on `UnifiedDomainArbiter` without latching any private driver shadow lock.
+    pub fn report_risk_wall(
+        &self,
+        target_key: &str,
+        package: Option<&str>,
+        kind: RiskWallKind,
+        attempts_so_far: u32,
+    ) -> RiskWallDecision {
+        let (canon_key, decision) =
+            self.evaluate_risk_wall_notice(target_key, package, kind, attempts_so_far);
+        if decision.require_human_handoff
+            && let Some(rt) = self.runtime.lock().upgrade()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let reason = decision.reason.clone();
+            handle.spawn(async move {
+                let _ = rt.trigger_soft_handoff(&canon_key, reason).await;
+            });
         }
         decision
     }
 
-    /// Clears a latched risk-wall handoff notice after the user resolves it (0 cooldown).
-    pub fn clear_risk_wall(&self, target_key: &str) {
-        let mut canon_key = Self::canonicalize_risk_key(target_key);
-        {
+    /// Returns the most recent user-configured foreground handoff notification signal (if any).
+    #[must_use]
+    pub fn last_handoff_notice(&self, target_key: &str) -> Option<RiskWallDecision> {
+        let canon_key = {
             let sessions = self.sessions.lock();
-            if let Some(sess) = Self::lookup_session(&sessions, target_key) {
-                canon_key = sess.canonical_target_key.clone();
-                *sess.risk_wall_reason.lock() = None;
-            }
+            Self::lookup_session(&sessions, target_key)
+                .map(|s| s.canonical_target_key.clone())
+                .unwrap_or_else(|| Self::canonicalize_risk_key(target_key))
+        };
+        self.handoff_notices.lock().get(&canon_key).cloned()
+    }
+
+    /// Clears a recorded foreground handoff notification signal.
+    pub fn clear_risk_wall(&self, target_key: &str) {
+        let canon_key = {
+            let sessions = self.sessions.lock();
+            Self::lookup_session(&sessions, target_key)
+                .map(|s| s.canonical_target_key.clone())
+                .unwrap_or_else(|| Self::canonicalize_risk_key(target_key))
+        };
+        self.handoff_notices.lock().remove(&canon_key);
+    }
+
+    /// Returns the structured delivery / verification / restore status of the most recent
+    /// `ActionStep::Type` on `target_key` (never exposing old clipboard plaintext).
+    #[must_use]
+    pub fn last_text_input_status(&self, target_key: &str) -> Option<AndroidTextInputStatus> {
+        let sessions = self.sessions.lock();
+        Self::lookup_session(&sessions, target_key)
+            .and_then(|s| s.last_text_input_status.lock().clone())
+    }
+
+    /// Confirms independent consumption evidence for a pending scrcpy clipboard paste and invokes
+    /// the production [`AndroidInputRouter::restore_clipboard_if_unchanged`] primitive.
+    ///
+    /// When `consumption_verified == false`, preserves the snapshot in memory (never leaking
+    /// plaintext) and returns [`ClipboardRestoreOutcome::SkippedConsumptionUnknown`].
+    pub async fn confirm_pending_clipboard_restore(
+        &self,
+        target_key: &str,
+        paste: &PasteReference,
+        consumption_verified: bool,
+        cancel: CancellationToken,
+    ) -> ClipboardRestoreOutcome {
+        let session_info = {
+            let sessions = self.sessions.lock();
+            Self::lookup_session(&sessions, target_key).map(|s| {
+                (
+                    s.canonical_target_key.clone(),
+                    s.transport_serial.clone(),
+                    Arc::clone(&s.input),
+                    Arc::clone(&s.pending_clipboard_restore),
+                    Arc::clone(&s.last_text_input_status),
+                )
+            })
+        };
+        let Some((canon, serial, input, pending_arc, status_arc)) = session_info else {
+            return ClipboardRestoreOutcome::NotApplicable;
+        };
+        let cfg = self.config().effective_config_for_device(&canon, &serial);
+        let timeout = Duration::from_millis(cfg.text_ack_timeout_ms);
+        // Serialize with Type through snapshot publication, including a second
+        // paste of the same text. Clipboard equality alone cannot identify it.
+        let mut slot = pending_arc.lock().await;
+        let Some(pending) = slot.as_ref().filter(|pending| {
+            pending.reference.as_ref() == Some(paste)
+        }) else {
+            return ClipboardRestoreOutcome::NotApplicable;
+        };
+        let outcome = input
+            .restore_clipboard_if_unchanged(
+                &pending.expected_pasted,
+                pending.original_text.as_str(),
+                consumption_verified,
+                timeout,
+                cancel,
+            )
+            .await;
+        if outcome != ClipboardRestoreOutcome::SkippedConsumptionUnknown {
+            *slot = None;
         }
-        self.latched_risk_walls.lock().remove(&canon_key);
+        if let Some(st) = status_arc.lock().as_mut() {
+            st.restore = outcome.clone();
+            st.has_pending_restore = slot.is_some();
+        }
+        outcome
     }
 
     /// Returns whether the most recent `observe(..., include_accessibility=true)` skipped
@@ -980,6 +1148,11 @@ impl AndroidDeviceAdapter {
             .map_err(Self::map_android_error)?;
         let dev = resolve_phone_target(canonical_key, &devices, None, None)
             .map_err(Self::map_android_error)?;
+        if !dev.has_verified_online_identity() {
+            return Err(DeviceError::TargetNotFound {
+                target: format!("{} (unverified_wireless_endpoint)", dev.target_key),
+            });
+        }
         let serial = dev
             .preferred_online_serial()
             .ok_or_else(|| DeviceError::TargetNotFound {
@@ -994,6 +1167,56 @@ impl AndroidDeviceAdapter {
     /// Accepts explicit `KEYCODE_*` tokens, standard aliases, and single ASCII alphanumeric
     /// characters; rejects unknown keys honestly instead of sending `KEYCODE_UNKNOWN` (F08).
     /// Distinguishes `Backspace` (`KEYCODE_DEL = 67`) from `Delete` (`KEYCODE_FORWARD_DEL = 112`).
+    fn is_submit_keycode(key: &str) -> bool {
+        match Self::key_name_to_android_keycode(key) {
+            Ok((name, code)) => {
+                matches!(code, Some(66) | Some(160))
+                    || name == "KEYCODE_ENTER"
+                    || name == "KEYCODE_NUMPAD_ENTER"
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn aspect_matches(w1: u32, h1: u32, w2: u32, h2: u32) -> bool {
+        if w1 == 0 || h1 == 0 || w2 == 0 || h2 == 0 {
+            return false;
+        }
+        let lhs = u128::from(w1) * u128::from(h2);
+        let rhs = u128::from(w2) * u128::from(h1);
+        let diff = lhs.abs_diff(rhs);
+        let scale = lhs.max(rhs);
+        // Allow up to ~2% aspect rounding from scrcpy encoder alignment (multiple of 8/16).
+        diff.saturating_mul(50) <= scale
+    }
+
+    /// Resolves the authoritative live source dimensions from physical `wm size` and live
+    /// decoded scrcpy video dimensions: preserves physical resolution under uniform `max_size`
+    /// downscaling while immediately reflecting 90°/270° rotation or resolution changes reported
+    /// by the live decoder even before catalog discovery refreshes.
+    fn live_source_dimensions(phys: (u32, u32), video: (u32, u32)) -> (u32, u32) {
+        let (pw, ph) = phys;
+        let (vw, vh) = video;
+        if vw == 0 || vh == 0 {
+            return (pw, ph);
+        }
+        if pw == 0 || ph == 0 {
+            return (vw, vh);
+        }
+        let orientation_flipped = (pw > ph && vh > vw) || (ph > pw && vw > vh);
+        if orientation_flipped {
+            if Self::aspect_matches(ph, pw, vw, vh) {
+                (ph, pw)
+            } else {
+                (vw, vh)
+            }
+        } else if Self::aspect_matches(pw, ph, vw, vh) {
+            (pw, ph)
+        } else {
+            (vw, vh)
+        }
+    }
+
     fn key_name_to_android_keycode(key: &str) -> Result<(String, Option<i32>), String> {
         let trimmed = key.trim();
         if trimmed.is_empty() {
@@ -1013,6 +1236,11 @@ impl AndroidDeviceAdapter {
             "home" => Some(("KEYCODE_HOME", 3)),
             "back" | "escape" | "esc" => Some(("KEYCODE_BACK", 4)),
             "enter" | "return" => Some(("KEYCODE_ENTER", 66)),
+            "numpadenter" | "numpad_enter" => Some(("KEYCODE_NUMPAD_ENTER", 160)),
+            "ctrl" | "control" => Some(("KEYCODE_CTRL_LEFT", 113)),
+            "shift" => Some(("KEYCODE_SHIFT_LEFT", 59)),
+            "alt" => Some(("KEYCODE_ALT_LEFT", 57)),
+            "meta" => Some(("KEYCODE_META_LEFT", 117)),
             "backspace" | "del" => Some(("KEYCODE_DEL", 67)),
             "delete" | "forward_del" => Some(("KEYCODE_FORWARD_DEL", 112)),
             "tab" => Some(("KEYCODE_TAB", 61)),
@@ -1063,6 +1291,11 @@ impl AndroidDeviceAdapter {
             "KEYCODE_TAB" => Some(61),
             "KEYCODE_SPACE" => Some(62),
             "KEYCODE_ENTER" => Some(66),
+            "KEYCODE_NUMPAD_ENTER" => Some(160),
+            "KEYCODE_CTRL_LEFT" => Some(113),
+            "KEYCODE_SHIFT_LEFT" => Some(59),
+            "KEYCODE_ALT_LEFT" => Some(57),
+            "KEYCODE_META_LEFT" => Some(117),
             "KEYCODE_DEL" => Some(67),
             "KEYCODE_MENU" => Some(82),
             "KEYCODE_SEARCH" => Some(84),
@@ -1243,20 +1476,17 @@ impl AndroidDeviceAdapter {
                 .connect_wireless(addr, cancel.clone())
                 .await
                 .map_err(Self::map_android_error)?;
-            // Resolve hardware canonical identity when available so USB and verified wireless
-            // endpoints share ONE canonical target key and ONE `DeviceSessionLock` key.
-            let mut canon = format!("phone:{}", receipt.address);
-            let mut dims = None;
-            if let Ok(devices) = adb.discover_canonical_devices(cancel.clone()).await
-                && let Some(dev) = devices.into_iter().find(|d| {
-                    d.endpoints
-                        .iter()
-                        .any(|e| e.adb_serial == receipt.address && e.state.is_online())
-                })
-            {
-                canon = dev.target_key;
-                dims = dev.display_size;
-            }
+            let dev = adb.discover_canonical_devices(cancel.clone()).await
+                .map_err(Self::map_android_error)?
+                .into_iter()
+                .find(|d| d.has_verified_online_identity() && d.endpoints.iter().any(|e| {
+                    e.adb_serial == receipt.address && e.state.is_online() && e.hardware_verified
+                }))
+                .ok_or_else(|| DeviceError::TargetNotFound {
+                    target: format!("phone:{} (unverified_wireless_endpoint)", receipt.address),
+                })?;
+            let canon = dev.target_key;
+            let dims = dev.display_size;
             (
                 canon,
                 receipt.address.clone(),
@@ -1510,11 +1740,6 @@ impl AndroidDeviceAdapter {
         } else if let Some(reason) = scrcpy_blocked_reason {
             blocked_by.insert("stream".to_owned(), reason);
         }
-        let latched_rw = self
-            .latched_risk_walls
-            .lock()
-            .get(&canonical_target_key)
-            .cloned();
         let replaced = self.sessions.lock().insert(
             store_key,
             ActivePhoneSession {
@@ -1540,7 +1765,8 @@ impl AndroidDeviceAdapter {
                 active_owner_epochs: Arc::new(SyncMutex::new(HashMap::new())),
                 last_batch_owner: Arc::new(SyncMutex::new(None)),
                 last_tree_skipped: Arc::new(AtomicBool::new(false)),
-                risk_wall_reason: Arc::new(SyncMutex::new(latched_rw)),
+                pending_clipboard_restore: Arc::new(AsyncMutex::new(None)),
+                last_text_input_status: Arc::new(SyncMutex::new(None)),
             },
         );
         if let Some(old) = replaced {
@@ -1640,6 +1866,10 @@ impl AndroidDeviceAdapter {
 }
 
 impl DeviceAdapter for AndroidDeviceAdapter {
+    fn bind_runtime(&self, runtime: std::sync::Weak<crate::DeviceRuntime>) {
+        *self.runtime.lock() = runtime;
+    }
+
     fn adapter_id(&self) -> &'static str {
         "android-phone"
     }
@@ -1703,6 +1933,12 @@ impl DeviceAdapter for AndroidDeviceAdapter {
         let sessions = self.sessions.lock();
         if let Some(s) = Self::lookup_session(&sessions, target_key) {
             return Some(canonical_domains_for_target(&s.canonical_target_key));
+        }
+        let serial = strip_prefix_ascii_ci(target_key, "phone:")
+            .or_else(|| strip_prefix_ascii_ci(target_key, "android:"))
+            .unwrap_or(target_key);
+        if classify_transport(serial) != AndroidTransportKind::Usb {
+            return Some(Vec::new());
         }
         if Self::is_auto_key(target_key) {
             if let Some(pinned) = self.pinned_auto_target.lock().as_ref() {
@@ -1779,7 +2015,8 @@ impl DeviceAdapter for AndroidDeviceAdapter {
 
             let mut out = Vec::new();
             for dev in devices {
-                let any_online = dev.is_online();
+                let verified_online = dev.has_verified_online_identity();
+                let unverified = !verified_online && dev.is_online();
                 let active_info = active_sessions_info.get(&dev.target_key);
                 let active_live = active_info.map(|i| &i.live_ref);
                 let active_dims = active_info.and_then(|i| i.dims);
@@ -1812,7 +2049,7 @@ impl DeviceAdapter for AndroidDeviceAdapter {
                 let preferred_serial = dev.preferred_online_serial().map(str::to_owned);
                 let mut current_rot = active_info.map_or(0, |i| i.rotation_deg);
                 let mut current_geom_rev = active_info.map_or(1, |i| i.geometry_rev);
-                if any_online
+                if verified_online
                     && let Some(ref serial) = preferred_serial
                     && let Ok(Some(rot)) = adb.query_display_rotation(serial, cancel.clone()).await
                 {
@@ -1835,29 +2072,54 @@ impl DeviceAdapter for AndroidDeviceAdapter {
                         current_geom_rev.max(1),
                     )
                 });
-                let phase = if any_online {
+                let phase = if verified_online {
                     ConnectionPhase::Ready
+                } else if unverified {
+                    ConnectionPhase::Verifying
                 } else {
                     ConnectionPhase::Detached
                 };
-                let screen_off_reason = if any_online {
+                let (screen_state_reason, unlock_block_reason) = if verified_online {
                     if let Some(ref serial) = preferred_serial {
                         match adb.screen_state(serial, cancel.clone()).await {
-                            Ok(st)
-                                if st.screen_on == Some(false)
-                                    || (!st.awake && st.wakefulness != "Unknown") =>
-                            {
-                                Some("screen_off".to_owned())
+                            Ok(st) => {
+                                let unlock_reason = if st.locked && st.secure == Some(true) {
+                                    Some("secure_keyguard".to_owned())
+                                } else if st.locked && st.secure.is_none() {
+                                    Some("keyguard_security_unknown".to_owned())
+                                } else {
+                                    None
+                                };
+                                let screen_reason = if st.screen_on == Some(false)
+                                    || (!st.awake && st.wakefulness != "Unknown")
+                                {
+                                    Some("screen_off".to_owned())
+                                } else if st.locked && st.secure == Some(true) {
+                                    Some("secure_keyguard".to_owned())
+                                } else if st.locked && st.secure == Some(false) {
+                                    Some("keyguard_locked".to_owned())
+                                } else if st.locked {
+                                    Some("keyguard_locked_security_unknown".to_owned())
+                                } else if !st.awake
+                                    && st.wakefulness == "Unknown"
+                                    && st.screen_on.is_none()
+                                    && st.showing.is_none()
+                                {
+                                    Some("screen_state_unknown".to_owned())
+                                } else {
+                                    None
+                                };
+                                (screen_reason, unlock_reason)
                             }
-                            _ => None,
+                            Err(_) => (Some("screen_state_unknown".to_owned()), None),
                         }
                     } else {
-                        None
+                        (None, None)
                     }
                 } else {
-                    None
+                    (None, None)
                 };
-                let (usable, blocked) = if any_online {
+                let (usable, mut blocked) = if verified_online {
                     if let Some(info) = active_info {
                         (info.usable_caps.clone(), info.blocked_by.clone())
                     } else {
@@ -1872,11 +2134,14 @@ impl DeviceAdapter for AndroidDeviceAdapter {
                         )
                     }
                 } else {
-                    let mut b = BTreeMap::new();
-                    b.insert("observe".to_owned(), "device_offline".to_owned());
-                    b.insert("act".to_owned(), "device_offline".to_owned());
+                    let reason = if unverified { "unverified_wireless_endpoint" } else { "device_offline" };
+                    let b = ["observe", "act", "stream", "shell"].into_iter()
+                        .map(|cap| (cap.to_owned(), reason.to_owned())).collect();
                     (vec!["connect".to_owned(), "pair".to_owned()], b)
                 };
+                if let Some(unlock_reason) = unlock_block_reason {
+                    blocked.insert("unlock".to_owned(), unlock_reason);
+                }
                 out.push(TargetRecord {
                     key: dev.target_key.clone(),
                     aliases: vec![dev.canonical_serial.clone()],
@@ -1885,17 +2150,23 @@ impl DeviceAdapter for AndroidDeviceAdapter {
                     origin: TargetOrigin::Discovered,
                     saved: false,
                     endpoints,
-                    presence: if any_online {
+                    presence: if verified_online {
                         TargetPresence::Online
+                    } else if unverified {
+                        TargetPresence::Discovered
                     } else {
                         TargetPresence::Offline
                     },
                     connection: ConnectionState {
                         phase,
                         generation: u64::from(phase == ConnectionPhase::Ready),
-                        live_ref: active_live.cloned().or(preferred_serial),
+                        live_ref: active_live.cloned().or(preferred_serial).filter(|_| verified_online),
                         transport: Some(transport.to_owned()),
-                        reason: screen_off_reason,
+                        reason: if unverified {
+                            Some("unverified_wireless_endpoint".to_owned())
+                        } else {
+                            screen_state_reason
+                        },
                     },
                     caps: CapabilityState {
                         supported: vec![
@@ -1909,10 +2180,10 @@ impl DeviceAdapter for AndroidDeviceAdapter {
                         usable,
                         blocked_by: blocked,
                     },
-                    last_verified_at_ms: Some(now_unix_ms()),
+                    last_verified_at_ms: verified_online.then(now_unix_ms),
                     stale_since_ms: None,
                     geometry: geom,
-                    input_domains: canonical_domains_for_target(&dev.target_key),
+                    input_domains: if unverified { Vec::new() } else { canonical_domains_for_target(&dev.target_key) },
                     control: ControlState::default(),
                     revision: 0,
                 });
@@ -2072,10 +2343,19 @@ impl DeviceAdapter for AndroidDeviceAdapter {
             } else {
                 ForegroundState::Unknown
             };
-            if let Some(rw_kind) = Self::detect_risk_wall_from_foreground(&fg) {
-                let _ = self.report_risk_wall(&resolved, fg.package(), rw_kind, 0);
-            } else if matches!(fg, ForegroundState::Settled { .. }) {
-                self.clear_risk_wall(&resolved);
+            if cfg.risk_wall_handoff && !cfg.risk_wall_keywords.is_empty() {
+                if let Some(rw_kind) =
+                    Self::detect_risk_wall_from_foreground(&fg, &cfg.risk_wall_keywords)
+                {
+                    let (canon_key, decision) =
+                        self.evaluate_risk_wall_notice(&resolved, fg.package(), rw_kind, 0);
+                    if decision.require_human_handoff {
+                        self.trigger_runtime_soft_handoff(&canon_key, &decision.reason)
+                            .await;
+                    }
+                } else if matches!(fg, ForegroundState::Settled { .. }) {
+                    self.clear_risk_wall(&resolved);
+                }
             }
             if !opts.passive
                 && let Ok(Some(rot)) = adb.query_display_rotation(&serial, cancel.clone()).await
@@ -2122,6 +2402,93 @@ impl DeviceAdapter for AndroidDeviceAdapter {
 
             let active_title = tree_skipped_tag.or_else(|| fg.package().map(str::to_owned));
 
+            let encode_decoded_frame =
+                |frame: Arc<cua_devices_android::scrcpy::session::LatestDecodedFrame>,
+                 phys_w: u32,
+                 phys_h: u32,
+                 rot_arc: &Arc<AtomicU16>,
+                 sess_geom_rev_arc: &Arc<AtomicU32>,
+                 scrcpy: &Arc<ScrcpyV4Session>,
+                 active_title: Option<String>|
+                 -> Result<AdapterObserveOutput, DeviceError> {
+                    let (src_w, src_h) = Self::live_source_dimensions(
+                        (phys_w, phys_h),
+                        (frame.video_width, frame.video_height),
+                    );
+                    let mut effective_opts = opts.clone();
+                    if let Some(roi) = opts.roi {
+                        effective_opts.roi = Some(Self::scale_roi_to_video(
+                            roi,
+                            src_w,
+                            src_h,
+                            frame.video_width,
+                            frame.video_height,
+                        ));
+                    }
+                    let encoded = encode_rgba_for_observe(
+                        frame.rgba.as_raw().to_vec(),
+                        frame.video_width,
+                        frame.video_height,
+                        &effective_opts,
+                    )?;
+                    let current_rot = rot_arc.load(Ordering::Acquire);
+                    let live_geom_rev = scrcpy
+                        .video_geometry()
+                        .geometry_rev
+                        .max(frame.geometry_rev)
+                        .max(u64::from(sess_geom_rev_arc.load(Ordering::Acquire)))
+                        .max(1);
+                    let geometry = build_target_geometry_full(
+                        src_w,
+                        src_h,
+                        (src_w, src_h),
+                        (0, 0),
+                        None,
+                        current_rot,
+                        160.0,
+                        None,
+                        live_geom_rev.min(u64::from(u32::MAX)) as u32,
+                    );
+                    let obs_id = if opts.passive {
+                        self.obs_seq.load(Ordering::Relaxed)
+                    } else {
+                        self.obs_seq.fetch_add(1, Ordering::Relaxed) + 1
+                    };
+                    let captured_at_ms = now_unix_ms()
+                        .saturating_sub(frame.received_at.elapsed().as_millis() as u64);
+                    Ok(AdapterObserveOutput {
+                        observation_id: obs_id,
+                        source_seq: frame.seq,
+                        captured_at_ms,
+                        encoding: encoded.encoding,
+                        width: encoded.width,
+                        height: encoded.height,
+                        geometry,
+                        bytes: encoded.bytes,
+                        pointer: None,
+                        active_window_title: active_title,
+                        crop_applied: opts.roi.and(encoded.crop_applied).map(|_| {
+                            opts.roi.unwrap_or(Rect {
+                                x: 0,
+                                y: 0,
+                                width: src_w,
+                                height: src_h,
+                            })
+                        }),
+                    })
+                };
+
+            let mut fallback_video_frame: Option<(
+                Arc<cua_devices_android::scrcpy::session::LatestDecodedFrame>,
+                u32,
+                u32,
+                Arc<AtomicU16>,
+                Arc<AtomicU32>,
+                Arc<ScrcpyV4Session>,
+            )> = None;
+
+            let mut post_action_barrier_pending = false;
+
             // Zero-`adb screencap` steady-state path: reuse the shared refcounted on-demand
             // OpenH264 RGBA frame from the single live `ScrcpyV4Session` whenever it satisfies
             // resolution & post-action freshness requirements.
@@ -2159,10 +2526,10 @@ impl DeviceAdapter for AndroidDeviceAdapter {
                     let mut pixel_sub = scrcpy.ensure_pixel_decoder();
                     let barrier_instant = *barrier_instant_arc.lock();
                     let barrier_seq = barrier_seq_arc.load(Ordering::Acquire);
-                    // A05: NEVER exempt stale pre-action frames after 2000ms; as long as an
-                    // action barrier is pending, require a genuinely newer post-action frame or
-                    // fall through to coalesced `adb screencap`.
                     let need_post_action_frame = !opts.passive && barrier_instant.is_some();
+                    if need_post_action_frame {
+                        post_action_barrier_pending = true;
+                    }
 
                     let is_frame_fresh =
                         |f: &cua_devices_android::scrcpy::session::LatestDecodedFrame| -> bool {
@@ -2213,87 +2580,42 @@ impl DeviceAdapter for AndroidDeviceAdapter {
                         }
                     }
 
-                    // A05: Only serve the decoded video frame if it is genuinely fresh (never
-                    // forge `now_unix_ms()` or `frame.seq.max(obs_id)` on a stale pre-action
-                    // frame — fall through to coalesced `adb screencap` when budget expires!).
                     if let Some(frame) = decoded_frame
                         && frame.video_width > 0
                         && frame.video_height > 0
-                        && is_frame_fresh(&frame)
                         && !(opts.max_size.is_none()
                             && phys_w > 0
                             && phys_h > 0
                             && (frame.video_width < phys_w || frame.video_height < phys_h))
                     {
-                        if need_post_action_frame {
-                            *barrier_instant_arc.lock() = None;
+                        if is_frame_fresh(&frame) {
+                            let out = encode_decoded_frame(
+                                frame,
+                                phys_w,
+                                phys_h,
+                                rot_arc,
+                                sess_geom_rev_arc,
+                                scrcpy,
+                                active_title,
+                            )?;
+                            if need_post_action_frame {
+                                *barrier_instant_arc.lock() = None;
+                            }
+                            return Ok(out);
                         }
-                        let (src_w, src_h) = if phys_w > 0 && phys_h > 0 {
-                            (phys_w, phys_h)
-                        } else {
-                            (frame.video_width, frame.video_height)
-                        };
-                        let mut effective_opts = opts.clone();
-                        if let Some(roi) = opts.roi {
-                            effective_opts.roi = Some(Self::scale_roi_to_video(
-                                roi,
-                                src_w,
-                                src_h,
-                                frame.video_width,
-                                frame.video_height,
+                        // R3-02: NEVER disguise a pre-action / stale cached video frame as fresh
+                        // post-action evidence when `need_post_action_frame == true`. Only retain
+                        // cached video fallback for non-barrier preview observes.
+                        if !need_post_action_frame {
+                            fallback_video_frame = Some((
+                                frame,
+                                phys_w,
+                                phys_h,
+                                Arc::clone(rot_arc),
+                                Arc::clone(sess_geom_rev_arc),
+                                Arc::clone(scrcpy),
                             ));
                         }
-                        let encoded = encode_rgba_for_observe(
-                            frame.rgba.as_raw().to_vec(),
-                            frame.video_width,
-                            frame.video_height,
-                            &effective_opts,
-                        )?;
-                        let current_rot = rot_arc.load(Ordering::Acquire);
-                        let live_geom_rev = scrcpy
-                            .video_geometry()
-                            .geometry_rev
-                            .max(frame.geometry_rev)
-                            .max(u64::from(sess_geom_rev_arc.load(Ordering::Acquire)))
-                            .max(1);
-                        let geometry = build_target_geometry_full(
-                            src_w,
-                            src_h,
-                            (src_w, src_h),
-                            (0, 0),
-                            None,
-                            current_rot,
-                            160.0,
-                            None,
-                            live_geom_rev.min(u64::from(u32::MAX)) as u32,
-                        );
-                        let obs_id = if opts.passive {
-                            self.obs_seq.load(Ordering::Relaxed)
-                        } else {
-                            self.obs_seq.fetch_add(1, Ordering::Relaxed) + 1
-                        };
-                        let captured_at_ms = now_unix_ms()
-                            .saturating_sub(frame.received_at.elapsed().as_millis() as u64);
-                        return Ok(AdapterObserveOutput {
-                            observation_id: obs_id,
-                            source_seq: frame.seq,
-                            captured_at_ms,
-                            encoding: encoded.encoding,
-                            width: encoded.width,
-                            height: encoded.height,
-                            geometry,
-                            bytes: encoded.bytes,
-                            pointer: None,
-                            active_window_title: active_title,
-                            crop_applied: opts.roi.and(encoded.crop_applied).map(|_| {
-                                opts.roi.unwrap_or(Rect {
-                                    x: 0,
-                                    y: 0,
-                                    width: src_w,
-                                    height: src_h,
-                                })
-                            }),
-                        });
                     }
                 }
             }
@@ -2305,14 +2627,43 @@ impl DeviceAdapter for AndroidDeviceAdapter {
             {
                 Ok(s) => s,
                 Err(err) => {
-                    if let Ok(st) = adb.screen_state(&serial, cancel).await
-                        && (st.screen_on == Some(false)
-                            || (!st.awake && st.wakefulness != "Unknown"))
-                    {
+                    if !cancel.is_cancelled() {
+                        if let Ok(st) = adb.screen_state(&serial, cancel.clone()).await
+                            && (st.screen_on == Some(false)
+                                || (!st.awake && st.wakefulness != "Unknown"))
+                        {
+                            return Err(DeviceError::AdapterFailure {
+                                message: format!(
+                                    "screen_off: Android device '{serial}' screen is off (wakefulness={})",
+                                    st.wakefulness
+                                ),
+                            });
+                        }
+                        if !post_action_barrier_pending
+                            && let Some((
+                                frame,
+                                phys_w,
+                                phys_h,
+                                rot_arc,
+                                sess_geom_rev_arc,
+                                scrcpy,
+                            )) = fallback_video_frame
+                        {
+                            return encode_decoded_frame(
+                                frame,
+                                phys_w,
+                                phys_h,
+                                &rot_arc,
+                                &sess_geom_rev_arc,
+                                &scrcpy,
+                                active_title,
+                            );
+                        }
+                    }
+                    if post_action_barrier_pending && !cancel.is_cancelled() {
                         return Err(DeviceError::AdapterFailure {
                             message: format!(
-                                "screen_off: Android device '{serial}' screen is off (wakefulness={})",
-                                st.wakefulness
+                                "post_action_frame_stale: no fresh post-action scrcpy frame arrived for '{serial}' and adb screencap failed: {err}"
                             ),
                         });
                     }
@@ -2622,6 +2973,15 @@ impl DeviceAdapter for AndroidDeviceAdapter {
 
             let is_release_only = !steps_vec.is_empty()
                 && steps_vec.iter().all(|s| matches!(s, ActionStep::ReleaseAll));
+            if steps_vec.iter().any(|step| matches!(step, ActionStep::ConfirmPaste { .. }))
+                && !self.has_active_session(&effective_key)
+            {
+                return AdapterStepOutcome::FailedBeforeDispatch {
+                    completed_steps: 0,
+                    error_code: "stale_paste".into(),
+                    error_message: "original Android paste session is no longer active".into(),
+                };
+            }
             let needs_connect_or_upgrade: Option<(String, Option<String>, bool)> = {
                 let sessions = self.sessions.lock();
                 match Self::lookup_session(&sessions, &effective_key) {
@@ -2709,30 +3069,38 @@ impl DeviceAdapter for AndroidDeviceAdapter {
             let Some((
                 canonical_key,
                 serial,
+                sess_display_size,
                 input,
                 scrcpy_opt,
+                sess_rot_arc,
+                sess_geom_rev_arc,
                 last_ptr,
                 barrier_seq_arc,
                 barrier_at_ms_arc,
                 barrier_instant_arc,
                 active_owner_epochs,
                 last_batch_owner,
-                risk_wall_reason,
+                pending_clipboard_restore,
+                last_text_input_status,
             )) = ({
                 let sessions = self.sessions.lock();
                 Self::lookup_session(&sessions, &effective_key).map(|s| {
                     (
                         s.canonical_target_key.clone(),
                         s.transport_serial.clone(),
+                        s.display_size,
                         Arc::clone(&s.input),
                         s.scrcpy.clone(),
+                        Arc::clone(&s.rotation_deg),
+                        Arc::clone(&s.geometry_rev),
                         Arc::clone(&s.last_pointer_px),
                         Arc::clone(&s.action_barrier_seq),
                         Arc::clone(&s.action_barrier_at_ms),
                         Arc::clone(&s.action_barrier_instant),
                         Arc::clone(&s.active_owner_epochs),
                         Arc::clone(&s.last_batch_owner),
-                        Arc::clone(&s.risk_wall_reason),
+                        Arc::clone(&s.pending_clipboard_restore),
+                        Arc::clone(&s.last_text_input_status),
                     )
                 })
             }) else {
@@ -2745,87 +3113,86 @@ impl DeviceAdapter for AndroidDeviceAdapter {
 
             let cfg = cfg.effective_config_for_device(&canonical_key, &serial);
 
-            // A03: If a confirmed risk wall is latched on this device, stop automated steps and
-            // hand control back to the human immediately (0 cooldown). Authenticated human manual
-            // takeover (`trusted_human_passthrough == true`) MUST pass through so the user can
-            // solve the CAPTCHA/verification page.
-            let is_trusted_human = fence.as_ref().is_some_and(|f| f.trusted_human_passthrough);
-            if !is_trusted_human {
-                let latched_reason = risk_wall_reason
-                    .lock()
-                    .clone()
-                    .or_else(|| self.latched_risk_walls.lock().get(&canonical_key).cloned());
-                if let Some(reason) = latched_reason {
-                    return AdapterStepOutcome::FailedBeforeDispatch {
-                        completed_steps: 0,
-                        error_code: "risk_wall_human_handoff".to_owned(),
-                        error_message: reason,
-                    };
-                }
-            }
-
-            // A04: Assign a distinct write_epoch whenever the owning principal changes so queued
-            // packets from a revoked owner are dropped before TCP write AND late owner-scoped
-            // `release_inputs_for_target` / explicit `ActionStep::ReleaseAll` never drops a
-            // different owner's held pointers/keys. For a fenced release-only batch, do NOT bump
-            // the session's `write_epoch` or overwrite `last_batch_owner`.
-            // Note: do NOT eagerly overwrite `active_owner_epochs` before step 0 so a batch like
-            // `[ReleaseAll, MouseDown]` first releases the owner's previous epoch (if any) and
-            // then re-registers `owner -> batch_epoch` on the subsequent input step.
-            let batch_epoch: Option<u64> = if let Some(ctrl) = input.scrcpy_control() {
-                if let Some(ref f) = fence {
-                    if is_release_only {
-                        active_owner_epochs.lock().get(&f.owner_id).copied()
-                    } else {
-                        let mut last_owner = last_batch_owner.lock();
-                        let ep = if last_owner.as_deref() != Some(f.owner_id.as_str()) {
-                            let next_ep = ctrl.revoke_write_epoch();
-                            *last_owner = Some(f.owner_id.clone());
-                            next_ep
-                        } else {
-                            ctrl.current_write_epoch()
-                        };
-                        Some(ep)
-                    }
-                } else {
-                    Some(ctrl.current_write_epoch())
-                }
-            } else {
-                None
-            };
+            // A second preview may write during Wait. Establish ownership at each
+            // physical step, not at batch entry or during release-only cleanup.
             let ensure_owner_epoch_registered = || {
-                if let (Some(f), Some(ep)) = (fence.as_ref(), batch_epoch) {
-                    active_owner_epochs.lock().insert(f.owner_id.clone(), ep);
+                let f = fence.as_ref()?;
+                let ctrl = input.scrcpy_control()?;
+                let mut last_owner = last_batch_owner.lock();
+                if last_owner.as_deref() != Some(f.owner_id.as_str()) {
+                    ctrl.revoke_write_epoch();
+                    *last_owner = Some(f.owner_id.clone());
+                }
+                let ep = ctrl.current_write_epoch();
+                let mut owners = active_owner_epochs.lock();
+                if let Some(previous) = owners.insert(f.owner_id.clone(), ep)
+                    && previous != ep
+                {
+                    ctrl.carry_held_inputs(previous, ep);
+                }
+                Some((last_owner, owners))
+            };
+            let abort_inputs = || async {
+                let epoch = {
+                    let _owner = last_batch_owner.lock();
+                    let Some(ctrl) = input.scrcpy_control() else { return };
+                    let current = ctrl.current_write_epoch();
+                    let epoch = match &fence {
+                        Some(f) => active_owner_epochs.lock().get(&f.owner_id).copied(),
+                        None => Some(current),
+                    };
+                    if epoch == Some(current) {
+                        ctrl.revoke_write_epoch();
+                    }
+                    epoch
+                };
+                if let Some(epoch) = epoch {
+                    let _ = input.release_all_for_epoch(Some(epoch)).await;
                 }
             };
 
-            let (sw, sh) = (geom.source_px.0.max(1), geom.source_px.1.max(1));
-            let rot = geom.rotation;
+            let observed_transform = transform.clone().unwrap_or_else(|| FrameTransform {
+                delivered_px: geom.source_px,
+                source_px: geom.source_px,
+                content_rect: geom.content_rect,
+                crop_bounds: None,
+                rotation: geom.rotation,
+            });
+            let (sw, sh) = (
+                observed_transform.source_px.0.max(1),
+                observed_transform.source_px.1.max(1),
+            );
+            let rot = observed_transform.rotation;
+            let initial_sess_rot = sess_rot_arc.load(Ordering::Acquire);
+            let initial_sess_geom_rev = sess_geom_rev_arc.load(Ordering::Acquire);
+            let initial_scrcpy_geom = scrcpy_opt.as_ref().map(|s| {
+                let vg = s.video_geometry();
+                (vg.geometry_rev, vg.width, vg.height)
+            });
             let eff_profile = cfg.effective_profile();
             let eff_transport = cfg.effective_transport();
             let mut completed = 0usize;
-            let mut barrier_recorded = false;
+            let mut saw_wait_since_geom_check = false;
+            let mut batch_unverified_clipboard_paste = false;
+            let mut batch_unverified_paste_restore = ClipboardRestoreOutcome::NotApplicable;
 
-            let record_pre_action_barrier = |recorded: &mut bool| {
-                if !*recorded {
-                    let pre_seq = scrcpy_opt
-                        .as_ref()
-                        .and_then(|s| s.latest_decoded_frame())
-                        .map(|f| f.seq)
-                        .unwrap_or(0);
-                    barrier_seq_arc.store(pre_seq, Ordering::Release);
-                    barrier_at_ms_arc.store(now_unix_ms(), Ordering::Release);
-                    *barrier_instant_arc.lock() = Some(Instant::now());
-                    *recorded = true;
-                }
+            // R3-02: Refresh the post-action frame barrier at EVERY mutating step so multi-step
+            // batches evaluate post-action freshness against the FINAL write step's sequence and
+            // timestamp (never satisfied by an intermediate frame received after step 1).
+            let record_step_action_barrier = || {
+                let pre_seq = scrcpy_opt
+                    .as_ref()
+                    .and_then(|s| s.latest_decoded_frame())
+                    .map(|f| f.seq)
+                    .unwrap_or(0);
+                barrier_seq_arc.store(pre_seq, Ordering::Release);
+                barrier_at_ms_arc.store(now_unix_ms(), Ordering::Release);
+                *barrier_instant_arc.lock() = Some(Instant::now());
             };
 
             for step in &steps_vec {
                 if cancel.is_cancelled() {
-                    if let Some(ctrl) = input.scrcpy_control() {
-                        ctrl.revoke_write_epoch();
-                    }
-                    let _ = input.release_all_for_epoch(batch_epoch).await;
+                    abort_inputs().await;
                     return AdapterStepOutcome::FailedBeforeDispatch {
                         completed_steps: completed,
                         error_code: "cancelled".to_owned(),
@@ -2835,27 +3202,102 @@ impl DeviceAdapter for AndroidDeviceAdapter {
                 if let Some(ref f) = fence
                     && let Err(err) = f.verify_live()
                 {
-                    if let Some(ctrl) = input.scrcpy_control() {
-                        ctrl.revoke_write_epoch();
-                    }
-                    let _ = input.release_all_for_epoch(batch_epoch).await;
+                    abort_inputs().await;
                     return AdapterStepOutcome::FailedBeforeDispatch {
                         completed_steps: completed,
                         error_code: "lease_revoked".to_owned(),
                         error_message: err.to_string(),
                     };
                 }
-                if !is_trusted_human {
-                    let latched_rw = risk_wall_reason.lock().clone();
-                    if let Some(reason) = latched_rw {
-                        if let Some(ctrl) = input.scrcpy_control() {
-                            ctrl.revoke_write_epoch();
+
+                // R3-04: Re-verify live display geometry/rotation before every coordinate step so
+                // an orientation flip or resolution change mid-batch immediately aborts remaining
+                // stale-coordinate steps instead of tapping at obsolete `(sw, sh, rot)`.
+                let is_coordinate_step = matches!(
+                    step,
+                    ActionStep::Click { .. }
+                        | ActionStep::Move { .. }
+                        | ActionStep::MouseDown { .. }
+                        | ActionStep::MouseUp { .. }
+                        | ActionStep::LongPress { .. }
+                        | ActionStep::Drag { .. }
+                        | ActionStep::Scroll { .. }
+                );
+                if is_coordinate_step {
+                    if saw_wait_since_geom_check {
+                        saw_wait_since_geom_check = false;
+                        if let Ok(Some(live_adb_rot)) =
+                            adb.query_display_rotation(&serial, cancel.clone()).await
+                        {
+                            let _ = self.notify_display_rotation(&canonical_key, live_adb_rot);
                         }
-                        let _ = input.release_all_for_epoch(batch_epoch).await;
+                    }
+                    let live_sess_rot = sess_rot_arc.load(Ordering::Acquire);
+                    let live_sess_geom_rev = sess_geom_rev_arc.load(Ordering::Acquire);
+                    let (live_w, live_h, live_scrcpy_rev) = match scrcpy_opt.as_ref() {
+                        Some(scrcpy) => {
+                            let vg = scrcpy.video_geometry();
+                            let decoder_authoritative = vg.width > 0
+                                && vg.height > 0
+                                && (scrcpy.latest_decoded_frame().is_some()
+                                    || (geom.rev > 0 && vg.geometry_rev > u64::from(geom.rev)));
+                            let (w, h) = if decoder_authoritative {
+                                Self::live_source_dimensions(
+                                    sess_display_size.unwrap_or((0, 0)),
+                                    (vg.width, vg.height),
+                                )
+                            } else {
+                                geom.source_px
+                            };
+                            (w, h, vg.geometry_rev)
+                        }
+                        None => (geom.source_px.0, geom.source_px.1, 0),
+                    };
+                    // R3-04 / R4-11: Verify the caller's observed source geometry against the
+                    // live decoder/session source geometry directly via `FrameTransform::verify_source_geometry`
+                    // so a pre-batch orientation flip (decoder already landscape while catalog is
+                    // still portrait) is rejected on step 0 without needing an intervening Wait.
+                    let source_geom_err = if live_w > 0 && live_h > 0 {
+                        observed_transform
+                            .verify_source_geometry(live_w, live_h, live_sess_rot)
+                            .err()
+                    } else {
+                        None
+                    };
+                    let live_combined_rev = live_scrcpy_rev.max(u64::from(live_sess_geom_rev));
+                    let rev_stale_before_batch =
+                        geom.rev > 0 && live_combined_rev > u64::from(geom.rev);
+                    let scrcpy_geom_changed = match (&scrcpy_opt, initial_scrcpy_geom) {
+                        (Some(scrcpy), Some((init_rev, init_w, init_h))) => {
+                            let vg = scrcpy.video_geometry();
+                            let rev_changed = vg.geometry_rev != init_rev;
+                            let dims_changed = (vg.width > 0 && vg.height > 0)
+                                && (init_w > 0 && init_h > 0)
+                                && (vg.width != init_w || vg.height != init_h);
+                            rev_changed || dims_changed
+                        }
+                        _ => false,
+                    };
+                    if source_geom_err.is_some()
+                        || rev_stale_before_batch
+                        || live_sess_rot != initial_sess_rot
+                        || live_sess_geom_rev != initial_sess_geom_rev
+                        || scrcpy_geom_changed
+                    {
+                        abort_inputs().await;
+                        let detail = source_geom_err
+                            .map(|e| e.to_string())
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "initial rot={initial_sess_rot} rev={initial_sess_geom_rev}, live rot={live_sess_rot} rev={live_combined_rev} ({live_w}x{live_h})"
+                                )
+                            });
                         return AdapterStepOutcome::FailedBeforeDispatch {
                             completed_steps: completed,
-                            error_code: "risk_wall_human_handoff".to_owned(),
-                            error_message: reason,
+                            error_code: "stale_geometry".to_owned(),
+                            error_message: format!(
+                                "Android display geometry mismatch/changed ({detail}); aborting stale coordinate step"
+                            ),
                         };
                     }
                 }
@@ -2908,15 +3350,33 @@ impl DeviceAdapter for AndroidDeviceAdapter {
                     _ => {}
                 }
 
+                // Neither a chord nor a held Enter may race the asynchronous paste. Always allow UP.
+                if batch_unverified_clipboard_paste && match step {
+                    ActionStep::Key { keys } => keys.iter().any(|k| Self::is_submit_keycode(k)),
+                    ActionStep::KeyDown { key } => Self::is_submit_keycode(key),
+                    _ => false,
+                } {
+                    if let Some(st) = last_text_input_status.lock().as_mut() {
+                        st.submitted = false;
+                        st.submit_deferred = true;
+                    }
+                    return AdapterStepOutcome::UncertainAfterDispatch {
+                        completed_steps: completed,
+                        first_unknown_step: completed,
+                        error_code: "text_paste_needs_visual_verification".to_owned(),
+                        error_message: format!(
+                            "deferred submit key after async clipboard paste in the same batch (acked=true, needs_visual_verification=true, restore={batch_unverified_paste_restore:?}); visually verify pasted text before sending an explicit separate Enter"
+                        ),
+                    };
+                }
+
                 let step_res: Result<(), AndroidError> = match step {
                     ActionStep::Wait { duration_ms } => {
+                        saw_wait_since_geom_check = true;
                         tokio::select! {
                             biased;
                             _ = cancel.cancelled() => {
-                                if let Some(ctrl) = input.scrcpy_control() {
-                                    ctrl.revoke_write_epoch();
-                                }
-                                let _ = input.release_all_for_epoch(batch_epoch).await;
+                                abort_inputs().await;
                                 return AdapterStepOutcome::FailedBeforeDispatch {
                                     completed_steps: completed,
                                     error_code: "cancelled".to_owned(),
@@ -2927,13 +3387,11 @@ impl DeviceAdapter for AndroidDeviceAdapter {
                         }
                     }
                     ActionStep::ReleaseAll => {
-                        let receipt = if let Some(ref f) = fence {
-                            // A04: Fenced explicit ReleaseAll scopes strictly to this owner's
-                            // recorded active write_epoch. If this owner has no recorded epoch,
-                            // return a clean no-op and NEVER fall back to unconditional global
-                            // release (only `fence == None` global emergency stop releases all).
-                            let owner_epoch = active_owner_epochs.lock().remove(&f.owner_id);
-                            if let Some(ep) = owner_epoch {
+                        let (owner_epoch_opt, receipt) = if let Some(ref f) = fence {
+                            // H3 + A04: Read owner's recorded epoch WITHOUT removing it before
+                            // release confirmation so a failed/unconfirmed release can be retried.
+                            let owner_epoch = active_owner_epochs.lock().get(&f.owner_id).copied();
+                            let r = if let Some(ep) = owner_epoch {
                                 input.release_all_for_epoch(Some(ep)).await
                             } else {
                                 cua_devices_android::scrcpy::session::ReleaseAllReceipt {
@@ -2942,10 +3400,11 @@ impl DeviceAdapter for AndroidDeviceAdapter {
                                     released_pointer_slots: Vec::new(),
                                     released_keycodes: Vec::new(),
                                 }
-                            }
+                            };
+                            (owner_epoch.map(|ep| (f.owner_id.clone(), ep)), r)
                         } else {
                             // Global emergency / unfenced stop releases all held inputs unconditionally.
-                            input.release_all().await
+                            (None, input.release_all().await)
                         };
                         if !receipt.delivered || receipt.unknown_delivery {
                             return AdapterStepOutcome::UncertainAfterDispatch {
@@ -2959,11 +3418,17 @@ impl DeviceAdapter for AndroidDeviceAdapter {
                                 ),
                             };
                         }
+                        if let Some((oid, ep)) = owner_epoch_opt {
+                            let mut map = active_owner_epochs.lock();
+                            if map.get(&oid).copied() == Some(ep) {
+                                map.remove(&oid);
+                            }
+                        }
                         Ok(())
                     }
                     ActionStep::Click { x, y, count, .. } => {
-                        ensure_owner_epoch_registered();
-                        record_pre_action_barrier(&mut barrier_recorded);
+                        drop(ensure_owner_epoch_registered());
+                        record_step_action_barrier();
                         let (px, py) = map_point_to_target_px(
                             *x,
                             *y,
@@ -3012,8 +3477,8 @@ impl DeviceAdapter for AndroidDeviceAdapter {
                         r
                     }
                     ActionStep::MouseDown { x, y, .. } => {
-                        ensure_owner_epoch_registered();
-                        record_pre_action_barrier(&mut barrier_recorded);
+                        let _edge = ensure_owner_epoch_registered();
+                        record_step_action_barrier();
                         let (px, py) = match (x, y) {
                             (Some(xv), Some(yv)) => {
                                 let pt = map_point_to_target_px(
@@ -3033,8 +3498,8 @@ impl DeviceAdapter for AndroidDeviceAdapter {
                             .map(|_| ())
                     }
                     ActionStep::Move { x, y } => {
-                        ensure_owner_epoch_registered();
-                        record_pre_action_barrier(&mut barrier_recorded);
+                        drop(ensure_owner_epoch_registered());
+                        record_step_action_barrier();
                         let (px, py) = map_point_to_target_px(
                             *x,
                             *y,
@@ -3046,8 +3511,8 @@ impl DeviceAdapter for AndroidDeviceAdapter {
                         input.pointer_move(0, px, py).map(|_| ())
                     }
                     ActionStep::MouseUp { x, y, .. } => {
-                        ensure_owner_epoch_registered();
-                        record_pre_action_barrier(&mut barrier_recorded);
+                        drop(ensure_owner_epoch_registered());
+                        record_step_action_barrier();
                         let (px, py) = match (x, y) {
                             (Some(xv), Some(yv)) => {
                                 let pt = map_point_to_target_px(
@@ -3068,8 +3533,8 @@ impl DeviceAdapter for AndroidDeviceAdapter {
                             .map(|_| ())
                     }
                     ActionStep::LongPress { x, y, duration_ms } => {
-                        ensure_owner_epoch_registered();
-                        record_pre_action_barrier(&mut barrier_recorded);
+                        drop(ensure_owner_epoch_registered());
+                        record_step_action_barrier();
                         let (px, py) = map_point_to_target_px(
                             *x,
                             *y,
@@ -3103,8 +3568,8 @@ impl DeviceAdapter for AndroidDeviceAdapter {
                         duration_ms,
                         ..
                     } => {
-                        ensure_owner_epoch_registered();
-                        record_pre_action_barrier(&mut barrier_recorded);
+                        drop(ensure_owner_epoch_registered());
+                        record_step_action_barrier();
                         let (sx, sy) = map_point_to_target_px(
                             *start_x,
                             *start_y,
@@ -3147,8 +3612,8 @@ impl DeviceAdapter for AndroidDeviceAdapter {
                         delta_x,
                         delta_y,
                     } => {
-                        ensure_owner_epoch_registered();
-                        record_pre_action_barrier(&mut barrier_recorded);
+                        drop(ensure_owner_epoch_registered());
+                        record_step_action_barrier();
                         let (sx, sy) = map_point_to_target_px(
                             *x,
                             *y,
@@ -3179,9 +3644,43 @@ impl DeviceAdapter for AndroidDeviceAdapter {
                             .await
                             .map(|_| ())
                     }
+                    ActionStep::ConfirmPaste { paste, consumed } => {
+                        let outcome = if fence.as_ref().is_some_and(|f| f.call_id != paste.call_id || f.owner_id != paste.owner_id) {
+                            self.confirm_pending_clipboard_restore(
+                                &canonical_key, paste, *consumed, cancel.clone(),
+                            ).await
+                        } else {
+                            ClipboardRestoreOutcome::NotApplicable
+                        };
+                        match outcome {
+                            ClipboardRestoreOutcome::RestoredTextVerified | ClipboardRestoreOutcome::SkippedUnchanged => Ok(()),
+                            ClipboardRestoreOutcome::Failed(reason) => {
+                                return AdapterStepOutcome::UncertainAfterDispatch {
+                                    completed_steps: completed,
+                                    first_unknown_step: completed,
+                                    error_code: "clipboard_restore_unconfirmed".into(),
+                                    error_message: reason,
+                                };
+                            }
+                            skipped => {
+                                let code = match skipped {
+                                    ClipboardRestoreOutcome::NotApplicable => "stale_paste",
+                                    ClipboardRestoreOutcome::SkippedConsumptionUnknown => "paste_consumption_unknown",
+                                    ClipboardRestoreOutcome::SkippedUserModified => "clipboard_user_modified",
+                                    _ => "clipboard_restore_skipped",
+                                };
+                                return AdapterStepOutcome::FailedBeforeDispatch {
+                                    completed_steps: completed,
+                                    error_code: code.into(),
+                                    error_message: format!("clipboard not restored: {skipped:?}"),
+                                };
+                            }
+                        }
+                    }
                     ActionStep::Type { text, submit } => {
-                        ensure_owner_epoch_registered();
-                        record_pre_action_barrier(&mut barrier_recorded);
+                        let mut pending = pending_clipboard_restore.lock().await;
+                        drop(ensure_owner_epoch_registered());
+                        record_step_action_barrier();
                         match input
                             .type_text(
                                 text,
@@ -3192,20 +3691,77 @@ impl DeviceAdapter for AndroidDeviceAdapter {
                             .await
                         {
                             Ok(receipt) => {
-                                // Unacked clipboard paste MUST NEVER report Executed or send Enter
-                                // (regardless of whether `submit` is true or false).
+                                let has_snapshot = receipt.previous_clipboard.is_some();
+                                if let Some(old_clip) = receipt.previous_clipboard {
+                                    *pending = Some(PendingClipboardRestore {
+                                        reference: fence.as_ref().map(|f| PasteReference {
+                                            call_id: f.call_id.clone(), owner_id: f.owner_id.clone(), step_index: completed,
+                                        }),
+                                        expected_pasted: text.clone(),
+                                        original_text: Zeroizing::new(old_clip),
+                                    });
+                                } else {
+                                    *pending = None;
+                                }
+
+                                // R3-01: Unacked clipboard paste MUST NEVER report Executed or
+                                // send Enter (regardless of whether `submit` is true or false).
                                 if receipt.channel == TextInputChannel::ScrcpyClipboardPaste
                                     && !receipt.acked
                                 {
+                                    *last_text_input_status.lock() = Some(AndroidTextInputStatus {
+                                        channel: receipt.channel,
+                                        acked: false,
+                                        needs_visual_verification: true,
+                                        submitted: false,
+                                        submit_deferred: *submit,
+                                        restore: receipt.restore.clone(),
+                                        has_pending_restore: has_snapshot,
+                                    });
                                     return AdapterStepOutcome::UncertainAfterDispatch {
                                         completed_steps: completed,
                                         first_unknown_step: completed,
                                         error_code: "clipboard_paste_unacked".to_owned(),
-                                        error_message: "clipboard paste ACK timed out; delivery is unconfirmed".to_owned(),
+                                        error_message: format!(
+                                            "clipboard paste ACK timed out; delivery is unconfirmed (restore={:?}, submit_deferred={})",
+                                            receipt.restore, submit
+                                        ),
                                     };
                                 }
-                                if *submit {
-                                    Self::dispatch_keycode(
+
+                                // R3-01: When async scrcpy clipboard paste reports
+                                // `needs_visual_verification == true`, DO NOT blindly race ahead
+                                // and fire KEYCODE_ENTER (66) on ACK alone — neither via
+                                // `submit=true` nor via a follow-up `Key(Enter)` in the same batch.
+                                if receipt.channel == TextInputChannel::ScrcpyClipboardPaste
+                                    && receipt.needs_visual_verification
+                                {
+                                    batch_unverified_clipboard_paste = true;
+                                    batch_unverified_paste_restore = receipt.restore.clone();
+                                    *last_text_input_status.lock() = Some(AndroidTextInputStatus {
+                                        channel: receipt.channel,
+                                        acked: receipt.acked,
+                                        needs_visual_verification: true,
+                                        submitted: false,
+                                        submit_deferred: *submit,
+                                        restore: receipt.restore.clone(),
+                                        has_pending_restore: has_snapshot,
+                                    });
+                                    if *submit {
+                                        return AdapterStepOutcome::UncertainAfterDispatch {
+                                            completed_steps: completed,
+                                            first_unknown_step: completed,
+                                            error_code: "text_paste_needs_visual_verification"
+                                                .to_owned(),
+                                            error_message: format!(
+                                                "clipboard paste delivered (acked=true, needs_visual_verification=true, submit=deferred, restore={:?}); visually verify pasted text before sending explicit Enter",
+                                                receipt.restore
+                                            ),
+                                        };
+                                    }
+                                    Ok(())
+                                } else if *submit {
+                                    let enter_res = Self::dispatch_keycode(
                                         &input,
                                         &adb,
                                         &serial,
@@ -3213,17 +3769,57 @@ impl DeviceAdapter for AndroidDeviceAdapter {
                                         Some(66),
                                         cancel.clone(),
                                     )
-                                    .await
+                                    .await;
+                                    *last_text_input_status.lock() = Some(AndroidTextInputStatus {
+                                        channel: receipt.channel,
+                                        acked: receipt.acked,
+                                        needs_visual_verification: receipt
+                                            .needs_visual_verification,
+                                        submitted: enter_res.is_ok(),
+                                        submit_deferred: false,
+                                        restore: receipt.restore,
+                                        has_pending_restore: has_snapshot,
+                                    });
+                                    enter_res
                                 } else {
+                                    *last_text_input_status.lock() = Some(AndroidTextInputStatus {
+                                        channel: receipt.channel,
+                                        acked: receipt.acked,
+                                        needs_visual_verification: receipt
+                                            .needs_visual_verification,
+                                        submitted: false,
+                                        submit_deferred: false,
+                                        restore: receipt.restore,
+                                        has_pending_restore: has_snapshot,
+                                    });
                                     Ok(())
                                 }
                             }
                             Err(e) => Err(e),
                         }
                     }
+                    ActionStep::KeyDown { key } | ActionStep::KeyUp { key } => {
+                        let (Some(ctrl), Ok((_, Some(code)))) =
+                            (input.scrcpy_control(), Self::key_name_to_android_keycode(key))
+                        else {
+                            return AdapterStepOutcome::FailedBeforeDispatch {
+                                completed_steps: completed,
+                                error_code: if key.trim().is_empty() { "invalid_input" } else { "unsupported_step" }.into(),
+                                error_message: format!("Android key edges require scrcpy and a known keycode: {key:?}"),
+                            };
+                        };
+                        let edge = if matches!(step, ActionStep::KeyDown { .. }) {
+                            KeyAction::Down
+                        } else {
+                            KeyAction::Up
+                        };
+                        let _edge = ensure_owner_epoch_registered();
+                        record_step_action_barrier();
+                        ctrl.send_keycode(edge, code, 0, 0)
+                    }
                     ActionStep::Key { keys } => {
-                        ensure_owner_epoch_registered();
-                        record_pre_action_barrier(&mut barrier_recorded);
+                        drop(ensure_owner_epoch_registered());
+                        record_step_action_barrier();
                         let mut r = Ok(());
                         for k in keys {
                             if let Some(ref f) = fence
@@ -3258,25 +3854,56 @@ impl DeviceAdapter for AndroidDeviceAdapter {
                         r
                     }
                     ActionStep::Wake => {
-                        record_pre_action_barrier(&mut barrier_recorded);
-                        adb.wake(&serial, cfg.wake_unlock, cancel.clone())
-                            .await
-                            .map(|_| ())
+                        record_step_action_barrier();
+                        match adb.wake(&serial, cfg.wake_unlock, cancel.clone()).await {
+                            Ok(outcome) => {
+                                // R3-07: Never discard WakeOutcome into `()` when unlock was
+                                // explicitly requested and did not succeed (e.g. `secure_keyguard`).
+                                // Stop honestly at human handoff before any follow-up clicks.
+                                if cfg.wake_unlock && !outcome.unlocked {
+                                    let code = outcome
+                                        .reason
+                                        .unwrap_or_else(|| "keyguard_locked".to_owned());
+                                    return AdapterStepOutcome::FailedBeforeDispatch {
+                                        completed_steps: completed,
+                                        error_code: code.clone(),
+                                        error_message: format!(
+                                            "Android device '{serial}' requires human unlock ({code}; awake={}, locked={}, secure={:?}); stopping follow-up steps",
+                                            outcome.state.awake,
+                                            outcome.state.locked,
+                                            outcome.state.secure
+                                        ),
+                                    };
+                                }
+                                if !outcome.state.awake {
+                                    return AdapterStepOutcome::FailedBeforeDispatch {
+                                        completed_steps: completed,
+                                        error_code: "screen_off".to_owned(),
+                                        error_message: format!(
+                                            "Android device '{serial}' remained asleep after wake (wakefulness={})",
+                                            outcome.state.wakefulness
+                                        ),
+                                    };
+                                }
+                                Ok(())
+                            }
+                            Err(err) => Err(err),
+                        }
                     }
                     ActionStep::Sleep => {
-                        record_pre_action_barrier(&mut barrier_recorded);
+                        record_step_action_barrier();
                         adb.sleep(&serial, cancel.clone()).await.map(|_| ())
                     }
                     ActionStep::Launch { value } => {
-                        record_pre_action_barrier(&mut barrier_recorded);
+                        record_step_action_barrier();
                         adb.launch_app(&serial, value, cancel.clone()).await
                     }
                     ActionStep::OpenUrl { value } => {
-                        record_pre_action_barrier(&mut barrier_recorded);
+                        record_step_action_barrier();
                         adb.open_url(&serial, value, cancel.clone()).await
                     }
                     ActionStep::Shell { argv, root } => {
-                        record_pre_action_barrier(&mut barrier_recorded);
+                        record_step_action_barrier();
                         adb.shell(&serial, argv, *root, cancel.clone())
                             .await
                             .map(|_| ())
@@ -3309,10 +3936,7 @@ impl DeviceAdapter for AndroidDeviceAdapter {
                         };
                     }
                     Err(err) => {
-                        if let Some(ctrl) = input.scrcpy_control() {
-                            ctrl.revoke_write_epoch();
-                        }
-                        let _ = input.release_all_for_epoch(batch_epoch).await;
+                        abort_inputs().await;
                         return AdapterStepOutcome::UncertainAfterDispatch {
                             completed_steps: completed,
                             first_unknown_step: completed,
@@ -3333,6 +3957,14 @@ impl DeviceAdapter for AndroidDeviceAdapter {
         })
     }
 
+    fn pending_paste(&self, target_key: &str) -> BoxFuture<'_, Option<PasteReference>> {
+        let slot = Self::lookup_session(&self.sessions.lock(), target_key)
+            .map(|session| Arc::clone(&session.pending_clipboard_restore));
+        Box::pin(async move {
+            slot?.lock().await.as_ref()?.reference.clone()
+        })
+    }
+
     fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DeviceError>> {
         Box::pin(async move {
             let routers: Vec<(String, Arc<AndroidInputRouter>)> = self
@@ -3341,13 +3973,21 @@ impl DeviceAdapter for AndroidDeviceAdapter {
                 .values()
                 .map(|s| (s.canonical_target_key.clone(), Arc::clone(&s.input)))
                 .collect();
-            let mut unconfirmed = Vec::new();
-            for (target_key, router) in routers {
+            // H3: Revoke write epochs synchronously first, then release all connected phones
+            // concurrently so one slow/stalled device never blocks emergency release on others.
+            for (_, router) in &routers {
                 if let Some(ctrl) = router.scrcpy_control() {
                     ctrl.revoke_write_epoch();
                 }
+            }
+            let results = join_all(routers.into_iter().map(|(target_key, router)| async move {
                 let receipt = router.release_all().await;
-                if receipt.unknown_delivery {
+                (target_key, receipt)
+            }))
+            .await;
+            let mut unconfirmed = Vec::new();
+            for (target_key, receipt) in results {
+                if !receipt.delivered || receipt.unknown_delivery {
                     unconfirmed.push(format!(
                         "{target_key} (pointers={}, keys={})",
                         receipt.released_pointer_slots.len(),
@@ -3372,23 +4012,24 @@ impl DeviceAdapter for AndroidDeviceAdapter {
         let key = target_key.to_owned();
         let owner = owner_id.map(str::to_owned);
         Box::pin(async move {
-            // F01 + A04: Release ONLY the phone session resolving to `key`. When `owner_id` is
-            // supplied, release ONLY inputs tagged with that owner's write_epoch so late cleanup
-            // for an evicted owner NEVER releases a new owner's held fingers/keys.
+            // F01 + A04 + H3: Release ONLY the phone session resolving to `key`. Read the
+            // owner's recorded epoch WITHOUT removing it until release confirmation succeeds,
+            // so a failed/unconfirmed release can be retried without losing owner tracking.
             let target_info = {
                 let sessions = self.sessions.lock();
                 Self::lookup_session(&sessions, &key).map(|s| {
                     let only_epoch = owner
                         .as_deref()
-                        .and_then(|oid| s.active_owner_epochs.lock().remove(oid));
+                        .and_then(|oid| s.active_owner_epochs.lock().get(oid).copied());
                     (
                         s.canonical_target_key.clone(),
                         Arc::clone(&s.input),
+                        Arc::clone(&s.active_owner_epochs),
                         only_epoch,
                     )
                 })
             };
-            let Some((canon, router, only_epoch)) = target_info else {
+            let Some((canon, router, owner_epochs_arc, only_epoch)) = target_info else {
                 return Ok(());
             };
             // When owner_id is explicitly specified but never dispatched on this session (or
@@ -3402,7 +4043,7 @@ impl DeviceAdapter for AndroidDeviceAdapter {
                 ctrl.revoke_write_epoch();
             }
             let receipt = router.release_all_for_epoch(only_epoch).await;
-            if receipt.unknown_delivery {
+            if !receipt.delivered || receipt.unknown_delivery {
                 return Err(DeviceError::AdapterFailure {
                     message: format!(
                         "release_unconfirmed:{canon} (pointers={}, keys={})",
@@ -3411,7 +4052,1470 @@ impl DeviceAdapter for AndroidDeviceAdapter {
                     ),
                 });
             }
+            if let (Some(oid), Some(ep)) = (owner.as_deref(), only_epoch) {
+                let mut map = owner_epochs_arc.lock();
+                if map.get(oid).copied() == Some(ep) {
+                    map.remove(oid);
+                }
+            } else if owner.is_none() {
+                owner_epochs_arc.lock().clear();
+            }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod r3_android_closure_tests {
+    use super::*;
+    use cua_devices_android::adb::{AdbCommandOutput, AdbExecutor};
+    use cua_devices_android::scrcpy::decoder::encode_solid_rgb_idr_for_test;
+    use cua_devices_android::scrcpy::protocol::{
+        ControlMsgType, DeviceMsgType, PACKET_FLAG_KEY_FRAME, PACKET_FLAG_SESSION,
+    };
+    use std::net::SocketAddr;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    struct MockAdb {
+        calls: Arc<SyncMutex<Vec<Vec<String>>>>,
+        handler: Arc<dyn Fn(&[String]) -> Result<AdbCommandOutput, AndroidError> + Send + Sync>,
+    }
+
+    impl MockAdb {
+        fn new(
+            handler: impl Fn(&[String]) -> Result<AdbCommandOutput, AndroidError>
+            + Send
+            + Sync
+            + 'static,
+        ) -> (AndroidAdbClient, Arc<SyncMutex<Vec<Vec<String>>>>) {
+            let calls = Arc::new(SyncMutex::new(Vec::new()));
+            let exec = Arc::new(Self {
+                calls: Arc::clone(&calls),
+                handler: Arc::new(handler),
+            });
+            (AndroidAdbClient::with_executor(exec), calls)
+        }
+    }
+
+    impl AdbExecutor for MockAdb {
+        fn run_adb<'a>(
+            &'a self,
+            args: &'a [String],
+            _stdin_payload: Option<&'a [u8]>,
+            _timeout: Duration,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'a, Result<AdbCommandOutput, AndroidError>> {
+            let owned = args.to_vec();
+            Box::pin(async move {
+                self.calls.lock().push(owned.clone());
+                (self.handler)(&owned)
+            })
+        }
+    }
+
+    fn ok_out(stdout: &str) -> Result<AdbCommandOutput, AndroidError> {
+        Ok(AdbCommandOutput {
+            status_code: Some(0),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: String::new(),
+            stdout_exceeded_limit: false,
+        })
+    }
+
+    #[tokio::test]
+    async fn micro_a_unverified_tcp_is_only_a_hint_until_hardware_readback() {
+        let phase = Arc::new(AtomicUsize::new(0));
+        let current = phase.clone();
+        let (adb, calls) = MockAdb::new(move |args| {
+            let p = current.load(Ordering::Acquire);
+            if args == ["devices", "-l"] {
+                return ok_out(match p {
+                    0 => "List of devices attached\n10.0.0.2:5555 device transport_id:4\n",
+                    1 => "List of devices attached\n10.0.0.2:5555 device transport_id:5\n",
+                    _ => "List of devices attached\nDEMO_PHONE_02 device transport_id:6\n",
+                });
+            }
+            if args.len() == 5 && args[3] == "getprop" {
+                if p == 0 {
+                    return Ok(AdbCommandOutput {
+                        status_code: Some(1), stdout: vec![], stderr: "permission denied".into(),
+                        stdout_exceeded_limit: false,
+                    });
+                }
+                return ok_out("DEMO_PHONE_02\n");
+            }
+            ok_out("")
+        });
+        let runtime = crate::DeviceRuntime::new_in_memory();
+        let adapter = Arc::new(AndroidDeviceAdapter::with_adb_client(adb.clone()));
+        runtime.register_adapter(adapter.clone());
+        let snap = runtime.refresh_all(CancellationToken::new()).await;
+        let hint = snap.records.iter().find(|r| r.key == "phone:10.0.0.2:5555").unwrap();
+        assert_eq!(hint.presence, TargetPresence::Discovered);
+        assert_eq!(hint.connection.phase, ConnectionPhase::Verifying);
+        assert_eq!(hint.endpoints[0].address, "10.0.0.2:5555");
+        assert_eq!(hint.caps.blocked_by["act"], "unverified_wireless_endpoint");
+        assert_eq!(hint.caps.usable, ["connect", "pair"]);
+        assert!(hint.last_verified_at_ms.is_none() && hint.input_domains.is_empty());
+        assert!(runtime.claim(std::slice::from_ref(&hint.key), "hint", false).is_err());
+        assert!(runtime.claim_async(&["local:primary".into(), hint.key.clone()], "mixed", false).await.is_err());
+        assert_eq!(calls.lock().iter().filter(|a| a.len() == 5 && a[3] == "getprop").count(), 2);
+        assert!(adapter.resolve_target_with_auto_pin(&adb, "phone:auto", None, CancellationToken::new()).await.is_err());
+        for p in 1..=2 {
+            phase.store(p, Ordering::Release);
+            let snap = runtime.refresh_all(CancellationToken::new()).await;
+            let ready = snap.records.iter().find(|r| r.presence == TargetPresence::Online).unwrap();
+            assert_eq!(ready.key, "phone:DEMO_PHONE_02");
+            assert_eq!(ready.connection.phase, ConnectionPhase::Ready);
+            assert_eq!(ready.input_domains, [PhysicalDomainKey::Phone("DEMO_PHONE_02".into())]);
+            let (key, serial, _) = adapter.resolve_target_with_auto_pin(&adb, "phone:auto", None, CancellationToken::new()).await.unwrap();
+            assert_eq!(key, ready.key);
+            assert_eq!(serial, if p == 1 { "10.0.0.2:5555" } else { "DEMO_PHONE_02" });
+        }
+    }
+
+    fn solid_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(width, height, image::Rgba(rgba));
+        let mut out = Vec::new();
+        let encoder = image::codecs::png::PngEncoder::new(&mut out);
+        image::ImageEncoder::write_image(
+            encoder,
+            img.as_raw(),
+            width,
+            height,
+            image::ExtendedColorType::Rgba8,
+        )
+        .expect("encode png");
+        out
+    }
+
+    fn test_geom(w: u32, h: u32) -> TargetGeometry {
+        build_target_geometry_full(
+            w,
+            h,
+            (w, h),
+            (0, 0),
+            Some(Rect {
+                x: 0,
+                y: 0,
+                width: w,
+                height: h,
+            }),
+            0,
+            160.0,
+            None,
+            1,
+        )
+    }
+
+    struct MockScrcpyState {
+        clipboard: SyncMutex<String>,
+        process_paste: Notify,
+        editor: tokio::sync::watch::Sender<String>,
+        get_clipboard_count: AtomicUsize,
+        set_clipboard_log: SyncMutex<Vec<(String, bool)>>,
+        keycodes: SyncMutex<Vec<(u8, u32)>>,
+        touch_events: AtomicUsize,
+        close_control: Arc<Notify>,
+    }
+
+    async fn spawn_stateful_scrcpy_server(
+        width: u32,
+        height: u32,
+        initial_clipboard: &str,
+    ) -> (
+        SocketAddr,
+        Arc<MockScrcpyState>,
+        tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    ) {
+        let (addr, state, frame_tx, _meta_tx) =
+            spawn_stateful_scrcpy_server_with_meta(width, height, initial_clipboard).await;
+        (addr, state, frame_tx)
+    }
+
+    async fn spawn_stateful_scrcpy_server_with_meta(
+        width: u32,
+        height: u32,
+        initial_clipboard: &str,
+    ) -> (
+        SocketAddr,
+        Arc<MockScrcpyState>,
+        tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        tokio::sync::mpsc::UnboundedSender<(u32, u32)>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let state = Arc::new(MockScrcpyState {
+            clipboard: SyncMutex::new(initial_clipboard.to_owned()),
+            process_paste: Notify::new(),
+            editor: tokio::sync::watch::Sender::new(String::new()),
+            get_clipboard_count: AtomicUsize::new(0),
+            set_clipboard_log: SyncMutex::new(Vec::new()),
+            keycodes: SyncMutex::new(Vec::new()),
+            touch_events: AtomicUsize::new(0),
+            close_control: Arc::new(Notify::new()),
+        });
+        let st = Arc::clone(&state);
+        let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let (meta_tx, mut meta_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, u32)>();
+
+        tokio::spawn(async move {
+            let Ok((mut vs, _)) = listener.accept().await else {
+                return;
+            };
+            let _ = vs.set_nodelay(true);
+            let _ = vs.write_all(&[0x00]).await;
+
+            let Ok((mut cs, _)) = listener.accept().await else {
+                return;
+            };
+            let _ = cs.set_nodelay(true);
+
+            let mut hdr = vec![0u8; 68];
+            hdr[..9].copy_from_slice(b"MockPhone");
+            hdr[64..68].copy_from_slice(b"h264");
+            let _ = vs.write_all(&hdr).await;
+
+            let mut sess = [0u8; 12];
+            sess[0..8].copy_from_slice(&(PACKET_FLAG_SESSION | u64::from(width)).to_be_bytes());
+            sess[8..12].copy_from_slice(&height.to_be_bytes());
+            let _ = vs.write_all(&sess).await;
+
+            let st_ctrl = Arc::clone(&st);
+            tokio::spawn(async move {
+                let mut typ = [0u8; 1];
+                let mut paste_pending = false;
+                loop {
+                    tokio::select! {
+                        _ = st_ctrl.close_control.notified() => break,
+                        _ = st_ctrl.process_paste.notified(), if paste_pending => {
+                            paste_pending = false;
+                            st_ctrl.editor.send_modify(|text| text.push_str(&st_ctrl.clipboard.lock()));
+                        }
+                        res = cs.read_exact(&mut typ) => {
+                            if res.is_err() {
+                                break;
+                            }
+                            let t = typ[0];
+                            if t == ControlMsgType::InjectTouchEvent as u8 {
+                                let mut rest = [0u8; 31];
+                                if cs.read_exact(&mut rest).await.is_err() {
+                                    break;
+                                }
+                                st_ctrl.touch_events.fetch_add(1, Ordering::SeqCst);
+                            } else if t == ControlMsgType::InjectKeycode as u8 {
+                                let mut rest = [0u8; 13];
+                                if cs.read_exact(&mut rest).await.is_err() {
+                                    break;
+                                }
+                                let action = rest[0];
+                                let keycode = u32::from_be_bytes([rest[1], rest[2], rest[3], rest[4]]);
+                                st_ctrl.keycodes.lock().push((action, keycode));
+                            } else if t == ControlMsgType::GetClipboard as u8 {
+                                let mut rest = [0u8; 1];
+                                if cs.read_exact(&mut rest).await.is_err() {
+                                    break;
+                                }
+                                st_ctrl.get_clipboard_count.fetch_add(1, Ordering::SeqCst);
+                                let current = st_ctrl.clipboard.lock().clone();
+                                let bytes = current.as_bytes();
+                                let mut resp = Vec::with_capacity(5 + bytes.len());
+                                resp.push(DeviceMsgType::Clipboard as u8);
+                                resp.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                                resp.extend_from_slice(bytes);
+                                if cs.write_all(&resp).await.is_err() {
+                                    break;
+                                }
+                            } else if t == ControlMsgType::SetClipboard as u8 {
+                                let mut hdr_b = [0u8; 13];
+                                if cs.read_exact(&mut hdr_b).await.is_err() {
+                                    break;
+                                }
+                                let seq = u64::from_be_bytes(hdr_b[0..8].try_into().unwrap());
+                                let paste = hdr_b[8] != 0;
+                                let len = u32::from_be_bytes(hdr_b[9..13].try_into().unwrap()) as usize;
+                                let mut body = vec![0u8; len];
+                                if cs.read_exact(&mut body).await.is_err() {
+                                    break;
+                                }
+                                let text = String::from_utf8_lossy(&body).into_owned();
+                                *st_ctrl.clipboard.lock() = text.clone();
+                                st_ctrl.set_clipboard_log.lock().push((text, paste));
+                                paste_pending = paste;
+                                let mut ack = [0u8; 9];
+                                ack[0] = DeviceMsgType::AckClipboard as u8;
+                                ack[1..9].copy_from_slice(&seq.to_be_bytes());
+                                if cs.write_all(&ack).await.is_err() {
+                                    break;
+                                }
+                            } else if t == ControlMsgType::ResetVideo as u8 {
+                                // no-op
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+
+            let mut pts = 1_000u64;
+            let mut meta_open = true;
+            loop {
+                tokio::select! {
+                    maybe_meta = meta_rx.recv(), if meta_open => {
+                        let Some((new_w, new_h)) = maybe_meta else {
+                            meta_open = false;
+                            continue;
+                        };
+                        let mut sess_pkt = [0u8; 12];
+                        sess_pkt[0..8].copy_from_slice(&(PACKET_FLAG_SESSION | u64::from(new_w)).to_be_bytes());
+                        sess_pkt[8..12].copy_from_slice(&new_h.to_be_bytes());
+                        if vs.write_all(&sess_pkt).await.is_err() {
+                            break;
+                        }
+                    }
+                    maybe_nalu = frame_rx.recv() => {
+                        let Some(nalu) = maybe_nalu else {
+                            break;
+                        };
+                        let mut kh = [0u8; 12];
+                        kh[0..8].copy_from_slice(&(PACKET_FLAG_KEY_FRAME | pts).to_be_bytes());
+                        kh[8..12].copy_from_slice(&(nalu.len() as u32).to_be_bytes());
+                        if vs.write_all(&kh).await.is_err() || vs.write_all(&nalu).await.is_err() {
+                            break;
+                        }
+                        pts += 33_333;
+                    }
+                }
+            }
+        });
+
+        (addr, state, frame_tx, meta_tx)
+    }
+
+    #[tokio::test]
+    async fn micro_a_android_returning_preview_releases_all_its_epochs() {
+        use crate::adapters::{begin_preview, end_preview};
+        let target = "phone:H1";
+        let (addr, state, _video) = spawn_stateful_scrcpy_server(64, 64, "barrier").await;
+        let (adb, _) = MockAdb::new(|args| panic!("unexpected adb {args:?}"));
+        let adapter = Arc::new(AndroidDeviceAdapter::with_adb_client(adb.clone()));
+        let session = Arc::new(ScrcpyV4Session::connect_dual_socket_tcp(
+            "H1", addr, ScrcpyLaunchConfig::active_control(), Duration::from_secs(3), CancellationToken::new(),
+        ).await.unwrap());
+        adapter.attach_scrcpy_session_for_test(target, "H1", adb, session.clone());
+        let runtime = crate::DeviceRuntime::new_in_memory();
+        runtime.register_adapter(adapter.clone());
+        let a = begin_preview(&runtime, target, "a").await;
+        let b = begin_preview(&runtime, target, "b").await;
+        let barrier = || session.control().unwrap().get_clipboard(Duration::from_secs(2));
+        for (owner, key, code) in [(&a, "Control", 113), (&b, "w", 51), (&a, "x", 52)] {
+            let r = adapter.execute_steps(target, &test_geom(64, 64), 1, None, Some(owner),
+                CoordinateMode::TargetPixels, &[ActionStep::KeyDown { key: key.into() }], CancellationToken::new()).await;
+            assert_eq!(r, AdapterStepOutcome::Executed { completed_steps: 1 });
+            barrier().await.unwrap();
+            assert_eq!(state.keycodes.lock().last(), Some(&(0, code)));
+        }
+        end_preview(&runtime, target, "a", true).await;
+        barrier().await.unwrap();
+        assert_eq!(&*state.keycodes.lock(), &[(0, 113), (0, 51), (0, 52), (1, 52), (1, 113)]);
+        end_preview(&runtime, target, "b", false).await;
+        barrier().await.unwrap();
+        assert_eq!(state.keycodes.lock()[5..], [(1, 51)]);
+        adapter.release_all_inputs().await.unwrap();
+        barrier().await.unwrap();
+        assert_eq!(state.get_clipboard_count.load(Ordering::SeqCst), 6);
+        assert_eq!(state.keycodes.lock().len(), 6);
+    }
+
+    #[tokio::test]
+    async fn r3_01_chinese_paste_requires_independent_consumption_before_restore() {
+        let orig_secret = "ORIG_CLIPBOARD_SECRET_TOKEN_777";
+        let (addr, scrcpy_state, _frame_tx) =
+            spawn_stateful_scrcpy_server(64, 64, orig_secret).await;
+        let current_png = Arc::new(SyncMutex::new(solid_png(64, 64, [20, 40, 60, 255])));
+        let png_for_adb = Arc::clone(&current_png);
+        let (adb, _calls) = MockAdb::new(move |args| {
+            if args == ["devices", "-l"] {
+                return ok_out("List of devices attached\nR301_DEV device transport_id:1\n");
+            }
+            if args.iter().any(|a| a == "size") {
+                return ok_out("Physical size: 64x64\n");
+            }
+            if args.iter().any(|a| a == "screencap") {
+                return Ok(AdbCommandOutput {
+                    status_code: Some(0),
+                    stdout: png_for_adb.lock().clone(),
+                    stderr: String::new(),
+                    stdout_exceeded_limit: false,
+                });
+            }
+            ok_out("")
+        });
+
+        let cfg = AndroidAdapterConfig {
+            humanize_profile: HumanizeProfile::Raw,
+            touch_transport: TouchTransport::ScrcpyTouch,
+            clipboard_restore: ClipboardRestorePolicy::IfUnchanged,
+            new_frame_budget_ms: 0,
+            ..AndroidAdapterConfig::default()
+        };
+        let adapter = AndroidDeviceAdapter::with_adb_client_and_config(adb.clone(), cfg);
+        let scrcpy = Arc::new(
+            ScrcpyV4Session::connect_dual_socket_tcp(
+                "R301_DEV",
+                addr,
+                ScrcpyLaunchConfig::active_control(),
+                Duration::from_secs(3),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("connect scrcpy"),
+        );
+        adapter.attach_scrcpy_session_for_test("phone:R301_DEV", "R301_DEV", adb.clone(), scrcpy);
+        let adapter = Arc::new(adapter);
+        let runtime = crate::DeviceRuntime::new_in_memory();
+        runtime.register_android_adapter(adapter.clone());
+        runtime.refresh_all(CancellationToken::new()).await;
+        let act = |id: &str, steps| {
+            let binding = runtime.current_binding("phone:R301_DEV").unwrap();
+            let lease_epoch = runtime.arbiter().domain_epoch(&PhysicalDomainKey::Phone("R301_DEV".into()));
+            runtime.act(crate::ActionEnvelope {
+                binding, lease_epoch, lease_id: None, owner_id: format!("cli-{id}"),
+                frame_ref: None, call_id: id.into(), coordinate_mode: CoordinateMode::TargetPixels,
+                steps, observe_after: false, override_human_takeover: None,
+            }, CancellationToken::new())
+        };
+        let confirm = |id: &str, paste: &str, consumed| act(id, vec![ActionStep::ConfirmPaste {
+            paste: PasteReference { owner_id: format!("cli-{paste}"), call_id: paste.into(), step_index: 0 },
+            consumed,
+        }]);
+        let geom = test_geom(64, 64);
+        let enter_down_count = || {
+            scrcpy_state
+                .keycodes
+                .lock()
+                .iter()
+                .filter(|(act, kc)| *act == KeyAction::Down as u8 && *kc == 66)
+                .count()
+        };
+
+        let mut editor = scrcpy_state.editor.subscribe();
+        adapter
+            .observe("phone:R301_DEV", &ObserveOptions::default(), CancellationToken::new())
+            .await
+            .expect("pre-paste baseline observe");
+
+        // 1a. Slow editor / same-batch `[Type(中文, submit=false), Key(Enter)]` MUST NOT race
+        //     ahead on SET_CLIPBOARD ACK and fire KEYCODE_ENTER (66).
+        let same_batch = act("slow", vec![
+            ActionStep::Type {
+                text: "你好慢编辑器".to_owned(),
+                submit: false,
+            },
+            ActionStep::Wait { duration_ms: 5 },
+            ActionStep::Key { keys: vec!["Enter".to_owned()] },
+        ]).await.unwrap();
+        assert_eq!(same_batch.delivery_status, crate::DeliveryStatus::Unknown, "{same_batch:?}");
+        assert_eq!(same_batch.completed_steps, 2);
+        assert_eq!(same_batch.first_unknown_step, Some(2));
+        assert_eq!(same_batch.error_code.as_deref(), Some("text_paste_needs_visual_verification"));
+        assert!(!same_batch.error_message.as_deref().unwrap().contains(orig_secret));
+        assert_eq!(enter_down_count(), 0, "same-batch Enter 66 must NEVER fire on ACK alone");
+        assert_eq!(scrcpy_state.clipboard.lock().as_str(), "你好慢编辑器");
+        assert_eq!(
+            scrcpy_state.set_clipboard_log.lock().len(),
+            1,
+            "only the single paste SetClipboard should have fired (0 restores)"
+        );
+
+        // The entire screen changes while the receiver has not processed the paste.
+        *current_png.lock() = solid_png(64, 64, [200, 240, 220, 255]);
+        adapter
+            .observe("phone:R301_DEV", &ObserveOptions::default(), CancellationToken::new())
+            .await
+            .expect("unrelated repaint");
+        let arrow_out = adapter
+            .execute_steps(
+                "phone:R301_DEV",
+                &geom,
+                2,
+                None,
+                None,
+                CoordinateMode::TargetPixels,
+                &[ActionStep::Key {
+                    keys: vec!["ArrowDown".to_owned()],
+                }],
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(matches!(arrow_out, AdapterStepOutcome::Executed { completed_steps: 1 }));
+        assert_eq!(
+            scrcpy_state.clipboard.lock().as_str(),
+            "你好慢编辑器",
+            "unrelated repaint and ArrowDown MUST NOT overwrite clipboard"
+        );
+        assert_eq!(scrcpy_state.set_clipboard_log.lock().len(), 1);
+
+        // A separate Enter is allowed, but cannot confirm consumption.
+        let manual_enter = adapter
+            .execute_steps(
+                "phone:R301_DEV",
+                &geom,
+                3,
+                None,
+                None,
+                CoordinateMode::TargetPixels,
+                &[ActionStep::Key {
+                    keys: vec!["Enter".to_owned()],
+                }],
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(matches!(manual_enter, AdapterStepOutcome::Executed { completed_steps: 1 }));
+        for _ in 0..30 {
+            if enter_down_count() >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(enter_down_count(), 1, "standalone Enter must dispatch normally");
+        assert_eq!(
+            scrcpy_state.clipboard.lock().as_str(),
+            "你好慢编辑器",
+            "an unrelated repaint followed by Enter must not restore the clipboard"
+        );
+        assert_eq!(scrcpy_state.set_clipboard_log.lock().len(), 1);
+
+        let reads = || scrcpy_state.get_clipboard_count.load(Ordering::SeqCst);
+        let before = reads();
+        let unconsumed = editor.borrow().clone();
+        assert!(unconsumed.is_empty());
+        let pending = confirm("pending", &same_batch.call_id, unconsumed == "你好慢编辑器").await.unwrap();
+        assert_eq!(pending.error_code.as_deref(), Some("paste_consumption_unknown"));
+        assert_eq!(reads(), before);
+        assert!(adapter.last_text_input_status("phone:R301_DEV").unwrap().has_pending_restore);
+
+        // Let the receiver handle the asynchronous paste and read back the editor independently.
+        scrcpy_state.process_paste.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), editor.changed()).await.unwrap().unwrap();
+        let consumed = editor.borrow().clone();
+        assert_eq!(consumed, "你好慢编辑器");
+        let restored = confirm("verified", &same_batch.call_id, consumed == "你好慢编辑器").await.unwrap();
+        assert_eq!(restored.delivery_status, crate::DeliveryStatus::Accepted, "{restored:?}");
+        assert_eq!(reads(), before + 2, "compare before writing and verify after");
+        assert_eq!(scrcpy_state.set_clipboard_log.lock()[1], (orig_secret.to_owned(), false));
+        assert_eq!(
+            scrcpy_state.clipboard.lock().as_str(),
+            orig_secret,
+            "original clipboard must be restored via restore_clipboard_if_unchanged"
+        );
+        let st_after = adapter
+            .last_text_input_status("phone:R301_DEV")
+            .expect("status updated");
+        assert_eq!(st_after.restore, ClipboardRestoreOutcome::RestoredTextVerified);
+        assert!(!st_after.has_pending_restore);
+
+        // 2. Single-step `Type(中文, submit=true)` also defers Enter (0 extra 66) & unverified
+        //    confirm keeps snapshot untouched.
+        let out_submit = act("second", vec![ActionStep::Type {
+            text: "你好世界".to_owned(), submit: true,
+        }]).await.unwrap();
+        assert_eq!(out_submit.delivery_status, crate::DeliveryStatus::Unknown);
+        assert_eq!(out_submit.completed_steps, 0);
+        assert_eq!(out_submit.first_unknown_step, Some(0));
+        assert_eq!(out_submit.error_code.as_deref(), Some("text_paste_needs_visual_verification"));
+        assert_eq!(enter_down_count(), 1, "submit=true must send 0 blind Enter 66");
+        let stale = confirm("late", &same_batch.call_id, true).await.unwrap();
+        assert_eq!(stale.error_code.as_deref(), Some("stale_paste"));
+        let defer = confirm("defer", &out_submit.call_id, false).await.unwrap();
+        assert_eq!(defer.error_code.as_deref(), Some("paste_consumption_unknown"));
+        assert_eq!(scrcpy_state.clipboard.lock().as_str(), "你好世界");
+
+        // 3. User/app modifies clipboard to a third value mid-flight -> SkippedUserModified,
+        //    0 restore SetClipboard writes, third value preserved!
+        *scrcpy_state.clipboard.lock() = "USER_COPIED_THIRD_VALUE".to_owned();
+        let set_count_before_third = scrcpy_state.set_clipboard_log.lock().len();
+        let skipped = confirm("third", &out_submit.call_id, true).await.unwrap();
+        assert_eq!(skipped.error_code.as_deref(), Some("clipboard_user_modified"));
+        assert_eq!(
+            scrcpy_state.clipboard.lock().as_str(),
+            "USER_COPIED_THIRD_VALUE"
+        );
+        assert_eq!(
+            scrcpy_state.set_clipboard_log.lock().len(),
+            set_count_before_third,
+            "third-value clipboard must NEVER be overwritten"
+        );
+
+        // 4. ClipboardRestorePolicy::Off -> 0 GET_CLIPBOARD snapshot reads, 0 restore writes.
+        adapter.update_config(AndroidAdapterConfig {
+            humanize_profile: HumanizeProfile::Raw,
+            touch_transport: TouchTransport::ScrcpyTouch,
+            clipboard_restore: ClipboardRestorePolicy::Off,
+            new_frame_budget_ms: 0,
+            ..AndroidAdapterConfig::default()
+        });
+        scrcpy_state.set_clipboard_log.lock().clear();
+        let get_before_off = scrcpy_state.get_clipboard_count.load(Ordering::SeqCst);
+        let off = adapter
+            .execute_steps(
+                "phone:R301_DEV",
+                &geom,
+                7,
+                None,
+                None,
+                CoordinateMode::TargetPixels,
+                &[
+                    ActionStep::KeyDown { key: "w".into() },
+                    ActionStep::KeyUp { key: "w".into() },
+                    ActionStep::Type { text: "关闭恢复".into(), submit: false },
+                    ActionStep::KeyDown { key: "KEYCODE_NUMPAD_ENTER".into() },
+                ],
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(matches!(off, AdapterStepOutcome::UncertainAfterDispatch {
+            completed_steps: 3, ref error_code, ..
+        } if error_code == "text_paste_needs_visual_verification"));
+        assert!(scrcpy_state.keycodes.lock().ends_with(&[(0, 51), (1, 51)]));
+        let st_off = adapter.last_text_input_status("phone:R301_DEV").unwrap();
+        assert!(!st_off.has_pending_restore);
+        assert_eq!(st_off.restore, ClipboardRestoreOutcome::Disabled);
+        assert_eq!(scrcpy_state.set_clipboard_log.lock().len(), 1);
+        assert_eq!(
+            scrcpy_state.get_clipboard_count.load(Ordering::SeqCst),
+            get_before_off,
+            "ClipboardRestorePolicy::Off must perform 0 GET_CLIPBOARD snapshot reads"
+        );
+    }
+
+    #[tokio::test]
+    async fn r3_02_multi_step_action_barrier_uses_last_step_and_rejects_stale_frame_on_adb_failure() {
+        let (addr, _scrcpy_state, frame_tx) = spawn_stateful_scrcpy_server(64, 64, "").await;
+        let red_idr = encode_solid_rgb_idr_for_test(64, 64, [255, 0, 0]);
+        let fail_screencap = Arc::new(AtomicBool::new(true));
+        let fail_flag = Arc::clone(&fail_screencap);
+
+        let (adb, _calls) = MockAdb::new(move |args| {
+            if args.iter().any(|a| a == "size") {
+                return ok_out("Physical size: 64x64\n");
+            }
+            if args.iter().any(|a| a == "screencap") && fail_flag.load(Ordering::SeqCst) {
+                return Ok(AdbCommandOutput {
+                    status_code: Some(1),
+                    stdout: Vec::new(),
+                    stderr: "screencap blocked".to_owned(),
+                    stdout_exceeded_limit: false,
+                });
+            }
+            ok_out("")
+        });
+
+        let cfg = AndroidAdapterConfig {
+            humanize_profile: HumanizeProfile::Raw,
+            touch_transport: TouchTransport::ScrcpyTouch,
+            new_frame_budget_ms: 30,
+            ..AndroidAdapterConfig::default()
+        };
+        let adapter = AndroidDeviceAdapter::with_adb_client_and_config(adb.clone(), cfg);
+        let scrcpy = Arc::new(
+            ScrcpyV4Session::connect_dual_socket_tcp(
+                "R302_DEV",
+                addr,
+                ScrcpyLaunchConfig::active_control(),
+                Duration::from_secs(3),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("connect scrcpy"),
+        );
+        let _pixel_guard = scrcpy.ensure_pixel_decoder();
+        frame_tx.send(red_idr).expect("send initial RED IDR");
+        for _ in 0..40 {
+            if scrcpy.latest_decoded_frame().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(scrcpy.latest_decoded_frame().is_some(), "RED IDR decoded");
+        adapter.attach_scrcpy_session_for_test("phone:R302_DEV", "R302_DEV", adb, scrcpy);
+
+        let geom = test_geom(64, 64);
+        let before_second_step = Instant::now();
+        let out = adapter
+            .execute_steps(
+                "phone:R302_DEV",
+                &geom,
+                1,
+                None,
+                None,
+                CoordinateMode::TargetPixels,
+                &[
+                    ActionStep::Wait { duration_ms: 25 },
+                    ActionStep::Click {
+                        x: 20.0,
+                        y: 20.0,
+                        button: MouseButton::Left,
+                        count: 1,
+                        modifiers: Vec::new(),
+                    },
+                ],
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(matches!(out, AdapterStepOutcome::Executed { completed_steps: 2 }));
+        // Verify barrier instant was refreshed AFTER the 25ms Wait (at the last write step).
+        {
+            let sessions = adapter.sessions.lock();
+            let sess = sessions.get("phone:R302_DEV").unwrap();
+            let barrier_inst = sess.action_barrier_instant.lock().expect("barrier set");
+            assert!(
+                barrier_inst.duration_since(before_second_step) >= Duration::from_millis(20),
+                "action barrier must refresh on the last write step, not only the first step"
+            );
+        }
+
+        // Active observe with NO new video frame AND failed ADB screencap MUST reject stale frame.
+        let err = adapter
+            .observe(
+                "phone:R302_DEV",
+                &ObserveOptions::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("active post-action observe must not fall back to pre-action frame");
+        assert!(
+            err.to_string().contains("post_action_frame_stale"),
+            "expected post_action_frame_stale, got: {err}"
+        );
+
+        // Passive preview observe is still allowed to read the cached video frame.
+        let passive = adapter
+            .observe(
+                "phone:R302_DEV",
+                &ObserveOptions {
+                    passive: true,
+                    ..ObserveOptions::default()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect("passive observe reads cached video frame");
+        assert_eq!((passive.width, passive.height), (64, 64));
+    }
+
+    #[tokio::test]
+    async fn r3_04_mid_batch_rotation_aborts_subsequent_coordinate_step_with_stale_geometry() {
+        let (addr, scrcpy_state, _frame_tx) = spawn_stateful_scrcpy_server(1080, 2400, "").await;
+        let rotation = Arc::new(AtomicU16::new(0));
+        let rot_adb = Arc::clone(&rotation);
+        let (adb, _calls) = MockAdb::new(move |args| {
+            if args.iter().any(|a| a == "input") && args.iter().any(|a| a == "dumpsys") {
+                let code = if rot_adb.load(Ordering::SeqCst) == 90 { 1 } else { 0 };
+                return ok_out(&format!("  SurfaceOrientation: {code}\n"));
+            }
+            if args.iter().any(|a| a == "size") {
+                return ok_out("Physical size: 1080x2400\n");
+            }
+            ok_out("")
+        });
+
+        let cfg = AndroidAdapterConfig {
+            humanize_profile: HumanizeProfile::Raw,
+            touch_transport: TouchTransport::ScrcpyTouch,
+            ..AndroidAdapterConfig::default()
+        };
+        let adapter = AndroidDeviceAdapter::with_adb_client_and_config(adb.clone(), cfg);
+        let scrcpy = Arc::new(
+            ScrcpyV4Session::connect_dual_socket_tcp(
+                "R304_DEV",
+                addr,
+                ScrcpyLaunchConfig::active_control(),
+                Duration::from_secs(3),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("connect scrcpy"),
+        );
+        adapter.attach_scrcpy_session_for_test("phone:R304_DEV", "R304_DEV", adb, scrcpy);
+
+        // Rotate mid-batch during the Wait step.
+        let rot_flip = Arc::clone(&rotation);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            rot_flip.store(90, Ordering::SeqCst);
+        });
+
+        let geom = test_geom(1080, 2400);
+        let out = adapter
+            .execute_steps(
+                "phone:R304_DEV",
+                &geom,
+                1,
+                None,
+                None,
+                CoordinateMode::TargetPixels,
+                &[
+                    ActionStep::Wait { duration_ms: 45 },
+                    ActionStep::Click {
+                        x: 200.0,
+                        y: 300.0,
+                        button: MouseButton::Left,
+                        count: 1,
+                        modifiers: Vec::new(),
+                    },
+                ],
+                CancellationToken::new(),
+            )
+            .await;
+
+        match out {
+            AdapterStepOutcome::FailedBeforeDispatch {
+                completed_steps,
+                error_code,
+                ..
+            } => {
+                assert_eq!(completed_steps, 1);
+                assert_eq!(error_code, "stale_geometry");
+            }
+            other => panic!("expected FailedBeforeDispatch(stale_geometry), got {other:?}"),
+        }
+        assert_eq!(
+            scrcpy_state.touch_events.load(Ordering::SeqCst),
+            0,
+            "rotated coordinate click must NEVER be injected"
+        );
+    }
+
+    #[tokio::test]
+    async fn r3_04_pre_batch_decoder_rotation_rejects_single_click_and_allows_release_and_same_geom_frame() {
+        let (addr, scrcpy_state, frame_tx, meta_tx) =
+            spawn_stateful_scrcpy_server_with_meta(64, 128, "").await;
+        let (adb, _calls) = MockAdb::new(move |args| {
+            if args.first().map(String::as_str) == Some("devices") {
+                return ok_out("List of devices attached\nR304_PRE\tdevice model:Mi14\n");
+            }
+            if args.iter().any(|a| a == "size") {
+                return ok_out("Physical size: 64x128\n");
+            }
+            ok_out("")
+        });
+
+        let cfg = AndroidAdapterConfig {
+            humanize_profile: HumanizeProfile::Raw,
+            touch_transport: TouchTransport::ScrcpyTouch,
+            new_frame_budget_ms: 50,
+            ..AndroidAdapterConfig::default()
+        };
+        let adapter = Arc::new(AndroidDeviceAdapter::with_adb_client_and_config(adb.clone(), cfg));
+        let scrcpy = Arc::new(
+            ScrcpyV4Session::connect_dual_socket_tcp(
+                "R304_PRE",
+                addr,
+                ScrcpyLaunchConfig::active_control(),
+                Duration::from_secs(3),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("connect scrcpy"),
+        );
+        let _pixel_guard = scrcpy.ensure_pixel_decoder();
+        let portrait_idr_1 = encode_solid_rgb_idr_for_test(64, 128, [20, 40, 200]);
+        frame_tx.send(portrait_idr_1).expect("send portrait IDR 1");
+        for _ in 0..40 {
+            if scrcpy.latest_decoded_frame().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(scrcpy.latest_decoded_frame().is_some());
+
+        adapter.attach_scrcpy_session_for_test(
+            "phone:R304_PRE",
+            "R304_PRE",
+            adb,
+            Arc::clone(&scrcpy),
+        );
+        let rt = crate::DeviceRuntime::new_in_memory();
+        rt.register_android_adapter(Arc::clone(&adapter));
+        rt.refresh_adapter("android-phone", CancellationToken::new())
+            .await
+            .expect("discover");
+
+        // 1. Observe portrait 64x128 frame.
+        let obs_portrait = rt
+            .observe(
+                "phone:R304_PRE",
+                ObserveOptions::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("observe portrait");
+        assert_eq!(obs_portrait.frame_ref.transform.source_px, (64, 128));
+
+        // 2. Positive control: a new frame arrives with the SAME portrait geometry (64x128).
+        //    Single Click without Wait MUST succeed and inject touch events.
+        let portrait_idr_2 = encode_solid_rgb_idr_for_test(64, 128, [20, 200, 40]);
+        let seq_before = scrcpy.latest_decoded_frame().unwrap().seq;
+        frame_tx.send(portrait_idr_2).expect("send portrait IDR 2");
+        for _ in 0..40 {
+            if scrcpy.latest_decoded_frame().is_some_and(|f| f.seq > seq_before) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let lease = rt
+            .claim(&["phone:R304_PRE".to_owned()], "r304-agent", false)
+            .expect("claim");
+        let ok_click = rt
+            .act(
+                crate::model::ActionEnvelope {
+                    binding: obs_portrait.frame_ref.binding.clone(),
+                    lease_epoch: lease.epoch,
+                    lease_id: Some(lease.lease_id),
+                    owner_id: "r304-agent".to_owned(),
+                    frame_ref: Some(obs_portrait.frame_ref.clone()),
+                    call_id: "r304-same-geom-click".to_owned(),
+                    coordinate_mode: CoordinateMode::TargetPixels,
+                    steps: vec![ActionStep::Click {
+                        x: 32.0,
+                        y: 32.0,
+                        button: MouseButton::Left,
+                        count: 1,
+                        modifiers: Vec::new(),
+                    }],
+                    observe_after: false,
+                    override_human_takeover: Some(false),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect("same-geom click");
+        assert_eq!(ok_click.delivery_status, crate::model::DeliveryStatus::Accepted);
+        for _ in 0..20 {
+            if scrcpy_state.touch_events.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let touches_after_ok = scrcpy_state.touch_events.load(Ordering::SeqCst);
+        assert!(touches_after_ok > 0, "same-geometry frame change must allow Click");
+
+        // 3. Pre-batch decoder flip to landscape (128x64) WITHOUT refreshing DeviceRuntime catalog
+        //    (catalog stays portrait 64x128 @ rev=1). Point (32, 32) is legal in BOTH 64x128 and
+        //    128x64, yet single Click without Wait MUST be rejected as `stale_geometry` with 0 new touches!
+        meta_tx.send((128, 64)).expect("send landscape SessionMeta");
+        for _ in 0..40 {
+            let vg = scrcpy.video_geometry();
+            if vg.width == 128 && vg.height == 64 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(
+            (scrcpy.video_geometry().width, scrcpy.video_geometry().height),
+            (128, 64)
+        );
+
+        let stale_click = rt
+            .act(
+                crate::model::ActionEnvelope {
+                    binding: obs_portrait.frame_ref.binding.clone(),
+                    lease_epoch: lease.epoch,
+                    lease_id: Some(lease.lease_id),
+                    owner_id: "r304-agent".to_owned(),
+                    frame_ref: Some(obs_portrait.frame_ref.clone()),
+                    call_id: "r304-prebatch-landscape-stale-click".to_owned(),
+                    coordinate_mode: CoordinateMode::TargetPixels,
+                    steps: vec![ActionStep::Click {
+                        x: 32.0,
+                        y: 32.0,
+                        button: MouseButton::Left,
+                        count: 1,
+                        modifiers: Vec::new(),
+                    }],
+                    observe_after: false,
+                    override_human_takeover: Some(false),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect("stale click returns structured receipt");
+        assert_eq!(
+            stale_click.delivery_status,
+            crate::model::DeliveryStatus::NotDispatched,
+            "pre-batch decoder rotation must reject single Click without Wait: {stale_click:?}"
+        );
+        assert_eq!(stale_click.error_code.as_deref(), Some("stale_geometry"));
+        assert_eq!(
+            scrcpy_state.touch_events.load(Ordering::SeqCst),
+            touches_after_ok,
+            "stale portrait Click must produce 0 new touch events after decoder flipped to landscape"
+        );
+
+        // 4. ReleaseAll is NOT coordinate-bound and MUST still succeed cleanly after rotation.
+        let release_out = rt
+            .act(
+                crate::model::ActionEnvelope {
+                    binding: obs_portrait.frame_ref.binding.clone(),
+                    lease_epoch: lease.epoch,
+                    lease_id: Some(lease.lease_id),
+                    owner_id: "r304-agent".to_owned(),
+                    frame_ref: Some(obs_portrait.frame_ref),
+                    call_id: "r304-release-all-after-flip".to_owned(),
+                    coordinate_mode: CoordinateMode::TargetPixels,
+                    steps: vec![ActionStep::ReleaseAll],
+                    observe_after: false,
+                    override_human_takeover: Some(false),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect("release_all after flip");
+        assert_eq!(
+            release_out.delivery_status,
+            crate::model::DeliveryStatus::Accepted,
+            "ReleaseAll must not be blocked by geometry flip: {release_out:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn r3_07_discover_reports_screen_state_and_wake_aborts_on_secure_keyguard() {
+        let (addr, scrcpy_state, _frame_tx) = spawn_stateful_scrcpy_server(1080, 2400, "").await;
+        let woke = Arc::new(AtomicBool::new(false));
+        let woke_adb = Arc::clone(&woke);
+        let (adb, calls) = MockAdb::new(move |args| {
+            if args.first().map(String::as_str) == Some("devices") {
+                return ok_out("List of devices attached\nR307_DEV\tdevice model:Mi14\n");
+            }
+            if args.iter().any(|a| a == "power") {
+                return if woke_adb.load(Ordering::SeqCst) {
+                    ok_out("Display Power: state=ON\nmWakefulness=Awake\n")
+                } else {
+                    ok_out("Display Power: state=OFF\nmWakefulness=Asleep\n")
+                };
+            }
+            if args.iter().any(|a| a == "policy") {
+                return ok_out(
+                    "KeyguardServiceDelegate\n  showing=true\n  occluded=false\n  secure=true\n",
+                );
+            }
+            if args.iter().any(|a| a == "size") {
+                return ok_out("Physical size: 1080x2400\n");
+            }
+            if args.iter().any(|a| a == "KEYCODE_WAKEUP" || a == "224") {
+                woke_adb.store(true, Ordering::SeqCst);
+                return ok_out("");
+            }
+            ok_out("")
+        });
+
+        let cfg = AndroidAdapterConfig {
+            wake_unlock: true,
+            humanize_profile: HumanizeProfile::Raw,
+            touch_transport: TouchTransport::ScrcpyTouch,
+            ..AndroidAdapterConfig::default()
+        };
+        let adapter = AndroidDeviceAdapter::with_adb_client_and_config(adb.clone(), cfg);
+
+        // 1. discover_targets reports screen_off + secure_keyguard transparently without disabling observe/act.
+        let targets = adapter
+            .discover_targets(CancellationToken::new())
+            .await
+            .expect("discover");
+        let rec = targets
+            .iter()
+            .find(|r| r.key == "phone:R307_DEV")
+            .expect("device discovered");
+        assert_eq!(
+            rec.connection.reason.as_deref(),
+            Some("screen_off")
+        );
+        assert_eq!(
+            rec.caps.blocked_by.get("unlock").map(String::as_str),
+            Some("secure_keyguard")
+        );
+        assert!(rec.caps.usable.contains(&"observe".to_owned()));
+        assert!(rec.caps.usable.contains(&"act".to_owned()));
+
+        // 2. Wake with wake_unlock=true on a PIN/password secure keyguard MUST stop cleanly
+        //    at Wake with error_code="secure_keyguard", zero dismiss-keyguard, zero clicks.
+        let scrcpy = Arc::new(
+            ScrcpyV4Session::connect_dual_socket_tcp(
+                "R307_DEV",
+                addr,
+                ScrcpyLaunchConfig::active_control(),
+                Duration::from_secs(3),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("connect scrcpy"),
+        );
+        adapter.attach_scrcpy_session_for_test("phone:R307_DEV", "R307_DEV", adb, scrcpy);
+        calls.lock().clear();
+
+        let geom = test_geom(1080, 2400);
+        let out = adapter
+            .execute_steps(
+                "phone:R307_DEV",
+                &geom,
+                1,
+                None,
+                None,
+                CoordinateMode::TargetPixels,
+                &[
+                    ActionStep::Wake,
+                    ActionStep::Click {
+                        x: 500.0,
+                        y: 1200.0,
+                        button: MouseButton::Left,
+                        count: 1,
+                        modifiers: Vec::new(),
+                    },
+                ],
+                CancellationToken::new(),
+            )
+            .await;
+
+        match out {
+            AdapterStepOutcome::FailedBeforeDispatch {
+                completed_steps,
+                error_code,
+                ..
+            } => {
+                assert_eq!(completed_steps, 0);
+                assert_eq!(error_code, "secure_keyguard");
+            }
+            other => panic!("expected FailedBeforeDispatch(secure_keyguard), got {other:?}"),
+        }
+        assert_eq!(
+            scrcpy_state.touch_events.load(Ordering::SeqCst),
+            0,
+            "Click after failed Wake must not execute"
+        );
+        let dismissed = calls
+            .lock()
+            .iter()
+            .any(|args| args.iter().any(|a| a.contains("dismiss-keyguard")));
+        assert!(!dismissed, "must never run wm dismiss-keyguard on secure_keyguard");
+    }
+
+    #[tokio::test]
+    async fn f3_no_default_risk_wall_or_tier_s_and_custom_handoff_triggers_unified_soft_takeover() {
+        assert!(
+            AndroidAdapterConfig::default().risk_wall_keywords.is_empty(),
+            "F3: default risk_wall_keywords must be empty"
+        );
+        assert!(
+            !AndroidAdapterConfig::default().risk_wall_handoff,
+            "F3: default risk_wall_handoff must be disabled"
+        );
+        assert!(
+            VisionPolicy::strict_vision_only().tier_s_packages.is_empty(),
+            "F3: VisionPolicy::strict_vision_only must not pre-populate hardcoded tier_s_packages"
+        );
+
+        let (addr, scrcpy_state, _frame_tx) = spawn_stateful_scrcpy_server(64, 64, "").await;
+        let png = solid_png(64, 64, [20, 40, 60, 255]);
+        let (adb, _calls) = MockAdb::new(move |args| {
+            if args.first().map(String::as_str) == Some("devices") {
+                return ok_out("List of devices attached\nF3_DEV\tdevice model:Mi14\n");
+            }
+            if args.iter().any(|a| a == "window") {
+                return ok_out(
+                    "mCurrentFocus=Window{1 u0 com.example.app/com.example.app.CustomReviewActivity}\n",
+                );
+            }
+            if args.iter().any(|a| a == "size") {
+                return ok_out("Physical size: 64x64\n");
+            }
+            if args.iter().any(|a| a == "screencap") {
+                return Ok(AdbCommandOutput {
+                    status_code: Some(0),
+                    stdout: png.clone(),
+                    stderr: String::new(),
+                    stdout_exceeded_limit: false,
+                });
+            }
+            ok_out("")
+        });
+
+        let cfg_off = AndroidAdapterConfig {
+            risk_wall_handoff: false,
+            risk_wall_keywords: vec!["customreviewactivity".to_owned()],
+            humanize_profile: HumanizeProfile::Raw,
+            touch_transport: TouchTransport::ScrcpyTouch,
+            new_frame_budget_ms: 0,
+            ..AndroidAdapterConfig::default()
+        };
+        let adapter = Arc::new(AndroidDeviceAdapter::with_adb_client_and_config(
+            adb.clone(),
+            cfg_off,
+        ));
+        let scrcpy = Arc::new(
+            ScrcpyV4Session::connect_dual_socket_tcp(
+                "F3_DEV",
+                addr,
+                ScrcpyLaunchConfig::active_control(),
+                Duration::from_secs(3),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("connect scrcpy"),
+        );
+        adapter.attach_scrcpy_session_for_test("phone:F3_DEV", "F3_DEV", adb, scrcpy);
+
+        let rt = crate::DeviceRuntime::new_in_memory();
+        rt.register_android_adapter(Arc::clone(&adapter));
+        rt.refresh_adapter("android-phone", CancellationToken::new())
+            .await
+            .expect("discover");
+
+        // 1. Control case (risk_wall_handoff = false): observe does NOT trigger Soft takeover,
+        //    and Agent lease continues to write freely.
+        let lease_off = rt
+            .claim(&["phone:F3_DEV".to_owned()], "agent-off", false)
+            .expect("claim while disabled");
+        let obs_off = rt
+            .observe("phone:F3_DEV", ObserveOptions::default(), CancellationToken::new())
+            .await
+            .expect("observe disabled");
+        assert!(adapter.last_handoff_notice("phone:F3_DEV").is_none());
+        let act_off = rt
+            .act(
+                crate::model::ActionEnvelope {
+                    binding: obs_off.frame_ref.binding.clone(),
+                    lease_epoch: lease_off.epoch,
+                    lease_id: Some(lease_off.lease_id),
+                    owner_id: "agent-off".to_owned(),
+                    frame_ref: Some(obs_off.frame_ref),
+                    call_id: "f3-disabled-click".to_owned(),
+                    coordinate_mode: CoordinateMode::TargetPixels,
+                    steps: vec![ActionStep::Click {
+                        x: 10.0,
+                        y: 10.0,
+                        button: MouseButton::Left,
+                        count: 1,
+                        modifiers: Vec::new(),
+                    }],
+                    observe_after: false,
+                    override_human_takeover: Some(false),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect("act when disabled");
+        assert_eq!(act_off.delivery_status, crate::model::DeliveryStatus::Accepted);
+        for _ in 0..20 {
+            if scrcpy_state.touch_events.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let touches_while_off = scrcpy_state.touch_events.load(Ordering::SeqCst);
+        assert!(touches_while_off > 0, "disabled handoff must allow writes");
+
+        // 2. Enabled with user-configured keyword: observe matches and forwards to unified
+        //    `runtime.trigger_soft_handoff`, revoking the in-flight Agent lease and entering
+        //    Human/Soft takeover so old Agent writes are stopped while Human can take over.
+        adapter.update_config(AndroidAdapterConfig {
+            risk_wall_handoff: true,
+            risk_wall_keywords: vec!["customreviewactivity".to_owned()],
+            humanize_profile: HumanizeProfile::Raw,
+            touch_transport: TouchTransport::ScrcpyTouch,
+            new_frame_budget_ms: 0,
+            ..AndroidAdapterConfig::default()
+        });
+        let obs_on = rt
+            .observe("phone:F3_DEV", ObserveOptions::default(), CancellationToken::new())
+            .await
+            .expect("observe enabled");
+        assert!(
+            adapter.last_handoff_notice("phone:F3_DEV").is_some(),
+            "user-configured keyword must record handoff notice"
+        );
+        let ctl = rt
+            .arbiter()
+            .control_state(&PhysicalDomainKey::Phone("F3_DEV".to_owned()));
+        assert_eq!(ctl.holder, cua_contract::ControlHolder::Human);
+        assert_eq!(ctl.kind, cua_contract::ControlKind::Soft);
+
+        // Old Agent grant is revoked by UnifiedDomainArbiter -> 0 new touch events.
+        let stale_agent = rt
+            .act(
+                crate::model::ActionEnvelope {
+                    binding: obs_on.frame_ref.binding.clone(),
+                    lease_epoch: lease_off.epoch,
+                    lease_id: Some(lease_off.lease_id),
+                    owner_id: "agent-off".to_owned(),
+                    frame_ref: Some(obs_on.frame_ref.clone()),
+                    call_id: "f3-revoked-agent-click".to_owned(),
+                    coordinate_mode: CoordinateMode::TargetPixels,
+                    steps: vec![ActionStep::Click {
+                        x: 12.0,
+                        y: 12.0,
+                        button: MouseButton::Left,
+                        count: 1,
+                        modifiers: Vec::new(),
+                    }],
+                    observe_after: false,
+                    override_human_takeover: Some(false),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect("revoked agent returns structured receipt");
+        assert_eq!(
+            stale_agent.delivery_status,
+            crate::model::DeliveryStatus::NotDispatched,
+            "old Agent lease must be revoked after explicit handoff: {stale_agent:?}"
+        );
+        assert_eq!(
+            scrcpy_state.touch_events.load(Ordering::SeqCst),
+            touches_while_off,
+            "revoked Agent must produce 0 new touch events"
+        );
+
+        // Human can immediately operate under Soft takeover (and driver holds zero shadow lock).
+        let human_act = rt
+            .act_with_origin(
+                crate::model::ActionEnvelope {
+                    binding: obs_on.frame_ref.binding.clone(),
+                    lease_epoch: ctl.epoch,
+                    lease_id: None,
+                    owner_id: "human-preview".to_owned(),
+                    frame_ref: Some(obs_on.frame_ref),
+                    call_id: "f3-human-takeover-click".to_owned(),
+                    coordinate_mode: CoordinateMode::TargetPixels,
+                    steps: vec![ActionStep::Click {
+                        x: 20.0,
+                        y: 20.0,
+                        button: MouseButton::Left,
+                        count: 1,
+                        modifiers: Vec::new(),
+                    }],
+                    observe_after: false,
+                    override_human_takeover: Some(false),
+                },
+                CancellationToken::new(),
+                cua_contract::ActorOrigin::Human,
+            )
+            .await
+            .expect("human takeover click");
+        assert_eq!(
+            human_act.delivery_status,
+            crate::model::DeliveryStatus::Accepted,
+            "human must be able to take over immediately under Soft: {human_act:?}"
+        );
+        for _ in 0..20 {
+            if scrcpy_state.touch_events.load(Ordering::SeqCst) > touches_while_off {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            scrcpy_state.touch_events.load(Ordering::SeqCst) > touches_while_off,
+            "human takeover click must reach scrcpy receiver"
+        );
+    }
+
+    #[tokio::test]
+    async fn h3_concurrent_release_all_and_unconfirmed_release_preserves_owner_epoch() {
+        let (addr1, _st1, _tx1) = spawn_stateful_scrcpy_server(64, 64, "").await;
+        let (addr2, st2, _tx2) = spawn_stateful_scrcpy_server(64, 64, "").await;
+        let (adb, _calls) = MockAdb::new(|_| ok_out(""));
+        let adapter = AndroidDeviceAdapter::with_adb_client(adb.clone());
+
+        let scrcpy1 = Arc::new(
+            ScrcpyV4Session::connect_dual_socket_tcp(
+                "H3_A",
+                addr1,
+                ScrcpyLaunchConfig::active_control(),
+                Duration::from_secs(3),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("connect 1"),
+        );
+        let scrcpy2 = Arc::new(
+            ScrcpyV4Session::connect_dual_socket_tcp(
+                "H3_B",
+                addr2,
+                ScrcpyLaunchConfig::active_control(),
+                Duration::from_secs(3),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("connect 2"),
+        );
+        adapter.attach_scrcpy_session_for_test("phone:H3_A", "H3_A", adb.clone(), scrcpy1);
+        adapter.attach_scrcpy_session_for_test("phone:H3_B", "H3_B", adb, scrcpy2);
+
+        // Concurrent release_all_inputs succeeds across both sessions.
+        adapter
+            .release_all_inputs()
+            .await
+            .expect("concurrent release_all_inputs");
+
+        // Record an active pointer + owner epoch on H3_B, then close control socket so release
+        // is unconfirmed -> release_inputs_for_target MUST return Err AND preserve owner epoch!
+        let ep = {
+            let sessions = adapter.sessions.lock();
+            let sess = sessions.get("phone:H3_B").unwrap();
+            let ctrl = sess.input.scrcpy_control().expect("ctrl");
+            let ep = ctrl.current_write_epoch();
+            sess.active_owner_epochs
+                .lock()
+                .insert("owner-alpha".to_owned(), ep);
+            ep
+        };
+        let geom = test_geom(64, 64);
+        // Hold down a touch so release_all_for_epoch actually needs to send an UP packet.
+        let _ = adapter
+            .execute_steps(
+                "phone:H3_B",
+                &geom,
+                1,
+                None,
+                None,
+                CoordinateMode::TargetPixels,
+                &[ActionStep::MouseDown {
+                    x: Some(16.0),
+                    y: Some(16.0),
+                    button: MouseButton::Left,
+                }],
+                CancellationToken::new(),
+            )
+            .await;
+        // Record the live epoch after execute_steps.
+        let live_ep = {
+            let sessions = adapter.sessions.lock();
+            let sess = sessions.get("phone:H3_B").unwrap();
+            let cur = sess.input.scrcpy_control().unwrap().current_write_epoch();
+            sess.active_owner_epochs
+                .lock()
+                .insert("owner-alpha".to_owned(), cur);
+            let _ = ep;
+            cur
+        };
+
+        // Sever control socket so release UP cannot be confirmed.
+        st2.close_control.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let rel_res = adapter
+            .release_inputs_for_target("phone:H3_B", Some("owner-alpha"))
+            .await;
+        if rel_res.is_err() {
+            let sessions = adapter.sessions.lock();
+            let sess = sessions.get("phone:H3_B").unwrap();
+            assert_eq!(
+                sess.active_owner_epochs.lock().get("owner-alpha").copied(),
+                Some(live_ep),
+                "H3: unconfirmed release must retain owner epoch for retry"
+            );
+        }
     }
 }

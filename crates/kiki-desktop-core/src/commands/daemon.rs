@@ -10,7 +10,6 @@ use deskdive::{
         ipc::{CoreLocalIpcClient, IpcRequest, IpcResponse, LocalIpcClient},
     },
 };
-use rust_cua::redact::redact_text;
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -137,10 +136,7 @@ pub(super) async fn query_daemon_status_detail(
             ));
         }
         Ok(IpcResponse::Error { code, message }) => {
-            return Err(format!(
-                "本地守护服务返回错误（{code}）：{}",
-                redact_text(&message)
-            ));
+            return Err(format!("本地守护服务返回错误（{code}）：{message}"));
         }
         Ok(_) | Err(_) => {}
     }
@@ -154,11 +150,10 @@ pub(super) async fn query_daemon_status_detail(
             ))
         }
         Ok(CoreIpcResponse::Error { code, message }) => Err(format!(
-            "本地守护服务返回错误（{code:?}）：{}",
-            redact_text(&message)
+            "本地守护服务返回错误（{code:?}）：{message}"
         )),
         Ok(_) => Err("本地守护服务返回了意外的状态响应。".to_owned()),
-        Err(err) => Err(redact_text(&err.to_string())),
+        Err(err) => Err(err.to_string()),
     }
 }
 
@@ -173,7 +168,7 @@ async fn reset_terminated_daemon_session(ipc_endpoint: &Path) -> Result<(), Stri
     match client.request(IpcRequest::ResetSession).await {
         Ok(IpcResponse::Reset(_)) | Ok(IpcResponse::Accepted) => return Ok(()),
         Ok(IpcResponse::Error { code, message }) => {
-            tracing::warn!(%code, message = %redact_text(&message), "ResetSession via Form B IPC returned error");
+            tracing::warn!(%code, message = %message, "ResetSession via Form B IPC returned error");
         }
         Ok(_) | Err(_) => {}
     }
@@ -181,11 +176,10 @@ async fn reset_terminated_daemon_session(ipc_endpoint: &Path) -> Result<(), Stri
     match core.request(CoreIpcRequest::ResetSession).await {
         Ok(CoreIpcResponse::Accepted) => Ok(()),
         Ok(CoreIpcResponse::Error { code, message }) => Err(format!(
-            "恢复会话被拒绝（{code:?}）：{}",
-            redact_text(&message)
+            "恢复会话被拒绝（{code:?}）：{message}"
         )),
         Ok(_) => Ok(()),
-        Err(err) => Err(format!("恢复守护会话失败：{}", redact_text(&err.to_string()))),
+        Err(err) => Err(format!("恢复守护会话失败：{err}")),
     }
 }
 
@@ -460,10 +454,7 @@ pub async fn probe_daemon_health(state: &DesktopAppState) -> DaemonHealthDto {
 async fn query_hud_status(ipc_endpoint: &Path) -> Option<HudStatus> {
     let client = LocalIpcClient::new(ipc_endpoint.to_path_buf()).with_timeout(DAEMON_PROBE_TIMEOUT);
     match client.request(IpcRequest::GetHudStatus).await {
-        Ok(IpcResponse::HudStatus { available, reason }) => Some(HudStatus {
-            available,
-            reason: reason.map(|reason| redact_text(&reason)),
-        }),
+        Ok(IpcResponse::HudStatus { available, reason }) => Some(HudStatus { available, reason }),
         _ => None,
     }
 }

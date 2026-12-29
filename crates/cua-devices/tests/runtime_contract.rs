@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use cua_contract::{DomainArbiter, MonitorInfo, MouseButton, PhysicalDomainKey, Primitive, Rect};
@@ -113,8 +113,10 @@ async fn passive_observe_never_advances_writer_observation_id_while_active_does(
     assert_eq!(active2.frame_ref.observation_id, 2);
     assert_eq!(rt.latest_writer_observation_id("local:primary"), 2);
 
-    // 4. Using stale active1 frame_ref after active2 MUST be rejected as `stale_observation`!
-    let stale_act = rt
+    // 4. Using active1 frame_ref after active2 (different observation_id, SAME geometry_rev/generation/!passive)
+    //    MUST SUCCEED (no single-frame strict equality stale_observation rejection), while mismatched
+    //    geometry_rev or passive frame_ref MUST still be rejected as `stale_observation`!
+    let prev_obs_act = rt
         .act(
             ActionEnvelope {
                 binding: active1.frame_ref.binding.clone(),
@@ -122,7 +124,7 @@ async fn passive_observe_never_advances_writer_observation_id_while_active_does(
                 lease_id: None,
                 owner_id: "agent-1".into(),
                 frame_ref: Some(active1.frame_ref.clone()),
-                call_id: "stale-obs-1".into(),
+                call_id: "prev-obs-same-geom-1".into(),
                 coordinate_mode: CoordinateMode::Normalized1000,
                 steps: vec![ActionStep::Click {
                     x: 500.0,
@@ -132,15 +134,47 @@ async fn passive_observe_never_advances_writer_observation_id_while_active_does(
                     modifiers: Vec::new(),
                 }],
                 observe_after: false,
-                override_soft_takeover: false,
+                override_human_takeover: Some(false),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("act with earlier observation_id at same geometry_rev");
+    assert_eq!(prev_obs_act.delivery_status, DeliveryStatus::Accepted);
+    assert_eq!(prev_obs_act.completed_steps, 1);
+
+    let stale_geom_act = rt
+        .act(
+            ActionEnvelope {
+                binding: Binding {
+                    geometry_rev: active1.frame_ref.binding.geometry_rev + 1,
+                    ..active1.frame_ref.binding.clone()
+                },
+                lease_epoch: 0,
+                lease_id: None,
+                owner_id: "agent-1".into(),
+                frame_ref: None,
+                call_id: "stale-geom-1".into(),
+                coordinate_mode: CoordinateMode::Normalized1000,
+                steps: vec![ActionStep::Click {
+                    x: 500.0,
+                    y: 500.0,
+                    button: MouseButton::Left,
+                    count: 1,
+                    modifiers: Vec::new(),
+                }],
+                observe_after: false,
+                override_human_takeover: Some(false),
             },
             CancellationToken::new(),
         )
         .await
         .expect("act returns receipt");
-    assert_eq!(stale_act.delivery_status, DeliveryStatus::NotDispatched);
-    assert_eq!(stale_act.error_code.as_deref(), Some("stale_observation"));
-    assert!(fake.recorded().is_empty());
+    assert_eq!(stale_geom_act.delivery_status, DeliveryStatus::NotDispatched);
+    assert_eq!(
+        stale_geom_act.error_code.as_deref(),
+        Some("stale_observation")
+    );
 
     // 5. Using fresh active2 frame_ref succeeds with `ExecutedWithEvidence`!
     let fresh_act = rt
@@ -161,7 +195,7 @@ async fn passive_observe_never_advances_writer_observation_id_while_active_does(
                     modifiers: Vec::new(),
                 }],
                 observe_after: true,
-                override_soft_takeover: false,
+                override_human_takeover: Some(false),
             },
             CancellationToken::new(),
         )
@@ -246,7 +280,7 @@ async fn takeover_and_emergency_stop_revoke_epoch_release_held_inputs_and_respec
                     button: MouseButton::Left,
                 }],
                 observe_after: false,
-                override_soft_takeover: false,
+                override_human_takeover: Some(false),
             },
             CancellationToken::new(),
         )
@@ -293,7 +327,7 @@ async fn takeover_and_emergency_stop_revoke_epoch_release_held_inputs_and_respec
                 coordinate_mode: CoordinateMode::Normalized1000,
                 steps: vec![ActionStep::Move { x: 100.0, y: 100.0 }],
                 observe_after: false,
-                override_soft_takeover: true,
+                override_human_takeover: Some(true),
             },
             CancellationToken::new(),
         )
@@ -499,7 +533,7 @@ async fn post_dispatch_disconnect_returns_unknown_and_never_auto_replays() {
             },
         ],
         observe_after: false,
-        override_soft_takeover: false,
+        override_human_takeover: Some(false),
     };
 
     let first = rt
@@ -924,7 +958,7 @@ async fn verify_or_update_golden_fixtures_1_to_1_with_compiled_dtos() {
                 coordinate_mode: CoordinateMode::Normalized1000,
                 steps: vec![ActionStep::Move { x: 500.0, y: 500.0 }],
                 observe_after: true,
-                override_soft_takeover: false,
+                override_human_takeover: Some(false),
             },
             CancellationToken::new(),
         )
@@ -964,7 +998,7 @@ async fn verify_or_update_golden_fixtures_1_to_1_with_compiled_dtos() {
                 coordinate_mode: CoordinateMode::Normalized1000,
                 steps: vec![ActionStep::Move { x: 500.0, y: 500.0 }],
                 observe_after: false,
-                override_soft_takeover: false,
+                override_human_takeover: Some(false),
             },
             CancellationToken::new(),
         )
@@ -983,7 +1017,7 @@ async fn verify_or_update_golden_fixtures_1_to_1_with_compiled_dtos() {
                 coordinate_mode: CoordinateMode::Normalized1000,
                 steps: vec![ActionStep::Move { x: 500.0, y: 500.0 }],
                 observe_after: false,
-                override_soft_takeover: false,
+                override_human_takeover: Some(false),
             },
             CancellationToken::new(),
         )
@@ -1036,7 +1070,7 @@ async fn verify_or_update_golden_fixtures_1_to_1_with_compiled_dtos() {
                     },
                 ],
                 observe_after: false,
-                override_soft_takeover: false,
+                override_human_takeover: Some(false),
             },
             CancellationToken::new(),
         )
@@ -1096,7 +1130,27 @@ async fn verify_or_update_golden_fixtures_1_to_1_with_compiled_dtos() {
         "pure 4-device-tool projection must stay compact (got {four_tools_bytes} bytes)"
     );
 
+    // rust-cua/tests/wave0_shared_authority owns the byok half and regeneration.
+    let six_tools: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(fixtures_dir.join("compact_six_tools_schema.json")).unwrap()).unwrap();
+    let tools = six_tools.as_array().unwrap();
+    assert_eq!(tools.len(), 6);
+    assert_eq!(&tools[..4], four_tools.as_array().unwrap());
+    assert_eq!(tools[4]["name"], "dive_run");
+    assert_eq!(tools[5]["name"], "dive_control");
+    for operator in &tools[4..] {
+        assert_eq!(operator["parameters"]["type"], "object");
+    }
+    let act_requests = [None, Some(false), Some(true)].map(|value| {
+        let mut envelope = local_input(&rt, "fixture", "act", ActionStep::Move { x: 30.0, y: 40.0 });
+        envelope.override_human_takeover = value;
+        cua_devices::DeviceIpcRequest::Act {
+            envelope,
+            actor_origin: Some(ActorOrigin::Agent),
+        }
+    });
     let files: Vec<(&str, serde_json::Value)> = vec![
+        ("action_requests.json", serde_json::to_value(act_requests).unwrap()),
         ("handshake_ack.json", serde_json::to_value(&handshake_ack).unwrap()),
         ("error_protocol_version_mismatch.json", serde_json::to_value(&mismatch_err).unwrap()),
         ("snapshot_l0.json", serde_json::to_value(&snapshot).unwrap()),
@@ -1170,7 +1224,7 @@ async fn f02_foreign_domain_lease_rejected_and_inflight_trailing_steps_stopped_o
                     keys: vec!["Return".into()],
                 }],
                 observe_after: false,
-                override_soft_takeover: false,
+                override_human_takeover: Some(false),
             },
             CancellationToken::new(),
         )
@@ -1236,7 +1290,7 @@ async fn f02_foreign_domain_lease_rejected_and_inflight_trailing_steps_stopped_o
                             },
                         ],
                         observe_after: false,
-                        override_soft_takeover: false,
+                        override_human_takeover: Some(false),
                     },
                     CancellationToken::new(),
                 )
@@ -1351,7 +1405,7 @@ async fn f02_foreign_domain_lease_rejected_and_inflight_trailing_steps_stopped_o
                     button: MouseButton::Left,
                 }],
                 observe_after: false,
-                override_soft_takeover: false,
+                override_human_takeover: Some(false),
             },
             CancellationToken::new(),
         )
@@ -1388,6 +1442,7 @@ async fn f02_foreign_domain_lease_rejected_and_inflight_trailing_steps_stopped_o
         .unwrap();
     let lease_old_a = rt_fence.claim(&["local:primary".into()], "owner-A", false).unwrap();
     let stale_fence_a = WriteFence {
+        call_id: "stale-a".into(),
         owner_id: "owner-A".into(),
         lease_id: lease_old_a.lease_id,
         lease_epoch: lease_old_a.epoch,
@@ -1411,7 +1466,7 @@ async fn f02_foreign_domain_lease_rejected_and_inflight_trailing_steps_stopped_o
                     button: MouseButton::Left,
                 }],
                 observe_after: false,
-                override_soft_takeover: false,
+                override_human_takeover: Some(false),
             },
             CancellationToken::new(),
         )
@@ -1437,7 +1492,7 @@ async fn f02_foreign_domain_lease_rejected_and_inflight_trailing_steps_stopped_o
                     button: MouseButton::Left,
                 }],
                 observe_after: false,
-                override_soft_takeover: false,
+                override_human_takeover: Some(false),
             },
             CancellationToken::new(),
         )
@@ -1573,21 +1628,25 @@ async fn f03_human_lock_cannot_be_overwritten_estop_persists_and_ipc_requires_ho
     cancel.cancel();
     let _ = server_task.await;
 
-    // 3. Restarting DeviceRuntime from the SAME store MUST restore emergency_latched & epoch!
+    // 3. H7: Cross-restart zero ghost locks — restarting DeviceRuntime from the SAME
+    //    store MUST start clean (emergency_latched=false) instead of resurrecting stale
+    //    runtime locks from a dead process!
     let rt_restarted = DeviceRuntime::with_store(
         Uuid::new_v4(),
         Arc::new(cua_devices::UnifiedDomainArbiter::new()),
         store,
     );
     assert!(
-        rt_restarted.arbiter().is_emergency_latched(),
-        "emergency_latched MUST survive runtime restart"
+        !rt_restarted.arbiter().is_emergency_latched(),
+        "H7: emergency_latched MUST NOT survive runtime restart as a ghost lock"
     );
-    assert!(rt_restarted.arbiter().emergency_epoch() >= estop.emergency_epoch);
-    assert!(matches!(
-        rt_restarted.claim(&["local:primary".into()], "post-restart-agent", false),
-        Err(DeviceError::EmergencyStopLatched { .. })
-    ));
+    let post_restart_lease = rt_restarted
+        .claim(&["local:primary".into()], "post-restart-agent", false)
+        .expect("H7: fresh runtime after restart must allow immediate claim");
+    rt_restarted
+        .release_lease(post_restart_lease.lease_id)
+        .await
+        .expect("release post-restart lease");
 }
 
 // ---------------------------------------------------------------------------
@@ -1668,7 +1727,7 @@ async fn f04_image_pixels_scaling_modifiers_multimonitor_isolation_active_roi_an
                     modifiers: vec!["Ctrl".into()],
                 }],
                 observe_after: false,
-                override_soft_takeover: false,
+                override_human_takeover: Some(false),
             },
             CancellationToken::new(),
         )
@@ -1713,7 +1772,7 @@ async fn f04_image_pixels_scaling_modifiers_multimonitor_isolation_active_roi_an
                 coordinate_mode: CoordinateMode::Normalized1000,
                 steps: vec![ActionStep::Move { x: 500.0, y: 500.0 }],
                 observe_after: false,
-                override_soft_takeover: false,
+                override_human_takeover: Some(false),
             },
             CancellationToken::new(),
         )
@@ -1783,7 +1842,7 @@ async fn f04_image_pixels_scaling_modifiers_multimonitor_isolation_active_roi_an
                     },
                 ],
                 observe_after: false,
-                override_soft_takeover: false,
+                override_human_takeover: Some(false),
             },
             CancellationToken::new(),
         )
@@ -1860,7 +1919,7 @@ async fn f05_concurrent_dedup_lru_retention_pending_mismatch_and_ipc_error_disti
             },
         ],
         observe_after: false,
-        override_soft_takeover: false,
+        override_human_takeover: Some(false),
     };
     let (r1, r2) = tokio::join!(
         rt.act(env.clone(), CancellationToken::new()),
@@ -1889,7 +1948,7 @@ async fn f05_concurrent_dedup_lru_retention_pending_mismatch_and_ipc_error_disti
             coordinate_mode: CoordinateMode::Normalized1000,
             steps: vec![ActionStep::Move { x: 100.0, y: 100.0 }],
             observe_after: false,
-            override_soft_takeover: false,
+            override_human_takeover: Some(false),
         };
         let r = rt.act(e, CancellationToken::new()).await.unwrap();
         assert!(!r.deduplicated);
@@ -1906,7 +1965,7 @@ async fn f05_concurrent_dedup_lru_retention_pending_mismatch_and_ipc_error_disti
                 coordinate_mode: CoordinateMode::Normalized1000,
                 steps: vec![ActionStep::Move { x: 100.0, y: 100.0 }],
                 observe_after: false,
-                override_soft_takeover: false,
+                override_human_takeover: Some(false),
             },
             CancellationToken::new(),
         )
@@ -2011,7 +2070,7 @@ async fn f05_concurrent_dedup_lru_retention_pending_mismatch_and_ipc_error_disti
             coordinate_mode: CoordinateMode::Normalized1000,
             steps: vec![ActionStep::Move { x: 1.0, y: 1.0 }],
             observe_after: false,
-            override_soft_takeover: false,
+            override_human_takeover: Some(false),
         })
         .await;
     assert!(
@@ -2181,7 +2240,7 @@ async fn f06_and_f06b_stream_auto_producer_generation_isolation_zero_viewer_and_
                 coordinate_mode: CoordinateMode::Normalized1000,
                 steps: vec![ActionStep::Move { x: 250.0, y: 250.0 }],
                 observe_after: false,
-                override_soft_takeover: false,
+                override_human_takeover: Some(false),
             },
             CancellationToken::new(),
         )
@@ -3043,7 +3102,7 @@ async fn r2_f02_ephemeral_release_cross_domain_takeover_and_multidomain_epochs()
                     y: Some(120.0),
                 }],
                 observe_after: false,
-                override_soft_takeover: false,
+                override_human_takeover: Some(false),
             },
             CancellationToken::new(),
         )
@@ -3081,7 +3140,7 @@ async fn r2_f02_ephemeral_release_cross_domain_takeover_and_multidomain_epochs()
                     y: Some(150.0),
                 }],
                 observe_after: false,
-                override_soft_takeover: false,
+                override_human_takeover: Some(false),
             },
             CancellationToken::new(),
         )
@@ -3289,7 +3348,7 @@ async fn r2_f05_direct_act_future_drop_cleanup_and_mutating_ipc_unknown_after_se
             },
         ],
         observe_after: false,
-        override_soft_takeover: false,
+        override_human_takeover: Some(false),
     };
 
     let timed = tokio::time::timeout(
@@ -4158,7 +4217,8 @@ async fn r2_delta_f03_f04_manual_lock_survives_pause_resume_and_window_stays_rea
         Err(DeviceError::HumanTakeoverActive { .. })
     ));
 
-    // Normal Select triggers persist_runtime_state() — manual_locks on disk MUST remain populated!
+    // Normal Select triggers persist_runtime_state() — H7 persists ONLY `selected_by_scope`,
+    // never `manual_locks` (runtime locks are strictly in-memory per process lifetime).
     rt.lifecycle(
         LifecycleRequest {
             target: "local:primary".into(),
@@ -4177,21 +4237,29 @@ async fn r2_delta_f03_f04_manual_lock_survives_pause_resume_and_window_stays_rea
     .await
     .expect("select while locked");
     let persisted = store.load_runtime_state().expect("load state");
+    assert_eq!(
+        persisted.selected_by_scope.get("default").map(String::as_str),
+        Some("local:primary"),
+        "H7: selected_by_scope preference MUST still persist"
+    );
     assert!(
-        !persisted.manual_locks.is_empty(),
-        "F03: manual_locks on disk MUST survive Pause -> Resume -> Select"
+        persisted.manual_locks.is_empty(),
+        "H7: runtime manual_locks MUST NOT be persisted to disk"
     );
 
-    // Cold restart on the SAME store MUST still enforce Human/ManualLock!
+    // Cold restart on the SAME store MUST start unlocked (zero ghost locks) while keeping selection!
     let rt_restarted = DeviceRuntime::with_store(
         Uuid::new_v4(),
         Arc::new(cua_devices::UnifiedDomainArbiter::new()),
         store,
     );
-    assert!(matches!(
-        rt_restarted.claim(&["local:primary".into()], "writer-after-restart", false),
-        Err(DeviceError::HumanTakeoverActive { .. })
-    ));
+    let post_restart_lease = rt_restarted
+        .claim(&["local:primary".into()], "writer-after-restart", false)
+        .expect("H7: fresh runtime after cold restart must not resurrect ghost ManualLock");
+    rt_restarted
+        .release_lease(post_restart_lease.lease_id)
+        .await
+        .expect("release post-restart lease");
 
     // 2. F04: Switching ExecutionMode Standard -> StepConfirm -> DryRun -> Standard MUST
     //    NEVER erase LocalWindow's intrinsic readonly constraint (`window_observe_only` or
@@ -4565,4 +4633,3335 @@ async fn r1_f1_saved_placeholder_phone_keeps_live_model_across_refresh_all_and_h
     assert_eq!(label_of(&rt, "phone:demo_phone_01"), "ModelA_Pro");
 }
 
+#[tokio::test]
+async fn operator_lease_borrow_in_process_and_ipc_honors_mutex_takeover_and_estop() {
+    use std::sync::Mutex as StdMutex;
 
+    struct RecordingPhoneAdapter {
+        target_key: String,
+        writes: Arc<StdMutex<Vec<ActionStep>>>,
+    }
+
+    impl DeviceAdapter for RecordingPhoneAdapter {
+        fn adapter_id(&self) -> &'static str {
+            "recording-phone-test"
+        }
+
+        fn owns_target(&self, target_key: &str) -> bool {
+            target_key == self.target_key
+        }
+
+        fn discover_targets(
+            &self,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'_, Result<Vec<TargetRecord>, DeviceError>> {
+            let key = self.target_key.clone();
+            let domains = cua_contract::canonical_domains_for_target(&key);
+            Box::pin(async move {
+                let rec = TargetRecord {
+                    key,
+                    aliases: vec!["ca03b197".to_owned()],
+                    kind: DeviceKind::AndroidPhone,
+                    label: "Test Phone".to_owned(),
+                    origin: cua_devices::TargetOrigin::Discovered,
+                    saved: false,
+                    endpoints: Vec::new(),
+                    presence: cua_devices::TargetPresence::Online,
+                    connection: cua_devices::ConnectionState {
+                        phase: ConnectionPhase::Ready,
+                        generation: 1,
+                        live_ref: Some("ca03b197".to_owned()),
+                        transport: Some("usb".to_owned()),
+                        reason: None,
+                    },
+                    caps: cua_devices::CapabilityState {
+                        supported: vec!["observe".to_owned(), "act".to_owned()],
+                        usable: vec!["observe".to_owned(), "act".to_owned()],
+                        blocked_by: BTreeMap::new(),
+                    },
+                    last_verified_at_ms: Some(now_unix_ms()),
+                    stale_since_ms: None,
+                    geometry: Some(TargetGeometry {
+                        source_px: (1080, 2400),
+                        logical_px: (1080, 2400),
+                        origin_px: (0, 0),
+                        rotation: 0,
+                        crop: None,
+                        content_rect: Rect {
+                            x: 0,
+                            y: 0,
+                            width: 1080,
+                            height: 2400,
+                        },
+                        dpi: 420.0,
+                        display_id: None,
+                        rev: 1,
+                    }),
+                    input_domains: domains,
+                    control: cua_devices::ControlState::default(),
+                    revision: 0,
+                };
+                Ok(vec![rec])
+            })
+        }
+
+        fn connect(
+            &self,
+            _target_key: &str,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'_, Result<AdapterConnectOutput, DeviceError>> {
+            Box::pin(async {
+                Err(DeviceError::InvalidRequest {
+                    message: "not needed in test".to_owned(),
+                })
+            })
+        }
+
+        fn disconnect(
+            &self,
+            _target_key: &str,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'_, Result<(), DeviceError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn observe(
+            &self,
+            _target_key: &str,
+            _options: &ObserveOptions,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'_, Result<AdapterObserveOutput, DeviceError>> {
+            Box::pin(async {
+                Err(DeviceError::InvalidRequest {
+                    message: "observe not needed in test".to_owned(),
+                })
+            })
+        }
+
+        fn execute_steps(
+            &self,
+            _target_key: &str,
+            _geometry: &TargetGeometry,
+            _observation_id: u64,
+            _transform: Option<&FrameTransform>,
+            fence: Option<&WriteFence>,
+            _coordinate_mode: CoordinateMode,
+            steps: &[ActionStep],
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'_, AdapterStepOutcome> {
+            let writes = Arc::clone(&self.writes);
+            let steps_vec = steps.to_vec();
+            let fence_res = fence.map(WriteFence::verify_live).transpose();
+            Box::pin(async move {
+                if let Err(err) = fence_res {
+                    return AdapterStepOutcome::FailedBeforeDispatch {
+                        completed_steps: 0,
+                        error_code: err.code().to_owned(),
+                        error_message: err.to_string(),
+                    };
+                }
+                writes.lock().unwrap().extend(steps_vec.clone());
+                AdapterStepOutcome::Executed {
+                    completed_steps: steps_vec.len(),
+                }
+            })
+        }
+
+        fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DeviceError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let rt = DeviceRuntime::new_in_memory();
+    let target_key = "phone:ca03b197".to_owned();
+    let phone_domain = PhysicalDomainKey::Phone("ca03b197".to_owned());
+    let writes = Arc::new(StdMutex::new(Vec::<ActionStep>::new()));
+    rt.register_adapter(Arc::new(RecordingPhoneAdapter {
+        target_key: target_key.clone(),
+        writes: Arc::clone(&writes),
+    }));
+    rt.refresh_all(CancellationToken::new()).await;
+
+    let pipe = test_pipe("operator-lease");
+    let server_cancel = CancellationToken::new();
+    let server_handle = DeviceIpcServer::new(pipe.clone(), Arc::clone(&rt), server_cancel.clone())
+        .with_host_control_token("op-lease-host-tok")
+        .spawn()
+        .expect("spawn DeviceIpcServer");
+    let ipc_client =
+        DeviceIpcClient::new(pipe.to_string_lossy().to_string()).with_host_token("op-lease-host-tok");
+
+    let operator_owner = "operator:61b569ff-e144-4802-aa73-1361ef7facb2";
+    let arbiter = rt.arbiter().as_contract();
+    let outer_receipt = arbiter
+        .try_acquire(
+            operator_owner,
+            &[cua_contract::DomainReservation::write(phone_domain.clone())],
+        )
+        .expect("operator_v2 acquires outer write grant");
+
+    let mk_env = |owner: &str, lease_epoch: u64, call_id: &str, step: ActionStep| ActionEnvelope {
+        binding: Binding {
+            runtime_instance: rt.runtime_instance(),
+            key: target_key.clone(),
+            connection_generation: 1,
+            geometry_rev: 1,
+        },
+        lease_epoch,
+        lease_id: None,
+        owner_id: owner.to_owned(),
+        frame_ref: None,
+        call_id: call_id.to_owned(),
+        coordinate_mode: CoordinateMode::TargetPixels,
+        steps: vec![step],
+        observe_after: false,
+        override_human_takeover: Some(false),
+    };
+
+    // 1. Positive (In-Process): same operator owner borrows active outer grant for 2 actions + ReleaseAll.
+    let r1 = rt
+        .act(
+            mk_env(
+                operator_owner,
+                0,
+                "op-inproc-1",
+                ActionStep::Click {
+                    x: 100.0,
+                    y: 200.0,
+                    button: MouseButton::Left,
+                    count: 1,
+                    modifiers: Vec::new(),
+                },
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("inproc tap 1");
+    assert_eq!(r1.delivery_status, DeliveryStatus::Accepted);
+    assert_eq!(r1.error_code, None);
+
+    // 2. Positive (Cross-Process IPC): same operator owner borrows the exact same outer grant over IPC.
+    let r2 = ipc_client
+        .act(mk_env(
+            operator_owner,
+            0,
+            "op-ipc-2",
+            ActionStep::Key {
+                keys: vec!["KEYCODE_BACK".to_owned()],
+            },
+        ))
+        .await
+        .expect("ipc key 2");
+    assert_eq!(r2.delivery_status, DeliveryStatus::Accepted);
+    assert_eq!(r2.error_code, None);
+
+    let r3 = ipc_client
+        .act(mk_env(
+            operator_owner,
+            0,
+            "op-ipc-release-all",
+            ActionStep::ReleaseAll,
+        ))
+        .await
+        .expect("ipc ReleaseAll");
+    assert_eq!(r3.delivery_status, DeliveryStatus::Accepted);
+    assert_eq!(r3.error_code, None);
+    assert_eq!(writes.lock().unwrap().len(), 3);
+
+    // Outer grant MUST STILL be active (never released by sub-actions)!
+    assert!(arbiter.has_active_write(&phone_domain));
+    let (still_gid, _, _) = arbiter
+        .active_grant_for_owner(operator_owner, std::slice::from_ref(&phone_domain))
+        .expect("query still active")
+        .expect("outer grant must remain active");
+    assert_eq!(still_gid, outer_receipt.grant_id);
+
+    // 3. Negative: mismatched non-zero lease_epoch from same owner -> epoch_revoked (0 writes).
+    let bad_epoch = rt
+        .act(
+            mk_env(
+                operator_owner,
+                outer_receipt.epoch + 7,
+                "op-bad-epoch",
+                ActionStep::ReleaseAll,
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("bad epoch receipt");
+    assert_eq!(bad_epoch.delivery_status, DeliveryStatus::NotDispatched);
+    assert_eq!(bad_epoch.error_code.as_deref(), Some("epoch_revoked"));
+    assert_eq!(writes.lock().unwrap().len(), 3);
+
+    // 4. Negative 1 (Cross-owner mutex): another owner via act & claim MUST fail with resource_busy (0 writes).
+    let other_act = ipc_client
+        .act(mk_env(
+            "kikidive-cli-999",
+            0,
+            "other-cli-act",
+            ActionStep::Key {
+                keys: vec!["KEYCODE_HOME".to_owned()],
+            },
+        ))
+        .await
+        .expect("other owner act receipt");
+    assert_eq!(other_act.delivery_status, DeliveryStatus::NotDispatched);
+    assert_eq!(other_act.error_code.as_deref(), Some("resource_busy"));
+
+    let other_op_act = rt
+        .act(
+            mk_env(
+                "operator:99999999-9999-4999-8999-999999999999",
+                0,
+                "other-op-act",
+                ActionStep::Key {
+                    keys: vec!["KEYCODE_HOME".to_owned()],
+                },
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("other operator act receipt");
+    assert_eq!(other_op_act.delivery_status, DeliveryStatus::NotDispatched);
+    assert_eq!(other_op_act.error_code.as_deref(), Some("resource_busy"));
+
+    let other_claim = rt
+        .claim(std::slice::from_ref(&target_key), "kikidive-cli-999", false)
+        .expect_err("other owner claim must fail");
+    assert_eq!(other_claim.code(), "resource_busy");
+    assert_eq!(writes.lock().unwrap().len(), 3);
+
+    // 5. Negative 2a (HumanTakeover immediate revocation): subsequent write by same operator owner MUST be rejected (0 writes),
+    // even over trusted host IPC socket!
+    rt.takeover(
+        &target_key,
+        ActorOrigin::Human,
+        ControlKind::ManualLock,
+        "human-panel",
+        Some("manual_override".to_owned()),
+    )
+    .await
+    .expect("human takeover");
+    let after_takeover = ipc_client
+        .act(mk_env(
+            operator_owner,
+            0,
+            "op-after-takeover",
+            ActionStep::Key {
+                keys: vec!["KEYCODE_BACK".to_owned()],
+            },
+        ))
+        .await
+        .expect("after takeover receipt");
+    assert_eq!(after_takeover.delivery_status, DeliveryStatus::NotDispatched);
+    assert!(
+        matches!(
+            after_takeover.error_code.as_deref(),
+            Some("epoch_revoked" | "human_takeover_active")
+        ),
+        "unexpected error_code after human takeover: {:?}",
+        after_takeover.error_code
+    );
+    assert_eq!(writes.lock().unwrap().len(), 3);
+
+    // Release takeover, re-acquire outer grant (note domain epoch > 0 now!), verify borrow STILL works at non-zero epoch,
+    // then test EmergencyStop instant revocation.
+    rt.release_takeover(&target_key, ActorOrigin::Human, None)
+        .await
+        .expect("release takeover");
+    let outer_receipt2 = arbiter
+        .try_acquire(
+            operator_owner,
+            &[cua_contract::DomainReservation::write(phone_domain.clone())],
+        )
+        .expect("re-acquire outer write grant at non-zero epoch");
+    assert!(outer_receipt2.epoch > 0);
+
+    let r_nonzero_epoch = ipc_client
+        .act(mk_env(
+            operator_owner,
+            0,
+            "op-nonzero-epoch-borrow",
+            ActionStep::Key {
+                keys: vec!["KEYCODE_ENTER".to_owned()],
+            },
+        ))
+        .await
+        .expect("borrow at non-zero epoch");
+    assert_eq!(r_nonzero_epoch.delivery_status, DeliveryStatus::Accepted);
+    assert_eq!(writes.lock().unwrap().len(), 4);
+
+    // 6. Negative 2b (EmergencyStop immediate revocation): subsequent write by same operator owner MUST fail with emergency_stop_latched (0 writes).
+    rt.emergency_stop("operator_lease_estop_test".to_owned())
+        .await;
+    let after_estop = ipc_client
+        .act(mk_env(
+            operator_owner,
+            0,
+            "op-after-estop",
+            ActionStep::Key {
+                keys: vec!["KEYCODE_BACK".to_owned()],
+            },
+        ))
+        .await
+        .expect("after estop receipt");
+    assert_eq!(after_estop.delivery_status, DeliveryStatus::NotDispatched);
+    assert_eq!(
+        after_estop.error_code.as_deref(),
+        Some("emergency_stop_latched")
+    );
+    assert_eq!(writes.lock().unwrap().len(), 4);
+
+    server_cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+}
+
+#[tokio::test]
+async fn gate_purge_release_lease_transient_error_never_deadlocks_and_batch_allows_128_steps() {
+    struct FlakyReleaseAdapter {
+        fail_release: Arc<AtomicBool>,
+        dispatched_steps: Arc<AtomicUsize>,
+    }
+
+    impl DeviceAdapter for FlakyReleaseAdapter {
+        fn adapter_id(&self) -> &'static str {
+            "flaky-release"
+        }
+
+        fn owns_target(&self, target_key: &str) -> bool {
+            target_key == "vnc:flaky:5900"
+        }
+
+        fn discover_targets(
+            &self,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'_, Result<Vec<TargetRecord>, DeviceError>> {
+            Box::pin(async move {
+                let rec = TargetRecord {
+                    key: "vnc:flaky:5900".to_owned(),
+                    aliases: Vec::new(),
+                    kind: DeviceKind::VncDesktop,
+                    label: "Flaky VNC".to_owned(),
+                    origin: cua_devices::TargetOrigin::Discovered,
+                    saved: false,
+                    endpoints: Vec::new(),
+                    presence: cua_devices::TargetPresence::Online,
+                    connection: cua_devices::ConnectionState {
+                        phase: ConnectionPhase::Ready,
+                        generation: 1,
+                        live_ref: Some("flaky-vnc".to_owned()),
+                        transport: Some("rfb".to_owned()),
+                        reason: None,
+                    },
+                    caps: cua_devices::CapabilityState {
+                        supported: vec!["observe".to_owned(), "act".to_owned()],
+                        usable: vec!["observe".to_owned(), "act".to_owned()],
+                        blocked_by: BTreeMap::new(),
+                    },
+                    last_verified_at_ms: Some(now_unix_ms()),
+                    stale_since_ms: None,
+                    geometry: Some(TargetGeometry {
+                        source_px: (1280, 720),
+                        logical_px: (1280, 720),
+                        origin_px: (0, 0),
+                        rotation: 0,
+                        crop: None,
+                        content_rect: Rect {
+                            x: 0,
+                            y: 0,
+                            width: 1280,
+                            height: 720,
+                        },
+                        dpi: 96.0,
+                        display_id: None,
+                        rev: 1,
+                    }),
+                    input_domains: vec![PhysicalDomainKey::Remote("vnc:flaky:5900".to_owned())],
+                    control: cua_devices::ControlState::default(),
+                    revision: 0,
+                };
+                Ok(vec![rec])
+            })
+        }
+
+        fn connect(
+            &self,
+            _target_key: &str,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'_, Result<AdapterConnectOutput, DeviceError>> {
+            Box::pin(async {
+                Err(DeviceError::InvalidRequest {
+                    message: "not needed in test".to_owned(),
+                })
+            })
+        }
+
+        fn disconnect(
+            &self,
+            _target_key: &str,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'_, Result<(), DeviceError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn observe(
+            &self,
+            _target_key: &str,
+            _opts: &ObserveOptions,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'_, Result<AdapterObserveOutput, DeviceError>> {
+            Box::pin(async {
+                Err(DeviceError::InvalidRequest {
+                    message: "observe not needed in test".to_owned(),
+                })
+            })
+        }
+
+        fn execute_steps(
+            &self,
+            _target_key: &str,
+            _geometry: &TargetGeometry,
+            _observation_id: u64,
+            _transform: Option<&FrameTransform>,
+            _fence: Option<&WriteFence>,
+            _coordinate_mode: CoordinateMode,
+            steps: &[ActionStep],
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'_, AdapterStepOutcome> {
+            let n = steps.len();
+            self.dispatched_steps.fetch_add(n, Ordering::SeqCst);
+            Box::pin(async move {
+                AdapterStepOutcome::Executed { completed_steps: n }
+            })
+        }
+
+        fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DeviceError>> {
+            let fail = self.fail_release.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if fail {
+                    Err(DeviceError::AdapterFailure {
+                        message: "transient input release timeout".to_owned(),
+                    })
+                } else {
+                    Ok(())
+                }
+            })
+        }
+    }
+
+    let fail_release = Arc::new(AtomicBool::new(true));
+    let dispatched_steps = Arc::new(AtomicUsize::new(0));
+    let rt = DeviceRuntime::new_in_memory();
+    rt.register_adapter(Arc::new(FlakyReleaseAdapter {
+        fail_release: Arc::clone(&fail_release),
+        dispatched_steps: Arc::clone(&dispatched_steps),
+    }));
+    rt.refresh_all(CancellationToken::new()).await;
+
+    // 1. Acquire lease, then release while adapter fails transiently -> returns Err,
+    //    AND deterministically releases quarantine so the next claim + act succeeds!
+    let lease1 = rt
+        .claim(&["vnc:flaky:5900".to_owned()], "owner-1", false)
+        .expect("claim 1");
+    let rel_err = rt
+        .release_lease(lease1.lease_id)
+        .await
+        .expect_err("transient release error must still be surfaced");
+    assert!(rel_err.to_string().contains("transient input release timeout"));
+
+    // Subsequent claim MUST succeed immediately (NOT permanently deadlocked in quarantined_write!).
+    fail_release.store(false, Ordering::SeqCst);
+    let lease2 = rt
+        .claim(&["vnc:flaky:5900".to_owned()], "owner-2", false)
+        .expect("device must NOT remain permanently quarantined after transient release error");
+
+    // 2. MAX_ACTION_BATCH_STEPS is 128: a 32-step batch succeeds (> old 16 limit), 129 fails.
+    assert_eq!(cua_devices::MAX_ACTION_BATCH_STEPS, 128);
+    let binding = rt.current_binding("vnc:flaky:5900").expect("binding");
+    let ok_32 = rt
+        .act(
+            ActionEnvelope {
+                binding: binding.clone(),
+                lease_epoch: lease2.epoch,
+                lease_id: Some(lease2.lease_id),
+                owner_id: "owner-2".to_owned(),
+                frame_ref: None,
+                call_id: "batch-32".to_owned(),
+                coordinate_mode: CoordinateMode::TargetPixels,
+                steps: vec![ActionStep::Wait { duration_ms: 1 }; 32],
+                observe_after: false,
+                override_human_takeover: Some(false),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("32-step batch must succeed");
+    assert_eq!(ok_32.delivery_status, DeliveryStatus::Accepted);
+    assert_eq!(ok_32.completed_steps, 32);
+    assert_eq!(dispatched_steps.load(Ordering::SeqCst), 32);
+
+    let err_129 = rt
+        .act(
+            ActionEnvelope {
+                binding,
+                lease_epoch: lease2.epoch,
+                lease_id: Some(lease2.lease_id),
+                owner_id: "owner-2".to_owned(),
+                frame_ref: None,
+                call_id: "batch-129".to_owned(),
+                coordinate_mode: CoordinateMode::TargetPixels,
+                steps: vec![ActionStep::Wait { duration_ms: 1 }; 129],
+                observe_after: false,
+                override_human_takeover: Some(false),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("129 steps exceeds MAX_ACTION_BATCH_STEPS=128");
+    assert_eq!(err_129.code(), "invalid_request");
+
+    rt.release_lease(lease2.lease_id).await.expect("clean release");
+}
+
+// ===========================================================================
+// Package 1 (Grand Review v2 Kernel): H1 / H2 / H3 / H7 / D3 / D5 / R6-01~04
+// / R3-02 / R3-04 / F4 / 63a falsifiable regression tests.
+// ===========================================================================
+
+#[tokio::test]
+async fn v2_h1_human_preempt_begin_and_gesture_end_preserve_manual_lock_and_enable_last_actor_wins()
+{
+    let rt = DeviceRuntime::new_in_memory();
+    let fake = Arc::new(FakeDesktop::new());
+    rt.register_adapter(Arc::new(LocalDesktopAdapter::new(Arc::clone(&fake) as _)));
+    rt.refresh_all(CancellationToken::new()).await;
+
+    let obs = rt
+        .observe(
+            "local:primary",
+            ObserveOptions::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("observe");
+
+    // 1. Agent holds an active write lease and presses Left mouse button down.
+    let agent_lease = rt
+        .claim_with_policy(&["local:primary".into()], "agent-1", None)
+        .expect("agent claim");
+    let down_res = rt
+        .act(
+            ActionEnvelope {
+                binding: obs.frame_ref.binding.clone(),
+                lease_epoch: agent_lease.epoch,
+                lease_id: Some(agent_lease.lease_id),
+                owner_id: "agent-1".into(),
+                frame_ref: None,
+                call_id: "h1-agent-down".into(),
+                coordinate_mode: CoordinateMode::Normalized1000,
+                steps: vec![ActionStep::MouseDown {
+                    x: Some(100.0),
+                    y: Some(100.0),
+                    button: MouseButton::Left,
+                }],
+                observe_after: false,
+                override_human_takeover: Some(false),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("agent mouse down");
+    assert_eq!(down_res.delivery_status, DeliveryStatus::Accepted);
+    assert_eq!(fake.held_buttons(), vec![MouseButton::Left]);
+
+    // 2. First human DOWN triggers `human_preempt_begin`: revokes in-flight agent
+    //    and releases agent's held button BEFORE human input begins.
+    let begin = rt
+        .human_preempt_begin(
+            "local:primary",
+            "gesture-touch-1",
+            "human-panel",
+            Some("pointer_down".into()),
+        )
+        .await
+        .expect("human preempt begin");
+    assert!(begin.revoked_epoch > agent_lease.epoch);
+    assert!(begin.released_adapters.contains(&"local-desktop".to_owned()));
+    assert!(
+        fake.held_buttons().is_empty(),
+        "H1: human_preempt_begin MUST release revoked agent held buttons"
+    );
+    assert!(
+        rt.arbiter()
+            .has_active_human_gesture(&PhysicalDomainKey::Local)
+    );
+
+    // 3. During active human gesture:
+    //    - Trusted host human MouseDown succeeds WITHOUT prematurely releasing the button!
+    //    - Untrusted agent act/claim is blocked (`human_gesture_active`) even with override=true.
+    let gesture_epoch = begin.revoked_epoch;
+    let human_down = rt
+        .act_with_origin(
+            ActionEnvelope {
+                binding: obs.frame_ref.binding.clone(),
+                lease_epoch: gesture_epoch,
+                lease_id: None,
+                owner_id: "human-panel".into(),
+                frame_ref: None,
+                call_id: "h1-human-drag-down".into(),
+                coordinate_mode: CoordinateMode::Normalized1000,
+                steps: vec![ActionStep::MouseDown {
+                    x: Some(200.0),
+                    y: Some(200.0),
+                    button: MouseButton::Left,
+                }],
+                observe_after: false,
+                override_human_takeover: Some(false),
+            },
+            CancellationToken::new(),
+            ActorOrigin::Human,
+        )
+        .await
+        .expect("trusted human down");
+    assert_eq!(human_down.delivery_status, DeliveryStatus::Accepted);
+    assert_eq!(
+        fake.held_buttons(),
+        vec![MouseButton::Left],
+        "H1: trusted human passthrough MUST NOT release human held buttons mid-gesture"
+    );
+
+    // Overlap a second gesture session (`gesture-key-2`).
+    let _ = rt
+        .human_preempt_begin(
+            "local:primary",
+            "gesture-key-2",
+            "human-panel",
+            Some("key_down".into()),
+        )
+        .await
+        .expect("overlapping gesture begin");
+
+    let blocked_agent = rt
+        .act(
+            ActionEnvelope {
+                binding: obs.frame_ref.binding.clone(),
+                lease_epoch: gesture_epoch,
+                lease_id: None,
+                owner_id: "agent-2".into(),
+                frame_ref: None,
+                call_id: "h1-agent-blocked".into(),
+                coordinate_mode: CoordinateMode::Normalized1000,
+                steps: vec![ActionStep::Move { x: 50.0, y: 50.0 }],
+                observe_after: false,
+                override_human_takeover: Some(true),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("blocked agent receipt");
+    assert_eq!(blocked_agent.delivery_status, DeliveryStatus::NotDispatched);
+    assert_eq!(
+        blocked_agent.error_code.as_deref(),
+        Some("human_takeover_active")
+    );
+    assert!(
+        blocked_agent
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("human_gesture_active"),
+        "expected human_gesture_active reason, got {:?}",
+        blocked_agent.error_message
+    );
+
+    // Ending only gesture 1 leaves gesture 2 active -> agent STILL blocked!
+    let _ = rt
+        .human_gesture_end("local:primary", "gesture-touch-1", Some("pointer_up".into()))
+        .await
+        .expect("end gesture 1");
+    assert!(
+        rt.arbiter()
+            .has_active_human_gesture(&PhysicalDomainKey::Local)
+    );
+    assert!(matches!(
+        rt.claim_with_policy(&["local:primary".into()], "agent-2", None),
+        Err(DeviceError::HumanTakeoverActive { .. })
+    ));
+
+    // Ending gesture 2 lands cleanly in Soft -> default `last_actor_wins = true` lets
+    // a new agent intent naturally reclaim Soft WITHOUT needing `override_soft_takeover: true`!
+    let end2 = rt
+        .human_gesture_end("local:primary", "gesture-key-2", Some("key_up".into()))
+        .await
+        .expect("end gesture 2");
+    assert!(!rt.arbiter().has_active_human_gesture(&PhysicalDomainKey::Local));
+    assert_eq!(
+        end2.control.as_ref().map(|c| c.kind),
+        Some(ControlKind::Soft)
+    );
+
+    let reclaimed_act = rt
+        .act(
+            ActionEnvelope {
+                binding: obs.frame_ref.binding.clone(),
+                lease_epoch: end2.revoked_epoch,
+                lease_id: None,
+                owner_id: "agent-new-intent".into(),
+                frame_ref: None,
+                call_id: "h1-reclaim-soft".into(),
+                coordinate_mode: CoordinateMode::Normalized1000,
+                steps: vec![ActionStep::Move { x: 300.0, y: 300.0 }],
+                observe_after: false,
+                override_human_takeover: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("new agent intent naturally reclaims Soft under H2");
+    assert_eq!(reclaimed_act.delivery_status, DeliveryStatus::Accepted);
+
+    // 4. Pre-existing `ManualLock` MUST NOT be downgraded by `human_preempt_begin` + `human_gesture_end`!
+    let locked = rt
+        .takeover(
+            "local:primary",
+            ActorOrigin::Human,
+            ControlKind::ManualLock,
+            "human-lock",
+            Some("manual_lock".into()),
+        )
+        .await
+        .expect("manual lock");
+    assert_eq!(
+        locked.control.as_ref().map(|c| c.kind),
+        Some(ControlKind::ManualLock)
+    );
+    let begin_under_lock = rt
+        .human_preempt_begin("local:primary", "g-under-lock", "human-lock", None)
+        .await
+        .expect("begin under manual lock");
+    assert_eq!(
+        begin_under_lock.control.as_ref().map(|c| c.kind),
+        Some(ControlKind::ManualLock)
+    );
+    let end_under_lock = rt
+        .human_gesture_end("local:primary", "g-under-lock", None)
+        .await
+        .expect("end under manual lock");
+    assert_eq!(
+        end_under_lock.control.as_ref().map(|c| c.kind),
+        Some(ControlKind::ManualLock),
+        "H1: human_gesture_end MUST preserve pre-existing ManualLock"
+    );
+    assert!(matches!(
+        rt.claim_with_policy(&["local:primary".into()], "agent-blocked-by-lock", None),
+        Err(DeviceError::HumanTakeoverActive { .. })
+    ));
+}
+
+#[tokio::test]
+async fn v2_h3_live_release_failure_retries_honestly_and_reconnect_clears_disconnect_quarantine() {
+    fn test_geom(w: u32, h: u32, content_rect: Rect) -> TargetGeometry {
+        TargetGeometry {
+            source_px: (w, h),
+            logical_px: (w, h),
+            origin_px: (0, 0),
+            rotation: 0,
+            crop: None,
+            content_rect,
+            dpi: 96.0,
+            display_id: None,
+            rev: 1,
+        }
+    }
+
+    struct FlakyReleaseAdapter {
+        fail_release: Arc<AtomicBool>,
+        release_calls: Arc<AtomicUsize>,
+        pressed: Arc<tokio::sync::Notify>,
+        held: Arc<AtomicBool>,
+    }
+
+    impl DeviceAdapter for FlakyReleaseAdapter {
+        fn adapter_id(&self) -> &'static str {
+            "flaky-remote"
+        }
+        fn owns_target(&self, target_key: &str) -> bool {
+            target_key == "vnc:flaky:5900"
+        }
+        fn discover_targets(
+            &self,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, Result<Vec<TargetRecord>, DeviceError>> {
+            Box::pin(async {
+                Ok(vec![TargetRecord {
+                    key: "vnc:flaky:5900".into(),
+                    aliases: Vec::new(),
+                    kind: DeviceKind::VncDesktop,
+                    label: "Flaky VNC".into(),
+                    origin: cua_devices::TargetOrigin::Discovered,
+                    saved: false,
+                    endpoints: Vec::new(),
+                    presence: cua_devices::TargetPresence::Online,
+                    connection: cua_devices::ConnectionState {
+                        phase: ConnectionPhase::Ready,
+                        generation: 1,
+                        live_ref: Some("flaky-live".into()),
+                        transport: Some("rfb".into()),
+                        reason: None,
+                    },
+                    caps: cua_devices::CapabilityState {
+                        supported: vec!["observe".into(), "input".into()],
+                        usable: vec!["observe".into(), "input".into()],
+                        blocked_by: BTreeMap::new(),
+                    },
+                    last_verified_at_ms: Some(1),
+                    stale_since_ms: None,
+                    geometry: Some(test_geom(
+                        800,
+                        600,
+                        Rect {
+                            x: 0,
+                            y: 0,
+                            width: 800,
+                            height: 600,
+                        },
+                    )),
+                    input_domains: vec![PhysicalDomainKey::Remote("vnc:flaky:5900".into())],
+                    control: cua_devices::ControlState::default(),
+                    revision: 1,
+                }])
+            })
+        }
+        fn connect(
+            &self,
+            _: &str,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, Result<AdapterConnectOutput, DeviceError>> {
+            Box::pin(async {
+                Ok(AdapterConnectOutput {
+                    live_ref: Some("flaky-live-reconnected".into()),
+                    transport: "rfb".into(),
+                    geometry: Some(test_geom(
+                        800,
+                        600,
+                        Rect {
+                            x: 0,
+                            y: 0,
+                            width: 800,
+                            height: 600,
+                        },
+                    )),
+                    supported_caps: vec!["observe".into(), "input".into()],
+                    usable_caps: vec!["observe".into(), "input".into()],
+                    blocked_by: BTreeMap::new(),
+                })
+            })
+        }
+        fn disconnect(
+            &self,
+            _: &str,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, Result<(), DeviceError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn observe(
+            &self,
+            _: &str,
+            _: &ObserveOptions,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, Result<AdapterObserveOutput, DeviceError>> {
+            Box::pin(async {
+                Err(DeviceError::TargetUnavailable {
+                    target: "vnc:flaky:5900".into(),
+                    reason: "unused".into(),
+                })
+            })
+        }
+        fn execute_steps(
+            &self,
+            _: &str,
+            _: &TargetGeometry,
+            _: u64,
+            _: Option<&FrameTransform>,
+            _: Option<&WriteFence>,
+            _: CoordinateMode,
+            _: &[ActionStep],
+            _: CancellationToken,
+        ) -> BoxFuture<'_, AdapterStepOutcome> {
+            Box::pin(async move {
+                self.held.store(true, Ordering::Release);
+                self.pressed.notify_one();
+                std::future::pending().await
+            })
+        }
+        fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DeviceError>> {
+            self.release_inputs_for_target("vnc:flaky:5900", None)
+        }
+        fn release_inputs_for_target(
+            &self,
+            _: &str,
+            _: Option<&str>,
+        ) -> BoxFuture<'_, Result<(), DeviceError>> {
+            let calls = Arc::clone(&self.release_calls);
+            let fail = Arc::clone(&self.fail_release);
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if fail.load(Ordering::Acquire) {
+                    Err(DeviceError::AdapterFailure {
+                        message: "transient socket hiccup".into(),
+                    })
+                } else {
+                    self.held.store(false, Ordering::Release);
+                    Ok(())
+                }
+            })
+        }
+    }
+
+    let fail_release = Arc::new(AtomicBool::new(true));
+    let release_calls = Arc::new(AtomicUsize::new(0));
+    let rt = DeviceRuntime::new_in_memory();
+    let pressed = Arc::new(tokio::sync::Notify::new());
+    let held = Arc::new(AtomicBool::new(false));
+    rt.register_adapter(Arc::new(FlakyReleaseAdapter {
+        fail_release: Arc::clone(&fail_release),
+        release_calls: Arc::clone(&release_calls),
+        pressed: pressed.clone(),
+        held: held.clone(),
+    }));
+    rt.refresh_all(CancellationToken::new()).await;
+
+    // 1. Live release fails -> records `cleanup_unconfirmed`, frees quarantine, returns Err.
+    let lease = rt
+        .claim(&["vnc:flaky:5900".into()], "owner-1", false)
+        .expect("claim");
+    let err = rt
+        .release_lease(lease.lease_id)
+        .await
+        .expect_err("first release must report cleanup_unconfirmed error");
+    assert!(err.to_string().contains("cleanup_unconfirmed"));
+    assert_eq!(release_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(rt.cleanup_unconfirmed("vnc:flaky:5900").len(), 1);
+
+    // 2. Retrying `release_lease(lease_id)` MUST actually call adapter release again (NOT fake Ok)!
+    fail_release.store(false, Ordering::Release);
+    rt.release_lease(lease.lease_id)
+        .await
+        .expect("retry release_lease must actually flush and clear cleanup_unconfirmed");
+    assert_eq!(
+        release_calls.load(Ordering::SeqCst),
+        2,
+        "H3: retry release_lease must invoke adapter release a 2nd time"
+    );
+    assert!(rt.cleanup_unconfirmed("vnc:flaky:5900").is_empty());
+
+    // Drop exactly after the driver received DOWN. A failed release must remain
+    // visible, and an IPC retry must reach the same driver rather than replay DOWN.
+    fail_release.store(true, Ordering::Release);
+    let target = "vnc:flaky:5900";
+    let env = ActionEnvelope {
+        binding: rt.current_binding(target).unwrap(),
+        lease_epoch: 0,
+        lease_id: None,
+        owner_id: "dropped".into(),
+        frame_ref: None,
+        call_id: "drop-h3".into(),
+        coordinate_mode: CoordinateMode::Normalized1000,
+        steps: vec![ActionStep::MouseDown {
+            x: None,
+            y: None,
+            button: MouseButton::Left,
+        }],
+        observe_after: false,
+        override_human_takeover: None,
+    };
+    tokio::select! {
+        _ = rt.act(env.clone(), CancellationToken::new()) => panic!("driver still holds input"),
+        _ = tokio::time::timeout(Duration::from_secs(2), pressed.notified()) => assert!(held.load(Ordering::Acquire)),
+    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while rt.cleanup_unconfirmed(target).is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let replay = rt.act(env, CancellationToken::new()).await.unwrap();
+    assert_eq!(replay.delivery_status, DeliveryStatus::Unknown);
+    assert!(replay.cleanup_unconfirmed.unwrap().contains("transient socket hiccup"));
+    assert!(held.load(Ordering::Acquire));
+    assert_eq!(release_calls.load(Ordering::SeqCst), 3);
+    assert!(matches!(
+        rt.claim(&[target.into()], "premature", true),
+        Err(DeviceError::ResourceBusy { .. })
+    ));
+    let endpoint = test_pipe("h3-retry");
+    let cancel = CancellationToken::new();
+    let task = DeviceIpcServer::new(endpoint.clone(), rt.clone(), cancel.clone())
+        .spawn()
+        .unwrap();
+    fail_release.store(false, Ordering::Release);
+    DeviceIpcClient::new(endpoint)
+        .retry_release_inputs(target)
+        .await
+        .unwrap();
+    assert_eq!(release_calls.load(Ordering::SeqCst), 4);
+    assert!(!held.load(Ordering::Acquire));
+    assert!(rt.cleanup_unconfirmed(target).is_empty());
+    cancel.cancel();
+    task.await.unwrap().unwrap();
+
+    // 3. Reverse H3: Disconnect while release fails creates `disconnect_quarantines`,
+    //    then direct Connect establishing a new generation MUST clear old disconnect quarantine!
+    let lease2 = rt
+        .claim(&["vnc:flaky:5900".into()], "owner-2", false)
+        .expect("claim 2");
+    fail_release.store(true, Ordering::Release);
+    let _ = rt
+        .lifecycle(
+            LifecycleRequest {
+                target: "vnc:flaky:5900".into(),
+                op: LifecycleOp::Disconnect,
+                owner: "ui".into(),
+                call_id: "h3-disc".into(),
+                scope: "default".into(),
+                address: None,
+                ssh_host: None,
+                credential_ref: None,
+                session_id: None,
+                wait_ms: None,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    // Connect new generation without calling Disconnect again.
+    fail_release.store(false, Ordering::Release);
+    let conn = rt
+        .lifecycle(
+            LifecycleRequest {
+                target: "vnc:flaky:5900".into(),
+                op: LifecycleOp::Connect,
+                owner: "ui".into(),
+                call_id: "h3-reconn".into(),
+                scope: "default".into(),
+                address: None,
+                ssh_host: None,
+                credential_ref: None,
+                session_id: None,
+                wait_ms: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("reconnect");
+    assert_eq!(conn.status, LifecycleStatus::Ready);
+    let _ = lease2;
+    let lease3 = rt
+        .claim(&["vnc:flaky:5900".into()], "owner-3", false)
+        .expect("H3: new connection generation must clear old disconnect quarantine");
+    rt.release_lease(lease3.lease_id).await.expect("clean release");
+}
+
+#[tokio::test]
+async fn v2_h3_emergency_stop_releases_fast_adapters_concurrently_without_blocking_on_slow_remote() {
+    struct TimedReleaseAdapter {
+        id: &'static str,
+        target: &'static str,
+        delay: Duration,
+        released_at: Arc<parking_lot::Mutex<Option<std::time::Instant>>>,
+    }
+
+    impl DeviceAdapter for TimedReleaseAdapter {
+        fn adapter_id(&self) -> &'static str {
+            self.id
+        }
+        fn owns_target(&self, target_key: &str) -> bool {
+            target_key == self.target
+        }
+        fn discover_targets(
+            &self,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, Result<Vec<TargetRecord>, DeviceError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn connect(
+            &self,
+            _: &str,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, Result<AdapterConnectOutput, DeviceError>> {
+            Box::pin(async {
+                Err(DeviceError::InvalidRequest {
+                    message: "unused".into(),
+                })
+            })
+        }
+        fn disconnect(
+            &self,
+            _: &str,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, Result<(), DeviceError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn observe(
+            &self,
+            _: &str,
+            _: &ObserveOptions,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, Result<AdapterObserveOutput, DeviceError>> {
+            Box::pin(async {
+                Err(DeviceError::InvalidRequest {
+                    message: "unused".into(),
+                })
+            })
+        }
+        fn execute_steps(
+            &self,
+            _: &str,
+            _: &TargetGeometry,
+            _: u64,
+            _: Option<&FrameTransform>,
+            _: Option<&WriteFence>,
+            _: CoordinateMode,
+            _: &[ActionStep],
+            _: CancellationToken,
+        ) -> BoxFuture<'_, AdapterStepOutcome> {
+            Box::pin(async { AdapterStepOutcome::Executed { completed_steps: 0 } })
+        }
+        fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DeviceError>> {
+            let delay = self.delay;
+            let released_at = Arc::clone(&self.released_at);
+            Box::pin(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                *released_at.lock() = Some(std::time::Instant::now());
+                Ok(())
+            })
+        }
+    }
+
+    let rt = DeviceRuntime::with_store_and_config(
+        Uuid::new_v4(),
+        Arc::new(cua_devices::UnifiedDomainArbiter::new()),
+        Arc::new(cua_devices::MemoryDeviceStore::new()),
+        RuntimeConfig {
+            release_inputs_timeout_ms: 150,
+            ..RuntimeConfig::default()
+        },
+    );
+
+    let hung_ts = Arc::new(parking_lot::Mutex::new(None));
+    let local_ts = Arc::new(parking_lot::Mutex::new(None));
+    let phone_ts = Arc::new(parking_lot::Mutex::new(None));
+
+    // Register hung remote FIRST to prove sequential iteration would have delayed local/phone!
+    rt.register_adapter(Arc::new(TimedReleaseAdapter {
+        id: "hung-remote",
+        target: "vnc:hung:5900",
+        delay: Duration::from_secs(5),
+        released_at: Arc::clone(&hung_ts),
+    }));
+    rt.register_adapter(Arc::new(TimedReleaseAdapter {
+        id: "fast-local",
+        target: "local:primary",
+        delay: Duration::ZERO,
+        released_at: Arc::clone(&local_ts),
+    }));
+    rt.register_adapter(Arc::new(TimedReleaseAdapter {
+        id: "fast-phone",
+        target: "phone:FAST01",
+        delay: Duration::ZERO,
+        released_at: Arc::clone(&phone_ts),
+    }));
+
+    let started = std::time::Instant::now();
+    let receipt = rt.emergency_stop("hotkey_double_escape").await;
+    let total_elapsed = started.elapsed();
+
+    assert!(
+        total_elapsed < Duration::from_millis(1200),
+        "H3: bounded estop must NOT wait 5s for hung remote (elapsed={total_elapsed:?})"
+    );
+    assert!(receipt.released_adapters.contains(&"fast-local".to_owned()));
+    assert!(receipt.released_adapters.contains(&"fast-phone".to_owned()));
+    assert!(!receipt.released_adapters.contains(&"hung-remote".to_owned()));
+    assert!(
+        receipt
+            .cleanup_unconfirmed
+            .iter()
+            .any(|s| s.contains("hung-remote")),
+        "H3: timed-out adapter must appear in cleanup_unconfirmed: {:?}",
+        receipt.cleanup_unconfirmed
+    );
+    let local_elapsed = local_ts.lock().expect("local released").duration_since(started);
+    let phone_elapsed = phone_ts.lock().expect("phone released").duration_since(started);
+    assert!(
+        local_elapsed < Duration::from_millis(100) && phone_elapsed < Duration::from_millis(100),
+        "H3: fast adapters must release immediately in parallel (local={local_elapsed:?}, phone={phone_elapsed:?})"
+    );
+}
+
+#[tokio::test]
+async fn v2_h7_cross_restart_zero_ghost_locks_while_preserving_selection_and_reading_legacy_state()
+{
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg_path = tmp.path().join("config.toml");
+    let state_path = tmp.path().join("device-state.json");
+
+    // Seed an older v1 `device-state.json` containing ghost `manual_locks` + `emergency_latched: true`
+    // alongside a valid user preference `selected_by_scope` using exact serde wire format.
+    let domain_json = serde_json::to_value(PhysicalDomainKey::Local).expect("domain json");
+    let legacy_json = serde_json::json!({
+        "selected_by_scope": { "default": "local:primary" },
+        "manual_locks": {
+            "local": {
+                "domain": domain_json,
+                "cause": "old_crash_lock",
+                "updated_at_ms": 1700000000000u64
+            }
+        },
+        "emergency_latched": true,
+        "emergency_epoch": 9u64,
+        "emergency_reason": "old_estop"
+    });
+    std::fs::write(&state_path, serde_json::to_string_pretty(&legacy_json).unwrap())
+        .expect("write legacy state");
+
+    let store = Arc::new(TomlConfigDeviceStore::new(cfg_path, state_path.clone()));
+    let rt = DeviceRuntime::with_store(
+        Uuid::new_v4(),
+        Arc::new(cua_devices::UnifiedDomainArbiter::new()),
+        store.clone(),
+    );
+    let fake = Arc::new(FakeDesktop::new());
+    rt.register_adapter(Arc::new(LocalDesktopAdapter::new(Arc::clone(&fake) as _)));
+    rt.refresh_all(CancellationToken::new()).await;
+
+    // 1. Legacy file parsed cleanly, `selected_by_scope` survived, ZERO ghost locks resurrected!
+    assert_eq!(
+        rt.snapshot(&CatalogScope::default()).selected.as_deref(),
+        Some("local:primary")
+    );
+    assert!(!rt.arbiter().is_emergency_latched());
+    assert_eq!(
+        rt.arbiter().control_state(&PhysicalDomainKey::Local).holder,
+        cua_devices::ControlHolder::Free
+    );
+    let lease = rt
+        .claim(&["local:primary".into()], "fresh-agent", false)
+        .expect("H7: fresh boot must be unlocked even with legacy lock fields on disk");
+    rt.release_lease(lease.lease_id).await.unwrap();
+
+    // 2. Engage both ManualLock and EmergencyStop, then Select -> disk MUST omit lock fields!
+    let _ = rt
+        .takeover(
+            "local:primary",
+            ActorOrigin::Human,
+            ControlKind::ManualLock,
+            "human-ui",
+            None,
+        )
+        .await
+        .unwrap();
+    let _ = rt.emergency_stop("test_estop").await;
+    let _ = rt
+        .lifecycle(
+            LifecycleRequest {
+                target: "local:primary".into(),
+                op: LifecycleOp::Select,
+                owner: "ui".into(),
+                call_id: "h7-sel".into(),
+                scope: "default".into(),
+                address: None,
+                ssh_host: None,
+                credential_ref: None,
+                session_id: None,
+                wait_ms: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let raw = std::fs::read_to_string(&state_path).expect("read state json");
+    assert!(raw.contains("selected_by_scope"));
+    assert!(
+        !raw.contains("manual_locks") && !raw.contains("emergency_latched"),
+        "H7: persisted state must omit runtime lock fields: {raw}"
+    );
+}
+
+#[tokio::test]
+async fn v2_d3_concurrent_atomic_acts_with_same_owner_do_not_borrow_ephemeral_lease() {
+    struct BarrierAdapter {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        dispatches: Arc<AtomicUsize>,
+    }
+
+    impl DeviceAdapter for BarrierAdapter {
+        fn adapter_id(&self) -> &'static str {
+            "barrier-local"
+        }
+        fn owns_target(&self, target_key: &str) -> bool {
+            target_key == "local:primary"
+        }
+        fn discover_targets(
+            &self,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, Result<Vec<TargetRecord>, DeviceError>> {
+            Box::pin(async {
+                Ok(vec![TargetRecord {
+                    key: "local:primary".into(),
+                    aliases: Vec::new(),
+                    kind: DeviceKind::LocalDisplay,
+                    label: "Barrier Display".into(),
+                    origin: cua_devices::TargetOrigin::Discovered,
+                    saved: false,
+                    endpoints: Vec::new(),
+                    presence: cua_devices::TargetPresence::Online,
+                    connection: cua_devices::ConnectionState {
+                        phase: ConnectionPhase::Ready,
+                        generation: 1,
+                        live_ref: Some("barrier".into()),
+                        transport: Some("local".into()),
+                        reason: None,
+                    },
+                    caps: cua_devices::CapabilityState {
+                        supported: vec!["observe".into(), "input".into()],
+                        usable: vec!["observe".into(), "input".into()],
+                        blocked_by: BTreeMap::new(),
+                    },
+                    last_verified_at_ms: Some(1),
+                    stale_since_ms: None,
+                    geometry: Some(TargetGeometry {
+                        source_px: (1000, 1000),
+                        logical_px: (1000, 1000),
+                        origin_px: (0, 0),
+                        rotation: 0,
+                        crop: None,
+                        content_rect: Rect {
+                            x: 0,
+                            y: 0,
+                            width: 1000,
+                            height: 1000,
+                        },
+                        dpi: 96.0,
+                        display_id: None,
+                        rev: 1,
+                    }),
+                    input_domains: vec![PhysicalDomainKey::Local],
+                    control: cua_devices::ControlState::default(),
+                    revision: 1,
+                }])
+            })
+        }
+        fn connect(
+            &self,
+            _: &str,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, Result<AdapterConnectOutput, DeviceError>> {
+            Box::pin(async {
+                Err(DeviceError::InvalidRequest {
+                    message: "unused".into(),
+                })
+            })
+        }
+        fn disconnect(
+            &self,
+            _: &str,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, Result<(), DeviceError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn observe(
+            &self,
+            _: &str,
+            _: &ObserveOptions,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, Result<AdapterObserveOutput, DeviceError>> {
+            Box::pin(async {
+                Err(DeviceError::InvalidRequest {
+                    message: "unused".into(),
+                })
+            })
+        }
+        fn execute_steps(
+            &self,
+            _: &str,
+            _: &TargetGeometry,
+            _: u64,
+            _: Option<&FrameTransform>,
+            _: Option<&WriteFence>,
+            _: CoordinateMode,
+            _: &[ActionStep],
+            _: CancellationToken,
+        ) -> BoxFuture<'_, AdapterStepOutcome> {
+            let entered = Arc::clone(&self.entered);
+            let release = Arc::clone(&self.release);
+            let dispatches = Arc::clone(&self.dispatches);
+            Box::pin(async move {
+                let n = dispatches.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                AdapterStepOutcome::Executed { completed_steps: 1 }
+            })
+        }
+        fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DeviceError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let rt = DeviceRuntime::new_in_memory();
+    rt.register_adapter(Arc::new(BarrierAdapter {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+        dispatches: Arc::clone(&dispatches),
+    }));
+    rt.refresh_all(CancellationToken::new()).await;
+
+    let binding = Binding {
+        runtime_instance: rt.runtime_instance(),
+        key: "local:primary".into(),
+        connection_generation: 1,
+        geometry_rev: 1,
+    };
+
+    // Call #1 starts an atomic act (`lease_id: None`, `owner_id: "cli"`).
+    let rt1 = Arc::clone(&rt);
+    let b1 = binding.clone();
+    let task1 = tokio::spawn(async move {
+        rt1.act(
+            ActionEnvelope {
+                binding: b1,
+                lease_epoch: 0,
+                lease_id: None,
+                owner_id: "cli".into(),
+                frame_ref: None,
+                call_id: "d3-call-1".into(),
+                coordinate_mode: CoordinateMode::TargetPixels,
+                steps: vec![ActionStep::Wait { duration_ms: 1 }],
+                observe_after: false,
+                override_human_takeover: Some(false),
+            },
+            CancellationToken::new(),
+        )
+        .await
+    });
+    entered.notified().await;
+
+    // While Call #1 holds its ephemeral grant, Call #2 with the SAME `owner_id: "cli"` MUST fail `resource_busy`!
+    let call2 = rt
+        .act(
+            ActionEnvelope {
+                binding: binding.clone(),
+                lease_epoch: 0,
+                lease_id: None,
+                owner_id: "cli".into(),
+                frame_ref: None,
+                call_id: "d3-call-2".into(),
+                coordinate_mode: CoordinateMode::TargetPixels,
+                steps: vec![ActionStep::Wait { duration_ms: 1 }],
+                observe_after: false,
+                override_human_takeover: Some(false),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("call2 receipt");
+    assert_eq!(call2.delivery_status, DeliveryStatus::NotDispatched);
+    assert_eq!(
+        call2.error_code.as_deref(),
+        Some("resource_busy"),
+        "D3: concurrent atomic act with same owner_id MUST NOT borrow ephemeral grant: {call2:?}"
+    );
+    assert_eq!(dispatches.load(Ordering::SeqCst), 1);
+
+    release.notify_one();
+    let call1 = task1.await.expect("join").expect("call1 receipt");
+    assert_eq!(call1.delivery_status, DeliveryStatus::Accepted);
+
+    // Outer explicit `claim` grant (`borrowable_outer_grant = true`) STILL allows borrowing!
+    let outer = rt
+        .claim(&["local:primary".into()], "operator:task-42", false)
+        .expect("outer claim");
+    let borrowed = rt
+        .act(
+            ActionEnvelope {
+                binding,
+                lease_epoch: outer.epoch,
+                lease_id: None,
+                owner_id: "operator:task-42".into(),
+                frame_ref: None,
+                call_id: "d3-outer-borrow".into(),
+                coordinate_mode: CoordinateMode::TargetPixels,
+                steps: vec![ActionStep::Wait { duration_ms: 1 }],
+                observe_after: false,
+                override_human_takeover: Some(false),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("borrowed outer grant act");
+    assert_eq!(borrowed.delivery_status, DeliveryStatus::Accepted);
+    rt.release_lease(outer.lease_id).await.unwrap();
+}
+
+#[tokio::test]
+async fn v2_r6_02_checked_release_lease_rejects_stale_runtime_instance_and_wrong_owner_over_ipc() {
+    let rt = DeviceRuntime::new_in_memory();
+    let fake = Arc::new(FakeDesktop::new());
+    rt.register_adapter(Arc::new(LocalDesktopAdapter::new(Arc::clone(&fake) as _)));
+    rt.refresh_all(CancellationToken::new()).await;
+
+    let endpoint = test_pipe("r602");
+    let cancel = CancellationToken::new();
+    let server = DeviceIpcServer::new(endpoint.clone(), Arc::clone(&rt), cancel.clone());
+    let server_task = server.spawn().expect("spawn server");
+    let client = DeviceIpcClient::new(endpoint);
+
+    let lease = client
+        .claim(vec!["local:primary".into()], "owner-new", false)
+        .await
+        .expect("claim over ipc");
+    assert_eq!(lease.lease_id, 1);
+
+    // 1. Stale `runtime_instance` from a dead predecessor calling `release_lease(1)` is rejected!
+    let stale_err = client
+        .release_lease_checked(1, Some(Uuid::new_v4()), Some("owner-new".into()))
+        .await
+        .expect_err("stale runtime_instance must be rejected");
+    assert_eq!(stale_err.code(), "stale_observation");
+
+    // 2. Wrong `owner_id` calling `release_lease(1)` is rejected!
+    let wrong_owner_err = client
+        .release_lease_checked(
+            1,
+            Some(lease.runtime_instance),
+            Some("owner-impostor".into()),
+        )
+        .await
+        .expect_err("wrong owner_id must be rejected");
+    assert_eq!(wrong_owner_err.code(), "not_permitted");
+
+    // Verify lease #1 is STILL held (another owner cannot claim).
+    assert!(matches!(
+        client
+            .claim(vec!["local:primary".into()], "bystander", false)
+            .await,
+        Err(DeviceError::ResourceBusy { .. })
+    ));
+
+    // 3. Matching `release_lease_for(&lease)` succeeds cleanly!
+    client
+        .release_lease_for(&lease)
+        .await
+        .expect("matching runtime_instance + owner_id releases cleanly");
+    let next = client
+        .claim(vec!["local:primary".into()], "bystander", false)
+        .await
+        .expect("now free");
+    client.release_lease_for(&next).await.unwrap();
+
+    cancel.cancel();
+    let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn v2_d5_multi_domain_effective_control_state_aggregates_local_lock_on_uu_target() {
+    struct DualDomainUuAdapter(Arc<AtomicUsize>);
+
+    impl DeviceAdapter for DualDomainUuAdapter {
+        fn adapter_id(&self) -> &'static str {
+            "fake-uu"
+        }
+        fn owns_target(&self, target_key: &str) -> bool {
+            target_key == "uu:1001"
+        }
+        fn discover_targets(
+            &self,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, Result<Vec<TargetRecord>, DeviceError>> {
+            Box::pin(async {
+                Ok(vec![TargetRecord {
+                    key: "uu:1001".into(),
+                    aliases: Vec::new(),
+                    kind: DeviceKind::VncDesktop,
+                    label: "UU Desk".into(),
+                    origin: cua_devices::TargetOrigin::Discovered,
+                    saved: false,
+                    endpoints: Vec::new(),
+                    presence: cua_devices::TargetPresence::Online,
+                    connection: cua_devices::ConnectionState {
+                        phase: ConnectionPhase::Ready,
+                        generation: 1,
+                        live_ref: Some("hwnd:1001".into()),
+                        transport: Some("uu-win32".into()),
+                        reason: None,
+                    },
+                    caps: cua_devices::CapabilityState {
+                        supported: vec!["observe".into(), "input".into()],
+                        usable: vec!["observe".into(), "input".into()],
+                        blocked_by: BTreeMap::new(),
+                    },
+                    last_verified_at_ms: Some(1),
+                    stale_since_ms: None,
+                    geometry: Some(TargetGeometry {
+                        source_px: (1920, 1080),
+                        logical_px: (1920, 1080),
+                        origin_px: (0, 0),
+                        rotation: 0,
+                        crop: None,
+                        content_rect: Rect {
+                            x: 0,
+                            y: 0,
+                            width: 1920,
+                            height: 1080,
+                        },
+                        dpi: 96.0,
+                        display_id: None,
+                        rev: 1,
+                    }),
+                    input_domains: vec![
+                        PhysicalDomainKey::Remote("uu:1001".into()),
+                        PhysicalDomainKey::Local,
+                    ],
+                    control: cua_devices::ControlState::default(),
+                    revision: 1,
+                }])
+            })
+        }
+        fn connect(
+            &self,
+            _: &str,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, Result<AdapterConnectOutput, DeviceError>> {
+            Box::pin(async {
+                Err(DeviceError::InvalidRequest {
+                    message: "unused".into(),
+                })
+            })
+        }
+        fn disconnect(
+            &self,
+            _: &str,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, Result<(), DeviceError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn observe(
+            &self,
+            _: &str,
+            _: &ObserveOptions,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, Result<AdapterObserveOutput, DeviceError>> {
+            Box::pin(async {
+                Err(DeviceError::InvalidRequest {
+                    message: "unused".into(),
+                })
+            })
+        }
+        fn execute_steps(
+            &self,
+            _: &str,
+            _: &TargetGeometry,
+            _: u64,
+            _: Option<&FrameTransform>,
+            _: Option<&WriteFence>,
+            _: CoordinateMode,
+            _: &[ActionStep],
+            _: CancellationToken,
+        ) -> BoxFuture<'_, AdapterStepOutcome> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { AdapterStepOutcome::Executed { completed_steps: 1 } })
+        }
+        fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DeviceError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let rt = DeviceRuntime::new_in_memory();
+    let fake = Arc::new(FakeDesktop::new());
+    let writes = Arc::new(AtomicUsize::new(0));
+    rt.register_adapter(Arc::new(LocalDesktopAdapter::new(Arc::clone(&fake) as _)));
+    rt.register_adapter(Arc::new(DualDomainUuAdapter(writes.clone())));
+    rt.refresh_all(CancellationToken::new()).await;
+
+    // Lock ONLY Local! UU target shares `[Remote("uu:1001"), Local]`.
+    let lock = rt
+        .takeover(
+            "local:primary",
+            ActorOrigin::Human,
+            ControlKind::ManualLock,
+            "human-local",
+            Some("local_lock".into()),
+        )
+        .await
+        .expect("lock local");
+
+    let snap = rt.snapshot(&CatalogScope::default());
+    let uu_rec = snap
+        .records
+        .iter()
+        .find(|t| t.key == "uu:1001")
+        .expect("uu record");
+    assert_eq!(
+        uu_rec.control.kind,
+        ControlKind::ManualLock,
+        "D5: UU target sharing Local domain MUST surface ManualLock when Local is locked, not None"
+    );
+    assert!(uu_rec.control.epoch >= lock.revoked_epoch);
+
+    // Release Local -> UU target returns to Free/None and is claimable!
+    let _ = rt
+        .release_takeover("local:primary", ActorOrigin::Human, None)
+        .await
+        .expect("release local");
+    let snap2 = rt.snapshot(&CatalogScope::default());
+    let uu_rec2 = snap2
+        .records
+        .iter()
+        .find(|t| t.key == "uu:1001")
+        .expect("uu record");
+    assert_eq!(uu_rec2.control.holder, cua_devices::ControlHolder::Free);
+    let lease = rt
+        .claim(&["uu:1001".into()], "uu-agent", false)
+        .expect("uu claim after local unlock");
+    rt.release_lease(lease.lease_id).await.unwrap();
+
+    let pipe = test_pipe("d5");
+    let cancel = CancellationToken::new();
+    let server = DeviceIpcServer::new(pipe.clone(), rt.clone(), cancel.clone())
+        .spawn()
+        .unwrap();
+    let client = DeviceIpcClient::new(pipe);
+    let mut action = ActionEnvelope {
+        binding: rt.current_binding("uu:1001").unwrap(),
+        lease_epoch: uu_rec2.control.epoch,
+        lease_id: None,
+        owner_id: "agent".into(),
+        frame_ref: None,
+        call_id: "stale-uu".into(),
+        coordinate_mode: CoordinateMode::Normalized1000,
+        steps: vec![ActionStep::Move { x: 123.0, y: 456.0 }],
+        observe_after: false,
+        override_human_takeover: Some(true),
+    };
+    let remote = PhysicalDomainKey::Remote("uu:1001".into());
+    let arbiter = rt.arbiter();
+    let max_before = arbiter.domain_epoch(&PhysicalDomainKey::Local);
+    arbiter.revoke_domains_for_disconnect(std::slice::from_ref(&remote), "remote revoked");
+    assert!(arbiter.domain_epoch(&remote) < max_before);
+    assert_eq!(arbiter.domain_epoch(&PhysicalDomainKey::Local), max_before);
+    let stale = client.act(action.clone()).await.unwrap();
+    assert_eq!(stale.error_code.as_deref(), Some("epoch_revoked"));
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+    let snap = client.snapshot(CatalogScope::default()).await.unwrap();
+    action.lease_epoch = snap.records.iter().find(|r| r.key == "uu:1001").unwrap().control.epoch;
+    action.call_id = "fresh-uu".into();
+    assert_eq!(client.act(action.clone()).await.unwrap().completed_steps, 1);
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+    // Race the asynchronous stale-holder reclaim between initial validation and grant.
+    let holder = rt.claim(&["uu:1001".into()], "core:dead", false).unwrap();
+    rt.set_on_reclaim_stale_holders(Arc::new(move || {
+        arbiter.release(holder.lease_id);
+        arbiter.revoke_domains_for_disconnect(std::slice::from_ref(&remote), "reclaim raced");
+        Box::pin(async {})
+    }));
+    action.call_id = "raced-uu".into();
+    assert_eq!(
+        client.act(action).await.unwrap().error_code.as_deref(),
+        Some("epoch_revoked")
+    );
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn v2_r3_02_r3_04_f4_content_rect_rev_bump_and_observe_after_error_and_stale_frame_honesty() {
+    #[derive(Clone, Copy)]
+    enum ObserveMode {
+        Normal,
+        Fail,
+        StaleSameSeq,
+    }
+
+    struct ObserveTestAdapter {
+        mode: Arc<parking_lot::Mutex<ObserveMode>>,
+        content_rect: Arc<parking_lot::Mutex<Rect>>,
+        seq: Arc<AtomicU64>,
+    }
+
+    impl DeviceAdapter for ObserveTestAdapter {
+        fn adapter_id(&self) -> &'static str {
+            "observe-test"
+        }
+        fn owns_target(&self, target_key: &str) -> bool {
+            target_key == "vnc:obs:5900"
+        }
+        fn discover_targets(
+            &self,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, Result<Vec<TargetRecord>, DeviceError>> {
+            Box::pin(async {
+                Ok(vec![TargetRecord {
+                    key: "vnc:obs:5900".into(),
+                    aliases: Vec::new(),
+                    kind: DeviceKind::VncDesktop,
+                    label: "Obs Test".into(),
+                    origin: cua_devices::TargetOrigin::Discovered,
+                    saved: false,
+                    endpoints: Vec::new(),
+                    presence: cua_devices::TargetPresence::Online,
+                    connection: cua_devices::ConnectionState {
+                        phase: ConnectionPhase::Ready,
+                        generation: 1,
+                        live_ref: Some("obs".into()),
+                        transport: Some("rfb".into()),
+                        reason: None,
+                    },
+                    caps: cua_devices::CapabilityState {
+                        supported: vec!["observe".into(), "input".into()],
+                        usable: vec!["observe".into(), "input".into()],
+                        blocked_by: BTreeMap::new(),
+                    },
+                    last_verified_at_ms: Some(1),
+                    stale_since_ms: None,
+                    geometry: Some(TargetGeometry {
+                        source_px: (1000, 800),
+                        logical_px: (1000, 800),
+                        origin_px: (0, 0),
+                        rotation: 0,
+                        crop: None,
+                        content_rect: Rect {
+                            x: 0,
+                            y: 0,
+                            width: 1000,
+                            height: 800,
+                        },
+                        dpi: 96.0,
+                        display_id: None,
+                        rev: 1,
+                    }),
+                    input_domains: vec![PhysicalDomainKey::Remote("vnc:obs:5900".into())],
+                    control: cua_devices::ControlState::default(),
+                    revision: 1,
+                }])
+            })
+        }
+        fn connect(
+            &self,
+            _: &str,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, Result<AdapterConnectOutput, DeviceError>> {
+            Box::pin(async {
+                Err(DeviceError::InvalidRequest {
+                    message: "unused".into(),
+                })
+            })
+        }
+        fn disconnect(
+            &self,
+            _: &str,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, Result<(), DeviceError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn observe(
+            &self,
+            _: &str,
+            _: &ObserveOptions,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, Result<AdapterObserveOutput, DeviceError>> {
+            let mode = *self.mode.lock();
+            let rect = *self.content_rect.lock();
+            let seq = Arc::clone(&self.seq);
+            Box::pin(async move {
+                match mode {
+                    ObserveMode::Fail => Err(DeviceError::AdapterFailure {
+                        message: "capture device busy".into(),
+                    }),
+                    ObserveMode::StaleSameSeq => {
+                        let cur = seq.load(Ordering::SeqCst).max(1);
+                        Ok(AdapterObserveOutput {
+                            encoding: FrameEncoding::Png,
+                            width: 1000,
+                            height: 800,
+                            bytes: Arc::from(vec![1u8, 2, 3]),
+                            geometry: TargetGeometry {
+                                source_px: (1000, 800),
+                                logical_px: (1000, 800),
+                                origin_px: (0, 0),
+                                rotation: 0,
+                                crop: None,
+                                content_rect: rect,
+                                dpi: 96.0,
+                                display_id: None,
+                                rev: 1,
+                            },
+                            crop_applied: None,
+                            source_seq: cur,
+                            observation_id: cur,
+                            captured_at_ms: now_unix_ms(),
+                            pointer: None,
+                            active_window_title: None,
+                        })
+                    }
+                    ObserveMode::Normal => {
+                        let next = seq.fetch_add(1, Ordering::SeqCst) + 1;
+                        Ok(AdapterObserveOutput {
+                            encoding: FrameEncoding::Png,
+                            width: 1000,
+                            height: 800,
+                            bytes: Arc::from(vec![1u8, 2, 3, next as u8]),
+                            geometry: TargetGeometry {
+                                source_px: (1000, 800),
+                                logical_px: (1000, 800),
+                                origin_px: (0, 0),
+                                rotation: 0,
+                                crop: None,
+                                content_rect: rect,
+                                dpi: 96.0,
+                                display_id: None,
+                                rev: 1,
+                            },
+                            crop_applied: None,
+                            source_seq: next,
+                            observation_id: next,
+                            captured_at_ms: now_unix_ms(),
+                            pointer: None,
+                            active_window_title: None,
+                        })
+                    }
+                }
+            })
+        }
+        fn execute_steps(
+            &self,
+            _: &str,
+            _: &TargetGeometry,
+            _: u64,
+            _: Option<&FrameTransform>,
+            _: Option<&WriteFence>,
+            _: CoordinateMode,
+            _: &[ActionStep],
+            _: CancellationToken,
+        ) -> BoxFuture<'_, AdapterStepOutcome> {
+            Box::pin(async { AdapterStepOutcome::Executed { completed_steps: 1 } })
+        }
+        fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DeviceError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let mode = Arc::new(parking_lot::Mutex::new(ObserveMode::Normal));
+    let content_rect = Arc::new(parking_lot::Mutex::new(Rect {
+        x: 0,
+        y: 0,
+        width: 1000,
+        height: 800,
+    }));
+    let seq = Arc::new(AtomicU64::new(0));
+    let rt = DeviceRuntime::new_in_memory();
+    rt.register_adapter(Arc::new(ObserveTestAdapter {
+        mode: Arc::clone(&mode),
+        content_rect: Arc::clone(&content_rect),
+        seq: Arc::clone(&seq),
+    }));
+    rt.refresh_all(CancellationToken::new()).await;
+
+    // 1. R3-02: Changing `content_rect` MUST bump `geometry_rev`!
+    let obs1 = rt
+        .observe("vnc:obs:5900", ObserveOptions::default(), CancellationToken::new())
+        .await
+        .expect("obs1");
+    let rev1 = obs1.frame_ref.binding.geometry_rev;
+    *content_rect.lock() = Rect {
+        x: 50,
+        y: 40,
+        width: 900,
+        height: 720,
+    };
+    let obs2 = rt
+        .observe("vnc:obs:5900", ObserveOptions::default(), CancellationToken::new())
+        .await
+        .expect("obs2");
+    assert!(
+        obs2.frame_ref.binding.geometry_rev > rev1,
+        "R3-02: changing content_rect MUST increment geometry_rev ({rev1} -> {})",
+        obs2.frame_ref.binding.geometry_rev
+    );
+
+    // 2. R3-04: `observe_after: true` error stays `Accepted` and reports `observe_after_error`!
+    *mode.lock() = ObserveMode::Fail;
+    let act_fail_obs = rt
+        .act(
+            ActionEnvelope {
+                binding: obs2.frame_ref.binding.clone(),
+                lease_epoch: 0,
+                lease_id: None,
+                owner_id: "obs-agent".into(),
+                frame_ref: Some(obs2.frame_ref.clone()),
+                call_id: "r3-04-fail".into(),
+                coordinate_mode: CoordinateMode::TargetPixels,
+                steps: vec![ActionStep::Wait { duration_ms: 1 }],
+                observe_after: true,
+                override_human_takeover: Some(false),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("act with failing observe_after");
+    assert_eq!(act_fail_obs.delivery_status, DeliveryStatus::Accepted);
+    assert!(
+        act_fail_obs
+            .observe_after_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("capture device busy"),
+        "R3-04: observe_after error must be preserved: {act_fail_obs:?}"
+    );
+
+    // 3. F4: Stale frame (`source_seq == pre_action_seq`) stays `Accepted` with stale error,
+    //    NOT falsely promoted to `ExecutedWithEvidence`!
+    *mode.lock() = ObserveMode::StaleSameSeq;
+    let act_stale = rt
+        .act(
+            ActionEnvelope {
+                binding: obs2.frame_ref.binding.clone(),
+                lease_epoch: 0,
+                lease_id: None,
+                owner_id: "obs-agent".into(),
+                frame_ref: Some(obs2.frame_ref.clone()),
+                call_id: "f4-stale".into(),
+                coordinate_mode: CoordinateMode::TargetPixels,
+                steps: vec![ActionStep::Wait { duration_ms: 1 }],
+                observe_after: true,
+                override_human_takeover: Some(false),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("act with stale post-action frame");
+    assert_eq!(
+        act_stale.delivery_status,
+        DeliveryStatus::Accepted,
+        "F4: stale pre-action frame MUST NOT promote to ExecutedWithEvidence: {act_stale:?}"
+    );
+    assert!(
+        act_stale
+            .observe_after_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("stale_post_action_frame")
+    );
+
+    // 4. Fresh frame (`source_seq > pre_action_seq`) promotes cleanly to `ExecutedWithEvidence`!
+    *mode.lock() = ObserveMode::Normal;
+    let act_fresh = rt
+        .act(
+            ActionEnvelope {
+                binding: obs2.frame_ref.binding.clone(),
+                lease_epoch: 0,
+                lease_id: None,
+                owner_id: "obs-agent".into(),
+                frame_ref: Some(obs2.frame_ref.clone()),
+                call_id: "f4-fresh".into(),
+                coordinate_mode: CoordinateMode::TargetPixels,
+                steps: vec![ActionStep::Wait { duration_ms: 1 }],
+                observe_after: true,
+                override_human_takeover: Some(false),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("act with fresh post-action frame");
+    assert_eq!(
+        act_fresh.delivery_status,
+        DeliveryStatus::ExecutedWithEvidence
+    );
+    assert!(act_fresh.observe_after_error.is_none());
+    assert!(act_fresh.evidence_ref.is_some());
+}
+
+#[tokio::test]
+async fn v2_r6_04_screen_subscription_wait_readable_wakes_without_consuming_and_stops_on_close() {
+    let hub = Arc::new(cua_devices::ScreenHub::new());
+    let binding = Binding {
+        runtime_instance: Uuid::new_v4(),
+        key: "local:primary".into(),
+        connection_generation: 1,
+        geometry_rev: 1,
+    };
+    let offer = ScreenOffer {
+        offers: vec![MediaKind::Jpeg],
+        fps: Some(30),
+        ..ScreenOffer::default()
+    };
+    let sub = hub
+        .subscribe(
+            binding,
+            &offer,
+            &[MediaKind::Jpeg],
+            None,
+            cua_devices::ControlState::default(),
+        )
+        .expect("subscribe");
+
+    // 1. `wait_readable()` blocks until a frame is published, returns `true`, and does NOT consume it!
+    let hub_pub = Arc::clone(&hub);
+    let pub_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let hdr = ScreenFrameHeader::new(
+            MediaKind::Jpeg,
+            media_flags::FULL_FRAME | media_flags::KEYFRAME,
+            1,
+            1,
+            7,
+            0,
+            1_000,
+        );
+        hub_pub.publish_frame(
+            "local:primary",
+            ScreenFramePacket {
+                header: hdr,
+                payload: Arc::from(vec![0xFF, 0xD8, 0xFF, 0xD9]),
+            },
+        );
+    });
+
+    assert!(
+        sub.wait_readable().await,
+        "R6-04: wait_readable must wake and return true when a frame arrives"
+    );
+    let ev = sub
+        .try_recv()
+        .expect("R6-04: wait_readable must NOT consume the pending frame");
+    assert!(matches!(
+        ev,
+        ScreenEvent::Frame(pkt) if pkt.header.seq == 7
+    ));
+    pub_task.await.unwrap();
+
+    // 2. Closing queues `ScreenEvent::Closed` (readable via `wait_readable` + `try_recv`),
+    //    and once drained `wait_readable()` returns `false`.
+    sub.close();
+    assert!(sub.wait_readable().await);
+    assert!(matches!(sub.try_recv(), Some(ScreenEvent::Closed { .. })));
+    assert!(!sub.wait_readable().await);
+}
+
+#[tokio::test]
+async fn v2_r6_01_r6_03_device_host_lock_exclusive_direct_dispatch_and_idempotent_dispose() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let lock_base = tmp.path().join("device-host");
+    let discovery_path = tmp.path().join("device-ipc.runtime.json");
+    let endpoint = test_pipe("host-v2").to_string_lossy().into_owned();
+
+    let rt = DeviceRuntime::new_in_memory();
+    let fake = Arc::new(FakeDesktop::new());
+    rt.register_adapter(Arc::new(LocalDesktopAdapter::new(Arc::clone(&fake) as _)));
+    rt.refresh_all(CancellationToken::new()).await;
+
+    let owned = Arc::new(
+        cua_devices::DeviceHost::start_owned_with_ipc(
+            Arc::clone(&rt),
+            cua_devices::DeviceHostConfig {
+                runtime_instance: rt.runtime_instance(),
+                lock_base_path: Some(lock_base.clone()),
+                discovery_path: Some(discovery_path.clone()),
+                ipc_endpoint: Some(endpoint.clone()),
+                ..cua_devices::DeviceHostConfig::default()
+            },
+        )
+        .await
+        .expect("start owned DeviceHost"),
+    );
+    assert_eq!(owned.mode(), cua_devices::DeviceHostMode::Owned);
+    assert!(discovery_path.exists());
+
+    // 1. Second `open_owned` on the same `lock_base` fails with ResourceBusy (`File::try_lock`)!
+    let conflict = cua_devices::DeviceHost::open_owned(
+        DeviceRuntime::new_in_memory(),
+        cua_devices::DeviceHostConfig {
+            lock_base_path: Some(lock_base.clone()),
+            ..cua_devices::DeviceHostConfig::default()
+        },
+    )
+    .expect_err("second owned host must fail File::try_lock");
+    assert_eq!(conflict.code(), "resource_busy");
+
+    // 2. `open_or_attach` attaches to the live owned host transparently!
+    let attached = cua_devices::DeviceHost::open_or_attach(
+        |_id, _cfg| panic!("must attach rather than constructing a second runtime"),
+        cua_devices::DeviceHostConfig {
+            lock_base_path: Some(lock_base.clone()),
+            discovery_path: Some(discovery_path.clone()),
+            ..cua_devices::DeviceHostConfig::default()
+        },
+    )
+    .await
+    .expect("attach to live host");
+    assert_eq!(attached.mode(), cua_devices::DeviceHostMode::Attached);
+    assert_eq!(attached.runtime_instance(), rt.runtime_instance());
+
+    // 3. R6-03: Owned `exchange_oneshot` dispatches directly via `ipc::dispatch_oneshot`!
+    let snap_resp = owned
+        .exchange_oneshot(
+            cua_devices::DeviceIpcRequest::Snapshot {
+                scope: CatalogScope::default(),
+            },
+            true,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(matches!(
+        snap_resp,
+        cua_devices::DeviceIpcResponse::Snapshot(ref s) if s.runtime_instance == rt.runtime_instance()
+    ));
+
+    // Attached `exchange_oneshot` works over IPC too!
+    let attached_ack = attached
+        .exchange_oneshot(
+            cua_devices::DeviceIpcRequest::Handshake {
+                client_name: "attached-test".into(),
+                required_capabilities: Vec::new(),
+            },
+            false,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(matches!(
+        attached_ack,
+        cua_devices::DeviceIpcResponse::HandshakeAck(ref a) if a.runtime_instance == rt.runtime_instance()
+    ));
+
+    // 4. Concurrent + repeated `dispose()` is deterministic and idempotent!
+    let o1 = Arc::clone(&owned);
+    let o2 = Arc::clone(&owned);
+    let (r1, r2) = tokio::join!(o1.dispose(), o2.dispose());
+    assert!(r1.already_disposed ^ r2.already_disposed);
+    let first = if !r1.already_disposed { r1 } else { r2 };
+    assert!(first.ipc_stopped);
+    assert!(first.discovery_removed);
+    assert!(first.lock_released);
+    assert!(!discovery_path.exists());
+
+    // Third dispose is also idempotent.
+    assert!(owned.dispose().await.already_disposed);
+
+    // After dispose released `File::try_lock()`, a successor host can immediately own the lock!
+    let successor = cua_devices::DeviceHost::open_owned(
+        DeviceRuntime::new_in_memory(),
+        cua_devices::DeviceHostConfig {
+            lock_base_path: Some(lock_base),
+            ..cua_devices::DeviceHostConfig::default()
+        },
+    )
+    .expect("successor acquires lock after dispose");
+    let succ_rep = successor.dispose().await;
+    assert!(succ_rep.lock_released);
+}
+
+#[tokio::test]
+async fn v2_63a_three_hardcode_removals_capabilities_subscribe_no_adapter_and_schema_128() {
+    // 1. 63a #1: `LocalDesktopAdapter::capabilities()` advertises writable vs readonly directly.
+    let fake = Arc::new(FakeDesktop::new());
+    let local_rw = Arc::new(LocalDesktopAdapter::new(Arc::clone(&fake) as _));
+    assert_eq!(
+        local_rw.capabilities(),
+        &["local.desktop.v1", "local.desktop.input.v1"]
+    );
+    let rt = DeviceRuntime::new_in_memory();
+    rt.register_adapter(local_rw);
+    let caps = rt.advertised_capabilities();
+    assert!(caps.iter().any(|c| c == "local.desktop.v1"));
+    assert!(caps.iter().any(|c| c == "local.desktop.input.v1"));
+
+    // 2. 63a #2: `subscribe` on a target with NO registered adapter MUST return
+    //    `UnsupportedCapability` instead of fabricating `[Jpeg, Png]`!
+    let rt_no_adapter = DeviceRuntime::new_in_memory();
+    rt_no_adapter.upsert_record(TargetRecord {
+        key: "orphan:display".into(),
+        aliases: Vec::new(),
+        kind: DeviceKind::VncDesktop,
+        label: "Orphan".into(),
+        origin: cua_devices::TargetOrigin::Discovered,
+        saved: false,
+        endpoints: Vec::new(),
+        presence: cua_devices::TargetPresence::Online,
+        connection: cua_devices::ConnectionState {
+            phase: ConnectionPhase::Ready,
+            generation: 1,
+            live_ref: Some("orphan".into()),
+            transport: Some("none".into()),
+            reason: None,
+        },
+        caps: cua_devices::CapabilityState::default(),
+        last_verified_at_ms: Some(1),
+        stale_since_ms: None,
+        geometry: Some(TargetGeometry {
+            source_px: (640, 480),
+            logical_px: (640, 480),
+            origin_px: (0, 0),
+            rotation: 0,
+            crop: None,
+            content_rect: Rect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 480,
+            },
+            dpi: 96.0,
+            display_id: None,
+            rev: 1,
+        }),
+        input_domains: vec![PhysicalDomainKey::Remote("orphan:display".into())],
+        control: cua_devices::ControlState::default(),
+        revision: 1,
+    });
+    let sub_err = match rt_no_adapter.subscribe(
+        Binding {
+            runtime_instance: rt_no_adapter.runtime_instance(),
+            key: "orphan:display".into(),
+            connection_generation: 1,
+            geometry_rev: 1,
+        },
+        &ScreenOffer::default(),
+    ) {
+        Ok(_) => panic!("63a: missing adapter must NOT fabricate JPEG/PNG codecs"),
+        Err(err) => err,
+    };
+    assert_eq!(sub_err.code(), "unsupported_capability");
+
+    // 3. 63a #3: `dive_act` schema maxItems == MAX_ACTION_BATCH_STEPS (128, not legacy 16).
+    let tools = compact_device_four_tool_projection();
+    let act_tool = tools
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .find(|t| t["name"] == "dive_act")
+        .expect("dive_act tool");
+    assert_eq!(
+        act_tool["parameters"]["properties"]["actions"]["maxItems"].as_u64(),
+        Some(cua_devices::MAX_ACTION_BATCH_STEPS as u64)
+    );
+}
+
+#[tokio::test]
+async fn v2_ipc_human_preempt_capability_wire_format_and_roundtrip() {
+    // 1. Verify exact tagged wire format (`op`, `target`, `session_id`, `owner_id`, `cause`)
+    //    consumed by cross-package clients (`integrations/kiki-dive`).
+    let begin_wire = serde_json::to_value(cua_devices::DeviceIpcRequest::HumanPreemptBegin {
+        target: "local:primary".into(),
+        session_id: "sess-1".into(),
+        owner_id: "human-panel".into(),
+        cause: Some("pointer_down".into()),
+    })
+    .expect("serialize HumanPreemptBegin");
+    assert_eq!(begin_wire["op"], "human_preempt_begin");
+    assert_eq!(begin_wire["target"], "local:primary");
+    assert_eq!(begin_wire["session_id"], "sess-1");
+    assert_eq!(begin_wire["owner_id"], "human-panel");
+    assert_eq!(begin_wire["cause"], "pointer_down");
+
+    let end_wire = serde_json::to_value(cua_devices::DeviceIpcRequest::HumanGestureEnd {
+        target: "local:primary".into(),
+        session_id: "sess-1".into(),
+        cause: Some("pointer_up".into()),
+    })
+    .expect("serialize HumanGestureEnd");
+    assert_eq!(end_wire["op"], "human_gesture_end");
+    assert_eq!(end_wire["target"], "local:primary");
+    assert_eq!(end_wire["session_id"], "sess-1");
+    assert_eq!(end_wire["cause"], "pointer_up");
+
+    // 2. Real DeviceIpcServer advertises `control.human_preempt.v1` in handshake ack.
+    let rt = DeviceRuntime::new_in_memory();
+    let fake = Arc::new(FakeDesktop::new());
+    rt.register_adapter(Arc::new(LocalDesktopAdapter::new(Arc::clone(&fake) as _)));
+    rt.refresh_all(CancellationToken::new()).await;
+
+    let endpoint = test_pipe("h1-cap-ipc");
+    let cancel = CancellationToken::new();
+    let server = DeviceIpcServer::new(endpoint.clone(), Arc::clone(&rt), cancel.clone());
+    let host_token = server.host_control_token().to_owned();
+    assert!(
+        server
+            .capabilities()
+            .iter()
+            .any(|c| c == cua_devices::CAP_CONTROL_HUMAN_PREEMPT_V1),
+        "server.capabilities() must include control.human_preempt.v1"
+    );
+    let server_task = server.spawn().expect("spawn server");
+
+    let untrusted = DeviceIpcClient::new(endpoint.clone());
+    let ack = untrusted
+        .handshake(
+            "kiki-dive-probe",
+            vec![cua_devices::CAP_CONTROL_HUMAN_PREEMPT_V1.to_owned()],
+        )
+        .await
+        .expect("handshake requiring control.human_preempt.v1 must succeed");
+    assert!(
+        ack.capabilities
+            .iter()
+            .any(|c| c == "control.human_preempt.v1"),
+        "DeviceHandshakeAck.capabilities must advertise control.human_preempt.v1: {:?}",
+        ack.capabilities
+    );
+
+    // 3. Untrusted client cannot invoke HumanPreemptBegin / HumanGestureEnd.
+    assert!(matches!(
+        untrusted
+            .human_preempt_begin("local:primary", "sess-1", "spoof", None)
+            .await,
+        Err(DeviceError::NotPermitted { .. })
+    ));
+    assert!(matches!(
+        untrusted
+            .human_gesture_end("local:primary", "sess-1", None)
+            .await,
+        Err(DeviceError::NotPermitted { .. })
+    ));
+
+    // 4. Trusted host client executes HumanPreemptBegin -> revokes active agent lease ->
+    //    HumanGestureEnd -> lands in Soft and next agent claim_with_policy(None) reclaims!
+    let agent_lease = untrusted
+        .claim_with_policy(vec!["local:primary".into()], "agent-ipc", None)
+        .await
+        .expect("agent claim");
+    let trusted = DeviceIpcClient::new(endpoint).with_host_token(host_token);
+    let begin_rec = trusted
+        .human_preempt_begin(
+            "local:primary",
+            "sess-1",
+            "human-panel",
+            Some("pointer_down".into()),
+        )
+        .await
+        .expect("trusted human_preempt_begin");
+    assert!(begin_rec.revoked_epoch > agent_lease.epoch);
+    assert!(
+        rt.arbiter()
+            .has_active_human_gesture(&PhysicalDomainKey::Local)
+    );
+    assert!(matches!(
+        untrusted
+            .claim_with_policy(vec!["local:primary".into()], "agent-blocked", None)
+            .await,
+        Err(DeviceError::HumanTakeoverActive { .. })
+    ));
+
+    let end_rec = trusted
+        .human_gesture_end("local:primary", "sess-1", Some("pointer_up".into()))
+        .await
+        .expect("trusted human_gesture_end");
+    assert_eq!(
+        end_rec.control.as_ref().map(|c| c.kind),
+        Some(ControlKind::Soft)
+    );
+    assert!(
+        !rt.arbiter()
+            .has_active_human_gesture(&PhysicalDomainKey::Local)
+    );
+
+    let reclaimed = untrusted
+        .claim_with_policy(vec!["local:primary".into()], "agent-reclaim", None)
+        .await
+        .expect("H2: agent reclaims Soft after human_gesture_end");
+    untrusted.release_lease_for(&reclaimed).await.unwrap();
+
+    cancel.cancel();
+    let _ = server_task.await;
+}
+
+fn local_input(rt: &DeviceRuntime, owner: &str, id: &str, step: ActionStep) -> ActionEnvelope {
+    ActionEnvelope {
+        binding: rt.current_binding("local:primary").unwrap(),
+        lease_epoch: rt.arbiter().domain_epoch(&PhysicalDomainKey::Local),
+        lease_id: None,
+        owner_id: owner.into(),
+        frame_ref: None,
+        call_id: id.into(),
+        coordinate_mode: CoordinateMode::Normalized1000,
+        steps: vec![step],
+        observe_after: false,
+        override_human_takeover: None,
+    }
+}
+
+#[tokio::test]
+async fn v2_h2_d3_h1_real_ipc_origin_cold_preview_tristate_and_live_frame_guard() {
+    use cua_devices::{DeviceIpcRequest, DeviceIpcResponse};
+    let rt = DeviceRuntime::new_in_memory();
+    let receiver = Arc::new(FakeDesktop::new());
+    rt.register_adapter(Arc::new(LocalDesktopAdapter::new(receiver.clone())));
+    rt.refresh_all(CancellationToken::new()).await;
+    let pipe = test_pipe("origin");
+    let cancel = CancellationToken::new();
+    let server = DeviceIpcServer::new(pipe.clone(), rt.clone(), cancel.clone());
+    let client = DeviceIpcClient::new(pipe.clone()).with_host_token(server.host_control_token());
+    let task = server.spawn().unwrap();
+    let target = "local:primary";
+    let step = ActionStep::Move { x: 210.0, y: 420.0 };
+    client
+        .takeover(target, ActorOrigin::Human, ControlKind::ManualLock, "ui", None)
+        .await
+        .unwrap();
+    let env = local_input(&rt, "byok-phone-tool", "cold", step.clone());
+    let mut wire = serde_json::json!({"op":"act", "envelope":env});
+    wire["envelope"]
+        .as_object_mut()
+        .unwrap()
+        .remove("override_human_takeover");
+    let response = client
+        .exchange(serde_json::from_value(wire.clone()).unwrap())
+        .await
+        .unwrap();
+    assert!(
+        matches!(response, DeviceIpcResponse::ActReceipt(r) if r.error_code.as_deref() == Some("human_takeover_active"))
+    );
+    let blocked = client.act(env.clone()).await.unwrap();
+    assert_eq!(blocked.error_code.as_deref(), Some("human_takeover_active"));
+    assert!(matches!(
+        DeviceIpcClient::new(pipe)
+            .act_with_origin(env.clone(), ActorOrigin::Human)
+            .await,
+        Err(DeviceError::NotPermitted { .. })
+    ));
+    assert!(receiver.recorded().is_empty());
+    assert_eq!(rt.latest_writer_observation_id(target), 0);
+    let human = client.act_with_origin(env, ActorOrigin::Human).await.unwrap();
+    assert_eq!(human.delivery_status, DeliveryStatus::Accepted, "{human:?}");
+    assert!(
+        matches!(receiver.recorded().as_slice(), [Primitive::Move { point }] if point.x == 0.21 && point.y == 0.42)
+    );
+    assert_eq!(
+        rt.arbiter().control_state(&PhysicalDomainKey::Local).kind,
+        ControlKind::ManualLock
+    );
+    client
+        .release_takeover(target, ActorOrigin::Human, None, None)
+        .await
+        .unwrap();
+    let observed = client
+        .observe(
+            target,
+            ObserveOptions {
+                max_size: Some((240, 120)),
+                ..ObserveOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mut fresh = local_input(&rt, "byok-phone-tool", "fresh", step.clone());
+    fresh.frame_ref = Some(observed.frame_ref.clone());
+    assert_eq!(client.act(fresh.clone()).await.unwrap().completed_steps, 1);
+    assert_eq!(receiver.recorded().len(), 2);
+    for (name, dw, dh, rotation) in [("width", 1, 0, 0), ("height", 0, 1, 0), ("flip", 0, 0, 180)] {
+        let mut bad = fresh.clone();
+        bad.call_id = name.into();
+        let tf = &mut bad.frame_ref.as_mut().unwrap().transform;
+        tf.source_px.0 += dw;
+        tf.source_px.1 += dh;
+        tf.rotation = rotation;
+        assert_eq!(
+            client.act(bad).await.unwrap().error_code.as_deref(),
+            Some("stale_observation")
+        );
+        assert_eq!(receiver.recorded().len(), 2);
+    }
+    let mut expected = 2;
+    for (name, field, value, allow) in [
+        ("omit", None, serde_json::Value::Null, true),
+        ("yield", Some("override_human_takeover"), false.into(), false),
+        ("force", Some("override_human_takeover"), true.into(), true),
+        ("null", Some("override_human_takeover"), serde_json::Value::Null, true),
+        ("legacy", Some("override_soft_takeover"), false.into(), false),
+    ] {
+        let state = client
+            .takeover(target, ActorOrigin::Human, ControlKind::Soft, "ui", None)
+            .await
+            .unwrap();
+        assert!(state.control.unwrap().policy.last_actor_wins);
+        wire["envelope"]["call_id"] = name.into();
+        wire["envelope"]["lease_epoch"] = state.revoked_epoch.into();
+        let mut request = wire.clone();
+        if let Some(key) = field {
+            request["envelope"][key] = value;
+        }
+        let req: DeviceIpcRequest = serde_json::from_value(request).unwrap();
+        let DeviceIpcResponse::ActReceipt(receipt) = client.exchange(req).await.unwrap() else {
+            panic!("act receipt")
+        };
+        if allow {
+            assert_eq!(receipt.completed_steps, 1, "{name}: {receipt:?}");
+            expected += 1;
+        } else {
+            assert_eq!(receipt.error_code.as_deref(), Some("human_takeover_active"), "{name}");
+        }
+        assert_eq!(receiver.recorded().len(), expected, "{name}");
+    }
+    client.emergency_stop("test").await.unwrap();
+    let mut stopped = local_input(&rt, "panel", "estop", step);
+    stopped.override_human_takeover = Some(true);
+    assert_eq!(
+        client
+            .act_with_origin(stopped, ActorOrigin::Human)
+            .await
+            .unwrap()
+            .error_code
+            .as_deref(),
+        Some("emergency_stop_latched")
+    );
+    assert_eq!(receiver.recorded().len(), expected);
+    cancel.cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn v2_h1_ipc_key_edges_span_drag_and_release_on_control_eof() {
+    let rt = DeviceRuntime::new_in_memory();
+    let receiver = Arc::new(FakeDesktop::new());
+    rt.register_adapter(Arc::new(LocalDesktopAdapter::new(receiver.clone())));
+    rt.refresh_all(CancellationToken::new()).await;
+    let pipe = test_pipe("key-edges");
+    let stop = CancellationToken::new();
+    let server = DeviceIpcServer::new(pipe.clone(), rt.clone(), stop.clone());
+    let client = DeviceIpcClient::new(pipe).with_host_token(server.host_control_token());
+    let task = server.spawn().unwrap();
+    client.human_preempt_begin("local:primary", "keys", "panel", None).await.unwrap();
+    let edge = |kind: &str, key: &str| {
+        serde_json::from_value(serde_json::json!({"kind": kind, "key": key})).unwrap()
+    };
+    let send = async |id: &str, step| {
+        let env = local_input(&rt, "panel", id, step);
+        client.act_with_origin(env, ActorOrigin::Human).await.unwrap()
+    };
+    let invalid = send("empty", edge("key_down", "")).await;
+    assert_eq!(invalid.error_code.as_deref(), Some("invalid_input"));
+    assert!(receiver.recorded().is_empty());
+    assert_eq!(send("ctrl", edge("key_down", "Control")).await.completed_steps, 1);
+    assert_eq!(receiver.held_keys(), ["Control"]);
+    let drag = ActionStep::Drag {
+        start_x: 200.0, start_y: 250.0, end_x: 600.0, end_y: 750.0,
+        button: MouseButton::Left, duration_ms: None,
+    };
+    assert_eq!(send("drag", drag).await.completed_steps, 1);
+    assert_eq!(receiver.held_keys(), ["Control"]);
+    assert_eq!(send("up", edge("key_up", "Control")).await.completed_steps, 1);
+    assert!(receiver.held_keys().is_empty());
+    assert_eq!(send("w", edge("key_down", "w")).await.completed_steps, 1);
+    assert_eq!(receiver.held_keys(), ["w"]);
+    // Last-owner ReleaseAll emits backend events directly, not another apply() primitive.
+    use deskdive::desktop::{DesktopBackend, InputKind};
+    use futures::StreamExt;
+    let mut events = receiver.events();
+    drop(client);
+    let released = tokio::time::timeout(Duration::from_secs(3), events.next())
+        .await.expect("control EOF must release the held key").unwrap().unwrap();
+    assert_eq!(released.kind, InputKind::Key { key: "w".into(), pressed: false });
+    assert!(receiver.held_keys().is_empty());
+    assert_eq!(receiver.recorded(), [
+        Primitive::KeyDown { key: "Control".into() },
+        Primitive::Drag {
+            from: cua_contract::NormPoint { x: 0.2, y: 0.25 },
+            to: cua_contract::NormPoint { x: 0.6, y: 0.75 },
+            button: MouseButton::Left,
+        },
+        Primitive::KeyUp { key: "Control".into() },
+        Primitive::KeyDown { key: "w".into() },
+    ]);
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn v2_h1_screen_and_control_eof_release_only_their_own_gestures() {
+    let rt = DeviceRuntime::new_in_memory();
+    let receiver = Arc::new(FakeDesktop::new());
+    rt.register_adapter(Arc::new(LocalDesktopAdapter::new(receiver.clone())));
+    rt.refresh_all(CancellationToken::new()).await;
+    let pipe = test_pipe("panel");
+    let stop = CancellationToken::new();
+    let server = DeviceIpcServer::new(pipe.clone(), rt.clone(), stop.clone());
+    let a = DeviceIpcClient::new(pipe.clone()).with_host_token(server.host_control_token());
+    let b = DeviceIpcClient::new(pipe).with_host_token(server.host_control_token());
+    let task = server.spawn().unwrap();
+    let target = "local:primary";
+    let (_, screen) = a
+        .subscribe_screen_for_session(
+            rt.current_binding(target).unwrap(),
+            ScreenOffer::default(),
+            Some("screen-a".into()),
+        )
+        .await
+        .unwrap();
+    for (client, owner, session, button) in [
+        (&a, "panel-a", "screen-a", MouseButton::Left),
+        (&b, "panel-b", "screen-b", MouseButton::Right),
+    ] {
+        client.human_preempt_begin(target, session, owner, None).await.unwrap();
+        let env = local_input(
+            &rt,
+            owner,
+            "down",
+            ActionStep::MouseDown {
+                x: Some(300.0),
+                y: Some(400.0),
+                button,
+            },
+        );
+        let r = client.act_with_origin(env, ActorOrigin::Human).await.unwrap();
+        assert_eq!(r.completed_steps, 1, "{r:?}");
+    }
+    assert_eq!(receiver.held_buttons().len(), 2);
+    let mut drag = local_input(&rt, "panel-a", "drag", ActionStep::Move { x: 310.0, y: 410.0 });
+    drag.steps.push(ActionStep::Wait { duration_ms: 60_000 });
+    drag.steps.push(ActionStep::Move { x: 990.0, y: 990.0 });
+    let active = a.clone();
+    let pending = tokio::spawn(async move { active.act_with_origin(drag, ActorOrigin::Human).await });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !receiver
+            .recorded()
+            .iter()
+            .any(|op| matches!(op, Primitive::Move { point } if point.x == 0.31))
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(screen);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while receiver.held_buttons().contains(&MouseButton::Left) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let interrupted = tokio::time::timeout(Duration::from_secs(3), pending)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(interrupted.completed_steps < 3);
+    assert!(
+        !receiver
+            .recorded()
+            .iter()
+            .any(|op| matches!(op, Primitive::Move { point } if point.x == 0.99))
+    );
+    assert_eq!(receiver.held_buttons(), vec![MouseButton::Right]);
+    assert_eq!(
+        rt.arbiter().active_human_gesture_sessions(&PhysicalDomainKey::Local),
+        ["screen-b"]
+    );
+    assert!(matches!(
+        a.claim(vec![target.into()], "agent", true).await,
+        Err(DeviceError::HumanTakeoverActive { .. })
+    ));
+    drop(b);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !receiver.held_buttons().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!rt.arbiter().has_active_human_gesture(&PhysicalDomainKey::Local));
+    let next = a.claim_with_policy(vec![target.into()], "agent", None).await.unwrap();
+    a.release_lease_for(&next).await.unwrap();
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn v2_f3_explicit_handoff_revokes_the_agent_and_releases_real_held_input() {
+    let rt = DeviceRuntime::new_in_memory();
+    let fake = Arc::new(FakeDesktop::new());
+    rt.register_adapter(Arc::new(LocalDesktopAdapter::new(fake.clone())));
+    rt.refresh_all(CancellationToken::new()).await;
+    let endpoint = test_pipe("handoff");
+    let cancel = CancellationToken::new();
+    let server = DeviceIpcServer::new(endpoint.clone(), rt.clone(), cancel.clone());
+    let client = DeviceIpcClient::new(endpoint).with_host_token(server.host_control_token());
+    let task = server.spawn().unwrap();
+    let target = "local:primary";
+    let frame = client
+        .observe(
+            target,
+            ObserveOptions {
+                encoding: FrameEncoding::RgbaRaw,
+                max_size: Some((64, 48)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let lease = client
+        .claim_with_policy(vec![target.into()], "agent", None)
+        .await
+        .unwrap();
+    let mut env = local_input(
+        &rt,
+        "agent",
+        "before",
+        ActionStep::MouseDown {
+            x: None,
+            y: None,
+            button: MouseButton::Left,
+        },
+    );
+    env.frame_ref = Some(frame.frame_ref);
+    env.lease_id = Some(lease.lease_id);
+    assert_eq!(client.act(env.clone()).await.unwrap().completed_steps, 1);
+    assert_eq!(fake.held_buttons(), [MouseButton::Left]);
+    let state = rt
+        .trigger_soft_handoff(target, "configured foreground match")
+        .await
+        .unwrap();
+    assert!(fake.held_buttons().is_empty());
+    let control = state.control.unwrap();
+    assert_eq!(
+        (control.holder, control.kind),
+        (cua_devices::ControlHolder::Human, ControlKind::Soft)
+    );
+    assert_eq!(control.cause.as_deref(), Some("configured foreground match"));
+    let count = fake.recorded().len();
+    env.call_id = "late".into();
+    assert_eq!(
+        client.act(env).await.unwrap().error_code.as_deref(),
+        Some("epoch_revoked")
+    );
+    assert_eq!(fake.recorded().len(), count);
+    let next = local_input(&rt, "agent", "next", ActionStep::Move { x: 50.0, y: 55.0 });
+    assert_eq!(client.act(next).await.unwrap().completed_steps, 1);
+    assert_eq!(fake.recorded().len(), count + 1);
+    client
+        .takeover(target, ActorOrigin::Human, ControlKind::ManualLock, "ui", None)
+        .await
+        .unwrap();
+    assert!(rt.trigger_soft_handoff(target, "again").await.is_none());
+    assert_eq!(
+        rt.arbiter().control_state(&PhysicalDomainKey::Local).kind,
+        ControlKind::ManualLock
+    );
+    cancel.cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn v2_r6_02_bare_release_requires_the_same_live_issuing_socket() {
+    use cua_devices::{DEVICE_IPC_PROTOCOL_VERSION, DeviceIpcRequest, DeviceIpcResponse, DeviceIpcWireRequest};
+    use deskdive::daemon::ipc::local_transport::{MAX_REQUEST, MAX_RESPONSE, connect, receive_msgpack, send_msgpack};
+    let rt = DeviceRuntime::new_in_memory();
+    let endpoint = test_pipe("bare");
+    let cancel = CancellationToken::new();
+    let task = DeviceIpcServer::new(endpoint.clone(), rt.clone(), cancel.clone())
+        .spawn()
+        .unwrap();
+    let client = DeviceIpcClient::new(endpoint.clone());
+    let mut original = connect(&endpoint).await.unwrap();
+    let wire = |request| DeviceIpcWireRequest {
+        protocol_version: DEVICE_IPC_PROTOCOL_VERSION,
+        request,
+        host_token: None,
+        runtime_instance: None,
+    };
+    let claim = wire(DeviceIpcRequest::Claim {
+        target_keys: vec!["local:primary".into()],
+        owner_id: "B".into(),
+        override_soft_takeover: false,
+        use_domain_policy: true,
+    });
+    send_msgpack(&mut original, &claim, MAX_REQUEST).await.unwrap();
+    let DeviceIpcResponse::Lease(lease) = receive_msgpack(&mut original, MAX_RESPONSE).await.unwrap() else {
+        panic!("lease")
+    };
+    assert_eq!(lease.lease_id, 1);
+    for (instance, owner) in [
+        (None, None),
+        (Some(rt.runtime_instance()), None),
+        (None, Some("B".into())),
+        (Some(rt.runtime_instance()), Some(" ".into())),
+    ] {
+        assert!(matches!(
+            client.release_lease_checked(1, instance, owner).await,
+            Err(DeviceError::NotPermitted { .. })
+        ));
+        assert!(rt.arbiter().has_active_write(&PhysicalDomainKey::Local));
+        assert!(matches!(
+            client.claim(vec!["local:primary".into()], "other", false).await,
+            Err(DeviceError::ResourceBusy { .. })
+        ));
+    }
+    let wrong = wire(DeviceIpcRequest::ReleaseLease {
+        lease_id: 1,
+        runtime_instance: None,
+        owner_id: Some("A".into()),
+    });
+    send_msgpack(&mut original, &wrong, MAX_REQUEST).await.unwrap();
+    assert!(matches!(
+        receive_msgpack(&mut original, MAX_RESPONSE).await.unwrap(),
+        DeviceIpcResponse::Error(DeviceError::NotPermitted { .. })
+    ));
+    assert!(rt.arbiter().has_active_write(&PhysicalDomainKey::Local));
+    let bare = wire(serde_json::from_value(serde_json::json!({"op":"release_lease", "lease_id":1})).unwrap());
+    send_msgpack(&mut original, &bare, MAX_REQUEST).await.unwrap();
+    assert!(matches!(
+        receive_msgpack(&mut original, MAX_RESPONSE).await.unwrap(),
+        DeviceIpcResponse::LeaseReleased
+    ));
+    assert!(!rt.arbiter().has_active_write(&PhysicalDomainKey::Local));
+    let next = client
+        .claim(vec!["local:primary".into()], "other", false)
+        .await
+        .unwrap();
+    client.release_lease_for(&next).await.unwrap();
+    cancel.cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn v2_r6_01_legacy_discovery_and_stale_or_busy_never_fork_an_owner() {
+    use cua_devices::{DeviceHost, DeviceHostConfig, DeviceHostLock, DeviceHostMode, DeviceRuntimeDescriptor};
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("device-host");
+    let file = dir.path().join("device-ipc.runtime.json");
+    let config = DeviceHostConfig {
+        lock_base_path: Some(base.clone()),
+        required_capabilities: vec![cua_devices::CAP_ACT_ORIGIN_V1.into()],
+        ..Default::default()
+    };
+    let never = |_, _| panic!("a peer or unconfirmed endpoint must not start a second owner");
+    let lock = DeviceHostLock::try_acquire(&base).unwrap().unwrap();
+    assert_eq!(
+        DeviceHost::open_or_attach(never, config.clone())
+            .await
+            .unwrap_err()
+            .code(),
+        "resource_busy"
+    );
+    drop(lock);
+
+    let endpoint = test_pipe("v1");
+    let rt = DeviceRuntime::new_in_memory();
+    let stop = CancellationToken::new();
+    let server = DeviceIpcServer::new(endpoint.clone(), rt.clone(), stop.clone());
+    let legacy = serde_json::json!({
+        "schema_version":1, "endpoint": endpoint,
+        "protocol_version":cua_devices::DEVICE_IPC_PROTOCOL_VERSION,
+        "runtime_instance":rt.runtime_instance(), "pid":std::process::id(),
+        "host_token":server.host_control_token(),
+    });
+    std::fs::write(&file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let task = server.spawn().unwrap();
+    let mut doc = DeviceRuntimeDescriptor::read_from(&file).unwrap().unwrap();
+    assert_eq!(doc.started_at_ms, 0);
+    assert_eq!(doc.schema_version, 1);
+    assert!(!format!("{doc:?}").contains(doc.host_token.as_ref().unwrap()));
+    let attached = DeviceHost::open_or_attach(never, config.clone()).await.unwrap();
+    assert_eq!(attached.mode(), DeviceHostMode::Attached);
+    assert_eq!(attached.runtime_instance(), rt.runtime_instance());
+    assert!(attached.ipc_client().unwrap().has_host_token());
+    attached.dispose().await;
+    assert!(file.exists());
+    doc.runtime_instance = Uuid::new_v4();
+    doc.write_atomic(&file).unwrap();
+    assert_eq!(
+        DeviceHost::open_or_attach(never, config.clone())
+            .await
+            .unwrap_err()
+            .code(),
+        "stale_observation"
+    );
+    doc.runtime_instance = rt.runtime_instance();
+    doc.capabilities.push("absent.live.capability".into());
+    doc.write_atomic(&file).unwrap();
+    assert_eq!(
+        DeviceHost::open_or_attach(never, config.clone())
+            .await
+            .unwrap_err()
+            .code(),
+        "unsupported_capability"
+    );
+    doc.protocol_version += 1;
+    doc.write_atomic(&file).unwrap();
+    assert_eq!(
+        DeviceHost::open_or_attach(never, config).await.unwrap_err().code(),
+        "protocol_version_mismatch"
+    );
+    assert!(!DeviceRuntimeDescriptor::remove_if_instance(&file, Uuid::new_v4()).unwrap());
+    assert!(DeviceRuntimeDescriptor::remove_if_instance(&file, rt.runtime_instance()).unwrap());
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn v2_r6_01_disposal_drains_writes_and_closes_only_attached_resources_before_owner_exit() {
+    use cua_devices::{DeviceHost, DeviceHostConfig, DeviceHostLock, DeviceHostMode, DeviceRuntimeDescriptor};
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().join("device-host");
+    let file = tmp.path().join("device-ipc.runtime.json");
+    let alias = tmp.path().join("profile-a/run/device-ipc.runtime.json");
+    let runtime = DeviceRuntime::new_in_memory();
+    let fake = Arc::new(FakeDesktop::new());
+    runtime.register_adapter(Arc::new(LocalDesktopAdapter::new(fake.clone())));
+    runtime.refresh_all(CancellationToken::new()).await;
+    let instance = runtime.runtime_instance();
+    let cleared = Arc::new(AtomicBool::new(false));
+    let config = DeviceHostConfig {
+        lock_base_path: Some(base.clone()),
+        config_path: Some(tmp.path().join("profile-a/config.toml")),
+        ipc_endpoint: Some(test_pipe("owner").to_string_lossy().into_owned()),
+        on_owner_dispose: Some(Arc::new({
+            let base = base.clone();
+            let file = file.clone();
+            let cleared = cleared.clone();
+            move |id| {
+                assert_eq!(id, instance);
+                assert!(DeviceHostLock::try_acquire(&base).unwrap().is_none());
+                assert!(!file.exists());
+                cleared.store(true, Ordering::Release);
+            }
+        })),
+        ..Default::default()
+    };
+    let owner = DeviceHost::open_or_attach(|_, _| runtime.clone(), config)
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(owner.runtime().unwrap(), &runtime));
+    let doc = DeviceRuntimeDescriptor::read_from(&alias).unwrap().unwrap();
+    let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(raw["schema_version"], 1);
+    assert_eq!(raw["runtime_instance"], instance.to_string());
+    assert_eq!(raw["host_token"], doc.host_token.clone().unwrap());
+    assert!(raw["started_at_ms"].as_u64().unwrap() > 0);
+    assert!(raw["transport"].is_string());
+    assert!(raw.get("token").is_some());
+    let attached = DeviceHost::open_or_attach(
+        |_, _| panic!("second owner"),
+        DeviceHostConfig {
+            lock_base_path: Some(base.clone()),
+            config_path: Some(tmp.path().join("profile-b/config.toml")),
+            required_capabilities: vec![cua_devices::CAP_LEASE_RECEIPT_V1.into()],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(attached.mode(), DeviceHostMode::Attached);
+    let client = attached.ipc_client().unwrap().clone();
+    let target = "local:primary";
+    let binding = runtime.current_binding(target).unwrap();
+    let local = runtime.subscribe(binding.clone(), &ScreenOffer::default()).unwrap();
+    let (_, mut remote) = client
+        .subscribe_screen(binding.clone(), ScreenOffer::default())
+        .await
+        .unwrap();
+    assert_eq!(runtime.screen_hub().subscriber_count(target), 2);
+    let lease = client
+        .claim_with_policy(vec![target.into()], "attached", None)
+        .await
+        .unwrap();
+    let mut down = local_input(
+        &runtime,
+        "attached",
+        "hold",
+        ActionStep::MouseDown {
+            button: MouseButton::Left,
+            x: None,
+            y: None,
+        },
+    );
+    down.lease_id = Some(lease.lease_id);
+    down.frame_ref = Some(
+        client
+            .observe(
+                target,
+                ObserveOptions {
+                    max_size: Some((64, 64)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .frame_ref,
+    );
+    assert_eq!(client.act(down.clone()).await.unwrap().completed_steps, 1);
+    assert_eq!(fake.held_buttons(), [MouseButton::Left]);
+    let mut long = down.clone();
+    long.call_id = "attached-in-flight".into();
+    long.steps = vec![
+        ActionStep::MouseDown {
+            button: MouseButton::Right,
+            x: None,
+            y: None,
+        },
+        ActionStep::Wait { duration_ms: 60_000 },
+        ActionStep::Move { x: 234.0, y: 321.0 },
+    ];
+    let peer = client.clone();
+    let active = tokio::spawn(async move { peer.act(long).await });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while fake.held_buttons().len() != 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let report = tokio::time::timeout(Duration::from_secs(3), attached.dispose())
+        .await
+        .unwrap();
+    assert!(matches!(
+        active.await.unwrap(),
+        Err(DeviceError::DeliveryUnknownAfterSend { .. })
+    ));
+    assert_eq!(runtime.screen_hub().subscriber_count(target), 1);
+    assert!(report.adapter_errors.is_empty(), "{report:?}");
+    assert!(!report.lock_released && !report.discovery_removed && !report.ipc_stopped);
+    assert!(!cleared.load(Ordering::Acquire));
+    assert!(file.exists() && alias.exists());
+    assert!(fake.held_buttons().is_empty());
+    assert!(client.claim(vec![target.into()], "after", true).await.is_err());
+    assert!(!runtime.arbiter().has_active_write(&PhysicalDomainKey::Local));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while remote.recv().await.is_some() {}
+        while runtime.screen_hub().subscriber_count(target) != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let owner_lease = runtime.claim(&[target.into()], "owned", false).unwrap();
+    down.owner_id = "owned".into();
+    down.call_id = "in-flight".into();
+    down.lease_id = Some(owner_lease.lease_id);
+    down.steps.push(ActionStep::Wait { duration_ms: 60_000 });
+    down.steps.push(ActionStep::Move { x: 234.0, y: 321.0 });
+    let active = runtime.clone();
+    let writing = tokio::spawn(async move { active.act(down, CancellationToken::new()).await });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while fake.held_buttons().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut replacement = doc;
+    replacement.runtime_instance = Uuid::new_v4();
+    replacement.write_atomic(&alias).unwrap();
+    let report = tokio::time::timeout(Duration::from_secs(4), owner.dispose())
+        .await
+        .unwrap();
+    assert!(
+        report.lock_released && report.discovery_removed && report.ipc_stopped,
+        "{report:?}"
+    );
+    assert!(report.adapter_errors.is_empty(), "{report:?}");
+    assert!(cleared.load(Ordering::Acquire));
+    assert!(DeviceHostLock::try_acquire(&base).unwrap().is_some());
+    assert_eq!(
+        DeviceRuntimeDescriptor::read_from(&alias).unwrap().unwrap(),
+        replacement
+    );
+    assert!(fake.held_buttons().is_empty());
+    assert!(!fake.recorded().iter().any(|op| matches!(op, Primitive::Move { .. })));
+    assert!(writing.await.unwrap().unwrap().completed_steps < 3);
+    assert!(!runtime.arbiter().has_active_write(&PhysicalDomainKey::Local));
+    assert!(runtime.claim(&[target.into()], "late", false).is_err());
+    assert_eq!(runtime.screen_hub().subscriber_count(target), 0);
+    assert!(matches!(local.recv().await, Some(ScreenEvent::Closed { .. })));
+}
+
+#[tokio::test]
+async fn v2_r6_01_live_handshake_timeout_and_attached_write_lost_receipt() {
+    use cua_devices::{
+        DeviceHost, DeviceHostConfig, DeviceIpcRequest, DeviceIpcResponse, DeviceIpcWireRequest,
+        DeviceRuntimeDescriptor,
+    };
+    use deskdive::daemon::ipc::local_transport::{
+        LocalListener, MAX_REQUEST, MAX_RESPONSE, receive_msgpack, send_msgpack,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let endpoint = test_pipe("missing-ack");
+    let rt = DeviceRuntime::new_in_memory();
+    let meta = cua_contract::InstanceMetadata {
+        pid: std::process::id(),
+        nonce: rt.runtime_instance(),
+        protocol_version: cua_devices::DEVICE_IPC_PROTOCOL_VERSION,
+    };
+    let mut listener = LocalListener::bind(endpoint.clone(), &meta).unwrap();
+    let file = tmp.path().join("device-ipc.runtime.json");
+    let doc: DeviceRuntimeDescriptor = serde_json::from_value(serde_json::json!({
+        "endpoint":endpoint, "protocol_version":meta.protocol_version, "pid":meta.pid,
+        "runtime_instance":meta.nonce, "host_token":"test-host",
+    }))
+    .unwrap();
+    assert_eq!(doc.schema_version, 1);
+    doc.write_atomic(&file).unwrap();
+    let backend = rt.clone();
+    let server = tokio::spawn(async move {
+        for index in 0..3 {
+            let mut stream = listener.accept().await.unwrap();
+            let wire: DeviceIpcWireRequest = receive_msgpack(&mut stream, MAX_REQUEST).await.unwrap();
+            let response =
+                cua_devices::dispatch_oneshot(wire.request, &backend, &[], false, CancellationToken::new()).await;
+            match index {
+                0 => {
+                    assert!(matches!(response, DeviceIpcResponse::HandshakeAck(_)));
+                    // The client must time out without promoting itself to owner.
+                    assert!(
+                        receive_msgpack::<DeviceIpcWireRequest>(&mut stream, MAX_REQUEST)
+                            .await
+                            .is_err()
+                    );
+                }
+                1 => send_msgpack(&mut stream, &response, MAX_RESPONSE).await.unwrap(),
+                _ => assert!(matches!(response, DeviceIpcResponse::Lease(_))), // peer exits after mutation, before ACK
+            }
+        }
+    });
+    let mut config = DeviceHostConfig {
+        lock_base_path: Some(tmp.path().join("device-host")),
+        attach_timeout: Duration::from_millis(200),
+        ..Default::default()
+    };
+    let never = |_, _| panic!("must not build a second owner");
+    let err = DeviceHost::open_or_attach(never, config.clone()).await.unwrap_err();
+    assert!(matches!(err, DeviceError::TransportBeforeDispatch { .. }));
+    config.attach_timeout = Duration::from_secs(3);
+    let attached = DeviceHost::open_or_attach(never, config).await.unwrap();
+    let response = attached
+        .exchange_oneshot(
+            DeviceIpcRequest::Claim {
+                target_keys: vec!["local:primary".into()],
+                owner_id: "lost-receipt".into(),
+                override_soft_takeover: false,
+                use_domain_policy: true,
+            },
+            false,
+            CancellationToken::new(),
+        )
+        .await;
+    server.await.unwrap();
+    assert!(matches!(
+        response,
+        DeviceIpcResponse::Error(DeviceError::DeliveryUnknownAfterSend { .. })
+    ));
+    assert!(rt.arbiter().has_active_write(&PhysicalDomainKey::Local));
+    assert!(matches!(
+        rt.claim(&["local:primary".into()], "bystander", false),
+        Err(DeviceError::ResourceBusy { .. })
+    ));
+    attached.dispose().await;
+    assert!(file.exists());
+}

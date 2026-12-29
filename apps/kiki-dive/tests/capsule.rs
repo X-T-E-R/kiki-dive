@@ -462,6 +462,7 @@ impl Running {
                 text_tx,
                 overlay: None,
                 audio_gate: None,
+                audio_uplink: None,
             },
         });
         self.runtime.spawn(async move {

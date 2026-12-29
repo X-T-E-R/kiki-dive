@@ -36,7 +36,7 @@
         "policy": {
           "auto_yield": false,
           "deadband_px": 48,
-          "last_actor_wins": false
+          "last_actor_wins": true
         }
       },
       "endpoints": [],

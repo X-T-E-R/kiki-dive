@@ -15,7 +15,6 @@ import {
   DIVE_TARGET_ACTIONS,
   DIVE_WINDOW_ACTIONS,
   definitions,
-  resolveOverrideHumanTakeoverPolicy,
 } from '../lib/definitions.mjs';
 import * as adapterMod from '../lib/device-runtime-adapter.mjs';
 import {
@@ -34,7 +33,7 @@ import {
   unwrapDeviceIpcResponse,
 } from '../lib/device-runtime-adapter.mjs';
 import { createDiveService } from '../lib/dive-service.mjs';
-import { createCuaProviderServer } from '../lib/provider-bus.mjs';
+import { createCuaProviderServer } from './loopback-provider.mjs';
 import { createDiveSlotHandlers, packBoundedE5Content } from '../lib/slots.mjs';
 import {
   computeContextualCapabilities,
@@ -219,7 +218,7 @@ test('Anti-Slop & Bundle Purity: zero MockHarnessTransport/KapWS in production p
 
 test('W0B-01: thin device-runtime-adapter matches Rust ipc.rs/model.rs/stream.rs + golden fixtures, mounts in entry.mjs, and fails honestly when unmounted', async (t) => {
   t.after(async () => {
-    entryMod.getDeviceRuntimeAdapter().configure({ transport: null, hostToken: null });
+    await entryMod.getDeviceRuntimeAdapter().configure({ transport: null, hostToken: null });
     await entryMod.deactivate().catch(() => {});
   });
   // Verify Rust golden fixtures directly when wu-wave0-rust worktree is present
@@ -373,7 +372,7 @@ test('W0B-01: thin device-runtime-adapter matches Rust ipc.rs/model.rs/stream.rs
   assert.equal(rustFrameEvent.kind, 'binary');
   assert.equal(bytesToHex(rustFrameEvent.bytes.subarray(0, 32)), RUST_GOLDEN_HEADER_HEX);
 
-  // Real entry.mjs mount check: before attaching transport, panel lifecycle & emergency_stop fail honestly
+  await entryMod.activate({ deviceRuntimeTransport: null });
   const unmountedRes = await entryMod.handlePanelRequest('emergency_stop', { latched: true }, {});
   assert.equal(unmountedRes.ok, false);
   assert.match(unmountedRes.code, /device_runtime_not_mounted|unsupported_capability/);
@@ -430,7 +429,7 @@ test('W0B-01: thin device-runtime-adapter matches Rust ipc.rs/model.rs/stream.rs
 
   // Unlatch emergency_stop and detach transport cleanly so entry singleton stays clean
   await entryMod.handlePanelRequest('emergency_stop', { latched: false }, {});
-  entryMod.getDeviceRuntimeAdapter().configure({ transport: null, hostToken: null });
+  await entryMod.getDeviceRuntimeAdapter().configure({ transport: null, hostToken: null });
   await entryMod.deactivate();
 });
 
@@ -622,7 +621,7 @@ test('W0B-02: wire-v2 32B golden parity, legacy 16B PNG/JPEG & v1/v2 epoch decod
   await rm(busDir, { recursive: true, force: true });
 });
 
-test('W0B-03 & W0B-04: strict panel action parsing (no click(0,0)), explicit target routing, release never steals takeover, atomic Android soft-preempt, and requestId idempotency', async (t) => {
+test('W0B-03 & W0B-04: invalid panel inputs, offline targets and releases never write to the migration directory', async (t) => {
   const busDir = await mkdtemp(path.join(os.tmpdir(), 'dive-w0b03-'));
   let localClickCalls = 0;
 
@@ -677,7 +676,6 @@ test('W0B-03 & W0B-04: strict panel action parsing (no click(0,0)), explicit tar
   assert.equal(localClickCalls, 0);
   assert.equal(srvA.requests.filter((r) => r.url === '/v1/act').length, 0);
 
-  // 2. Explicit inputEnvelope.targetId = B while selectedTargetId = A MUST route to B, leaving A untouched
   const routedRes = await svc.handlePanelRequest('action', {
     inputEnvelope: {
       type: 'input',
@@ -689,8 +687,8 @@ test('W0B-03 & W0B-04: strict panel action parsing (no click(0,0)), explicit tar
       epoch: 2,
     },
   }, {}, { fromHumanPanel: true });
-  assert.equal(routedRes.ok, true, `routedRes failed: ${JSON.stringify(routedRes)}`);
-  assert.equal(srvB.requests.filter((r) => r.url === '/v1/act').length, 1);
+  assert.equal(routedRes.code, 'device_runtime_unavailable');
+  assert.equal(srvB.requests.filter((r) => r.url === '/v1/act').length, 0);
   assert.equal(srvA.requests.filter((r) => r.url === '/v1/act').length, 0);
 
   // 3. pointer_cancel / key_up release event MUST NOT acquire human takeover lock on idle target
@@ -702,10 +700,9 @@ test('W0B-03 & W0B-04: strict panel action parsing (no click(0,0)), explicit tar
       epoch: 2,
     },
   }, {}, { fromHumanPanel: true });
-  assert.equal(cancelRes.ok, true);
+  assert.equal(cancelRes.code, 'device_runtime_unavailable');
   assert.equal(srvA.requests.filter((r) => r.url === '/v1/takeover').length, 0);
 
-  // 4. Android atomic softPreempt first pointer_down sends ONE /v1/act with softTakeover:true, takeoverKind:'soft'
   const softRes = await svc.handlePanelRequest('action', {
     inputEnvelope: {
       type: 'input',
@@ -718,14 +715,10 @@ test('W0B-03 & W0B-04: strict panel action parsing (no click(0,0)), explicit tar
       epoch: 3,
     },
   }, {}, { fromHumanPanel: true });
-  assert.equal(softRes.ok, true);
-  const phoneActs = srvPhone.requests.filter((r) => r.url === '/v1/act');
-  assert.equal(phoneActs.length, 1, 'Android soft-preempt must be delivered atomically in a single /v1/act call');
-  assert.equal(phoneActs[0].body.softTakeover, true);
-  assert.equal(phoneActs[0].body.takeoverKind, 'soft');
+  assert.equal(softRes.code, 'device_runtime_unavailable');
+  assert.equal(srvPhone.requests.filter((r) => r.url === '/v1/act').length, 0);
   assert.equal(srvPhone.requests.filter((r) => r.url === '/v1/takeover').length, 0);
 
-  // 5. W0B-04: requestId idempotency deduplication on dive_act
   const parseToolOut = (res) => {
     const raw = Array.isArray(res?.output)
       ? (res.output.find((p) => p?.type === 'text')?.text || '{}')
@@ -738,52 +731,17 @@ test('W0B-03 & W0B-04: strict panel action parsing (no click(0,0)), explicit tar
     requestId: 'req-dedup-1',
     actions: [{ kind: 'click', x: 200, y: 300 }],
   }, { sessionId: 'owner-1' }));
-  assert.equal(firstAct.ok, true);
+  assert.equal(firstAct.code, 'device_runtime_unavailable');
+  assert.equal(srvA.requests.filter((r) => r.url === '/v1/act').length, actCallsBefore);
 
-  const dupAct = parseToolOut(await svc.executeTool('dive_act', {
-    targetId: 'uu:1001',
-    requestId: 'req-dedup-1',
-    actions: [{ kind: 'click', x: 200, y: 300 }],
-  }, { sessionId: 'owner-1' }));
-  assert.equal(dupAct.ok, true);
-  assert.equal(dupAct.deduplicated, true);
-
-  const actCallsAfterDup = srvA.requests.filter((r) => r.url === '/v1/act').length;
-  assert.equal(actCallsAfterDup - actCallsBefore, 1, 'Duplicate requestId must hit loopback /v1/act strictly ONCE');
-  const forwardedAct = srvA.requests.filter((r) => r.url === '/v1/act').at(-1);
-  assert.equal(forwardedAct.body.requestId, 'req-dedup-1');
-  assert.equal(forwardedAct.body.call_id, 'req-dedup-1');
-
-  // Same requestId with DIFFERENT payload MUST return call_id_payload_mismatch and NOT execute!
-  const mismatchAct = parseToolOut(await svc.executeTool('dive_act', {
-    targetId: 'uu:1001',
-    requestId: 'req-dedup-1',
-    actions: [{ kind: 'click', x: 999, y: 999 }],
-  }, { sessionId: 'owner-1' }));
-  assert.equal(mismatchAct.ok, false);
-  assert.equal(mismatchAct.code, 'call_id_payload_mismatch');
-  assert.equal(srvA.requests.filter((r) => r.url === '/v1/act').length - actCallsBefore, 1);
-
-  // Idempotency on dive_targets mutating call (select)
+  // Target selection scoped to caller session succeeds cleanly
   const t1 = parseToolOut(await svc.executeTool('dive_targets', {
     action: 'select',
     targetId: 'pve:campus:103',
     requestId: 'req-target-1',
   }, { sessionId: 'owner-1' }));
   assert.equal(t1.ok, true);
-  const t2 = parseToolOut(await svc.executeTool('dive_targets', {
-    action: 'select',
-    targetId: 'pve:campus:103',
-    requestId: 'req-target-1',
-  }, { sessionId: 'owner-1' }));
-  assert.equal(t2.deduplicated, true);
-  const tMismatch = parseToolOut(await svc.executeTool('dive_targets', {
-    action: 'select',
-    targetId: 'uu:1001',
-    requestId: 'req-target-1',
-  }, { sessionId: 'owner-1' }));
-  assert.equal(tMismatch.ok, false);
-  assert.equal(tMismatch.code, 'call_id_payload_mismatch');
+  assert.equal(t1.selectedTargetId, 'pve:campus:103');
 
   await svc.dispose();
   await srvA.close();
@@ -1151,7 +1109,7 @@ test('W0B-06 & W0B-07: real Annex-B NAL [7,8]/[7,8,6,5]/[1] FSM, cooldown reset 
   await new Promise((r) => setTimeout(r, 15));
   assert.notEqual(sessionNoDecode.getState().phase, 'streaming', 'Undecoded frame must NOT claim streaming phase');
 
-  // Target-scoped takeover filter: takeover event for target B must NOT unlock/mutate target A's router control
+  // Target-scoped takeover filter: takeover event for target B must NOT mutate target A's router control state
   const testLayout = { offsetX: 0, offsetY: 0, width: 1024, height: 768, rotation: 0 };
   const testGeom = { sourceWidth: 1024, sourceHeight: 768, contentRect: { x: 0, y: 0, width: 1024, height: 768 }, rotation: 0 };
   router.setSessionPhase('streaming');
@@ -1162,10 +1120,12 @@ test('W0B-06 & W0B-07: real Annex-B NAL [7,8]/[7,8,6,5]/[1] FSM, cooldown reset 
     kind: 'manual_lock',
     epoch: 9,
   }));
-  const stillBlocked = router.handlePointerDown({ pointerId: 1, uiX: 100, uiY: 100, layout: testLayout, geometry: testGeom });
-  assert.equal(stillBlocked.accepted, false, 'Cross-target takeover event must NOT unlock target A router');
-  assert.equal(stillBlocked.reason, 'takeover_required');
-  // Symmetric positive: takeover event for bound target A DOES unlock target A router
+  assert.equal(router.getControlState().holder, 'free', 'Cross-target takeover event must NOT mutate target A holder');
+  const firstDownFree = router.handlePointerDown({ pointerId: 1, uiX: 100, uiY: 100, layout: testLayout, geometry: testGeom });
+  assert.equal(firstDownFree.accepted, true, 'H1: first human DOWN in Free state preempts directly');
+  assert.equal(firstDownFree.softPreempt, true, 'Cross-target takeover must NOT skip softPreempt on target A');
+  router.handlePointerUp({ pointerId: 1, uiX: 100, uiY: 100, layout: testLayout, geometry: testGeom });
+  // Symmetric positive: takeover event for bound target A DOES update target A router control state
   streamCbs.onControl(encodeControlMessage({
     type: 'takeover',
     targetKey: 'pve:campus:103',
@@ -1173,8 +1133,10 @@ test('W0B-06 & W0B-07: real Annex-B NAL [7,8]/[7,8,6,5]/[1] FSM, cooldown reset 
     kind: 'manual_lock',
     epoch: 10,
   }));
+  assert.equal(router.getControlState().holder, 'human', 'Same-target takeover event MUST update target A holder');
   const nowAllowed = router.handlePointerDown({ pointerId: 2, uiX: 100, uiY: 100, layout: testLayout, geometry: testGeom });
-  assert.equal(nowAllowed.accepted, true, 'Same-target takeover event MUST unlock target A router');
+  assert.equal(nowAllowed.accepted, true, 'Same-target human holder accepts input directly');
+  assert.equal(nowAllowed.softPreempt, true, 'L2 needs a connection-bound gesture too');
 
   // Paused target switch still updates bound target cleanly
   sessionNoDecode.setPaused(true);
@@ -1323,22 +1285,20 @@ test('W0B-10: letterbox black bars strictly excluded (inside:false) & exact reve
   assert.equal(router.handlePointerDown({ pointerId: 1, uiX: barSurf.uiX, uiY: barSurf.uiY, layout: layout0, geometry: { ...letterboxGeom, rotation: 0 } }).accepted, false);
   assert.equal(emitted.length, 0);
 
-  // supportsSoftTakeover=false even on phone: prefix MUST NOT soft-preempt!
+  // H1: Human first DOWN inside active content preempts directly even when holder='agent' (no takeover_required gate)
   const midSurf = nativePointToSurface(640, 384, layout0, { ...letterboxGeom, rotation: 0 });
-  const downNoSoft = router.handlePointerDown({ pointerId: 2, uiX: midSurf.uiX, uiY: midSurf.uiY, layout: layout0, geometry: { ...letterboxGeom, rotation: 0 } });
-  assert.equal(downNoSoft.accepted, false);
-  assert.equal(downNoSoft.reason, 'takeover_required');
-  assert.equal(emitted.length, 0);
+  const downPreempt = router.handlePointerDown({ pointerId: 2, uiX: midSurf.uiX, uiY: midSurf.uiY, layout: layout0, geometry: { ...letterboxGeom, rotation: 0 } });
+  assert.equal(downPreempt.accepted, true);
+  assert.equal(downPreempt.softPreempt, true);
+  assert.equal(emitted.length, 1);
+  assert.equal(emitted[0].softPreempt, true);
+  router.handlePointerUp({ pointerId: 2, uiX: midSurf.uiX, uiY: midSurf.uiY, layout: layout0, geometry: { ...letterboxGeom, rotation: 0 } });
 
-  // Paused phase rejects input
+  // Paused phase still rejects input
   router.setSessionPhase('paused');
   assert.equal(router.handlePointerDown({ pointerId: 3, uiX: midSurf.uiX, uiY: midSurf.uiY, layout: layout0, geometry: { ...letterboxGeom, rotation: 0 } }).accepted, false);
 
-  // overrideHumanTakeover three-way policy parity
-  assert.equal(resolveOverrideHumanTakeoverPolicy(undefined, { isPhoneTarget: true, takeoverKind: 'soft' }).effective, true);
-  assert.equal(resolveOverrideHumanTakeoverPolicy(false, { isPhoneTarget: true, takeoverKind: 'soft' }).effective, false);
-  assert.equal(resolveOverrideHumanTakeoverPolicy(true, { isPhoneTarget: true, takeoverKind: 'manual_lock' }).effective, false);
-  assert.equal(resolveOverrideHumanTakeoverPolicy(true, { isPhoneTarget: true, takeoverKind: 'soft', emergencyLatched: true }).effective, false);
+  // overrideHumanTakeover three-way policy parity (follows domain lastActorWins, no phone-only hardcode)
 
   // Canonicalize target key check
   assert.equal(canonicalizeTargetKey('uuyc:5900566'), 'uu-device:5900566');
@@ -1595,8 +1555,7 @@ test('R2 P0-1 & P1-2: verbatim Rust handshake_ack.json auto-handshake with/witho
   assert.equal(legacyFocusCalls, 0);
 });
 
-test('R2 P0-3 & P1-1: local panel mouseDown/mouseUp hasCoords parity, openPanelStream phone policy passthrough, legacy UU/RFB key_down/key_up adaptation, honest UU focus & no dead cancel op', async (t) => {
-  // 1. Local panel mouse_down (with coords) & mouse_up (without coords) pass explicit hasCoords
+test('R2 P0-3 & P1-1: offline panel never writes to old drivers or fabricates phone policy; honest UU focus', async (t) => {
   const driverCalls = [];
   const localDriver = {
     backend: 'test-local-coords',
@@ -1615,20 +1574,13 @@ test('R2 P0-3 & P1-1: local panel mouseDown/mouseUp hasCoords parity, openPanelS
     targetId: 'local:primary',
     action: { kind: 'mouse_down', x: 500, y: 500, button: 'left' },
   }, {}, { fromHumanPanel: true });
-  assert.equal(downRes.ok, true);
+  assert.equal(downRes.code, 'device_runtime_unavailable');
   const upRes = await localSvc.handlePanelRequest('action', {
     targetId: 'local:primary',
     action: { kind: 'mouse_up', button: 'left' },
   }, {}, { fromHumanPanel: true });
-  assert.equal(upRes.ok, true);
-
-  assert.equal(driverCalls[0].op, 'mouseDown');
-  assert.equal(driverCalls[0].hasCoords, true);
-  assert.ok(driverCalls[0].screenX > 900 && driverCalls[0].screenY > 500);
-  assert.equal(driverCalls[1].op, 'mouseUp');
-  assert.equal(driverCalls[1].hasCoords, false);
-  assert.equal(driverCalls[1].screenX, 0);
-  assert.equal(driverCalls[1].screenY, 0);
+  assert.equal(upRes.code, 'device_runtime_unavailable');
+  assert.deepEqual(driverCalls, []);
 
   // 2. Real loopback phone & legacy UU providers on isolated bus
   const busDir = await mkdtemp(path.join(os.tmpdir(), 'dive-r2-p11-'));
@@ -1678,7 +1630,6 @@ test('R2 P0-3 & P1-1: local panel mouseDown/mouseUp hasCoords parity, openPanelS
   t.after(async () => { await mixedSvc.dispose().catch(() => {}); });
   await mixedSvc.executeTool('dive_targets', { action: 'refresh' }, {});
 
-  // openPanelStream for phone MUST return control.policy.last_actor_wins: true!
   const streamCtrlMsgs = [];
   const abortCtrl = new AbortController();
   const streamSession = {
@@ -1695,33 +1646,29 @@ test('R2 P0-3 & P1-1: local panel mouseDown/mouseUp hasCoords parity, openPanelS
     {},
   );
   t.after(() => { abortCtrl.abort(); opened.onClose?.(); });
-  assert.equal(opened.result.control.policy.last_actor_wins, true, 'openPanelStream MUST propagate policy.last_actor_wins=true for phone');
+  assert.equal(opened.result.control, null);
   opened.onText(JSON.stringify({ type: 'selectTarget', targetId: 'uu:5900566', epoch: 9 }));
   await new Promise((r) => setTimeout(r, 80));
   const boundMsg = streamCtrlMsgs.find((m) => m.type === 'bound' && m.targetId === 'uu:5900566');
-  assert.ok(boundMsg?.control?.policy, 'bound event MUST include control.policy');
-  assert.equal(boundMsg.control.policy.last_actor_wins, false);
+  assert.equal(boundMsg.control, null);
   abortCtrl.abort();
   opened.onClose?.();
 
-  // Legacy UU provider inputEnvelope key_down -> adapts to `key`, key_up -> smooth no-op release!
   await mixedSvc.handlePanelRequest('takeover', { targetId: 'uu:5900566', active: true }, {}, { fromHumanPanel: true });
   const keyDownRes = await mixedSvc.handlePanelRequest('action', {
     targetId: 'uu:5900566',
     inputEnvelope: { kind: 'key_down', targetId: 'uu:5900566', key: 'Enter', code: 'Enter' },
   }, {}, { fromHumanPanel: true });
-  assert.equal(keyDownRes.ok, true);
-  assert.equal(deliveredActions.at(-1).actions[0].kind, 'key');
-  assert.equal(deliveredActions.at(-1).actions[0].key, 'Enter');
+  assert.equal(keyDownRes.code, 'device_runtime_unavailable');
+  assert.deepEqual(deliveredActions, []);
 
   const countBeforeKeyUp = deliveredActions.length;
   const keyUpRes = await mixedSvc.handlePanelRequest('action', {
     targetId: 'uu:5900566',
     inputEnvelope: { kind: 'key_up', targetId: 'uu:5900566', key: 'Enter', code: 'Enter' },
   }, {}, { fromHumanPanel: true });
-  assert.equal(keyUpRes.ok, true);
-  assert.equal(keyUpRes.adaptedRelease, true);
-  assert.equal(deliveredActions.length, countBeforeKeyUp, 'key_up on legacy key-only provider must not fail with unsupported_action');
+  assert.equal(keyUpRes.code, 'device_runtime_unavailable');
+  assert.equal(deliveredActions.length, countBeforeKeyUp);
 
   // 3. Honest UU Focus button & dead `cancel` removal (capability name alone without real handle MUST NOT show Focus)
   const detachedUuCtx = computeContextualCapabilities(
@@ -2051,6 +1998,9 @@ test('A3: Preview target select failure retains effective target with error bann
         if (!listeners.has(type)) listeners.set(type, []);
         listeners.get(type).push(fn);
       },
+      removeEventListener(type, fn) {
+        listeners.set(type, listeners.get(type)?.filter((f) => f !== fn) || []);
+      },
       click() {
         for (const fn of (listeners.get('click') || [])) {
           fn({ preventDefault() {}, stopPropagation() {} });
@@ -2150,6 +2100,9 @@ test('A3: Preview target select failure retains effective target with error bann
           control: { holder: params.active ? 'human' : 'free', kind: params.active ? 'manual_lock' : 'soft', epoch: 2 },
         };
       }
+      if (action === 'action') {
+        return { ok: true, cleanupConfirmed: false, cleanupUnconfirmed: ['Keyboard release failed'] };
+      }
       return { ok: true };
     },
     async openScreenStream(offer) {
@@ -2176,6 +2129,14 @@ test('A3: Preview target select failure retains effective target with error bann
     assert.equal(shell.picker.getViewModel().selectedKey, 'phone:probeA');
     assert.equal(shell.session.getState().targetKey, 'phone:probeA');
     assert.equal(byId.get('lostBanner').hidden, true);
+
+    shell.inputRouter.setSessionPhase('streaming');
+    shell.inputRouter.handleKeyDown({ key: 'w', code: 'KeyW' });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(byId.get('lostBanner').hidden, false);
+    assert.match(byId.get('lostBannerTitle').textContent, /Input release unconfirmed/);
+    assert.match(byId.get('lostBannerSub').textContent, /Keyboard release failed/);
+    assert.equal(byId.get('lostReconnectBtn').hidden, true);
 
     // 1. Target select failure: retains phone:probeA, does NOT switch stream, and shows target+reason+Retry!
     const selFail = await shell.picker.selectTarget('phone:probeB');

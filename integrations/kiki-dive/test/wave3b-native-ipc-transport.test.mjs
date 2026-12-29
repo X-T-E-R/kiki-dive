@@ -39,14 +39,15 @@ import {
   decodePngToRgba,
   parsePngDimensions,
 } from '../lib/png-utils.mjs';
-import { resolveCuaProviderBusDir, writeProviderLeaseAtomically } from '../lib/provider-bus.mjs';
+import { resolveCuaProviderBusDir } from '../lib/provider-bus.mjs';
+import { writeProviderLeaseAtomically } from './loopback-provider.mjs';
 import { createDiveSlotHandlers } from '../lib/slots.mjs';
 import { createInputRouter } from '../preview/input-router.mjs';
 import { createScreenSession } from '../preview/screen-session.mjs';
 import { bytesToHex, hexToBytes } from '../preview/wire-v2.mjs';
 
 const PLUGIN_ROOT = fileURLToPath(new URL('../', import.meta.url));
-const REPO_ROOT = path.resolve(PLUGIN_ROOT, '../..');
+const REPO_ROOT = process.env.KIKI_DIVE_TEST_RUST_ROOT || path.resolve(PLUGIN_ROOT, '../..');
 const RUST_FIXTURES_DIR = path.resolve(REPO_ROOT, 'crates/cua-devices/fixtures');
 const RUST_GOLDEN_HEADER_HEX = '4b44020300030020000000070000000300000400000000000000000000bc614e';
 
@@ -210,10 +211,13 @@ async fn main() {
                     serde_json::json!({
                         "n": fake.recorded().len(),
                         "calls": fake.recorded(),
+                        "held_buttons": fake.held_buttons(),
+                        "held_keys": fake.held_keys(),
                         "subscribers_primary": rt.screen_hub().subscriber_count("local:primary"),
                         "subscribers_mon1": rt.screen_hub().subscriber_count("local:monitor-1"),
                         "obs_primary": rt.latest_writer_observation_id("local:primary"),
                         "latched": rt.arbiter().is_emergency_latched(),
+                        "has_active_gesture": rt.arbiter().has_active_human_gesture(&PhysicalDomainKey::Local),
                         "selected": snap.selected,
                         "control_primary": primary_rec.map(|r| &r.control)
                     })
@@ -232,6 +236,32 @@ async fn main() {
                     .await
                     .unwrap();
                 println!("{}", serde_json::json!({ "ok": true, "cmd": "soft_takeover" }));
+                io::stdout().flush().unwrap();
+            }
+            "manual_lock" => {
+                let _ = rt
+                    .takeover(
+                        "local:primary",
+                        ActorOrigin::Human,
+                        ControlKind::ManualLock,
+                        "human",
+                        Some("human_manual_lock".to_string()),
+                    )
+                    .await
+                    .unwrap();
+                println!("{}", serde_json::json!({ "ok": true, "cmd": "manual_lock" }));
+                io::stdout().flush().unwrap();
+            }
+            "enable_last_actor_wins" => {
+                let st = rt.set_control_policy(
+                    "local:primary",
+                    ControlPolicy {
+                        auto_yield: false,
+                        deadband_px: 48,
+                        last_actor_wins: true,
+                    },
+                );
+                println!("{}", serde_json::json!({ "ok": true, "cmd": "enable_last_actor_wins", "control": st }));
                 io::stdout().flush().unwrap();
             }
             "release_takeover" => {
@@ -314,6 +344,7 @@ function ensureRealRustHarness() {
     .update(REPO_ROOT);
   for (const rel of [
     'Cargo.lock',
+    'crates/cua-contract/src/arbiter.rs',
     'crates/cua-devices/Cargo.toml',
     'crates/cua-devices/src/credentials.rs',
     'crates/cua-devices/src/ipc.rs',
@@ -727,6 +758,7 @@ test('W3B-01: cross-language byte-level interop with real Rust rmp_serde + frami
     host_token: null,
     request: {
       op: 'act',
+      actor_origin: 'agent',
       envelope: {
         binding: sampleBinding,
         lease_epoch: 0,
@@ -749,7 +781,7 @@ test('W3B-01: cross-language byte-level interop with real Rust rmp_serde + frami
         coordinate_mode: toRustCoordinateMode('normalized_1000'),
         steps: encodedSteps.steps,
         observe_after: false,
-        override_soft_takeover: true,
+        override_human_takeover: true,
       },
     },
   };
@@ -925,8 +957,8 @@ test('W3B-02: verbatim entry.mjs against REAL Rust DeviceIpcServer (B01 cold+hot
     assert.equal(content.includes(realAdapterSecret), false, `Plaintext adapter secret leaked into ${f}`);
   }
 
-  // B03-R2b: Explicit settings in state MUST sync to Rust AND return the freshly synced snapshot immediately!
-  const syncedState = await entry.handlePanelRequest('state', {}, {
+  // H6: Read-only state MUST NOT overwrite Rust host policy (remains 81); explicit setControlPolicy updates it to 72!
+  const readOnlyState = await entry.handlePanelRequest('state', {}, {
     settings: {
       deviceRuntimeFile: runtimeFile,
       deviceIpcEndpoint: '',
@@ -934,24 +966,45 @@ test('W3B-02: verbatim entry.mjs against REAL Rust DeviceIpcServer (B01 cold+hot
       takeoverThresholdPx: 72,
     },
   });
+  assert.equal(readOnlyState.ok, true);
+  assert.equal(
+    readOnlyState.snapshot.records.find((r) => r.key === 'local:primary').control.policy.deadband_px,
+    81,
+    'Read-only state MUST NOT overwrite host deadband_px=81',
+  );
+  assert.equal((await rust1.state()).control_primary.policy.deadband_px, 81, 'Host policy must remain untouched after state query');
+
+  // Explicit setControlPolicy syncs to Rust AND returns freshly synced snapshot immediately!
+  const syncedState = await entry.handlePanelRequest('setControlPolicy', {
+    targetId: 'local:primary',
+    autoYield: true,
+    takeoverThresholdPx: 72,
+  }, {
+    settings: {
+      deviceRuntimeFile: runtimeFile,
+      deviceIpcEndpoint: '',
+    },
+  });
   assert.equal(syncedState.ok, true);
   const syncedPrimaryRec = syncedState.snapshot.records.find((r) => r.key === 'local:primary');
   assert.equal(syncedPrimaryRec.control.policy.auto_yield, true);
-  assert.equal(syncedPrimaryRec.control.policy.deadband_px, 72, 'state response MUST reflect newly synced deadband_px=72 (not previous 81)');
+  assert.equal(syncedPrimaryRec.control.policy.deadband_px, 72, 'setControlPolicy response MUST reflect newly synced deadband_px=72');
   const rustStatePolicy = await rust1.state();
   assert.equal(rustStatePolicy.control_primary.policy.auto_yield, true, 'autoYield must sync to Rust');
   assert.equal(rustStatePolicy.control_primary.policy.deadband_px, 72, 'takeoverThresholdPx must sync to Rust deadband_px');
 
-  // B03-R3a: External host changes policy back to 81 -> re-syncing SAME {autoYield:true, takeoverThresholdPx:72}
+  // B03-R3a: External host changes policy back to 81 -> explicit setControlPolicy with SAME {autoYield:true, takeoverThresholdPx:72}
   // MUST NOT be skipped by a stale client cache; Rust & returned snapshot MUST both return to 72!
   await rust1.cmd('preset_policy');
   assert.equal((await rust1.state()).control_primary.policy.deadband_px, 81);
-  const resyncedState = await entry.handlePanelRequest('state', {}, {
+  const resyncedState = await entry.handlePanelRequest('setControlPolicy', {
+    targetId: 'local:primary',
+    autoYield: true,
+    takeoverThresholdPx: 72,
+  }, {
     settings: {
       deviceRuntimeFile: runtimeFile,
       deviceIpcEndpoint: '',
-      autoYield: true,
-      takeoverThresholdPx: 72,
     },
   });
   assert.equal(resyncedState.ok, true);
@@ -962,33 +1015,53 @@ test('W3B-02: verbatim entry.mjs against REAL Rust DeviceIpcServer (B01 cold+hot
   );
   assert.equal((await rust1.state()).control_primary.policy.deadband_px, 72, 'Re-syncing same settings after external host drift MUST write 72 to Rust');
 
-  // B03-R3b: deadbandPx alias MUST be consumed by normalizeDiveSettings ({autoYield:true, deadbandPx:96} -> true/96; {deadbandPx:64} -> true/64)
-  const deadbandWithYield = await entry.handlePanelRequest('state', {}, {
+  // B03-R3b: deadbandPx alias MUST be consumed by normalizeDiveSettings ({autoYield:true, deadbandPx:96} -> true/96; {deadbandPx:64} without autoYield:true -> false/0)
+  const deadbandWithYield = await entry.handlePanelRequest('setControlPolicy', {
+    targetId: 'local:primary',
+    autoYield: true,
+    deadbandPx: 96,
+  }, {
     settings: {
       deviceRuntimeFile: runtimeFile,
       deviceIpcEndpoint: '',
-      autoYield: true,
-      deadbandPx: 96,
     },
   });
   assert.equal(deadbandWithYield.ok, true);
   assert.equal(deadbandWithYield.snapshot.records.find((r) => r.key === 'local:primary').control.policy.deadband_px, 96);
   assert.equal((await rust1.state()).control_primary.policy.deadband_px, 96, '{autoYield:true, deadbandPx:96} MUST sync 96px (not default 48px)');
 
-  const deadbandOnly = await entry.handlePanelRequest('state', {}, {
+  // F2: Partial policy update ({deadbandPx:64}) MUST preserve authoritative auto_yield:true and only update deadband_px!
+  const deadbandOnly = await entry.handlePanelRequest('setControlPolicy', {
+    targetId: 'local:primary',
+    deadbandPx: 64,
+  }, {
     settings: {
       deviceRuntimeFile: runtimeFile,
       deviceIpcEndpoint: '',
-      deadbandPx: 64,
     },
   });
   assert.equal(deadbandOnly.ok, true);
   const deadbandOnlyRec = deadbandOnly.snapshot.records.find((r) => r.key === 'local:primary');
-  assert.equal(deadbandOnlyRec.control.policy.auto_yield, true, '{deadbandPx:64} MUST enable auto_yield');
-  assert.equal(deadbandOnlyRec.control.policy.deadband_px, 64, '{deadbandPx:64} MUST sync 64px (not 0)');
+  assert.equal(deadbandOnlyRec.control.policy.auto_yield, true, 'F2: partial {deadbandPx:64} MUST preserve authoritative auto_yield:true');
+  assert.equal(deadbandOnlyRec.control.policy.deadband_px, 64, 'F2: partial {deadbandPx:64} MUST update deadband_px to 64');
   const rustAfterDeadbandOnly = await rust1.state();
   assert.equal(rustAfterDeadbandOnly.control_primary.policy.auto_yield, true);
   assert.equal(rustAfterDeadbandOnly.control_primary.policy.deadband_px, 64);
+
+  // Explicit autoYield:false + deadbandPx:0 disables auto_yield
+  const disableYield = await entry.handlePanelRequest('setControlPolicy', {
+    targetId: 'local:primary',
+    autoYield: false,
+    deadbandPx: 0,
+  }, {
+    settings: {
+      deviceRuntimeFile: runtimeFile,
+      deviceIpcEndpoint: '',
+    },
+  });
+  assert.equal(disableYield.ok, true);
+  assert.equal((await rust1.state()).control_primary.policy.auto_yield, false);
+  assert.equal((await rust1.state()).control_primary.policy.deadband_px, 0);
 
   const list1 = JSON.parse((await tools.get('dive_targets')({ action: 'list' }, {})).output);
   assert.equal(list1.ok, true);
@@ -1257,11 +1330,13 @@ test('W3B-02: verbatim entry.mjs against REAL Rust DeviceIpcServer (B01 cold+hot
   assert.equal(b09Session.getState().phase, 'streaming', 'Real ScreenSession must reach streaming from real Rust KD\\x02 frames');
   assert.ok(b09PresentedFrames >= 1, 'Real ScreenSession must decode and present real Rust frames');
 
-  // 1) In free state (real Rust holder='free'), production InputRouter MUST reject keyboard with takeover_required!
+  // 1) H1: In free state (real Rust holder='free'), production InputRouter accepts keyboard directly with softPreempt!
   assert.equal((await rust1.state()).control_primary.holder, 'free');
-  const freeBlocked = b09Router.handleKeyDown({ key: 'a', code: 'KeyA' });
-  assert.equal(freeBlocked.accepted, false);
-  assert.equal(freeBlocked.reason, 'takeover_required');
+  const freeKeyPreempt = b09Router.handleKeyDown({ key: 'z', code: 'KeyZ' });
+  assert.equal(freeKeyPreempt.accepted, true);
+  assert.equal(freeKeyPreempt.softPreempt, true);
+  b09Router.handleKeyUp({ key: 'z', code: 'KeyZ' });
+  await new Promise((r) => setTimeout(r, 40));
 
   // 2) Trigger REAL Rust human/manual_lock via entry.handlePanelRequest('takeover', { active: true })!
   const realLockRes = await entry.handlePanelRequest('takeover', { targetId: 'local:primary', active: true }, {});
@@ -1387,7 +1462,7 @@ test('W3B-02: verbatim entry.mjs against REAL Rust DeviceIpcServer (B01 cold+hot
   assert.equal(panelBlockedByEstop.code, 'emergency_stop_latched');
   assert.equal((await rust1.state()).n, countUnderEstop, 'Human panel action under EmergencyStop MUST execute 0 actions on Rust FakeDesktop');
 
-  // Independently verify real Rust DeviceIpcServer::act_with_trust ALSO blocks a direct wire act carrying valid host_token===tok1!
+  // Independently verify real Rust DeviceIpcServer::act_with_origin ALSO blocks a direct wire act carrying valid host_token===tok1!
   const wireBeforeDirectEstop = observedClientWireReqs.length;
   const directEstopReceipt = await credAdapter.act({
     binding: {
@@ -1403,8 +1478,8 @@ test('W3B-02: verbatim entry.mjs against REAL Rust DeviceIpcServer (B01 cold+hot
     coordinate_mode: toRustCoordinateMode('normalized_1000'),
     steps: [{ kind: 'key', keys: ['a'] }],
     observe_after: false,
-    override_soft_takeover: true,
-  }, { includeHostToken: true });
+    override_human_takeover: true,
+  }, { includeHostToken: true, actorOrigin: 'human' });
   const directEstopWireActs = observedClientWireReqs
     .slice(wireBeforeDirectEstop)
     .filter((w) => w?.request?.op === 'act');
@@ -1464,7 +1539,7 @@ test('W3B-02: verbatim entry.mjs against REAL Rust DeviceIpcServer (B01 cold+hot
     observeAfter: true,
   }, {});
   const omittedElapsed = Date.now() - tOmittedStart;
-  assert.notEqual(actOmittedSettle.isError, true);
+  assert.notEqual(actOmittedSettle.isError, true, actOmittedSettle.isError ? actOmittedSettle.output : undefined);
   assert.ok(omittedElapsed >= 150, `Omitted settleMs on mutating write MUST default to ~180ms, actual=${omittedElapsed}ms`);
   assert.equal((await rust1.state()).obs_primary - obsBeforeOmitted, 1, 'Omitted settleMs observeAfter MUST capture exactly +1 frame');
 
@@ -1740,7 +1815,7 @@ test('W3B-03: B02 transient disconnect never falls back to legacy driver while R
   t.after(() => new Promise((resolve) => providerServer.close(() => resolve())));
   const providerPort = providerServer.address().port;
 
-  // Register legacy provider via REAL production provider-bus helpers (resolveCuaProviderBusDir + writeProviderLeaseAtomically)
+  // Register legacy provider in the production discovery directory
   const providerBusDir = resolveCuaProviderBusDir({ env: { KIKI_HOME: tmpDir } });
   const providerAuthToken = 'legacy-provider-auth-token-0123456789abcdef';
   await writeProviderLeaseAtomically(providerBusDir, {
@@ -1761,6 +1836,7 @@ test('W3B-03: B02 transient disconnect never falls back to legacy driver while R
     localDriver: spyLegacyDriver,
     dataDir: tmpDir,
     homeDir: tmpDir,
+    cliRepoRoot: tmpDir,
     env: { KIKI_HOME: tmpDir },
   });
   t.after(async () => { await service.dispose().catch(() => {}); });
@@ -1824,9 +1900,11 @@ test('W3B-03: B02 transient disconnect never falls back to legacy driver while R
   assert.notEqual(remoteRunBody.error, 'invalid_input', `remoteRun contract invalid: ${remoteRun.output}`);
   assert.notEqual(remoteRunBody.error, 'human_takeover_active', 'Legacy provider lock must NOT veto online Rust Operator');
 
-  // 2) Symmetric positive: lock local:primary in REAL Rust -> local Operator contract MUST block in pre-check with human_takeover_active!
-  await rust.cmd('soft_takeover');
-  const localRunBlocked = await service.executeTool('dive_run', {
+  // 2) Takeover Philosophy v2 paired check on REAL Rust:
+  //    a) Under L1 soft_takeover with last_actor_wins = true, local Operator pre-check MUST allow through (not human_takeover_active)
+  //    b) Under explicit L2 manual_lock, local Operator pre-check MUST block with human_takeover_active
+  //    c) After release_takeover, local Operator pre-check MUST recover and allow through again
+  const makeLocalContract = () => ({
     contract: {
       schema_version: 2,
       engine: 'byok',
@@ -1842,15 +1920,39 @@ test('W3B-03: B02 transient disconnect never falls back to legacy driver while R
         check: { kind: 'text_contains', text: 'ok' },
       }],
     },
-  }, {
+  });
+  const localRunCtx = {
     kikiHome: tmpDir,
     settings: { cliBinaryPath: path.join(tmpDir, 'nonexistent-rust-cua-bin') },
-  });
+  };
+
+  await rust.cmd('enable_last_actor_wins');
+  await rust.cmd('soft_takeover');
+  const localRunSoft = await service.executeTool('dive_run', makeLocalContract(), localRunCtx);
+  const localRunSoftBody = JSON.parse(localRunSoft.output);
+  assert.notEqual(localRunSoftBody.error, 'invalid_input', `localRunSoft contract invalid: ${localRunSoft.output}`);
+  assert.notEqual(
+    localRunSoftBody.error,
+    'human_takeover_active',
+    `L1 soft_takeover with last_actor_wins=true MUST pass pre-check, got: ${localRunSoft.output}`,
+  );
+
+  await rust.cmd('manual_lock');
+  const localRunBlocked = await service.executeTool('dive_run', makeLocalContract(), localRunCtx);
   assert.equal(localRunBlocked.isError, true);
   assert.equal(JSON.parse(localRunBlocked.output).error, 'human_takeover_active', `Unexpected localRunBlocked: ${localRunBlocked.output}`);
-  await rust.cmd('release_takeover');
 
-  // Symmetric positive for BOTH B10 (same loopback HTTP server hits >=1 when offline!) and offline local fallback:
+  await rust.cmd('release_takeover');
+  const localRunAfterRelease = await service.executeTool('dive_run', makeLocalContract(), localRunCtx);
+  const localRunAfterReleaseBody = JSON.parse(localRunAfterRelease.output);
+  assert.notEqual(
+    localRunAfterReleaseBody.error,
+    'human_takeover_active',
+    `After release_takeover pre-check MUST recover, got: ${localRunAfterRelease.output}`,
+  );
+
+  // D4 Anti-Slop: When native DeviceRuntime is mounted and offline, NEVER fall back to legacy kiki.cua.provider.v1
+  // HTTP bus for Operator pre-checks OR dive_act writes!
   await proxy.close();
   await rust.close();
   await unlink(runtimeFile).catch(() => {});
@@ -1875,13 +1977,18 @@ test('W3B-03: B02 transient disconnect never falls back to legacy driver while R
     kikiHome: tmpDir,
     settings: { cliBinaryPath: path.join(tmpDir, 'nonexistent-rust-cua-bin') },
   });
-  assert.ok(legacyProviderRequests >= 1, `Symmetric positive (B10): offline control MUST query the exact same loopback provider-bus (requests=${legacyProviderRequests})`);
+  assert.equal(legacyProviderRequests, 0, `D4 Anti-Slop: mounted offline DeviceRuntime MUST NOT query legacy kiki.cua.provider.v1 (requests=${legacyProviderRequests})`);
   assert.equal(offlineRemoteRun.isError, true);
-  assert.equal(JSON.parse(offlineRemoteRun.output).error, 'human_takeover_active', `Offline legacy provider lock MUST reject same contract: ${offlineRemoteRun.output}`);
+  assert.equal(JSON.parse(offlineRemoteRun.output).error, 'cli_binary_not_found');
 
-  const offlineRefresh = JSON.parse((await service.executeTool('dive_targets', { action: 'refresh' }, {})).output);
-  assert.notEqual(offlineRefresh.driverBackend, 'cua-devices');
-  assert.ok(legacyDriverCalls >= 1, 'Symmetric positive: truly offline ENOENT daemon degrades cleanly to local driver');
+  const offlineAct = await service.executeTool('dive_act', {
+    targetId: 'local:primary',
+    actions: [{ kind: 'click', x: 500, y: 500 }],
+    observeAfter: false,
+  }, {});
+  assert.equal(offlineAct.isError, true);
+  assert.equal(JSON.parse(offlineAct.output).code, 'device_runtime_unavailable');
+  assert.equal(legacyDriverCalls, 0, 'D4 Anti-Slop: mounted offline DeviceRuntime MUST NOT fall back to legacy local driver writes');
 });
 
 test('W3B-04: byte-level fault injection (B05 truncated post-send -> unknown & issue_credential_ref no-replay, C01 verbatim local diagnostics + zero plaintext config write, B08 pre-Ready EOF & post-Ready lost, B11 corrupt grid PNG)', async (t) => {
@@ -2228,12 +2335,20 @@ test('W3B-04: byte-level fault injection (B05 truncated post-send -> unknown & i
   assert.equal(truncRefreshParsed.remoteRequestSent, true);
   assert.equal(s1RefreshCount, refBefore + 1, 'Truncated dive_targets.refresh MUST dispatch once (no replay)');
 
-  // 1b3. B03-R3: Truncated set_control_policy write OR truncated post-sync snapshot refresh MUST BOTH fail explicitly (NEVER ok:true + stale pre-write snapshot)!
+  // 1b3. H6 + B03-R3: Read-only state MUST make 0 set_control_policy calls; explicit truncated setControlPolicy write OR truncated post-sync snapshot refresh MUST BOTH fail explicitly!
   const polBefore = s1PolicyCount;
-  mode = 'truncate_policy_write';
-  const truncPolicyWrite = await service.handlePanelRequest('state', {}, {
+  const readOnlySt = await service.handlePanelRequest('state', { fast: true }, {
     settings: { autoYield: true, deadbandPx: 74 },
   }, { fromHumanPanel: true });
+  assert.equal(readOnlySt.ok, true);
+  assert.equal(s1PolicyCount, polBefore, 'Read-only state MUST NOT emit set_control_policy');
+
+  mode = 'truncate_policy_write';
+  const truncPolicyWrite = await service.handlePanelRequest('setControlPolicy', {
+    targetId: 'local:primary',
+    autoYield: true,
+    deadbandPx: 74,
+  }, {}, { fromHumanPanel: true });
   assert.equal(truncPolicyWrite.ok, false, 'Truncated set_control_policy MUST NOT return ok:true');
   assert.equal(truncPolicyWrite.code, 'delivery_unknown_after_send');
   assert.equal(truncPolicyWrite.deliveryStatus, 'unknown');
@@ -2241,9 +2356,11 @@ test('W3B-04: byte-level fault injection (B05 truncated post-send -> unknown & i
   assert.equal(s1PolicyCount, polBefore + 1);
 
   mode = 'truncate_policy_refresh';
-  const truncPolicyRefresh = await service.handlePanelRequest('state', {}, {
-    settings: { autoYield: true, deadbandPx: 77 },
-  }, { fromHumanPanel: true });
+  const truncPolicyRefresh = await service.handlePanelRequest('setControlPolicy', {
+    targetId: 'local:primary',
+    autoYield: true,
+    deadbandPx: 77,
+  }, {}, { fromHumanPanel: true });
   assert.equal(truncPolicyRefresh.ok, false, 'Truncated post-write snapshot refresh MUST NOT return ok:true with stale pre-write snapshot');
   assert.equal(truncPolicyRefresh.code, 'delivery_unknown_after_send');
   assert.equal(truncPolicyRefresh.deliveryStatus, 'unknown');
@@ -2257,7 +2374,7 @@ test('W3B-04: byte-level fault injection (B05 truncated post-send -> unknown & i
     targetId: 'local:primary',
     inputEnvelope: { kind: 'key_down', key: ' ', code: 'Space' },
   }, {}, { fromHumanPanel: true });
-  assert.equal(panelTokRes.ok, true);
+  assert.equal(panelTokRes.ok, true, JSON.stringify(panelTokRes));
   assert.equal(lastPanelActHostToken, tok1, 'Trusted human panel act MUST carry host_token');
   mode = 'normal';
 
@@ -2449,7 +2566,7 @@ test('W3B-05: B12 E5/E12 latency budgets under 350ms slow real Rust pipe + F07 A
 
   const transport = createNativeDeviceIpcTransport({ runtimeFile, env: {} });
   const adapter = createDeviceRuntimeAdapter({ transport, clientName: 'kiki-dive' });
-  const service = createDiveService({ deviceRuntimeAdapter: adapter, dataDir: tmpDir });
+  const service = createDiveService({ deviceRuntimeAdapter: adapter, dataDir: tmpDir, homeDir: tmpDir, cliRepoRoot: tmpDir, env: {} });
   const slots = createDiveSlotHandlers(service);
   t.after(async () => { await service.dispose().catch(() => {}); });
 
@@ -3060,7 +3177,7 @@ test('W3C-02: REAL Rust DeviceIpcServer server-side grid overlay negotiation (ob
   assert.equal(legacyBadPngErr.code, 'grid_overlay_failed');
 });
 
-test('W3C-03: C01 verbatim IPC diagnostics (URL ticket/Chinese/numbers + own __proto__ on request & watch stream), X01 explicit deadbandPx:0 -> Rust DeviceRuntime 4-state parity & local fallback, and RUSTCUA_CONFIG_DIR runtime discovery', async (t) => {
+test('W3C-03: C01 verbatim IPC diagnostics (URL ticket/Chinese/numbers + own __proto__ on request & watch stream), X01 explicit deadbandPx:0 -> Rust DeviceRuntime 4-state parity, and RUSTCUA_CONFIG_DIR runtime discovery', async (t) => {
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'kiki-dive-w3c-r1-'));
   t.after(async () => { await rm(tmpDir, { recursive: true, force: true }).catch(() => {}); });
 
@@ -3186,17 +3303,21 @@ test('W3C-03: C01 verbatim IPC diagnostics (URL ticket/Chinese/numbers + own __p
     pid: rust.pid,
   });
 
-  const entry = await import(`../entry.mjs?x01=${Date.now()}`);
   const prevRustcuaConfigDir = process.env.RUSTCUA_CONFIG_DIR;
   const prevKikidiveHome = process.env.KIKIDIVE_HOME;
+  const prevRuntimeFileEnv = process.env.KIKI_DIVE_DEVICE_RUNTIME_FILE;
   delete process.env.KIKIDIVE_HOME;
+  delete process.env.KIKI_DIVE_DEVICE_RUNTIME_FILE;
   process.env.RUSTCUA_CONFIG_DIR = x01ConfigDir;
+  const entry = await import(`../entry.mjs?x01=${Date.now()}`);
   t.after(async () => {
     await entry.deactivate?.().catch(() => {});
     if (prevRustcuaConfigDir === undefined) delete process.env.RUSTCUA_CONFIG_DIR;
     else process.env.RUSTCUA_CONFIG_DIR = prevRustcuaConfigDir;
     if (prevKikidiveHome === undefined) delete process.env.KIKIDIVE_HOME;
     else process.env.KIKIDIVE_HOME = prevKikidiveHome;
+    if (prevRuntimeFileEnv === undefined) delete process.env.KIKI_DIVE_DEVICE_RUNTIME_FILE;
+    else process.env.KIKI_DIVE_DEVICE_RUNTIME_FILE = prevRuntimeFileEnv;
   });
 
   await entry.activate({
@@ -3204,12 +3325,17 @@ test('W3C-03: C01 verbatim IPC diagnostics (URL ticket/Chinese/numbers + own __p
     settings: { deviceIpcEndpoint: '' },
   });
 
+  const stReadOnly = await entry.handlePanelRequest('state', {}, {});
+  assert.equal(stReadOnly.ok, true);
+  assert.equal(stReadOnly.driverBackend, 'cua-devices', 'entry.mjs must discover Rust runtime via RUSTCUA_CONFIG_DIR');
+
   // State 1a: explicit deadbandPx: 0 + autoYield: true -> Rust MUST receive & store auto_yield=true, deadband_px=0 (NOT 48!)
-  const stZeroDeadband = await entry.handlePanelRequest('state', {}, {
-    settings: { autoYield: true, deadbandPx: 0 },
-  });
+  const stZeroDeadband = await entry.handlePanelRequest('setControlPolicy', {
+    targetId: 'local:primary',
+    autoYield: true,
+    deadbandPx: 0,
+  }, {});
   assert.equal(stZeroDeadband.ok, true);
-  assert.equal(stZeroDeadband.driverBackend, 'cua-devices', 'entry.mjs must discover Rust runtime via RUSTCUA_CONFIG_DIR');
   assert.equal(stZeroDeadband.snapshot.records.find((r) => r.key === 'local:primary').control.policy.auto_yield, true);
   assert.equal(stZeroDeadband.snapshot.records.find((r) => r.key === 'local:primary').control.policy.deadband_px, 0);
   let rustPolicy = (await rust.state()).control_primary.policy;
@@ -3217,106 +3343,535 @@ test('W3C-03: C01 verbatim IPC diagnostics (URL ticket/Chinese/numbers + own __p
   assert.equal(rustPolicy.deadband_px, 0, 'Explicit deadbandPx:0 MUST arrive at Rust DeviceRuntime as 0');
 
   // State 1b: explicit takeoverThresholdPx: 0 + autoYield: true -> Rust MUST store auto_yield=true, deadband_px=0
-  const stZeroThreshold = await entry.handlePanelRequest('state', {}, {
-    settings: { autoYield: true, takeoverThresholdPx: 0 },
-  });
+  const stZeroThreshold = await entry.handlePanelRequest('setControlPolicy', {
+    targetId: 'local:primary',
+    autoYield: true,
+    takeoverThresholdPx: 0,
+  }, {});
   assert.equal(stZeroThreshold.ok, true);
   rustPolicy = (await rust.state()).control_primary.policy;
   assert.equal(rustPolicy.auto_yield, true);
   assert.equal(rustPolicy.deadband_px, 0, 'Explicit takeoverThresholdPx:0 MUST arrive at Rust DeviceRuntime as 0');
 
   // State 2: explicit deadbandPx: 1 + autoYield: true -> Rust stores true / 1
-  const stOne = await entry.handlePanelRequest('state', {}, {
-    settings: { autoYield: true, deadbandPx: 1 },
-  });
+  const stOne = await entry.handlePanelRequest('setControlPolicy', {
+    targetId: 'local:primary',
+    autoYield: true,
+    deadbandPx: 1,
+  }, {});
   assert.equal(stOne.ok, true);
   rustPolicy = (await rust.state()).control_primary.policy;
   assert.equal(rustPolicy.auto_yield, true);
   assert.equal(rustPolicy.deadband_px, 1);
 
-  // State 3: autoYield: true with threshold omitted -> Rust stores true / 48 (default)
-  const stOmitted = await entry.handlePanelRequest('state', {}, {
-    settings: { autoYield: true },
-  });
+  // State 3 (F2): partial update { autoYield: true } with threshold omitted MUST preserve existing deadband_px (1) instead of resetting it!
+  const stOmitted = await entry.handlePanelRequest('setControlPolicy', {
+    targetId: 'local:primary',
+    autoYield: true,
+  }, {});
   assert.equal(stOmitted.ok, true);
   rustPolicy = (await rust.state()).control_primary.policy;
   assert.equal(rustPolicy.auto_yield, true);
-  assert.equal(rustPolicy.deadband_px, 48, 'Omitted threshold with autoYield:true must default to 48px');
+  assert.equal(rustPolicy.deadband_px, 1, 'F2: omitted threshold on partial setControlPolicy must preserve authoritative deadband_px=1');
 
   // State 4: autoYield: false -> Rust stores false / 0
-  const stDisabled = await entry.handlePanelRequest('state', {}, {
-    settings: { autoYield: false, deadbandPx: 0 },
-  });
+  const stDisabled = await entry.handlePanelRequest('setControlPolicy', {
+    targetId: 'local:primary',
+    autoYield: false,
+    deadbandPx: 0,
+  }, {});
   assert.equal(stDisabled.ok, true);
   rustPolicy = (await rust.state()).control_primary.policy;
   assert.equal(rustPolicy.auto_yield, false);
   assert.equal(rustPolicy.deadband_px, 0);
+});
 
-  // 4. X01 local legacy branch: autoYield:true + deadbandPx:0 MUST trip on 1px cursor move (not treat 0 as disabled!)
-  const localCursor = { x: 100, y: 100 };
-  const fakeLocalDriver = {
-    backend: 'legacy',
-    async listMonitors() {
-      return {
-        monitors: [{
-          index: 0,
-          id: 'local:monitor-0',
-          deviceName: 'DISPLAY1',
-          primary: true,
-          bounds: { x: 0, y: 0, width: 1280, height: 720 },
-          workArea: { x: 0, y: 0, width: 1280, height: 720 },
-          dpiX: 96,
-          dpiY: 96,
-          scaleFactor: 1,
-        }],
-        virtualScreen: { x: 0, y: 0, width: 1280, height: 720 },
-        cursor: { ...localCursor },
-        selfElevated: false,
-      };
-    },
-    async captureMonitor() {
-      return { pngBytes: createSyntheticSurfacePng(1280, 720), width: 1280, height: 720 };
-    },
-    async getCursorPos() { return { ...localCursor }; },
-    async mouseMove(screenX, screenY) { localCursor.x = screenX; localCursor.y = screenY; return { ...localCursor }; },
-    async mouseClick({ screenX, screenY }) {
-      localCursor.x = screenX;
-      localCursor.y = screenY;
-      return { blocked: false, cursor: { ...localCursor } };
-    },
-    async stop() { return { ok: true, stopped: true }; },
-    async resume() { return { ok: true }; },
-    async releaseAllInputs() { return { ok: true }; },
-    async dispose() {},
-  };
-  const localService = createDiveService({
-    localDriver: fakeLocalDriver,
-    env: { KIKI_CUA_BUS_DIR: path.join(tmpDir, 'x01-local-bus') },
-    dataDir: path.join(tmpDir, 'x01-local-data'),
+test('W3C-04 (63a Closure Real Rust E2E): createInputRouter -> handlePanelRequest -> DeviceIpcServer DOWN/MOVE/UP zero epoch_revoked + [move,press,move,release], finished Human/Soft re-begins, partial setControlPolicy preserves autoYield, and E-Stop permits dive_run(mode=observe) while blocking execute', async (t) => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'w3c04-real-rust-h1-f2-d05-'));
+  t.after(() => rm(tmpDir, { recursive: true, force: true }).catch(() => {}));
+
+  const rustEp = makeUniqueEndpoint(tmpDir, 'w3c04-rust');
+  const rustTok = 'w3c04-host-tok';
+  const rust = await startRealRustDeviceServer({ endpoint: rustEp, hostToken: rustTok, twoMonitors: false });
+  t.after(async () => { await rust.close(); });
+
+  const runtimeFile = path.join(tmpDir, 'device-ipc.runtime.json');
+  await writeRuntimeDiscoveryFile(runtimeFile, {
+    endpoint: rustEp,
+    runtimeInstance: rust.runtimeInstance,
+    hostToken: rustTok,
+    pid: rust.pid,
   });
-  t.after(async () => { await localService.dispose().catch(() => {}); });
 
-  const firstLocal = await localService.executeTool('dive_act', {
-    actions: [{ kind: 'click', x: 500, y: 500 }],
-    observeAfter: false,
-  }, { settings: { driverBackend: 'legacy', autoYield: true, deadbandPx: 0 } });
-  assert.notEqual(firstLocal.isError, true, `First local act failed: ${firstLocal.output}`);
+  const transport = createNativeDeviceIpcTransport({ runtimeFile, env: {} });
+  const adapter = createDeviceRuntimeAdapter({ transport, clientName: 'kiki-dive' });
+  const service = createDiveService({
+    deviceRuntimeAdapter: adapter,
+    dataDir: tmpDir,
+    homeDir: tmpDir,
+    cliRepoRoot: tmpDir,
+    env: {},
+  });
+  t.after(async () => { await service.dispose().catch(() => {}); });
 
-  // Stationary cursor (0px displacement) must NOT falsely trip even with deadbandPx:0
-  const stationaryLocal = await localService.executeTool('dive_act', {
-    actions: [{ kind: 'click', x: 500, y: 500 }],
-    observeAfter: false,
-  }, { settings: { driverBackend: 'legacy', autoYield: true, deadbandPx: 0 } });
-  assert.notEqual(stationaryLocal.isError, true, `Stationary cursor must not trip at deadbandPx:0: ${stationaryLocal.output}`);
+  // Establish active frame on real Rust LocalDesktopAdapter
+  const obsRes = await service.executeTool('dive_observe', { targetId: 'local:primary' }, {});
+  assert.notEqual(obsRes.isError, true, `Initial observe failed: ${obsRes.output}`);
+  await rust.cmd('enable_last_actor_wins');
 
-  // 1px physical cursor displacement MUST trip auto-yield when autoYield:true & deadbandPx:0
-  localCursor.x += 1;
-  const moved1pxLocal = await localService.executeTool('dive_act', {
+  const initSnap = await adapter.snapshot();
+  const primaryRec = initSnap.records.find((r) => r.key === 'local:primary');
+  assert.ok(primaryRec);
+  const startEpoch = Number(primaryRec.control.epoch || 0);
+  const geomRev = Number(primaryRec.geometry?.rev || 0);
+
+  const layout = { offsetX: 0, offsetY: 0, width: 1280, height: 720, rotation: 0 };
+  const geometry = { sourceWidth: 1280, sourceHeight: 720, contentRect: { x: 0, y: 0, width: 1280, height: 720 }, rotation: 0 };
+
+  const emitted = [];
+  const router = createInputRouter({
+    onEmitInput(env) { emitted.push(env); },
+  });
+  router.setSessionPhase('streaming');
+  router.setControlState({ holder: primaryRec.control.holder, kind: primaryRec.control.kind, emergencyLatched: false });
+  router.setBinding({
+    targetKey: 'local:primary',
+    subscriptionId: 'sub-w3c04-1',
+    epoch: 1,
+    geometryRev: geomRev,
+    leaseEpoch: startEpoch,
+  });
+
+  const beforeCalls = (await rust.state()).calls.length;
+
+  // 1) H1: Real DOWN -> sustained hold (>150ms, proving persistent gesture socket does NOT immediately control_eof) -> MOVE -> UP
+  const panelCtx = { panelSessionId: 'w3c04-panel-sess-1' };
+  const d1 = router.handlePointerDown({ pointerId: 1, uiX: 384, uiY: 216, layout, geometry });
+  assert.equal(d1.accepted, true);
+  assert.equal(d1.softPreempt, true);
+  const resDown = await service.handlePanelRequest('action', { targetId: 'local:primary', inputEnvelope: d1.envelope }, panelCtx, { fromHumanPanel: true });
+  assert.equal(resDown.ok, true, `DOWN failed: ${JSON.stringify(resDown)}`);
+  assert.ok(resDown.control?.epoch > startEpoch, 'DOWN human_preempt_begin must advance epoch');
+  assert.equal(
+    transport.hasGestureControl({ target: 'local:primary', sessionId: 'sub-w3c04-1' }),
+    true,
+    'Transport MUST keep human_preempt_begin control socket open after ACK',
+  );
+  router.setControlState({ holder: resDown.control.holder, kind: resDown.control.kind });
+  router.setBinding({ leaseEpoch: resDown.control.epoch });
+
+  // Wait 180ms to prove the gesture stays active on real Rust (no premature 1ms control_eof!)
+  await new Promise((r) => setTimeout(r, 180));
+  const stateDuringHold = await rust.state();
+  assert.equal(stateDuringHold.has_active_gesture, true, 'Real Rust gesture MUST stay active during sustained hold');
+
+  // While human holds pointer down, Agent write MUST be rejected (zero writes added to FakeDesktop)
+  const callsDuringHoldBefore = stateDuringHold.calls.length;
+  const agentDuringHold = await service.executeTool('dive_act', {
+    targetId: 'local:primary',
     actions: [{ kind: 'click', x: 500, y: 500 }],
+    overrideHumanTakeover: true,
     observeAfter: false,
-  }, { settings: { driverBackend: 'legacy', autoYield: true, deadbandPx: 0 } });
-  assert.equal(moved1pxLocal.isError, true, '1px cursor move must trip auto-yield when autoYield:true and deadbandPx:0');
-  const moved1pxParsed = JSON.parse(moved1pxLocal.output);
-  assert.equal(moved1pxParsed.code, 'human_takeover_active');
-  assert.equal(moved1pxParsed.thresholdPx, 0);
+  }, {});
+  assert.equal(agentDuringHold.isError, true, 'Agent write during active human hold must be rejected');
+  assert.equal(JSON.parse(agentDuringHold.output).code, 'human_takeover_active');
+  assert.equal((await rust.state()).calls.length, callsDuringHoldBefore, 'Zero Agent actions may reach FakeDesktop while human holds pointer');
+
+  const m1 = router.handlePointerMove({ pointerId: 1, uiX: 640, uiY: 360, layout, geometry });
+  assert.equal(m1.accepted, true);
+  assert.equal(m1.envelope.leaseEpoch, resDown.control.epoch, 'MOVE envelope MUST carry updated post-DOWN leaseEpoch');
+  const resMove = await service.handlePanelRequest('action', { targetId: 'local:primary', inputEnvelope: m1.envelope }, panelCtx, { fromHumanPanel: true });
+  assert.equal(resMove.ok, true, `MOVE failed (must NOT get epoch_revoked): ${JSON.stringify(resMove)}`);
+
+  const u1 = router.handlePointerUp({ pointerId: 1, uiX: 640, uiY: 360, layout, geometry });
+  assert.equal(u1.accepted, true);
+  assert.equal(u1.envelope.leaseEpoch, resDown.control.epoch, 'UP envelope MUST carry updated post-DOWN leaseEpoch');
+  const resUp = await service.handlePanelRequest('action', { targetId: 'local:primary', inputEnvelope: u1.envelope }, panelCtx, { fromHumanPanel: true });
+  assert.equal(resUp.ok, true, `UP failed (must NOT get epoch_revoked): ${JSON.stringify(resUp)}`);
+  assert.equal(
+    transport.hasGestureControl({ target: 'local:primary', sessionId: 'sub-w3c04-1' }),
+    false,
+    'Transport MUST close held gesture control socket after human_gesture_end succeeds',
+  );
+  assert.equal((await rust.state()).has_active_gesture, false, 'Real Rust gesture MUST end cleanly after UP');
+  if (resUp.control) {
+    router.setControlState({ holder: resUp.control.holder, kind: resUp.control.kind });
+    router.setBinding({ leaseEpoch: resUp.control.epoch });
+  }
+
+  const afterGesture1Calls = (await rust.state()).calls.slice(beforeCalls);
+  const extractOpName = (c) => (typeof c === 'string' ? c : Object.keys(c || {})[0] || String(c));
+  const gesture1Ops = afterGesture1Calls.map(extractOpName);
+  assert.deepEqual(gesture1Ops, ['move', 'press', 'move', 'release']);
+
+  // 1b) H2 Tri-state under last_actor_wins=true on real Rust:
+  // Finished Human/Soft + law=true: overrideHumanTakeover=false MUST explicitly yield (0 writes!),
+  // whereas omitted overrideHumanTakeover naturally reclaims!
+  const beforeExplicitYieldCalls = (await rust.state()).calls.length;
+  const agentExplicitYield = await service.executeTool('dive_act', {
+    targetId: 'local:primary',
+    actions: [{ kind: 'click', x: 400, y: 400 }],
+    overrideHumanTakeover: false,
+    observeAfter: false,
+  }, {});
+  assert.equal(agentExplicitYield.isError, true, 'H2: overrideHumanTakeover=false MUST yield even when last_actor_wins=true');
+  assert.equal(JSON.parse(agentExplicitYield.output).code, 'human_takeover_active');
+  assert.equal((await rust.state()).calls.length, beforeExplicitYieldCalls, 'H2: overrideHumanTakeover=false MUST execute 0 writes on FakeDesktop');
+
+  const agentAutoReclaim = await service.executeTool('dive_act', {
+    targetId: 'local:primary',
+    actions: [{ kind: 'click', x: 400, y: 400 }],
+    observeAfter: false,
+  }, {});
+  assert.notEqual(agentAutoReclaim.isError, true, `H2: omitted overrideHumanTakeover must follow law=true and reclaim: ${agentAutoReclaim.output}`);
+  assert.ok((await rust.state()).calls.length > beforeExplicitYieldCalls, 'H2: omitted overrideHumanTakeover reclaim MUST reach FakeDesktop');
+
+  // Re-sync router binding after agent reclaim advanced epoch
+  const postReclaimSnap = await adapter.snapshot();
+  const postReclaimRec = postReclaimSnap.records.find((r) => r.key === 'local:primary');
+  router.setControlState({ holder: postReclaimRec.control.holder, kind: postReclaimRec.control.kind });
+  router.setBinding({ leaseEpoch: postReclaimRec.control.epoch });
+
+  // 1c) H1 Control-socket abnormal EOF auto-releases gesture on real Rust without human_gesture_end
+  const waitForGestureInactive = async (label) => {
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      if (!(await rust.state()).has_active_gesture) return;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.fail(`${label}: real Rust gesture remained active after EOF`);
+  };
+  await adapter.humanPreemptBegin({
+    target: 'local:primary',
+    sessionId: 'sess-ctrl-eof',
+    ownerId: 'dive-preview',
+    cause: 'test_ctrl_eof',
+  });
+  assert.equal((await rust.state()).has_active_gesture, true);
+  assert.equal(transport.closeGestureControl({ target: 'local:primary', sessionId: 'sess-ctrl-eof' }), true);
+  await waitForGestureInactive('control_eof');
+
+  // 1d) H1 Screen-stream abnormal EOF (with host_token + session_id) auto-releases gesture on real Rust
+  const preScreenSnap = await adapter.snapshot();
+  const preScreenRec = preScreenSnap.records.find((r) => r.key === 'local:primary');
+  const screenSub = adapter.subscribeScreen({
+    binding: {
+      key: preScreenRec.key,
+      runtime_instance: preScreenSnap.runtime_instance,
+      connection_generation: preScreenRec.connection.generation,
+      geometry_rev: preScreenRec.geometry.rev,
+    },
+    offer: { preferredCodecs: ['jpeg'], maxFps: 15 },
+    sessionId: 'sess-screen-eof',
+  });
+  const readyFrame = await screenSub.next();
+  assert.equal(readyFrame.done, false);
+  assert.equal(readyFrame.value?.kind, 'control');
+  assert.equal(readyFrame.value?.message?.type, 'ready');
+  await adapter.humanPreemptBegin({
+    target: 'local:primary',
+    sessionId: 'sess-screen-eof',
+    ownerId: 'dive-preview',
+    cause: 'test_screen_eof',
+  });
+  assert.equal((await rust.state()).has_active_gesture, true);
+  // Close ONLY the screen stream (leaving the gesture control socket open!) -> Rust ipc.rs:751 MUST end gesture via screen_eof
+  screenSub.close();
+  await waitForGestureInactive('screen_eof');
+  transport.closeGestureControl({ target: 'local:primary', sessionId: 'sess-screen-eof' });
+
+  // Refresh router state before gesture #2
+  const preG2Snap = await adapter.snapshot();
+  const preG2Rec = preG2Snap.records.find((r) => r.key === 'local:primary');
+  router.setControlState({ holder: preG2Rec.control.holder, kind: preG2Rec.control.kind });
+  router.setBinding({ leaseEpoch: preG2Rec.control.epoch });
+
+  // 2) H1: After gesture #1 ended, target is in finished Human/Soft. Next DOWN MUST re-begin (softPreempt=true)
+  // AND even rapid-fire MOVE/UP emitted BEFORE setBinding finishes MUST succeed without epoch_revoked!
+  const beforeGesture2Calls = (await rust.state()).calls.length;
+  const d2 = router.handlePointerDown({ pointerId: 2, uiX: 256, uiY: 144, layout, geometry });
+  assert.equal(d2.accepted, true);
+  assert.equal(d2.softPreempt, true, 'Finished Human/Soft must NOT skip softPreempt on next DOWN');
+  // Emit MOVE and UP BEFORE awaiting DOWN (simulating fast browser events before setBinding)
+  const m2 = router.handlePointerMove({ pointerId: 2, uiX: 512, uiY: 288, layout, geometry });
+  const u2 = router.handlePointerUp({ pointerId: 2, uiX: 512, uiY: 288, layout, geometry });
+  const r2Down = await service.handlePanelRequest('action', { targetId: 'local:primary', inputEnvelope: d2.envelope }, panelCtx, { fromHumanPanel: true });
+  const r2Move = await service.handlePanelRequest('action', { targetId: 'local:primary', inputEnvelope: m2.envelope }, panelCtx, { fromHumanPanel: true });
+  const r2Up = await service.handlePanelRequest('action', { targetId: 'local:primary', inputEnvelope: u2.envelope }, panelCtx, { fromHumanPanel: true });
+  assert.equal(r2Down.ok, true, `Gesture 2 DOWN failed: ${JSON.stringify(r2Down)}`);
+  assert.equal(r2Move.ok, true, `Gesture 2 rapid MOVE failed: ${JSON.stringify(r2Move)}`);
+  assert.equal(r2Up.ok, true, `Gesture 2 rapid UP failed: ${JSON.stringify(r2Up)}`);
+  const gesture2Ops = (await rust.state()).calls.slice(beforeGesture2Calls).map(extractOpName);
+  assert.ok(gesture2Ops.some((op) => /release|up/i.test(op)), `Gesture 2 must deliver real release: ${JSON.stringify(gesture2Ops)}`);
+
+  // 3) F2: Partial setControlPolicy({ policy: { deadbandPx: 123 } }) MUST preserve authoritative auto_yield:true & last_actor_wins:false
+  await rust.cmd('preset_policy');
+  const beforeF2 = (await rust.state()).control_primary.policy;
+  assert.equal(beforeF2.auto_yield, true);
+  assert.equal(beforeF2.deadband_px, 81);
+  assert.equal(beforeF2.last_actor_wins, false);
+
+  const partialPolicyRes = await service.handlePanelRequest('setControlPolicy', {
+    targetId: 'local:primary',
+    policy: { deadbandPx: 123 },
+  }, {}, { fromHumanPanel: true });
+  assert.equal(partialPolicyRes.ok, true, JSON.stringify(partialPolicyRes));
+  const afterF2 = (await rust.state()).control_primary.policy;
+  assert.equal(afterF2.auto_yield, true, 'F2: partial deadbandPx update MUST preserve auto_yield=true');
+  assert.equal(afterF2.deadband_px, 123, 'F2: partial deadbandPx update MUST set deadband_px=123');
+  assert.equal(afterF2.last_actor_wins, false, 'F2: partial deadbandPx update MUST preserve last_actor_wins=false');
+
+  // 4) D-05: Under real Rust emergency_latched=true, dive_run(mode="observe") passes pre-check while mode="execute" is blocked!
+  await rust.cmd('estop');
+  const missingCliCtx = { settings: { cliBinaryPath: path.join(tmpDir, 'nonexistent-cli-bin') } };
+  const observeRunUnderEstop = await service.executeTool('dive_run', {
+    contract: {
+      schema_version: 2,
+      engine: 'byok',
+      provider: 'vision-lab',
+      model: 'reader',
+      target: 'local:desktop',
+      goal: 'Read screen text while estop is latched',
+      mode: 'observe',
+      allowed_side_effects: [],
+      acceptance_criteria: [{ id: 'c1', description: 'read only', check: { kind: 'text_contains', text: 'ok' } }],
+    },
+  }, missingCliCtx);
+  assert.equal(observeRunUnderEstop.isError, true);
+  assert.equal(
+    JSON.parse(observeRunUnderEstop.output).error,
+    'cli_binary_not_found',
+    `D-05: dive_run(mode="observe") MUST bypass emergency_stop_latched pre-check, got: ${observeRunUnderEstop.output}`,
+  );
+
+  const executeRunUnderEstop = await service.executeTool('dive_run', {
+    contract: {
+      schema_version: 2,
+      engine: 'byok',
+      provider: 'vision-lab',
+      model: 'reader',
+      target: 'local:desktop',
+      goal: 'Click button while estop is latched',
+      mode: 'execute',
+      allowed_side_effects: ['click'],
+      acceptance_criteria: [{ id: 'c1', description: 'write', check: { kind: 'text_contains', text: 'ok' } }],
+    },
+  }, missingCliCtx);
+  assert.equal(executeRunUnderEstop.isError, true);
+  assert.equal(
+    JSON.parse(executeRunUnderEstop.output).error,
+    'emergency_stop_latched',
+    `D-05: dive_run(mode="execute") MUST remain blocked under emergency_latched, got: ${executeRunUnderEstop.output}`,
+  );
+  await rust.cmd('unlatch');
+});
+
+async function waitForRuntimeState(rust, check) {
+  const deadline = Date.now() + 3000;
+  let state;
+  do {
+    state = await rust.state();
+    if (check(state)) return state;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  } while (Date.now() < deadline);
+  assert.fail(`Rust state did not settle: ${JSON.stringify(state)}`);
+}
+
+test('W3D R6-02: same transport A → B releases only the issued lease and retires every socket generation', async (t) => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'dive-r6-'));
+  const token = randomUUID();
+  const servers = [];
+  const transport = createNativeDeviceIpcTransport({ env: {}, homeDir: tmp });
+  const adapter = createDeviceRuntimeAdapter({ transport, hostToken: token });
+  t.after(async () => {
+    try { await adapter.dispose(); } finally {
+      for (const { proxy, rust } of servers) { await proxy.close(); await rust.close(); }
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+  for (const label of ['a', 'b']) {
+    const endpoint = makeUniqueEndpoint(tmp, label);
+    const upstream = makeUniqueEndpoint(tmp, `${label}-real`);
+    const rust = await startRealRustDeviceServer({ endpoint: upstream, hostToken: token });
+    const seen = [];
+    const proxy = await startTransparentPipeProxy(endpoint, upstream, { onClientFrame: (wire) => seen.push(wire.request) });
+    servers.push({ rust, proxy, endpoint, seen });
+  }
+  const [a, b] = servers;
+  const target = 'local:primary';
+  const claim = { targetKeys: [target] };
+  const hold = async (rust) => {
+    const screen = adapter.subscribeScreen({ binding: rust.binding, sessionId: 'screen', offer: { preferredCodecs: ['jpeg'] } });
+    assert.equal((await screen.next()).value.message.type, 'ready');
+    await adapter.humanPreemptBegin({ target, sessionId: 'control' });
+    const state = await rust.state();
+    assert.equal(state.has_active_gesture, true);
+    assert.equal(state.subscribers_primary, 1);
+  };
+  const retired = (state) => !state.has_active_gesture && !state.subscribers_primary;
+  await adapter.configure({ endpoint: a.endpoint });
+  await adapter.handshake();
+  const old = await adapter.claim(claim);
+  assert.equal(old.lease_id, 1);
+  assert.equal(old.runtime_instance, a.rust.runtimeInstance);
+  await adapter.configure({ endpoint: b.endpoint });
+  await adapter.handshake();
+  assert.deepEqual(a.seen.filter((r) => r.op === 'release_lease'), [{
+    op: 'release_lease', lease_id: 1, runtime_instance: a.rust.runtimeInstance, owner_id: old.owner_id,
+  }]);
+  assert.notEqual((await a.rust.state()).control_primary.holder, 'agent');
+  await assert.rejects(adapter.releaseLease({ leaseId: old.lease_id }), { code: 'invalid_lease' });
+  const sameNumber = await adapter.claim(claim);
+  assert.equal(sameNumber.lease_id, old.lease_id);
+  await assert.rejects(adapter.releaseLease({ leaseId: old.lease_id }), { code: 'invalid_lease' });
+  await assert.rejects(adapter.releaseLease({ lease: old }), { code: 'invalid_lease' });
+  assert.deepEqual(b.seen.filter((r) => r.op === 'release_lease'), []);
+  await adapter.releaseLease({ lease: sameNumber });
+  assert.equal(b.seen.at(-1).runtime_instance, b.rust.runtimeInstance);
+
+  await hold(b.rust);
+  await adapter.configure({ endpoint: a.endpoint });
+  await adapter.handshake();
+  await waitForRuntimeState(b.rust, retired);
+  for (let cycle = 0; cycle < 2; cycle++) {
+    if (cycle) await adapter.configure({ transport, endpoint: a.endpoint });
+    await adapter.ensureHandshake();
+    await hold(a.rust);
+    await Promise.all([adapter.dispose(), adapter.dispose()]);
+    await waitForRuntimeState(a.rust, retired);
+  }
+});
+
+test('W3D F2: one snapshot EOF refuses a partial save, then a healthy retry changes just deadband', async (t) => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'dive-f2-'));
+  const upstream = makeUniqueEndpoint(tmp, 'policy');
+  const endpoint = makeUniqueEndpoint(tmp, 'proxy');
+  const rust = await startRealRustDeviceServer({ endpoint: upstream });
+  const requests = [];
+  let drop = false;
+  const proxy = await startTransparentPipeProxy(endpoint, upstream, {
+    shouldDropOnce() { const fault = drop; drop = false; return fault; },
+    onClientFrame(wire) { requests.push(wire.request.op); },
+  });
+  const adapter = createDeviceRuntimeAdapter({ transport: createNativeDeviceIpcTransport({ endpoint, env: {}, homeDir: tmp }), hostToken: 'isolated-host-tok' });
+  const service = createDiveService({ deviceRuntimeAdapter: adapter, dataDir: tmp });
+  t.after(async () => {
+    await service.dispose();
+    await proxy.close();
+    await rust.close();
+    await rm(tmp, { recursive: true, force: true });
+  });
+  await rust.cmd('preset_policy');
+  await adapter.handshake();
+  const save = () => service.handlePanelRequest('setControlPolicy', { targetId: 'local:primary', policy: { deadbandPx: 123 } });
+  drop = true;
+  const failed = await save();
+  assert.equal(failed.ok, false);
+  assert.equal(failed.code, 'transport_before_dispatch');
+  assert.deepEqual(requests, ['handshake', 'snapshot']);
+  assert.deepEqual((await rust.state()).control_primary.policy, { auto_yield: true, deadband_px: 81, last_actor_wins: false });
+  assert.equal((await save()).ok, true);
+  assert.equal(requests.filter((op) => op === 'set_control_policy').length, 1);
+  assert.deepEqual((await rust.state()).control_primary.policy, { auto_yield: true, deadband_px: 123, last_actor_wins: false });
+});
+
+async function withPanelRuntime(t) {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'dive-h1-'));
+  const endpoint = makeUniqueEndpoint(tmp, 'panel');
+  const rust = await startRealRustDeviceServer({ endpoint });
+  const transport = createNativeDeviceIpcTransport({ endpoint, homeDir: tmp, env: {} });
+  const adapter = createDeviceRuntimeAdapter({ transport, hostToken: 'isolated-host-tok' });
+  const service = createDiveService({ deviceRuntimeAdapter: adapter, dataDir: tmp });
+  t.after(async () => {
+    await service.dispose();
+    await rust.close();
+    await rm(tmp, { recursive: true, force: true });
+  });
+  const target = 'local:primary';
+  async function panel(id, stream = false) {
+    const ctx = { panelSessionId: id, sessionId: 'same-host' };
+    const subscription = stream && await service.openPanelStream('screen', { targetId: target }, {
+      signal: new AbortController().signal, sendText() {}, sendBinary() {},
+    }, ctx);
+    const data = (await adapter.snapshot()).records.find((r) => r.key === target);
+    const router = createInputRouter();
+    router.setSessionPhase('streaming');
+    router.setControlState(data.control);
+    router.setBinding({ targetKey: target, subscriptionId: subscription?.result?.subscriptionId || '',
+      epoch: 1, geometryRev: data.geometry.rev, leaseEpoch: data.control.epoch });
+    const send = async ({ envelope }) => {
+      const result = await service.handlePanelRequest('action', { inputEnvelope: envelope }, ctx, { fromHumanPanel: true });
+      assert.equal(result.ok, true, JSON.stringify(result));
+      if (result.control) router.setBinding({ leaseEpoch: result.control.epoch });
+    };
+    const point = { uiX: 100, uiY: 150, layout: { offsetX: 0, offsetY: 0, width: 800, height: 600 },
+      geometry: { sourceWidth: 800, sourceHeight: 600 } };
+    return {
+      down: (button) => send(router.handlePointerDown({ ...point, button })),
+      move: () => send(router.handlePointerMove({ ...point, uiX: 200 })),
+      up: () => send(router.handlePointerUp({ ...point, uiX: 200 })),
+      keyDown: (key) => send(router.handleKeyDown({ key })),
+      keyUp: (key) => send(router.handleKeyUp({ key })),
+      disconnect: () => subscription ? subscription.onClose() : transport.closeGestureControl({ target, sessionId: id }),
+    };
+  }
+  return { rust, panel, transport };
+}
+
+test('W3D H1: controller EOF releases A left only, B stays active, C presses left; L2 stream close preserves lock', async (t) => {
+  const { rust, panel, transport } = await withPanelRuntime(t);
+  const a = await panel('a');
+  const b = await panel('b');
+  await a.down('left');
+  await b.down('right');
+  const before = await rust.state();
+  assert.equal(a.disconnect(), true);
+  const after = await waitForRuntimeState(rust, (s) => s.n > before.n);
+  assert.deepEqual(after.calls.slice(before.n), [{ release: { button: 'left' } }]);
+  assert.equal(after.has_active_gesture, true);
+  assert.deepEqual(after.held_buttons, ['right']);
+  const c = await panel('c');
+  await c.down('left');
+  assert.equal(c.disconnect(), true);
+  assert.equal(b.disconnect(), true);
+  await waitForRuntimeState(rust, (s) => !s.has_active_gesture);
+
+  await rust.cmd('manual_lock');
+  for (const id of ['one', 'two']) {
+    const p = await panel(id, true);
+    await p.down('left');
+    assert.equal(transport.hasGestureControl(), true);
+    const held = await rust.state();
+    assert.equal(held.has_active_gesture, true);
+    assert.deepEqual(held.calls.at(-1), { press: { button: 'left' } });
+    p.disconnect();
+    assert.deepEqual(held.held_buttons, ['left']);
+    const released = await waitForRuntimeState(rust, (s) => !s.has_active_gesture && s.subscribers_primary === 0 && !s.held_buttons.length);
+    assert.deepEqual(released.held_buttons, []);
+    assert.equal(released.control_primary.kind, 'manual_lock');
+  }
+});
+
+test('W3D H1: real keyboard press/release brackets drag, sustained w and stream EOF release', async (t) => {
+  const { rust, panel } = await withPanelRuntime(t);
+  const p = await panel('keyboard', true);
+  const offset = (await rust.state()).n;
+  await p.keyDown('Control');
+  assert.deepEqual((await rust.state()).calls.slice(offset), [{ key_down: { key: 'Control' } }]);
+  await p.down('left');
+  await p.move();
+  await p.up();
+  await p.keyUp('Control');
+  assert.deepEqual((await rust.state()).calls.slice(offset).map((c) => Object.keys(c)[0]),
+    ['key_down', 'move', 'press', 'move', 'release', 'key_up']);
+  await p.keyDown('w');
+  await new Promise((r) => setTimeout(r, 120));
+  assert.deepEqual((await rust.state()).calls.slice(offset + 6), [{ key_down: { key: 'w' } }]);
+  await p.keyUp('w');
+  assert.deepEqual((await rust.state()).calls.at(-1), { key_up: { key: 'w' } });
+  await p.keyDown('Shift');
+  assert.deepEqual((await rust.state()).held_keys, ['Shift']);
+  p.disconnect();
+  const released = await waitForRuntimeState(rust, (s) => !s.has_active_gesture && !s.held_keys.length);
+  assert.deepEqual(released.held_keys, []);
 });

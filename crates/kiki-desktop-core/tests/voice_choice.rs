@@ -615,7 +615,7 @@ async fn timings_that_defeat_each_other_are_refused() {
 }
 
 #[tokio::test]
-async fn wake_words_say_what_is_in_their_way_and_leave_other_settings_alone() {
+async fn wake_words_allow_remote_speech_eot_and_still_reject_blank_words() {
     let mut cfg = AppConfig::default();
     cfg.control.speech_eot = Some(SpeechEotConfig {
         enabled: true,
@@ -623,14 +623,10 @@ async fn wake_words_say_what_is_in_their_way_and_leave_other_settings_alone() {
         ..Default::default()
     });
     let desk = Desk::new(&cfg);
-    let refused = set_wake_words(&desk.app, true, vec!["小基".to_owned()])
+    set_wake_words(&desk.app, true, vec![" 小基 ".to_owned(), String::new()])
         .await
-        .expect_err("audio would leave this computer");
-    assert!(refused.contains("control.speech_eot"), "{refused}");
-    assert!(!desk.cfg().control.wake_enabled);
-    set_wake_words(&desk.app, false, vec![" 小基 ".to_owned(), String::new()])
-        .await
-        .expect("the list can be edited while it is off");
+        .expect("remote speech_eot endpoint must not block enabling wake words");
+    assert!(desk.cfg().control.wake_enabled);
     assert_eq!(desk.cfg().control.wake_words, ["小基"]);
     set_wake_words(&desk.app, true, vec![" ".to_owned()])
         .await

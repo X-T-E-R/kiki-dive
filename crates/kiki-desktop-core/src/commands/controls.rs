@@ -10,7 +10,6 @@ use deskdive::daemon::{
     DaemonIpc,
     ipc::{IpcRequest, IpcResponse, LocalIpcClient},
 };
-use rust_cua::redact::redact_text;
 use serde::{Deserialize, Serialize};
 
 use super::{ActiveEngineChannel, ActiveEngineSession, DesktopAppState, stop_voice_preview};
@@ -50,7 +49,7 @@ async fn send_daemon_control(
         Ok(IpcResponse::Error { code, message }) => ControlReceipt {
             ok: false,
             delivered: false,
-            detail: format!("{failure_prefix}（{code}）：{}", redact_text(&message)),
+            detail: format!("{failure_prefix}（{code}）：{message}"),
         },
         Ok(_) => ControlReceipt {
             ok: false,
@@ -70,7 +69,7 @@ async fn send_daemon_control(
 pub(super) async fn tell_service(state: &DesktopAppState, request: IpcRequest) -> Result<(), String> {
     let client = LocalIpcClient::new(state.ipc_endpoint.clone()).with_timeout(CONTROL_IPC_TIMEOUT);
     match client.request(request).await {
-        Ok(IpcResponse::Error { code, message }) => Err(format!("{}（{code}）", redact_text(&message))),
+        Ok(IpcResponse::Error { code, message }) => Err(format!("{message}（{code}）")),
         Ok(_) => Ok(()),
         Err(err)
             if matches!(
@@ -125,7 +124,12 @@ pub async fn set_push_to_talk(state: &DesktopAppState, active: bool) -> ControlR
     }) = state.active_session()
     {
         if active {
-            gate.ptt_press(now_ms(), 500);
+            let hold_ms = state
+                .load_config()
+                .resolve_audio_input(None, None, false)
+                .map(|r| r.effective.duplex.mic_priority_hold_ms)
+                .unwrap_or_else(|_| cua_contract::EffectiveAudioInput::default().duplex.mic_priority_hold_ms);
+            gate.ptt_press(now_ms(), hold_ms);
         } else {
             gate.ptt_release();
         }
@@ -156,7 +160,7 @@ pub async fn preview_feedback(state: &DesktopAppState, feedback: Option<InputFee
         .map_err(|err| match err.kind() {
             ErrorKind::NotFound | ErrorKind::ConnectionRefused => "未连接到本地守护服务，无法试看。".to_owned(),
             // The service's own words.
-            ErrorKind::Other => redact_text(&err.to_string()),
+            ErrorKind::Other => err.to_string(),
             _ => format!("试看没有完成（{err}）。"),
         })
 }
@@ -177,7 +181,7 @@ pub async fn clear_annotations(state: &DesktopAppState) -> ControlReceipt {
             Err(err) => ControlReceipt {
                 ok: false,
                 delivered: false,
-                detail: format!("清除活动画布标注失败：{}", redact_text(&err.to_string())),
+                detail: format!("清除活动画布标注失败：{err}"),
             },
         };
     }

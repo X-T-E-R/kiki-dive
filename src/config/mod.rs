@@ -594,7 +594,8 @@ impl ControlSettings {
     /// Resolve the monotonic task timeout in milliseconds for an Operator task.
     ///
     /// Precedence (design §2.5 + configurable override):
-    /// 1. Explicit positive `contract_timeout_ms` (never clamped to 600s).
+    /// 1. Explicit `contract_timeout_ms` (`Some(0)` disables artificial wall-clock cap;
+    ///    positive values are never clamped to 600s).
     /// 2. Explicit positive engine-level task timeout (e.g. SkyDive `timeout_secs * 1000`).
     /// 3. Configured `control.operator_timeout_ms` (`Some(0)` disables artificial wall-clock cap;
     ///    `Some(ms)` uses that cap).
@@ -605,7 +606,7 @@ impl ControlSettings {
         contract_timeout_ms: Option<u64>,
         engine_timeout_ms: Option<u64>,
     ) -> u64 {
-        if let Some(ms) = contract_timeout_ms.filter(|&ms| ms > 0) {
+        if let Some(ms) = contract_timeout_ms {
             return ms;
         }
         if let Some(ms) = engine_timeout_ms.filter(|&ms| ms > 0) {
@@ -615,6 +616,28 @@ impl ControlSettings {
             return ms;
         }
         DEFAULT_OPERATOR_TIMEOUT_MS
+    }
+}
+
+#[cfg(feature = "byok")]
+impl AppConfig {
+    /// Resolve the effective Operator task timeout in milliseconds for `engine` using the
+    /// single canonical precedence (`contract > engine > global control.operator_timeout_ms`,
+    /// where `0` means unlimited). Shared by direct launches and queued-turn admission/dequeue
+    /// so queued turns never override engine budgets with the global fallback (R4-05).
+    #[must_use]
+    pub fn effective_operator_timeout_ms_for_engine(
+        &self,
+        engine: crate::daemon::OperatorEngine,
+        contract_timeout_ms: Option<u64>,
+    ) -> u64 {
+        let engine_timeout = match engine {
+            crate::daemon::OperatorEngine::Byok => None,
+            crate::daemon::OperatorEngine::Skydive => (self.skydive.timeout_secs > 0)
+                .then_some(self.skydive.timeout_secs.saturating_mul(1_000)),
+        };
+        self.control
+            .effective_operator_timeout_ms(contract_timeout_ms, engine_timeout)
     }
 }
 
@@ -1553,27 +1576,135 @@ fn looks_secret(value: &str) -> bool {
     cua_brain::key_ref::contains_secret_literal(value)
 }
 
-/// [`looks_secret`] for prose the user writes. A bare key prefix also starts
-/// ordinary words (`sk-learn`), so only prefixed tokens long and digit-bearing
-/// enough to be real credentials count.
+/// Explicit known secret literal check for free-form user prose (`chat.system_prompt`,
+/// `skydive.instructions`, `watch.condition`). Blocks only unambiguous credential formats
+/// (PEM private keys, explicit provider key prefixes, and literal `Authorization: Bearer`
+/// headers) without false-positiving on ordinary long text or numbers.
 fn prose_has_secret(text: &str) -> bool {
-    let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
-    let mut plain = String::with_capacity(text.len());
-    for token in text.split_inclusive(|c: char| !word(c)) {
-        let (body, tail) = match token.char_indices().next_back() {
-            Some((at, last)) if !word(last) => token.split_at(at),
-            _ => (token, ""),
-        };
-        if looks_secret(body) {
-            if body.len() >= 20 && body.bytes().any(|b| b.is_ascii_digit()) {
-                return true;
-            }
-        } else {
-            plain.push_str(body);
-        }
-        plain.push_str(tail);
+    if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
+        return true;
     }
-    looks_secret(&plain)
+    if contains_authorization_bearer_literal(text) {
+        return true;
+    }
+    text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '/' | '='
+                    | ':'
+                    | '#'
+                    | '?'
+                    | '&'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '\''
+                    | '"'
+                    | ','
+                    | ';'
+                    | '`'
+            )
+    })
+    .any(is_known_secret_token)
+}
+
+fn contains_authorization_bearer_literal(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let needle = "authorization:";
+    let mut from = 0usize;
+    while let Some(offset) = lower.get(from..).and_then(|rest| rest.find(needle)) {
+        let start = from + offset + needle.len();
+        from = start;
+        let rest = text[start..].trim_start_matches([' ', '\t']);
+        let Some(after_bearer) = rest
+            .get(..6)
+            .filter(|p| p.eq_ignore_ascii_case("bearer"))
+            .map(|_| &rest[6..])
+        else {
+            continue;
+        };
+        if !after_bearer.starts_with([' ', '\t']) {
+            continue;
+        }
+        let token = after_bearer
+            .trim_start_matches([' ', '\t'])
+            .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}'))
+            .next()
+            .unwrap_or("");
+        if token.len() >= 16
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'~' | b'+' | b'/' | b'='))
+            && token.bytes().any(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_known_secret_token(token: &str) -> bool {
+    if let Some(rest) = token.strip_prefix("AIza") {
+        return rest.len() >= 20
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    }
+    for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
+        if let Some(rest) = token.strip_prefix(prefix) {
+            return rest.len() >= 20 && rest.bytes().all(|b| b.is_ascii_alphanumeric());
+        }
+    }
+    if let Some(rest) = token.strip_prefix("github_pat_") {
+        return rest.len() >= 20
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    }
+    for prefix in ["xoxb-", "xoxp-", "xoxa-", "xoxr-"] {
+        if let Some(rest) = token.strip_prefix(prefix) {
+            return rest.len() >= 16
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && rest.bytes().any(|b| b.is_ascii_digit());
+        }
+    }
+    for prefix in ["sk_live_", "sk_test_"] {
+        if let Some(rest) = token.strip_prefix(prefix) {
+            return rest.len() >= 16 && rest.bytes().all(|b| b.is_ascii_alphanumeric());
+        }
+    }
+    for prefix in [
+        "sk-proj-",
+        "sk-ant-",
+        "sk-live-",
+        "sk-test-",
+        "sk-or-v1-",
+        "sk-svcacct-",
+        "sk-admin-",
+    ] {
+        if let Some(rest) = token.strip_prefix(prefix) {
+            return rest.len() >= 12
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                && rest.bytes().any(|b| b.is_ascii_digit());
+        }
+    }
+    if let Some(rest) = token.strip_prefix("sk-") {
+        return rest.len() >= 20
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && rest.bytes().any(|b| b.is_ascii_alphabetic())
+            && rest.bytes().any(|b| b.is_ascii_digit());
+    }
+    false
 }
 
 fn reference(name: &str, env: bool) -> Result<(), ModelError> {
@@ -1864,16 +1995,6 @@ impl AppConfig {
                 {
                     return Err(FieldIssue::new("control.speech_eot.endpoint", "must be an http(s) URL without credentials, query or fragment", "需为 http(s) 地址，且不带账号、查询参数或锚点"));
                 }
-                // Match the controlled recognizer's loopback-only wake policy.
-                let loopback = match url.host() {
-                    Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-                    Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-                    Some(url::Host::Domain("localhost")) => true,
-                    _ => false,
-                };
-                if self.control.wake_enabled && eot.enabled && !loopback {
-                    return Err(FieldIssue::new("control.speech_eot.endpoint", "wake-enabled speech EOT endpoint must be loopback", "开启语音唤醒时只能使用本机地址"));
-                }
             } else if eot.enabled {
                 return Err(FieldIssue::new("control.speech_eot.endpoint", "required when control.speech_eot.enabled is true", "启用断句服务时必须填写地址"));
             }
@@ -2017,9 +2138,6 @@ impl AppConfig {
         }
         if self.skydive.model.trim().is_empty() {
             return Err(FieldIssue::new("skydive.model", "must not be empty", "模型不能为空"));
-        }
-        if self.skydive.instructions.len() > 32_768 {
-            return Err(FieldIssue::new("skydive.instructions", "exceeds 32768 UTF-8 bytes", "超过 32768 字节上限"));
         }
         // `history_retention_days` accepts any u16: 0 = unlimited, custom values allowed.
         // `video` accepts 0 (auto) dimensions/fps/bitrate: width/height 0 or even >= 2,
@@ -2214,7 +2332,7 @@ impl AppConfig {
         channel: Option<&str>,
         effective: &EffectiveDelivery,
     ) -> Result<(), FieldIssue> {
-        use cua_contract::{DeliveryMode, TtsBackendKind};
+        use cua_contract::TtsBackendKind;
         let issue = |key: &str, detail: String, human: &str| {
             let mut segments = Vec::new();
             if let Some(name) = channel {
@@ -2228,19 +2346,11 @@ impl AppConfig {
             }
         };
         match effective.tts.backend {
-            TtsBackendKind::Disabled => Ok(()),
-            TtsBackendKind::Winrt => {
-                if effective.mode != DeliveryMode::TextOnly
-                    && !crate::models::tts::WinRtTts::is_supported_in_build()
-                {
-                    return Err(issue(
-                        "backend",
-                        "'winrt' is not supported in this build (compile with --features winrt-tts on Windows)".into(),
-                        "当前版本不支持系统语音",
-                    ));
-                }
-                Ok(())
-            }
+            TtsBackendKind::Disabled
+            | TtsBackendKind::Winrt
+            | TtsBackendKind::VoiceHub
+            | TtsBackendKind::Elevenlabs
+            | TtsBackendKind::Bridge => Ok(()),
             TtsBackendKind::OpenAiCompatible => {
                 let profile_name = effective
                     .tts
@@ -2277,22 +2387,6 @@ impl AppConfig {
                 }
                 Ok(())
             }
-            TtsBackendKind::VoiceHub => {
-                if effective.mode != DeliveryMode::TextOnly && !cfg!(feature = "voice-hub") {
-                    return Err(issue(
-                        "backend",
-                        "'voice_hub' is not compiled in this build (enable feature `voice-hub`)"
-                            .into(),
-                        "当前版本不包含语音中心",
-                    ));
-                }
-                Ok(())
-            }
-            TtsBackendKind::Elevenlabs | TtsBackendKind::Bridge => Err(issue(
-                "backend",
-                "selected TTS backend is not installed in this build".into(),
-                "当前版本不包含所选的朗读后端",
-            )),
         }
     }
 
@@ -3287,5 +3381,95 @@ reasoning_effort = "medium"
         let serialized = toml::to_string_pretty(&always).expect("serialize");
         let reparsed = AppConfig::from_toml_str(&serialized).expect("reparse");
         assert_eq!(reparsed.chat, always.chat);
+    }
+
+    #[test]
+    fn uncompiled_tts_backends_do_not_block_config_validation_or_save() {
+        for backend in ["winrt", "voice_hub"] {
+            let source = format!(
+                "version = 1\n[delivery]\nmode = \"sync_with_audio\"\n[delivery.tts]\nbackend = \"{backend}\"\n[skydive]\nmodel = \"gpt-5\"\n"
+            );
+            let cfg = AppConfig::from_toml_str(&source)
+                .unwrap_or_else(|e| panic!("backend={backend} must validate cleanly: {e}"));
+            cfg.validate()
+                .unwrap_or_else(|e| panic!("backend={backend} validate() must succeed: {e}"));
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("config.toml");
+            std::fs::write(&path, &source).expect("seed");
+            let report = persist::update_app_config(&path, |c| {
+                c.skydive.model = "sd-updated".into();
+                vec!["skydive.model".into()]
+            })
+            .expect("saving unrelated skydive field must succeed");
+            assert!(report.rejected.is_empty(), "backend={backend}: {:?}", report.rejected);
+            assert!(
+                report.invalid_fields.is_empty(),
+                "backend={backend}: {:?}",
+                report.invalid_fields
+            );
+            assert_eq!(report.config.skydive.model, "sd-updated");
+        }
+        // `tts_binding_issue` / `validate_effective_tts_binding` must not reject any uncompiled backend.
+        let cfg = AppConfig::default();
+        for backend in [
+            cua_contract::TtsBackendKind::Winrt,
+            cua_contract::TtsBackendKind::VoiceHub,
+            cua_contract::TtsBackendKind::Elevenlabs,
+            cua_contract::TtsBackendKind::Bridge,
+        ] {
+            let mut effective = EffectiveDelivery::default();
+            effective.mode = cua_contract::DeliveryMode::SyncWithAudio;
+            effective.tts.backend = backend;
+            cfg.validate_effective_tts_binding(&effective)
+                .unwrap_or_else(|e| panic!("tts_binding_issue must accept {backend:?}: {e}"));
+        }
+        // Structural error on openai_compatible (missing profile) still fails cleanly.
+        let missing_profile = AppConfig::from_toml_str(
+            "version = 1\n[delivery]\nmode = \"sync_with_audio\"\n[delivery.tts]\nbackend = \"openai_compatible\"\n",
+        );
+        assert!(missing_profile.is_err());
+    }
+
+    #[test]
+    fn prose_has_secret_allows_long_digit_prose_and_blocks_known_secret_literals() {
+        let long_instructions = format!(
+            "{} use sk-learn-classifier-2025, aizawa_2024_benchmark_model, eyjafjallajokull_2010, Bearer token docs, order_98765432101234567890",
+            "长指令文本0123456789".repeat(3000)
+        );
+        assert!(long_instructions.len() > 32_768);
+        let mut cfg = AppConfig::default();
+        cfg.skydive.instructions = long_instructions;
+        cfg.chat.system_prompt =
+            "Prefer sk-learn-pipeline-2025 with Bearer auth explanation and id_12345678901234567890."
+                .into();
+        cfg.control.wake_enabled = true;
+        cfg.control.speech_eot = Some(SpeechEotConfig {
+            enabled: true,
+            endpoint: Some("https://eot.remote.example/v1".into()),
+            threshold: Some(0.5),
+            ..Default::default()
+        });
+        cfg.validate()
+            .expect("benign long prose with digits and remote speech_eot must validate");
+
+        for secret in [
+            "key is sk-1234567890abcdefghij1234 here",
+            "token ghp_1234567890abcdef1234567890abcdef1234",
+            "google AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe",
+            "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg\n-----END PRIVATE KEY-----",
+        ] {
+            let mut bad = AppConfig::default();
+            bad.chat.system_prompt = secret.into();
+            assert!(
+                bad.validate().is_err(),
+                "known secret literal must be rejected: {secret}"
+            );
+            let mut bad_sd = AppConfig::default();
+            bad_sd.skydive.instructions = secret.into();
+            assert!(
+                bad_sd.validate().is_err(),
+                "known secret literal in skydive.instructions must be rejected: {secret}"
+            );
+        }
     }
 }

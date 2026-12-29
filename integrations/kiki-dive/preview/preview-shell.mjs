@@ -177,34 +177,69 @@ export function mountDivePreviewShell(rootEl, options = {}) {
     },
   });
 
+  let inputDispatchChain = Promise.resolve();
+  const gestureEpochUpgrades = new Map();
   const inputRouter = createInputRouter({
     onEmitInput(envelope) {
       // Strictly route to the envelope's ORIGINATING targetId — NEVER re-read picker.selectedKey!
+      // Serialize gesture envelopes in order so DOWN -> MOVE -> UP never race across async RPCs.
       const targetId = envelope.targetId || session.getState().targetKey;
       if (!targetId) return;
-      void transport.call('action', {
-        targetId,
-        inputEnvelope: envelope,
-      }).then((res) => {
-        if (!res || res.ok === false) {
-          const detail = res?.message || res?.code || 'input_rejected';
-          el.coordReadout.textContent = isZh() ? `输入失败 · ${detail}` : `Input failed · ${detail}`;
-          return;
-        }
-        const confirmedTarget = res.targetId || targetId;
-        if (res.control) {
-          picker.updateTargetControl(confirmedTarget, res.control);
-          if (confirmedTarget === session.getState().targetKey) {
-            inputRouter.setControlState({
-              holder: res.control.holder || 'free',
-              kind: res.control.kind || 'soft',
-            });
+      inputDispatchChain = inputDispatchChain.then(() => {
+        let outgoingEnvelope = envelope;
+        const gId = envelope.gestureId;
+        if (gId && gestureEpochUpgrades.has(gId)) {
+          const upg = gestureEpochUpgrades.get(gId);
+          if (envelope.leaseEpoch === upg.preBeginEpoch) {
+            outgoingEnvelope = { ...envelope, leaseEpoch: upg.confirmedEpoch };
           }
-          renderHeaderAndContext();
         }
-      }).catch((err) => {
-        const detail = err?.message || 'input_failed';
-        el.coordReadout.textContent = isZh() ? `输入失败 · ${detail}` : `Input failed · ${detail}`;
+        return transport.call('action', {
+          targetId,
+          inputEnvelope: outgoingEnvelope,
+        }).then((res) => {
+          if (res?.cleanupConfirmed === false) {
+            const reasons = res.cleanupUnconfirmed ?? res.cleanup_unconfirmed;
+            const detail = Array.isArray(reasons) ? reasons.join(' · ') : reasons;
+            actionNotice = {
+              kind: 'input', targetKey: targetId,
+              message: [res.ok === false && (res.message || res.code), detail || res.gestureEndError || 'cleanup_unconfirmed'].filter(Boolean).join(' · '),
+            };
+            renderLostBanner();
+          }
+          if (!res || res.ok === false) {
+            const detail = res?.message || res?.code || 'input_rejected';
+            el.coordReadout.textContent = isZh() ? `输入失败 · ${detail}` : `Input failed · ${detail}`;
+            return;
+          }
+          const confirmedTarget = res.targetId || targetId;
+          if (res.control) {
+            picker.updateTargetControl(confirmedTarget, res.control);
+            if (confirmedTarget === session.getState().targetKey) {
+              inputRouter.setControlState({
+                holder: res.control.holder || 'free',
+                kind: res.control.kind || 'soft',
+              });
+              if (res.control.epoch !== undefined) {
+                const confirmedEpoch = Math.max(0, Math.trunc(Number(res.control.epoch) || 0));
+                if (gId && outgoingEnvelope.gesturePhase === 'begin') {
+                  gestureEpochUpgrades.set(gId, {
+                    preBeginEpoch: envelope.leaseEpoch,
+                    confirmedEpoch,
+                  });
+                }
+                inputRouter.setBinding({ leaseEpoch: confirmedEpoch });
+              }
+            }
+            renderHeaderAndContext();
+          }
+          if (gId && outgoingEnvelope.gesturePhase === 'end') {
+            gestureEpochUpgrades.delete(gId);
+          }
+        }).catch((err) => {
+          const detail = err?.message || 'input_failed';
+          el.coordReadout.textContent = isZh() ? `输入失败 · ${detail}` : `Input failed · ${detail}`;
+        });
       });
     },
   });
@@ -637,7 +672,7 @@ export function mountDivePreviewShell(rootEl, options = {}) {
     if (rec && ss.targetKey && rec.key === ss.targetKey && ctrl?.policy) {
       inputRouter.setBinding({ supportsSoftTakeover: supportsSoft });
     }
-    const isInteractive = !isLost && !emergencyLatched && ss.phase !== 'paused' && (ctrl.holder === 'human' || supportsSoft);
+    const isInteractive = !isLost && !emergencyLatched && ss.phase !== 'paused';
     el.screenSurface.dataset.interactive = String(isInteractive);
     el.screenSurface.dataset.lost = String(isLost);
     el.deviceFrame.dataset.takeover = String(ctrl.holder === 'human' && !isLost);
@@ -740,6 +775,8 @@ export function mountDivePreviewShell(rootEl, options = {}) {
         el.lostBannerTitle.textContent = isZh()
           ? '切换目标失败 · 已保留原生效目标'
           : 'Target Switch Failed · Previous Target Retained';
+      } else if (actionNotice.kind === 'input') {
+        el.lostBannerTitle.textContent = isZh() ? '键鼠释放未确认' : 'Input release unconfirmed';
       } else if (actionNotice.kind === 'takeover') {
         el.lostBannerTitle.textContent = actionNotice.cleanupPending
           ? (isZh() ? '手动接管清理待确认 · 人类锁仍生效' : 'Takeover Cleanup Pending · Human Lock Active')
@@ -1218,7 +1255,6 @@ export function mountDivePreviewShell(rootEl, options = {}) {
   }, { passive: false });
 
   el.screenSurface.addEventListener('keydown', (ev) => {
-    if (ev.altKey && !ev.ctrlKey && !ev.metaKey && ev.key.toLowerCase() === 't') return;
     const res = inputRouter.handleKeyDown({ key: ev.key, code: ev.code });
     if (res.accepted) ev.preventDefault();
   });
@@ -1230,11 +1266,9 @@ export function mountDivePreviewShell(rootEl, options = {}) {
   const onWindowBlur = () => {
     inputRouter.releaseAllActiveInputs('window_blur');
   };
+  el.screenSurface.addEventListener('blur', onWindowBlur);
   const onWindowKeyDown = (ev) => {
-    if (ev.altKey && !ev.ctrlKey && !ev.metaKey && ev.key.toLowerCase() === 't') {
-      ev.preventDefault();
-      void controlBadge.triggerPrimaryControl();
-    } else if (ev.key === 'Escape' && pickerOpen) {
+    if (ev.key === 'Escape' && pickerOpen) {
       pickerOpen = false;
       renderPicker();
     }
@@ -1344,6 +1378,7 @@ export function mountDivePreviewShell(rootEl, options = {}) {
     refreshCatalog,
     renderAll,
     dispose() {
+      el.screenSurface.removeEventListener('blur', onWindowBlur);
       window.removeEventListener('blur', onWindowBlur);
       window.removeEventListener('keydown', onWindowKeyDown);
       window.removeEventListener('resize', onWindowResize);

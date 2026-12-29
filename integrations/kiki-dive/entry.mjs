@@ -57,23 +57,14 @@ export async function activate(context = {}) {
   const hostTokenPatch = context?.deviceHostToken;
   const homeDirPatch = context?.userHome;
 
-  if (
-    hasTransportOverride
-    || endpointPatch !== undefined
-    || runtimeFilePatch !== undefined
-    || timeoutMsPatch !== undefined
-    || hostTokenPatch !== undefined
-    || homeDirPatch !== undefined
-  ) {
-    deviceRuntimeAdapter.configure({
-      ...(hasTransportOverride ? { transport: context.deviceRuntimeTransport } : {}),
-      ...(endpointPatch !== undefined ? { endpoint: endpointPatch } : {}),
-      ...(runtimeFilePatch !== undefined ? { runtimeFile: runtimeFilePatch } : {}),
-      ...(timeoutMsPatch !== undefined ? { timeoutMs: timeoutMsPatch } : {}),
-      ...(hostTokenPatch !== undefined ? { hostToken: hostTokenPatch } : {}),
-      ...(homeDirPatch !== undefined ? { homeDir: homeDirPatch } : {}),
-    });
-  }
+  await deviceRuntimeAdapter.configure({
+    transport: hasTransportOverride ? context.deviceRuntimeTransport : nativeDeviceIpcTransport,
+    endpoint: endpointPatch,
+    runtimeFile: runtimeFilePatch,
+    timeoutMs: timeoutMsPatch,
+    hostToken: hostTokenPatch,
+    homeDir: homeDirPatch,
+  });
   return diveService.activate(context);
 }
 

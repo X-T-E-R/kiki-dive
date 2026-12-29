@@ -22,7 +22,7 @@ where
 
 /// One coherent snapshot for the resident session's watch channel.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct RuntimeSettings {
     pub revision: u64,
     pub mode: ExecutionMode,
@@ -37,7 +37,7 @@ pub struct RuntimeSettings {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct RuntimeSettingsPatch {
     pub mode: Option<ExecutionMode>,
     pub pacing: Option<ActionPacing>,
@@ -50,7 +50,6 @@ pub struct RuntimeSettingsPatch {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct UplinkInfo {
     pub name: String,
     pub kind: UplinkKind,
@@ -67,14 +66,12 @@ pub enum SteerDelivery {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SteerReceipt {
     pub job_ref: JobRef,
     pub delivery: SteerDelivery,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct UplinkProgressEntry {
     pub seq: u64,
     pub timestamp_ms: u64,
@@ -82,7 +79,6 @@ pub struct UplinkProgressEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct UplinkProgressPage {
     pub job_ref: JobRef,
     pub entries: Vec<UplinkProgressEntry>,
@@ -286,6 +282,72 @@ impl ConfigApplyReport {
             .map(ConfigApplyIssue::describe)
             .collect::<Vec<_>>()
             .join("；")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const JOB_REF: &str = "00000000-0000-0000-0000-000000000001";
+
+    #[test]
+    fn lifecycle_protocol_tolerates_unknown_fields() {
+        let settings: RuntimeSettings = serde_json::from_str(
+            r#"{"revision": 7, "muted": true, "future_field": "tolerated"}"#,
+        )
+        .expect("runtime settings tolerate unknown fields");
+        assert_eq!(settings.revision, 7);
+        assert!(settings.muted);
+
+        let patch: RuntimeSettingsPatch = serde_json::from_str(
+            r#"{"muted": false, "future_field": "tolerated"}"#,
+        )
+        .expect("runtime settings patch tolerates unknown fields");
+        assert_eq!(patch.muted, Some(false));
+
+        let uplink: UplinkInfo = serde_json::from_str(
+            r#"{
+                "name": "agent",
+                "kind": "acp",
+                "capabilities": {},
+                "active_job": null,
+                "permission_pending": false,
+                "future_field": "tolerated"
+            }"#,
+        )
+        .expect("uplink info tolerates unknown fields");
+        assert_eq!(uplink.name, "agent");
+
+        let receipt: SteerReceipt = serde_json::from_str(&format!(
+            r#"{{"job_ref": "{JOB_REF}", "delivery": "queued", "future_field": "tolerated"}}"#
+        ))
+        .expect("steer receipt tolerates unknown fields");
+        assert_eq!(
+            receipt.job_ref,
+            JobRef(uuid::Uuid::parse_str(JOB_REF).unwrap())
+        );
+        assert_eq!(receipt.delivery, SteerDelivery::Queued);
+
+        let entry: UplinkProgressEntry = serde_json::from_str(
+            r#"{"seq": 1, "timestamp_ms": 2, "message": "working", "future_field": "tolerated"}"#,
+        )
+        .expect("progress entry tolerates unknown fields");
+        assert_eq!(entry.seq, 1);
+
+        let page: UplinkProgressPage = serde_json::from_str(&format!(
+            r#"{{
+                "job_ref": "{JOB_REF}",
+                "entries": [{{"seq": 1, "timestamp_ms": 2, "message": "working", "future_field": "tolerated"}}],
+                "next_cursor": 3,
+                "finished": false,
+                "future_field": "tolerated"
+            }}"#
+        ))
+        .expect("progress page tolerates unknown fields");
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.next_cursor, 3);
+        assert!(!page.finished);
     }
 }
 }

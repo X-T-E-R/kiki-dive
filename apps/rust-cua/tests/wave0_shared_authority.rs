@@ -325,10 +325,48 @@ async fn shared_arbiter_cross_boundary_conflicts_and_revocation_hook() {
         .claim(vec!["phone:DEMO_PHONE_01".into()], "phone-writer", false)
         .await
         .expect("independent phone domain must succeed while Local is held");
-    dev_client
-        .release_lease(phone_lease.lease_id)
-        .await
-        .expect("release phone lease");
+    dev_client.release_lease_for(&phone_lease).await.expect("release phone lease");
+
+    // A bare lease number belongs only to the socket that received it. A new
+    // exchange on the same DeviceIpcClient is still a different connection.
+    {
+        use cua_devices::{DeviceIpcRequest, DeviceIpcResponse, DeviceIpcWireRequest};
+        use deskdive::daemon::ipc::local_transport::{MAX_REQUEST, MAX_RESPONSE, connect, receive_msgpack, send_msgpack};
+        let mut issuing = connect(&device_endpoint).await.unwrap();
+        let wire = |request| DeviceIpcWireRequest {
+            protocol_version: DEVICE_IPC_PROTOCOL_VERSION,
+            request,
+            host_token: None,
+            runtime_instance: None,
+        };
+        let request = wire(DeviceIpcRequest::Claim {
+            target_keys: vec!["phone:DEMO_PHONE_01".into()],
+            owner_id: "socket-writer".into(),
+            override_soft_takeover: false,
+            use_domain_policy: true,
+        });
+        send_msgpack(&mut issuing, &request, MAX_REQUEST).await.unwrap();
+        let DeviceIpcResponse::Lease(lease) = receive_msgpack(&mut issuing, MAX_RESPONSE).await.unwrap() else {
+            panic!("phone lease not issued after full receipt release");
+        };
+        assert!(matches!(
+            dev_client.release_lease(lease.lease_id).await,
+            Err(DeviceError::NotPermitted { .. })
+        ));
+        let domain = PhysicalDomainKey::Phone("DEMO_PHONE_01".into());
+        assert!(server.domain_arbiter().has_active_write(&domain));
+        let release = wire(DeviceIpcRequest::ReleaseLease {
+            lease_id: lease.lease_id,
+            runtime_instance: None,
+            owner_id: None,
+        });
+        send_msgpack(&mut issuing, &release, MAX_REQUEST).await.unwrap();
+        assert!(matches!(
+            receive_msgpack(&mut issuing, MAX_RESPONSE).await.unwrap(),
+            DeviceIpcResponse::LeaseReleased
+        ));
+        assert!(!server.domain_arbiter().has_active_write(&domain));
+    }
 
     let passive = server
         .domain_arbiter()
@@ -344,7 +382,7 @@ async fn shared_arbiter_cross_boundary_conflicts_and_revocation_hook() {
 
     // Release DeviceIpcClient's Local lease -> verify Core AcquireLease succeeds AND blocks Device!
     dev_client
-        .release_lease(dev_lease.lease_id)
+        .release_lease_for(&dev_lease)
         .await
         .expect("release dev local lease");
 
@@ -692,7 +730,7 @@ async fn r2_f01_f03_core_lease_release_holder_check_ttl_expiry_step_confirm_and_
         .await
         .expect("Resume after auto_yield must unlock Local");
     dev_client
-        .release_lease(lease_after_resume.lease_id)
+        .release_lease_for(&lease_after_resume)
         .await
         .unwrap();
 
@@ -742,8 +780,7 @@ async fn r2_f01_f03_core_lease_release_holder_check_ttl_expiry_step_confirm_and_
 
 #[tokio::test]
 async fn r2_delta_f03_f01_estop_single_local_epoch_alt_t_manual_lock_pause_and_live_status_caps() {
-    // Part A: Alt+T physical ManualLock -> Core Pause -> Resume -> Select MUST preserve ManualLock,
-    // AND hot-reloading Standard -> StepConfirm -> Standard MUST live-update main DaemonStatus.device_capabilities!
+    // Part A: hot-reload capabilities and distinguish local hand-back from global estop clear.
     {
         let dir = tempfile::tempdir().expect("tempdir");
         let cfg_path = dir.path().join("deskdive.toml");
@@ -874,26 +911,43 @@ async fn r2_delta_f03_f01_estop_single_local_epoch_alt_t_manual_lock_pause_and_l
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
-        // Now send Core Pause -> Resume -> normal Select: ManualLock MUST stay intact!
+        // A routine pause cannot downgrade the manual lock to an overridable soft pause.
         assert!(matches!(
             main_client.request(IpcRequest::Pause).await.unwrap(),
             IpcResponse::Accepted
+        ));
+        let local_control = || device_runtime.arbiter().control_state(&PhysicalDomainKey::Local);
+        assert_eq!(local_control().kind, ControlKind::ManualLock);
+        assert!(matches!(
+            dev_client.claim(vec!["local:primary".into()], "before-resume", true).await,
+            Err(DeviceError::HumanTakeoverActive { .. })
         ));
         assert!(matches!(
             main_client.request(IpcRequest::Resume).await.unwrap(),
             IpcResponse::Accepted
         ));
-        let claim_after_pause_resume = dev_client
-            .claim(vec!["local:primary".into()], "intruder-after-resume", false)
-            .await;
-        assert!(
-            matches!(claim_after_pause_resume, Err(DeviceError::HumanTakeoverActive { .. })),
-            "F03: Alt+T ManualLock MUST survive Pause -> Resume, got {claim_after_pause_resume:?}"
-        );
-        let cs_final = device_runtime
-            .arbiter()
-            .control_state(&PhysicalDomainKey::Local);
-        assert_eq!(cs_final.kind, ControlKind::ManualLock);
+        assert_eq!(local_control().holder, cua_devices::ControlHolder::Free);
+        let resumed = dev_client.claim(vec!["local:primary".into()], "after-resume", false)
+            .await.expect("explicit desktop Resume must release Alt+T");
+        dev_client.release_lease_for(&resumed).await.unwrap();
+
+        // With both locks present the same Resume releases only the local lock.
+        rust_cua::resident_daemon::toggle_local_takeover_hotkey(&device_runtime).await.unwrap();
+        let stop = rust_cua::resident_daemon::dispatch_physical_estop_hotkey(&device_runtime).await.unwrap();
+        assert_eq!(local_control().kind, ControlKind::ManualLock);
+        assert!(stop.emergency_latched);
+        assert!(matches!(
+            main_client.request(IpcRequest::Resume).await.unwrap(),
+            IpcResponse::Accepted
+        ));
+        assert_eq!(local_control().holder, cua_devices::ControlHolder::Free);
+        let snap = dev_client.snapshot(Default::default()).await.unwrap();
+        assert!(snap.emergency_latched);
+        assert_eq!(snap.emergency_epoch, stop.emergency_epoch);
+        assert!(matches!(
+            dev_client.claim(vec!["local:primary".into()], "still-stopped", true).await,
+            Err(DeviceError::EmergencyStopLatched { .. })
+        ));
 
         cancel.cancel();
         let _ = device_task.await;

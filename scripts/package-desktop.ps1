@@ -82,6 +82,19 @@ if ($openmp) { Copy-Item (Join-Path $openmp.FullName '*.dll') (Join-Path $stage 
 foreach ($notice in 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE', 'THIRD_PARTY_LICENSES') {
     Copy-Item -Recurse (Join-Path $repo $notice) $stage
 }
+# R7-01: Bundle verified scrcpy-server v4.0 JAR at <exe_dir>\assets\scrcpy-server-v4.0.jar
+# so clean desktop installs resolve native Android streaming directly.
+$scrcpyJar = Join-Path $repo 'crates\cua-devices-android\assets\scrcpy-server-v4.0.jar'
+if (-not (Test-Path -LiteralPath $scrcpyJar)) {
+    throw "Missing required Android scrcpy asset: $scrcpyJar"
+}
+$assetsStage = Join-Path $stage 'assets'
+New-Item -ItemType Directory -Force -Path $assetsStage | Out-Null
+Copy-Item -LiteralPath $scrcpyJar -Destination (Join-Path $assetsStage 'scrcpy-server-v4.0.jar') -Force
+$scrcpyLicense = Join-Path $repo 'crates\cua-devices-android\assets\scrcpy-server-LICENSE'
+if (Test-Path -LiteralPath $scrcpyLicense) {
+    Copy-Item -LiteralPath $scrcpyLicense -Destination (Join-Path $assetsStage 'scrcpy-server-LICENSE') -Force
+}
 $zip = "$stage.zip"
 if (Test-Path $zip) { Remove-Item -Force $zip }
 Compress-Archive -Path $stage -DestinationPath $zip

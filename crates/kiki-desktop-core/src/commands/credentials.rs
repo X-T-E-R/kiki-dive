@@ -57,12 +57,40 @@ pub struct SaveSecretReceipt {
     pub change: Option<ConfigChangeReceipt>,
 }
 
+/// Look up a locally saved value directly from the private env file (or legacy fallback)
+/// without process environment shadowing, so shadowed secrets remain readable and copyable.
+pub(super) fn stored_key_in_file(config_dir: &Path, name: &str) -> Result<Option<String>, String> {
+    let key_name = validate_credential_key_name(name)?;
+    let primary = EnvFileStore::for_config_dir(config_dir);
+    match primary.lookup(&key_name) {
+        Ok(Some(secret)) if !secret.expose().trim().is_empty() => {
+            return Ok(Some(secret.expose().trim().to_owned()));
+        }
+        Ok(_) => {}
+        Err(_) => return Err("读取本机凭据失败，请检查本机凭据文件权限。".to_owned()),
+    }
+    if let Some(legacy_path) = legacy_env_fallback_path(config_dir) {
+        let fallback = EnvFileStore::new(legacy_path);
+        match fallback.lookup(&key_name) {
+            Ok(Some(secret)) if !secret.expose().trim().is_empty() => {
+                return Ok(Some(secret.expose().trim().to_owned()));
+            }
+            Ok(_) | Err(_) => {}
+        }
+    }
+    Ok(None)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RevealSecretReceipt {
     pub ok: bool,
     pub value: Option<String>,
     pub source: String,
+    /// Locally stored secret from the private env file, preserved even when a process
+    /// environment variable (`source == "system_env"`) takes precedence at runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_value: Option<String>,
 }
 
 /// Keeps a key on this computer. A saved model or speech service or MCP server uses
@@ -272,25 +300,58 @@ pub fn reveal_secret_impl(
             Some((key, source)) => (Some(key), source_name(source)),
             None => (None, "none"),
         };
+        let mut stored_value = None;
+        for name in credential_of(id, provider).names() {
+            if let Some(local) = stored_key_in_file(&state.config_dir, name.as_str())? {
+                stored_value = Some(local);
+                break;
+            }
+        }
+        if stored_value.is_none()
+            && let Ok(place) = place_of(state, target_ref)
+        {
+            for name in place.read() {
+                if let Some(local) = stored_key_in_file(&state.config_dir, name)? {
+                    stored_value = Some(local);
+                    break;
+                }
+            }
+        }
         return Ok(RevealSecretReceipt {
             ok: true,
             value,
             source: source.to_owned(),
+            stored_value,
         });
     }
-    for key_name in place_of(state, target_ref)?.read() {
-        if let Some((key, source)) = key_in_use(&state.config_dir, key_name)? {
-            return Ok(RevealSecretReceipt {
-                ok: true,
-                value: Some(key),
-                source: source_name(source).to_owned(),
-            });
+    let place = place_of(state, target_ref)?;
+    let mut effective: Option<(String, SecretSource)> = None;
+    let mut stored_value: Option<String> = None;
+    for key_name in place.read() {
+        if effective.is_none()
+            && let Some(found) = key_in_use(&state.config_dir, key_name)?
+        {
+            effective = Some(found);
         }
+        if stored_value.is_none()
+            && let Some(local) = stored_key_in_file(&state.config_dir, key_name)?
+        {
+            stored_value = Some(local);
+        }
+    }
+    if let Some((key, source)) = effective {
+        return Ok(RevealSecretReceipt {
+            ok: true,
+            value: Some(key),
+            source: source_name(source).to_owned(),
+            stored_value,
+        });
     }
     Ok(RevealSecretReceipt {
         ok: true,
         value: None,
         source: "none".to_owned(),
+        stored_value,
     })
 }
 
@@ -1017,5 +1078,26 @@ mod tests {
         let diag = export_redacted_diagnostics_inner(&state).expect("redacted diagnostics");
         assert!(!diag.contains(relay_secret));
         assert!(!diag.contains(provider_secret));
+    }
+
+    #[test]
+    fn r5_04_reveal_secret_returns_both_env_effective_and_shadowed_stored_value() {
+        const SET: &str = "PATH";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = DesktopAppState::with_config_dir(dir.path().to_path_buf());
+        let mut config = AppConfig::default();
+        config.ui.skydive_gateway.key_env = Some(SET.to_owned());
+        state.save_config(&config).expect("save config");
+        save_secret_impl(&state, "skydive_relay", "sk-shadowed-local-0001").expect("save local");
+
+        let shown = reveal_secret_impl(&state, "skydive_relay").expect("reveal");
+        assert!(shown.ok);
+        assert_eq!(shown.source, "system_env");
+        assert_eq!(shown.value, std::env::var(SET).ok());
+        assert_eq!(
+            shown.stored_value.as_deref(),
+            Some("sk-shadowed-local-0001"),
+            "R5-04: reveal_secret must expose shadowed local stored_value alongside system_env value"
+        );
     }
 }

@@ -594,6 +594,7 @@ struct E1SinkState {
     status_refresh_count: Arc<AtomicU64>,
     counter: u64,
     command_prefix: String,
+    tracking: Option<(Arc<crate::tool_wiring::OperatorActionDeliveryTracker>, String)>,
 }
 
 impl E1SinkState {
@@ -618,6 +619,7 @@ impl E1SinkState {
             cached_session: None,
             status_refresh_count,
             counter: 0,
+            tracking: None,
             command_prefix: format!(
                 "skydive-{}-{}",
                 std::process::id(),
@@ -761,12 +763,16 @@ impl E1SinkState {
         loop {
             let (lease, envelope, used_cache) =
                 self.prepare_submit(epoch, observation_id, true).await?;
+            let call_id = envelope.command_id.clone();
             match self
                 .client
                 .submit_batch(lease, envelope, steps.clone())
                 .await
             {
                 Ok(receipt) => {
+                    if let Some((tracker, target)) = &self.tracking {
+                        tracker.record_desktop_batch(&call_id, target, &receipt);
+                    }
                     let upfront_invalid = receipt.items.iter().any(|item| {
                         matches!(
                             item.code.as_deref(),
@@ -799,9 +805,20 @@ impl E1SinkState {
                         attempt = 1;
                         continue;
                     }
+                    self.record_submit_failure(&call_id, &code, &detail);
                     return Err((code, detail));
                 }
             }
+        }
+    }
+
+    fn record_submit_failure(&self, id: &str, code: &str, detail: &str) {
+        if let Some((tracker, target)) = &self.tracking {
+            let status = match code {
+                "e1_unreachable" | "unexpected_response" => cua_devices::DeliveryStatus::Unknown,
+                _ => cua_devices::DeliveryStatus::NotDispatched,
+            };
+            tracker.record_device_delivery(id, target, status, Some(detail.to_owned()));
         }
     }
 
@@ -876,11 +893,26 @@ impl E1SinkState {
                     Ok(prepared) => prepared,
                     Err((code, detail)) => return failed_receipt(epoch, &code, detail),
                 };
-            match self
-                .client
-                .submit(lease, envelope, core_action.clone())
-                .await
-            {
+            let call_id = envelope.command_id.clone();
+            let result = self.client.submit(lease, envelope, core_action.clone()).await;
+            if let (Some((tracker, target)), Ok(outcome)) = (&self.tracking, &result) {
+                use cua_devices::DeliveryStatus;
+                match outcome {
+                    E1SubmitOutcome::BatchSubmitted(batch) => {
+                        tracker.record_desktop_batch(&call_id, target, batch);
+                    }
+                    E1SubmitOutcome::Submitted(_) => {
+                        tracker.record_device_delivery(&call_id, target, DeliveryStatus::Accepted, None);
+                    }
+                    E1SubmitOutcome::Planned { .. } => {
+                        tracker.record_device_delivery(&call_id, target, DeliveryStatus::NotDispatched, None);
+                    }
+                    E1SubmitOutcome::Accepted => {
+                        tracker.record_device_delivery(&call_id, target, DeliveryStatus::Unknown, None);
+                    }
+                }
+            }
+            match result {
                 Ok(E1SubmitOutcome::Submitted(receipt)) => {
                     if let Some(cached) = self.cached_session.as_mut() {
                         cached.next_seq = cached.next_seq.saturating_add(1);
@@ -950,6 +982,7 @@ impl E1SinkState {
                         attempt = 1;
                         continue;
                     }
+                    self.record_submit_failure(&call_id, &code, &detail);
                     return failed_receipt(epoch, &code, detail);
                 }
             }
@@ -1096,6 +1129,19 @@ pub struct E1IpcControlSink {
 impl E1IpcControlSink {
     /// Connect to the E1 core IPC endpoint and verify it answers status.
     pub fn connect(endpoint: &Path) -> Result<Self, Error> {
+        Self::connect_for_scope(endpoint, None)
+    }
+
+    fn connect_for_scope(endpoint: &Path, scope: Option<&crate::tool_wiring::MountTargetScope>) -> Result<Self, Error> {
+        let tracking = scope.and_then(|s| {
+            let tracker = s.action_delivery_tracker.clone()?;
+            let target = s
+                .target_label
+                .as_deref()
+                .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("mosaic"))
+                .unwrap_or("local:desktop");
+            Some((tracker, target.to_owned()))
+        });
         let endpoint_owned = endpoint.to_path_buf();
         let status_refresh_count = Arc::new(AtomicU64::new(0));
         let worker_status_refresh_count = Arc::clone(&status_refresh_count);
@@ -1115,6 +1161,7 @@ impl E1IpcControlSink {
                     }
                 };
                 let mut state = E1SinkState::new(endpoint_owned, worker_status_refresh_count);
+                state.tracking = tracking;
                 match runtime.block_on(state.status()) {
                     Ok(_) => {
                         if ready_tx.send(Ok(())).is_err() {
@@ -1319,6 +1366,8 @@ pub struct LiveSkydiveSessionMeta {
     pub session_id: String,
     pub overlay: Option<Arc<dyn Overlay>>,
     pub audio_gate: Option<Arc<deskdive::audio::AudioDuplexGate>>,
+    /// Live controller for the active audio uplink (first-frame readiness + hot-rebind).
+    pub audio_uplink: Option<crate::skydive_audio::AudioUplinkController>,
     /// What is really being sent, after every limit.
     pub video: SkydiveVideoConfig,
     /// Parts of the session that work differently from the settings, in words for the user.
@@ -1333,6 +1382,8 @@ pub struct LiveSkydiveSessionMeta {
 /// compatibility for existing CLI callers.
 pub struct SkydiveRuntimeOptions {
     pub connect: SkydiveConnectOptions,
+    pub(crate) operator_timeout_ms: Option<u64>,
+    pub(crate) signaling_observer: Option<cua_brain::skydive::cpr_http::SignalingObserver>,
     pub display_policy: DisplayPolicy,
     pub focus_scope: FocusScope,
     pub extra_tool_executors: Vec<Arc<dyn SkydiveToolExecutor>>,
@@ -1413,6 +1464,8 @@ pub struct SkydiveRuntimeOptions {
     pub remote_bus_dir_override: Option<PathBuf>,
     /// Optional per-task target scope (carries Operator v2 `action_delivery_tracker` and `observe_only`).
     pub mount_target_scope: Option<crate::tool_wiring::MountTargetScope>,
+    /// Optional outer lease owner ID (e.g. `operator:<task_id>`) borrowed by surface controllers.
+    pub lease_owner_id: Option<String>,
     /// Optional Operator-mode session guard enforcing observe_only, rev-gated input, and graceful final close.
     pub operator_guard: Option<cua_brain::skydive::OperatorSessionGuard>,
     /// Use an ephemeral in-memory `SkydiveStateStore` and skip shared `skydive-session.json` / process Ctrl-C.
@@ -1429,10 +1482,22 @@ pub struct SkydiveRuntimeOptions {
     pub allowed_window_policy: Option<AllowedWindowPolicy>,
 }
 
+impl SkydiveRuntimeOptions {
+    pub(crate) fn session_timeout(&self) -> Option<Duration> {
+        match self.operator_timeout_ms {
+            Some(0) => None,
+            Some(ms) => Some(Duration::from_millis(ms)),
+            None => self.connect.timeout_secs.map(Duration::from_secs),
+        }
+    }
+}
+
 impl From<SkydiveConnectOptions> for SkydiveRuntimeOptions {
     fn from(connect: SkydiveConnectOptions) -> Self {
         Self {
             connect,
+            operator_timeout_ms: None,
+            signaling_observer: None,
             display_policy: DisplayPolicy::default(),
             focus_scope: FocusScope::Desktop,
             extra_tool_executors: Vec::new(),
@@ -1481,6 +1546,7 @@ impl From<SkydiveConnectOptions> for SkydiveRuntimeOptions {
             mounted_remote_providers: None,
             remote_bus_dir_override: None,
             mount_target_scope: None,
+            lease_owner_id: None,
             operator_guard: None,
             in_memory_state_store: false,
             require_send_user_message: false,
@@ -1530,6 +1596,8 @@ pub struct SkydiveConnectCliOverrides {
     pub in_memory_state_store: bool,
     /// When true, build Operator-specific SkyDive instructions (Prompt 2 + reference-tagged local notes).
     pub operator_mode: bool,
+    /// Optional outer lease owner ID (e.g. `operator:<task_id>`) held by Operator v2.
+    pub lease_owner_id: Option<String>,
 }
 
 /// Relative paths belong to the configuration directory: the working directory differs
@@ -1610,6 +1678,37 @@ impl std::fmt::Display for VideoAdjustment {
 pub struct SkydiveVideoPlan {
     pub video: SkydiveVideoConfig,
     pub adjustments: Vec<VideoAdjustment>,
+}
+
+fn resolve_surface_plan(
+    overrides: &SkydiveConnectCliOverrides,
+) -> Result<Option<crate::surfaces::SurfacePlan>, Error> {
+    use crate::surfaces::SurfacePlan;
+    let invalid = |err| coded(ExitStatusCode::Config, "invalid_surface_plan", err);
+    if let Some(plan) = &overrides.surface_plan_override {
+        plan.validate().map_err(invalid)?;
+        return Ok(Some(plan.clone()));
+    }
+    match (&overrides.surface_plan, &overrides.surfaces) {
+        (Some(_), Some(_)) => Err(coded(
+            ExitStatusCode::Config,
+            "conflicting_surface_plan",
+            "Pass either --surface-plan <JSON> or --surfaces <SPEC>, not both.",
+        )),
+        (Some(path), None) => SurfacePlan::load_from_file(path).map(Some).map_err(invalid),
+        (None, Some(spec)) => SurfacePlan::from_spec_str(spec).map(Some).map_err(invalid),
+        (None, None) => Ok(None),
+    }
+}
+
+fn validate_video_plan(video: &SkydiveVideoConfig, max_patches: Option<u64>) -> Result<(), Error> {
+    video.validate().map_err(|err| coded(ExitStatusCode::Config, "invalid_video_config", err.to_string()))?;
+    if let Some(budget) = max_patches {
+        video.check_patch_budget(budget).map_err(|err| {
+            coded(ExitStatusCode::Config, "video_patch_budget_exceeded", err.to_string())
+        })?;
+    }
+    Ok(())
 }
 
 /// `max_patches = 0` removes the budget; unset uses the default of 920.
@@ -1713,6 +1812,7 @@ pub(crate) fn operator_session_instructions(
 async fn sync_external_audio_gate_from_daemon(
     ipc_endpoint: &Path,
     gate: &deskdive::audio::AudioDuplexGate,
+    mic_priority_hold_ms: u64,
 ) {
     use deskdive::daemon::DaemonIpc as _;
     let ipc = deskdive::daemon::LocalIpcClient::new(ipc_endpoint.to_path_buf())
@@ -1730,7 +1830,7 @@ async fn sync_external_audio_gate_from_daemon(
         gate.set_global_muted(global_muted, now_ms);
         gate.set_mic_muted(mic_muted, now_ms);
         if ptt_active {
-            gate.ptt_press(now_ms, 500);
+            gate.ptt_press(now_ms, mic_priority_hold_ms);
         } else {
             gate.ptt_release();
         }
@@ -1765,10 +1865,14 @@ pub async fn build_production_runtime_with_gate(
     let (endpoint_raw, credential_key_env) =
         resolve_skydive_endpoint_and_key_env(app, overrides.endpoint.as_deref());
     let endpoint = validate_skydive_endpoint(&endpoint_raw)?;
-    // Presence check up front so the caller reports `skydive_credential_missing`
-    // before touching E1 or the network; key validity is still enforced by
-    // `CprHttpClient::new` (`invalid_skydive_credential`).
-    let _ = skydive_credential_with_env(Some(&credential_key_env))?;
+    if app.local_only {
+        check_endpoint_str(LocalModePolicy::LocalOnly, &endpoint).map_err(map_brain_error)?;
+    }
+    let key = skydive_credential_with_env(Some(&credential_key_env))?;
+    CprClientConfig::new(key.expose())
+        .with_base_url(&endpoint)
+        .validate()
+        .map_err(|error| map_cpr_error_with_secret(error, Some(key.expose())))?;
 
     let media_mode = match overrides.media_mode.as_deref().map(str::trim) {
         Some("direct") => Some(SkydiveMediaMode::Direct),
@@ -1819,6 +1923,8 @@ pub async fn build_production_runtime_with_gate(
         .or_else(|| (skydive.timeout_secs > 0).then_some(skydive.timeout_secs));
     let max_patch_budget = video_patch_budget(&skydive.video);
     let SkydiveVideoPlan { video, adjustments } = resolve_skydive_video(&skydive.video, &overrides);
+    validate_video_plan(&video, max_patch_budget)?;
+    let surface_plan = resolve_surface_plan(&overrides)?;
     let mut notices: Vec<String> = adjustments
         .iter()
         .map(VideoAdjustment::to_string)
@@ -1891,24 +1997,18 @@ pub async fn build_production_runtime_with_gate(
         !overrides.operator_mode && engine_permission(&app.tools, "skydive", "send_artifact"),
     )
     .map_err(|err| coded(ExitStatusCode::Config, "invalid_tool_catalog", err.to_string()))?;
-    let mounted = crate::tool_wiring::mount_configured_targets_with_config(
-        &mut catalog,
-        &app.targets,
-        &app.tools,
-        "skydive",
-        &store,
-        &ipc_endpoint,
-        overrides.config_path.as_deref(),
-        overrides.mount_scope.as_ref(),
-    )
-    .await
-    .map_err(|err| coded(ExitStatusCode::Config, "invalid_tool_catalog", err.to_string()))?;
-    tracing::debug!(
-        ego = mounted.ego,
-        android = mounted.android,
-        mcp = mounted.mcp_servers.len(),
-        "Mounted configured cross-target runners for Skydive"
-    );
+    let effective_lease_owner_id = overrides.lease_owner_id.clone().or_else(|| {
+        overrides
+            .mount_scope
+            .as_ref()
+            .and_then(|s| s.lease_owner_id.clone())
+    });
+    let effective_mount_scope = overrides.mount_scope.clone().map(|mut scope| {
+        if scope.lease_owner_id.is_none() {
+            scope.lease_owner_id = effective_lease_owner_id.clone();
+        }
+        scope
+    });
     let delivery_port: Arc<dyn DeliveryPort> =
         Arc::new(IpcDeliveryPort::new(ipc_endpoint.clone()));
     let tool_delivery_config = app
@@ -1933,7 +2033,12 @@ pub async fn build_production_runtime_with_gate(
                         // External CLI daemon mode: align the initial mute/PTT state with the
                         // resident daemon's single gate over IPC so active controls stay in sync.
                         let gate = deskdive::audio::AudioDuplexGate::new();
-                        sync_external_audio_gate_from_daemon(&ipc_endpoint, &gate).await;
+                        sync_external_audio_gate_from_daemon(
+                            &ipc_endpoint,
+                            &gate,
+                            effective_audio.duplex.mic_priority_hold_ms,
+                        )
+                        .await;
                         gate
                     }
                 };
@@ -1960,35 +2065,6 @@ pub async fn build_production_runtime_with_gate(
             }
         }
     };
-    let surface_plan = if let Some(plan) = overrides.surface_plan_override.clone() {
-        plan.validate().map_err(|err| {
-            coded(ExitStatusCode::Config, "invalid_surface_plan", err)
-        })?;
-        Some(plan)
-    } else {
-        match (&overrides.surface_plan, &overrides.surfaces) {
-            (Some(_), Some(_)) => {
-                return Err(coded(
-                    ExitStatusCode::Config,
-                    "conflicting_surface_plan",
-                    "Pass either --surface-plan <JSON> or --surfaces <SPEC>, not both.",
-                ));
-            }
-            (Some(path), None) => {
-                let plan = crate::surfaces::SurfacePlan::load_from_file(path).map_err(|err| {
-                    coded(ExitStatusCode::Config, "invalid_surface_plan", err)
-                })?;
-                Some(plan)
-            }
-            (None, Some(spec)) => {
-                let plan = crate::surfaces::SurfacePlan::from_spec_str(spec).map_err(|err| {
-                    coded(ExitStatusCode::Config, "invalid_surface_plan", err)
-                })?;
-                Some(plan)
-            }
-            (None, None) => None,
-        }
-    };
     let wireless_phones = crate::capability_report::saved_wireless_phones(&app.targets);
     let desktop_input_enabled = engine_permission(&app.tools, "skydive", "desktop_input");
     let android_device_enabled = engine_permission(&app.tools, "skydive", "android_device");
@@ -2007,7 +2083,28 @@ pub async fn build_production_runtime_with_gate(
     }
     .to_owned();
 
+    // The final fallible construction step acquires the device host.
+    let mounted = crate::tool_wiring::mount_configured_targets_with_config(
+        &mut catalog,
+        &app.targets,
+        &app.tools,
+        "skydive",
+        &store,
+        &ipc_endpoint,
+        overrides.config_path.as_deref(),
+        effective_mount_scope.as_ref(),
+    )
+    .await
+    .map_err(|err| coded(ExitStatusCode::Config, "invalid_tool_catalog", err.to_string()))?;
+    tracing::debug!(
+        ego = mounted.ego,
+        android = mounted.android,
+        mcp = mounted.mcp_servers.len(),
+        "Mounted configured cross-target runners for Skydive"
+    );
     Ok(SkydiveRuntimeOptions {
+        operator_timeout_ms: None,
+        signaling_observer: None,
         connect: SkydiveConnectOptions {
             endpoint,
             media_mode,
@@ -2081,7 +2178,8 @@ pub async fn build_production_runtime_with_gate(
             .mount_scope
             .as_ref()
             .and_then(|s| s.remote_bus_dir_override.clone()),
-        mount_target_scope: overrides.mount_scope.clone(),
+        mount_target_scope: effective_mount_scope,
+        lease_owner_id: effective_lease_owner_id,
         operator_guard: None,
         in_memory_state_store: overrides.in_memory_state_store || overrides.operator_mode,
         require_send_user_message: overrides.operator_mode,
@@ -2475,9 +2573,25 @@ pub async fn run_connect_with_runtime(
 }
 
 pub(crate) async fn run_connect_with_runtime_with_e1_ready(
+    runtime: SkydiveRuntimeOptions,
+    e1_ready: Option<E1ReadyHook>,
+) -> Result<SkydiveConnectSummary, Error> {
+    let devices = runtime.mounted_phone_runtime.clone();
+    let result = run_session(runtime, e1_ready).await;
+    if let Some(crate::surfaces::phone::PhoneRuntimeHandle::Host(host)) = devices {
+        let cleanup = crate::resident_daemon::dispose_host(&host).await;
+        if result.is_ok() {
+            cleanup?;
+        }
+    }
+    result
+}
+
+async fn run_session(
     mut runtime: SkydiveRuntimeOptions,
     e1_ready: Option<E1ReadyHook>,
 ) -> Result<SkydiveConnectSummary, Error> {
+    let session_timeout = runtime.session_timeout();
     let options = &runtime.connect;
     let endpoint = validate_skydive_endpoint(&options.endpoint)?;
     if runtime.local_only {
@@ -2486,22 +2600,7 @@ pub(crate) async fn run_connect_with_runtime_with_e1_ready(
     let credential = skydive_credential_with_env(runtime.credential_key_env.as_deref())?;
     let secret = credential.expose().to_owned();
 
-    options.video.validate().map_err(|err| {
-        coded(
-            ExitStatusCode::Config,
-            "invalid_video_config",
-            err.to_string(),
-        )
-    })?;
-    if let Some(budget) = runtime.max_patch_budget {
-        options.video.check_patch_budget(budget).map_err(|err| {
-            coded(
-                ExitStatusCode::Config,
-                "video_patch_budget_exceeded",
-                err.to_string(),
-            )
-        })?;
-    }
+    validate_video_plan(&options.video, runtime.max_patch_budget)?;
     let video = options.video.normalized();
     let effective_intra_frame_period = options.video.effective_intra_frame_period();
 
@@ -2690,25 +2789,24 @@ pub(crate) async fn run_connect_with_runtime_with_e1_ready(
         || platform_overlay_with_options(runtime.hud.clone()),
         &mut notices,
     );
-    let overlay_runtime =
-        OverlayRuntime::with_confirm_hub(Arc::clone(&overlay), Arc::clone(&confirm_hub))?;
-    let (e1_sink_box, e1_handle): (Box<dyn E1ControlSink>, Option<E1IpcControlHandle>) =
-        if needs_local_desktop_input {
-            let ep = options.ipc_endpoint.clone();
-            let sink = tokio::task::spawn_blocking(move || E1IpcControlSink::connect(&ep))
-                .await
-                .map_err(|err| {
-                    coded(
-                        ExitStatusCode::Runtime,
-                        "e1_unreachable",
-                        format!("E1 sink connect task panicked: {err}"),
-                    )
-                })??;
-            let handle = sink.handle();
-            (Box::new(sink), Some(handle))
-        } else {
-            (Box::new(DisabledDesktopE1Sink), None)
-        };
+    let overlay_runtime = OverlayRuntime::with_confirm_hub(Arc::clone(&overlay), Arc::clone(&confirm_hub))?;
+    let (e1_sink_box, e1_handle): (Box<dyn E1ControlSink>, Option<E1IpcControlHandle>) = if needs_local_desktop_input {
+        let ep = options.ipc_endpoint.clone();
+        let scope = runtime.mount_target_scope.clone();
+        let sink = tokio::task::spawn_blocking(move || E1IpcControlSink::connect_for_scope(&ep, scope.as_ref()))
+            .await
+            .map_err(|err| {
+                coded(
+                    ExitStatusCode::Runtime,
+                    "e1_unreachable",
+                    format!("E1 sink connect task panicked: {err}"),
+                )
+            })??;
+        let handle = sink.handle();
+        (Box::new(sink), Some(handle))
+    } else {
+        (Box::new(DisabledDesktopE1Sink), None)
+    };
     let confirmation = confirmation_sink(
         runtime.execution_mode,
         !options.headless && overlay.supports_confirmation(),
@@ -2863,6 +2961,12 @@ pub(crate) async fn run_connect_with_runtime_with_e1_ready(
             config_path: runtime.config_path.clone(),
             remote_providers: runtime.mounted_remote_providers.clone(),
             remote_bus_dir_override: runtime.remote_bus_dir_override.clone(),
+            lease_owner_id: runtime.lease_owner_id.clone().or_else(|| {
+                runtime
+                    .mount_target_scope
+                    .as_ref()
+                    .and_then(|s| s.lease_owner_id.clone())
+            }),
         };
         let router = crate::surfaces::assemble_surface_router(
             plan,
@@ -2883,9 +2987,14 @@ pub(crate) async fn run_connect_with_runtime_with_e1_ready(
                 format!("Remote surface tile '{tile_id}' is unavailable: {reason}"),
             ));
         }
-        dispatcher = dispatcher.with_surface_dispatch(
-            Arc::clone(&router) as Arc<dyn cua_brain::skydive::SurfaceDispatch>,
-        );
+        if let Some(tracker) = runtime
+            .mount_target_scope
+            .as_ref()
+            .and_then(|s| s.action_delivery_tracker.clone())
+        {
+            router.track_native_deliveries(tracker);
+        }
+        dispatcher = dispatcher.with_surface_dispatch(router.clone());
         if let Some(ref on_router) = runtime.on_surface_router_ready {
             on_router(Arc::clone(&router));
         }
@@ -3030,6 +3139,9 @@ pub(crate) async fn run_connect_with_runtime_with_e1_ready(
 
     let mut client = SkydiveClient::new(http, transport, dispatcher)
         .with_max_tool_result_bytes(runtime.max_tool_result_bytes);
+    if let Some(observer) = runtime.signaling_observer {
+        client.set_signaling_observer(observer);
+    }
     if let Some(ref exec) = tool_executor {
         client = client.with_tool_executor(Arc::clone(exec));
     }
@@ -3190,29 +3302,14 @@ pub(crate) async fn run_connect_with_runtime_with_e1_ready(
         auth.bind_negotiated(outcome.negotiated_tools.clone());
     }
     skydive_executor.set_session_id(outcome.session_id.clone());
-    if let Some(ref on_ready) = runtime.on_session_ready {
-        let live_overlay = overlay
-            .supports_skydive_canvas()
-            .then(|| Arc::clone(&overlay));
-        let live_gate = runtime
-            .audio_uplink
-            .as_ref()
-            .map(|a| Arc::clone(&a.gate));
-        on_ready(LiveSkydiveSessionMeta {
-            session_id: outcome.session_id.clone(),
-            overlay: live_overlay,
-            audio_gate: live_gate,
-            video,
-            notices: notices.clone(),
-        });
-    }
     let audio_child = stop_signal.child_token();
     let audio_handle: Option<AudioUplinkHandle> = if let Some(audio) = runtime.audio_uplink.clone() {
         let ext_ipc_for_resync = audio.external_gate_ipc.clone();
         let ext_gate_for_resync = Arc::clone(&audio.gate);
+        let ext_hold_ms = audio.config.audio.duplex.mic_priority_hold_ms;
         if let Some(ref ext_ipc) = ext_ipc_for_resync {
             // Pre-sync mute state before capture starts.
-            sync_external_audio_gate_from_daemon(ext_ipc, &ext_gate_for_resync).await;
+            sync_external_audio_gate_from_daemon(ext_ipc, &ext_gate_for_resync, ext_hold_ms).await;
         }
         match spawn_skydive_audio_uplink(
             Arc::clone(&transport_arc),
@@ -3225,7 +3322,12 @@ pub(crate) async fn run_connect_with_runtime_with_e1_ready(
                 if let Some(ref ext_ipc) = ext_ipc_for_resync {
                     // Re-sync after `set_authorizations` so both `global_muted` and `ptt_active`
                     // reflect the daemon's live gate state once session/mic auth is active (GAP-04).
-                    sync_external_audio_gate_from_daemon(ext_ipc, &ext_gate_for_resync).await;
+                    sync_external_audio_gate_from_daemon(
+                        ext_ipc,
+                        &ext_gate_for_resync,
+                        ext_hold_ms,
+                    )
+                    .await;
                 }
                 Some(handle)
             }
@@ -3247,11 +3349,29 @@ pub(crate) async fn run_connect_with_runtime_with_e1_ready(
     } else {
         None
     };
+    if let Some(ref on_ready) = runtime.on_session_ready {
+        let live_overlay = overlay
+            .supports_skydive_canvas()
+            .then(|| Arc::clone(&overlay));
+        let live_gate = runtime
+            .audio_uplink
+            .as_ref()
+            .map(|a| Arc::clone(&a.gate));
+        let live_uplink = audio_handle.as_ref().map(AudioUplinkHandle::controller);
+        on_ready(LiveSkydiveSessionMeta {
+            session_id: outcome.session_id.clone(),
+            overlay: live_overlay,
+            audio_gate: live_gate,
+            audio_uplink: live_uplink,
+            video,
+            notices: notices.clone(),
+        });
+    }
     let session_config = DecoupledSessionConfig {
         frame_interval: video.frame_interval(),
         max_video_width: video.width,
         max_video_height: video.height,
-        timeout: options.timeout_secs.map(Duration::from_secs),
+        timeout: session_timeout,
         media_freshness_max_age: Some(DEFAULT_MEDIA_FRESHNESS_MAX_AGE),
         negotiated_tools: Some(outcome.negotiated_tools.clone()),
         diagnostic_secret: Some(http.config().api_key.clone()),
@@ -3782,6 +3902,124 @@ mod r2_audio_gate_sync_tests {
     use deskdive::telemetry::JsonlLedger;
     use deskdive::models::tts::TtsSynthesisRequest;
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn w3b_r4_06_operator_e1_keeps_source_and_real_partial_batch() {
+        use cua_contract::{
+            CaptureRequest, CoexistencePolicy, MouseButton, NormPoint, OperationMode, StepOutcome, Target,
+        };
+        use deskdive::control::{CoreControlConfig, CoreControlHandle};
+        use deskdive::daemon::{ActionDeliveryStatus, CoreDaemonServer, spawn_core_ipc_server};
+        use deskdive::desktop::Primitive;
+        let tmp = tempfile::tempdir().unwrap();
+        let endpoint = if cfg!(windows) {
+            PathBuf::from(format!(r"\\.\pipe\w3b-e1-{}", Uuid::new_v4().simple()))
+        } else {
+            tmp.path().join("core.sock")
+        };
+        let desktop = Arc::new(FakeDesktop::new());
+        desktop
+            .set_frame(image::RgbaImage::from_fn(1280, 720, |x, y| {
+                image::Rgba([x as u8, y as u8, 96, 255])
+            }))
+            .unwrap();
+        let control = CoreControlHandle::start(
+            CoreControlConfig {
+                lock_root: Some(tmp.path().to_owned()),
+                ..Default::default()
+            },
+            desktop.clone(),
+        )
+        .await
+        .unwrap();
+        let server = CoreDaemonServer::new(control, None);
+        let ipc = spawn_core_ipc_server(endpoint.clone(), server.clone()).unwrap();
+        let client = E1Client::new(endpoint.clone());
+        let frame = client.observe(CaptureRequest::default()).await.unwrap().observation_id;
+        let tracker = Arc::new(crate::tool_wiring::OperatorActionDeliveryTracker::new());
+        let scope = crate::tool_wiring::MountTargetScope {
+            action_delivery_tracker: Some(tracker.clone()),
+            ..Default::default()
+        };
+        let run = tokio::task::spawn_blocking(move || {
+            let mut sink = E1IpcControlSink::connect_for_scope(&endpoint, Some(&scope)).unwrap();
+            let handle = sink.handle();
+            let epoch = ExecutionEpoch(1);
+            let target = Target::Point(NormPoint { x: 0.5, y: 0.5 });
+            let click = CoreAction::Click {
+                target: target.clone(),
+                button: MouseButton::Left,
+                count: 1,
+            };
+            let single = sink.execute_batch(epoch, Some(frame), vec![click.clone()]).unwrap();
+            let partial = sink
+                .execute_batch(
+                    epoch,
+                    Some(frame),
+                    vec![
+                        CoreAction::Move { target },
+                        CoreAction::WaitMs(300),
+                        CoreAction::Text("never".into()),
+                        click,
+                    ],
+                )
+                .unwrap();
+            handle.release_lease().unwrap();
+            (single, partial)
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while desktop.recorded().len() < 2 && !run.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        client
+            .update_coexistence(CoexistencePolicy {
+                operation_mode: OperationMode::BackgroundStrict,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let (single, partial) = run.await.unwrap();
+        assert_eq!(single.source_observation_id, frame);
+        assert_eq!(single.items[0].receipt.as_ref().unwrap().observation_id, frame);
+        assert_eq!(partial.source_observation_id, frame);
+        assert_eq!(
+            partial.items.iter().map(|s| s.outcome).collect::<Vec<_>>(),
+            vec![
+                StepOutcome::Executed,
+                StepOutcome::Executed,
+                StepOutcome::Failed,
+                StepOutcome::Skipped
+            ]
+        );
+        assert!(matches!(
+            desktop.recorded().as_slice(),
+            [Primitive::Click { .. }, Primitive::Move { .. }]
+        ));
+        let records = tracker.records();
+        assert_eq!(records.len(), 5);
+        assert_eq!(records[0].delivery, ActionDeliveryStatus::DeliveredVerified);
+        for (step, record) in partial.items.iter().zip(&records[1..]) {
+            assert_eq!(step.index, record.action_index);
+            assert_eq!(record.detail, step.detail);
+            assert_eq!(
+                record.delivery,
+                if step.index < 2 {
+                    ActionDeliveryStatus::DeliveredVerified
+                } else {
+                    ActionDeliveryStatus::NotDelivered
+                }
+            );
+        }
+        server.cancellation_token().cancel();
+        tokio::time::timeout(Duration::from_secs(5), ipc)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn r2_sync_external_audio_gate_from_daemon_updates_mute_and_ptt_release() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -3849,14 +4087,14 @@ mod r2_audio_gate_sync_tests {
         assert!(local_gate.is_ptt_held());
 
         // Re-sync right before audio uplink starts: must pick up daemon's mute=true and ptt=false.
-        sync_external_audio_gate_from_daemon(&pipe, &local_gate).await;
+        sync_external_audio_gate_from_daemon(&pipe, &local_gate, 0).await;
         assert!(local_gate.is_global_muted());
         assert!(!local_gate.is_ptt_held());
 
         // Flip daemon gate to unmuted + ptt_active=true and re-sync again.
         daemon_gate.set_global_muted(false, 200);
-        daemon_gate.ptt_press(210, 500);
-        sync_external_audio_gate_from_daemon(&pipe, &local_gate).await;
+        daemon_gate.ptt_press(210, 0);
+        sync_external_audio_gate_from_daemon(&pipe, &local_gate, 0).await;
         assert!(!local_gate.is_global_muted());
         assert!(!local_gate.is_mic_muted());
         assert!(local_gate.is_ptt_held());
@@ -3865,7 +4103,7 @@ mod r2_audio_gate_sync_tests {
         // so SystemLoopback stays `Allow` rather than `Drop(GlobalMuted)`.
         daemon_gate.set_mic_muted(true, 250);
         local_gate.set_authorizations(true, true, true);
-        sync_external_audio_gate_from_daemon(&pipe, &local_gate).await;
+        sync_external_audio_gate_from_daemon(&pipe, &local_gate, 0).await;
         assert!(!local_gate.is_global_muted(), "mic mute must never set external global_muted");
         assert!(local_gate.is_mic_muted(), "mic mute must propagate independently");
         let sys_decision = local_gate.admit_uplink_frame(

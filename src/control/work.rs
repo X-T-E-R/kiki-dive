@@ -37,15 +37,11 @@ pub(super) struct Work {
 }
 
 impl Work {
-    // A short advisory call may expire independently of the enclosing action.
     pub(super) async fn decide<T>(
         &self,
         start: impl FnOnce(&dyn Decider, Ctx) -> crate::models::decider::Decision<T>,
     ) -> Result<T, ModelError> {
-        let deadline = self
-            .ctx
-            .deadline
-            .min(Instant::now() + Duration::from_millis(2500));
+        let deadline = self.ctx.deadline;
         let token = self.ctx.cancellation_token.child_token();
         let _cancel = token.clone().drop_guard();
         let ctx = Ctx {
@@ -791,5 +787,121 @@ pub(super) fn executed(receipt: Receipt, grounding: Option<Duration>) -> ResultM
             execution: receipt.completed_at.duration_since(receipt.started_at),
         },
         receipt,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        desktop::FakeDesktop,
+        models::{
+            decider::{AddressabilityVerdict, Decision, RerankInput, RerankVerdict, VerifyFramesInput},
+            verify::Os,
+        },
+        overlay::NoopOverlay,
+    };
+
+    struct DummyMotor;
+    impl Motor for DummyMotor {
+        fn run(
+            &self,
+            _ctx: Ctx,
+            _goal: MotorGoal,
+            _observations: crate::models::Input<Observation>,
+        ) -> crate::models::Output<crate::models::MotorEvent> {
+            Box::pin(futures::stream::empty())
+        }
+    }
+
+    struct SlowDecider {
+        delay: Duration,
+        observed_deadline: Arc<std::sync::Mutex<Option<Instant>>>,
+    }
+
+    impl Decider for SlowDecider {
+        fn addressability(&self, ctx: Ctx, _transcript: String) -> Decision<AddressabilityVerdict> {
+            *self.observed_deadline.lock().unwrap() = Some(ctx.deadline);
+            let delay = self.delay;
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                Ok(AddressabilityVerdict::Command)
+            })
+        }
+
+        fn verify_frames(&self, _ctx: Ctx, _input: VerifyFramesInput) -> Decision<crate::models::Verdict> {
+            Box::pin(futures::future::ready(Ok(crate::models::Verdict::Uncertain {
+                reason: "unused".into(),
+            })))
+        }
+
+        fn rerank_candidates(&self, _ctx: Ctx, _input: RerankInput) -> Decision<RerankVerdict> {
+            Box::pin(futures::future::ready(Ok(RerankVerdict::Uncertain)))
+        }
+    }
+
+    fn test_work(deadline: Instant, decider: Arc<dyn Decider>) -> Work {
+        Work {
+            ctx: Ctx {
+                budget: None,
+                memory: crate::config::MemoryConfig::default(),
+                execution_mode: ExecutionMode::default(),
+                command_origin: None,
+                session_id: "test-session".into(),
+                generation_id: 1,
+                deadline,
+                cancellation_token: CancellationToken::new(),
+            },
+            pacing: ActionPacing::default(),
+            cursor_motion: crate::desktop::CursorMotionPolicy::default(),
+            desktop: Arc::new(FakeDesktop::default()),
+            verify: Arc::new(Os(None)),
+            motor: Arc::new(DummyMotor),
+            decider,
+            continuous: false,
+            marker: None,
+            location: None,
+            overlay: Arc::new(NoopOverlay::default()),
+            capture_request: CaptureRequest::default(),
+            client_frame: false,
+            last: None,
+            applied_prefix: Arc::new(AtomicUsize::new(0)),
+            in_flight_applying: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn work_decide_respects_caller_deadline_beyond_2500ms() {
+        let caller_deadline = Instant::now() + Duration::from_secs(6);
+        let observed = Arc::new(std::sync::Mutex::new(None));
+        let work = test_work(
+            caller_deadline,
+            Arc::new(SlowDecider {
+                delay: Duration::from_millis(4_000),
+                observed_deadline: Arc::clone(&observed),
+            }),
+        );
+
+        let verdict = work
+            .decide(|decider, ctx| decider.addressability(ctx, "hello".into()))
+            .await
+            .expect("4s decision under 6s deadline must not be truncated at 2.5s");
+        assert_eq!(verdict, AddressabilityVerdict::Command);
+        assert_eq!(*observed.lock().unwrap(), Some(caller_deadline));
+
+        // Exceeding the caller's actual deadline still returns DeadlineExceeded.
+        let strict_deadline = Instant::now() + Duration::from_secs(5);
+        let expired_work = test_work(
+            strict_deadline,
+            Arc::new(SlowDecider {
+                delay: Duration::from_secs(7),
+                observed_deadline: Arc::new(std::sync::Mutex::new(None)),
+            }),
+        );
+        let err = expired_work
+            .decide(|decider, ctx| decider.addressability(ctx, "slow".into()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ModelError::DeadlineExceeded), "unexpected err: {err:?}");
     }
 }

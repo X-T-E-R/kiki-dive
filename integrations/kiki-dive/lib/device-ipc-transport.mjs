@@ -52,6 +52,9 @@ const MUTATING_IPC_OPS = new Set([
   'lifecycle',
   'claim',
   'release_lease',
+  'human_preempt_begin',
+  'human_gesture_end',
+  'retry_release_inputs',
   'act',
   'takeover',
   'release_takeover',
@@ -60,6 +63,29 @@ const MUTATING_IPC_OPS = new Set([
   'clear_emergency_stop',
   'window_action',
 ]);
+
+export const DEFAULT_STREAM_MAX_QUEUED_FRAMES = 2;
+export const DEFAULT_STREAM_MAX_QUEUED_BYTES = 256 * 1024;
+
+export function computeActBudgetTimeoutMs(steps, baseTimeoutMs = DEFAULT_DEVICE_IPC_TIMEOUT_MS) {
+  if (!Number.isFinite(baseTimeoutMs) || baseTimeoutMs <= 0) {
+    return baseTimeoutMs;
+  }
+  if (!Array.isArray(steps) || steps.length === 0) {
+    return baseTimeoutMs;
+  }
+  let explicitWaitMs = 0;
+  for (const step of steps) {
+    if (!step || typeof step !== 'object') continue;
+    const kind = String(step.kind || '');
+    if (kind === 'wait' || kind === 'hold_key' || kind === 'drag' || kind === 'swipe' || kind === 'long_press') {
+      const duration = Number(step.duration_ms ?? step.durationMs ?? step.ms);
+      if (Number.isFinite(duration)) explicitWaitMs += Math.max(0, duration);
+    }
+  }
+  const dynamicMs = steps.length * 400 + explicitWaitMs + 5_000;
+  return Math.max(baseTimeoutMs, dynamicMs);
+}
 
 /**
  * Local diagnostic text pass-through (no regex rewriting or truncation).
@@ -748,12 +774,69 @@ export function createNativeDeviceIpcTransport({
   let lastDiscovery = null;
   let lastDiscoveryError = null;
   const activeSockets = new Set();
+  const activeGestureSockets = new Map();
 
   function trackSocket(sock) {
     activeSockets.add(sock);
     sock.once('close', () => {
       activeSockets.delete(sock);
     });
+  }
+
+  function makeGestureSocketKey(target, sessionId) {
+    const cleanTarget = typeof target === 'string' ? target.trim().toLowerCase() : '';
+    const cleanSession = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!cleanTarget || !cleanSession) return '';
+    return `${cleanTarget}::${cleanSession}`;
+  }
+
+  function retainGestureSocket(key, socket) {
+    if (!key || !socket || socket.destroyed) return;
+    const prev = activeGestureSockets.get(key);
+    activeGestureSockets.set(key, socket);
+    socket.on('error', () => {
+      // Swallow post-ACK transport errors on idle keepalive gesture handles.
+    });
+    socket.once('close', () => {
+      if (activeGestureSockets.get(key) === socket) {
+        activeGestureSockets.delete(key);
+      }
+    });
+    socket.unref?.();
+    if (prev && prev !== socket) {
+      try { prev.destroy(); } catch {}
+    }
+  }
+
+  function closeGestureControl({ target = null, sessionId = null } = {}) {
+    if (target !== null || sessionId !== null) {
+      const key = makeGestureSocketKey(target, sessionId);
+      if (!key) return false;
+      const sock = activeGestureSockets.get(key);
+      if (!sock) return false;
+      activeGestureSockets.delete(key);
+      try { sock.destroy(); } catch {}
+      return true;
+    }
+    let closedAny = false;
+    for (const [k, sock] of Array.from(activeGestureSockets.entries())) {
+      activeGestureSockets.delete(k);
+      try { sock.destroy(); } catch {}
+      closedAny = true;
+    }
+    return closedAny;
+  }
+
+  function hasGestureControl({ target = null, sessionId = null } = {}) {
+    if (target !== null || sessionId !== null) {
+      const key = makeGestureSocketKey(target, sessionId);
+      const sock = key ? activeGestureSockets.get(key) : null;
+      return Boolean(sock && !sock.destroyed);
+    }
+    for (const sock of activeGestureSockets.values()) {
+      if (sock && !sock.destroyed) return true;
+    }
+    return false;
   }
 
   function notifyIfDiscoveryChanged(next) {
@@ -767,6 +850,7 @@ export function createNativeDeviceIpcTransport({
     );
     lastDiscovery = next;
     lastDiscoveryError = null;
+    if (changed) dispose();
     if (changed && typeof runtimeChangeListener === 'function') {
       try {
         runtimeChangeListener({
@@ -985,6 +1069,7 @@ export function createNativeDeviceIpcTransport({
     signal = null,
     reqTimeoutMs = activeTimeoutMs,
     secrets = [],
+    keepSocketOpenOnSuccess = false,
   }) {
     const opName = typeof envelope?.request?.op === 'string' ? envelope.request.op : '';
     const isMutating = MUTATING_IPC_OPS.has(opName);
@@ -1018,10 +1103,13 @@ export function createNativeDeviceIpcTransport({
         socket.removeListener('error', onError);
         socket.removeListener('end', onEnd);
         socket.removeListener('close', onClose);
-        try { socket.destroy(); } catch {}
         if (err) {
+          try { socket.destroy(); } catch {}
           reject(err);
+        } else if (keepSocketOpenOnSuccess) {
+          resolve({ response: value, socket });
         } else {
+          try { socket.destroy(); } catch {}
           resolve(value);
         }
       };
@@ -1136,12 +1224,21 @@ export function createNativeDeviceIpcTransport({
   async function exchange(envelope, {
     signal = null,
     endpoint: endpointOverride = null,
-    timeoutMs: reqTimeoutMs = activeTimeoutMs,
+    timeoutMs: explicitReqTimeoutMs = undefined,
     includeHostToken = false,
     secrets = [],
   } = {}) {
     if (!envelope || typeof envelope !== 'object') {
       throw new DeviceIpcError('invalid_request', 'Device IPC envelope must be an object.');
+    }
+    const reqTimeoutMs = explicitReqTimeoutMs !== undefined && Number.isFinite(Number(explicitReqTimeoutMs)) && Number(explicitReqTimeoutMs) >= 0
+      ? Number(explicitReqTimeoutMs)
+      : (envelope?.request?.op === 'act'
+          ? computeActBudgetTimeoutMs(envelope?.request?.envelope?.steps, activeTimeoutMs)
+          : activeTimeoutMs);
+    // A lease belongs to the endpoint that issued it, even after discovery rotates.
+    if (endpointOverride && envelope.request?.op === 'release_lease') {
+      return exchangeOnce({ target: { endpoint: endpointOverride }, envelope, signal, reqTimeoutMs });
     }
     const target = resolveTarget({ endpointOverride });
     if (!target) {
@@ -1160,14 +1257,42 @@ export function createNativeDeviceIpcTransport({
       return { ...envelope, host_token: freshTok };
     };
 
+    const opName = typeof envelope?.request?.op === 'string' ? envelope.request.op : '';
+    const isPreemptBegin = opName === 'human_preempt_begin';
+    const isGestureEnd = opName === 'human_gesture_end';
+    const gestureKey = (isPreemptBegin || isGestureEnd)
+      ? makeGestureSocketKey(envelope.request?.target, envelope.request?.session_id)
+      : '';
+
+    const finalizeExchangeResult = (raw) => {
+      if (isPreemptBegin) {
+        const resp = raw?.response;
+        const sock = raw?.socket;
+        if (resp && typeof resp === 'object' && resp.type === 'control_transition' && gestureKey && sock) {
+          retainGestureSocket(gestureKey, sock);
+        } else if (sock) {
+          try { sock.destroy(); } catch {}
+        }
+        return resp;
+      }
+      if (isGestureEnd && gestureKey && raw && typeof raw === 'object' && raw.type !== 'error') {
+        closeGestureControl({
+          target: envelope.request?.target,
+          sessionId: envelope.request?.session_id,
+        });
+      }
+      return raw;
+    };
+
     try {
-      return await exchangeOnce({
+      return finalizeExchangeResult(await exchangeOnce({
         target,
         envelope: buildEnvelopeForTarget(target),
         signal,
         reqTimeoutMs,
         secrets,
-      });
+        keepSocketOpenOnSuccess: isPreemptBegin,
+      }));
     } catch (err) {
       if (err?.aborted || signal?.aborted || !err?.retryable) {
         throw err;
@@ -1179,13 +1304,14 @@ export function createNativeDeviceIpcTransport({
         || reloaded.runtimeInstance !== target.runtimeInstance
         || reloaded.hostToken !== target.hostToken;
       if (!changedTarget) throw err;
-      return exchangeOnce({
+      return finalizeExchangeResult(await exchangeOnce({
         target: reloaded,
         envelope: buildEnvelopeForTarget(reloaded),
         signal,
         reqTimeoutMs,
         secrets,
-      });
+        keepSocketOpenOnSuccess: isPreemptBegin,
+      }));
     }
   }
 
@@ -1257,19 +1383,58 @@ export function createNativeDeviceIpcTransport({
    * Open a long-lived streaming IPC connection (`watch` or `subscribe_screen`) and yield
    * each decoded `DeviceIpcResponse` frame in order until EOF, error, close(), or AbortSignal.
    */
-  function openMessageStream({ request, expectedType, signal = null, endpointOverride = null, includeHostToken = false }) {
+  function openMessageStream({
+    request,
+    expectedType,
+    signal = null,
+    endpointOverride = null,
+    includeHostToken = false,
+    hostToken: streamHostToken = null,
+    maxQueuedFrames = DEFAULT_STREAM_MAX_QUEUED_FRAMES,
+    maxQueuedBytes = DEFAULT_STREAM_MAX_QUEUED_BYTES,
+  }) {
     let socket = null;
     let closed = false;
     let streamError = null;
     let started = false;
+    let socketPaused = false;
+    let queuedBytes = 0;
     const queue = [];
     const waiters = [];
+    const frameCap = Number.isFinite(Number(maxQueuedFrames)) && Number(maxQueuedFrames) > 0
+      ? Math.max(1, Math.trunc(Number(maxQueuedFrames)))
+      : DEFAULT_STREAM_MAX_QUEUED_FRAMES;
+    const byteCap = Number.isFinite(Number(maxQueuedBytes)) && Number(maxQueuedBytes) > 0
+      ? Math.max(1, Math.trunc(Number(maxQueuedBytes)))
+      : DEFAULT_STREAM_MAX_QUEUED_BYTES;
+
+    const shiftQueue = () => {
+      const entry = queue.shift();
+      queuedBytes = Math.max(0, queuedBytes - (entry?.byteLength || 0));
+      return entry?.payload;
+    };
+
+    const maybePauseSocket = () => {
+      if (closed || !socket || socketPaused || waiters.length > 0) return;
+      if (queue.length >= frameCap || queuedBytes >= byteCap) {
+        socketPaused = true;
+        try { socket.pause(); } catch {}
+      }
+    };
+
+    const maybeResumeSocket = () => {
+      if (closed || !socket || !socketPaused) return;
+      if (waiters.length > 0 || (queue.length < frameCap && queuedBytes < byteCap)) {
+        socketPaused = false;
+        try { socket.resume(); } catch {}
+      }
+    };
 
     const wakeAll = () => {
       while (waiters.length > 0) {
         const w = waiters.shift();
         if (queue.length > 0) {
-          w.resolve({ value: queue.shift(), done: false });
+          w.resolve({ value: shiftQueue(), done: false });
         } else if (streamError) {
           const err = streamError;
           streamError = null;
@@ -1280,6 +1445,11 @@ export function createNativeDeviceIpcTransport({
           waiters.unshift(w);
           break;
         }
+      }
+      if (waiters.length > 0) {
+        maybeResumeSocket();
+      } else {
+        maybePauseSocket();
       }
     };
 
@@ -1328,10 +1498,13 @@ export function createNativeDeviceIpcTransport({
         return;
       }
 
+      const resolvedToken = includeHostToken
+        ? (target.hostToken || streamHostToken || explicitHostToken || null)
+        : null;
       const envelope = {
         protocol_version: DEVICE_IPC_PROTOCOL_VERSION,
         request,
-        ...(includeHostToken && target.hostToken ? { host_token: target.hostToken } : {}),
+        ...(resolvedToken ? { host_token: resolvedToken } : {}),
       };
       const framed = frameMsgPack(envelope, { maxBytes: maxRequestBytes });
 
@@ -1357,10 +1530,13 @@ export function createNativeDeviceIpcTransport({
               || reloaded.hostToken !== target.hostToken),
           );
           if (changed) {
+            const retryToken = includeHostToken
+              ? (reloaded.hostToken || streamHostToken || explicitHostToken || null)
+              : null;
             const retryEnvelope = {
               protocol_version: DEVICE_IPC_PROTOCOL_VERSION,
               request,
-              ...(includeHostToken && reloaded.hostToken ? { host_token: reloaded.hostToken } : {}),
+              ...(retryToken ? { host_token: retryToken } : {}),
             };
             try {
               connectedSocket = await connectAndWrite({
@@ -1426,9 +1602,12 @@ export function createNativeDeviceIpcTransport({
             ));
             return;
           }
-          queue.push(decoded.payload);
+          const frameBytes = rawFrame?.byteLength || 0;
+          queue.push({ payload: decoded.payload, byteLength: frameBytes });
+          queuedBytes += frameBytes;
         }
         wakeAll();
+        maybePauseSocket();
       });
 
       socket.once('error', (err) => {
@@ -1466,12 +1645,17 @@ export function createNativeDeviceIpcTransport({
       close() {
         endStream();
       },
+      getBufferedStats() {
+        return { frames: queue.length, bytes: queuedBytes, paused: socketPaused };
+      },
       async next() {
         if (!started) {
           await start();
         }
         if (queue.length > 0) {
-          return { value: queue.shift(), done: false };
+          const val = shiftQueue();
+          maybeResumeSocket();
+          return { value: val, done: false };
         }
         if (streamError) {
           const err = streamError;
@@ -1481,6 +1665,7 @@ export function createNativeDeviceIpcTransport({
         if (closed) {
           return { value: undefined, done: true };
         }
+        maybeResumeSocket();
         return new Promise((resolve, reject) => {
           waiters.push({ resolve, reject });
         });
@@ -1520,20 +1705,28 @@ export function createNativeDeviceIpcTransport({
     });
   }
 
-  function subscribeScreen({ binding, offer = {}, signal = null } = {}, opts = {}) {
+  function subscribeScreen({ binding, offer = {}, sessionId = null, signal = null } = {}, opts = {}) {
     if (!binding || typeof binding !== 'object') {
       throw new DeviceIpcError('invalid_request', 'subscribeScreen requires a valid Binding object.');
     }
+    const cleanSessionId = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null;
+    const includeHostToken = opts?.includeHostToken !== undefined
+      ? Boolean(opts.includeHostToken)
+      : Boolean(cleanSessionId);
     return openMessageStream({
       request: {
         op: 'subscribe_screen',
         binding,
         offer: offer && typeof offer === 'object' ? offer : {},
+        ...(cleanSessionId ? { session_id: cleanSessionId } : {}),
       },
       expectedType: 'screen_frame',
       signal: opts?.signal ?? signal,
       endpointOverride: opts?.endpoint || null,
-      includeHostToken: false,
+      includeHostToken,
+      hostToken: typeof opts?.hostToken === 'string' && opts.hostToken.trim() ? opts.hostToken.trim() : null,
+      ...(opts?.maxQueuedFrames !== undefined ? { maxQueuedFrames: opts.maxQueuedFrames } : {}),
+      ...(opts?.maxQueuedBytes !== undefined ? { maxQueuedBytes: opts.maxQueuedBytes } : {}),
     });
   }
 
@@ -1546,6 +1739,12 @@ export function createNativeDeviceIpcTransport({
     homeDir: nextHomeDir,
     onRuntimeChange: nextOnRuntimeChange,
   } = {}) {
+    const bindingChanged = (nextEndpoint !== undefined && nextEndpoint !== explicitEndpoint)
+      || (nextRuntimeFile !== undefined && nextRuntimeFile !== explicitRuntimeFile)
+      || (nextConfigDir !== undefined && nextConfigDir !== explicitConfigDir)
+      || (nextHostToken !== undefined && nextHostToken !== explicitHostToken)
+      || (nextHomeDir !== undefined && nextHomeDir !== activeHomeDir);
+    const closing = bindingChanged ? dispose() : null;
     if (nextEndpoint !== undefined) {
       explicitEndpoint = typeof nextEndpoint === 'string' && nextEndpoint.trim() ? nextEndpoint.trim() : null;
     }
@@ -1567,15 +1766,20 @@ export function createNativeDeviceIpcTransport({
     if (nextOnRuntimeChange !== undefined) {
       runtimeChangeListener = typeof nextOnRuntimeChange === 'function' ? nextOnRuntimeChange : null;
     }
-    lastDiscovery = null;
-    lastDiscoveryError = null;
+    if (bindingChanged) {
+      lastDiscovery = null;
+      lastDiscoveryError = null;
+    }
+    return closing;
   }
 
   function dispose() {
-    for (const sock of Array.from(activeSockets)) {
-      try { sock.destroy(); } catch {}
-    }
-    activeSockets.clear();
+    activeGestureSockets.clear();
+    const closing = Array.from(activeSockets, (socket) => new Promise((resolve) => {
+      socket.once('close', resolve);
+      socket.destroy();
+    }));
+    return Promise.all(closing);
   }
 
   return {
@@ -1591,6 +1795,8 @@ export function createNativeDeviceIpcTransport({
     issueCredentialRef,
     watch,
     subscribeScreen,
+    closeGestureControl,
+    hasGestureControl,
     configure,
     dispose,
   };

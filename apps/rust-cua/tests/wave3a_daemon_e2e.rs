@@ -209,12 +209,16 @@ async fn wave3a_real_daemon_discovery_handshake_watch_credential_stream_takeover
     assert_eq!(discovery.protocol_version, DEVICE_IPC_PROTOCOL_VERSION);
     assert_eq!(discovery.pid, guard.child.id());
     assert!(!discovery.endpoint.is_empty());
-    assert!(!discovery.host_token.is_empty());
+    let host_token = discovery
+        .host_token
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .expect("discovery host_token present");
     if let Some(ref advertised_ep) = status.device_ipc_endpoint {
         assert_eq!(&discovery.endpoint, advertised_ep);
     }
     if let Some(ref advertised_rt) = status.runtime_instance_id {
-        assert_eq!(&discovery.runtime_instance, advertised_rt);
+        assert_eq!(discovery.runtime_instance.to_string(), *advertised_rt);
     }
 
     // host_token must NEVER appear in deskdive.toml or device-state.json.
@@ -224,7 +228,7 @@ async fn wave3a_real_daemon_discovery_handshake_watch_credential_stream_takeover
     ] {
         if let Ok(text) = std::fs::read_to_string(&path) {
             assert!(
-                !text.contains(&discovery.host_token),
+                !text.contains(host_token),
                 "host_token leaked into {}",
                 path.display()
             );
@@ -234,7 +238,7 @@ async fn wave3a_real_daemon_discovery_handshake_watch_credential_stream_takeover
     // 2. Handshake advertises all 5 assembled device families + transient credential ref.
     let untrusted = DeviceIpcClient::new(PathBuf::from(&discovery.endpoint));
     let trusted = DeviceIpcClient::new(PathBuf::from(&discovery.endpoint))
-        .with_host_token(discovery.host_token.clone());
+        .with_host_token(host_token.to_owned());
 
     let ack = untrusted
         .handshake(
@@ -251,7 +255,7 @@ async fn wave3a_real_daemon_discovery_handshake_watch_credential_stream_takeover
         .await
         .expect("handshake with all Wave 3A capabilities must succeed");
     assert_eq!(ack.protocol_version, DEVICE_IPC_PROTOCOL_VERSION);
-    assert_eq!(ack.runtime_instance.to_string(), discovery.runtime_instance);
+    assert_eq!(ack.runtime_instance, discovery.runtime_instance);
 
     // 3. L0 Snapshot immediately contains `local:primary`.
     let snap = untrusted

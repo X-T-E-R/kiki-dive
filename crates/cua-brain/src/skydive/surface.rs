@@ -1276,8 +1276,7 @@ fn compile_split(
     };
     let ratio = options
         .split_ratio
-        .filter(|r| r.is_finite())
-        .map(|r| r.clamp(0.1, 0.9))
+        .filter(|r| r.is_finite() && *r > 0.0 && *r < 1.0)
         .unwrap_or(default_ratio);
 
     let left_w = ((f64::from(cw) * ratio).round() as u32)
@@ -2639,9 +2638,23 @@ mod tests {
         let mut opts = SceneCompileOptions::new((1280, 720));
         opts.layout = SurfaceLayoutKind::Split;
         opts.split_ratio = Some(0.1);
-        let scene = compile_scene_map_checked(&[a, b], &opts).expect("split 0.1");
+        let scene = compile_scene_map_checked(&[a.clone(), b.clone()], &opts).expect("split 0.1");
         assert_eq!(scene.tile("A").unwrap().outer.width, 128);
         assert_eq!(scene.tile("B").unwrap().outer.width, 1152);
+
+        // R4-20: explicit split_ratio 0.05 / 0.95 must NOT be secretly clamped to 0.1 / 0.9.
+        let mut wide_opts = SceneCompileOptions::new((2000, 1000));
+        wide_opts.layout = SurfaceLayoutKind::Split;
+        wide_opts.split_ratio = Some(0.05);
+        let narrow_left = compile_scene_map_checked(&[a.clone(), b.clone()], &wide_opts)
+            .expect("split 0.05");
+        assert_eq!(narrow_left.tile("A").unwrap().outer.width, 100);
+        assert_eq!(narrow_left.tile("B").unwrap().outer.width, 1900);
+
+        wide_opts.split_ratio = Some(0.95);
+        let wide_left = compile_scene_map_checked(&[a, b], &wide_opts).expect("split 0.95");
+        assert_eq!(wide_left.tile("A").unwrap().outer.width, 1900);
+        assert_eq!(wide_left.tile("B").unwrap().outer.width, 100);
 
         // Unknown surface_manage op must NOT enter Transition (avoid pausing video on typos).
         assert_eq!(

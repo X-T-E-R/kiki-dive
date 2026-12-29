@@ -4,10 +4,7 @@
 use cua_contract::{
     DragPhase, MouseButton, OverlaySessionState, PointerButtonPhase, RuntimeEvent, RuntimeEventPayload,
 };
-use rust_cua::{
-    brain_run::{ChatToolOutcome, ChatTurnEvent},
-    redact::redact_text,
-};
+use rust_cua::brain_run::{ChatToolOutcome, ChatTurnEvent};
 use serde::{Deserialize, Serialize};
 
 use super::{CapsuleTaskOutcome, CapsuleTaskReceipt, DesktopAppState, now_ms};
@@ -440,7 +437,7 @@ impl DesktopAppState {
             ChatTurnEvent::ToolStarted { name, .. } if name == DESKTOP_INPUT_TOOL => return,
             ChatTurnEvent::ToolStarted { id, name, arguments } => TurnEvent::ToolStarted {
                 id,
-                label: redact_text(&summarize_tool_call_zh(&name, &arguments)),
+                label: summarize_tool_call_zh(&name, &arguments),
             },
             ChatTurnEvent::ToolFinished {
                 id,
@@ -460,7 +457,7 @@ impl DesktopAppState {
                     let label = summarize_tool_call_zh(&name, &serde_json::Value::Null);
                     self.turn_event(app, TurnEvent::ToolStarted { id: id.clone(), label });
                 }
-                let error = undone.then(|| redact_text(&summarize_tool_output(&name, &output, ended)));
+                let error = undone.then(|| summarize_tool_output(&name, &output, ended));
                 let status = match ended {
                     ToolCallStatus::Succeeded => StepStatus::Succeeded,
                     ToolCallStatus::Stopped => StepStatus::Cancelled,

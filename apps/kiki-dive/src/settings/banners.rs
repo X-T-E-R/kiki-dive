@@ -110,6 +110,11 @@ pub fn banners(store: Store) -> impl IntoElement {
                     .on_action(move || store.retry())
                     .dismissable(true)
                     .on_dismiss(move || store.problem.set(None)),
+                Problem::Deferred(message) => notice()
+                    .tone(Tone::Teal)
+                    .title(message)
+                    .dismissable(true)
+                    .on_dismiss(move || store.problem.set(None)),
             })
         }))
 }

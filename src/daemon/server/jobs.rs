@@ -107,8 +107,41 @@ pub(super) struct ActiveOperatorJob {
 }
 
 impl ActiveOperatorJob {
-    fn touches_resource(&self, target: &OperatorResourceKey) -> bool {
-        self.resources.iter().any(|r| &r.key == target)
+    fn writes_resource(&self, target: &OperatorResourceKey) -> bool {
+        self.resources
+            .iter()
+            .any(|r| r.access == ResourceAccess::Write && &r.key == target)
+    }
+}
+
+/// In-flight launching Operator turn (registered before `resolve_resources` so
+/// cancellation during dequeue/discovery is always addressable with zero gap, R4-04).
+pub(super) struct LaunchingOperatorJob {
+    pub id: JobRef,
+    pub session_id: Uuid,
+    pub cancel: CancellationToken,
+    pub cancel_reason: Arc<std::sync::Mutex<Option<OperatorCancelReason>>>,
+    pub domains: LaunchDomains,
+    pub cancelling: bool,
+}
+
+pub(super) enum LaunchDomains {
+    /// First resolution has no physical identity yet. Match intervening revocations once known.
+    Resolving(HashMap<cua_contract::PhysicalDomainKey, OperatorCancelReason>),
+    Queued(Vec<(cua_contract::PhysicalDomainKey, u64)>),
+}
+
+impl LaunchDomains {
+    fn revoke(&mut self, domains: &[cua_contract::PhysicalDomainKey], reason: OperatorCancelReason) -> bool {
+        match self {
+            Self::Queued(epochs) => epochs.iter().any(|(key, _)| domains.contains(key)),
+            Self::Resolving(revoked) => {
+                for key in domains {
+                    revoked.entry(key.clone()).or_insert(reason);
+                }
+                false
+            }
+        }
     }
 }
 
@@ -118,6 +151,8 @@ impl ActiveOperatorJob {
 #[derive(Default)]
 pub(super) struct OperatorJobs {
     pub active: HashMap<JobRef, ActiveOperatorJob>,
+    /// Pre-active turns currently resolving resources / preparing (R4-04).
+    pub launching: HashMap<JobRef, LaunchingOperatorJob>,
     /// Active turn per logical v2 session (`session_id -> active task_id`).
     pub session_active: HashMap<Uuid, JobRef>,
 }
@@ -559,10 +594,26 @@ impl DaemonServer {
             if matched_uplink {
                 return Ok(());
             }
-            // Fall through to cancel a specific active Operator job by ID.
-            let finished = {
+            // Fall through to cancel a specific active or launching Operator job by ID.
+            let (matched_launching, finished) = {
                 let mut ops = self.0.operators.lock().await;
-                if let Some(op) = ops.active.get_mut(&target_id) {
+                if let Some(launching) = ops.launching.get_mut(&target_id) {
+                    if !launching.cancelling {
+                        {
+                            let mut guard = launching
+                                .cancel_reason
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if guard.is_none() {
+                                *guard = Some(reason);
+                            }
+                        }
+                        launching.cancelling = true;
+                        self.set_operator_cancelling(launching.id);
+                        launching.cancel.cancel();
+                    }
+                    (true, None)
+                } else if let Some(op) = ops.active.get_mut(&target_id) {
                     if !op.cancelling {
                         {
                             let mut guard =
@@ -575,11 +626,14 @@ impl DaemonServer {
                         self.set_operator_cancelling(op.id);
                         op.cancel.cancel();
                     }
-                    Some(op.finished.clone())
+                    (false, Some(op.finished.clone()))
                 } else {
-                    None
+                    (false, None)
                 }
             };
+            if matched_launching {
+                return Ok(());
+            }
             if let Some(fin) = finished {
                 fin.cancelled().await;
                 return Ok(());
@@ -601,18 +655,39 @@ impl DaemonServer {
             .await
     }
 
-    /// Cancel ONLY active Operator tasks that hold or observe a specific physical resource key
-    /// (e.g. local takeover -> `Local`; remote takeover -> `Remote(id)`).
+    /// Cancel ONLY active Operator tasks that hold **write** authority on a specific
+    /// physical resource key (H6: taking over a passive/read-only tile never interrupts
+    /// an independent write domain).
     pub(super) async fn cancel_resource_with_reason(
         &self,
         resource: &OperatorResourceKey,
         reason: OperatorCancelReason,
     ) -> Result<(), Failure> {
         let mut to_wait = Vec::new();
+        let target_domain = resource.to_physical_domain_key();
         {
             let mut ops = self.0.operators.lock().await;
+            for launching in ops.launching.values_mut() {
+                if launching.cancelling
+                    || !launching.domains.revoke(std::slice::from_ref(&target_domain), reason)
+                {
+                    continue;
+                }
+                {
+                    let mut guard = launching
+                        .cancel_reason
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if guard.is_none() {
+                        *guard = Some(reason);
+                    }
+                }
+                launching.cancelling = true;
+                self.set_operator_cancelling(launching.id);
+                launching.cancel.cancel();
+            }
             for op in ops.active.values_mut() {
-                if !op.touches_resource(resource) {
+                if !op.writes_resource(resource) {
                     continue;
                 }
                 if !op.cancelling {
@@ -645,6 +720,22 @@ impl DaemonServer {
         let mut to_wait = Vec::new();
         {
             let mut ops = self.0.operators.lock().await;
+            for launching in ops.launching.values_mut() {
+                if !launching.cancelling {
+                    {
+                        let mut guard = launching
+                            .cancel_reason
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if guard.is_none() {
+                            *guard = Some(reason);
+                        }
+                    }
+                    launching.cancelling = true;
+                    self.set_operator_cancelling(launching.id);
+                    launching.cancel.cancel();
+                }
+            }
             for op in ops.active.values_mut() {
                 if !op.cancelling {
                     {
@@ -696,8 +787,13 @@ impl DaemonServer {
             core_guards.retain(|_, guard| !guard.touches_domains(&event.domains, event.emergency_stop));
         }
 
-        // 2. Cancel active Uplink job non-blockingly when Local/EmergencyStop is revoked.
+        // 2. Cancel active Uplink job and any in-flight local desktop command (D1)
+        // non-blockingly when Local/EmergencyStop is revoked.
         if affects_local {
+            let control = self.control().clone();
+            tokio::spawn(async move {
+                let _ = control.cancel_active_command(None, None).await;
+            });
             let mut current = self.0.job.lock().await;
             if let Some(j) = current.as_mut() {
                 let JobKind::Uplink(u) = &mut j.kind;
@@ -714,12 +810,33 @@ impl DaemonServer {
             }
         }
 
-        // 3. Cancel all matching active Operator jobs non-blockingly.
+        // 3. Cancel all matching launching and active Operator jobs non-blockingly.
+        // H6: Match strictly against WRITE domains so taking over a read-only tile
+        // never interrupts an independent write domain (EmergencyStop still halts all).
         let mut ops = self.0.operators.lock().await;
+        for launching in ops.launching.values_mut() {
+            let matches = event.emergency_stop || launching.domains.revoke(&event.domains, reason);
+            if !matches || launching.cancelling {
+                continue;
+            }
+            {
+                let mut guard = launching
+                    .cancel_reason
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if guard.is_none() {
+                    *guard = Some(reason);
+                }
+            }
+            launching.cancelling = true;
+            self.set_operator_cancelling(launching.id);
+            launching.cancel.cancel();
+        }
         for op in ops.active.values_mut() {
             let matches = event.emergency_stop
                 || op.resources.iter().any(|r| {
-                    event.domains.contains(&r.key.to_physical_domain_key())
+                    r.access == ResourceAccess::Write
+                        && event.domains.contains(&r.key.to_physical_domain_key())
                 });
             if !matches || op.cancelling {
                 continue;
@@ -802,6 +919,15 @@ impl DaemonServer {
                         })
                         .collect();
                     let next_cursor = events.last().map_or(after_seq, |entry| entry.seq);
+                    let terminal_receipt = if job.state == TaskState::Finished {
+                        job.receipt.clone()
+                    } else {
+                        None
+                    };
+                    let binding = terminal_receipt
+                        .as_ref()
+                        .and_then(|r| r.binding.clone())
+                        .or_else(|| job.binding.clone());
                     Ok(TaskView {
                         task_id: job.id.0,
                         state: job.state,
@@ -810,12 +936,8 @@ impl DaemonServer {
                         next_cursor,
                         last_seq: job.last_seq,
                         gap,
-                        receipt: if job.state == TaskState::Finished {
-                            job.receipt.clone()
-                        } else {
-                            None
-                        },
-                        binding: job.binding.clone(),
+                        receipt: terminal_receipt,
+                        binding,
                         resources: job.resources.clone(),
                     })
                 })
@@ -825,12 +947,51 @@ impl DaemonServer {
         }
         // Fallback to durable SQLite index when evicted from the 8-item memory ring
         // or queried after a daemon restart (blueprint §四 / §六).
+        let failed_overlay = self
+            .0
+            .failed_settlements
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&task_id.0)
+            .cloned();
         if let Ok(store) = self.operator_store() {
             match store.load_task_view(task_id.0, after_seq, limit) {
-                Ok(Some(view)) => return Ok(view),
+                Ok(Some(mut view)) => {
+                    if let Some(overlay) = failed_overlay
+                        && (view.state != TaskState::Finished || view.receipt.is_none())
+                    {
+                        view.state = TaskState::Finished;
+                        view.rev = view.rev.max(overlay.receipt.rev);
+                        if let Some(ref b) = overlay.receipt.binding {
+                            view.binding = Some(b.clone());
+                        }
+                        view.receipt = Some(overlay.receipt);
+                    }
+                    return Ok(view);
+                }
                 Ok(None) => {}
                 Err(err) => return Err((err.code.into(), err.message)),
             }
+        }
+        if let Some(overlay) = failed_overlay {
+            if after_seq > 0 {
+                return Err((
+                    "invalid_cursor".into(),
+                    format!("after_seq {after_seq} exceeds last_seq 0"),
+                ));
+            }
+            return Ok(TaskView {
+                task_id: task_id.0,
+                state: TaskState::Finished,
+                rev: overlay.receipt.rev,
+                events: Vec::new(),
+                next_cursor: 0,
+                last_seq: 0,
+                gap: false,
+                binding: overlay.receipt.binding.clone(),
+                receipt: Some(overlay.receipt),
+                resources: overlay.resources,
+            });
         }
         Err((
             "unknown_task".into(),
@@ -860,6 +1021,10 @@ impl DaemonServer {
             Ok(view) => Ok(IpcResponse::OperatorTask(view)),
             Err(LaunchTurnError::Failure(f)) => Err(f),
             Err(LaunchTurnError::Ipc { code, message }) => Ok(IpcResponse::Error { code, message }),
+            Err(LaunchTurnError::CancelledDuringLaunch(reason)) => Ok(IpcResponse::Error {
+                code: reason.blocker_code().into(),
+                message: format!("operator task {} cancelled before start", task_id.0),
+            }),
         }
     }
 
@@ -2675,5 +2840,3823 @@ mod tests {
             matches!(r3, IpcResponse::OperatorTask(_)),
             "phone:Q1 must release immediately once quarantined future exits, got {r3:?}"
         );
+    }
+
+    async fn operator_test_server_with_arbiter_and_desktop(
+        runner: Option<Arc<dyn OperatorRunner>>,
+    ) -> (
+        tempfile::TempDir,
+        Arc<cua_contract::UnifiedDomainArbiter>,
+        Arc<FakeDesktop>,
+        DaemonServer,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let app = AppConfig::default();
+        let fake_desktop = Arc::new(FakeDesktop::new());
+        let desktop: Arc<dyn DesktopBackend> = fake_desktop.clone();
+        let overlay: Arc<dyn Overlay> = Arc::new(NoopOverlay::new());
+        let models = crate::models::routing::build_models_for_app(
+            &app,
+            &crate::config::EnvFileStore::new(dir.path()),
+        )
+        .unwrap();
+        let control = crate::control::start_control(
+            crate::control::ControlConfig::from(&app),
+            desktop.clone(),
+            overlay.clone(),
+            None,
+            models,
+        )
+        .await
+        .unwrap();
+        let arbiter = Arc::new(cua_contract::UnifiedDomainArbiter::new());
+        let mut server = DaemonServer::new_with_options(
+            control,
+            overlay,
+            dir.path().join("deskdive.toml"),
+            &app,
+            Arc::new(JsonlLedger::new(dir.path().join("telemetry")).unwrap()),
+            None,
+            None,
+            None,
+            Some(desktop),
+        )
+        .unwrap()
+        .with_domain_arbiter(Arc::clone(&arbiter) as Arc<dyn cua_contract::DomainArbiter>);
+        if let Some(runner) = runner {
+            server = server.with_operator(runner);
+        }
+        server.install_domain_revocation_hook();
+        (dir, arbiter, fake_desktop, server)
+    }
+
+    async fn operator_test_server_with_arbiter(
+        runner: Option<Arc<dyn OperatorRunner>>,
+    ) -> (
+        tempfile::TempDir,
+        Arc<cua_contract::UnifiedDomainArbiter>,
+        DaemonServer,
+    ) {
+        let (dir, arbiter, _desktop, server) =
+            operator_test_server_with_arbiter_and_desktop(runner).await;
+        (dir, arbiter, server)
+    }
+
+    async fn wait_task_finished(server: &DaemonServer, tid: Uuid) -> TaskView {
+        for _ in 0..200 {
+            if let Ok(view) = server.operator_status_view(JobRef(tid), 0, None)
+                && view.state == TaskState::Finished
+            {
+                return view;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        server
+            .operator_status_view(JobRef(tid), 0, None)
+            .expect("task should exist")
+    }
+
+    #[tokio::test]
+    async fn h5_session_stop_cancels_only_local_without_killing_phone_and_estop_cancels_all() {
+        let phone_gate = Arc::new(tokio::sync::Notify::new());
+        let local_gate = Arc::new(tokio::sync::Notify::new());
+        let phone_gate_r = Arc::clone(&phone_gate);
+        let local_gate_r = Arc::clone(&local_gate);
+        let runner = Arc::new(FnOperatorRunner(Arc::new(move |ctx| {
+            let tid = ctx.task_id.0;
+            let cancel = ctx.cancel.clone();
+            let reason = ctx.cancel_reason.clone();
+            let is_local = ctx
+                .contract
+                .target
+                .as_ref()
+                .and_then(|o| o.as_deref())
+                .is_some_and(|t| t.starts_with("local:"));
+            let gate = if is_local {
+                Arc::clone(&local_gate_r)
+            } else {
+                Arc::clone(&phone_gate_r)
+            };
+            Ok(OperatorPreparedRun {
+                engine: OperatorEngine::Byok,
+                binding: None,
+                steer_sink: Arc::new(TestSteerSink::new()),
+                effective_timeout_ms: None,
+                run: Box::pin(async move {
+                    tokio::select! {
+                        _ = gate.notified() => completed_receipt(tid, 0, "done"),
+                        _ = cancel.cancelled() => {
+                            let r = reason
+                                .lock()
+                                .unwrap()
+                                .unwrap_or(OperatorCancelReason::SessionStopped);
+                            let mut rec = completed_receipt(tid, 0, "cancelled");
+                            rec.status = r.status();
+                            rec.completed = false;
+                            rec.verified = false;
+                            rec.blocker = Some(OperatorBlocker {
+                                code: r.blocker_code().into(),
+                                detail: "cancelled".into(),
+                                next_step: "none".into(),
+                                screenshot_path: None,
+                            });
+                            rec
+                        }
+                    }
+                }),
+            })
+        })));
+
+        let (_dir, arbiter, server) = operator_test_server_with_arbiter(Some(runner)).await;
+        let local_tid = Uuid::new_v4();
+        let phone_tid = Uuid::new_v4();
+        let _ = server
+            .request(IpcRequest::OperatorStart {
+                task_id: JobRef(local_tid),
+                contract: v2_contract_for_target(
+                    "local:desktop",
+                    OperatorMode::Execute,
+                    OperatorEnginePreference::Byok,
+                ),
+            })
+            .await;
+        let _ = server
+            .request(IpcRequest::OperatorStart {
+                task_id: JobRef(phone_tid),
+                contract: v2_contract_for_target(
+                    "phone:H5A",
+                    OperatorMode::Execute,
+                    OperatorEnginePreference::Byok,
+                ),
+            })
+            .await;
+
+        // Soft `IpcRequest::Stop` (MCP `session_stop`) MUST cancel Local ONLY, leaving phone:H5A running!
+        let _ = server.request(IpcRequest::Stop).await;
+        assert!(!server.control().last_stop_was_physical_estop());
+        let local_view = wait_task_finished(&server, local_tid).await;
+        assert_eq!(local_view.state, TaskState::Finished);
+        assert_eq!(
+            server
+                .operator_status_view(JobRef(phone_tid), 0, None)
+                .unwrap()
+                .state,
+            TaskState::Running,
+            "H5: soft session_stop must NOT kill parallel phone task"
+        );
+
+        // True EmergencyStop on the shared arbiter MUST halt phone:H5A immediately!
+        arbiter.engage_emergency_stop("physical_estop".into());
+        let phone_view = wait_task_finished(&server, phone_tid).await;
+        assert_eq!(phone_view.state, TaskState::Finished);
+        assert_eq!(
+            phone_view.receipt.unwrap().blocker.unwrap().code,
+            "emergency_stop"
+        );
+    }
+
+    #[tokio::test]
+    async fn h6_readonly_tile_takeover_does_not_interrupt_independent_write_domain() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let gate_r = Arc::clone(&gate);
+        let runner = Arc::new(FnOperatorRunner(Arc::new(move |ctx| {
+            let tid = ctx.task_id.0;
+            let cancel = ctx.cancel.clone();
+            let reason = ctx.cancel_reason.clone();
+            let g = Arc::clone(&gate_r);
+            Ok(OperatorPreparedRun {
+                engine: OperatorEngine::Byok,
+                binding: None,
+                steer_sink: Arc::new(TestSteerSink::new()),
+                effective_timeout_ms: None,
+                run: Box::pin(async move {
+                    tokio::select! {
+                        _ = g.notified() => completed_receipt(tid, 0, "done"),
+                        _ = cancel.cancelled() => {
+                            let r = reason
+                                .lock()
+                                .unwrap()
+                                .unwrap_or(OperatorCancelReason::HumanTakeover);
+                            let mut rec = completed_receipt(tid, 0, "takeover");
+                            rec.status = r.status();
+                            rec.completed = false;
+                            rec.verified = false;
+                            rec.blocker = Some(OperatorBlocker {
+                                code: r.blocker_code().into(),
+                                detail: "takeover".into(),
+                                next_step: "none".into(),
+                                screenshot_path: None,
+                            });
+                            rec
+                        }
+                    }
+                }),
+            })
+        })));
+
+        let (_dir, arbiter, server) = operator_test_server_with_arbiter(Some(runner)).await;
+        let tid = Uuid::new_v4();
+        let mut contract = v2_contract_for_target(
+            "phone:W1",
+            OperatorMode::Execute,
+            OperatorEnginePreference::Skydive,
+        );
+        contract.target = None;
+        contract.acceptance_criteria[0].tile = Some("phone_write".into());
+        contract.surfaces = Some(crate::daemon::OperatorSurfaces {
+            layout: crate::daemon::operator::SurfaceLayoutPreference::Auto,
+            main: Some("phone_write".into()),
+            tiles: vec![
+                crate::daemon::OperatorSurfaceTile {
+                    id: "local_watch".into(),
+                    tile_ref: "display:primary".into(),
+                    mode: crate::daemon::operator::SurfaceTileMode::Observe,
+                },
+                crate::daemon::OperatorSurfaceTile {
+                    id: "phone_write".into(),
+                    tile_ref: "phone:W1".into(),
+                    mode: crate::daemon::operator::SurfaceTileMode::Direct,
+                },
+            ],
+        });
+        let started = server
+            .request(IpcRequest::OperatorStart {
+                task_id: JobRef(tid),
+                contract,
+            })
+            .await;
+        assert!(matches!(started, IpcResponse::OperatorTask(_)), "{started:?}");
+
+        // Human takeover on Local (which is ONLY an Observe/read tile) MUST NOT cancel the task!
+        let _ = arbiter.engage_takeover(
+            &[cua_contract::PhysicalDomainKey::Local],
+            cua_contract::ActorOrigin::Human,
+            cua_contract::ControlKind::ManualLock,
+            "human",
+            Some("using desktop".into()),
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            server.operator_status_view(JobRef(tid), 0, None).unwrap().state,
+            TaskState::Running,
+            "H6: taking over a read-only tile must NOT interrupt independent write domain phone:W1"
+        );
+
+        // Taking over the actual WRITE domain (phone:W1) MUST cancel the task!
+        let _ = arbiter.engage_takeover(
+            &[cua_contract::PhysicalDomainKey::Phone("W1".into())],
+            cua_contract::ActorOrigin::Human,
+            cua_contract::ControlKind::ManualLock,
+            "human",
+            Some("touching phone".into()),
+        );
+        let finished = wait_task_finished(&server, tid).await;
+        assert_eq!(finished.state, TaskState::Finished);
+        assert_eq!(
+            finished.receipt.unwrap().blocker.unwrap().code,
+            "human_takeover_active"
+        );
+    }
+
+    #[tokio::test]
+    async fn f5_background_strict_accepts_wait_only_and_denies_foreground_input() {
+        use cua_contract::{
+            ClientIdentity, CoexistencePolicy, CoreAction, CoreIpcRequest, CoreIpcResponse,
+            Envelope, InputDomain, IpcErrorCode, MouseButton, NormPoint, OperationMode, StepOutcome, Target,
+        };
+        let (_dir, _, desktop, server) = operator_test_server_with_arbiter_and_desktop(None).await;
+        assert_eq!(server.in_force().control.execution_mode, ExecutionMode::Standard);
+        assert!(!desktop.supports_background_input());
+        let policy = CoexistencePolicy { operation_mode: OperationMode::BackgroundStrict, ..Default::default() };
+        assert!(matches!(server.core_request(CoreIpcRequest::UpdateCoexistence(policy)).await, CoreIpcResponse::Accepted));
+        let CoreIpcResponse::LeaseGranted(lease) = server.core_request(CoreIpcRequest::AcquireLease {
+            holder: ClientIdentity::new("strict", GrantOwner::Cli, Some(std::process::id())),
+            domain: InputDomain::local_desktop(),
+            ttl_ms: None,
+        }).await else { panic!("local lease required") };
+        let submit = async |action, observation_id| {
+            let status = server.control().status().await.unwrap();
+            server.core_request(CoreIpcRequest::Submit {
+                lease: lease.clone(),
+                envelope: Envelope {
+                    session_id: status.session_id,
+                    generation_id: status.generation_id,
+                    scene_revision: status.scene_revision,
+                    command_id: Uuid::new_v4().to_string(),
+                    seq: status.next_seq,
+                    observation_id,
+                },
+                action,
+            }).await
+        };
+        let single = submit(CoreAction::WaitMs(2), None).await;
+        assert!(matches!(single, CoreIpcResponse::Submitted { .. }), "{single:?}");
+        for count in [1, 2] {
+            let started = Instant::now();
+            let batch = submit(CoreAction::Batch { steps: vec![CoreAction::WaitMs(5); count] }, None).await;
+            let CoreIpcResponse::BatchSubmitted { receipt } = batch else { panic!("{batch:?}") };
+            assert_eq!(receipt.items.len(), count);
+            assert!(receipt.items.iter().all(|item| item.outcome == StepOutcome::Executed));
+            assert!(started.elapsed() >= Duration::from_millis(5 * count as u64));
+        }
+        let obs = server.control().observe(CaptureRequest::default()).await.unwrap();
+        let key = CoreAction::Key { chord: vec!["a".into()] };
+        let click = CoreAction::Click {
+            target: Target::Point(NormPoint { x: 0.2, y: 0.3 }), button: MouseButton::Left, count: 1,
+        };
+        for action in [
+            key.clone(),
+            CoreAction::Batch { steps: vec![CoreAction::WaitMs(1), key.clone()] },
+            CoreAction::Batch { steps: vec![click, CoreAction::WaitMs(1)] },
+        ] {
+            let denied = submit(action, Some(obs.observation_id)).await;
+            assert!(matches!(denied, CoreIpcResponse::Error { code: IpcErrorCode::BackgroundStrictDenied, .. }), "{denied:?}");
+        }
+        assert!(desktop.recorded().is_empty());
+        server.core_request(CoreIpcRequest::UpdateCoexistence(CoexistencePolicy::default())).await;
+        let allowed = submit(CoreAction::Batch { steps: vec![key] }, Some(obs.observation_id)).await;
+        assert!(matches!(allowed, CoreIpcResponse::BatchSubmitted { .. }), "{allowed:?}");
+        assert_eq!(desktop.recorded(), [Primitive::Key { chord: vec!["a".into()] }]);
+    }
+
+    #[tokio::test]
+    async fn r7_01_local_resume_keeps_global_emergency_latched_until_explicit_clear() {
+        use cua_contract::{
+            ActorOrigin, ControlHolder, ControlKind, CoreIpcRequest, CoreIpcResponse, DomainArbiter,
+            DomainReservation, PhysicalDomainKey,
+        };
+        let (_dir, arbiter, server) = operator_test_server_with_arbiter(None).await;
+        let host = arbiter.clone();
+        server.set_on_host_resume(Arc::new(move || {
+            host.release_takeover(&[PhysicalDomainKey::Local], ActorOrigin::Human, None).unwrap();
+        }));
+        let lock_local = || {
+            arbiter.engage_takeover(
+                &[PhysicalDomainKey::Local],
+                ActorOrigin::Human,
+                ControlKind::ManualLock,
+                "Alt+T",
+                None,
+            ).unwrap();
+        };
+        let local = || arbiter.control_state(&PhysicalDomainKey::Local);
+        let remote = [DomainReservation::write(PhysicalDomainKey::Remote("vnc:work".into()))];
+        for core in [true, false] {
+            lock_local();
+            let (epoch, _) = arbiter.engage_emergency_stop("hotkey".into());
+            assert_eq!(local().holder, ControlHolder::Human);
+            assert_eq!(local().kind, ControlKind::ManualLock);
+            assert!(matches!(server.request(IpcRequest::Pause).await, IpcResponse::Accepted));
+            if core {
+                assert!(matches!(server.core_request(CoreIpcRequest::Resume).await, CoreIpcResponse::Accepted));
+            } else {
+                assert!(matches!(server.request(IpcRequest::Resume).await, IpcResponse::Accepted));
+            }
+            assert_ne!(server.control().status().await.unwrap().state, SessionState::Paused);
+            assert_eq!(local().holder, ControlHolder::Free);
+            assert!(arbiter.is_emergency_latched());
+            assert_eq!(arbiter.emergency_epoch(), epoch);
+            assert!(arbiter.try_acquire("remote", &remote).is_err());
+            arbiter.clear_emergency_stop(ActorOrigin::System).unwrap();
+            assert!(!arbiter.is_emergency_latched());
+        }
+        let grant = arbiter.try_acquire("remote", &remote).unwrap();
+        arbiter.release(grant.grant_id);
+        lock_local();
+        assert!(matches!(server.request(IpcRequest::Resume).await, IpcResponse::Accepted));
+        assert_eq!(local().holder, ControlHolder::Free);
+    }
+
+    #[tokio::test]
+    async fn d1_manual_lock_and_estop_and_busy_write_block_ipc_submit() {
+        use cua_contract::DomainArbiter as _;
+        let (_dir, arbiter, fake_desktop, server) =
+            operator_test_server_with_arbiter_and_desktop(None).await;
+        let obs = server
+            .control()
+            .observe(CaptureRequest::default())
+            .await
+            .expect("observe succeeds");
+        let status = server.control().status().await.unwrap();
+        let real_key_action = || {
+            crate::control::Update::Ready(crate::control::Action::Key {
+                chord: vec!["a".into()],
+            })
+        };
+        let mk_submit = |seq: u64| IpcRequest::Submit {
+            owner: None,
+            envelope: crate::control::Envelope {
+                session_id: status.session_id.clone(),
+                generation_id: status.generation_id,
+                command_id: format!("d1-cmd-{seq}"),
+                seq,
+                scene_revision: status.scene_revision,
+                observation_id: Some(obs.observation_id),
+            },
+            update: real_key_action(),
+        };
+
+        // 1. Human ManualLock on Local in DomainArbiter -> IpcRequest::Submit MUST be rejected Blocked(Paused) with 0 actions!
+        arbiter
+            .engage_takeover(
+                &[cua_contract::PhysicalDomainKey::Local],
+                cua_contract::ActorOrigin::Human,
+                cua_contract::ControlKind::ManualLock,
+                "human",
+                Some("manual lock".into()),
+            )
+            .unwrap();
+        let locked_resp = server.request(mk_submit(1)).await;
+        assert!(
+            matches!(
+                locked_resp,
+                IpcResponse::Submitted(crate::host::SubmissionOutcome::Rejected(
+                    crate::host::Rejection::Blocked(SessionState::Paused)
+                ))
+            ),
+            "D1: Local ManualLock must block IpcRequest::Submit as Blocked(Paused), got {locked_resp:?}"
+        );
+        assert_eq!(
+            fake_desktop.recorded().len(),
+            0,
+            "D1: ManualLock must deliver 0 primitives to FakeDesktop"
+        );
+
+        // 2. Release ManualLock, engage EmergencyStop -> MUST be rejected Blocked(Terminated) with 0 actions!
+        arbiter
+            .release_takeover(
+                &[cua_contract::PhysicalDomainKey::Local],
+                cua_contract::ActorOrigin::Human,
+                None,
+            )
+            .unwrap();
+        arbiter.engage_emergency_stop("estop".into());
+        let estop_resp = server.request(mk_submit(2)).await;
+        assert!(
+            matches!(
+                estop_resp,
+                IpcResponse::Submitted(crate::host::SubmissionOutcome::Rejected(
+                    crate::host::Rejection::Blocked(SessionState::Terminated)
+                ))
+            ),
+            "D1: EmergencyStop must block IpcRequest::Submit as Blocked(Terminated), got {estop_resp:?}"
+        );
+        assert_eq!(
+            fake_desktop.recorded().len(),
+            0,
+            "D1: EmergencyStop must deliver 0 primitives to FakeDesktop"
+        );
+        arbiter
+            .clear_emergency_stop(cua_contract::ActorOrigin::Human)
+            .unwrap();
+
+        // 3. Another active write holder on Local -> MUST return Busy with 0 actions!
+        let grant = arbiter
+            .try_acquire(
+                "other:writer",
+                &[cua_contract::DomainReservation::write(
+                    cua_contract::PhysicalDomainKey::Local,
+                )],
+            )
+            .unwrap();
+        let busy_resp = server.request(mk_submit(3)).await;
+        assert!(
+            matches!(busy_resp, IpcResponse::Busy { .. }),
+            "D1: active Local write grant must block IpcRequest::Submit as Busy, got {busy_resp:?}"
+        );
+        assert_eq!(
+            fake_desktop.recorded().len(),
+            0,
+            "D1: Busy Local domain must deliver 0 primitives to FakeDesktop"
+        );
+        arbiter.release(grant.grant_id);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // 4. Positive control: once free, Submit executes the real Action::Key and FakeDesktop counts 1 delivery!
+        let fresh_obs = server
+            .control()
+            .observe(CaptureRequest::default())
+            .await
+            .expect("fresh observe");
+        let fresh_status = server.control().status().await.unwrap();
+        let ok_resp = server
+            .request(IpcRequest::Submit {
+                owner: None,
+                envelope: crate::control::Envelope {
+                    session_id: fresh_status.session_id,
+                    generation_id: fresh_status.generation_id,
+                    command_id: "d1-cmd-ok".into(),
+                    seq: fresh_status.next_seq,
+                    scene_revision: fresh_status.scene_revision,
+                    observation_id: Some(fresh_obs.observation_id),
+                },
+                update: real_key_action(),
+            })
+            .await;
+        assert!(
+            matches!(
+                ok_resp,
+                IpcResponse::Submitted(crate::host::SubmissionOutcome::Applied { .. })
+            ),
+            "D1 positive control: unblocked Submit must succeed, got {ok_resp:?}"
+        );
+        assert_eq!(
+            fake_desktop.recorded().len(),
+            1,
+            "D1 positive control: unblocked Submit must execute exactly 1 real action on FakeDesktop, got {:?}",
+            fake_desktop.recorded()
+        );
+    }
+
+    #[tokio::test]
+    async fn r4_01_concurrent_same_submission_id_enqueues_once_and_conflicting_payload_fails() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let gate_r = Arc::clone(&gate);
+        let starts = Arc::new(AtomicU64::new(0));
+        let starts_r = Arc::clone(&starts);
+        let runner = Arc::new(FnOperatorRunner(Arc::new(move |ctx| {
+            let tid = ctx.task_id.0;
+            let n = starts_r.fetch_add(1, Ordering::SeqCst);
+            let g = Arc::clone(&gate_r);
+            Ok(OperatorPreparedRun {
+                engine: OperatorEngine::Byok,
+                binding: None,
+                steer_sink: Arc::new(TestSteerSink::new()),
+                effective_timeout_ms: None,
+                run: Box::pin(async move {
+                    if n == 0 {
+                        g.notified().await;
+                    }
+                    completed_receipt(tid, 0, "done")
+                }),
+            })
+        })));
+
+        let (_dir, _arbiter, server) = operator_test_server_with_arbiter(Some(runner)).await;
+
+        // 1. Concurrent new-session requests sharing the SAME submission_id -> only 1 session/task!
+        let sub_new = Uuid::new_v4();
+        let make_new_req = || OperatorRunRequest {
+            session_id: None,
+            task_id: None,
+            submission_id: Some(sub_new),
+            contract: Some(v2_contract_for_target(
+                "phone:R401",
+                OperatorMode::ReadOnly,
+                OperatorEnginePreference::Byok,
+            )),
+            message: None,
+            delivery_mode: DeliveryMode::Queue,
+            expected_task_id: None,
+            reply_to: None,
+            handoff_from: None,
+        };
+        let (r1, r2) = tokio::join!(
+            server.request(IpcRequest::OperatorRunV2(make_new_req())),
+            server.request(IpcRequest::OperatorRunV2(make_new_req())),
+        );
+        let ack1 = match r1 {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("expected ack1, got {other:?}"),
+        };
+        let ack2 = match r2 {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("expected ack2, got {other:?}"),
+        };
+        assert_eq!(ack1.session_id, ack2.session_id);
+        assert_eq!(ack1.task_id, ack2.task_id);
+        assert_eq!(starts.load(Ordering::SeqCst), 1, "must start only once");
+
+        // 2. Concurrent queue requests with SAME submission_id & SAME payload -> only 1 queued turn!
+        let sub_q = Uuid::new_v4();
+        let make_q_req = |msg: &str| OperatorRunRequest {
+            session_id: Some(ack1.session_id),
+            task_id: None,
+            submission_id: Some(sub_q),
+            contract: None,
+            message: Some(msg.to_owned()),
+            delivery_mode: DeliveryMode::Queue,
+            expected_task_id: None,
+            reply_to: None,
+            handoff_from: None,
+        };
+        let (q1, q2) = tokio::join!(
+            server.request(IpcRequest::OperatorRunV2(make_q_req("check status"))),
+            server.request(IpcRequest::OperatorRunV2(make_q_req("check status"))),
+        );
+        let qa1 = match q1 {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("expected qa1, got {other:?}"),
+        };
+        let qa2 = match q2 {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("expected qa2, got {other:?}"),
+        };
+        assert_eq!(qa1.task_id, qa2.task_id, "same submission_id must return same queued task_id");
+        let sess_summary = server
+            .operator_store()
+            .unwrap()
+            .load_session_summary(ack1.session_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sess_summary.queued.len(), 1, "R4-01: duplicate concurrent submission must enqueue only once");
+
+        // 3. Same submission_id with DIFFERENT payload -> id_conflict!
+        let conflict = server
+            .request(IpcRequest::OperatorRunV2(make_q_req("DIFFERENT payload")))
+            .await;
+        assert!(
+            matches!(conflict, IpcResponse::Error { ref code, .. } if code == "id_conflict"),
+            "R4-01: different payload with same submission_id must return id_conflict, got {conflict:?}"
+        );
+
+        gate.notify_one();
+        let _ = wait_task_finished(&server, qa1.task_id).await;
+    }
+
+    #[tokio::test]
+    async fn r4_02_persist_failure_rolls_back_memory_and_never_spawns() {
+        let executed = Arc::new(AtomicU64::new(0));
+        let executed_r = Arc::clone(&executed);
+        let runner = Arc::new(FnOperatorRunner(Arc::new(move |ctx| {
+            let tid = ctx.task_id.0;
+            let ex = Arc::clone(&executed_r);
+            Ok(OperatorPreparedRun {
+                engine: OperatorEngine::Byok,
+                binding: None,
+                steer_sink: Arc::new(TestSteerSink::new()),
+                effective_timeout_ms: None,
+                run: Box::pin(async move {
+                    ex.fetch_add(1, Ordering::SeqCst);
+                    completed_receipt(tid, 0, "done")
+                }),
+            })
+        })));
+
+        let (dir, _arbiter, server) = operator_test_server_with_arbiter(Some(runner)).await;
+        // Initialize store, then install a deterministic SQLite trigger simulating disk-full on turns INSERT.
+        let _ = server.operator_store().unwrap();
+        let db_path = dir.path().join("run").join("operator").join("index.sqlite3");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_turns_insert BEFORE INSERT ON turns BEGIN SELECT RAISE(ABORT, 'simulated disk full'); END;",
+            )
+            .unwrap();
+        }
+
+        let failed = server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: None,
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(v2_contract_for_target(
+                    "phone:R402",
+                    OperatorMode::Execute,
+                    OperatorEnginePreference::Byok,
+                )),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await;
+        assert!(
+            matches!(failed, IpcResponse::Error { ref code, .. } if code == "store_unavailable"),
+            "R4-02: persistence failure must return real store_unavailable error, got {failed:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            executed.load(Ordering::SeqCst),
+            0,
+            "R4-02: failed pre-spawn persistence must NEVER spawn runner"
+        );
+
+        // Drop the simulated disk-full trigger: because memory + DomainArbiter grant rolled back,
+        // the next launch on phone:R402 must succeed immediately with zero resource_busy leak!
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch("DROP TRIGGER fail_turns_insert;").unwrap();
+        }
+        let ok = server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: None,
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(v2_contract_for_target(
+                    "phone:R402",
+                    OperatorMode::Execute,
+                    OperatorEnginePreference::Byok,
+                )),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await;
+        let ack = match ok {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("expected clean launch after rollback, got {other:?}"),
+        };
+        let _ = wait_task_finished(&server, ack.task_id).await;
+        assert_eq!(executed.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn r4_03_steer_delivery_mapping_and_inner_timeout_records_unknown_not_rejected() {
+        struct ConfigurableSteerSink {
+            mode: std::sync::Mutex<Result<SteerDelivery, OperatorSteerError>>,
+        }
+        impl OperatorSteerSink for ConfigurableSteerSink {
+            fn steer(
+                &self,
+                _cmd: OperatorSteerCommand,
+            ) -> BoxFuture<'_, Result<SteerDelivery, OperatorSteerError>> {
+                let res = self.mode.lock().unwrap().clone();
+                Box::pin(async move { res })
+            }
+        }
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let gate_r = Arc::clone(&gate);
+        let sink = Arc::new(ConfigurableSteerSink {
+            mode: std::sync::Mutex::new(Ok(SteerDelivery::Queued)),
+        });
+        let sink_r = Arc::clone(&sink);
+        let runner = Arc::new(FnOperatorRunner(Arc::new(move |ctx| {
+            let tid = ctx.task_id.0;
+            let g = Arc::clone(&gate_r);
+            Ok(OperatorPreparedRun {
+                engine: OperatorEngine::Byok,
+                binding: None,
+                steer_sink: Arc::clone(&sink_r) as Arc<dyn OperatorSteerSink>,
+                effective_timeout_ms: None,
+                run: Box::pin(async move {
+                    g.notified().await;
+                    completed_receipt(tid, 2, "done")
+                }),
+            })
+        })));
+
+        let (_dir, _arbiter, server) = operator_test_server_with_arbiter(Some(runner)).await;
+        let started = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: None,
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(v2_contract_for_target(
+                    "phone:R403",
+                    OperatorMode::ReadOnly,
+                    OperatorEnginePreference::Byok,
+                )),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+
+        // 1. SteerDelivery::Queued -> SubmissionDelivery::Stored (NOT Forwarded!).
+        let s1 = Uuid::new_v4();
+        let r1 = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: Some(started.session_id),
+                task_id: None,
+                submission_id: Some(s1),
+                contract: None,
+                message: Some("steer queued".into()),
+                delivery_mode: DeliveryMode::Steer,
+                expected_task_id: Some(started.task_id),
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(r1.delivery, SubmissionDelivery::Stored);
+
+        // 2. SteerDelivery::Forwarded -> SubmissionDelivery::Forwarded (NOT Applied!).
+        *sink.mode.lock().unwrap() = Ok(SteerDelivery::Forwarded);
+        let s2 = Uuid::new_v4();
+        let r2 = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: Some(started.session_id),
+                task_id: None,
+                submission_id: Some(s2),
+                contract: None,
+                message: Some("steer forwarded".into()),
+                delivery_mode: DeliveryMode::Steer,
+                expected_task_id: Some(started.task_id),
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(r2.delivery, SubmissionDelivery::Forwarded);
+
+        // 3. Inner 5s `steer_timeout` error -> MUST record Steered + Unknown (NEVER Rejected!).
+        *sink.mode.lock().unwrap() = Err(OperatorSteerError::new("steer_timeout", "inner 5s timeout"));
+        let s3 = Uuid::new_v4();
+        let r3 = server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: Some(started.session_id),
+                task_id: None,
+                submission_id: Some(s3),
+                contract: None,
+                message: Some("steer timeout".into()),
+                delivery_mode: DeliveryMode::Steer,
+                expected_task_id: Some(started.task_id),
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await;
+        assert!(matches!(r3, IpcResponse::Error { ref code, .. } if code == "steer_timeout"));
+        let rec3 = server
+            .operator_store()
+            .unwrap()
+            .lookup_submission(s3)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec3.disposition, SubmissionDisposition::Steered);
+        assert_eq!(
+            rec3.delivery,
+            SubmissionDelivery::Unknown,
+            "R4-03: inner steer_timeout must persist Unknown, NEVER Rejected"
+        );
+
+        // 4. Explicit pre-delivery rejection (`steer_queue_full`) -> Rejected + Rejected.
+        *sink.mode.lock().unwrap() = Err(OperatorSteerError::new("steer_queue_full", "queue full"));
+        let s4 = Uuid::new_v4();
+        let _ = server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: Some(started.session_id),
+                task_id: None,
+                submission_id: Some(s4),
+                contract: None,
+                message: Some("steer rejected".into()),
+                delivery_mode: DeliveryMode::Steer,
+                expected_task_id: Some(started.task_id),
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await;
+        let rec4 = server
+            .operator_store()
+            .unwrap()
+            .lookup_submission(s4)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec4.disposition, SubmissionDisposition::Rejected);
+        assert_eq!(rec4.delivery, SubmissionDelivery::Rejected);
+
+        gate.notify_one();
+        let _ = wait_task_finished(&server, started.task_id).await;
+    }
+
+    #[tokio::test]
+    async fn r4_04_cancel_during_dequeue_resolve_resources_and_late_steer_never_reverts_cancelling() {
+        struct SlowSteerSink {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        impl OperatorSteerSink for SlowSteerSink {
+            fn steer(
+                &self,
+                _cmd: OperatorSteerCommand,
+            ) -> BoxFuture<'_, Result<SteerDelivery, OperatorSteerError>> {
+                let entered = Arc::clone(&self.entered);
+                let release = Arc::clone(&self.release);
+                Box::pin(async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    Ok(SteerDelivery::Forwarded)
+                })
+            }
+        }
+
+        struct SlowResolveRunner {
+            b_resolutions: AtomicU64,
+            gate_a: Arc<tokio::sync::Notify>,
+            resolve_entered: Arc<tokio::sync::Notify>,
+            resolve_release: Arc<tokio::sync::Notify>,
+            steer_entered: Arc<tokio::sync::Notify>,
+            steer_release: Arc<tokio::sync::Notify>,
+            b_prepared: Arc<AtomicU64>,
+        }
+        impl OperatorRunner for SlowResolveRunner {
+            fn resolve_resources(
+                &self,
+                contract: &OperatorTaskContract,
+                _config: &AppConfig,
+            ) -> BoxFuture<'static, Result<Vec<ResourceReservation>, OperatorStartError>> {
+                let res = contract.static_resource_reservations();
+                // The first resolution pins the queued domains; block only the launch recheck.
+                if contract.goal == "TASK_B_SLOW_RESOLVE"
+                    && self.b_resolutions.fetch_add(1, Ordering::SeqCst) == 1
+                {
+                    let entered = Arc::clone(&self.resolve_entered);
+                    let release = Arc::clone(&self.resolve_release);
+                    return Box::pin(async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        Ok(res)
+                    });
+                }
+                Box::pin(async move { Ok(res) })
+            }
+
+            fn prepare(
+                &self,
+                ctx: OperatorRunContext,
+            ) -> Result<OperatorPreparedRun, OperatorStartError> {
+                if ctx.contract.goal == "TASK_B_SLOW_RESOLVE" {
+                    self.b_prepared.fetch_add(1, Ordering::SeqCst);
+                }
+                let tid = ctx.task_id.0;
+                let g = Arc::clone(&self.gate_a);
+                let cancel = ctx.cancel.clone();
+                let sink = Arc::new(SlowSteerSink {
+                    entered: Arc::clone(&self.steer_entered),
+                    release: Arc::clone(&self.steer_release),
+                });
+                Ok(OperatorPreparedRun {
+                    engine: OperatorEngine::Byok,
+                    binding: None,
+                    steer_sink: sink,
+                    effective_timeout_ms: None,
+                    run: Box::pin(async move {
+                        g.notified().await;
+                        if cancel.is_cancelled() {
+                            let mut r = completed_receipt(tid, 0, "cancelled");
+                            r.status = OperatorStatus::Cancelled;
+                            r.completed = false;
+                            r.verified = false;
+                            return r;
+                        }
+                        completed_receipt(tid, 0, "done")
+                    }),
+                })
+            }
+        }
+
+        let gate_a = Arc::new(tokio::sync::Notify::new());
+        let resolve_entered = Arc::new(tokio::sync::Notify::new());
+        let resolve_release = Arc::new(tokio::sync::Notify::new());
+        let steer_entered = Arc::new(tokio::sync::Notify::new());
+        let steer_release = Arc::new(tokio::sync::Notify::new());
+        let b_prepared = Arc::new(AtomicU64::new(0));
+        let runner = Arc::new(SlowResolveRunner {
+            b_resolutions: AtomicU64::new(0),
+            gate_a: Arc::clone(&gate_a),
+            resolve_entered: Arc::clone(&resolve_entered),
+            resolve_release: Arc::clone(&resolve_release),
+            steer_entered: Arc::clone(&steer_entered),
+            steer_release: Arc::clone(&steer_release),
+            b_prepared: Arc::clone(&b_prepared),
+        });
+
+        let (_dir, _arbiter, server) = operator_test_server_with_arbiter(Some(runner)).await;
+
+        // Part 1: Cancel queued task B WHILE it is dequeued and blocked inside `resolve_resources`!
+        let a_ack = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: None,
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(v2_contract_for_target(
+                    "phone:R404",
+                    OperatorMode::ReadOnly,
+                    OperatorEnginePreference::Byok,
+                )),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+        let mut c_b = v2_contract_for_target(
+            "phone:R404",
+            OperatorMode::Execute,
+            OperatorEnginePreference::Byok,
+        );
+        c_b.goal = "TASK_B_SLOW_RESOLVE".into();
+        let b_ack = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: Some(a_ack.session_id),
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(c_b),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+        // Finish A -> B pops from SQLite and blocks inside `resolve_resources`.
+        gate_a.notify_one();
+        resolve_entered.notified().await;
+        // Cancel B during the `resolve_resources` window!
+        let cancel_b = server
+            .request(IpcRequest::OperatorControlV2(OperatorControlV2::Cancel {
+                task_id: b_ack.task_id,
+            }))
+            .await;
+        assert!(
+            matches!(
+                cancel_b,
+                IpcResponse::OperatorControlV2(OperatorControlV2Response::Cancel(_))
+            ),
+            "R4-04: cancel during resolve_resources must succeed, got {cancel_b:?}"
+        );
+        let b_finished = wait_task_finished(&server, b_ack.task_id).await;
+        assert_eq!(b_finished.receipt.unwrap().status, OperatorStatus::Cancelled);
+        assert_eq!(
+            b_prepared.load(Ordering::SeqCst),
+            0,
+            "R4-04: cancelled dequeued turn must NEVER reach prepare/execute"
+        );
+
+        // Part 2: Late steer ACK while turn is Cancelling MUST NOT bump rev or revert to Running!
+        let c_ack = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: None,
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(v2_contract_for_target(
+                    "phone:R404B",
+                    OperatorMode::ReadOnly,
+                    OperatorEnginePreference::Byok,
+                )),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+        let steer_sub = Uuid::new_v4();
+        let server_steer = server.clone();
+        let steer_task = tokio::spawn(async move {
+            server_steer
+                .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                    session_id: Some(c_ack.session_id),
+                    task_id: None,
+                    submission_id: Some(steer_sub),
+                    contract: None,
+                    message: Some("late steer".into()),
+                    delivery_mode: DeliveryMode::Steer,
+                    expected_task_id: Some(c_ack.task_id),
+                    reply_to: None,
+                    handoff_from: None,
+                }))
+                .await
+        });
+        steer_entered.notified().await;
+        // Cancel C while steer is in flight!
+        let _ = server
+            .request(IpcRequest::OperatorControlV2(OperatorControlV2::Cancel {
+                task_id: c_ack.task_id,
+            }))
+            .await;
+        // Release the late steer ACK!
+        steer_release.notify_one();
+        let steer_resp = steer_task.await.unwrap();
+        assert!(
+            matches!(steer_resp, IpcResponse::Error { ref code, .. } if code == "task_cancelling"),
+            "R4-04: late steer ACK must NOT return state=Running, got {steer_resp:?}"
+        );
+        let c_mid = server
+            .operator_status_view(JobRef(c_ack.task_id), 0, None)
+            .unwrap();
+        assert_eq!(c_mid.state, TaskState::Cancelling);
+        assert_eq!(c_mid.rev, 0, "R4-04: late steer ACK must keep old rev=0");
+        let sub_view = server
+            .operator_store()
+            .unwrap()
+            .lookup_submission(steer_sub)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sub_view.disposition, SubmissionDisposition::Steered);
+        assert_eq!(
+            sub_view.delivery,
+            SubmissionDelivery::Forwarded,
+            "R4-04: actual steer transport delivery must still be preserved on submission"
+        );
+        gate_a.notify_one();
+        let _ = wait_task_finished(&server, c_ack.task_id).await;
+    }
+
+    #[tokio::test]
+    async fn r4_05_fifo_continues_after_head_failure_timeout_from_admission_and_omitted_model_inherits_latest() {
+        let gate_a = Arc::new(tokio::sync::Notify::new());
+        let gate_blocker = Arc::new(tokio::sync::Notify::new());
+        let seen_models = Arc::new(std::sync::Mutex::new(Vec::<(String, Option<String>)>::new()));
+        let gate_a_r = Arc::clone(&gate_a);
+        let gate_b_r = Arc::clone(&gate_blocker);
+        let seen_r = Arc::clone(&seen_models);
+
+        let runner = Arc::new(FnOperatorRunner(Arc::new(move |ctx| {
+            let tid = ctx.task_id.0;
+            let goal = ctx.contract.goal.clone();
+            let model = ctx.contract.model.clone();
+            seen_r.lock().unwrap().push((goal.clone(), model.clone()));
+            let ga = Arc::clone(&gate_a_r);
+            let gb = Arc::clone(&gate_b_r);
+            let resolved_model = model.clone().unwrap_or_else(|| "M1".into());
+            let binding = BindingReport {
+                requested: crate::daemon::operator::RequestedBinding::default(),
+                resolved: crate::daemon::operator::ResolvedBinding {
+                    engine: OperatorEngine::Byok,
+                    provider: Some("openai".into()),
+                    model: resolved_model.clone(),
+                    reasoning_effort: None,
+                    source: "explicit".into(),
+                },
+                wire: crate::daemon::operator::WireBinding {
+                    protocol: Some("responses".into()),
+                    model: Some(resolved_model.clone()),
+                    reasoning_effort: None,
+                },
+                confirmed: Some(crate::daemon::operator::ConfirmedBinding {
+                    model: Some(resolved_model),
+                    reasoning_effort: None,
+                    session_id: None,
+                }),
+                adjustments: Vec::new(),
+                context_fidelity: crate::daemon::operator::ContextFidelity::None,
+            };
+            Ok(OperatorPreparedRun {
+                engine: OperatorEngine::Byok,
+                binding: Some(binding.clone()),
+                steer_sink: Arc::new(TestSteerSink::new()),
+                effective_timeout_ms: None,
+                run: Box::pin(async move {
+                    if goal == "A_HOLD" {
+                        ga.notified().await;
+                    } else if goal == "HOLD_BUSY" {
+                        gb.notified().await;
+                    }
+                    let mut r = completed_receipt(tid, 0, &goal);
+                    r.binding = Some(binding);
+                    r
+                }),
+            })
+        })));
+
+        let (_dir, _arbiter, server) = operator_test_server_with_arbiter(Some(runner)).await;
+
+        // Hold phone:BUSY in another session so queued B fails with resource_busy.
+        let mut c_busy = v2_contract_for_target(
+            "phone:BUSY",
+            OperatorMode::Execute,
+            OperatorEnginePreference::Byok,
+        );
+        c_busy.goal = "HOLD_BUSY".into();
+        let busy_ack = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: None,
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(c_busy),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+
+        // Start session S with A_HOLD on model M1.
+        let mut c_a = v2_contract_for_target(
+            "phone:FREE",
+            OperatorMode::ReadOnly,
+            OperatorEnginePreference::Byok,
+        );
+        c_a.goal = "A_HOLD".into();
+        c_a.provider = Some("openai".into());
+        c_a.model = Some("M1".into());
+        let a_ack = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: None,
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(c_a),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+
+        // Queue B1 (targets phone:BUSY -> fails resource_busy at dequeue).
+        let mut c_b1 = v2_contract_for_target(
+            "phone:BUSY",
+            OperatorMode::Execute,
+            OperatorEnginePreference::Byok,
+        );
+        c_b1.goal = "B1_BUSY".into();
+        let b1_ack = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: Some(a_ack.session_id),
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(c_b1),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+
+        // Queue B2 (explicit timeout_ms = 50 -> expires while waiting for A_HOLD!).
+        let mut c_b2 = v2_contract_for_target(
+            "phone:FREE",
+            OperatorMode::ReadOnly,
+            OperatorEnginePreference::Byok,
+        );
+        c_b2.goal = "B2_EXPIRED".into();
+        c_b2.budget = Some(crate::daemon::OperatorBudget {
+            timeout_ms: Some(50),
+            max_cost_micro_usd: None,
+        });
+        let b2_ack = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: Some(a_ack.session_id),
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(c_b2),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+
+        // Queue B3 (explicit model = M2 -> updates session settled model to M2).
+        let mut c_b3 = v2_contract_for_target(
+            "phone:FREE",
+            OperatorMode::ReadOnly,
+            OperatorEnginePreference::Byok,
+        );
+        c_b3.goal = "B3_SWITCH_M2".into();
+        c_b3.model = Some("M2".into());
+        let b3_ack = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: Some(a_ack.session_id),
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(c_b3),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+
+        // Queue C (OMITS model -> MUST inherit M2 at dequeue time, NEVER drift back to M1!).
+        let mut c_c = v2_contract_for_target(
+            "phone:FREE",
+            OperatorMode::ReadOnly,
+            OperatorEnginePreference::Byok,
+        );
+        c_c.goal = "C_INHERIT_LATEST".into();
+        c_c.model = None;
+        let c_ack = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: Some(a_ack.session_id),
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(c_c),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+
+        // Wait >80ms so B2's 50ms admission-time budget expires before A_HOLD finishes!
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        gate_a.notify_one();
+
+        // Without sending ANY additional request: B1 fails resource_busy, B2 fails timeout (0 exec),
+        // B3 runs on M2, and C runs automatically on M2!
+        let b1_v = wait_task_finished(&server, b1_ack.task_id).await;
+        assert_eq!(b1_v.receipt.unwrap().blocker.unwrap().code, "resource_busy");
+        let b2_v = wait_task_finished(&server, b2_ack.task_id).await;
+        assert_eq!(b2_v.receipt.unwrap().blocker.unwrap().code, "timeout");
+        let b3_v = wait_task_finished(&server, b3_ack.task_id).await;
+        assert_eq!(b3_v.receipt.unwrap().status, OperatorStatus::Completed);
+        let c_v = wait_task_finished(&server, c_ack.task_id).await;
+        assert_eq!(c_v.receipt.unwrap().status, OperatorStatus::Completed);
+
+        let models = seen_models.lock().unwrap().clone();
+        assert!(
+            !models.iter().any(|(g, _)| g == "B2_EXPIRED"),
+            "R4-05: expired queued turn must have 0 executions"
+        );
+        let c_seen = models
+            .iter()
+            .find(|(g, _)| g == "C_INHERIT_LATEST")
+            .expect("C must have executed automatically");
+        assert_eq!(
+            c_seen.1.as_deref(),
+            Some("M2"),
+            "R4-05: queued turn omitting model must inherit latest settled M2, not drift back to M1"
+        );
+
+        gate_blocker.notify_one();
+        let _ = wait_task_finished(&server, busy_ack.task_id).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn r4_06_cleanup_grace_timeout_preserves_prefix_and_unknown_delivery_blocks_queued_write() {
+        let unblock_hung = Arc::new(tokio::sync::Notify::new());
+        let unblock_r = Arc::clone(&unblock_hung);
+        let write_runs = Arc::new(AtomicU64::new(0));
+        let write_runs_r = Arc::clone(&write_runs);
+        let mcp_write_runs = Arc::new(AtomicU64::new(0));
+        let mcp_write_runs_r = Arc::clone(&mcp_write_runs);
+        let mcp_readonly_runs = Arc::new(AtomicU64::new(0));
+        let mcp_readonly_runs_r = Arc::clone(&mcp_readonly_runs);
+        let observe_runs = Arc::new(AtomicU64::new(0));
+        let observe_runs_r = Arc::clone(&observe_runs);
+
+        let runner = Arc::new(FnOperatorRunner(Arc::new(move |ctx| {
+            let tid = ctx.task_id.0;
+            let goal = ctx.contract.goal.clone();
+            let unblock = Arc::clone(&unblock_r);
+            let wr = Arc::clone(&write_runs_r);
+            let mwr = Arc::clone(&mcp_write_runs_r);
+            let mrr = Arc::clone(&mcp_readonly_runs_r);
+            let or = Arc::clone(&observe_runs_r);
+            // Authoritative tracker (like OperatorActionDeliveryTracker in apps/rust-cua)
+            // — note ZERO `trace_sink` events are emitted, proving SkyDive actions are preserved
+            // straight from `ctx.delivery_snapshot` without any trace-log inference!
+            let live_deliveries: Arc<
+                std::sync::Mutex<Vec<crate::daemon::operator::ActionDeliveryRecord>>,
+            > = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let live_for_snap = Arc::clone(&live_deliveries);
+            ctx.delivery_snapshot.set(Arc::new(move || {
+                let records = live_for_snap
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                crate::daemon::operator::OperatorDeliverySnapshot::from_records(records)
+            }));
+            let eng = if ctx.contract.requires_skydive() {
+                OperatorEngine::Skydive
+            } else {
+                OperatorEngine::Byok
+            };
+            let binding = BindingReport {
+                requested: crate::daemon::operator::RequestedBinding::default(),
+                resolved: crate::daemon::operator::ResolvedBinding {
+                    engine: eng,
+                    provider: Some(if eng == OperatorEngine::Skydive { "skydive" } else { "openai" }.into()),
+                    model: if eng == OperatorEngine::Skydive { "sd-fast" } else { "gpt-5" }.into(),
+                    reasoning_effort: None,
+                    source: "explicit".into(),
+                },
+                wire: crate::daemon::operator::WireBinding {
+                    protocol: Some(if eng == OperatorEngine::Skydive { "realtime" } else { "responses" }.into()),
+                    model: Some(if eng == OperatorEngine::Skydive { "sd-fast" } else { "gpt-5" }.into()),
+                    reasoning_effort: None,
+                },
+                confirmed: None,
+                adjustments: Vec::new(),
+                context_fidelity: crate::daemon::operator::ContextFidelity::None,
+            };
+            Ok(OperatorPreparedRun {
+                engine: eng,
+                binding: Some(binding),
+                steer_sink: Arc::new(TestSteerSink::new()),
+                effective_timeout_ms: Some(if goal == "HANG_WITH_PREFIX" { 1_000 } else { 10_000 }),
+                run: Box::pin(async move {
+                    if goal == "HANG_WITH_PREFIX" {
+                        {
+                            let mut recs = live_deliveries.lock().unwrap();
+                            recs.push(crate::daemon::operator::ActionDeliveryRecord {
+                                call_id: "skydive_click#1".into(),
+                                action_index: 0,
+                                target: "phone:R406".into(),
+                                delivery: crate::daemon::operator::ActionDeliveryStatus::DeliveredUnverified,
+                                retry: crate::daemon::operator::ActionRetrySafety::Unsafe,
+                                next: Some("read_only_verify".into()),
+                                detail: Some("tapped button".into()),
+                            });
+                            recs.push(crate::daemon::operator::ActionDeliveryRecord {
+                                call_id: "skydive_click#2".into(),
+                                action_index: 0,
+                                target: "phone:R406".into(),
+                                delivery: crate::daemon::operator::ActionDeliveryStatus::DeliveryUncertain,
+                                retry: crate::daemon::operator::ActionRetrySafety::Unsafe,
+                                next: Some("read_only_verify_before_retry".into()),
+                                detail: Some("in-flight hang".into()),
+                            });
+                        }
+                        unblock.notified().await;
+                        return completed_receipt(tid, 0, "late exit");
+                    }
+                    if goal == "SETTLE_UNKNOWN" {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        let mut r = completed_receipt(tid, 0, "settled with unknown delivery");
+                        r.has_unknown_delivery = true;
+                        r.verified = false;
+                        return r;
+                    }
+                    if goal == "QUEUED_WRITE_AFTER_UNKNOWN" {
+                        wr.fetch_add(1, Ordering::SeqCst);
+                    } else if goal == "QUEUED_MCP_EXECUTE_AFTER_UNKNOWN" {
+                        mwr.fetch_add(1, Ordering::SeqCst);
+                    } else if goal == "QUEUED_MCP_READONLY_AFTER_UNKNOWN" {
+                        mrr.fetch_add(1, Ordering::SeqCst);
+                    } else if goal == "QUEUED_OBSERVE_AFTER_UNKNOWN" {
+                        or.fetch_add(1, Ordering::SeqCst);
+                    }
+                    completed_receipt(tid, 0, &goal)
+                }),
+            })
+        })));
+
+        let (_dir, _arbiter, server) = operator_test_server_with_arbiter(Some(runner)).await;
+
+        // Part 1: SkyDive cleanup grace timeout (ZERO trace_sink events) reads authoritative
+        // `delivery_snapshot` and preserves real executed prefix + uncertain step + targets + binding!
+        let mut c1 = v2_contract_for_target(
+            "phone:R406",
+            OperatorMode::Execute,
+            OperatorEnginePreference::Skydive,
+        );
+        c1.goal = "HANG_WITH_PREFIX".into();
+        let h_ack = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: None,
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(c1),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+        tokio::time::advance(Duration::from_secs(2)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_secs(16)).await;
+        let hv = {
+            let mut v = server
+                .operator_status_view(JobRef(h_ack.task_id), 0, None)
+                .unwrap();
+            for _ in 0..400 {
+                if v.receipt.is_some() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+                std::thread::sleep(Duration::from_millis(5));
+                v = server
+                    .operator_status_view(JobRef(h_ack.task_id), 0, None)
+                    .unwrap();
+            }
+            v
+        };
+        let hr = hv.receipt.unwrap();
+        assert_eq!(hr.blocker.as_ref().unwrap().code, "cleanup_unconfirmed");
+        assert!(hr.has_unknown_delivery, "R4-06: cleanup_unconfirmed must set has_unknown_delivery=true");
+        assert_eq!(hr.targets.len(), 1);
+        assert_eq!(hr.targets[0].target, "phone:R406");
+        assert!(hr.binding.is_some(), "R4-06: cleanup_unconfirmed must preserve binding");
+        assert_eq!(hr.actions_planned, 2);
+        assert_eq!(hr.actions_executed, 1, "R4-06: 1 delivered + 1 uncertain from authoritative snapshot");
+        assert_eq!(hr.action_deliveries.len(), 2);
+        assert_eq!(
+            hr.action_deliveries[0].delivery,
+            crate::daemon::operator::ActionDeliveryStatus::DeliveredUnverified
+        );
+        assert_eq!(
+            hr.action_deliveries[1].delivery,
+            crate::daemon::operator::ActionDeliveryStatus::DeliveryUncertain
+        );
+        unblock_hung.notify_one();
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+
+        // Part 2: Turn settling normally with `has_unknown_delivery=true` aborts BOTH physical WRITE
+        // turns AND `target: null` MCP-only Execute turns, while still allowing read-only & Observe!
+        let mut c2 = v2_contract_for_target(
+            "phone:R406B",
+            OperatorMode::Execute,
+            OperatorEnginePreference::Byok,
+        );
+        c2.goal = "SETTLE_UNKNOWN".into();
+        let s2 = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: None,
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(c2),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+        let mut qw = v2_contract_for_target(
+            "phone:R406B",
+            OperatorMode::Execute,
+            OperatorEnginePreference::Byok,
+        );
+        qw.goal = "QUEUED_WRITE_AFTER_UNKNOWN".into();
+        let qw_ack = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: Some(s2.session_id),
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(qw),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+        // `target: null` MCP-only Execute turn (no physical write domain, yet carries Execute write intent!)
+        let mut q_mcp_exec = v2_contract_for_target(
+            "phone:R406B",
+            OperatorMode::Execute,
+            OperatorEnginePreference::Byok,
+        );
+        q_mcp_exec.target = Some(None);
+        q_mcp_exec.tools = Some(vec!["mcp:github".into()]);
+        q_mcp_exec.goal = "QUEUED_MCP_EXECUTE_AFTER_UNKNOWN".into();
+        let q_mcp_exec_ack = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: Some(s2.session_id),
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(q_mcp_exec),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+        // `target: null` MCP-only ReadOnly turn (must still execute cleanly!)
+        let mut q_mcp_ro = v2_contract_for_target(
+            "phone:R406B",
+            OperatorMode::ReadOnly,
+            OperatorEnginePreference::Byok,
+        );
+        q_mcp_ro.target = Some(None);
+        q_mcp_ro.tools = Some(vec!["mcp:github".into()]);
+        q_mcp_ro.goal = "QUEUED_MCP_READONLY_AFTER_UNKNOWN".into();
+        let q_mcp_ro_ack = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: Some(s2.session_id),
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(q_mcp_ro),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+        let mut qo = v2_contract_for_target(
+            "phone:R406B",
+            OperatorMode::Observe,
+            OperatorEnginePreference::Byok,
+        );
+        qo.goal = "QUEUED_OBSERVE_AFTER_UNKNOWN".into();
+        let qo_ack = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: Some(s2.session_id),
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(qo),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+        tokio::time::advance(Duration::from_millis(100)).await;
+        let wait_paused = |tid: Uuid| {
+            let s = server.clone();
+            async move {
+                let mut v = s.operator_status_view(JobRef(tid), 0, None).unwrap();
+                for _ in 0..400 {
+                    if v.state == TaskState::Finished {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                    std::thread::sleep(Duration::from_millis(5));
+                    v = s.operator_status_view(JobRef(tid), 0, None).unwrap();
+                }
+                v
+            }
+        };
+        let qw_view = wait_paused(qw_ack.task_id).await;
+        assert_eq!(qw_view.state, TaskState::Finished);
+        assert_eq!(
+            qw_view.receipt.unwrap().blocker.unwrap().code,
+            "unknown_prior_delivery"
+        );
+        let q_mcp_exec_view = wait_paused(q_mcp_exec_ack.task_id).await;
+        assert_eq!(q_mcp_exec_view.state, TaskState::Finished);
+        assert_eq!(
+            q_mcp_exec_view.receipt.unwrap().blocker.unwrap().code,
+            "unknown_prior_delivery",
+            "R4-06: target:null MCP-only Execute turn must NOT bypass unknown_prior_delivery protection"
+        );
+        let q_mcp_ro_view = wait_paused(q_mcp_ro_ack.task_id).await;
+        assert_eq!(q_mcp_ro_view.state, TaskState::Finished);
+        assert_eq!(q_mcp_ro_view.receipt.unwrap().status, OperatorStatus::Completed);
+        let qo_view = wait_paused(qo_ack.task_id).await;
+        assert_eq!(qo_view.state, TaskState::Finished);
+        assert_eq!(qo_view.receipt.unwrap().status, OperatorStatus::Completed);
+        assert_eq!(write_runs.load(Ordering::SeqCst), 0);
+        assert_eq!(mcp_write_runs.load(Ordering::SeqCst), 0);
+        assert_eq!(mcp_readonly_runs.load(Ordering::SeqCst), 1);
+        assert_eq!(observe_runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn r4_18_hot_and_cold_progress_cursor_unified_across_eviction_64_events_and_restart() {
+        let runner = Arc::new(FnOperatorRunner(Arc::new(|ctx| {
+            let tid = ctx.task_id.0;
+            let goal = ctx.contract.goal.clone();
+            let progress = ctx.progress;
+            let trace_sink = ctx.trace_sink;
+            Ok(OperatorPreparedRun {
+                engine: OperatorEngine::Byok,
+                binding: None,
+                steer_sink: Arc::new(TestSteerSink::new()),
+                effective_timeout_ms: None,
+                run: Box::pin(async move {
+                    if goal == "TARGET_70" {
+                        for i in 1..=70 {
+                            (progress)(format!("step-{i}"));
+                            if i % 10 == 0
+                                && let Some(ref sink) = trace_sink
+                            {
+                                (sink)(OperatorTraceEventInput {
+                                    task_id: tid,
+                                    rev: 0,
+                                    kind: "tool_call".into(),
+                                    summary: format!("tool-{i}"),
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                    } else {
+                        for i in 1..=15 {
+                            (progress)(format!("noise-{i}"));
+                        }
+                    }
+                    completed_receipt(tid, 0, &goal)
+                }),
+            })
+        })));
+
+        let (dir, _arbiter, server) = operator_test_server_with_arbiter(Some(runner)).await;
+
+        // First create >100 global SQLite events on distracting tasks so global seq >> 100!
+        for idx in 0..8 {
+            let tid = Uuid::new_v4();
+            let mut c = v2_contract_for_target(
+                &format!("phone:NOISE{idx}"),
+                OperatorMode::Observe,
+                OperatorEnginePreference::Byok,
+            );
+            c.goal = format!("NOISE_{idx}");
+            let _ = server
+                .request(IpcRequest::OperatorStart {
+                    task_id: JobRef(tid),
+                    contract: c,
+                })
+                .await;
+            let _ = wait_task_finished(&server, tid).await;
+        }
+
+        // Now run TARGET_70 (70 progress events + tool_call/turn_started/turn_finished trace events).
+        let target_tid = Uuid::new_v4();
+        let mut c_target = v2_contract_for_target(
+            "phone:T70",
+            OperatorMode::Observe,
+            OperatorEnginePreference::Byok,
+        );
+        c_target.goal = "TARGET_70".into();
+        let _ = server
+            .request(IpcRequest::OperatorStart {
+                task_id: JobRef(target_tid),
+                contract: c_target,
+            })
+            .await;
+        let _ = wait_task_finished(&server, target_tid).await;
+
+        // Hot cache read at after_seq=65 -> seq 66..=70, last_seq=70.
+        let hot_tail = server
+            .operator_status_view(JobRef(target_tid), 65, None)
+            .unwrap();
+        assert_eq!(hot_tail.last_seq, 70);
+        assert!(!hot_tail.gap);
+        assert_eq!(
+            hot_tail.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![66, 67, 68, 69, 70]
+        );
+        assert_eq!(hot_tail.events[0].message, "step-66");
+
+        // Evict TARGET_70 from the 8-item RECENT_JOBS hot ring by running 9 more tasks!
+        for idx in 0..9 {
+            let tid = Uuid::new_v4();
+            let mut c = v2_contract_for_target(
+                &format!("phone:EVICT{idx}"),
+                OperatorMode::Observe,
+                OperatorEnginePreference::Byok,
+            );
+            c.goal = format!("EVICT_{idx}");
+            let _ = server
+                .request(IpcRequest::OperatorStart {
+                    task_id: JobRef(tid),
+                    contract: c,
+                })
+                .await;
+            let _ = wait_task_finished(&server, tid).await;
+        }
+
+        // Cold SQLite read at after_seq=65 MUST return the EXACT SAME 1-based progress seq 66..=70!
+        let cold_tail = server
+            .operator_status_view(JobRef(target_tid), 65, None)
+            .unwrap();
+        assert_eq!(cold_tail.last_seq, 70);
+        assert!(!cold_tail.gap);
+        assert_eq!(
+            cold_tail.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![66, 67, 68, 69, 70],
+            "R4-18: cold SQLite cursor must match hot 1-based progress seq 1:1"
+        );
+        assert_eq!(cold_tail.events[0].message, "step-66");
+        assert_eq!(cold_tail.next_cursor, 70);
+
+        // Full paginated read from 0 -> 1..=64 then 65..=70 with zero duplicates or lifecycle rows!
+        let p1 = server
+            .operator_status_view(JobRef(target_tid), 0, Some(64))
+            .unwrap();
+        assert_eq!(p1.events.len(), 64);
+        assert_eq!(p1.events.first().unwrap().seq, 1);
+        assert_eq!(p1.events.first().unwrap().message, "step-1");
+        assert_eq!(p1.next_cursor, 64);
+        let p2 = server
+            .operator_status_view(JobRef(target_tid), p1.next_cursor, Some(64))
+            .unwrap();
+        assert_eq!(p2.events.len(), 6);
+        assert_eq!(p2.events.first().unwrap().seq, 65);
+        assert_eq!(p2.events.last().unwrap().seq, 70);
+        assert_eq!(
+            server
+                .operator_status_view(JobRef(target_tid), 71, None)
+                .unwrap_err()
+                .0,
+            "invalid_cursor"
+        );
+
+        // Shut down server + release SQLite store handle (letting any exiting supervisor drop its
+        // Arc<OperatorStore> and DesktopClaim) and reopen directly from disk to verify cold restart!
+        server.cancellation_token().cancel();
+        let _ = server.0.operator_store.lock().unwrap().take();
+        drop(server);
+        let mut reopened = None;
+        for _ in 0..100 {
+            match crate::daemon::operator_store::OperatorStore::open_for_config_dir(dir.path()) {
+                Ok(s) => {
+                    reopened = Some(s);
+                    break;
+                }
+                Err(e) if e.code == "store_locked" => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(e) => panic!("unexpected reopen error: {e}"),
+            }
+        }
+        let reopened = reopened.expect("store must unlock cleanly after daemon shutdown");
+        let after_restart = reopened
+            .load_task_view(target_tid, 65, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_restart.last_seq, 70);
+        assert_eq!(
+            after_restart.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![66, 67, 68, 69, 70]
+        );
+    }
+
+    #[tokio::test]
+    async fn h2_queued_write_invalidated_on_domain_epoch_change_and_paused_human_needs_no_reply_to() {
+        let gate_a = Arc::new(tokio::sync::Notify::new());
+        let gate_a_r = Arc::clone(&gate_a);
+        let gate_p = Arc::new(tokio::sync::Notify::new());
+        let gate_p_r = Arc::clone(&gate_p);
+        let b_executed = Arc::new(AtomicU64::new(0));
+        let b_exec_r = Arc::clone(&b_executed);
+
+        let runner = Arc::new(FnOperatorRunner(Arc::new(move |ctx| {
+            let tid = ctx.task_id.0;
+            let goal = ctx.contract.goal.clone();
+            let cancel = ctx.cancel.clone();
+            let reason = ctx.cancel_reason.clone();
+            let ga = Arc::clone(&gate_a_r);
+            let gp = Arc::clone(&gate_p_r);
+            let be = Arc::clone(&b_exec_r);
+            Ok(OperatorPreparedRun {
+                engine: OperatorEngine::Byok,
+                binding: None,
+                steer_sink: Arc::new(TestSteerSink::new()),
+                effective_timeout_ms: None,
+                run: Box::pin(async move {
+                    if goal == "HOLD_E1" {
+                        ga.notified().await;
+                        return completed_receipt(tid, 0, "done E1");
+                    }
+                    if goal == "QUEUED_WRITE_E2" {
+                        be.fetch_add(1, Ordering::SeqCst);
+                        return completed_receipt(tid, 0, "wrote E2");
+                    }
+                    if goal == "HOLD_FOR_TAKEOVER" {
+                        tokio::select! {
+                            _ = gp.notified() => return completed_receipt(tid, 0, "done"),
+                            _ = cancel.cancelled() => {
+                                let r = reason
+                                    .lock()
+                                    .unwrap()
+                                    .unwrap_or(OperatorCancelReason::HumanTakeover);
+                                let mut rec = completed_receipt(tid, 0, "human paused");
+                                rec.status = r.status();
+                                rec.completed = false;
+                                rec.verified = false;
+                                rec.blocker = Some(OperatorBlocker {
+                                    code: r.blocker_code().into(),
+                                    detail: "human takeover".into(),
+                                    next_step: "resume".into(),
+                                    screenshot_path: None,
+                                });
+                                return rec;
+                            }
+                        }
+                    }
+                    if goal == "ASK_USER_QUESTION" {
+                        let mut rec = completed_receipt(tid, 0, "confirm payment");
+                        rec.status = OperatorStatus::NeedsHuman;
+                        rec.completed = false;
+                        rec.verified = false;
+                        rec.blocker = Some(OperatorBlocker {
+                            code: "confirm_payment".into(),
+                            detail: "Need user confirmation".into(),
+                            next_step: "Reply yes/no".into(),
+                            screenshot_path: None,
+                        });
+                        return rec;
+                    }
+                    completed_receipt(tid, 0, &goal)
+                }),
+            })
+        })));
+
+        let (_dir, arbiter, server) = operator_test_server_with_arbiter(Some(runner)).await;
+
+        // Part 1: Queued write turn targeting phone:E2 invalidated when phone:E2 undergoes takeover+release!
+        let mut c_a = v2_contract_for_target(
+            "phone:E1",
+            OperatorMode::Execute,
+            OperatorEnginePreference::Byok,
+        );
+        c_a.goal = "HOLD_E1".into();
+        let a_ack = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: None,
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(c_a),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+        let mut c_b = v2_contract_for_target(
+            "phone:E2",
+            OperatorMode::Execute,
+            OperatorEnginePreference::Byok,
+        );
+        c_b.goal = "QUEUED_WRITE_E2".into();
+        let b_ack = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: Some(a_ack.session_id),
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(c_b),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+        // Human takes over phone:E2 and hands it back -> phone:E2 control epoch advances!
+        arbiter
+            .engage_takeover(
+                &[cua_contract::PhysicalDomainKey::Phone("E2".into())],
+                cua_contract::ActorOrigin::Human,
+                cua_contract::ControlKind::ManualLock,
+                "human",
+                Some("brief touch".into()),
+            )
+            .unwrap();
+        arbiter
+            .release_takeover(
+                &[cua_contract::PhysicalDomainKey::Phone("E2".into())],
+                cua_contract::ActorOrigin::Human,
+                None,
+            )
+            .unwrap();
+        gate_a.notify_one();
+        let b_view = wait_task_finished(&server, b_ack.task_id).await;
+        assert_eq!(b_view.receipt.as_ref().unwrap().status, OperatorStatus::Cancelled);
+        assert_eq!(
+            b_view.receipt.unwrap().blocker.unwrap().code,
+            "write_domain_epoch_changed",
+            "H2: queued write must cancel when write domain epoch changed while waiting"
+        );
+        assert_eq!(b_executed.load(Ordering::SeqCst), 0);
+
+        // Part 2: HumanTakeover -> PausedHuman WITHOUT PendingHumanInput -> follow-up works WITHOUT reply_to!
+        let mut c_p = v2_contract_for_target(
+            "phone:P2",
+            OperatorMode::Execute,
+            OperatorEnginePreference::Byok,
+        );
+        c_p.goal = "HOLD_FOR_TAKEOVER".into();
+        let p_ack = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: None,
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(c_p),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+        arbiter
+            .engage_takeover(
+                &[cua_contract::PhysicalDomainKey::Phone("P2".into())],
+                cua_contract::ActorOrigin::Human,
+                cua_contract::ControlKind::ManualLock,
+                "human",
+                Some("takeover".into()),
+            )
+            .unwrap();
+        let _ = wait_task_finished(&server, p_ack.task_id).await;
+        let p_sess = server
+            .operator_store()
+            .unwrap()
+            .load_session(p_ack.session_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(p_sess.state, OperatorSessionState::PausedHuman);
+        assert!(
+            p_sess.pending_input.is_none(),
+            "H2: PausedHuman from soft takeover must NOT fabricate PendingHumanInput"
+        );
+        arbiter
+            .release_takeover(
+                &[cua_contract::PhysicalDomainKey::Phone("P2".into())],
+                cua_contract::ActorOrigin::Human,
+                None,
+            )
+            .unwrap();
+        let resume_no_reply_to = server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: Some(p_ack.session_id),
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: None,
+                message: Some("continue after takeover".into()),
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await;
+        assert!(
+            matches!(resume_no_reply_to, IpcResponse::OperatorRunV2(_)),
+            "H2: resuming PausedHuman without reply_to must succeed, got {resume_no_reply_to:?}"
+        );
+
+        // Part 3: Real `AwaitingInput` (agent asked user a question) STILL requires matching `reply_to`!
+        let mut c_ask = v2_contract_for_target(
+            "phone:P3",
+            OperatorMode::ReadOnly,
+            OperatorEnginePreference::Byok,
+        );
+        c_ask.goal = "ASK_USER_QUESTION".into();
+        let ask_ack = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: None,
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(c_ask),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+        let _ = wait_task_finished(&server, ask_ack.task_id).await;
+        let ask_sess = server
+            .operator_store()
+            .unwrap()
+            .load_session(ask_ack.session_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ask_sess.state, OperatorSessionState::AwaitingInput);
+        let pending_id = ask_sess.pending_input.expect("AwaitingInput must carry pending_id").pending_id;
+
+        let missing_reply = server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: Some(ask_ack.session_id),
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: None,
+                message: Some("yes".into()),
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await;
+        assert!(
+            matches!(missing_reply, IpcResponse::Error { ref code, .. } if code == "reply_to_required"),
+            "real AwaitingInput must still enforce reply_to_required, got {missing_reply:?}"
+        );
+        let with_reply = server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: Some(ask_ack.session_id),
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: None,
+                message: Some("yes".into()),
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: Some(pending_id),
+                handoff_from: None,
+            }))
+            .await;
+        assert!(
+            matches!(with_reply, IpcResponse::OperatorRunV2(_)),
+            "matching reply_to must resume AwaitingInput, got {with_reply:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn r4_01_slow_discovery_coalesces_duplicate_and_never_returns_fake_started_idle() {
+        struct SlowDiscoveryRunner {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            fail_resolve: Arc<std::sync::atomic::AtomicBool>,
+            prepare_count: Arc<AtomicU64>,
+        }
+        impl OperatorRunner for SlowDiscoveryRunner {
+            fn resolve_resources(
+                &self,
+                contract: &OperatorTaskContract,
+                _config: &AppConfig,
+            ) -> futures::future::BoxFuture<
+                'static,
+                Result<Vec<ResourceReservation>, crate::daemon::operator::OperatorStartError>,
+            > {
+                let entered = Arc::clone(&self.entered);
+                let release = Arc::clone(&self.release);
+                let fail = Arc::clone(&self.fail_resolve);
+                let mut res = contract.static_resource_reservations();
+                Box::pin(async move {
+                    entered.notify_waiters();
+                    release.notified().await;
+                    if fail.load(Ordering::SeqCst) {
+                        return Err(crate::daemon::operator::OperatorStartError::new(
+                            "target_unavailable",
+                            "no online phone for phone:auto",
+                        ));
+                    }
+                    for r in &mut res {
+                        if matches!(&r.key, OperatorResourceKey::Phone(s) if s.eq_ignore_ascii_case("auto")) {
+                            r.key = OperatorResourceKey::Phone("P9_RESOLVED".into());
+                        }
+                    }
+                    Ok(res)
+                })
+            }
+
+            fn prepare(
+                &self,
+                ctx: OperatorRunContext,
+            ) -> Result<OperatorPreparedRun, crate::daemon::operator::OperatorStartError> {
+                self.prepare_count.fetch_add(1, Ordering::SeqCst);
+                let tid = ctx.task_id.0;
+                Ok(OperatorPreparedRun {
+                    engine: OperatorEngine::Byok,
+                    binding: None,
+                    steer_sink: Arc::new(TestSteerSink::new()),
+                    effective_timeout_ms: None,
+                    run: Box::pin(async move { completed_receipt(tid, 0, "ok") }),
+                })
+            }
+        }
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let fail_resolve = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let prepare_count = Arc::new(AtomicU64::new(0));
+        let runner = Arc::new(SlowDiscoveryRunner {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            fail_resolve: Arc::clone(&fail_resolve),
+            prepare_count: Arc::clone(&prepare_count),
+        });
+        let (_dir, _arbiter, server) = operator_test_server_with_arbiter(Some(runner)).await;
+
+        // Case 1: Slow `phone:auto` discovery FAILS -> concurrent duplicate B MUST NOT get fake Started/Idle,
+        // cross-query status MUST report `submission_pending`, and different payload gets `id_conflict`!
+        let sub_fail = Uuid::new_v4();
+        let mk_req = |sub: Uuid, goal: &str| {
+            let mut c = v2_contract_for_target(
+                "phone:auto",
+                OperatorMode::ReadOnly,
+                OperatorEnginePreference::Byok,
+            );
+            c.goal = goal.into();
+            IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: None,
+                task_id: None,
+                submission_id: Some(sub),
+                contract: Some(c),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            })
+        };
+
+        let s_a = server.clone();
+        let h_a = tokio::spawn(async move { s_a.request(mk_req(sub_fail, "discover fail")).await });
+        entered.notified().await;
+
+        // Cross-query status while A is still resolving MUST explicitly report pending (never fake Started/Idle)!
+        let pending_status = server
+            .request(IpcRequest::OperatorControlV2(OperatorControlV2::Status {
+                session_id: None,
+                task_id: None,
+                submission_id: Some(sub_fail),
+                active: false,
+                after_seq: None,
+                limit: None,
+            }))
+            .await;
+        assert!(
+            matches!(pending_status, IpcResponse::Error { ref code, .. } if code == "submission_pending"),
+            "R4-01: cross-query status during slow discovery must report submission_pending, got {pending_status:?}"
+        );
+
+        // Conflicting payload with same submission_id MUST immediately reject with id_conflict!
+        let conflict = server.request(mk_req(sub_fail, "DIFFERENT GOAL")).await;
+        assert!(
+            matches!(conflict, IpcResponse::Error { ref code, .. } if code == "id_conflict"),
+            "R4-01: conflicting payload during slow discovery must fail id_conflict, got {conflict:?}"
+        );
+
+        // Duplicate retry B joins while A is resolving; release A to fail -> BOTH receive target_unavailable!
+        let s_b = server.clone();
+        let h_b = tokio::spawn(async move { s_b.request(mk_req(sub_fail, "discover fail")).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        release.notify_waiters();
+
+        let (res_a, res_b) = tokio::join!(h_a, h_b);
+        let res_a = res_a.unwrap();
+        let res_b = res_b.unwrap();
+        assert!(
+            matches!(res_a, IpcResponse::Error { ref code, .. } if code == "target_unavailable"),
+            "R4-01: A must fail target_unavailable, got {res_a:?}"
+        );
+        assert!(
+            matches!(res_b, IpcResponse::Error { ref code, .. } if code == "target_unavailable"),
+            "R4-01: B must coalesce onto A's target_unavailable (NEVER fake Started/Idle), got {res_b:?}"
+        );
+        assert_eq!(prepare_count.load(Ordering::SeqCst), 0);
+
+        // Case 2: Slow discovery SUCCEEDS -> BOTH A and B receive the EXACT SAME single (session_id, task_id)!
+        fail_resolve.store(false, Ordering::SeqCst);
+        let sub_ok = Uuid::new_v4();
+        let s_a2 = server.clone();
+        let h_a2 = tokio::spawn(async move { s_a2.request(mk_req(sub_ok, "discover ok")).await });
+        entered.notified().await;
+        let s_b2 = server.clone();
+        let h_b2 = tokio::spawn(async move { s_b2.request(mk_req(sub_ok, "discover ok")).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        release.notify_waiters();
+
+        let (ra2, rb2) = tokio::join!(h_a2, h_b2);
+        let ack_a = match ra2.unwrap() {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("expected ack for A2, got {other:?}"),
+        };
+        let ack_b = match rb2.unwrap() {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("expected ack for B2, got {other:?}"),
+        };
+        assert_eq!(ack_a.session_id, ack_b.session_id);
+        assert_eq!(ack_a.task_id, ack_b.task_id);
+        assert_eq!(ack_a.disposition, SubmissionDisposition::Started);
+        assert_eq!(ack_b.disposition, SubmissionDisposition::Started);
+        assert_eq!(ack_a.delivery, SubmissionDelivery::Applied);
+        assert_eq!(ack_b.delivery, SubmissionDelivery::Applied);
+        assert_eq!(prepare_count.load(Ordering::SeqCst), 1);
+        let _ = wait_task_finished(&server, ack_a.task_id).await;
+    }
+
+    async fn submit_v2_turn(
+        server: &DaemonServer,
+        session_id: Option<Uuid>,
+        contract: OperatorTaskContract,
+    ) -> OperatorRunAck {
+        match server.request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+            session_id,
+            task_id: None,
+            submission_id: Some(Uuid::new_v4()),
+            contract: Some(contract),
+            message: None,
+            delivery_mode: DeliveryMode::Queue,
+            expected_task_id: None,
+            reply_to: None,
+            handoff_from: None,
+        })).await {
+            IpcResponse::OperatorRunV2(ack) => ack,
+            other => panic!("expected operator submission, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn r4_02_persistent_receipt_failure_settles_expired_and_frozen_turns() {
+        for hang in [false, true] {
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let release = gate.clone();
+            let (runs, mut executed) = mpsc::unbounded_channel();
+            let runner = Arc::new(FnOperatorRunner(Arc::new(move |ctx| {
+                let tid = ctx.task_id.0;
+                let gate = gate.clone();
+                let runs = runs.clone();
+                Ok(OperatorPreparedRun {
+                    engine: OperatorEngine::Byok,
+                    binding: None,
+                    steer_sink: Arc::new(TestSteerSink::new()),
+                    effective_timeout_ms: Some(if hang { 1_000 } else { 0 }),
+                    run: Box::pin(async move {
+                        runs.send(tid).unwrap();
+                        gate.notified().await;
+                        completed_receipt(tid, 0, "done")
+                    }),
+                })
+            })));
+            let (dir, _, server) = operator_test_server_with_arbiter(Some(runner)).await;
+            let mut contract = v2_contract_for_target(
+                "phone:queue", OperatorMode::Execute, OperatorEnginePreference::Byok,
+            );
+            let a = submit_v2_turn(&server, None, contract.clone()).await;
+            assert_eq!(executed.recv().await, Some(a.task_id));
+            contract.budget = Some(crate::daemon::operator::OperatorBudget {
+                timeout_ms: Some(1_000), max_cost_micro_usd: None,
+            });
+            let b = submit_v2_turn(&server, Some(a.session_id), contract).await;
+            assert_eq!(b.disposition, SubmissionDisposition::Queued);
+            let db = rusqlite::Connection::open(dir.path().join("run/operator/index.sqlite3")).unwrap();
+            db.execute_batch(
+                "CREATE TRIGGER fail_receipts BEFORE UPDATE OF receipt_json ON turns
+                 BEGIN SELECT RAISE(ABORT, 'receipt column unavailable'); END;",
+            ).unwrap();
+            if hang {
+                tokio::time::advance(Duration::from_secs(2)).await;
+                tokio::task::yield_now().await;
+                tokio::time::advance(OPERATOR_CLEANUP_GRACE + Duration::from_secs(1)).await;
+            } else {
+                assert_eq!(db.execute(
+                    "UPDATE queued_turns SET created_at_ms = created_at_ms - 1000 WHERE task_id = ?1",
+                    [b.task_id.to_string()],
+                ).unwrap(), 1);
+                release.notify_one();
+            }
+            let store = server.operator_store().unwrap();
+            for (tid, code) in [
+                (b.task_id, if hang { "settlement_persist_failed" } else { "timeout" }),
+                (a.task_id, if hang { "cleanup_unconfirmed" } else { "settlement_persist_failed" }),
+            ] {
+                let response = server.request(IpcRequest::OperatorControlV2(OperatorControlV2::Wait {
+                    tasks: vec![tid], wait_ms: 2_000,
+                })).await;
+                let IpcResponse::OperatorControlV2(OperatorControlV2Response::Wait(w)) = response else {
+                    panic!("unexpected wait result {response:?}");
+                };
+                assert!(!w.timed_out && w.pending.is_empty(), "{tid} hung: {w:?}");
+                assert_eq!(w.ready.len(), 1);
+                assert_eq!(w.ready[0].state, TaskState::Finished);
+                let receipt = w.ready[0].receipt.as_ref().unwrap();
+                assert_eq!(receipt.task_id, tid);
+                assert_eq!(receipt.blocker.as_ref().unwrap().code, code);
+                assert!(!store.is_task_queued(tid).unwrap());
+                let durable: String = db.query_row(
+                    "SELECT m.value FROM turns t JOIN meta m ON m.key = 'fallback_receipt:' || t.task_id
+                     WHERE t.task_id = ?1 AND t.state = 'finished' AND t.receipt_json IS NULL",
+                    [tid.to_string()],
+                    |row| row.get(0),
+                ).unwrap();
+                assert_eq!(&serde_json::from_str::<OperatorReceipt>(&durable).unwrap(), receipt);
+                for view in [
+                    server.operator_status_view(JobRef(tid), 0, None).unwrap(),
+                    store.load_task_view(tid, 0, None).unwrap().unwrap(),
+                ] {
+                    assert_eq!(view.state, TaskState::Finished);
+                    assert_eq!(view.receipt.as_ref(), Some(receipt));
+                }
+            }
+            assert!(store.load_session(a.session_id).unwrap().unwrap().active_task_id.is_none());
+            assert!(executed.try_recv().is_err(), "no replay or queued execution");
+            release.notify_one();
+        }
+    }
+
+    #[tokio::test]
+    async fn r4_02_turns_receipt_update_failure_is_consistent_across_hot_cold_wait_and_drains_queue() {
+        let gate_t1 = Arc::new(tokio::sync::Notify::new());
+        let gate_t1_r = Arc::clone(&gate_t1);
+        let t1_execs = Arc::new(AtomicU64::new(0));
+        let t1_execs_r = Arc::clone(&t1_execs);
+        let t2_execs = Arc::new(AtomicU64::new(0));
+        let t2_execs_r = Arc::clone(&t2_execs);
+
+        let runner = Arc::new(FnOperatorRunner(Arc::new(move |ctx| {
+            let tid = ctx.task_id.0;
+            let goal = ctx.contract.goal.clone();
+            let g1 = Arc::clone(&gate_t1_r);
+            let c1 = Arc::clone(&t1_execs_r);
+            let c2 = Arc::clone(&t2_execs_r);
+            Ok(OperatorPreparedRun {
+                engine: OperatorEngine::Byok,
+                binding: None,
+                steer_sink: Arc::new(TestSteerSink::new()),
+                effective_timeout_ms: None,
+                run: Box::pin(async move {
+                    if goal == "T1_PERSIST_FAIL" {
+                        c1.fetch_add(1, Ordering::SeqCst);
+                        g1.notified().await;
+                        let mut rec = completed_receipt(tid, 0, "executed 1 real click on T1");
+                        rec.actions_planned = 1;
+                        rec.actions_executed = 1;
+                        rec.action_deliveries.push(
+                            crate::daemon::operator::ActionDeliveryRecord {
+                                call_id: "click#1".into(),
+                                action_index: 0,
+                                target: "phone:R402U".into(),
+                                delivery: crate::daemon::operator::ActionDeliveryStatus::DeliveredVerified,
+                                retry: crate::daemon::operator::ActionRetrySafety::Unsafe,
+                                next: None,
+                                detail: Some("real click applied".into()),
+                            },
+                        );
+                        return rec;
+                    }
+                    if goal == "T2_QUEUED_FOLLOWUP" {
+                        c2.fetch_add(1, Ordering::SeqCst);
+                    }
+                    completed_receipt(tid, 0, &goal)
+                }),
+            })
+        })));
+
+        let (dir, _arbiter, server) = operator_test_server_with_arbiter(Some(runner)).await;
+        let mut c1 = v2_contract_for_target(
+            "phone:R402U",
+            OperatorMode::Execute,
+            OperatorEnginePreference::Byok,
+        );
+        c1.goal = "T1_PERSIST_FAIL".into();
+        let ack1 = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: None,
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(c1),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+        let mut c2 = v2_contract_for_target(
+            "phone:R402U",
+            OperatorMode::Execute,
+            OperatorEnginePreference::Byok,
+        );
+        c2.goal = "T2_QUEUED_FOLLOWUP".into();
+        let ack2 = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: Some(ack1.session_id),
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(c2),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+
+        // Install the exact SQLite trigger from R4-02 review: abort `BEFORE UPDATE OF receipt_json ON turns`!
+        let db_path = dir.path().join("run").join("operator").join("index.sqlite3");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let trigger_sql = format!(
+                "CREATE TRIGGER fail_turns_receipt_update \
+                 BEFORE UPDATE OF receipt_json ON turns \
+                 WHEN NEW.task_id = '{}' \
+                 BEGIN SELECT RAISE(ABORT, 'simulated turns.receipt_json write failure'); END;",
+                ack1.task_id
+            );
+            conn.execute_batch(&trigger_sql).unwrap();
+        }
+
+        // Let T1 finish -> triggers settlement persistence failure!
+        gate_t1.notify_one();
+
+        // 1. `wait` MUST return immediately with `Finished` + `settlement_persist_failed` (NEVER stuck Running)!
+        let wait_resp = server
+            .request(IpcRequest::OperatorControlV2(OperatorControlV2::Wait {
+                tasks: vec![ack1.task_id],
+                wait_ms: 2_000,
+            }))
+            .await;
+        let wait_entry = match wait_resp {
+            IpcResponse::OperatorControlV2(OperatorControlV2Response::Wait(w)) => {
+                assert!(!w.timed_out, "R4-02: wait must not hang on turns.receipt_json failure");
+                assert_eq!(w.ready.len(), 1);
+                w.ready.into_iter().next().unwrap()
+            }
+            other => panic!("expected Wait response, got {other:?}"),
+        };
+        assert_eq!(wait_entry.state, TaskState::Finished);
+        let wait_rec = wait_entry.receipt.expect("wait must carry failure receipt");
+        assert_eq!(wait_rec.status, OperatorStatus::Failed);
+        assert_eq!(
+            wait_rec.blocker.as_ref().unwrap().code,
+            "settlement_persist_failed"
+        );
+        assert_eq!(
+            wait_rec.actions_executed, 1,
+            "R4-02: must preserve actual executed action facts"
+        );
+        assert_eq!(wait_rec.action_deliveries.len(), 1);
+
+        // 2. Queued T2 MUST have been auto-dequeued and completed, while T1 executed ONLY ONCE!
+        let t2_view = wait_task_finished(&server, ack2.task_id).await;
+        assert_eq!(t2_view.receipt.unwrap().status, OperatorStatus::Completed);
+        assert_eq!(t1_execs.load(Ordering::SeqCst), 1, "T1 must never auto-replay");
+        assert_eq!(t2_execs.load(Ordering::SeqCst), 1, "T2 must not be stranded");
+
+        // 3. Hot query AND Cold SQLite query BOTH agree on Finished + settlement_persist_failed + actions_executed=1!
+        let hot = server
+            .operator_status_view(JobRef(ack1.task_id), 0, None)
+            .unwrap();
+        let cold = server
+            .operator_store()
+            .unwrap()
+            .load_task_view(ack1.task_id, 0, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hot.state, TaskState::Finished);
+        assert_eq!(cold.state, TaskState::Finished);
+        assert_eq!(
+            hot.receipt.as_ref().unwrap().blocker.as_ref().unwrap().code,
+            "settlement_persist_failed"
+        );
+        assert_eq!(
+            cold.receipt.as_ref().unwrap().blocker.as_ref().unwrap().code,
+            "settlement_persist_failed"
+        );
+        assert_eq!(hot.receipt.as_ref().unwrap().actions_executed, 1);
+        assert_eq!(cold.receipt.as_ref().unwrap().actions_executed, 1);
+    }
+
+    #[tokio::test]
+    async fn r4_05_queued_timeout_honors_engine_precedence_unlimited_zero_and_preserves_template() {
+        let gate_hold = Arc::new(tokio::sync::Notify::new());
+        let gate_hold_r = Arc::clone(&gate_hold);
+        let prepared_goals = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let prepared_goals_r = Arc::clone(&prepared_goals);
+
+        let runner = Arc::new(FnOperatorRunner(Arc::new(move |ctx| {
+            let tid = ctx.task_id.0;
+            let goal = ctx.contract.goal.clone();
+            let g = Arc::clone(&gate_hold_r);
+            prepared_goals_r.lock().unwrap().push((goal.clone(), ctx.timeout_ms.clone()));
+            let eng = if ctx.contract.requires_skydive() {
+                OperatorEngine::Skydive
+            } else {
+                OperatorEngine::Byok
+            };
+            let eff = ctx.config.effective_operator_timeout_ms_for_engine(
+                eng,
+                ctx.contract.budget.as_ref().and_then(|b| b.timeout_ms),
+            );
+            Ok(OperatorPreparedRun {
+                engine: eng,
+                binding: None,
+                steer_sink: Arc::new(TestSteerSink::new()),
+                effective_timeout_ms: Some(eff),
+                run: Box::pin(async move {
+                    if goal.starts_with("HOLD_") {
+                        g.notified().await;
+                    }
+                    completed_receipt(tid, 0, &goal)
+                }),
+            })
+        })));
+
+        let (dir, _arbiter, server) = operator_test_server_with_arbiter(Some(runner)).await;
+        let db_path = dir.path().join("run").join("operator").join("index.sqlite3");
+
+        // Case 1: SkyDive short (1s), Global long (900s), contract omits timeout, queued 3s -> MUST expire BEFORE prepare (0 Sky connections)!
+        {
+            let mut cfg = server.0.in_force.lock().unwrap();
+            cfg.skydive.timeout_secs = 1;
+            cfg.control.operator_timeout_ms = Some(900_000);
+        }
+        let mut h1 = v2_contract_for_target(
+            "phone:R405A",
+            OperatorMode::Observe,
+            OperatorEnginePreference::Skydive,
+        );
+        h1.goal = "HOLD_CASE1".into();
+        let a1 = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: None,
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(h1),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+        let mut q1_exp = v2_contract_for_target(
+            "phone:R405A",
+            OperatorMode::Observe,
+            OperatorEnginePreference::Skydive,
+        );
+        q1_exp.goal = "SKY_SHORT_EXPIRED".into();
+        let q1_ack = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: Some(a1.session_id),
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(q1_exp),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+        let mut q1_next = v2_contract_for_target(
+            "phone:R405A",
+            OperatorMode::Observe,
+            OperatorEnginePreference::Skydive,
+        );
+        q1_next.goal = "SKY_SHORT_NEXT_SURVIVOR".into();
+        q1_next.budget = Some(crate::daemon::operator::OperatorBudget {
+            timeout_ms: Some(30_000),
+            max_cost_micro_usd: None,
+        });
+        let q1_next_ack = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: Some(a1.session_id),
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(q1_next),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+        // Backdate q1_exp by 3000ms (> 1s SkyDive budget, < 900s global budget).
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE queued_turns SET created_at_ms = created_at_ms - 3000 WHERE task_id = ?1",
+                rusqlite::params![q1_ack.task_id.to_string()],
+            )
+            .unwrap();
+        }
+        gate_hold.notify_one();
+        let q1_v = wait_task_finished(&server, q1_ack.task_id).await;
+        assert_eq!(
+            q1_v.receipt.unwrap().blocker.unwrap().code,
+            "timeout",
+            "R4-05: SkyDive 1s engine budget must expire after 3s wait despite 900s global budget"
+        );
+        let q1_next_v = wait_task_finished(&server, q1_next_ack.task_id).await;
+        assert_eq!(q1_next_v.receipt.unwrap().status, OperatorStatus::Completed);
+        assert!(
+            !prepared_goals
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(g, _)| g == "SKY_SHORT_EXPIRED"),
+            "R4-05: expired SkyDive turn must have 0 prepare/connect calls"
+        );
+
+        // Case 2: SkyDive long (30s), Global short (1s), contract omits timeout, queued 3s -> MUST RUN (~27s) and NOT write 27s into session template!
+        {
+            let mut cfg = server.0.in_force.lock().unwrap();
+            cfg.skydive.timeout_secs = 30;
+            cfg.control.operator_timeout_ms = Some(1_000);
+        }
+        let mut h2 = v2_contract_for_target(
+            "phone:R405B",
+            OperatorMode::Observe,
+            OperatorEnginePreference::Skydive,
+        );
+        h2.goal = "HOLD_CASE2".into();
+        let a2 = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: None,
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(h2),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+        let mut q2 = v2_contract_for_target(
+            "phone:R405B",
+            OperatorMode::Observe,
+            OperatorEnginePreference::Skydive,
+        );
+        q2.goal = "SKY_LONG_SURVIVES".into();
+        let q2_ack = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: Some(a2.session_id),
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(q2),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE queued_turns SET created_at_ms = created_at_ms - 3000 WHERE task_id = ?1",
+                rusqlite::params![q2_ack.task_id.to_string()],
+            )
+            .unwrap();
+        }
+        gate_hold.notify_one();
+        let q2_v = wait_task_finished(&server, q2_ack.task_id).await;
+        assert_eq!(
+            q2_v.receipt.unwrap().status,
+            OperatorStatus::Completed,
+            "R4-05: SkyDive 30s engine budget must NOT be killed by 1s global budget after 3s wait"
+        );
+        let remaining = prepared_goals
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(g, _)| g == "SKY_LONG_SURVIVES")
+            .and_then(|(_, timeout)| timeout.get().copied())
+            .unwrap();
+        assert!((1_001..=27_000).contains(&remaining), "unexpected remaining SkyDive budget: {remaining}");
+        let sess2 = server
+            .operator_store()
+            .unwrap()
+            .load_session(a2.session_id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            sess2.contract_template.budget.is_none(),
+            "R4-05: remaining queue budget must NOT be written back into stored session contract_template"
+        );
+
+        // Case 3: Final effective timeout == 0 (unlimited) -> survives long queue wait with ctx.timeout_ms == 0!
+        {
+            let mut cfg = server.0.in_force.lock().unwrap();
+            cfg.skydive.timeout_secs = 0;
+            cfg.control.operator_timeout_ms = Some(0);
+        }
+        let mut h3 = v2_contract_for_target(
+            "phone:R405C",
+            OperatorMode::Observe,
+            OperatorEnginePreference::Skydive,
+        );
+        h3.goal = "HOLD_CASE3".into();
+        let a3 = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: None,
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(h3),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+        let mut q3 = v2_contract_for_target(
+            "phone:R405C",
+            OperatorMode::Observe,
+            OperatorEnginePreference::Skydive,
+        );
+        q3.goal = "UNLIMITED_ZERO".into();
+        let q3_ack = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: Some(a3.session_id),
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(q3),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE queued_turns SET created_at_ms = created_at_ms - 60000 WHERE task_id = ?1",
+                rusqlite::params![q3_ack.task_id.to_string()],
+            )
+            .unwrap();
+        }
+        gate_hold.notify_one();
+        let q3_v = wait_task_finished(&server, q3_ack.task_id).await;
+        assert_eq!(q3_v.receipt.unwrap().status, OperatorStatus::Completed);
+        let (_, t3_ms) = prepared_goals
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(g, _)| g == "UNLIMITED_ZERO")
+            .cloned()
+            .expect("UNLIMITED_ZERO must run");
+        assert_eq!(t3_ms.get(), Some(&0), "R4-05: effective 0 must remain unlimited (0)");
+    }
+
+    #[tokio::test]
+    async fn d5_remote_alias_queue_uses_resolved_route_for_epoch_reservation_and_cancel() {
+        use cua_contract::{ActorOrigin, ControlKind, DomainArbiter, PhysicalDomainKey};
+        const TILE: &str = "remote:vnc:work-alias";
+        const ENDPOINT: &str = "vnc:127.0.0.1:5901";
+        struct RouteRunner {
+            gate: Arc<tokio::sync::Notify>,
+            started: mpsc::UnboundedSender<Uuid>,
+            route: std::sync::Mutex<String>,
+            block_lookup: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        }
+        impl OperatorRunner for RouteRunner {
+            fn resolve_contract_targets(
+                &self, contract: &OperatorTaskContract, _: &AppConfig,
+            ) -> BoxFuture<'static, Result<ResolvedContractTargets, OperatorStartError>> {
+                let contract = contract.clone();
+                let resources = if contract.target_str() == Some(TILE) {
+                    if let Some(entered) = self.block_lookup.lock().unwrap().take() {
+                        return Box::pin(async move {
+                            entered.send(()).unwrap();
+                            std::future::pending().await
+                        });
+                    }
+                    vec![ResourceReservation {
+                        key: OperatorResourceKey::Remote(self.route.lock().unwrap().clone()),
+                        access: ResourceAccess::Write,
+                    }]
+                } else {
+                    contract.static_resource_reservations()
+                };
+                Box::pin(async move { Ok(ResolvedContractTargets { contract, resources }) })
+            }
+
+            fn prepare(&self, ctx: OperatorRunContext) -> Result<OperatorPreparedRun, OperatorStartError> {
+                let gate = self.gate.clone();
+                let tid = ctx.task_id.0;
+                if ctx.contract.target_str() == Some(TILE) {
+                    assert_eq!(ctx.resolved_resources[0].key, OperatorResourceKey::Remote(ENDPOINT.into()));
+                }
+                self.started.send(tid).unwrap();
+                Ok(OperatorPreparedRun {
+                    engine: OperatorEngine::Byok,
+                    binding: None,
+                    steer_sink: Arc::new(TestSteerSink::new()),
+                    effective_timeout_ms: None,
+                    run: Box::pin(async move {
+                        tokio::select! {
+                            _ = gate.notified() => {},
+                            _ = ctx.cancel.cancelled() => {},
+                        }
+                        completed_receipt(tid, 0, "done")
+                    }),
+                })
+            }
+        }
+        let (started, mut starts) = mpsc::unbounded_channel();
+        let runner = Arc::new(RouteRunner {
+            gate: Arc::new(tokio::sync::Notify::new()),
+            started,
+            route: std::sync::Mutex::new(ENDPOINT.into()),
+            block_lookup: std::sync::Mutex::new(None),
+        });
+        let (_dir, arbiter, server) = operator_test_server_with_arbiter(Some(runner.clone())).await;
+        let physical = PhysicalDomainKey::Remote(ENDPOINT.into());
+        let alias = PhysicalDomainKey::Remote("vnc:work-alias".into());
+        let contract = |target| v2_contract_for_target(target, OperatorMode::Execute, OperatorEnginePreference::Byok);
+        let takeover = |key| {
+            let domains = [key];
+            arbiter.engage_takeover(&domains, ActorOrigin::Human, ControlKind::ManualLock, "user", None).unwrap();
+            arbiter.release_takeover(&domains, ActorOrigin::Human, None).unwrap();
+        };
+        let a = submit_v2_turn(&server, None, contract("local:desktop")).await;
+        assert_eq!(starts.try_recv().unwrap(), a.task_id);
+        let stale = submit_v2_turn(&server, Some(a.session_id), contract(TILE)).await;
+        assert_eq!(stale.resources[0].key.to_physical_domain_key(), physical);
+        let store = server.operator_store().unwrap();
+        let saved = store.load_turn(stale.task_id).unwrap().unwrap();
+        assert_eq!(saved.resources, stale.resources);
+        assert_eq!(pin_contract_targets_from_resources(&saved.contract, &saved.resources).target_str(), Some(TILE));
+        takeover(physical.clone());
+        let fresh = submit_v2_turn(&server, Some(a.session_id), contract(TILE)).await;
+        takeover(alias.clone());
+        runner.gate.notify_one();
+        let view = wait_task_finished(&server, stale.task_id).await;
+        assert_eq!(view.receipt.unwrap().blocker.unwrap().code, "write_domain_epoch_changed");
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2), starts.recv()).await.unwrap(), Some(fresh.task_id));
+        assert!(arbiter.has_active_write(&physical));
+        assert!(!arbiter.has_active_write(&alias));
+        let drift = submit_v2_turn(&server, Some(a.session_id), contract(TILE)).await;
+        *runner.route.lock().unwrap() = "vnc:127.0.0.1:5902".into();
+        runner.gate.notify_one();
+        let view = wait_task_finished(&server, drift.task_id).await;
+        assert_eq!(view.receipt.unwrap().blocker.unwrap().code, "write_domain_epoch_changed");
+        assert!(starts.try_recv().is_err());
+        *runner.route.lock().unwrap() = ENDPOINT.into();
+        // While the launch lookup is pending only the queued physical binding is available.
+        let hold = submit_v2_turn(&server, None, contract("local:desktop")).await;
+        assert_eq!(starts.try_recv().unwrap(), hold.task_id);
+        let launching = submit_v2_turn(&server, Some(hold.session_id), contract(TILE)).await;
+        let (tx, entered) = tokio::sync::oneshot::channel();
+        *runner.block_lookup.lock().unwrap() = Some(tx);
+        runner.gate.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), entered).await.unwrap().unwrap();
+        takeover(physical.clone());
+        let view = wait_task_finished(&server, launching.task_id).await;
+        assert_eq!(view.receipt.unwrap().blocker.unwrap().code, "human_takeover_active");
+        assert!(starts.try_recv().is_err());
+
+        let active = submit_v2_turn(&server, None, contract(TILE)).await;
+        takeover(physical);
+        let view = wait_task_finished(&server, active.task_id).await;
+        assert_eq!(view.receipt.unwrap().blocker.unwrap().code, "human_takeover_active");
+    }
+
+    #[tokio::test]
+    async fn r4_08_d5_pins_concrete_hardware_identity_across_template_mosaic_and_queued_epochs() {
+        let online_phones: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(vec!["Z_PHONE".into(), "A_PHONE".into()]));
+        let auto_choice: Arc<std::sync::Mutex<String>> =
+            Arc::new(std::sync::Mutex::new("Z_PHONE".into()));
+        let seen_contracts: Arc<std::sync::Mutex<Vec<OperatorTaskContract>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let gate_local = Arc::new(tokio::sync::Notify::new());
+        let queued_b_runs = Arc::new(AtomicU64::new(0));
+
+        struct HardwarePinRunner {
+            online_phones: Arc<std::sync::Mutex<Vec<String>>>,
+            auto_choice: Arc<std::sync::Mutex<String>>,
+            seen_contracts: Arc<std::sync::Mutex<Vec<OperatorTaskContract>>>,
+            gate_local: Arc<tokio::sync::Notify>,
+            queued_b_runs: Arc<AtomicU64>,
+        }
+        impl OperatorRunner for HardwarePinRunner {
+            fn resolve_resources(
+                &self,
+                contract: &OperatorTaskContract,
+                _config: &AppConfig,
+            ) -> futures::future::BoxFuture<
+                'static,
+                Result<Vec<ResourceReservation>, crate::daemon::operator::OperatorStartError>,
+            > {
+                let mut res = contract.static_resource_reservations();
+                let online = self.online_phones.lock().unwrap().clone();
+                let chosen = self.auto_choice.lock().unwrap().clone();
+                Box::pin(async move {
+                    for r in &mut res {
+                        if let OperatorResourceKey::Phone(ref s) = r.key {
+                            if s.eq_ignore_ascii_case("auto") {
+                                if !online.contains(&chosen) {
+                                    return Err(crate::daemon::operator::OperatorStartError::new(
+                                        "target_unavailable",
+                                        "no auto phone online",
+                                    ));
+                                }
+                                r.key = OperatorResourceKey::Phone(chosen.clone());
+                            } else if !online.contains(s) {
+                                return Err(crate::daemon::operator::OperatorStartError::new(
+                                    "target_unavailable",
+                                    format!("pinned phone '{s}' is offline"),
+                                ));
+                            }
+                        }
+                    }
+                    Ok(crate::daemon::operator::normalize_resource_reservations(res))
+                })
+            }
+
+            fn prepare(
+                &self,
+                ctx: OperatorRunContext,
+            ) -> Result<OperatorPreparedRun, crate::daemon::operator::OperatorStartError> {
+                let tid = ctx.task_id.0;
+                let goal = ctx.contract.goal.clone();
+                self.seen_contracts.lock().unwrap().push(ctx.contract.clone());
+                let g = Arc::clone(&self.gate_local);
+                let qb = Arc::clone(&self.queued_b_runs);
+                let eng = if ctx.contract.requires_skydive() {
+                    OperatorEngine::Skydive
+                } else {
+                    OperatorEngine::Byok
+                };
+                Ok(OperatorPreparedRun {
+                    engine: eng,
+                    binding: None,
+                    steer_sink: Arc::new(TestSteerSink::new()),
+                    effective_timeout_ms: None,
+                    run: Box::pin(async move {
+                        if goal == "HOLD_LOCAL_FOR_QUEUE_AUTO" {
+                            g.notified().await;
+                        } else if goal == "QUEUED_AUTO_WRITE" {
+                            qb.fetch_add(1, Ordering::SeqCst);
+                        }
+                        completed_receipt(tid, 0, &goal)
+                    }),
+                })
+            }
+        }
+
+        let runner = Arc::new(HardwarePinRunner {
+            online_phones: Arc::clone(&online_phones),
+            auto_choice: Arc::clone(&auto_choice),
+            seen_contracts: Arc::clone(&seen_contracts),
+            gate_local: Arc::clone(&gate_local),
+            queued_b_runs: Arc::clone(&queued_b_runs),
+        });
+        let (_dir, arbiter, server) = operator_test_server_with_arbiter(Some(runner)).await;
+
+        // Part 1: Mixed mosaic `t1 = phone:A_PHONE`, `t2 = phone:auto` (where auto resolves to `Z_PHONE`,
+        // alphabetically AFTER `A_PHONE`!). `t2` MUST bind to `phone:Z_PHONE`, NOT `phone:A_PHONE`!
+        let mut mixed = v2_contract_for_target(
+            "phone:A_PHONE",
+            OperatorMode::Execute,
+            OperatorEnginePreference::Skydive,
+        );
+        mixed.target = None;
+        mixed.surfaces = Some(crate::daemon::operator::OperatorSurfaces {
+            layout: crate::daemon::operator::SurfaceLayoutPreference::Split,
+            main: Some("t1".into()),
+            tiles: vec![
+                crate::daemon::operator::OperatorSurfaceTile {
+                    id: "t1".into(),
+                    tile_ref: "phone:A_PHONE".into(),
+                    mode: crate::daemon::operator::SurfaceTileMode::Direct,
+                },
+                crate::daemon::operator::OperatorSurfaceTile {
+                    id: "t2".into(),
+                    tile_ref: "phone:auto".into(),
+                    mode: crate::daemon::operator::SurfaceTileMode::Direct,
+                },
+            ],
+        });
+        mixed.acceptance_criteria = vec![
+            AcceptanceCriterion {
+                id: "c1".into(),
+                description: "t1 ok".into(),
+                tile: Some("t1".into()),
+                when: CriterionWhen::Final,
+                check: None,
+                wait_for: None,
+            },
+            AcceptanceCriterion {
+                id: "c2".into(),
+                description: "t2 ok".into(),
+                tile: Some("t2".into()),
+                when: CriterionWhen::Final,
+                check: None,
+                wait_for: None,
+            },
+        ];
+        mixed.goal = "MIXED_MOSAIC_AUTO".into();
+        let m_ack = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: None,
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(mixed),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+        let _ = wait_task_finished(&server, m_ack.task_id).await;
+        let seen_m = seen_contracts.lock().unwrap()[0].clone();
+        let tiles = &seen_m.surfaces.as_ref().unwrap().tiles;
+        assert_eq!(tiles[0].tile_ref, "phone:A_PHONE");
+        assert_eq!(
+            tiles[1].tile_ref, "phone:Z_PHONE",
+            "R4-08: auto tile must pin to Z_PHONE instead of alphabetical first phone A_PHONE"
+        );
+        // Stored session template MUST also pin Z_PHONE (never keep `phone:auto`)!
+        let stored_m = server
+            .operator_store()
+            .unwrap()
+            .load_session(m_ack.session_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored_m.contract_template.surfaces.as_ref().unwrap().tiles[1].tile_ref,
+            "phone:Z_PHONE"
+        );
+        // Unplug Z_PHONE and leave A_PHONE + B_PHONE online -> lightweight follow-up MUST fail offline, NOT jump to B_PHONE!
+        *online_phones.lock().unwrap() = vec!["A_PHONE".into(), "B_PHONE".into()];
+        *auto_choice.lock().unwrap() = "B_PHONE".into();
+        let followup_offline = server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: Some(m_ack.session_id),
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: None,
+                message: Some("follow up after Z unplugged".into()),
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await;
+        assert!(
+            matches!(followup_offline, IpcResponse::Error { ref code, .. } if code == "target_unavailable"),
+            "R4-08: follow-up when pinned phone Z_PHONE is unplugged must fail target_unavailable instead of jumping to B_PHONE, got {followup_offline:?}"
+        );
+
+        // Part 2: D5/H2 queued Execute turn targeting `phone:auto` (resolves to B_PHONE) captures B_PHONE's
+        // real domain epoch at enqueue time -> takeover+release on B_PHONE MUST cancel the queued write!
+        let mut c_loc = v2_contract_for_target(
+            "local:desktop",
+            OperatorMode::Execute,
+            OperatorEnginePreference::Byok,
+        );
+        c_loc.goal = "HOLD_LOCAL_FOR_QUEUE_AUTO".into();
+        let loc_ack = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: None,
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(c_loc),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+        let mut c_qauto = v2_contract_for_target(
+            "phone:auto",
+            OperatorMode::Execute,
+            OperatorEnginePreference::Byok,
+        );
+        c_qauto.goal = "QUEUED_AUTO_WRITE".into();
+        let qa_ack = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: Some(loc_ack.session_id),
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(c_qauto),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+        assert!(
+            qa_ack
+                .resources
+                .iter()
+                .any(|r| r.key == OperatorResourceKey::Phone("B_PHONE".into())),
+            "D5: queued phone:auto must bind real Phone(B_PHONE) at enqueue time, got {:?}",
+            qa_ack.resources
+        );
+        // Take over and release real Phone("B_PHONE") while queued!
+        arbiter
+            .engage_takeover(
+                &[cua_contract::PhysicalDomainKey::Phone("B_PHONE".into())],
+                cua_contract::ActorOrigin::Human,
+                cua_contract::ControlKind::ManualLock,
+                "human",
+                Some("touching B_PHONE".into()),
+            )
+            .unwrap();
+        arbiter
+            .release_takeover(
+                &[cua_contract::PhysicalDomainKey::Phone("B_PHONE".into())],
+                cua_contract::ActorOrigin::Human,
+                None,
+            )
+            .unwrap();
+        gate_local.notify_one();
+        let qa_view = wait_task_finished(&server, qa_ack.task_id).await;
+        assert_eq!(
+            qa_view.receipt.unwrap().blocker.unwrap().code,
+            "write_domain_epoch_changed",
+            "D5/H2: takeover on real Phone(B_PHONE) must invalidate queued phone:auto write"
+        );
+        assert_eq!(queued_b_runs.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn r4_09_terminal_wire_and_confirmed_binding_match_across_hot_cold_and_restart() {
+        let runner = Arc::new(FnOperatorRunner(Arc::new(|ctx| {
+            let tid = ctx.task_id.0;
+            let goal = ctx.contract.goal.clone();
+            let initial_binding = BindingReport {
+                requested: crate::daemon::operator::RequestedBinding {
+                    engine: OperatorEnginePreference::Byok,
+                    provider: Some("openai".into()),
+                    model: Some("gpt-5".into()),
+                    reasoning_effort: Some("high".into()),
+                    context_mode: None,
+                },
+                resolved: crate::daemon::operator::ResolvedBinding {
+                    engine: OperatorEngine::Byok,
+                    provider: Some("openai".into()),
+                    model: "gpt-5".into(),
+                    reasoning_effort: Some("high".into()),
+                    source: "explicit".into(),
+                },
+                wire: crate::daemon::operator::WireBinding::default(),
+                confirmed: None,
+                adjustments: Vec::new(),
+                context_fidelity: crate::daemon::operator::ContextFidelity::None,
+            };
+            let mut terminal_binding = initial_binding.clone();
+            match goal.as_str() {
+                "PRE_CONNECT_FAIL" => {
+                    // Never connected: wire & confirmed stay empty/None!
+                }
+                "WIRE_NO_ECHO" => {
+                    terminal_binding.wire = crate::daemon::operator::WireBinding {
+                        protocol: Some("responses".into()),
+                        model: Some("gpt-5".into()),
+                        reasoning_effort: Some("high".into()),
+                    };
+                    terminal_binding.confirmed = None;
+                }
+                "ALIAS_ECHOED" => {
+                    terminal_binding.wire = crate::daemon::operator::WireBinding {
+                        protocol: Some("responses".into()),
+                        model: Some("gpt-5".into()),
+                        reasoning_effort: Some("high".into()),
+                    };
+                    terminal_binding.confirmed = Some(crate::daemon::operator::ConfirmedBinding {
+                        model: Some("gpt-5-2026-04-01".into()),
+                        reasoning_effort: Some("high".into()),
+                        session_id: Some("srv-resp-42".into()),
+                    });
+                }
+                _ => {}
+            }
+            Ok(OperatorPreparedRun {
+                engine: OperatorEngine::Byok,
+                binding: Some(initial_binding),
+                steer_sink: Arc::new(TestSteerSink::new()),
+                effective_timeout_ms: None,
+                run: Box::pin(async move {
+                    let mut r = completed_receipt(tid, 0, &goal);
+                    if goal == "PRE_CONNECT_FAIL" {
+                        r.status = OperatorStatus::Failed;
+                        r.completed = false;
+                        r.verified = false;
+                    }
+                    r.binding = Some(terminal_binding);
+                    r
+                }),
+            })
+        })));
+
+        let (dir, _arbiter, server) = operator_test_server_with_arbiter(Some(runner)).await;
+        let mut ids = Vec::new();
+        for goal in ["PRE_CONNECT_FAIL", "WIRE_NO_ECHO", "ALIAS_ECHOED"] {
+            let mut c = v2_contract_for_target(
+                "phone:R409",
+                OperatorMode::Observe,
+                OperatorEnginePreference::Byok,
+            );
+            c.goal = goal.into();
+            let ack = match server
+                .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                    session_id: None,
+                    task_id: None,
+                    submission_id: Some(Uuid::new_v4()),
+                    contract: Some(c),
+                    message: None,
+                    delivery_mode: DeliveryMode::Queue,
+                    expected_task_id: None,
+                    reply_to: None,
+                    handoff_from: None,
+                }))
+                .await
+            {
+                IpcResponse::OperatorRunV2(a) => a,
+                other => panic!("{other:?}"),
+            };
+            let _ = wait_task_finished(&server, ack.task_id).await;
+            ids.push((goal, ack.task_id));
+        }
+
+        // Hot vs Cold SQLite comparison BEFORE restart:
+        for (goal, tid) in &ids {
+            let hot = server.operator_status_view(JobRef(*tid), 0, None).unwrap();
+            let cold = server
+                .operator_store()
+                .unwrap()
+                .load_task_view(*tid, 0, None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                hot.binding, cold.binding,
+                "R4-09 ({goal}): hot and cold TaskView.binding must match exactly"
+            );
+            let b = hot.binding.as_ref().unwrap();
+            match *goal {
+                "PRE_CONNECT_FAIL" => {
+                    assert!(b.wire.model.is_none());
+                    assert!(b.confirmed.is_none());
+                }
+                "WIRE_NO_ECHO" => {
+                    assert_eq!(b.wire.model.as_deref(), Some("gpt-5"));
+                    assert!(b.confirmed.is_none());
+                }
+                "ALIAS_ECHOED" => {
+                    assert_eq!(b.wire.model.as_deref(), Some("gpt-5"));
+                    assert_eq!(
+                        b.confirmed.as_ref().unwrap().model.as_deref(),
+                        Some("gpt-5-2026-04-01")
+                    );
+                    assert_eq!(
+                        b.confirmed.as_ref().unwrap().session_id.as_deref(),
+                        Some("srv-resp-42")
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        // Cold restart check: reopen store directly from disk and verify identical wire/confirmed!
+        server.cancellation_token().cancel();
+        let _ = server.0.operator_store.lock().unwrap().take();
+        drop(server);
+        let mut reopened = None;
+        for _ in 0..100 {
+            match crate::daemon::operator_store::OperatorStore::open_for_config_dir(dir.path()) {
+                Ok(s) => {
+                    reopened = Some(s);
+                    break;
+                }
+                Err(e) if e.code == "store_locked" => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(e) => panic!("reopen error: {e}"),
+            }
+        }
+        let reopened = reopened.unwrap();
+        let after = reopened.load_task_view(ids[2].1, 0, None).unwrap().unwrap();
+        assert_eq!(
+            after.binding.as_ref().unwrap().confirmed.as_ref().unwrap().model.as_deref(),
+            Some("gpt-5-2026-04-01")
+        );
+    }
+
+    #[tokio::test]
+    async fn r4_16_artifact_insert_failure_clears_unfetchable_ids_and_marks_registered_false() {
+        let art_dir = tempfile::tempdir().unwrap();
+        let png_path = art_dir.path().join("shot.png");
+        let png_bytes = b"\x89PNG\r\n\x1a\nFAKE_PNG_PAYLOAD_R416".to_vec();
+        std::fs::write(&png_path, &png_bytes).unwrap();
+        let png_path_s = png_path.to_string_lossy().into_owned();
+
+        let runner = Arc::new(FnOperatorRunner(Arc::new(move |ctx| {
+            let tid = ctx.task_id.0;
+            let goal = ctx.contract.goal.clone();
+            let path = png_path_s.clone();
+            Ok(OperatorPreparedRun {
+                engine: OperatorEngine::Skydive,
+                binding: None,
+                steer_sink: Arc::new(TestSteerSink::new()),
+                effective_timeout_ms: None,
+                run: Box::pin(async move {
+                    let mut r = completed_receipt(tid, 0, &goal);
+                    r.artifacts.push(crate::daemon::operator::OperatorArtifact {
+                        id: "art_shot_1".into(),
+                        kind: crate::daemon::operator::ArtifactKind::Screenshot,
+                        path,
+                        target: "phone:R416".into(),
+                    });
+                    r.verification_evidence.push(
+                        crate::daemon::operator::VerificationEvidence {
+                            criterion_id: "c1".into(),
+                            target: "phone:R416".into(),
+                            kind: crate::daemon::operator::VerificationKind::Visual,
+                            result: crate::daemon::operator::VerificationResult::Matched,
+                            observed: "frame captured".into(),
+                            observation_id: Some("obs-1".into()),
+                            at_ms: 1,
+                            artifact_id: Some("art_shot_1".into()),
+                        },
+                    );
+                    r.warnings.push(
+                        "tile 'P1' (phone:R416) native HD screenshot degraded (native_capture_unavailable); saved source=tile_stream_fallback size=720x1280 captured_at_ms=1 artifact_registered=true".into(),
+                    );
+                    r
+                }),
+            })
+        })));
+
+        let (dir, _arbiter, server) = operator_test_server_with_arbiter(Some(runner)).await;
+        let db_path = dir.path().join("run").join("operator").join("index.sqlite3");
+
+        // 1. Trigger BEFORE INSERT ON artifacts to fail registration even though PNG exists on disk!
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_artifacts_insert
+                 BEFORE INSERT ON artifacts
+                 BEGIN SELECT RAISE(ABORT, 'simulated artifacts registry failure'); END;",
+            )
+            .unwrap();
+        }
+        let mut c1 = v2_contract_for_target(
+            "phone:R416",
+            OperatorMode::Observe,
+            OperatorEnginePreference::Skydive,
+        );
+        c1.goal = "ART_FAIL".into();
+        let a1 = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: None,
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(c1),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+        let v1 = wait_task_finished(&server, a1.task_id).await;
+        let r1 = v1.receipt.unwrap();
+        assert!(
+            r1.artifacts.is_empty(),
+            "R4-16: failed registry INSERT must NOT leave unfetchable ID in receipt.artifacts: {:?}",
+            r1.artifacts
+        );
+        assert!(
+            r1.verification_evidence[0].artifact_id.is_none(),
+            "R4-16: failed registry INSERT must clear unfetchable verification_evidence.artifact_id"
+        );
+        assert!(
+            !r1.warnings.iter().any(|w| w.contains("artifact_registered=true")),
+            "R4-16: must not claim artifact_registered=true after registry INSERT failure: {:?}",
+            r1.warnings
+        );
+        assert!(
+            r1.warnings
+                .iter()
+                .any(|w| w.contains("artifact_registration_failed") && w.contains("artifact_registered=false")),
+            "R4-16: must disclose artifact_registration_failed with artifact_registered=false: {:?}",
+            r1.warnings
+        );
+
+        // 2. Positive control: drop trigger -> artifact registers cleanly and chunk API reads exact PNG bytes!
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch("DROP TRIGGER fail_artifacts_insert;")
+                .unwrap();
+        }
+        let mut c2 = v2_contract_for_target(
+            "phone:R416",
+            OperatorMode::Observe,
+            OperatorEnginePreference::Skydive,
+        );
+        c2.goal = "ART_OK".into();
+        let a2 = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: None,
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(c2),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+        let v2 = wait_task_finished(&server, a2.task_id).await;
+        let r2 = v2.receipt.unwrap();
+        assert_eq!(r2.artifacts.len(), 1);
+        assert_eq!(r2.artifacts[0].id, "art_shot_1");
+        let chunk_resp = server
+            .request(IpcRequest::OperatorControlV2(OperatorControlV2::Artifact {
+                task_id: a2.task_id,
+                artifact_id: "art_shot_1".into(),
+                offset: 0,
+                length: None,
+            }))
+            .await;
+        match chunk_resp {
+            IpcResponse::OperatorControlV2(OperatorControlV2Response::Artifact(chunk)) => {
+                use base64::Engine as _;
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(&chunk.data_base64)
+                    .unwrap();
+                assert_eq!(decoded, png_bytes);
+            }
+            other => panic!("expected Artifact chunk, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn r4_19_byok_same_session_summary_mode_carries_prior_turn_summary_distinct_from_direct_and_new() {
+        #[derive(Clone, Debug)]
+        struct ObservedCtx {
+            goal: String,
+            has_journal: bool,
+            journal_mode: Option<crate::daemon::operator::OperatorContextMode>,
+            handoff_summary: Option<String>,
+        }
+        let observed: Arc<std::sync::Mutex<Vec<ObservedCtx>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed_r = Arc::clone(&observed);
+
+        let runner = Arc::new(FnOperatorRunner(Arc::new(move |ctx| {
+            let tid = ctx.task_id.0;
+            let goal = ctx.contract.goal.clone();
+            let on_journal = ctx.on_journal_bound.clone();
+            observed_r.lock().unwrap().push(ObservedCtx {
+                goal: goal.clone(),
+                has_journal: ctx.resume_journal.is_some(),
+                journal_mode: ctx.resume_journal.as_ref().and_then(|j| j.context_mode),
+                handoff_summary: ctx.handoff_summary.clone(),
+            });
+            Ok(OperatorPreparedRun {
+                engine: OperatorEngine::Byok,
+                binding: None,
+                steer_sink: Arc::new(TestSteerSink::new()),
+                effective_timeout_ms: None,
+                run: Box::pin(async move {
+                    if goal == "TURN1_SEED"
+                        && let Some(cb) = on_journal
+                    {
+                        cb(std::path::PathBuf::from("byok-session-r419.jsonl"), "jsid-r419".into());
+                    }
+                    completed_receipt(tid, 0, "SENTINEL_R419_PRIOR_FACT")
+                }),
+            })
+        })));
+
+        let (_dir, _arbiter, server) = operator_test_server_with_arbiter(Some(runner)).await;
+
+        // 1. Seed BYOK session with Turn 1 carrying sentinel summary + bound journal.
+        let mut c1 = v2_contract_for_target(
+            "phone:R419",
+            OperatorMode::Observe,
+            OperatorEnginePreference::Byok,
+        );
+        c1.goal = "TURN1_SEED".into();
+        let a1 = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: None,
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(c1),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+        let _ = wait_task_finished(&server, a1.task_id).await;
+
+        // 2. Same session + `context_mode: Direct` -> full journal, no handoff_summary.
+        let mut c_direct = v2_contract_for_target(
+            "phone:R419",
+            OperatorMode::Observe,
+            OperatorEnginePreference::Byok,
+        );
+        c_direct.goal = "TURN2_DIRECT".into();
+        c_direct.context_mode = Some(crate::daemon::operator::OperatorContextMode::Direct);
+        let a_dir = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: Some(a1.session_id),
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(c_direct),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+        let _ = wait_task_finished(&server, a_dir.task_id).await;
+
+        // 3. Same session + `context_mode: Summary` (NO `resume_from`!) -> MUST receive prior turn summary containing SENTINEL_R419_PRIOR_FACT!
+        let mut c_summary = v2_contract_for_target(
+            "phone:R419",
+            OperatorMode::Observe,
+            OperatorEnginePreference::Byok,
+        );
+        c_summary.goal = "TURN3_SUMMARY".into();
+        c_summary.context_mode = Some(crate::daemon::operator::OperatorContextMode::Summary);
+        let a_sum = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: Some(a1.session_id),
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(c_summary),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+        let _ = wait_task_finished(&server, a_sum.task_id).await;
+
+        // 4. Fresh new session -> neither journal nor summary sentinel!
+        let mut c_new = v2_contract_for_target(
+            "phone:R419",
+            OperatorMode::Observe,
+            OperatorEnginePreference::Byok,
+        );
+        c_new.goal = "TURN4_FRESH_SESSION".into();
+        let a_new = match server
+            .request(IpcRequest::OperatorRunV2(OperatorRunRequest {
+                session_id: None,
+                task_id: None,
+                submission_id: Some(Uuid::new_v4()),
+                contract: Some(c_new),
+                message: None,
+                delivery_mode: DeliveryMode::Queue,
+                expected_task_id: None,
+                reply_to: None,
+                handoff_from: None,
+            }))
+            .await
+        {
+            IpcResponse::OperatorRunV2(a) => a,
+            other => panic!("{other:?}"),
+        };
+        let _ = wait_task_finished(&server, a_new.task_id).await;
+
+        let obs = observed.lock().unwrap().clone();
+        let direct = obs.iter().find(|o| o.goal == "TURN2_DIRECT").unwrap();
+        let summary = obs.iter().find(|o| o.goal == "TURN3_SUMMARY").unwrap();
+        let fresh = obs.iter().find(|o| o.goal == "TURN4_FRESH_SESSION").unwrap();
+
+        assert!(direct.has_journal);
+        assert_eq!(
+            direct.journal_mode,
+            Some(crate::daemon::operator::OperatorContextMode::Direct)
+        );
+        assert!(direct.handoff_summary.is_none());
+
+        assert_eq!(
+            summary.journal_mode,
+            Some(crate::daemon::operator::OperatorContextMode::Summary)
+        );
+        assert!(
+            summary
+                .handoff_summary
+                .as_deref()
+                .is_some_and(|s| s.contains("SENTINEL_R419_PRIOR_FACT")),
+            "R4-19: BYOK same-session context_mode=summary must receive prior turn summary even without resume_from, got {:?}",
+            summary.handoff_summary
+        );
+
+        assert!(!fresh.has_journal);
+        assert!(fresh.handoff_summary.is_none());
     }
 }

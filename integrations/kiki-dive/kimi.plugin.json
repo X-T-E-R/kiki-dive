@@ -118,12 +118,12 @@
           "defaultMaxWidth": {
             "type": "number",
             "title": "Default maximum capture width",
-            "description": "Default screenshot width limit in pixels (clamped to integer 640..3840).",
+            "description": "Default screenshot maximum width in pixels: 0 means native resolution (no scaling); any non-negative integer is allowed.",
             "default": 1280,
             "localizations": {
               "zh-CN": {
                 "title": "默认最大截图宽度",
-                "description": "默认截图缩放上限像素宽度（整数范围 640..3840）。"
+                "description": "默认截图缩放上限像素宽度：0 表示原始分辨率（不缩放），允许任意非负整数。"
               }
             }
           },
@@ -239,6 +239,7 @@
             "kind": "all"
           }
         ],
+        "concurrencySafe": true,
         "disclosure": "inline"
       },
       {
@@ -254,15 +255,13 @@
             },
             "maxWidth": {
               "type": "integer",
-              "minimum": 240,
-              "maximum": 3840,
+              "minimum": 0,
               "default": 1280
             },
             "maxHeight": {
               "type": "integer",
-              "minimum": 240,
-              "maximum": 3840,
-              "default": 900
+              "minimum": 0,
+              "description": "Optional maximum capture height in pixels; 0 or omitted preserves native height without forcing downscale."
             },
             "zoom": {
               "type": "object",
@@ -328,13 +327,11 @@
             },
             "maxAccessibilityNodes": {
               "type": "integer",
-              "minimum": 1,
-              "maximum": 256
+              "minimum": 1
             },
             "maxAccessibilityDepth": {
               "type": "integer",
-              "minimum": 1,
-              "maximum": 32
+              "minimum": 1
             }
           },
           "required": [],
@@ -351,7 +348,7 @@
       {
         "schemaVersion": 1,
         "name": "dive_act",
-        "description": "Execute 1..16 ordered deterministic micro-actions on one bound device target under physical input-domain arbitration, screenshotId geometry guard, and optional post-action observation.",
+        "description": "Execute 1..128 ordered deterministic micro-actions on one bound device target under physical input-domain arbitration, screenshotId geometry guard, and optional post-action observation.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -400,7 +397,7 @@
             "actions": {
               "type": "array",
               "minItems": 1,
-              "maxItems": 16,
+              "maxItems": 128,
               "items": {
                 "type": "object",
                 "properties": {
@@ -469,8 +466,7 @@
                   },
                   "count": {
                     "type": "integer",
-                    "minimum": 1,
-                    "maximum": 3
+                    "minimum": 1
                   },
                   "modifiers": {
                     "type": "array",
@@ -509,8 +505,7 @@
                   },
                   "durationMs": {
                     "type": "integer",
-                    "minimum": 0,
-                    "maximum": 10000
+                    "minimum": 0
                   },
                   "value": {
                     "type": "string"
@@ -537,7 +532,7 @@
                 ],
                 "additionalProperties": false
               },
-              "description": "Ordered batch of 1..16 deterministic actions."
+              "description": "Ordered batch of 1..128 deterministic actions."
             },
             "observeAfter": {
               "type": "boolean",
@@ -547,7 +542,6 @@
             "settleMs": {
               "type": "integer",
               "minimum": 0,
-              "maximum": 5000,
               "description": "Delay (ms) before post-action observation (0 for passive local batches; 180 default for mutating/remote)."
             },
             "overrideHumanTakeover": {
@@ -569,6 +563,7 @@
             "kind": "all"
           }
         ],
+        "concurrencySafe": true,
         "disclosure": "inline"
       },
       {
@@ -619,6 +614,7 @@
             "kind": "all"
           }
         ],
+        "concurrencySafe": true,
         "disclosure": "deferred"
       },
       {
@@ -817,9 +813,9 @@
             },
             "timeoutMs": {
               "type": "integer",
-              "minimum": 1000,
-              "maximum": 600000,
-              "default": 180000
+              "minimum": 0,
+              "default": 180000,
+              "description": "Execution timeout in milliseconds; 0 means unlimited."
             },
             "observeAfter": {
               "type": "boolean",
@@ -881,6 +877,7 @@
             "kind": "all"
           }
         ],
+        "concurrencySafe": true,
         "disclosure": "deferred"
       },
       {
@@ -964,7 +961,7 @@
             },
             "limit": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 0
             },
             "artifact_id": {
               "type": "string"
@@ -1000,6 +997,7 @@
             "kind": "all"
           }
         ],
+        "concurrencySafe": true,
         "disclosure": "deferred"
       }
     ]

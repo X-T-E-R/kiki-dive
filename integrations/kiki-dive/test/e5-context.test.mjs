@@ -7,7 +7,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { createDiveService } from '../lib/dive-service.mjs';
-import { createCuaProviderServer } from '../lib/provider-bus.mjs';
+import { createCuaProviderServer } from './loopback-provider.mjs';
 import { createDiveSlotHandlers } from '../lib/slots.mjs';
 
 const pluginRoot = fileURLToPath(new URL('../', import.meta.url));
@@ -105,7 +105,7 @@ async function makeService({ workDir }) {
   return { service, slots };
 }
 
-test('E5 cold toolContext stays silent on focus switches and surfaces takeover warnings with plugin__kiki_dive__dive_act', async () => {
+test('E5 cold toolContext never fabricates takeover warnings when DeviceRuntime is unavailable', async () => {
   const workDir = await makeIsolatedTmpDir('e5-cold');
   try {
     const { service, slots } = await makeService({ workDir });
@@ -114,14 +114,8 @@ test('E5 cold toolContext stays silent on focus switches and surfaces takeover w
     await service.executeTool('dive_targets', { action: 'select', targetId: 'local:monitor-0' }, {});
     assert.deepEqual(await slots['E5:prompt-context'](coldPayload, {}), { sections: [] });
 
-    await service.executeTool('dive_targets', { action: 'takeover', targetId: 'local:monitor-0', takeoverActive: true }, {});
-    const warned = await slots['E5:prompt-context'](coldPayload, {});
-    assert.equal(warned.sections.length, 1);
-    assert.equal(warned.sections[0].id, 'dive-targets-context');
-    assert.equal(warned.sections[0].title, 'Kiki Dive targets');
-    assert.match(warned.sections[0].content, /plugin__kiki_dive__dive_act will pause until released/);
-
-    await service.handlePanelRequest('takeover', { targetId: 'local:monitor-0', active: false }, {}, { fromHumanPanel: true });
+    const failed = await service.executeTool('dive_targets', { action: 'takeover', targetId: 'local:monitor-0', takeoverActive: true }, {});
+    assert.equal(JSON.parse(failed.output).code, 'device_runtime_unavailable');
     assert.deepEqual(await slots['E5:prompt-context'](coldPayload, {}), { sections: [] });
 
     await service.dispose();

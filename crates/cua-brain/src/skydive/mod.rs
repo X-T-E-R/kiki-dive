@@ -1170,6 +1170,11 @@ impl SkydiveClient {
         &self.tool_tracker
     }
 
+    /// Observe P1 dispatch and upstream confirmation even if negotiation later fails.
+    pub fn set_signaling_observer(&mut self, observer: cpr_http::SignalingObserver) {
+        self.http.signaling_observer = Some(observer);
+    }
+
     #[must_use]
     pub fn with_max_tool_result_bytes(mut self, bytes: usize) -> Self {
         self.tool_tracker = self.tool_tracker.with_max_tool_result_bytes(bytes);

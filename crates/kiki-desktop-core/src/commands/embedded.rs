@@ -12,9 +12,7 @@ use deskdive::{
     overlay::HudOptions,
 };
 use rust_cua::{
-    cua_devices::DeviceRuntime,
-    redact::redact_text,
-    resident_daemon::{Backends, launch_resident_daemon_with_device_runtime, spawn_resident_ipc_servers},
+    resident_daemon::{Backends, MountedDeviceIpc, launch_resident_with_host, spawn_resident_ipc_servers},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -58,7 +56,7 @@ impl StartFailure {
             Some(ControlError::Desktop(err)) => Some(err),
             _ => err.downcast_ref::<DesktopError>(),
         };
-        let reason = redact_text(&err.to_string());
+        let reason = err.to_string();
         if matches!(desktop, Some(DesktopError::Unavailable(_))) {
             Self {
                 message: format!(
@@ -81,6 +79,18 @@ pub struct EmbeddedDaemonHandle {
 }
 
 impl EmbeddedDaemonHandle {
+    async fn shutdown(self) {
+        self.cancel.cancel();
+        if let Err(err) = self
+            .join_handle
+            .await
+            .map_err(std::io::Error::other)
+            .and_then(|res| res)
+        {
+            tracing::error!(%err, "embedded daemon shutdown failed");
+        }
+    }
+
     /// Whether the service still serves, whatever a single probe said.
     pub(super) fn is_running(&self) -> bool {
         !self.cancel.is_cancelled() && !self.join_handle.is_finished()
@@ -188,8 +198,7 @@ impl DesktopAppState {
             }
         }
         if let Some(ended) = guard.take() {
-            ended.cancel.cancel();
-            let _ = tokio::time::timeout(Duration::from_secs(5), ended.join_handle).await;
+            ended.shutdown().await;
         }
         let launched = self.launch_embedded_daemon().await;
         // Told while the guard is held, so that a stop that waits for it has the
@@ -229,7 +238,7 @@ impl DesktopAppState {
         started
     }
 
-    async fn start_service(&self) -> Result<(DaemonServer, Option<Arc<DeviceRuntime>>), StartFailure> {
+    async fn start_service(&self) -> Result<(DaemonServer, Option<MountedDeviceIpc>), StartFailure> {
         let (cfg, _legacy, _err) = self.load_config_checked();
         #[cfg(test)]
         if self.simulated_service.load(std::sync::atomic::Ordering::Relaxed) {
@@ -249,7 +258,7 @@ impl DesktopAppState {
         }
         let headless = self.embedded_daemon_headless;
         let pretend = || Arc::new(FakeDesktop::new()) as Arc<dyn DesktopBackend>;
-        let (server, devices) = launch_resident_daemon_with_device_runtime(
+        let (server, devices) = launch_resident_with_host(
             cfg,
             HudOptions::default(),
             Some(self.config_dir.clone()),
@@ -260,6 +269,7 @@ impl DesktopAppState {
                 desktop: headless.then(pretend),
                 ..Backends::default()
             },
+            &self.ipc_endpoint,
         )
         .await
         .map_err(|err| StartFailure::new(&*err))?;
@@ -287,7 +297,7 @@ impl DesktopAppState {
         {
             self.assistant_power.mark_session_ended(
                 snap.session_epoch,
-                Some(format!("本地服务重新启动后没能继续：{}", redact_text(&err))),
+                Some(format!("本地服务重新启动后没能继续：{err}")),
             );
         }
         let join_handle = if let Some(device_runtime) = device_runtime {
@@ -295,8 +305,8 @@ impl DesktopAppState {
                 self.ipc_endpoint.clone(),
                 server.clone(),
                 device_runtime,
-                self.config_path(),
             )
+            .await
             .map_err(|err| format!("绑定本地守护服务与设备通信端口失败：{err}"))?
         } else {
             spawn_ipc_server(self.ipc_endpoint.clone(), server.clone())
@@ -334,7 +344,9 @@ impl DesktopAppState {
         stop_voice_preview(self);
         let engine_join = self.active_engine_join.lock().await.take();
         if let Some((_, handle)) = engine_join {
-            let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+            if let Err(err) = handle.await {
+                tracing::error!(%err, "assistant engine shutdown failed");
+            }
         }
         let handle = {
             let mut running = self.embedded_daemon.lock().await;
@@ -344,8 +356,7 @@ impl DesktopAppState {
             running.take()
         };
         if let Some(handle) = handle {
-            handle.cancel.cancel();
-            let _ = tokio::time::timeout(Duration::from_secs(10), handle.join_handle).await;
+            handle.shutdown().await;
         } else if was_powered_on {
             let client = LocalIpcClient::new(self.ipc_endpoint.clone()).with_timeout(CONTROL_IPC_TIMEOUT);
             let _ = client.request(power_off_request()).await;
@@ -522,6 +533,7 @@ mod tests {
                     text_tx: sd_tx,
                     overlay: Some(live_overlay),
                     audio_gate: Some(Arc::clone(&ext_gate)),
+                    audio_uplink: None,
                 },
             },
         ));

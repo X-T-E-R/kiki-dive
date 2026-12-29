@@ -43,6 +43,7 @@ pub fn SecretField(props: SecretFieldProps, cx: Scope<SecretFieldEvent>) -> impl
     );
     let visible = signal(false);
     let copied = signal(false);
+    let copied_stored = signal(false);
     let saving = signal(false);
     let error = signal(None::<SharedString>);
     let here = Owner::current();
@@ -52,6 +53,13 @@ pub fn SecretField(props: SecretFieldProps, cx: Scope<SecretFieldEvent>) -> impl
             .and_then(|s| s.value)
             .unwrap_or_default()
             .into()
+    };
+    let stored_key = move || -> Option<SharedString> {
+        saved
+            .get()
+            .and_then(|s| s.stored_value)
+            .filter(|v| !v.is_empty())
+            .map(SharedString::from)
     };
     let source = computed(move || saved.get().map(|s| s.source).unwrap_or_default());
 
@@ -106,6 +114,22 @@ pub fn SecretField(props: SecretFieldProps, cx: Scope<SecretFieldEvent>) -> impl
             }
         });
     };
+    let copy_stored = move || {
+        error.set(None);
+        let Some(text) = stored_key() else {
+            error.set(Some("当前没有本地已存密钥可复制。".into()));
+            return;
+        };
+        spawn(async move {
+            if set_clipboard_text(text.to_string()).await != ClipboardWrite::Failed {
+                copied_stored.set(true);
+                timer(COPIED).await;
+                copied_stored.set(false);
+            } else {
+                error.set(Some("写入剪贴板失败，请手动查看并复制。".into()));
+            }
+        });
+    };
 
     view()
         .w_full()
@@ -149,7 +173,7 @@ pub fn SecretField(props: SecretFieldProps, cx: Scope<SecretFieldEvent>) -> impl
                         .on_press(copy),
                 )
                 .child(when(
-                    move || source.with(|s| s == "stored"),
+                    move || source.with(|s| s == "stored") || stored_key().is_some(),
                     move || {
                         icon_button()
                             .icon(Icon::Trash2)
@@ -162,10 +186,54 @@ pub fn SecretField(props: SecretFieldProps, cx: Scope<SecretFieldEvent>) -> impl
         )
         .child(when(
             move || source.with(|s| s == "system_env"),
-            || {
-                text("来自系统环境变量，它优先于保存在这里的密钥。")
-                    .text_size(px(11.5))
-                    .text_color(theme::INK_SECONDARY)
+            move || {
+                view()
+                    .gap(px(4.0))
+                    .child(
+                        text("来自系统环境变量，它优先于保存在这里的密钥。")
+                            .text_size(px(11.5))
+                            .text_color(theme::INK_SECONDARY),
+                    )
+                    .child(when(
+                        move || stored_key().is_some(),
+                        move || {
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    text(move || {
+                                        let val = stored_key().unwrap_or_default();
+                                        if visible.get() {
+                                            SharedString::from(format!("本地已存：{val}"))
+                                        } else {
+                                            SharedString::from("本地已存：••••••••（点上方眼睛查看明文）")
+                                        }
+                                    })
+                                    .text_size(px(11.5))
+                                    .text_color(theme::INK_SECONDARY),
+                                )
+                                .child(
+                                    button()
+                                        .icon(move || {
+                                            Some(if copied_stored.get() {
+                                                Icon::Check
+                                            } else {
+                                                Icon::Copy
+                                            })
+                                        })
+                                        .label(move || {
+                                            if copied_stored.get() {
+                                                "已复制本地"
+                                            } else {
+                                                "复制本地已存"
+                                            }
+                                        })
+                                        .small(true)
+                                        .on_press(copy_stored),
+                                )
+                        },
+                    ))
             },
         ))
         .child(when(

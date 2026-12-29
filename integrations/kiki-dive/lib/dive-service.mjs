@@ -4,7 +4,6 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   assertCoordinateMode,
-  resolveActionsGeometry,
   resolveTargetPoint,
   resolveZoomCropBounds,
   targetPixelsToNormalized1000,
@@ -12,7 +11,6 @@ import {
 import {
   DRIVER_BACKENDS,
   normalizeDiveSettings,
-  resolveOverrideHumanTakeoverPolicy,
   validateDiveRunArgs,
   validateOperatorControlArgs,
 } from './definitions.mjs';
@@ -22,17 +20,14 @@ import {
   encodeActionStepsToRust,
   encodeObserveOptionsToRust,
   encodeScreenOfferToRust,
-  projectLegacyInventoryToSnapshot,
   projectSnapshotToLegacyInventory,
   toRustCoordinateMode,
 } from './device-runtime-adapter.mjs';
 import {
-  cancelOperatorTaskUntilSettled,
   createOperatorMcpPool,
   ensureDiveDaemonStarted,
   queryActiveOperatorSessions,
   queryDiveCliTargets,
-  queryDiveDaemonStatus,
   redactOperatorDiagnosticText,
   resolveOperatorCliBinary,
   resolveOperatorIpcEndpoint,
@@ -44,12 +39,10 @@ import {
 } from './dive-cli.mjs';
 import { applyGridOverlayToPng, parsePngDimensions } from './png-utils.mjs';
 import {
-  actProviderTarget,
   discoverCuaProviders,
   fetchProviderTargets,
   observeProviderTarget,
   resolveCuaProviderBusDir,
-  setProviderTakeover,
 } from './provider-bus.mjs';
 import { createRustBridge, probeRustBridgeBinary } from './rust-bridge.mjs';
 import { createUnixDriver } from './unix-driver.mjs';
@@ -59,22 +52,19 @@ export const STREAM_FRAME_MAGIC = 0x4b;
 export const STREAM_PNG_KIND = 0x02;
 export const STREAM_JPEG_KIND = 0x03;
 export const STREAM_HEADER_BYTES = 16;
+const DEFAULT_ACT_SETTLE_MS = 180;
 const DEFAULT_FAST_TARGETS_CACHE_TTL_MS = 5_000;
 const DEFAULT_STALE_TARGETS_CACHE_TTL_MS = 60_000;
 const FAST_PROVIDER_TARGETS_TIMEOUT_MS = 1_200;
 const DEFAULT_STREAM_META_HEARTBEAT_MS = 2_000;
 const RUST_BRIDGE_DEFAULT_CAPABILITIES = Object.freeze([
-  'screenshot', 'zoom', 'grid', 'click', 'move', 'drag', 'scroll', 'type', 'key',
-  'takeover', 'windows_list', 'windows_focus',
+  'screenshot', 'zoom', 'grid', 'windows_list',
 ]);
 const LEGACY_DEFAULT_CAPABILITIES = Object.freeze([
-  'screenshot', 'zoom', 'grid', 'som', 'click', 'move', 'drag', 'scroll', 'type', 'key',
-  'clipboard', 'takeover', 'windows',
+  'screenshot', 'zoom', 'grid', 'som', 'windows',
 ]);
-const FAILED_OUTCOME_STATUSES = new Set(['failed', 'nack', 'unknown']);
-const CORE_STOPPED_STATES = new Set(['terminated', 'paused', 'editing']);
 const WINDOW_COORDINATE_CAPABILITIES = new Set([
-  'click', 'move', 'drag', 'scroll', 'type', 'key', 'screenshot', 'zoom', 'grid', 'som', 'clipboard',
+  'screenshot', 'zoom', 'grid', 'som',
 ]);
 
 export function hasValidBounds(bounds) {
@@ -106,11 +96,6 @@ function buildStreamTargetGateError(target) {
   return err;
 }
 
-function extractCoreSessionState(statusResult) {
-  const raw = statusResult?.session?.state ?? statusResult?.state ?? null;
-  return typeof raw === 'string' ? raw.toLowerCase() : null;
-}
-
 function filterWindowCapabilities(driverCapabilities, { rustBridge = false, bounds = null } = {}) {
   const base = driverCapabilities.filter((cap) => cap !== 'windows');
   if (rustBridge || !hasValidBounds(bounds)) {
@@ -133,55 +118,6 @@ function formatErrorPayload({ code = 'tool_error', message = 'Operation failed.'
     message: cleanMessage,
     error: cleanMessage,
     ...extra,
-  };
-}
-
-function normalizeKeyActionFailure(actionKind, rawCode, rawMessage, act = null) {
-  const cleanMsg = stripDesktopErrorPrefix(rawMessage);
-  const isKeyRelated = actionKind === 'key'
-    || actionKind === 'hold_key'
-    || (actionKind === 'click' && Array.isArray(act?.modifiers) && act.modifiers.length > 0);
-  if (!isKeyRelated) {
-    return { code: rawCode || 'local_action_failed', message: cleanMsg };
-  }
-  const unsupportedMatch = /Unsupported (?:key(?: identifier|\/modifier)?|modifier):\s*(.+)$/i.exec(cleanMsg);
-  if (unsupportedMatch) {
-    const token = unsupportedMatch[1].trim();
-    return {
-      code: 'invalid_input',
-      message: `Unsupported key/modifier: ${token}`,
-    };
-  }
-  if (/Empty key name|Key chord has no valid keys/i.test(cleanMsg)) {
-    return {
-      code: 'invalid_input',
-      message: 'Unsupported key/modifier: (empty)',
-    };
-  }
-  if (actionKind === 'key' && (rawCode === 'invalid_input' || rawCode === 'invalid_params')) {
-    const trimmed = cleanMsg.trim();
-    if (trimmed && !/\s/.test(trimmed) && !/^unsupported/i.test(trimmed)) {
-      return {
-        code: 'invalid_input',
-        message: `Unsupported key/modifier: ${trimmed}`,
-      };
-    }
-  }
-  return { code: rawCode || 'local_action_failed', message: cleanMsg };
-}
-
-function formatActionPoint(pt, coordinateMode = 'normalized_1000') {
-  if (!pt || typeof pt !== 'object') return null;
-  const x = Number.isFinite(pt.targetX) ? pt.targetX : (Number.isFinite(pt.x) ? pt.x : 0);
-  const y = Number.isFinite(pt.targetY) ? pt.targetY : (Number.isFinite(pt.y) ? pt.y : 0);
-  return {
-    x,
-    y,
-    screenX: Number.isFinite(pt.screenX) ? pt.screenX : x,
-    screenY: Number.isFinite(pt.screenY) ? pt.screenY : y,
-    normX: Number.isFinite(pt.normX) ? pt.normX : 0,
-    normY: Number.isFinite(pt.normY) ? pt.normY : 0,
-    coordinateMode,
   };
 }
 
@@ -406,134 +342,12 @@ function normalizeAccessibilityNodes(rawNodes, {
   });
 }
 
-function isSessionBlockedCaptureError(err) {
-  if (!err || typeof err !== 'object') return false;
-  if (err.code === 'blocked' || err.rpcCode === -32001) return true;
-  const msg = typeof err.message === 'string' ? err.message : '';
-  return /action blocked by session state\s*\((terminated|paused|editing)\)/i.test(msg);
-}
-
-function normalizeWindowsError(err, action, hwnd = '') {
-  const cleanMessage = stripDesktopErrorPrefix(err?.message || String(err));
-  const rawCode = typeof err?.code === 'string' ? err.code.trim() : '';
-  let code = rawCode && rawCode !== 'desktop' ? rawCode : 'window_operation_failed';
-  if (/window handle not found|is no longer open|no longer exists|not found/i.test(cleanMessage)) {
-    code = 'window_not_found';
-  }
-  return formatErrorPayload({
-    code,
-    message: cleanMessage,
-    action,
-    ...(hwnd ? { hwnd } : {}),
-  });
-}
-
-function isFailedOutcomeStatus(status) {
-  return typeof status === 'string' && FAILED_OUTCOME_STATUSES.has(status.toLowerCase());
-}
-
-function isDriverStepFailure(stepRes) {
-  if (!stepRes || typeof stepRes !== 'object') return false;
-  return stepRes.ok === false
-    || stepRes.blocked === true
-    || isFailedOutcomeStatus(stepRes.outcome?.status);
-}
-
-function describeDriverStepFailure(stepRes, fallbackCode = 'local_action_failed') {
-  const outcome = stepRes?.outcome && typeof stepRes.outcome === 'object' ? stepRes.outcome : null;
-  const code = stepRes?.code
-    || outcome?.code
-    || outcome?.error?.code
-    || (outcome?.status ? `action_${String(outcome.status).toLowerCase()}` : fallbackCode);
-  const message = stepRes?.message
-    || stepRes?.error
-    || outcome?.message
-    || outcome?.error?.message
-    || `Local driver action failed (${code}).`;
-  return { code, message };
-}
-
-function normalizeMoveDriverResult(moveRes) {
-  if (moveRes && typeof moveRes === 'object'
-    && ('ok' in moveRes || 'blocked' in moveRes || 'outcome' in moveRes || 'error' in moveRes || 'code' in moveRes)) {
-    return moveRes;
-  }
-  const moveCursor = moveRes && typeof moveRes === 'object'
-    ? (moveRes.cursor && typeof moveRes.cursor === 'object'
-        ? moveRes.cursor
-        : (Number.isFinite(moveRes.x) && Number.isFinite(moveRes.y) ? moveRes : undefined))
-    : undefined;
-  return {
-    ok: true,
-    blocked: false,
-    ...(moveCursor ? { cursor: moveCursor } : {}),
-  };
-}
-
-const BATCH_EXECUTED_OUTCOMES = new Set(['executed', 'applied_unverified']);
-const BATCH_NON_ERROR_OUTCOMES = new Set(['executed', 'planned', 'applied_unverified']);
-const DEFAULT_ACT_SETTLE_MS = 180;
-
 function isStaleObservationError(err) {
   if (!err || typeof err !== 'object') return false;
   return err.code === 'stale_binding'
     || err.rpcCode === -32005
     || err.data?.code === 'stale_binding'
     || err.data?.ipc_code === 'stale_binding';
-}
-
-function isFiniteCoordinate(value) {
-  if (typeof value === 'number') return Number.isFinite(value);
-  if (typeof value === 'string' && value.trim() !== '') return Number.isFinite(Number(value));
-  return false;
-}
-
-function isBatchableLocalAction(act) {
-  if (!act || typeof act !== 'object') return false;
-  const button = String(act.button || 'left').toLowerCase();
-  const validButton = button === 'left' || button === 'right' || button === 'middle';
-  const hasCoords = act.x !== undefined && act.x !== null && act.y !== undefined && act.y !== null;
-  const hasAnyCoord = (act.x !== undefined && act.x !== null) || (act.y !== undefined && act.y !== null);
-  switch (act.kind) {
-    case 'click': {
-      const modifiers = act.modifiers;
-      if (Array.isArray(modifiers)) {
-        if (modifiers.length > 0) return false;
-      } else if (modifiers !== undefined && modifiers !== null) {
-        return false;
-      }
-      const count = act.count === undefined || act.count === null ? 1 : Number(act.count);
-      return isFiniteCoordinate(act.x) && isFiniteCoordinate(act.y)
-        && validButton && Number.isInteger(count) && count >= 1 && count <= 255;
-    }
-    case 'move':
-      return isFiniteCoordinate(act.x) && isFiniteCoordinate(act.y);
-    case 'mouse_down':
-    case 'mouse_up':
-      if (!hasAnyCoord) return validButton;
-      return hasCoords && isFiniteCoordinate(act.x) && isFiniteCoordinate(act.y) && validButton;
-    case 'drag':
-      return String(act.button || 'left') === 'left'
-        && isFiniteCoordinate(act.startX) && isFiniteCoordinate(act.startY)
-        && isFiniteCoordinate(act.endX) && isFiniteCoordinate(act.endY);
-    case 'scroll': {
-      const deltaX = Number(act.deltaX) || 0;
-      const deltaY = Number(act.deltaY) || 0;
-      return isFiniteCoordinate(act.x) && isFiniteCoordinate(act.y)
-        && Math.abs(deltaX) <= 0.001
-        && Math.abs(deltaY) > 0.001
-        && Math.abs(Math.round(deltaY)) <= 20;
-    }
-    case 'type': {
-      const mode = String(act.mode || 'auto').toLowerCase();
-      return mode === 'auto' || mode === 'unicode';
-    }
-    case 'key':
-    case 'wait':
-      return true;
-    default:
-      return false;
-  }
 }
 
 function normalizeStreamEpoch(raw) {
@@ -615,13 +429,6 @@ export function packPngStreamFrame({ width, height, seq = 0, epoch = undefined, 
   return packStreamFrame({ kind: STREAM_PNG_KIND, width, height, seq, epoch, headerFormat, timestampMs, bytes: pngBytes });
 }
 
-function resolveWaitDurationMs(raw, fallback = 250) {
-  if (raw === undefined || raw === null || raw === '') return fallback;
-  const parsed = Number(raw);
-  if (!Number.isFinite(parsed)) return fallback;
-  return Math.min(10000, Math.max(0, parsed));
-}
-
 function sleepMs(ms, signal) {
   const delay = Math.max(0, Math.round(Number(ms) || 0));
   if (delay === 0) {
@@ -650,18 +457,6 @@ function sleepMs(ms, signal) {
   });
 }
 
-function normalizeRemoteProviderErrorCode(error, fallback = 'provider_action_failed') {
-  if (typeof error?.code === 'string' && error.code.trim()) return error.code.trim();
-  if (error?.name === 'TimeoutError'
-    || error?.code === 'ABORT_ERR'
-    || error?.code === 'UND_ERR_HEADERS_TIMEOUT'
-    || error?.code === 'UND_ERR_BODY_TIMEOUT') {
-    return 'remote_action_transport_timeout';
-  }
-  if (error?.name === 'AbortError') return 'remote_action_aborted';
-  return fallback;
-}
-
 export function createDiveService({
   platform = process.platform,
   localDriver: injectedDriver = null,
@@ -685,7 +480,6 @@ export function createDiveService({
   operatorMcpPool: injectedOperatorMcpPool = null,
   legacyDriverFactory = null,
   rustBridgeFactory = null,
-  remoteActTimeoutMs = null,
   deviceRuntimeAdapter = null,
 } = {}) {
   const fastCacheTtlMs = Number.isFinite(fastTargetsCacheTtlMs) && fastTargetsCacheTtlMs >= 0
@@ -697,10 +491,6 @@ export function createDiveService({
   const streamHeartbeatMs = Number.isFinite(streamMetaHeartbeatMs) && streamMetaHeartbeatMs >= 0
     ? streamMetaHeartbeatMs
     : DEFAULT_STREAM_META_HEARTBEAT_MS;
-  const injectedRemoteActTimeoutMs = Number.isFinite(remoteActTimeoutMs) && remoteActTimeoutMs > 0
-    ? remoteActTimeoutMs
-    : null;
-
   let driver = injectedDriver || null;
   let autoFallbackDriver = null;
   let activeDriverSelection = injectedDriver
@@ -715,19 +505,11 @@ export function createDiveService({
   let selectionLoadedFromDisk = false;
 
   const pinnedWindows = new Map();
-  const targetLedger = new Map();
   const liveStreamSubscribers = new Set();
-  const localLedgerKeys = new Set();
   const knownLocalMonitorIds = new Set();
   const remoteTargetProviderMap = new Map();
-  const driverCoexistState = new WeakMap();
   let knownPrimaryMonitorId = null;
   let syntheticObservationSeq = 0;
-  let localTakeoverEpoch = 0;
-  let localCleanupConfirmed = true;
-  let localCleanupRunSeq = 0;
-  let localCleanupInFlight = 0;
-  let localTakeoverAbortController = new AbortController();
   const activeOperatorTasks = new Map();
   const activeOperatorFollowChildren = new Map();
   const daemonStartInFlight = new Map();
@@ -745,7 +527,7 @@ export function createDiveService({
   const baseOperatorMcpConfig = {
     idleTimeoutMs: parseOptNonNegMs(operatorMcpIdleTimeoutMs),
     bootTimeoutMs: parseOptPosMs(operatorMcpBootTimeoutMs),
-    rpcTimeoutMs: parseOptPosMs(operatorMcpRpcTimeoutMs),
+    rpcTimeoutMs: operatorMcpRpcTimeoutMs === null ? 0 : parseOptNonNegMs(operatorMcpRpcTimeoutMs),
     shutdownGraceMs: parseOptNonNegMs(operatorMcpShutdownGraceMs),
   };
   const operatorMcpPool = injectedOperatorMcpPool || createOperatorMcpPool({
@@ -757,8 +539,8 @@ export function createDiveService({
   });
   const knownTaskProtocolByKey = new Map();
   const knownSessionTargetScopes = new Map();
-  const requestIdLedger = new Map();
-  const requestIdLedgerCap = 2048;
+  const selectedTargetByScope = new Map();
+  const scopedLastObservations = new Map();
   const emergencyState = {
     latched: false,
     epoch: 0,
@@ -773,10 +555,76 @@ export function createDiveService({
       emergencyState.epoch = Number(snap.emergency_epoch);
     }
   }
+  function resolveCallScope(context, fallback = 'default') {
+    if (typeof context?.scope === 'string' && context.scope.trim()) return context.scope.trim();
+    if (typeof context?.sessionId === 'string' && context.sessionId.trim()) return context.sessionId.trim();
+    if (typeof context?.panelSessionId === 'string' && context.panelSessionId.trim()) return context.panelSessionId.trim();
+    if (typeof context?.workspaceId === 'string' && context.workspaceId.trim()) return context.workspaceId.trim();
+    if (typeof context?.agentId === 'string' && context.agentId.trim()) return context.agentId.trim();
+    return fallback;
+  }
+  const panelSubscriptionSessionMap = new Map();
+  function resolvePanelSessionKey(body, context, fallback = 'default') {
+    const subCandidate = (typeof body?.inputEnvelope?.subscriptionId === 'string' && body.inputEnvelope.subscriptionId.trim())
+      || (typeof body?.subscriptionId === 'string' && body.subscriptionId.trim())
+      || '';
+    if (subCandidate && panelSubscriptionSessionMap.has(subCandidate)) {
+      return panelSubscriptionSessionMap.get(subCandidate);
+    }
+    const candidates = [
+      subCandidate,
+      context?.panelSessionId,
+      body?.panelSessionId,
+      context?.sessionId,
+      context?.clientId,
+    ];
+    for (const c of candidates) {
+      if (typeof c === 'string' && c.trim()) return c.trim();
+    }
+    return fallback;
+  }
+  function getSelectedTargetForScope(context) {
+    const scope = resolveCallScope(context);
+    if (selectedTargetByScope.has(scope)) {
+      return selectedTargetByScope.get(scope);
+    }
+    if (scope === 'default') {
+      return typeof selectedTargetId === 'string' && selectedTargetId.trim() ? selectedTargetId.trim() : null;
+    }
+    return null;
+  }
+  function setSelectedTargetForScope(targetId, context) {
+    const scope = resolveCallScope(context);
+    if (targetId) {
+      selectedTargetByScope.set(scope, targetId);
+    } else {
+      selectedTargetByScope.delete(scope);
+    }
+    if (scope === 'default') {
+      selectedTargetId = targetId || null;
+    }
+  }
+  function getScopedLastObservation(targetKey, context) {
+    const scope = resolveCallScope(context);
+    const cacheKey = `${scope}::${targetKey}`;
+    return scopedLastObservations.get(cacheKey) || null;
+  }
+  function setScopedLastObservation(targetKey, context, observation) {
+    const scope = resolveCallScope(context);
+    const cacheKey = `${scope}::${targetKey}`;
+    if (observation) {
+      scopedLastObservations.set(cacheKey, observation);
+    } else {
+      scopedLastObservations.delete(cacheKey);
+    }
+  }
   function resolveCallOwner(context, fallback = 'kiki-dive') {
     if (typeof context?.ownerId === 'string' && context.ownerId.trim()) return context.ownerId.trim();
-    if (typeof context?.agentId === 'string' && context.agentId.trim()) return context.agentId.trim();
-    if (typeof context?.sessionId === 'string' && context.sessionId.trim()) return context.sessionId.trim();
+    const agent = typeof context?.agentId === 'string' ? context.agentId.trim() : '';
+    const session = typeof context?.sessionId === 'string' ? context.sessionId.trim() : '';
+    if (agent && session) return `${agent}:${session}`;
+    if (agent) return agent;
+    if (session) return session;
     return fallback;
   }
   function resolveCallId(raw, prefix = 'dive') {
@@ -790,32 +638,57 @@ export function createDiveService({
   const rustLastFrameRefs = new Map();
   const rustSnapshotCache = { value: null, raw: null, at: 0, runtimeInstance: null };
   let rustSnapshotFlight = null;
-  const panelPendingModifiers = new Map();
-
-  const MODIFIER_KEY_NAMES = new Set([
-    'control', 'ctrl', 'shift', 'alt', 'meta', 'super', 'win', 'command', 'cmd',
-    'controlleft', 'controlright', 'shiftleft', 'shiftright', 'altleft', 'altright', 'metaleft', 'metaright',
-  ]);
-
-  function canonicalModifierName(raw) {
-    const k = String(raw || '').trim();
-    const low = k.toLowerCase();
-    if (low === 'control' || low === 'ctrl' || low === 'controlleft' || low === 'controlright') return 'Control';
-    if (low === 'shift' || low === 'shiftleft' || low === 'shiftright') return 'Shift';
-    if (low === 'alt' || low === 'altleft' || low === 'altright') return 'Alt';
-    if (low === 'meta' || low === 'super' || low === 'win' || low === 'command' || low === 'cmd' || low === 'metaleft' || low === 'metaright') return 'Meta';
-    return k;
-  }
+  const panelActiveGestures = new Map();
 
   function isUnknownDeliveryError(err) {
     return err?.code === 'delivery_unknown_after_send' || err?.code === 'ipc_frame_truncated';
   }
 
-  function hasExplicitControlPolicyConfig(raw) {
-    if (!raw || typeof raw !== 'object') return false;
-    return raw.autoYield !== undefined
-      || raw.takeoverThresholdPx !== undefined
-      || raw.deadbandPx !== undefined;
+  function parseExplicitControlPolicyPatch(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const patch = {};
+    let hasAny = false;
+    const rawAutoYield = raw.autoYield !== undefined ? raw.autoYield : raw.auto_yield;
+    if (typeof rawAutoYield === 'boolean') {
+      patch.autoYield = rawAutoYield;
+      hasAny = true;
+    }
+    const rawDeadband = raw.deadbandPx !== undefined
+      ? raw.deadbandPx
+      : (raw.deadband_px !== undefined ? raw.deadband_px : raw.takeoverThresholdPx);
+    if (rawDeadband !== undefined && rawDeadband !== null && rawDeadband !== '') {
+      const parsed = Number(rawDeadband);
+      if (Number.isFinite(parsed)) {
+        patch.deadbandPx = Math.max(0, Math.round(parsed));
+        hasAny = true;
+      }
+    }
+    const rawLaw = raw.lastActorWins !== undefined ? raw.lastActorWins : raw.last_actor_wins;
+    if (typeof rawLaw === 'boolean') {
+      patch.lastActorWins = rawLaw;
+      hasAny = true;
+    }
+    return hasAny ? patch : null;
+  }
+
+  function deviceRuntimeUnavailablePayload(rtState, { targetId = null, operation = 'operation' } = {}) {
+    const diag = getDeviceRuntimeDiagnostics();
+    const code = rtState?.reason === 'protocol_version_mismatch'
+      ? 'protocol_version_mismatch'
+      : 'device_runtime_unavailable';
+    const detailMsg = rtState?.error?.message
+      || (diag?.runtimeFile
+        ? `Cannot execute ${operation}: Rust cua-devices runtime is offline (discovery: ${diag.runtimeFile}).`
+        : `Cannot execute ${operation}: Rust cua-devices runtime is unavailable.`);
+    return {
+      ok: false,
+      code,
+      ...(targetId ? { targetId } : {}),
+      ...(diag ? { deviceRuntime: diag } : {}),
+      executed: 0,
+      results: [],
+      message: redactRuntimeMessage(detailMsg),
+    };
   }
 
   function recordRustSnapshot(snap) {
@@ -833,27 +706,31 @@ export function createDiveService({
     return typeof msg === 'string' ? msg : String(msg ?? '');
   }
 
-  async function syncRustControlPolicyForSettings(settings, { rawSettings = null, snap = null, targetKey = 'local:primary', signal = null } = {}) {
-    if (!deviceRuntimeAdapter?.isMounted?.() || typeof deviceRuntimeAdapter.setControlPolicy !== 'function') {
-      return { synced: false };
+  async function syncRustControlPolicy({ policyPatch, targetKey, signal }) {
+    if (!policyPatch) return { synced: false };
+    const key = canonicalizeTargetKey(targetKey);
+    let currentSnap;
+    try {
+      currentSnap = await deviceRuntimeAdapter.snapshot({ signal });
+    } catch (error) {
+      return { synced: false, error, readFailed: true };
     }
-    if (!settings || typeof settings !== 'object' || !hasExplicitControlPolicyConfig(rawSettings)) {
-      return { synced: false };
+    const rec = findSnapshotTargetRecord(currentSnap, key);
+    const existingPolicy = rec?.control?.policy;
+    if (!existingPolicy) {
+      return { synced: false, error: Object.assign(new Error(`No control policy for ${key}.`), { code: 'control_policy_unavailable' }) };
     }
-    const key = canonicalizeTargetKey(targetKey || 'local:primary');
-    const desiredAutoYield = Boolean(settings.autoYield);
-    const desiredDeadband = Number.isFinite(Number(settings.effectiveTakeoverThresholdPx))
-      ? Math.max(0, Math.round(Number(settings.effectiveTakeoverThresholdPx)))
-      : (desiredAutoYield ? 48 : 0);
-    const rec = snap ? findSnapshotTargetRecord(snap, key) : null;
-    const existingLaw = Boolean(rec?.control?.policy?.last_actor_wins);
+    const desiredAutoYield = policyPatch.autoYield ?? existingPolicy.auto_yield;
+    const desiredDeadband = policyPatch.deadbandPx ?? existingPolicy.deadband_px;
+    const desiredLaw = policyPatch.lastActorWins ?? existingPolicy.last_actor_wins;
     const matchesCurrentRec = Boolean(
-      rec?.control?.policy
-      && Boolean(rec.control.policy.auto_yield) === desiredAutoYield
-      && Number(rec.control.policy.deadband_px) === desiredDeadband,
+      existingPolicy
+      && Boolean(existingPolicy.auto_yield) === desiredAutoYield
+      && Number(existingPolicy.deadband_px) === desiredDeadband
+      && Boolean(existingPolicy.last_actor_wins) === desiredLaw,
     );
     if (matchesCurrentRec) {
-      return { synced: false };
+      return { synced: false, control: rec?.control || null };
     }
     try {
       const control = await deviceRuntimeAdapter.setControlPolicy({
@@ -861,7 +738,7 @@ export function createDiveService({
         policy: {
           auto_yield: desiredAutoYield,
           deadband_px: desiredDeadband,
-          last_actor_wins: existingLaw,
+          last_actor_wins: desiredLaw,
         },
         signal,
       });
@@ -945,8 +822,10 @@ export function createDiveService({
     }
     const sel = snapshot?.selected ? canonicalizeTargetKey(snapshot.selected) : '';
     if (sel) {
+      // D2: If a target was explicitly bound/selected and is now missing/disconnected,
+      // NEVER silently fall back to records[0] and misroute writes to another device.
       const found = records.find((r) => r.key === sel);
-      if (found) return found;
+      return found || null;
     }
     return records[0] || null;
   }
@@ -1018,14 +897,15 @@ export function createDiveService({
 
   async function observeViaDeviceRuntime({
     targetId = null,
-    maxWidth = 1280,
-    maxHeight = 900,
+    maxWidth = undefined,
+    maxHeight = undefined,
     zoom = null,
     coordinateMode = 'normalized_1000',
     overlay = 'none',
     includeAccessibility = false,
     format = 'png',
     quality = 80,
+    context = null,
     signal = null,
     recordObservation = true,
   } = {}) {
@@ -1035,15 +915,18 @@ export function createDiveService({
       err.capability = 'som';
       throw err;
     }
-    const snap = await deviceRuntimeAdapter.snapshot({ signal });
+    const scope = resolveCallScope(context);
+    const snap = await deviceRuntimeAdapter.snapshot({ scope, signal });
     recordRustSnapshot(snap);
-    const record = findSnapshotTargetRecord(snap, targetId);
+    const effectiveTargetId = targetId || getSelectedTargetForScope(context) || null;
+    const record = findSnapshotTargetRecord(snap, effectiveTargetId);
     if (!record) {
-      const err = new Error(targetId
-        ? `Target "${targetId}" was not found in the active Rust cua-devices catalog.`
+      const missingTargetId = effectiveTargetId || (snap?.selected ? canonicalizeTargetKey(snap.selected) : null);
+      const err = new Error(missingTargetId
+        ? `Target "${missingTargetId}" was not found in the active Rust cua-devices catalog.`
         : 'No targets are available in the active Rust cua-devices catalog.');
       err.code = 'target_not_found';
-      if (targetId) err.targetId = targetId;
+      if (missingTargetId) err.targetId = missingTargetId;
       throw err;
     }
 
@@ -1053,7 +936,8 @@ export function createDiveService({
     const logicalH = Number(record.geometry?.logical_px?.[1] || srcH || 0);
     const originX = Number(record.geometry?.origin_px?.[0] || 0);
     const originY = Number(record.geometry?.origin_px?.[1] || 0);
-    const prevRefEntry = rustLastFrameRefs.get(record.key) || null;
+    const frameRefKey = `${scope}::${record.key}`;
+    const prevRefEntry = rustLastFrameRefs.get(frameRefKey) || null;
 
     let roi = null;
     let resolvedZoom = null;
@@ -1152,7 +1036,7 @@ export function createDiveService({
     const effectiveCropBounds = frame.frame_ref?.transform?.crop_bounds || roi || null;
 
     if (recordObservation && frame.frame_ref) {
-      rustLastFrameRefs.set(record.key, {
+      rustLastFrameRefs.set(frameRefKey, {
         frameRef: frame.frame_ref,
         screenshotId,
         observationId,
@@ -1220,8 +1104,11 @@ export function createDiveService({
     screenshotId = null,
     observationId = null,
     panelEnvelope = null,
+    preemptedEpoch = null,
+    preemptedControl = null,
     isRelease = false,
     fromHumanPanel = false,
+    timeoutMs = undefined,
     settings = activeSettings,
     context = {},
     signal = null,
@@ -1240,7 +1127,8 @@ export function createDiveService({
         message: 'Action blocked: Emergency Stop is latched. Clear Emergency Stop explicitly before resuming automation.',
       };
     }
-    const snap = await deviceRuntimeAdapter.snapshot({ signal });
+    const scope = resolveCallScope(context);
+    const snap = await deviceRuntimeAdapter.snapshot({ scope, signal });
     recordRustSnapshot(snap);
     if (emergencyState.latched) {
       return {
@@ -1254,44 +1142,24 @@ export function createDiveService({
       };
     }
 
-    const record = findSnapshotTargetRecord(snap, targetId);
+    const effectiveTargetId = targetId || getSelectedTargetForScope(context) || null;
+    const record = findSnapshotTargetRecord(snap, effectiveTargetId);
     if (!record) {
+      const missingTargetId = effectiveTargetId || (snap?.selected ? canonicalizeTargetKey(snap.selected) : null);
       return {
         ok: false,
         code: 'target_not_found',
-        ...(targetId ? { targetId } : {}),
+        ...(missingTargetId ? { targetId: missingTargetId } : {}),
         executed: 0,
         results: [],
-        message: targetId
-          ? `Target "${targetId}" was not found in the active Rust cua-devices catalog.`
+        message: missingTargetId
+          ? `Target "${missingTargetId}" was not found in the active Rust cua-devices catalog.`
           : 'No targets are available in the active Rust cua-devices catalog.',
       };
     }
 
-    // Sync user autoYield / deadbandPx settings into Rust control policy ONLY when explicitly configured.
-    const rawSettingsForPolicy = context?.settings ?? rawActiveSettings;
-    if (settings && hasExplicitControlPolicyConfig(rawSettingsForPolicy)) {
-      const syncRes = await syncRustControlPolicyForSettings(settings, {
-        rawSettings: rawSettingsForPolicy,
-        snap,
-        targetKey: record.key,
-        signal,
-      });
-      if (syncRes?.error) {
-        const isUnknownDelivery = isUnknownDeliveryError(syncRes.error);
-        return {
-          ok: false,
-          code: isUnknownDelivery ? 'delivery_unknown_after_send' : (syncRes.error?.code || 'control_policy_sync_failed'),
-          targetId: record.key,
-          executed: 0,
-          results: [],
-          ...(isUnknownDelivery ? { deliveryStatus: 'unknown', remoteRequestSent: true } : {}),
-          message: redactRuntimeMessage(syncRes.error?.message || String(syncRes.error)),
-        };
-      }
-    }
-
-    const cachedRefEntry = rustLastFrameRefs.get(record.key) || null;
+    const frameRefKey = `${scope}::${record.key}`;
+    const cachedRefEntry = rustLastFrameRefs.get(frameRefKey) || null;
     const cropBounds = cachedRefEntry?.cropBounds || cachedRefEntry?.frameRef?.transform?.crop_bounds || null;
     const srcW = Number(record.geometry?.source_px?.[0] || cachedRefEntry?.sourceSize?.width || 1);
     const srcH = Number(record.geometry?.source_px?.[1] || cachedRefEntry?.sourceSize?.height || 1);
@@ -1347,13 +1215,13 @@ export function createDiveService({
         message: translated.error,
       };
     }
-    if (translated.steps.length === 0 || translated.steps.length > 16) {
+    if (translated.steps.length === 0 || translated.steps.length > 128) {
       return {
         ok: false,
         code: 'invalid_actions',
         executed: 0,
         results: [],
-        message: 'dive_act requires 1..16 actions.',
+        message: 'dive_act requires 1..128 actions.',
       };
     }
 
@@ -1373,7 +1241,8 @@ export function createDiveService({
     const binding = buildBindingFromTargetRecord(record, snap.runtime_instance);
     let leaseEpoch = Number(record.control?.epoch ?? 0);
 
-    // Preserve panel-stamped geometryRev & leaseEpoch verbatim (never re-sign stale panel input with fresh snapshot).
+    // Preserve panel-stamped geometryRev & leaseEpoch verbatim unless a fresh human preempt
+    // (or the active gesture's confirmed post-begin epoch) advanced the epoch.
     if (fromHumanPanel && panelEnvelope && typeof panelEnvelope === 'object' && !isRelease) {
       if (panelEnvelope.geometryRev !== undefined && panelEnvelope.geometryRev !== null && Number.isFinite(Number(panelEnvelope.geometryRev))) {
         binding.geometry_rev = Math.max(0, Math.trunc(Number(panelEnvelope.geometryRev)));
@@ -1381,6 +1250,9 @@ export function createDiveService({
       if (panelEnvelope.leaseEpoch !== undefined && panelEnvelope.leaseEpoch !== null && Number.isFinite(Number(panelEnvelope.leaseEpoch))) {
         leaseEpoch = Math.max(0, Math.trunc(Number(panelEnvelope.leaseEpoch)));
       }
+    }
+    if (fromHumanPanel && preemptedEpoch !== null && preemptedEpoch !== undefined && Number.isFinite(Number(preemptedEpoch))) {
+      leaseEpoch = Math.max(0, Math.trunc(Number(preemptedEpoch)));
     }
 
     // Enforce explicit screenshotId / observationId geometry guard (fail closed with stale_observation on mismatch).
@@ -1415,24 +1287,12 @@ export function createDiveService({
       }
     }
 
-    // Compute exact override_soft_takeover without coercing policy object via Boolean().
-    const isPhoneTarget = record.kind === 'android_phone' || record.key.startsWith('phone:');
-    const takeoverKind = record.control?.kind || 'manual_lock';
-    const policyDecision = resolveOverrideHumanTakeoverPolicy(rawOverrideHumanTakeover, {
-      isPhoneTarget,
-      takeoverKind,
-      emergencyLatched: Boolean(snap.emergency_latched),
-    });
-    const effectiveOverrideSoft = fromHumanPanel
-      ? true
-      : (snap.emergency_latched || takeoverKind !== 'soft'
-          ? false
-          : (policyDecision.explicit === false
-              ? false
-              : (policyDecision.explicit === true
-                  ? true
-                  : (isPhoneTarget ? policyDecision.effective : Boolean(record.control?.policy?.last_actor_wins)))));
-
+    // H2 + D3: Preserve exact tri-state override_human_takeover (true / false / omitted)
+    // and explicit top-level DeviceIpcRequest::Act.actor_origin ("human" only for trusted Preview panel, "agent" for all tools).
+    const explicitOverride = typeof rawOverrideHumanTakeover === 'boolean'
+      ? rawOverrideHumanTakeover
+      : undefined;
+    const actorOrigin = fromHumanPanel ? 'human' : 'agent';
     const ownerId = resolveCallOwner(context, fromHumanPanel ? 'dive-preview' : 'kiki-dive');
     const callId = resolveCallId(requestId, fromHumanPanel ? 'panel-act' : 'act');
     const envelope = {
@@ -1446,12 +1306,19 @@ export function createDiveService({
       // When JS follows up with observeViaDeviceRuntime (after settleMs), keep observe_after: false
       // so Rust does not perform an unrequested duplicate capture before settleMs elapses.
       observe_after: false,
-      override_soft_takeover: effectiveOverrideSoft,
+      ...(!fromHumanPanel && explicitOverride !== undefined
+        ? { override_human_takeover: explicitOverride }
+        : {}),
     };
 
     let receipt;
     try {
-      receipt = await deviceRuntimeAdapter.act(envelope, { signal, includeHostToken: Boolean(fromHumanPanel) });
+      receipt = await deviceRuntimeAdapter.act(envelope, {
+        signal,
+        actorOrigin,
+        includeHostToken: Boolean(fromHumanPanel),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      });
     } catch (err) {
       const isUnknownDelivery = isUnknownDeliveryError(err);
       return {
@@ -1468,6 +1335,21 @@ export function createDiveService({
       };
     }
 
+    const receiptCleanupFields = receipt.cleanup_unconfirmed
+      ? {
+          cleanupConfirmed: false,
+          cleanupUnconfirmed: receipt.cleanup_unconfirmed,
+          cleanup_unconfirmed: receipt.cleanup_unconfirmed,
+        }
+      : {};
+    const receiptObserveErrorFields = receipt.observe_after_error
+      ? {
+          observeAfterFailed: true,
+          observeAfterError: receipt.observe_after_error,
+          observe_after_error: receipt.observe_after_error,
+        }
+      : {};
+
     if (
       receipt.delivery_status === 'not_dispatched'
       || receipt.delivery_status === 'unknown'
@@ -1482,6 +1364,8 @@ export function createDiveService({
         outcome: receipt.outcome,
         deduplicated: receipt.deduplicated,
         ...(receipt.delivery_status === 'unknown' ? { remoteRequestSent: true } : {}),
+        ...receiptCleanupFields,
+        ...receiptObserveErrorFields,
         receipt,
         message: redactRuntimeMessage(
           receipt.error_message || `Action ended with delivery_status="${receipt.delivery_status}" (${receipt.outcome}).`,
@@ -1492,7 +1376,7 @@ export function createDiveService({
     if (receipt.evidence_ref) {
       const evRustObsId = Number(receipt.evidence_ref.observation_id || 0);
       const evObsId = allocateObservationId();
-      rustLastFrameRefs.set(record.key, {
+      rustLastFrameRefs.set(frameRefKey, {
         frameRef: receipt.evidence_ref,
         screenshotId: `${snap.runtime_instance || 'local'}:${record.key}:${evRustObsId || evObsId}`,
         observationId: evObsId,
@@ -1514,6 +1398,9 @@ export function createDiveService({
       deliveryStatus: receipt.delivery_status,
       outcome: receipt.outcome,
       deduplicated: receipt.deduplicated,
+      ...receiptCleanupFields,
+      ...receiptObserveErrorFields,
+      ...(preemptedControl ? { control: preemptedControl } : (record.control ? { control: record.control } : {})),
       receipt,
     };
 
@@ -1542,6 +1429,7 @@ export function createDiveService({
           maxHeight: observeMaxHeight,
           coordinateMode: effectiveCoordinateMode,
           overlay: observeOverlay || 'none',
+          context,
           signal,
           recordObservation: true,
         });
@@ -1591,85 +1479,6 @@ export function createDiveService({
       transientCredentials: false,
       observeGridOverlay: false,
     };
-  }
-  function buildStreamControlSnapshot(targetObj, ledgerObj) {
-    const hasExplicitPolicy = Boolean(targetObj?.control?.policy && typeof targetObj.control.policy === 'object');
-    const lastActorWins = hasExplicitPolicy
-      ? Boolean(targetObj.control.policy.last_actor_wins)
-      : Boolean(targetObj?.supportsSoftTakeover);
-    const autoYield = hasExplicitPolicy ? Boolean(targetObj.control.policy.auto_yield) : false;
-    const deadbandPx = hasExplicitPolicy && Number.isFinite(Number(targetObj.control.policy.deadband_px))
-      ? Number(targetObj.control.policy.deadband_px)
-      : 48;
-    const active = Boolean(ledgerObj?.takeoverActive);
-    return {
-      holder: active ? 'human' : (ledgerObj?.controlledBy === 'human' ? 'human' : 'free'),
-      kind: active
-        ? (ledgerObj?.takeoverKind || (ledgerObj?.acquiredBy === 'agent' ? 'agent_pause' : 'manual_lock'))
-        : 'soft',
-      epoch: Number(ledgerObj?.takeoverEpoch || targetObj?.control?.epoch || 0),
-      policy: {
-        auto_yield: autoYield,
-        deadband_px: deadbandPx,
-        last_actor_wins: lastActorWins,
-      },
-    };
-  }
-  function adaptRemotePanelActions(actionsList, targetObj) {
-    const caps = Array.isArray(targetObj?.capabilities) ? targetObj.capabilities : [];
-    const supportsKeyPressRelease = caps.includes('key_down') || caps.includes('key_up');
-    if (supportsKeyPressRelease) return actionsList;
-    const adapted = [];
-    for (const act of actionsList) {
-      if (act?.kind === 'key_down') {
-        adapted.push({
-          kind: 'key',
-          key: act.key,
-          ...(Array.isArray(act.modifiers) && act.modifiers.length > 0 ? { modifiers: act.modifiers } : {}),
-        });
-      } else if (act?.kind === 'key_up') {
-        continue;
-      } else {
-        adapted.push(act);
-      }
-    }
-    return adapted;
-  }
-  function putRequestIdLedger(key, value) {
-    if (requestIdLedger.has(key)) requestIdLedger.delete(key);
-    requestIdLedger.set(key, value);
-    if (requestIdLedgerCap > 0 && requestIdLedger.size > requestIdLedgerCap) {
-      const oldest = requestIdLedger.keys().next().value;
-      if (oldest !== undefined) requestIdLedger.delete(oldest);
-    }
-  }
-  function parseToolOutputSafe(res) {
-    try {
-      if (typeof res?.output === 'string') return JSON.parse(res.output);
-      if (Array.isArray(res?.output) && typeof res.output[0]?.text === 'string') return JSON.parse(res.output[0].text);
-    } catch {}
-    return null;
-  }
-  function markToolResultDeduplicated(res, requestId) {
-    if (!res || typeof res !== 'object') return res;
-    if (typeof res.output === 'string') {
-      try {
-        const parsed = JSON.parse(res.output);
-        if (parsed && typeof parsed === 'object') {
-          return { ...res, output: JSON.stringify({ ...parsed, deduplicated: true, requestId }, null, 2) };
-        }
-      } catch {}
-    } else if (Array.isArray(res.output) && typeof res.output[0]?.text === 'string') {
-      try {
-        const parsed = JSON.parse(res.output[0].text);
-        if (parsed && typeof parsed === 'object') {
-          const next = [...res.output];
-          next[0] = { ...next[0], text: JSON.stringify({ ...parsed, deduplicated: true, requestId }, null, 2) };
-          return { ...res, output: next };
-        }
-      } catch {}
-    }
-    return res;
   }
   const operatorSessionsCache = {
     at: 0,
@@ -2016,6 +1825,7 @@ export function createDiveService({
   }
 
   function analyzeOperatorContractTargets(contract, { schemaVersion = contract?.schema_version || 1 } = {}) {
+    const isObserveOnly = contract?.mode === 'observe';
     const localTargetIds = new Set();
     const remoteTargets = [];
     const phoneTargets = new Set();
@@ -2069,6 +1879,7 @@ export function createDiveService({
       }
       return {
         ok: true,
+        isObserveOnly,
         touchesLocal,
         writesLocal,
         localTargetIds,
@@ -2083,6 +1894,7 @@ export function createDiveService({
     if (contract.target === null && schemaVersion === 2) {
       return {
         ok: true,
+        isObserveOnly,
         pureTools: true,
         touchesLocal: false,
         writesLocal: false,
@@ -2112,6 +1924,7 @@ export function createDiveService({
         if (writesLocal) writeResourceKeys.add('local');
         return {
           ok: true,
+          isObserveOnly,
           touchesLocal,
           writesLocal,
           localTargetIds,
@@ -2130,6 +1943,7 @@ export function createDiveService({
         }
         return {
           ok: true,
+          isObserveOnly,
           touchesLocal: false,
           writesLocal: false,
           localTargetIds,
@@ -2142,6 +1956,7 @@ export function createDiveService({
       if (stripPrefixIgnoreCase(target, 'camera:') !== null) {
         return {
           ok: true,
+          isObserveOnly,
           touchesLocal: false,
           writesLocal: false,
           localTargetIds,
@@ -2163,6 +1978,7 @@ export function createDiveService({
       }
       return {
         ok: true,
+        isObserveOnly,
         touchesLocal: false,
         writesLocal: false,
         localTargetIds,
@@ -2181,6 +1997,7 @@ export function createDiveService({
     if (writesLocal) writeResourceKeys.add('local');
     return {
       ok: true,
+      isObserveOnly,
       touchesLocal,
       writesLocal,
       localTargetIds,
@@ -2199,20 +2016,6 @@ export function createDiveService({
     if (phoneRest !== null) return phoneRest ? `phone:${phoneRest}` : '';
     const remoteRest = stripPrefixIgnoreCase(cleanId, 'remote:');
     return `remote:${remoteRest !== null ? remoteRest : cleanId}`;
-  }
-
-  function operatorTaskMatchesTakeover(entry, { isLocal, targetId = '' }) {
-    if (!entry || entry.state === 'finished') return false;
-    const key = canonicalKeyForTargetCheck({ isLocal, targetId });
-    if (!key) return false;
-    if (entry.takeoverTouchKeys instanceof Set && entry.takeoverTouchKeys.size > 0) {
-      return entry.takeoverTouchKeys.has(key);
-    }
-    if (isLocal) return entry.touchesLocal === true;
-    const cleanId = typeof targetId === 'string' ? targetId.trim() : '';
-    const stripped = stripPrefixIgnoreCase(cleanId, 'remote:');
-    const rawId = stripped !== null ? stripped : cleanId;
-    return entry.remoteTargetIds?.has(rawId) === true;
   }
 
   function operatorTaskBlocksAtomicWrite(entry, { isLocal, targetId = '' }) {
@@ -2276,8 +2079,6 @@ export function createDiveService({
               binaryPath: binaryPath || '',
               admissionSettledPromise: Promise.resolve(),
               preAdmissionFailed: false,
-              takeoverCancelRequested: false,
-              cancelInFlight: null,
               followChild: null,
               lastReceipt: null,
               createdAtMs: q.created_at_ms || Date.now(),
@@ -2340,8 +2141,6 @@ export function createDiveService({
           binaryPath: binaryPath || '',
           admissionSettledPromise: Promise.resolve(),
           preAdmissionFailed: false,
-          takeoverCancelRequested: false,
-          cancelInFlight: null,
           followChild: null,
           lastReceipt: sess.last_receipt || null,
           createdAtMs: sess.last_activity_ms || Date.now(),
@@ -2612,129 +2411,6 @@ export function createDiveService({
     }
   }
 
-  async function cancelTrackedOperatorTask(entry, { reason = 'human_takeover', settings = activeSettings } = {}) {
-    if (!entry) return { ok: true, confirmedCleanup: true, taskId: null };
-    entry.takeoverCancelRequested = true;
-    entry.takeoverCancelReason = reason;
-    if (entry.cancelInFlight) {
-      return entry.cancelInFlight;
-    }
-
-    const cancelPromise = (async () => {
-      if (entry.state === 'admitting' && entry.admissionSettledPromise) {
-        try {
-          await entry.admissionSettledPromise;
-        } catch {}
-      }
-      if (entry.preAdmissionFailed) {
-        deleteTrackedOperatorEntry(entry);
-        return { ok: true, confirmedCleanup: true, taskId: entry.taskId };
-      }
-      if (entry.state === 'finished' || activeOperatorTasks.get(entry.mapKey) !== entry) {
-        const cleanupUnconfirmed = entry.lastReceipt?.blocker?.code === 'cleanup_unconfirmed';
-        if (cleanupUnconfirmed) {
-          return {
-            ok: false,
-            confirmedCleanup: false,
-            taskId: entry.taskId,
-            error: 'cleanup_unconfirmed',
-            detail: entry.lastReceipt?.blocker?.detail || 'Operator task finished with unconfirmed cleanup.',
-          };
-        }
-        return { ok: true, confirmedCleanup: true, taskId: entry.taskId, receipt: entry.lastReceipt || null };
-      }
-
-      const configuredRpcTimeoutMs = resolveOperatorRpcTimeoutMs(settings);
-      const res = await cancelOperatorTaskUntilSettled({
-        taskId: entry.taskId,
-        protocolVersion: entry.protocolVersion === 2 ? 2 : 1,
-        ipcEndpoint: entry.ipcEndpoint || resolveEffectiveIpcEndpoint(),
-        configPath: entry.configPath || '',
-        binaryPath: entry.binaryPath || settings?.cliBinaryPath || '',
-        bridgeBinaryPath: activeDriverSelection?.binaryPath || settings?.bridgeBinaryPath || '',
-        env,
-        hostPlatform: platform,
-        ...(homeDir !== undefined ? { homeDir } : {}),
-        ...(cliRepoRoot !== undefined ? { repoRoot: cliRepoRoot } : {}),
-        ...(configuredRpcTimeoutMs !== undefined ? { rpcTimeoutMs: configuredRpcTimeoutMs } : {}),
-        onTaskView: (view) => updateTrackedOperatorTaskFromView(entry, view),
-        mcpPool: resolveOperatorMcpPool(settings),
-        ...(resolveCliSpawnProcess() ? { spawnProcess: resolveCliSpawnProcess() } : {}),
-      });
-
-      if (res.confirmedCleanup) {
-        deleteTrackedOperatorEntry(entry);
-        if (entry.followChild) {
-          try { entry.followChild.kill(); } catch {}
-          activeOperatorFollowChildren.delete(entry.followChild);
-          entry.followChild = null;
-        }
-        return {
-          ok: true,
-          confirmedCleanup: true,
-          taskId: entry.taskId,
-          taskView: res.taskView || null,
-          cancelResponse: res.cancelResponse || null,
-          receipt: res.receipt || null,
-        };
-      }
-      return {
-        ok: false,
-        confirmedCleanup: false,
-        taskId: entry.taskId,
-        error: res.requestError?.error || 'cancel_cleanup_unconfirmed',
-        detail: res.requestError?.detail || `Failed to confirm cleanup for Operator task "${entry.taskId}".`,
-      };
-    })().finally(() => {
-      entry.cancelInFlight = null;
-    });
-
-    entry.cancelInFlight = cancelPromise;
-    return cancelPromise;
-  }
-
-  async function cancelTrackedOperatorTasksForTakeover({
-    isLocal,
-    targetId = '',
-    reason = 'human_takeover',
-    settings = activeSettings,
-  } = {}) {
-    if (!operatorSessionsCache.syncedOnce) {
-      await ensureOperatorSessionsSynced({ settings, timeoutMs: 600 });
-    }
-    const matching = [];
-    for (const entry of activeOperatorTasks.values()) {
-      if (operatorTaskMatchesTakeover(entry, { isLocal, targetId })) {
-        matching.push(entry);
-      }
-    }
-    if (matching.length === 0) {
-      return { ok: true, confirmedCleanup: true, cancelledTaskIds: [], errors: [] };
-    }
-    const outcomes = await Promise.all(
-      matching.map((entry) => cancelTrackedOperatorTask(entry, { reason, settings })),
-    );
-    const cancelledTaskIds = [];
-    const errors = [];
-    for (const outcome of outcomes) {
-      if (outcome.confirmedCleanup) {
-        if (outcome.taskId) cancelledTaskIds.push(outcome.taskId);
-      } else {
-        errors.push({
-          task_id: outcome.taskId,
-          error: outcome.error || 'cancel_cleanup_unconfirmed',
-          detail: outcome.detail || 'Operator task cleanup could not be confirmed.',
-        });
-      }
-    }
-    return {
-      ok: errors.length === 0,
-      confirmedCleanup: errors.length === 0,
-      cancelledTaskIds,
-      errors,
-    };
-  }
-
   function allocateObservationId() {
     syntheticObservationSeq += 1;
     return syntheticObservationSeq;
@@ -2781,30 +2457,10 @@ export function createDiveService({
 
   let fastSummaryCache = { at: 0, gen: 0, value: null };
   let targetRefreshFlight = null;
-  let ipcExecutionModeCache = { key: '', mode: null, at: 0 };
-  const IPC_EXECUTION_MODE_CACHE_TTL_MS = 1_500;
 
   function emptyTargetsSnapshot(context = null) {
     const selId = (typeof selectedTargetId === 'string' && selectedTargetId.trim()) ? selectedTargetId.trim() : null;
     const primaryId = knownPrimaryMonitorId || null;
-    const ledger = selId ? targetLedger.get(canonicalLedgerKey(selId, primaryId || 'local:monitor-0')) : null;
-    const syntheticSelected = selId && ledger
-      ? [{
-          id: selId,
-          providerId: isLocalTargetId(selId) ? 'local' : 'remote',
-          kind: isLocalTargetId(selId) ? 'local_display' : 'remote_desktop',
-          label: selId,
-          online: false,
-          verified: false,
-          presence: 'unknown',
-          connection: { phase: 'detached', generation: 0, transport: isLocalTargetId(selId) ? 'local' : 'remote', reason: 'unverified_cold' },
-          takeoverActive: ledger.takeoverActive,
-          controlledBy: ledger.controlledBy,
-          acquiredBy: ledger.acquiredBy ?? null,
-          takeoverReason: ledger.takeoverReason,
-          dimensions: { width: 0, height: 0, scaleFactor: 1 },
-        }]
-      : [];
     return {
       freshness: 'cold',
       selectedTargetId: selId,
@@ -2813,34 +2469,10 @@ export function createDiveService({
       emergencyEpoch: emergencyState.epoch,
       virtualScreen: { x: 0, y: 0, width: 0, height: 0 },
       cursor: { x: 0, y: 0 },
-      targets: syntheticSelected,
+      targets: [],
       providers: [],
       rejectedLeases: [],
       busDir: resolveCuaProviderBusDir({ env, context, dataDir: activeDataDir }),
-    };
-  }
-
-  function overlayLiveLedger(snapshot) {
-    if (!snapshot) return snapshot;
-    const primaryId = snapshot.primaryMonitorId || 'local:monitor-0';
-    const nextTargets = snapshot.targets.map((t) => {
-      const ledger = targetLedger.get(canonicalLedgerKey(t.id, primaryId));
-      if (!ledger) return t;
-      return {
-        ...t,
-        takeoverActive: ledger.takeoverActive,
-        controlledBy: ledger.controlledBy,
-        acquiredBy: ledger.acquiredBy ?? null,
-        takeoverReason: ledger.takeoverReason,
-      };
-    });
-    const activeSel = (typeof selectedTargetId === 'string' && selectedTargetId.trim())
-      ? selectedTargetId.trim()
-      : snapshot.selectedTargetId;
-    return {
-      ...snapshot,
-      selectedTargetId: activeSel,
-      targets: nextTargets,
     };
   }
 
@@ -2904,20 +2536,20 @@ export function createDiveService({
     }
     const hasCached = fastSummaryCache.value !== null;
     if (hasCached && Date.now() - fastSummaryCache.at < maxAgeMs) {
-      return overlayLiveLedger(fastSummaryCache.value);
+      return fastSummaryCache.value;
     }
     if (noSpawn) {
-      return hasCached ? overlayLiveLedger(fastSummaryCache.value) : emptyTargetsSnapshot(context);
+      return hasCached ? fastSummaryCache.value : emptyTargetsSnapshot(context);
     }
     const flight = triggerBackgroundTargetRefresh(context);
     if (hasCached || waitBudgetMs <= 0) {
-      return hasCached ? overlayLiveLedger(fastSummaryCache.value) : emptyTargetsSnapshot(context);
+      return hasCached ? fastSummaryCache.value : emptyTargetsSnapshot(context);
     }
     try {
       const fresh = await raceTimeout(flight, waitBudgetMs, 'cua peekTargets wait budget elapsed');
-      return overlayLiveLedger(fresh);
+      return fresh;
     } catch {
-      return fastSummaryCache.value ? overlayLiveLedger(fastSummaryCache.value) : emptyTargetsSnapshot(context);
+      return fastSummaryCache.value ? fastSummaryCache.value : emptyTargetsSnapshot(context);
     }
   }
 
@@ -2965,7 +2597,7 @@ export function createDiveService({
     const err = new Error('cua-kiki-bridge binary not found. The kiki-dive plugin ships built-in with Kiki, while the optional Rust cua-kiki-bridge binary must be downloaded separately. Install cua-kiki-bridge into PATH or ~/.kikidive/bin, set bridgeBinaryPath / KIKI_DIVE_BRIDGE_BIN / RUSTCUA_KIKI_BRIDGE_BIN, or switch driverBackend to "auto" or "legacy".');
     err.code = 'bridge_binary_not_found';
     if (Array.isArray(probe?.searched) && probe.searched.length > 0) {
-      err.searchedCandidates = probe.searched.slice(0, 12);
+      err.searchedCandidates = [...probe.searched];
     }
     return err;
   }
@@ -3077,47 +2709,10 @@ export function createDiveService({
       throw buildMissingBridgeError(selection.probe);
     }
 
-    bumpLocalTakeoverEpoch(reason || 'driver_switch');
+    scopedLastObservations.clear();
     if (previousDriver) {
-      const ipcStopOnly = await driverUsesIpcStopOnly(previousDriver);
-      const stopStages = [
-        ['stop', () => (typeof previousDriver.stop === 'function' ? previousDriver.stop({ reason }) : undefined)],
-        ...(!ipcStopOnly
-          ? [['releaseAllInputs', () => (typeof previousDriver.releaseAllInputs === 'function' ? previousDriver.releaseAllInputs() : undefined)]]
-          : []),
-        ...(autoFallbackDriver && typeof autoFallbackDriver.releaseAllInputs === 'function'
-          ? [['fallback.releaseAllInputs', () => autoFallbackDriver.releaseAllInputs()]]
-          : []),
-        ['dispose', () => (typeof previousDriver.dispose === 'function' ? previousDriver.dispose() : undefined)],
-        ...(autoFallbackDriver
-          ? [['fallback.dispose', () => disposeAutoFallbackDriver()]]
-          : []),
-      ];
-      for (const [stage, invoke] of stopStages) {
-        try {
-          const outcome = await invoke();
-          if (outcome === false || (outcome && typeof outcome === 'object' && outcome.ok === false)) {
-            const outcomeErr = new Error((outcome && typeof outcome === 'object' && (outcome.error || outcome.message)) || `Old driver ${stage} returned ok:false`);
-            if (outcome && typeof outcome === 'object' && outcome.code) outcomeErr.code = outcome.code;
-            throw outcomeErr;
-          }
-        } catch (err) {
-          localCleanupConfirmed = false;
-          const stageError = {
-            stage,
-            message: err?.message || String(err),
-            ...(err?.code ? { code: err.code } : {}),
-          };
-          const switchErr = new Error(`Failed to switch local CUA driver to "${selection.kind}": old driver ${stage} failed: ${stageError.message}`);
-          switchErr.code = 'local_driver_switch_failed';
-          switchErr.stage = stage;
-          switchErr.errors = [stageError];
-          switchErr.unsettledOldWriter = true;
-          switchErr.cause = err;
-          throw switchErr;
-        }
-      }
-      localCleanupConfirmed = true;
+      await previousDriver.dispose?.();
+      await disposeAutoFallbackDriver();
     }
     driver = null;
     activeDriverSelection = null;
@@ -3143,18 +2738,9 @@ export function createDiveService({
       };
     } catch (err) {
       if (nextDriver) {
-        const nextIpcStopOnly = await driverUsesIpcStopOnly(nextDriver);
-        if (!nextIpcStopOnly && typeof nextDriver.releaseAllInputs === 'function') {
-          try { await nextDriver.releaseAllInputs(); }
-          catch (cleanupErr) {
-            localCleanupConfirmed = false;
-            warnings.push({ stage: 'new.releaseAllInputs', message: cleanupErr?.message || String(cleanupErr) });
-          }
-        }
         if (typeof nextDriver.dispose === 'function') {
           try { await nextDriver.dispose(); }
           catch (cleanupErr) {
-            localCleanupConfirmed = false;
             warnings.push({ stage: 'new.dispose', message: cleanupErr?.message || String(cleanupErr) });
           }
         }
@@ -3215,23 +2801,6 @@ export function createDiveService({
     return false;
   }
 
-  function driverSupportsExecuteBatch(drv = driver) {
-    if (!drv || typeof drv.executeBatch !== 'function') return false;
-    if (isRustBridgeDriver(drv) && typeof drv.getReadyInfo === 'function') {
-      let readyInfo = null;
-      try {
-        readyInfo = drv.getReadyInfo();
-      } catch (readyInfoError) {
-        void readyInfoError;
-        return false;
-      }
-      if (Array.isArray(readyInfo?.capabilities)) {
-        return readyInfo.capabilities.includes('executeBatch');
-      }
-    }
-    return true;
-  }
-
   function isAutoFallbackEnabled(drv = driver, selection = activeDriverSelection) {
     return selection?.mode === 'auto' && isRustBridgeDriver(drv);
   }
@@ -3269,39 +2838,6 @@ export function createDiveService({
     }
   }
 
-  async function resolveDriverBackendMode(drv = driver, { signal = null } = {}) {
-    if (!drv || typeof drv !== 'object') return null;
-    if (typeof drv.getBackendMode === 'function') {
-      const known = drv.getBackendMode();
-      if (typeof known === 'string' && known.trim()) return known.trim().toLowerCase();
-    }
-    if (typeof drv.getReadyInfo === 'function') {
-      try {
-        const readyMode = drv.getReadyInfo()?.mode;
-        if (typeof readyMode === 'string' && readyMode.trim()) return readyMode.trim().toLowerCase();
-      } catch {
-        // ignore
-      }
-    }
-    if (isRustBridgeDriver(drv) && typeof drv.status === 'function') {
-      try {
-        const res = signal ? await drv.status({ signal }) : await drv.status();
-        if (typeof res?.mode === 'string' && res.mode.trim()) {
-          return res.mode.trim().toLowerCase();
-        }
-      } catch {
-        // Never assume IPC mode when status fails.
-      }
-    }
-    return null;
-  }
-
-  async function driverUsesIpcStopOnly(drv = driver, { signal = null } = {}) {
-    if (!drv || typeof drv.stop !== 'function') return false;
-    const mode = await resolveDriverBackendMode(drv, { signal });
-    return mode === 'ipc';
-  }
-
   function getRawDriverCapabilities(drv = getDriver()) {
     let readyInfo = null;
     if (typeof drv?.getReadyInfo === 'function') {
@@ -3313,7 +2849,7 @@ export function createDiveService({
       }
     }
     if (Array.isArray(readyInfo?.capabilities)) {
-      return readyInfo.capabilities.slice();
+      return readyInfo.capabilities.filter((c) => LEGACY_DEFAULT_CAPABILITIES.includes(c) || c === 'windows_list');
     }
     if (isRustBridgeDriver(drv)) {
       return [...RUST_BRIDGE_DEFAULT_CAPABILITIES];
@@ -3327,418 +2863,6 @@ export function createDiveService({
     return Array.from(new Set([...raw, ...LEGACY_DEFAULT_CAPABILITIES]));
   }
 
-  function actionNeedsAutoFallback(act, rawCaps, target, { canUseBatch = false } = {}) {
-    if (!act || typeof act !== 'object') return false;
-    if (target?.kind === 'local-window') return true;
-    const caps = Array.isArray(rawCaps) ? rawCaps : [];
-    switch (act.kind) {
-      case 'clipboard_get':
-      case 'clipboard_set':
-        return !caps.includes('clipboard');
-      case 'hold_key':
-        return !caps.includes('hold_key');
-      case 'mouse_down':
-      case 'mouse_up':
-        // CoreAction v2 exposes mouseDown/mouseUp only inside executeBatch, never on single-step RPC.
-        return !canUseBatch;
-      case 'click': {
-        const mods = act.modifiers;
-        return Array.isArray(mods) ? mods.length > 0 : Boolean(mods);
-      }
-      case 'scroll':
-        return Math.abs(Number(act.deltaX) || 0) > 0.001;
-      case 'drag':
-        return String(act.button || 'left').toLowerCase() !== 'left';
-      case 'type':
-        return String(act.mode || 'auto').toLowerCase() === 'clipboard' && !caps.includes('clipboard');
-      default:
-        return false;
-    }
-  }
-
-  async function resolveIpcResidentExecutionMode(drv, settings, { signal = null } = {}) {
-    const backendMode = await resolveDriverBackendMode(drv, { signal });
-    if (backendMode !== 'ipc') return null;
-
-    const readyInfo = typeof drv?.getReadyInfo === 'function'
-      ? (() => { try { return drv.getReadyInfo(); } catch { return null; } })()
-      : null;
-    const inlineMode = readyInfo?.settings?.mode ?? readyInfo?.executionMode ?? null;
-    if (typeof inlineMode === 'string' && inlineMode.trim()) {
-      return inlineMode.trim().toLowerCase().replace(/-/g, '_');
-    }
-
-    const instanceInfo = (typeof drv?.getBackendInstance === 'function' ? drv.getBackendInstance() : null)
-      || readyInfo?.instance
-      || null;
-    const effectiveEndpoint = (typeof bridgeIpcEndpoint === 'string' && bridgeIpcEndpoint.trim())
-      ? bridgeIpcEndpoint.trim()
-      : ((typeof env?.RUSTCUA_IPC_ENDPOINT === 'string' && env.RUSTCUA_IPC_ENDPOINT.trim())
-          ? env.RUSTCUA_IPC_ENDPOINT.trim()
-          : '');
-    const instanceKey = instanceInfo
-      ? `${instanceInfo.service_instance_id ?? instanceInfo.id ?? ''}:${instanceInfo.pid ?? ''}`
-      : '';
-    const cacheKey = `${effectiveEndpoint}|${instanceKey}`;
-    const now = Date.now();
-    if (ipcExecutionModeCache.key === cacheKey
-      && ipcExecutionModeCache.mode !== null
-      && now - ipcExecutionModeCache.at < IPC_EXECUTION_MODE_CACHE_TTL_MS) {
-      return ipcExecutionModeCache.mode;
-    }
-
-    const res = await queryDiveDaemonStatus({
-      ipcEndpoint: effectiveEndpoint,
-      binaryPath: settings?.cliBinaryPath || '',
-      bridgeBinaryPath: activeDriverSelection?.binaryPath || settings?.bridgeBinaryPath || '',
-      env,
-      hostPlatform: platform,
-      ...(homeDir !== undefined ? { homeDir } : {}),
-      ...(cliRepoRoot !== undefined ? { repoRoot: cliRepoRoot } : {}),
-      signal,
-      ...(cliSpawnProcess ? { spawnProcess: cliSpawnProcess } : (spawnProcess ? { spawnProcess } : {})),
-    });
-    if (res.ok && res.executionMode) {
-      ipcExecutionModeCache = { key: cacheKey, mode: res.executionMode, at: Date.now() };
-      return res.executionMode;
-    }
-    return null;
-  }
-
-  async function releaseInputsIfSupported(drv, { signal = null } = {}) {
-    const ipcStopOnly = await driverUsesIpcStopOnly(drv, { signal });
-    if (ipcStopOnly) {
-      return { ok: true, skippedIpcUnsupported: true, error: null };
-    }
-    if (typeof drv?.releaseAllInputs !== 'function') {
-      localCleanupConfirmed = false;
-      return { ok: false, error: 'releaseAllInputs is unavailable on the local driver' };
-    }
-    try {
-      const cleanupRes = signal
-        ? await drv.releaseAllInputs({ signal })
-        : await drv.releaseAllInputs();
-      if (cleanupRes === false || (cleanupRes && typeof cleanupRes === 'object' && cleanupRes.ok === false)) {
-        const msg = (cleanupRes && typeof cleanupRes === 'object' && (cleanupRes.error || cleanupRes.message))
-          || (cleanupRes && typeof cleanupRes === 'object' && cleanupRes.code ? `releaseAllInputs failed (${cleanupRes.code})` : 'releaseAllInputs returned ok:false');
-        localCleanupConfirmed = false;
-        return { ok: false, error: msg };
-      }
-      return { ok: true, error: null };
-    } catch (err) {
-      localCleanupConfirmed = false;
-      return { ok: false, error: err?.message || String(err) };
-    }
-  }
-
-  function noteLocalLedgerKey(key) {
-    if (typeof key === 'string' && key && isLocalTargetId(key)) {
-      localLedgerKeys.add(key);
-    }
-  }
-
-  function getActiveLocalTakeoverLedger() {
-    for (const key of localLedgerKeys) {
-      if (isLocalTargetId(key)) {
-        const entry = targetLedger.get(key);
-        if (entry?.takeoverActive) return entry;
-      }
-    }
-    for (const [key, entry] of targetLedger) {
-      if (entry?.takeoverActive && isLocalTargetId(key)) {
-        return entry;
-      }
-    }
-    return null;
-  }
-
-  function getActiveHumanLocalTakeoverLedger() {
-    for (const key of localLedgerKeys) {
-      if (isLocalTargetId(key)) {
-        const entry = targetLedger.get(key);
-        if (entry?.takeoverActive && entry.acquiredBy !== 'agent') return entry;
-      }
-    }
-    for (const [key, entry] of targetLedger) {
-      if (entry?.takeoverActive && entry.acquiredBy !== 'agent' && isLocalTargetId(key)) {
-        return entry;
-      }
-    }
-    return null;
-  }
-
-  function isAnyLocalTakeoverActive() {
-    return Boolean(getActiveLocalTakeoverLedger());
-  }
-
-  function invalidateLocalObservationIds() {
-    for (const [key, entry] of targetLedger) {
-      if (!entry?.lastObservation) continue;
-      if (isLocalTargetId(key)) {
-        entry.lastObservation.observationId = null;
-        entry.lastObservation.bridgeObservationId = null;
-        entry.lastObservation.screenshotId = null;
-        entry.lastObservation.sameFrameZoomAvailable = false;
-        entry.lastObservation.generationId = null;
-      }
-    }
-  }
-
-  function bumpLocalTakeoverEpoch(reason = 'local_takeover') {
-    localTakeoverEpoch += 1;
-    invalidateLocalObservationIds();
-    const previousController = localTakeoverAbortController;
-    localTakeoverAbortController = new AbortController();
-    try {
-      previousController.abort(Object.assign(new Error(`Local takeover epoch advanced: ${reason}`), {
-        name: 'AbortError',
-        code: 'batch_superseded_by_takeover',
-      }));
-    } catch (abortError) {
-      void abortError;
-    }
-    return localTakeoverEpoch;
-  }
-
-  function localLedgerEntriesForLock(targetId = null, preferredLedger = null) {
-    const primaryKey = knownPrimaryMonitorId || 'local:monitor-0';
-    const keys = new Set(['local:primary', primaryKey]);
-    if (typeof targetId === 'string' && isLocalTargetId(targetId)) {
-      keys.add(canonicalLedgerKey(targetId, primaryKey));
-    }
-    for (const key of localLedgerKeys) {
-      if (typeof key === 'string' && isLocalTargetId(key)) keys.add(key);
-    }
-    for (const key of targetLedger.keys()) {
-      if (typeof key === 'string' && isLocalTargetId(key)) keys.add(key);
-    }
-    const entries = [];
-    for (const key of keys) {
-      noteLocalLedgerKey(key);
-      entries.push(getLedgerEntry(key));
-    }
-    if (preferredLedger && !entries.includes(preferredLedger)) entries.push(preferredLedger);
-    return entries;
-  }
-
-  function markLocalTakeoverLocked({
-    reason = 'Core session stopped',
-    targetId = null,
-    ledger = null,
-    acquiredBy = 'human',
-  } = {}) {
-    const lockAtMs = Date.now();
-    const entries = localLedgerEntriesForLock(targetId, ledger);
-    const newlyLocked = !entries.some((entry) => entry.takeoverActive);
-    const normalizedActor = acquiredBy === 'agent' ? 'agent' : 'human';
-    for (const entry of entries) {
-      entry.takeoverReason = entry.takeoverReason || reason;
-      entry.takeoverActive = true;
-      entry.controlledBy = 'human';
-      if (!(entry.takeoverActive && entry.acquiredBy === 'human')) {
-        entry.acquiredBy = normalizedActor;
-      }
-      entry.takeoverUpdatedAtMs = lockAtMs;
-    }
-    if (newlyLocked) {
-      bumpLocalTakeoverEpoch(reason);
-      fastSummaryCache.at = 0;
-      broadcastStreamEvent({
-        type: 'takeover',
-        targetId: targetId || 'local:primary',
-        takeoverActive: true,
-        controlledBy: 'human',
-        acquiredBy: normalizedActor,
-        reason: entries.find((entry) => entry.takeoverReason)?.takeoverReason || reason,
-      });
-    }
-    return entries;
-  }
-
-  function localTakeoverSupersededResult(targetId, executed, results) {
-    return {
-      isError: true,
-      output: JSON.stringify(formatErrorPayload({
-        code: 'batch_superseded_by_takeover',
-        targetId,
-        executed,
-        results,
-        message: 'Action batch was superseded by a takeover/stop and cannot resume after handback.',
-      }), null, 2),
-    };
-  }
-
-  function localCleanupUnconfirmedResult(targetId, ledger) {
-    return formatErrorPayload({
-      code: 'takeover_cleanup_unconfirmed',
-      message: 'Cannot dispatch human panel input while previous stop/cleanup is unconfirmed.',
-      localLocked: true,
-      cleanupConfirmed: false,
-      targetId,
-      takeoverActive: Boolean(ledger?.takeoverActive),
-      controlledBy: ledger?.controlledBy || 'agent',
-    });
-  }
-
-  function localCleanupUnconfirmedActResult(targetId) {
-    return {
-      isError: true,
-      output: JSON.stringify(formatErrorPayload({
-        code: 'takeover_cleanup_unconfirmed',
-        targetId,
-        localLocked: true,
-        cleanupConfirmed: false,
-        takeoverActive: true,
-        controlledBy: 'human',
-        executed: 0,
-        results: [],
-        message: `Action blocked on local target "${targetId}": previous stop/input-release cleanup is unconfirmed.`,
-      }), null, 2),
-    };
-  }
-
-  function coexistencePolicyFromSettings(settings) {
-    return {
-      operationMode: settings.operationMode,
-      autoYield: settings.autoYield,
-      takeoverThresholdPx: settings.effectiveTakeoverThresholdPx,
-    };
-  }
-
-  function sameCoexistencePolicy(a, b) {
-    return Boolean(a && b)
-      && a.operationMode === b.operationMode
-      && a.autoYield === b.autoYield
-      && a.takeoverThresholdPx === b.takeoverThresholdPx;
-  }
-
-  async function syncCoexistenceToDriver(drv, rawSettings, { signal = null } = {}) {
-    if (!drv || typeof drv !== 'object') return { applied: false };
-    const settings = normalizeDiveSettings(rawSettings);
-    const policy = coexistencePolicyFromSettings(settings);
-    const hasSyncMethod = typeof drv.setCoexistence === 'function';
-    const readyNow = typeof drv.isReady === 'function' ? Boolean(drv.isReady()) : true;
-    let state = driverCoexistState.get(drv);
-    if (!state) {
-      state = {
-        lastApplied: null,
-        observedReady: readyNow,
-        disconnected: false,
-        chain: Promise.resolve(),
-      };
-      driverCoexistState.set(drv, state);
-    } else {
-      if (state.observedReady === true && readyNow === false) {
-        state.disconnected = true;
-      }
-    }
-    const firstSync = state.lastApplied === null;
-    const policyChanged = !firstSync && !sameCoexistencePolicy(state.lastApplied, policy);
-    const reconnected = state.disconnected === true && readyNow === true;
-    state.observedReady = readyNow;
-    if (!hasSyncMethod) {
-      return { applied: false };
-    }
-    if (!firstSync && !policyChanged && !reconnected) {
-      return state.chain.then(() => ({ applied: false }));
-    }
-    const task = state.chain.catch(() => undefined).then(async () => {
-      const res = await drv.setCoexistence(policy, { signal: signal ?? undefined });
-      if (res && typeof res === 'object' && res.ok === false) {
-        const syncErr = new Error(res.message || res.error || 'Driver rejected coexistence policy.');
-        syncErr.code = res.code || 'coexistence_sync_failed';
-        syncErr.result = res;
-        throw syncErr;
-      }
-      state.lastApplied = { ...policy };
-      state.disconnected = false;
-      return { applied: true, result: res };
-    });
-    state.chain = task;
-    return task;
-  }
-
-  async function stopLocalWriterForTakeover(drv, { reason, targetId, signal = null, settings = activeSettings } = {}) {
-    const runId = ++localCleanupRunSeq;
-    localCleanupInFlight += 1;
-    localCleanupConfirmed = false;
-    bumpLocalTakeoverEpoch(reason || 'human_takeover');
-    let stopOk = true;
-    let stopError = null;
-    let cleanupOk = true;
-    let cleanupError = null;
-    let operatorCancelErrors = [];
-    try {
-      const ipcStopOnly = await driverUsesIpcStopOnly(drv, { signal });
-      if (typeof drv?.stop === 'function') {
-        try {
-          const stopRes = await drv.stop({ reason: reason || 'human_takeover', targetId: targetId || null });
-          if (stopRes === false || (stopRes && typeof stopRes === 'object' && stopRes.ok === false)) {
-            stopOk = false;
-            stopError = (stopRes && typeof stopRes === 'object' && (stopRes.error || stopRes.message))
-              || (stopRes && typeof stopRes === 'object' && stopRes.code ? `stop failed (${stopRes.code})` : 'stop returned ok:false');
-          }
-        } catch (err) {
-          stopOk = false;
-          stopError = err?.message || String(err);
-        }
-      }
-      if (!ipcStopOnly) {
-        if (typeof drv?.releaseAllInputs !== 'function') {
-          cleanupOk = false;
-          cleanupError = 'releaseAllInputs is unavailable on the local driver';
-        } else {
-          try {
-            const cleanupRes = signal
-              ? await drv.releaseAllInputs({ signal })
-              : await drv.releaseAllInputs();
-            if (cleanupRes === false || (cleanupRes && typeof cleanupRes === 'object' && cleanupRes.ok === false)) {
-              cleanupOk = false;
-              cleanupError = (cleanupRes && typeof cleanupRes === 'object' && (cleanupRes.error || cleanupRes.message))
-                || (cleanupRes && typeof cleanupRes === 'object' && cleanupRes.code ? `releaseAllInputs failed (${cleanupRes.code})` : 'releaseAllInputs returned ok:false');
-            }
-          } catch (err) {
-            cleanupOk = false;
-            cleanupError = err?.message || String(err);
-          }
-        }
-      }
-      if (autoFallbackDriver && autoFallbackDriver !== drv && typeof autoFallbackDriver.releaseAllInputs === 'function') {
-        try {
-          const fallbackCleanup = signal
-            ? await autoFallbackDriver.releaseAllInputs({ signal })
-            : await autoFallbackDriver.releaseAllInputs();
-          if (fallbackCleanup === false || (fallbackCleanup && typeof fallbackCleanup === 'object' && fallbackCleanup.ok === false)) {
-            cleanupOk = false;
-            cleanupError = cleanupError
-              || (fallbackCleanup && typeof fallbackCleanup === 'object' && (fallbackCleanup.error || fallbackCleanup.message))
-              || 'fallback releaseAllInputs returned ok:false';
-          }
-        } catch (err) {
-          cleanupOk = false;
-          cleanupError = cleanupError || err?.message || String(err);
-        }
-      }
-      const opCancel = await cancelTrackedOperatorTasksForTakeover({
-        isLocal: true,
-        targetId: targetId || 'local:primary',
-        reason: reason || 'human_takeover',
-        settings,
-      });
-      if (!opCancel.confirmedCleanup) {
-        cleanupOk = false;
-        operatorCancelErrors = opCancel.errors;
-        cleanupError = cleanupError || opCancel.errors[0]?.detail || 'Operator task cancellation cleanup unconfirmed.';
-      }
-      return { stopOk, stopError, cleanupOk, cleanupError, operatorCancelErrors };
-    } finally {
-      if (runId === localCleanupRunSeq && stopOk && cleanupOk) {
-        localCleanupConfirmed = true;
-      }
-      localCleanupInFlight = Math.max(0, localCleanupInFlight - 1);
-    }
-  }
-
   async function ensureLocalDriverForSettings(rawSettings) {
     const settings = normalizeDiveSettings(rawSettings);
     const selection = resolveDriverSelection(settings);
@@ -3746,7 +2870,6 @@ export function createDiveService({
       driver = instantiateLocalDriver(selection);
       activeDriverSelection = selection;
       activeDriverKind = selection.kind;
-      await syncCoexistenceToDriver(driver, settings);
       return driver;
     }
     if (activeDriverSelection
@@ -3756,11 +2879,9 @@ export function createDiveService({
         activeDriverSelection = { ...activeDriverSelection, mode: selection.mode };
         fastSummaryCache.at = 0;
       }
-      await syncCoexistenceToDriver(driver, settings);
       return driver;
     }
     await switchLocalDriverInternal(selection, { reason: selection.mode === 'auto' ? 'auto_bind' : 'settings_changed' });
-    await syncCoexistenceToDriver(driver, settings);
     return driver;
   }
 
@@ -3775,9 +2896,6 @@ export function createDiveService({
       reason: options?.reason || `manual_switch:${mode}`,
     });
     activeSettings = nextSettings;
-    if (driver) {
-      await syncCoexistenceToDriver(driver, nextSettings, { signal: options?.signal });
-    }
     return result;
   }
 
@@ -3819,29 +2937,9 @@ export function createDiveService({
     } catch {}
   }
 
-  function canonicalLedgerKey(targetId, primaryMonitorId = 'local:monitor-0') {
+  function canonicalObservationKey(targetId, primaryMonitorId = 'local:monitor-0') {
     if (!targetId || targetId === 'local:primary') return primaryMonitorId;
     return targetId;
-  }
-
-  function getLedgerEntry(key) {
-    let entry = targetLedger.get(key);
-    if (!entry) {
-      entry = {
-        key,
-        takeoverActive: false,
-        controlledBy: 'agent',
-        acquiredBy: null,
-        takeoverReason: null,
-        takeoverUpdatedAtMs: 0,
-        lastObservation: null,
-        lastSyntheticCursor: null,
-        lastAction: null,
-        lastTakeoverSignalError: null,
-      };
-      targetLedger.set(key, entry);
-    }
-    return entry;
   }
 
   function broadcastStreamEvent(eventPayload) {
@@ -3865,8 +2963,6 @@ export function createDiveService({
   }
 
   function buildLocalWindowTarget(winTargetId, winMeta, driverCapabilities, rustBridgeDriver) {
-    const ledger = getLedgerEntry(winTargetId);
-    noteLocalLedgerKey(winTargetId);
     const boundsValid = hasValidBounds(winMeta?.bounds);
     return {
       id: winTargetId,
@@ -3876,9 +2972,6 @@ export function createDiveService({
       label: `Window: ${winMeta?.title || winMeta?.hwnd}`,
       platform,
       online: true,
-      takeoverActive: ledger.takeoverActive,
-      controlledBy: ledger.controlledBy,
-      takeoverReason: ledger.takeoverReason,
       bounds: boundsValid ? { ...winMeta.bounds } : null,
       dimensions: boundsValid
         ? {
@@ -3944,27 +3037,8 @@ export function createDiveService({
 
   function hydrateRemoteProviderTarget(provider, rawTarget) {
     remoteTargetProviderMap.set(rawTarget.id, provider.providerId);
-    const ledger = getLedgerEntry(rawTarget.id);
-    const providerTakeover = Boolean(rawTarget.takeoverActive);
-    const hasLocalAgentPause = Boolean(ledger.takeoverActive && ledger.acquiredBy === 'agent');
-    if (providerTakeover) {
-      // Any live takeover reported by the remote provider is authoritative human/external control
-      // (agent pauses live only in Dive's ledger and never lock the remote provider as human).
-      ledger.takeoverActive = true;
-      ledger.controlledBy = 'human';
-      ledger.acquiredBy = 'human';
-    } else if (!hasLocalAgentPause && rawTarget.takeoverActive !== undefined) {
-      ledger.takeoverActive = false;
-      ledger.controlledBy = rawTarget.controlledBy || 'agent';
-      ledger.acquiredBy = null;
-    }
-    const effectiveTakeover = Boolean(providerTakeover || ledger.takeoverActive);
     return {
       ...rawTarget,
-      providerTakeoverActive: providerTakeover,
-      takeoverActive: effectiveTakeover,
-      controlledBy: effectiveTakeover ? 'human' : (rawTarget.controlledBy || ledger.controlledBy || 'agent'),
-      acquiredBy: ledger.acquiredBy ?? null,
       _provider: provider,
     };
   }
@@ -4020,9 +3094,7 @@ export function createDiveService({
               && Number(winMeta?.dpi || 96) === Number(nextMeta.dpi || 96);
             if (!sameMeta) {
               pinnedWindows.set(winTargetId, nextMeta);
-              const ledger = getLedgerEntry(winTargetId);
-              ledger.lastObservation = null;
-              ledger.lastSyntheticCursor = null;
+              setScopedLastObservation(winTargetId, context, null);
               pinnedChanged = true;
             }
           }
@@ -4046,21 +3118,10 @@ export function createDiveService({
     knownPrimaryMonitorId = primaryId;
     knownLocalMonitorIds.add(primaryId);
     knownLocalMonitorIds.add('local:primary');
-    noteLocalLedgerKey('local:primary');
-    noteLocalLedgerKey(primaryId);
     const driverCapabilities = getDriverCapabilities(drv);
     const strictRustBridgeWindow = isRustBridgeDriver(drv) && !isAutoFallbackEnabled(drv);
 
     const localTargets = [];
-    const primaryLedger = getLedgerEntry(primaryId);
-    const activeColdStartLocalLock = getActiveLocalTakeoverLedger();
-    if (activeColdStartLocalLock && !primaryLedger.takeoverActive) {
-      primaryLedger.takeoverActive = true;
-      primaryLedger.controlledBy = activeColdStartLocalLock.controlledBy || 'human';
-      primaryLedger.acquiredBy = activeColdStartLocalLock.acquiredBy ?? null;
-      primaryLedger.takeoverReason = activeColdStartLocalLock.takeoverReason ?? null;
-      primaryLedger.takeoverUpdatedAtMs = activeColdStartLocalLock.takeoverUpdatedAtMs ?? Date.now();
-    }
     const primaryIdx = Number.isInteger(primaryMon.index) ? primaryMon.index : 0;
     const primaryAliases = Array.from(new Set([
       primaryId,
@@ -4080,10 +3141,6 @@ export function createDiveService({
       platform,
       online: true,
       primary: true,
-      takeoverActive: primaryLedger.takeoverActive,
-      controlledBy: primaryLedger.controlledBy,
-      acquiredBy: primaryLedger.acquiredBy ?? null,
-      takeoverReason: primaryLedger.takeoverReason,
       bounds: primaryMon.bounds,
       dimensions: {
         width: primaryMon.bounds.width,
@@ -4109,15 +3166,6 @@ export function createDiveService({
       knownLocalMonitorIds.add(monId);
       for (const alias of aliases) knownLocalMonitorIds.add(alias);
 
-      const ledger = getLedgerEntry(monId);
-      if (activeColdStartLocalLock && !ledger.takeoverActive) {
-        ledger.takeoverActive = true;
-        ledger.controlledBy = activeColdStartLocalLock.controlledBy || 'human';
-        ledger.acquiredBy = activeColdStartLocalLock.acquiredBy ?? null;
-        ledger.takeoverReason = activeColdStartLocalLock.takeoverReason ?? null;
-        ledger.takeoverUpdatedAtMs = activeColdStartLocalLock.takeoverUpdatedAtMs ?? Date.now();
-      }
-      noteLocalLedgerKey(monId);
       localTargets.push({
         id: monId,
         monitorId: monId,
@@ -4128,10 +3176,6 @@ export function createDiveService({
         platform,
         online: true,
         primary: Boolean(mon.primary),
-        takeoverActive: ledger.takeoverActive,
-        controlledBy: ledger.controlledBy,
-        acquiredBy: ledger.acquiredBy ?? null,
-        takeoverReason: ledger.takeoverReason,
         bounds: mon.bounds,
         dimensions: {
           width: mon.bounds.width,
@@ -4231,11 +3275,11 @@ export function createDiveService({
     if (fast && fastSummaryCache.value && pinnedWindows.size === 0 && !pendingWindowSelection) {
       const ageMs = Date.now() - fastSummaryCache.at;
       if (ageMs < fastCacheTtlMs) {
-        return overlayLiveLedger(fastSummaryCache.value);
+        return fastSummaryCache.value;
       }
       if (ageMs < staleCacheTtlMs) {
         triggerBackgroundTargetRefresh(context);
-        return overlayLiveLedger(fastSummaryCache.value);
+        return fastSummaryCache.value;
       }
     }
 
@@ -4270,11 +3314,11 @@ export function createDiveService({
     if (fast && fastSummaryCache.value) {
       const ageMs = Date.now() - fastSummaryCache.at;
       if (ageMs < fastCacheTtlMs) {
-        return overlayLiveLedger(fastSummaryCache.value);
+        return fastSummaryCache.value;
       }
       if (ageMs < staleCacheTtlMs) {
         triggerBackgroundTargetRefresh(context);
-        return overlayLiveLedger(fastSummaryCache.value);
+        return fastSummaryCache.value;
       }
     }
 
@@ -4335,7 +3379,6 @@ export function createDiveService({
           if (matched) {
             const meta = liveWindowMetaFromWindow(matched, hwnd);
             pinnedWindows.set(selectedTargetId, meta);
-            noteLocalLedgerKey(selectedTargetId);
             const windowTarget = buildLocalWindowTarget(
               selectedTargetId,
               meta,
@@ -4388,9 +3431,12 @@ export function createDiveService({
     const explicitRequestedId = (typeof requestedTargetId === 'string' && requestedTargetId.trim())
       ? requestedTargetId.trim()
       : null;
-    const priorSelectedId = (typeof selectedTargetId === 'string' && selectedTargetId.trim())
-      ? selectedTargetId.trim()
-      : null;
+    const scopedSelected = getSelectedTargetForScope(context);
+    const priorSelectedId = (typeof scopedSelected === 'string' && scopedSelected.trim())
+      ? scopedSelected.trim()
+      : ((resolveCallScope(context) === 'default' && typeof selectedTargetId === 'string' && selectedTargetId.trim())
+          ? selectedTargetId.trim()
+          : null);
     const wantedId = explicitRequestedId || priorSelectedId || 'local:primary';
     const wantedWindowId = wantedId.startsWith('local:window:') ? wantedId : null;
 
@@ -4438,12 +3484,9 @@ export function createDiveService({
       const previousBounds = hasValidBounds(previousPin?.bounds) ? previousPin.bounds : null;
       const nextBounds = hasValidBounds(meta.bounds) ? meta.bounds : null;
       if (JSON.stringify(previousBounds) !== JSON.stringify(nextBounds)) {
-        const ledger = getLedgerEntry(wantedWindowId);
-        ledger.lastObservation = null;
-        ledger.lastSyntheticCursor = null;
+        setScopedLastObservation(wantedWindowId, context, null);
       }
       pinnedWindows.set(wantedWindowId, meta);
-      noteLocalLedgerKey(wantedWindowId);
       fastSummaryCache.at = 0;
     }
 
@@ -4457,9 +3500,7 @@ export function createDiveService({
         notFoundError.targetId = wantedId;
         throw notFoundError;
       }
-      const ledgerKey = canonicalLedgerKey(target.id, localInv.primaryMonitorId);
-      const ledger = getLedgerEntry(ledgerKey);
-      return { target, ledger, inventory: localInv };
+      return { target, inventory: localInv };
     }
 
     // Remote target path: query only the owning provider (or prefix-matched provider).
@@ -4469,10 +3510,8 @@ export function createDiveService({
     }
     if (remoteLookup.target) {
       const target = remoteLookup.target;
-      const ledger = getLedgerEntry(target.id);
       return {
         target,
-        ledger,
         inventory: {
           selectedTargetId: selectedTargetId || target.id,
           primaryMonitorId: remoteLookup.primaryMonitorId,
@@ -4486,8 +3525,7 @@ export function createDiveService({
       const localInv = await collectLocalTargets({ context, signal });
       const localTarget = findLocalTarget(localInv.targets, wantedId);
       if (localTarget) {
-        const ledgerKey = canonicalLedgerKey(localTarget.id, localInv.primaryMonitorId);
-        return { target: localTarget, ledger: getLedgerEntry(ledgerKey), inventory: localInv };
+        return { target: localTarget, inventory: localInv };
       }
     }
 
@@ -4511,17 +3549,8 @@ export function createDiveService({
   }
 
   function stripInternalTargetFields(t) {
-    const { _provider, providerTakeoverActive, ...publicTarget } = t;
+    const { _provider, ...publicTarget } = t;
     return publicTarget;
-  }
-
-  function defaultLocalDriverForSettingsSync(settings) {
-    if (driver) return driver;
-    const selection = resolveDriverSelection(settings);
-    driver = instantiateLocalDriver(selection);
-    activeDriverSelection = selection;
-    activeDriverKind = selection.kind;
-    return driver;
   }
 
   async function applyTakeoverAction(args = {}, context = {}, { fromHumanPanel = false } = {}) {
@@ -4531,11 +3560,12 @@ export function createDiveService({
     const requestedTargetId = typeof args?.targetId === 'string' && args.targetId.trim() ? args.targetId.trim() : null;
     const rtState = await resolveActiveDeviceRuntime({ signal });
     if (rtState.active) {
+      const scope = resolveCallScope(context);
       let resolvedTargetKey = requestedTargetId ? canonicalizeTargetKey(requestedTargetId) : '';
       if (!resolvedTargetKey) {
-        const snap = await deviceRuntimeAdapter.snapshot({ signal }).catch(() => null);
+        const snap = await deviceRuntimeAdapter.snapshot({ scope, signal }).catch(() => null);
         if (snap) recordRustSnapshot(snap);
-        resolvedTargetKey = snap?.selected || snap?.records?.[0]?.key || selectedTargetId || 'local:primary';
+        resolvedTargetKey = snap?.selected || getSelectedTargetForScope(context) || snap?.records?.[0]?.key || selectedTargetId || 'local:primary';
       }
       const actor = fromHumanPanel ? 'human' : 'agent';
       const kind = fromHumanPanel ? (args?.kind === 'soft' ? 'soft' : 'manual_lock') : 'agent_pause';
@@ -4598,830 +3628,19 @@ export function createDiveService({
         };
       }
     }
-    const selectedLocalId = typeof selectedTargetId === 'string' && selectedTargetId.trim() ? selectedTargetId.trim() : '';
-    const isLocalFastPath = requestedTargetId
-      ? isLocalTargetId(requestedTargetId)
-      : (!selectedLocalId || isLocalTargetId(selectedLocalId));
-
-    const rejectLocalReleaseUntilCleanupConfirmed = async (drvForCleanup, targetIdForCleanup, ledgerForCleanup) => {
-      if (localCleanupConfirmed) return null;
-      const lockCleanupState = () => {
-        markLocalTakeoverLocked({
-          reason: 'Core session cleanup unconfirmed',
-          targetId: targetIdForCleanup,
-          ledger: ledgerForCleanup || null,
-          acquiredBy: 'human',
-        });
-      };
-      lockCleanupState();
-      const retryRequested = args?.retryCleanup === true;
-      if (!retryRequested || localCleanupInFlight > 0) {
-        return {
-          isError: true,
-          output: JSON.stringify(formatErrorPayload({
-            code: 'takeover_cleanup_unconfirmed',
-            localLocked: true,
-            cleanupConfirmed: false,
-            targetId: targetIdForCleanup,
-            takeoverActive: true,
-            controlledBy: 'human',
-            message: `Cannot release Human Takeover on "${targetIdForCleanup}" while previous stop/input-release cleanup is unconfirmed. Retry cleanup from the trusted panel.`,
-          }), null, 2),
-        };
-      }
-      const retry = await stopLocalWriterForTakeover(drvForCleanup, {
-        reason: 'retry_cleanup',
-        targetId: targetIdForCleanup,
-        signal,
-        settings: normalizeDiveSettings(context?.settings ?? activeSettings),
-      });
-      if (!retry.stopOk || !retry.cleanupOk || !localCleanupConfirmed) {
-        lockCleanupState();
-        return {
-          isError: true,
-          output: JSON.stringify(formatErrorPayload({
-            code: 'takeover_cleanup_unconfirmed',
-            localLocked: true,
-            cleanupConfirmed: false,
-            stopOk: retry.stopOk,
-            stopError: retry.stopError,
-            cleanupOk: retry.cleanupOk,
-            cleanupError: retry.cleanupError,
-            ...(retry.operatorCancelErrors?.length > 0 ? { operatorCancelErrors: retry.operatorCancelErrors } : {}),
-            targetId: targetIdForCleanup,
-            takeoverActive: true,
-            controlledBy: 'human',
-            message: `Retrying stop/input-release cleanup on "${targetIdForCleanup}" failed; local inputs remain locked until cleanup succeeds.`,
-          }), null, 2),
-        };
-      }
-      return null;
-    };
-
-    const clearLocalLedgers = (reportedTargetId, ledgers, releaseReason, { resumed = true } = {}) => {
-      const releasedAtMs = Date.now();
-      const releaseLedgers = new Set([...ledgers, ...localLedgerEntriesForLock(reportedTargetId)]);
-      for (const entry of releaseLedgers) {
-        entry.takeoverActive = false;
-        entry.controlledBy = 'agent';
-        entry.acquiredBy = null;
-        entry.takeoverReason = null;
-        entry.takeoverUpdatedAtMs = releasedAtMs;
-        entry.lastSyntheticCursor = null;
-      }
-      bumpLocalTakeoverEpoch(releaseReason);
-      fastSummaryCache.at = 0;
-      broadcastStreamEvent({
-        type: 'takeover',
-        targetId: reportedTargetId,
-        takeoverActive: false,
-        controlledBy: 'agent',
-        acquiredBy: null,
-        reason: null,
-      });
-      return {
-        output: JSON.stringify({
-          ok: true,
-          targetId: reportedTargetId,
-          takeoverActive: false,
-          controlledBy: 'agent',
-          acquiredBy: null,
-          reason: null,
-          localLocked: isAnyLocalTakeoverActive(),
-          resumed,
-        }, null, 2),
-      };
-    };
-
-    const resumeAndReleaseLocalLedgers = async (drv, reportedTargetId, ledgers, releaseReason) => {
-      let resumeOk = true;
-      let resumeError = null;
-      if (typeof drv.resume === 'function') {
-        try {
-          const resumeOpts = { fromHumanPanel: true, ...(signal ? { signal } : {}) };
-          const resumeRes = await drv.resume(resumeOpts);
-          if (resumeRes === false || (resumeRes && typeof resumeRes === 'object' && resumeRes.ok === false)) {
-            resumeOk = false;
-            resumeError = (resumeRes && typeof resumeRes === 'object' && (resumeRes.error || resumeRes.message))
-              || (resumeRes && typeof resumeRes === 'object' && resumeRes.code ? `resume failed (${resumeRes.code})` : 'resume returned ok:false');
-          }
-        } catch (err) {
-          resumeOk = false;
-          resumeError = err?.message || String(err);
-        }
-      }
-      if (!resumeOk) {
-        const lockReason = ledgers.find((entry) => entry.takeoverReason)?.takeoverReason || 'Core session stopped';
-        markLocalTakeoverLocked({ reason: lockReason, targetId: reportedTargetId, acquiredBy: 'human' });
-        return {
-          isError: true,
-          output: JSON.stringify(formatErrorPayload({
-            code: 'takeover_resume_failed',
-            localLocked: true,
-            resumeError,
-            targetId: reportedTargetId,
-            takeoverActive: true,
-            controlledBy: 'human',
-            acquiredBy: 'human',
-            message: `Failed to resume the local driver while releasing Human Takeover on "${reportedTargetId}": ${resumeError}`,
-          }), null, 2),
-        };
-      }
-      return clearLocalLedgers(reportedTargetId, ledgers, releaseReason, { resumed: true });
-    };
-
-    const checkLiveCoreStoppedForAgent = async (drv, reportedTargetId, actionVerb) => {
-      if (typeof drv?.status !== 'function') return { stopped: false, errorResult: null, coreState: null };
-      let statusResult;
-      try {
-        statusResult = signal ? await drv.status({ signal }) : await drv.status();
-      } catch (statusError) {
-        return {
-          stopped: false,
-          coreState: null,
-          errorResult: {
-            isError: true,
-            output: JSON.stringify(formatErrorPayload({
-              code: 'driver_status_failed',
-              targetId: reportedTargetId,
-              localLocked: isAnyLocalTakeoverActive(),
-              message: `Cannot verify local core session status before ${actionVerb} on "${reportedTargetId}": ${statusError?.message || String(statusError)}`,
-            }), null, 2),
-          },
-        };
-      }
-      if (!statusResult || typeof statusResult !== 'object' || statusResult.ok === false) {
-        return {
-          stopped: false,
-          coreState: null,
-          errorResult: {
-            isError: true,
-            output: JSON.stringify(formatErrorPayload({
-              code: 'driver_status_failed',
-              targetId: reportedTargetId,
-              localLocked: isAnyLocalTakeoverActive(),
-              message: `Cannot verify local core session status before ${actionVerb} on "${reportedTargetId}": ${statusResult?.message || statusResult?.error || 'driver status unavailable'}`,
-            }), null, 2),
-          },
-        };
-      }
-      const coreState = extractCoreSessionState(statusResult);
-      return { stopped: CORE_STOPPED_STATES.has(coreState), errorResult: null, coreState };
-    };
-
-    if (isLocalFastPath) {
-      const settings = normalizeDiveSettings(context?.settings ?? activeSettings);
-      const primaryKey = knownPrimaryMonitorId || 'local:monitor-0';
-      const reportedTargetId = requestedTargetId || selectedLocalId || 'local:primary';
-      const targetKey = canonicalLedgerKey(reportedTargetId, primaryKey);
-      const ledgerKeys = new Set([targetKey, primaryKey]);
-      if (selectedLocalId && isLocalTargetId(selectedLocalId)) {
-        ledgerKeys.add(canonicalLedgerKey(selectedLocalId, primaryKey));
-      }
-      const ledgers = [...new Set([...ledgerKeys].map((key) => {
-        noteLocalLedgerKey(key);
-        return getLedgerEntry(key);
-      }).concat(localLedgerEntriesForLock(reportedTargetId)))];
-
-      const drv = defaultLocalDriverForSettingsSync(settings);
-
-      if (active) {
-        if (!fromHumanPanel) {
-          // Before recording an agent-initiated pause, inspect live core state so an
-          // out-of-band human stop is never misclassified or downgraded as an agent pause.
-          const liveCheck = await checkLiveCoreStoppedForAgent(drv, reportedTargetId, 'pausing control');
-          if (liveCheck.errorResult) return liveCheck.errorResult;
-          if (liveCheck.stopped) {
-            markLocalTakeoverLocked({
-              reason: reason || 'Core session stopped',
-              targetId: reportedTargetId,
-              acquiredBy: 'human',
-            });
-            return {
-              output: JSON.stringify({
-                ok: true,
-                targetId: reportedTargetId,
-                takeoverActive: true,
-                controlledBy: 'human',
-                acquiredBy: 'human',
-                sessionState: liveCheck.coreState,
-                reason: ledgers.find((entry) => entry.takeoverReason)?.takeoverReason || 'Core session stopped',
-                localLocked: true,
-              }, null, 2),
-            };
-          }
-
-          const alreadyHumanLocked = ledgers.some((entry) => entry.takeoverActive && entry.acquiredBy !== 'agent')
-            || Boolean(getActiveHumanLocalTakeoverLedger());
-          const lockAtMs = Date.now();
-          const effectiveAcquiredBy = alreadyHumanLocked ? 'human' : 'agent';
-          for (const entry of ledgers) {
-            entry.takeoverActive = true;
-            entry.controlledBy = 'human';
-            entry.acquiredBy = effectiveAcquiredBy;
-            entry.takeoverReason = reason || entry.takeoverReason;
-            entry.takeoverUpdatedAtMs = lockAtMs;
-          }
-          bumpLocalTakeoverEpoch(reason || 'agent_takeover');
-          fastSummaryCache.at = 0;
-
-          // Release any held inputs without calling drv.stop() so the core bridge stays
-          // distinct from a human/out-of-band stop and never needs panel impersonation to resume.
-          const releaseRes = await releaseInputsIfSupported(drv, { signal });
-          let cleanupOk = releaseRes.ok;
-          let cleanupError = releaseRes.error;
-          if (autoFallbackDriver && autoFallbackDriver !== drv && typeof autoFallbackDriver.releaseAllInputs === 'function') {
-            try {
-              const fbRes = signal ? await autoFallbackDriver.releaseAllInputs({ signal }) : await autoFallbackDriver.releaseAllInputs();
-              if (fbRes === false || (fbRes && typeof fbRes === 'object' && fbRes.ok === false)) {
-                cleanupOk = false;
-                cleanupError = cleanupError || fbRes?.error || fbRes?.message || 'fallback releaseAllInputs returned ok:false';
-              }
-            } catch (err) {
-              cleanupOk = false;
-              cleanupError = cleanupError || err?.message || String(err);
-            }
-          }
-          const opCancel = await cancelTrackedOperatorTasksForTakeover({
-            isLocal: true,
-            targetId: reportedTargetId,
-            reason: reason || 'agent_takeover',
-            settings,
-          });
-          if (!opCancel.confirmedCleanup) {
-            cleanupOk = false;
-            cleanupError = cleanupError || opCancel.errors[0]?.detail || 'Operator task cancellation cleanup unconfirmed.';
-            localCleanupConfirmed = false;
-          }
-          if (!cleanupOk) {
-            return {
-              isError: true,
-              output: JSON.stringify(formatErrorPayload({
-                code: 'takeover_cleanup_failed',
-                localLocked: true,
-                stopOk: true,
-                cleanupOk: false,
-                cleanupConfirmed: false,
-                cleanupError,
-                ...(opCancel.errors.length > 0 ? { operatorCancelErrors: opCancel.errors } : {}),
-                targetId: reportedTargetId,
-                takeoverActive: true,
-                controlledBy: 'human',
-                acquiredBy: effectiveAcquiredBy,
-                reason,
-                message: `Control is paused locally on "${reportedTargetId}", but releasing held inputs failed: ${cleanupError}`,
-              }), null, 2),
-            };
-          }
-
-          broadcastStreamEvent({
-            type: 'takeover',
-            targetId: reportedTargetId,
-            takeoverActive: true,
-            controlledBy: 'human',
-            acquiredBy: effectiveAcquiredBy,
-            reason,
-          });
-          return {
-            output: JSON.stringify({
-              ok: true,
-              targetId: reportedTargetId,
-              takeoverActive: true,
-              controlledBy: 'human',
-              acquiredBy: effectiveAcquiredBy,
-              reason,
-              localLocked: true,
-            }, null, 2),
-          };
-        }
-
-        // Trusted human panel takeover: authoritative human lock + stop local writer.
-        const lockAtMs = Date.now();
-        for (const entry of ledgers) {
-          entry.takeoverActive = true;
-          entry.controlledBy = 'human';
-          entry.acquiredBy = 'human';
-          entry.takeoverReason = reason || entry.takeoverReason;
-          entry.takeoverUpdatedAtMs = lockAtMs;
-        }
-        fastSummaryCache.at = 0;
-        const cleanup = await stopLocalWriterForTakeover(drv, {
-          reason: reason || 'human_takeover',
-          targetId: reportedTargetId,
-          signal,
-          settings,
-        });
-        if (!cleanup.stopOk || !cleanup.cleanupOk) {
-          const code = !cleanup.stopOk ? 'takeover_stop_failed' : 'takeover_cleanup_failed';
-          return {
-            isError: true,
-            output: JSON.stringify(formatErrorPayload({
-              code,
-              localLocked: true,
-              stopOk: cleanup.stopOk,
-              stopError: cleanup.stopError,
-              cleanupOk: cleanup.cleanupOk,
-              cleanupConfirmed: false,
-              cleanupError: cleanup.cleanupError,
-              ...(cleanup.operatorCancelErrors?.length > 0 ? { operatorCancelErrors: cleanup.operatorCancelErrors } : {}),
-              targetId: reportedTargetId,
-              takeoverActive: true,
-              controlledBy: 'human',
-              acquiredBy: 'human',
-              reason,
-              message: !cleanup.stopOk
-                ? `Human Takeover is locked locally on "${reportedTargetId}", but stopping the local driver failed: ${cleanup.stopError}`
-                : `Human Takeover is locked locally on "${reportedTargetId}", but releasing held inputs or cancelling active Operator tasks failed: ${cleanup.cleanupError}`,
-            }), null, 2),
-          };
-        }
-        broadcastStreamEvent({
-          type: 'takeover',
-          targetId: reportedTargetId,
-          takeoverActive: true,
-          controlledBy: 'human',
-          acquiredBy: 'human',
-          reason,
-        });
-        return {
-          output: JSON.stringify({
-            ok: true,
-            targetId: reportedTargetId,
-            takeoverActive: true,
-            controlledBy: 'human',
-            acquiredBy: 'human',
-            reason,
-            localLocked: true,
-          }, null, 2),
-        };
-      }
-
-      const releaseCleanupFailure = await rejectLocalReleaseUntilCleanupConfirmed(
-        drv,
-        reportedTargetId,
-        ledgers[0] || getLedgerEntry(targetKey),
-      );
-      if (releaseCleanupFailure) return releaseCleanupFailure;
-
-      const humanLockedEntry = ledgers.find((entry) => entry.takeoverActive && entry.acquiredBy !== 'agent')
-        || getActiveHumanLocalTakeoverLedger();
-      const agentLockedEntry = !humanLockedEntry
-        ? (ledgers.find((entry) => entry.takeoverActive && entry.acquiredBy === 'agent')
-          || (() => {
-            const activeEntry = getActiveLocalTakeoverLedger();
-            return activeEntry?.acquiredBy === 'agent' ? activeEntry : null;
-          })())
-        : null;
-
-      if (!fromHumanPanel && humanLockedEntry) {
-        return {
-          isError: true,
-          output: JSON.stringify(formatErrorPayload({
-            code: 'human_takeover_active',
-            targetId: reportedTargetId,
-            takeoverActive: true,
-            controlledBy: 'human',
-            acquiredBy: 'human',
-            localLocked: true,
-            reason: humanLockedEntry?.takeoverReason || 'Human Takeover is active on this target.',
-            message: `Cannot release Human Takeover on "${reportedTargetId}" from an agent tool while held by the user. Ask the user to hand back control from the Preview Panel.`,
-          }), null, 2),
-        };
-      }
-
-      if (!fromHumanPanel) {
-        // Always check live core state before releasing even an agent-owned pause so an
-        // out-of-band core stop is never bypassed or unlocked via panel impersonation.
-        const liveCheck = await checkLiveCoreStoppedForAgent(drv, reportedTargetId, 'releasing Human Takeover');
-        if (liveCheck.errorResult) return liveCheck.errorResult;
-        if (liveCheck.stopped) {
-          markLocalTakeoverLocked({ reason: 'Core session stopped', targetId: reportedTargetId, acquiredBy: 'human' });
-          return {
-            isError: true,
-            output: JSON.stringify(formatErrorPayload({
-              code: 'human_takeover_active',
-              targetId: reportedTargetId,
-              takeoverActive: true,
-              controlledBy: 'human',
-              acquiredBy: 'human',
-              localLocked: true,
-              reason: 'Core session stopped',
-              sessionState: liveCheck.coreState,
-              message: `Cannot release Human Takeover on "${reportedTargetId}" from an agent tool while the core session is ${liveCheck.coreState}. Ask the user to hand back control from the Preview Panel.`,
-            }), null, 2),
-          };
-        }
-        if (agentLockedEntry) {
-          // Symmetric release of Dive's own agent pause without calling drv.resume({ fromHumanPanel: true }).
-          return clearLocalLedgers(reportedTargetId, ledgers, 'agent_takeover_released', { resumed: true });
-        }
-        return {
-          output: JSON.stringify({
-            ok: true,
-            targetId: reportedTargetId,
-            takeoverActive: false,
-            controlledBy: 'agent',
-            acquiredBy: null,
-            reason: null,
-            localLocked: isAnyLocalTakeoverActive(),
-            resumed: false,
-          }, null, 2),
-        };
-      }
-
-      return resumeAndReleaseLocalLedgers(drv, reportedTargetId, ledgers, 'human_takeover_released');
-    }
-
-    let resolved;
-    try {
-      resolved = await resolveActiveTarget(requestedTargetId, { context, signal });
-    } catch (resolveError) {
-      return {
-        isError: true,
-        output: JSON.stringify(formatErrorPayload({
-          code: resolveError?.code || 'target_not_found',
-          message: resolveError?.message || String(resolveError),
-          targetId: resolveError?.targetId || requestedTargetId || selectedTargetId || null,
-          ...(resolveError?.frozenSelectedTargetId ? { frozenSelectedTargetId: resolveError.frozenSelectedTargetId } : {}),
-        }), null, 2),
-      };
-    }
-    const { target, ledger } = resolved;
-    const providerLiveHumanLocked = Boolean(target.providerTakeoverActive);
-    const isAgentOwnedLock = Boolean(ledger.takeoverActive && ledger.acquiredBy === 'agent' && !providerLiveHumanLocked);
-    const currentlyHumanLocked = Boolean(
-      providerLiveHumanLocked
-      || (ledger.takeoverActive && ledger.acquiredBy !== 'agent'),
-    );
-
-    if (!target._provider && !active) {
-      const releaseCleanupFailure = await rejectLocalReleaseUntilCleanupConfirmed(getDriver(), target.id, ledger);
-      if (releaseCleanupFailure) return releaseCleanupFailure;
-    }
-
-    if (!fromHumanPanel && !active && currentlyHumanLocked) {
-      ledger.takeoverActive = true;
-      ledger.controlledBy = 'human';
-      ledger.acquiredBy = 'human';
-      return {
-        isError: true,
-        output: JSON.stringify(formatErrorPayload({
-          code: 'human_takeover_active',
-          targetId: target.id,
-          takeoverActive: true,
-          controlledBy: 'human',
-          acquiredBy: 'human',
-          reason: ledger.takeoverReason || 'Human Takeover is active on this target.',
-          localLocked: isAnyLocalTakeoverActive(),
-          message: `Cannot release Human Takeover on "${target.id}" from an agent tool while held by the user. Ask the user to hand back control from the Preview Panel.`,
-        }), null, 2),
-      };
-    }
-
-    if (target._provider) {
-      if (!fromHumanPanel) {
-        // Agent-initiated pause/resume on a remote target lives strictly in Dive's ledger
-        // and NEVER sends fromHumanPanel:true or locks the remote provider as human.
-        if (active) {
-          const alreadyHuman = Boolean(providerLiveHumanLocked || (ledger.takeoverActive && ledger.acquiredBy !== 'agent'));
-          ledger.takeoverActive = true;
-          ledger.controlledBy = 'human';
-          ledger.acquiredBy = alreadyHuman ? 'human' : 'agent';
-          ledger.takeoverReason = reason || ledger.takeoverReason;
-          ledger.takeoverUpdatedAtMs = Date.now();
-          fastSummaryCache.at = 0;
-          const remoteAgentOpCancel = await cancelTrackedOperatorTasksForTakeover({
-            isLocal: false,
-            targetId: target.id,
-            reason: reason || 'agent_takeover',
-            settings: normalizeDiveSettings(context?.settings ?? activeSettings),
-          });
-          if (!remoteAgentOpCancel.confirmedCleanup) {
-            return {
-              isError: true,
-              output: JSON.stringify(formatErrorPayload({
-                code: 'takeover_cleanup_failed',
-                targetId: target.id,
-                takeoverActive: true,
-                controlledBy: 'human',
-                acquiredBy: ledger.acquiredBy,
-                cleanupOk: false,
-                cleanupConfirmed: false,
-                operatorCancelErrors: remoteAgentOpCancel.errors,
-                localLocked: isAnyLocalTakeoverActive(),
-                message: `Control is paused on "${target.id}", but cancelling active Operator tasks failed: ${remoteAgentOpCancel.errors[0]?.detail || 'cleanup unconfirmed'}`,
-              }), null, 2),
-            };
-          }
-        } else {
-          // currentlyHumanLocked was already checked above against live providerTakeoverActive.
-          const wasAgentPaused = isAgentOwnedLock;
-          ledger.takeoverActive = false;
-          ledger.controlledBy = 'agent';
-          ledger.acquiredBy = null;
-          ledger.takeoverReason = null;
-          ledger.takeoverUpdatedAtMs = Date.now();
-          fastSummaryCache.at = 0;
-          broadcastStreamEvent({
-            type: 'takeover',
-            targetId: target.id,
-            takeoverActive: false,
-            controlledBy: 'agent',
-            acquiredBy: null,
-            reason: null,
-          });
-          return {
-            output: JSON.stringify({
-              ok: true,
-              targetId: target.id,
-              takeoverActive: false,
-              controlledBy: 'agent',
-              acquiredBy: null,
-              reason: null,
-              localLocked: isAnyLocalTakeoverActive(),
-              resumed: wasAgentPaused,
-            }, null, 2),
-          };
-        }
-      } else {
-        // Trusted human panel request: forward authentic panel identity to remote provider.
-        let remoteRes;
-        try {
-          remoteRes = await setProviderTakeover(target._provider, {
-            targetId: target.id,
-            active,
-            holder: active ? 'human' : 'agent',
-            reason: reason || undefined,
-          }, { signal, fromHumanPanel: true });
-        } catch (err) {
-          return {
-            isError: true,
-            output: JSON.stringify(formatErrorPayload({
-              code: err?.code || 'provider_takeover_failed',
-              message: err?.message || 'Remote provider takeover update failed.',
-              targetId: target.id,
-              takeoverActive: ledger.takeoverActive,
-              controlledBy: ledger.controlledBy,
-              localLocked: isAnyLocalTakeoverActive(),
-            }), null, 2),
-          };
-        }
-        if (remoteRes?.ok === false && remoteRes?.code === 'human_takeover_active') {
-          ledger.takeoverActive = true;
-          ledger.controlledBy = 'human';
-          ledger.acquiredBy = 'human';
-          return {
-            isError: true,
-            output: JSON.stringify(formatErrorPayload({
-              ...remoteRes,
-              code: 'human_takeover_active',
-              message: remoteRes.message || remoteRes.error || 'Human Takeover is active on this target.',
-              localLocked: isAnyLocalTakeoverActive(),
-            }), null, 2),
-          };
-        }
-        if (!remoteRes || remoteRes.ok === false) {
-          return {
-            isError: true,
-            output: JSON.stringify(formatErrorPayload({
-              ...(remoteRes && typeof remoteRes === 'object' ? remoteRes : {}),
-              code: remoteRes?.code || 'provider_takeover_failed',
-              message: remoteRes?.message || remoteRes?.error || 'Remote provider takeover update failed.',
-              targetId: target.id,
-              takeoverActive: ledger.takeoverActive,
-              controlledBy: ledger.controlledBy,
-              localLocked: isAnyLocalTakeoverActive(),
-            }), null, 2),
-          };
-        }
-        ledger.takeoverActive = Boolean(remoteRes?.takeoverActive ?? active);
-        ledger.controlledBy = remoteRes?.controlledBy || (ledger.takeoverActive ? 'human' : 'agent');
-        ledger.acquiredBy = ledger.takeoverActive ? 'human' : null;
-        fastSummaryCache.at = 0;
-        if (active) {
-          const remotePanelOpCancel = await cancelTrackedOperatorTasksForTakeover({
-            isLocal: false,
-            targetId: target.id,
-            reason: reason || 'human_takeover',
-            settings: normalizeDiveSettings(context?.settings ?? activeSettings),
-          });
-          if (!remotePanelOpCancel.confirmedCleanup) {
-            ledger.takeoverActive = true;
-            ledger.controlledBy = 'human';
-            ledger.acquiredBy = 'human';
-            return {
-              isError: true,
-              output: JSON.stringify(formatErrorPayload({
-                code: 'takeover_cleanup_failed',
-                targetId: target.id,
-                takeoverActive: true,
-                controlledBy: 'human',
-                acquiredBy: 'human',
-                cleanupOk: false,
-                cleanupConfirmed: false,
-                operatorCancelErrors: remotePanelOpCancel.errors,
-                localLocked: isAnyLocalTakeoverActive(),
-                message: `Human Takeover is locked on "${target.id}", but cancelling active Operator tasks failed: ${remotePanelOpCancel.errors[0]?.detail || 'cleanup unconfirmed'}`,
-              }), null, 2),
-            };
-          }
-        }
-      }
-    } else if (active) {
-      if (!fromHumanPanel) {
-        const drv = getDriver();
-        const liveCheck = await checkLiveCoreStoppedForAgent(drv, target.id, 'pausing control');
-        if (liveCheck.errorResult) return liveCheck.errorResult;
-        const alreadyHuman = liveCheck.stopped || (ledger.takeoverActive && ledger.acquiredBy !== 'agent');
-        ledger.takeoverActive = true;
-        ledger.controlledBy = 'human';
-        ledger.acquiredBy = alreadyHuman ? 'human' : 'agent';
-        ledger.takeoverReason = reason || ledger.takeoverReason;
-        ledger.takeoverUpdatedAtMs = Date.now();
-        bumpLocalTakeoverEpoch(reason || 'agent_takeover');
-        fastSummaryCache.at = 0;
-        if (!liveCheck.stopped) {
-          const releaseRes = await releaseInputsIfSupported(drv, { signal });
-          const opCancel = await cancelTrackedOperatorTasksForTakeover({
-            isLocal: true,
-            targetId: target.id,
-            reason: reason || 'agent_takeover',
-            settings: normalizeDiveSettings(context?.settings ?? activeSettings),
-          });
-          if (!opCancel.confirmedCleanup) {
-            localCleanupConfirmed = false;
-          }
-          if (!releaseRes.ok || !opCancel.confirmedCleanup) {
-            const errMsg = releaseRes.error || opCancel.errors[0]?.detail || 'cleanup unconfirmed';
-            return {
-              isError: true,
-              output: JSON.stringify(formatErrorPayload({
-                code: 'takeover_cleanup_failed',
-                localLocked: isAnyLocalTakeoverActive(),
-                stopOk: true,
-                cleanupOk: false,
-                cleanupConfirmed: false,
-                cleanupError: errMsg,
-                ...(opCancel.errors.length > 0 ? { operatorCancelErrors: opCancel.errors } : {}),
-                targetId: target.id,
-                takeoverActive: true,
-                controlledBy: 'human',
-                acquiredBy: ledger.acquiredBy,
-                reason,
-                message: `Control is paused on "${target.id}", but releasing held inputs failed: ${errMsg}`,
-              }), null, 2),
-            };
-          }
-        }
-      } else {
-        ledger.takeoverActive = true;
-        ledger.controlledBy = 'human';
-        ledger.acquiredBy = 'human';
-        ledger.takeoverReason = reason;
-        ledger.takeoverUpdatedAtMs = Date.now();
-        fastSummaryCache.at = 0;
-        const cleanup = await stopLocalWriterForTakeover(getDriver(), {
-          reason: reason || 'human_takeover',
-          targetId: target.id,
-          signal,
-          settings: normalizeDiveSettings(context?.settings ?? activeSettings),
-        });
-        if (!cleanup.stopOk || !cleanup.cleanupOk) {
-          return {
-            isError: true,
-            output: JSON.stringify(formatErrorPayload({
-              code: !cleanup.stopOk ? 'takeover_stop_failed' : 'takeover_cleanup_failed',
-              localLocked: isAnyLocalTakeoverActive(),
-              stopOk: cleanup.stopOk,
-              stopError: cleanup.stopError,
-              cleanupOk: cleanup.cleanupOk,
-              cleanupConfirmed: false,
-              cleanupError: cleanup.cleanupError,
-              ...(cleanup.operatorCancelErrors?.length > 0 ? { operatorCancelErrors: cleanup.operatorCancelErrors } : {}),
-              targetId: target.id,
-              takeoverActive: true,
-              controlledBy: 'human',
-              acquiredBy: ledger.acquiredBy,
-              reason,
-              message: !cleanup.stopOk
-                ? `Takeover locked on "${target.id}", but stopping the local driver failed: ${cleanup.stopError}`
-                : `Takeover locked on "${target.id}", but releasing held inputs or cancelling active Operator tasks failed: ${cleanup.cleanupError}`,
-            }), null, 2),
-          };
-        }
-      }
-    } else if (!fromHumanPanel) {
-      const drv = getDriver();
-      const liveCheck = await checkLiveCoreStoppedForAgent(drv, target.id, 'releasing Human Takeover');
-      if (liveCheck.errorResult) return liveCheck.errorResult;
-      if (liveCheck.stopped) {
-        markLocalTakeoverLocked({ reason: 'Core session stopped', targetId: target.id, ledger, acquiredBy: 'human' });
-        return {
-          isError: true,
-          output: JSON.stringify(formatErrorPayload({
-            code: 'human_takeover_active',
-            targetId: target.id,
-            takeoverActive: true,
-            controlledBy: 'human',
-            acquiredBy: 'human',
-            localLocked: true,
-            reason: 'Core session stopped',
-            sessionState: liveCheck.coreState,
-            message: `Cannot release Human Takeover on "${target.id}" from an agent tool while the core session is ${liveCheck.coreState}. Ask the user to hand back control from the Preview Panel.`,
-          }), null, 2),
-        };
-      }
-      return clearLocalLedgers(target.id, [ledger], 'agent_takeover_released', { resumed: isAgentOwnedLock });
-    } else {
-      return resumeAndReleaseLocalLedgers(getDriver(), target.id, [ledger], 'human_takeover_released');
-    }
-    ledger.takeoverReason = active ? reason : null;
-    ledger.takeoverUpdatedAtMs = Date.now();
-
-    broadcastStreamEvent({
-      type: 'takeover',
-      targetId: target.id,
-      takeoverActive: ledger.takeoverActive,
-      controlledBy: ledger.controlledBy,
-      acquiredBy: ledger.acquiredBy ?? null,
-      reason: ledger.takeoverReason,
-    });
-
     return {
-      output: JSON.stringify({
-        ok: true,
-        targetId: target.id,
-        takeoverActive: ledger.takeoverActive,
-        controlledBy: ledger.controlledBy,
-        acquiredBy: ledger.acquiredBy ?? null,
-        reason: ledger.takeoverReason,
-        localLocked: isAnyLocalTakeoverActive(),
-      }, null, 2),
+      isError: true,
+      output: JSON.stringify(formatErrorPayload(deviceRuntimeUnavailablePayload(rtState, {
+        targetId: requestedTargetId,
+        operation: 'takeover',
+      })), null, 2),
     };
   }
 
   async function executeTargetsTool(args = {}, context = {}) {
     const action = args?.action || 'list';
-    const requestId = typeof args?.requestId === 'string' ? args.requestId.trim() : '';
-    const isMutatingTargetAction = ['pair', 'connect', 'disconnect', 'reconnect', 'forget', 'bind', 'open_client', 'select', 'takeover'].includes(action);
-    const rtState = isMutatingTargetAction && requestId
-      ? await resolveActiveDeviceRuntime({ signal: context?.signal })
-      : null;
-    if (requestId && isMutatingTargetAction && !rtState?.active) {
-      const owner = typeof context?.ownerId === 'string' && context.ownerId.trim()
-        ? context.ownerId.trim()
-        : (typeof context?.sessionId === 'string' && context.sessionId.trim() ? context.sessionId.trim() : 'agent');
-      const dedupKey = `${owner}:targets:${action}:${requestId}`;
-      const digest = createHash('sha256').update(JSON.stringify({
-        action,
-        targetId: args?.targetId ?? null,
-        takeoverActive: args?.takeoverActive ?? null,
-        address: args?.address ?? null,
-        sshHost: args?.sshHost ?? null,
-        sessionId: args?.sessionId ?? null,
-      })).digest('hex');
-      const existing = requestIdLedger.get(dedupKey);
-      if (existing) {
-        if (existing.digest !== digest) {
-          return {
-            isError: true,
-            output: JSON.stringify(formatErrorPayload({
-              code: 'call_id_payload_mismatch',
-              requestId,
-              message: `Duplicate requestId "${requestId}" supplied with mismatched dive_targets payload.`,
-            }), null, 2),
-          };
-        }
-        const settled = existing.promise ? await existing.promise : existing.result;
-        return markToolResultDeduplicated(settled, requestId);
-      }
-      const entry = { digest, promise: null, result: null };
-      const runPromise = (async () => {
-        try {
-          const res = await executeTargetsToolInternal(args, context);
-          if (!res?.isError) {
-            entry.result = res;
-          } else {
-            requestIdLedger.delete(dedupKey);
-          }
-          return res;
-        } catch (err) {
-          requestIdLedger.delete(dedupKey);
-          throw err;
-        } finally {
-          entry.promise = null;
-        }
-      })();
-      entry.promise = runPromise;
-      putRequestIdLedger(dedupKey, entry);
-      return runPromise;
-    }
-    return executeTargetsToolInternal(args, context);
-  }
-
-  async function executeTargetsToolInternal(args = {}, context = {}) {
-    const action = args?.action || 'list';
     const signal = context?.signal;
+    const scope = resolveCallScope(context);
 
     if (action === 'list' || action === 'refresh') {
       const rtState = await resolveActiveDeviceRuntime({ signal, forceProbe: action === 'refresh' });
@@ -5433,11 +3652,13 @@ export function createDiveService({
               target: args?.targetId || '',
               owner: resolveCallOwner(context, 'kiki-dive'),
               callId: resolveCallId(args?.requestId, 'refresh'),
+              scope,
               signal,
             });
           }
-          const snap = await deviceRuntimeAdapter.snapshot({ signal });
+          const snap = await deviceRuntimeAdapter.snapshot({ scope, signal });
           const inv = recordRustSnapshot(snap);
+          const effectiveSelected = (scope !== 'default' ? getSelectedTargetForScope(context) : null) || inv.selectedTargetId;
           return {
             output: JSON.stringify({
               ok: true,
@@ -5449,7 +3670,7 @@ export function createDiveService({
               freshness: inv.freshness,
               emergencyLatched: inv.emergencyLatched,
               emergencyEpoch: inv.emergencyEpoch,
-              selectedTargetId: inv.selectedTargetId,
+              selectedTargetId: effectiveSelected,
               targets: inv.targets,
               providers: [],
             }, null, 2),
@@ -5477,7 +3698,7 @@ export function createDiveService({
         const activeBackend = activeDriverKind || selection.kind;
         const rustBridgeAvailable = activeBackend === 'rust-bridge' || Boolean(selection?.probe?.found);
         const hasCached = fastSummaryCache.value !== null;
-        const inv = hasCached ? overlayLiveLedger(fastSummaryCache.value) : emptyTargetsSnapshot(context);
+        const inv = hasCached ? fastSummaryCache.value : emptyTargetsSnapshot(context);
         const listedTargets = inv.targets.map(stripInternalTargetFields);
         const freshness = hasCached
           ? ((Date.now() - fastSummaryCache.at < fastCacheTtlMs) ? 'fresh' : 'stale')
@@ -5641,6 +3862,7 @@ export function createDiveService({
             op: 'select',
             owner: resolveCallOwner(context, 'kiki-dive'),
             callId: resolveCallId(args?.requestId, 'select'),
+            scope,
             signal,
           });
         } catch (err) {
@@ -5671,8 +3893,10 @@ export function createDiveService({
             }), null, 2),
           };
         }
-        selectedTargetId = canonical;
-        broadcastStreamEvent({ type: 'selected', selectedTargetId: canonical });
+        setSelectedTargetForScope(canonical, context);
+        if (scope === 'default') {
+          broadcastStreamEvent({ type: 'selected', selectedTargetId: canonical });
+        }
         return {
           output: JSON.stringify({ ok: true, selectedTargetId: canonical, receipt }, null, 2),
         };
@@ -5692,17 +3916,19 @@ export function createDiveService({
           }), null, 2),
         };
       }
-      selectedTargetId = target.id;
-      selectionLoadedFromDisk = true;
-      if (fastSummaryCache.value) {
-        fastSummaryCache.value = { ...fastSummaryCache.value, selectedTargetId: target.id };
+      setSelectedTargetForScope(target.id, context);
+      if (scope === 'default') {
+        selectionLoadedFromDisk = true;
+        if (fastSummaryCache.value) {
+          fastSummaryCache.value = { ...fastSummaryCache.value, selectedTargetId: target.id };
+        }
+        if (fastSelect) {
+          void persistSelectedTarget(target.id, context);
+        } else {
+          await persistSelectedTarget(target.id, context);
+        }
+        broadcastStreamEvent({ type: 'selected', selectedTargetId: target.id });
       }
-      if (fastSelect) {
-        void persistSelectedTarget(target.id, context);
-      } else {
-        await persistSelectedTarget(target.id, context);
-      }
-      broadcastStreamEvent({ type: 'selected', selectedTargetId: target.id });
       return {
         output: JSON.stringify({
           ok: true,
@@ -5764,7 +3990,7 @@ export function createDiveService({
 
     const clampOptionalDim = (raw) => {
       const rounded = Math.round(Number(raw));
-      return rounded <= 0 ? 0 : Math.min(3840, Math.max(240, rounded));
+      return rounded <= 0 ? 0 : rounded;
     };
     const explicitMaxWidth = hasExplicitMaxWidth
       ? clampOptionalDim(maxWidth)
@@ -5777,10 +4003,10 @@ export function createDiveService({
       ? Math.min(100, Math.max(1, Math.round(Number(quality))))
       : undefined;
 
-    const mw = explicitMaxWidth !== undefined && explicitMaxWidth > 0
+    const mw = explicitMaxWidth !== undefined
       ? explicitMaxWidth
-      : Math.min(3840, Math.max(240, Math.round(Number(settings.defaultMaxWidth) || 1280)));
-    const mh = explicitMaxHeight !== undefined && explicitMaxHeight > 0 ? explicitMaxHeight : 900;
+      : (hasExplicitMaxHeight ? undefined : settings.defaultMaxWidth);
+    const mh = explicitMaxHeight !== undefined ? explicitMaxHeight : undefined;
     const normalizedFormat = explicitFormat || 'png';
     const clampedQuality = explicitQuality ?? 80;
 
@@ -5796,17 +4022,18 @@ export function createDiveService({
         includeAccessibility,
         format: normalizedFormat,
         quality: clampedQuality,
+        context,
         signal,
         recordObservation,
       });
     }
 
-    const { target, ledger } = await resolveActiveTarget(targetId, {
+    const { target, inventory } = await resolveActiveTarget(targetId, {
       context,
       signal,
       fast: Boolean(fastTargetLookup),
     });
-
+    const observationKey = canonicalObservationKey(target.id, inventory.primaryMonitorId);
     const targetCapabilities = Array.isArray(target.capabilities) ? target.capabilities : null;
     if (overlay === 'som' && targetCapabilities && !targetCapabilities.includes('som')) {
       const unsupportedErr = new Error(`Overlay "som" is not supported on target "${target.id}" by the active driver.`);
@@ -5826,17 +4053,18 @@ export function createDiveService({
         width: target.dimensions?.width || 1920,
         height: target.dimensions?.height || 1080,
       };
+      const scopedPrevObs = getScopedLastObservation(observationKey, context);
       const validatedRemoteZoom = zoom
         ? resolveZoomCropBounds(zoom, {
             coordinateMode: mode,
             logicalSize: targetLogicalSize,
-            lastObservation: ledger.lastObservation,
+            lastObservation: scopedPrevObs,
           })
         : null;
       const obs = await observeProviderTarget(target._provider, {
         targetId: target.id,
-        maxWidth: mw,
-        maxHeight: mh,
+        ...(mw !== undefined ? { maxWidth: mw } : {}),
+        ...(mh !== undefined ? { maxHeight: mh } : {}),
         zoom: zoom || undefined,
         coordinateMode: mode,
         includeAccessibility: Boolean(includeAccessibility),
@@ -5872,19 +4100,6 @@ export function createDiveService({
             height: validatedRemoteZoom.height,
           }
         : null);
-      if (obs.takeoverActive !== undefined) {
-        const providerTakeover = Boolean(obs.takeoverActive);
-        if (providerTakeover) {
-          ledger.takeoverActive = true;
-          ledger.controlledBy = 'human';
-          ledger.acquiredBy = 'human';
-        } else if (ledger.acquiredBy !== 'agent') {
-          ledger.takeoverActive = false;
-          ledger.controlledBy = obs.controlledBy || 'agent';
-          ledger.acquiredBy = null;
-        }
-      }
-
       const capturedAtMs = obs.capturedAtMs || Date.now();
       const observationId = allocateObservationId();
       const providerScreenshotId = typeof obs.screenshotId === 'string' && obs.screenshotId.trim()
@@ -5902,7 +4117,7 @@ export function createDiveService({
           })
         : [];
       if (recordObservation) {
-        ledger.lastObservation = {
+        setScopedLastObservation(observationKey, context, {
           capturedAtMs,
           imageBase64: imageBase64 || null,
           imageSize,
@@ -5916,7 +4131,7 @@ export function createDiveService({
           providerScreenshotId,
           cursor: obs.cursor || null,
           foregroundWindow: normalizedFg,
-        };
+        });
       }
 
       return {
@@ -5936,8 +4151,8 @@ export function createDiveService({
           : {}),
         cursor: obs.cursor || null,
         foregroundWindow: normalizedFg,
-        takeoverActive: ledger.takeoverActive,
-        controlledBy: ledger.controlledBy,
+        takeoverActive: obs.takeoverActive ?? target.takeoverActive ?? null,
+        controlledBy: obs.controlledBy ?? target.controlledBy ?? null,
         coordinateMode: mode,
         overlay,
         accessibility: normalizedAx,
@@ -5950,11 +4165,12 @@ export function createDiveService({
       width: target.dimensions.width,
       height: target.dimensions.height,
     };
+    const scopedLocalPrevObs = getScopedLastObservation(observationKey, context);
     const resolvedZoom = zoom
       ? resolveZoomCropBounds(zoom, {
           coordinateMode: mode,
           logicalSize,
-          lastObservation: ledger.lastObservation,
+          lastObservation: scopedLocalPrevObs,
         })
       : null;
     const cropBounds = resolvedZoom
@@ -5979,7 +4195,7 @@ export function createDiveService({
       || (target.kind === 'local-window' && !rawLocalCaps.includes('window_screenshot'))
     );
     const localDriver = useAutoFallbackCapture ? getAutoFallbackDriver() : primaryLocalDriver;
-    const lastObservation = ledger.lastObservation || null;
+    const lastObservation = scopedLocalPrevObs || null;
     const effectiveMaxAxNodes = hasExplicitMaxAxNodes
       ? Math.max(1, Math.round(Number(maxAccessibilityNodes)))
       : (overlay === 'som' ? 64 : undefined);
@@ -6014,37 +4230,18 @@ export function createDiveService({
     };
     const captureOpts = { signal: localSignal !== undefined ? localSignal : signal };
     let rawShot;
-    try {
-      if (deriveFromSource) {
-        try {
-          rawShot = await localDriver.capture({
-            ...captureParams,
-            sourceObservationId: lastObservation.bridgeObservationId,
-          }, captureOpts);
-        } catch (captureError) {
-          if (!isStaleObservationError(captureError)) throw captureError;
-          rawShot = await localDriver.capture({ ...captureParams }, captureOpts);
-        }
-      } else {
+    if (deriveFromSource) {
+      try {
+        rawShot = await localDriver.capture({
+          ...captureParams,
+          sourceObservationId: lastObservation.bridgeObservationId,
+        }, captureOpts);
+      } catch (captureError) {
+        if (!isStaleObservationError(captureError)) throw captureError;
         rawShot = await localDriver.capture({ ...captureParams }, captureOpts);
       }
-    } catch (captureError) {
-      if (isSessionBlockedCaptureError(captureError)) {
-        const lockedEntry = ledger.takeoverActive ? ledger : getActiveLocalTakeoverLedger();
-        const reason = lockedEntry?.takeoverReason
-          || stripDesktopErrorPrefix(captureError?.message)
-          || 'Local session is paused under Human Takeover.';
-        const takeoverErr = new Error(
-          `Observation blocked on "${target.id}": Human Takeover is active (${reason}). Release takeover via dive_targets({ action: "takeover", takeoverActive: false }) if acquired by the agent, or hand back control from Dive Preview.`,
-        );
-        takeoverErr.code = 'human_takeover_active';
-        takeoverErr.takeoverActive = true;
-        takeoverErr.controlledBy = 'human';
-        takeoverErr.reason = reason;
-        takeoverErr.cause = captureError;
-        throw takeoverErr;
-      }
-      throw captureError;
+    } else {
+      rawShot = await localDriver.capture({ ...captureParams }, captureOpts);
     }
 
     const capturedAtMs = Date.now();
@@ -6133,14 +4330,11 @@ export function createDiveService({
       && rawShot.sameFrameZoomAvailable === true
       && bridgeObservationId !== null,
     );
-    const effectiveTakeoverActive = Boolean(ledger.takeoverActive || isAnyLocalTakeoverActive());
-    const effectiveControlledBy = effectiveTakeoverActive ? 'human' : (ledger.controlledBy || 'agent');
-
     if (recordObservation) {
       const observedGenerationId = (typeof primaryLocalDriver?.getReadyInfo === 'function')
         ? (primaryLocalDriver.getReadyInfo()?.session?.generation_id ?? null)
         : null;
-      ledger.lastObservation = {
+      setScopedLastObservation(observationKey, context, {
         capturedAtMs,
         imageBase64: rawShot.imageBase64 || null,
         imageSize: rawShot.imageSize,
@@ -6157,7 +4351,7 @@ export function createDiveService({
         sameFrameZoomAvailable,
         cursor: resolvedCursor,
         foregroundWindow: normalizedForeground,
-      };
+      });
     }
 
     return {
@@ -6177,8 +4371,8 @@ export function createDiveService({
         : {}),
       cursor: resolvedCursor,
       foregroundWindow: normalizedForeground,
-      takeoverActive: effectiveTakeoverActive,
-      controlledBy: effectiveControlledBy,
+      takeoverActive: null,
+      controlledBy: null,
       coordinateMode: mode,
       overlay,
       accessibility: normalizedAccessibility,
@@ -6242,163 +4436,7 @@ export function createDiveService({
     }
   }
 
-  async function checkLocalTakeoverGuard({ target, ledger, settings, executedCount, signal }) {
-    const drv = getDriver();
-    if (ledger.takeoverActive) {
-      const cleanup = await releaseInputsIfSupported(drv, { signal });
-      const cleanupError = cleanup.ok ? null : cleanup.error;
-      return {
-        tripped: true,
-        payload: {
-          ok: false,
-          code: 'human_takeover_active',
-          targetId: target.id,
-          takeoverActive: true,
-          controlledBy: 'human',
-          reason: ledger.takeoverReason || 'Manual Human Takeover lock is active.',
-          executed: executedCount,
-          ...(cleanupError ? { cleanupError } : {}),
-          message: `Action aborted: target "${target.id}" is currently under Human Takeover control. Wait for the user or ask before passing overrideHumanTakeover=true.`,
-        },
-      };
-    }
-
-    if (ledger.lastSyntheticCursor && settings.autoYield) {
-      const thresholdPx = Number.isFinite(Number(settings.effectiveTakeoverThresholdPx))
-        ? Math.max(0, Number(settings.effectiveTakeoverThresholdPx))
-        : 48;
-      const cur = await drv.getCursorPos({ signal });
-      const dist = Math.hypot(cur.x - ledger.lastSyntheticCursor.screenX, cur.y - ledger.lastSyntheticCursor.screenY);
-      if (dist > thresholdPx) {
-        ledger.takeoverActive = true;
-        ledger.controlledBy = 'human';
-        ledger.acquiredBy = 'human';
-        ledger.takeoverReason = `Physical mouse moved ${Math.round(dist)}px (> ${thresholdPx}px threshold)`;
-        ledger.takeoverUpdatedAtMs = Date.now();
-        fastSummaryCache.at = 0;
-        const cleanup = await stopLocalWriterForTakeover(drv, {
-          reason: ledger.takeoverReason,
-          targetId: target.id,
-          signal,
-        });
-        if (!cleanup.stopOk || !cleanup.cleanupOk) {
-          return {
-            tripped: true,
-            payload: {
-              ok: false,
-              code: !cleanup.stopOk ? 'takeover_stop_failed' : 'takeover_cleanup_failed',
-              localLocked: true,
-              stopOk: cleanup.stopOk,
-              stopError: cleanup.stopError,
-              cleanupOk: cleanup.cleanupOk,
-              cleanupError: cleanup.cleanupError,
-              targetId: target.id,
-              takeoverActive: true,
-              controlledBy: 'human',
-              displacementPx: Math.round(dist),
-              thresholdPx,
-              cursor: cur,
-              executed: executedCount,
-              message: `Human Takeover automatically engaged, but stopping the local driver failed (stopOk=${cleanup.stopOk}, cleanupOk=${cleanup.cleanupOk}).`,
-            },
-          };
-        }
-
-        broadcastStreamEvent({
-          type: 'takeover',
-          targetId: target.id,
-          takeoverActive: true,
-          controlledBy: 'human',
-          reason: ledger.takeoverReason,
-        });
-
-        return {
-          tripped: true,
-          payload: {
-            ok: false,
-            code: 'human_takeover_active',
-            targetId: target.id,
-            takeoverActive: true,
-            controlledBy: 'human',
-            displacementPx: Math.round(dist),
-            thresholdPx,
-            cursor: cur,
-            lastSyntheticCursor: {
-              x: ledger.lastSyntheticCursor.screenX,
-              y: ledger.lastSyntheticCursor.screenY,
-            },
-            executed: executedCount,
-            message: `Human Takeover automatically engaged: physical cursor moved ${Math.round(dist)}px away from the last agent cursor position (threshold ${thresholdPx}px). Remaining actions were aborted.`,
-          },
-        };
-      }
-    }
-
-    return { tripped: false };
-  }
-
   async function executeActTool(args = {}, context = {}) {
-    const requestId = typeof args?.requestId === 'string' ? args.requestId.trim() : '';
-    if (!requestId) {
-      return executeActToolInternal(args, context);
-    }
-    const owner = typeof context?.ownerId === 'string' && context.ownerId.trim()
-      ? context.ownerId.trim()
-      : (typeof context?.sessionId === 'string' && context.sessionId.trim() ? context.sessionId.trim() : 'agent');
-    const dedupKey = `${owner}:act:${requestId}`;
-    const digest = createHash('sha256').update(JSON.stringify({
-      targetId: args?.targetId ?? null,
-      coordinateMode: args?.coordinateMode || 'normalized_1000',
-      actions: Array.isArray(args?.actions) ? args.actions : [],
-      observeAfter: args?.observeAfter !== undefined ? Boolean(args.observeAfter) : true,
-    })).digest('hex');
-
-    const existing = requestIdLedger.get(dedupKey);
-    if (existing) {
-      if (existing.digest !== digest) {
-        return {
-          isError: true,
-          output: JSON.stringify(formatErrorPayload({
-            code: 'call_id_payload_mismatch',
-            requestId,
-            message: `Duplicate requestId "${requestId}" supplied with mismatched action payload.`,
-          }), null, 2),
-        };
-      }
-      const settled = existing.promise ? await existing.promise : existing.result;
-      return markToolResultDeduplicated(settled, requestId);
-    }
-
-    const entry = { digest, promise: null, result: null };
-    const runPromise = (async () => {
-      try {
-        const res = await executeActToolInternal(args, context);
-        const parsed = parseToolOutputSafe(res);
-        const preDispatchRefusal = Boolean(res?.isError)
-          && parsed?.remoteRequestSent !== true
-          && Number(parsed?.executed || 0) === 0
-          && ['invalid_actions', 'target_not_found', 'target_unavailable', 'human_takeover_active', 'emergency_stop_latched', 'background_strict_denied'].includes(parsed?.code);
-        if (preDispatchRefusal) {
-          requestIdLedger.delete(dedupKey);
-        } else {
-          entry.result = res;
-        }
-        return res;
-      } catch (err) {
-        if (err?.remoteRequestSent !== true) {
-          requestIdLedger.delete(dedupKey);
-        }
-        throw err;
-      } finally {
-        entry.promise = null;
-      }
-    })();
-    entry.promise = runPromise;
-    putRequestIdLedger(dedupKey, entry);
-    return runPromise;
-  }
-
-  async function executeActToolInternal(args = {}, context = {}) {
     const signal = context?.signal;
     const settings = normalizeDiveSettings(context?.settings ?? activeSettings);
     const rtState = await resolveActiveDeviceRuntime({ signal });
@@ -6418,6 +4456,7 @@ export function createDiveService({
         screenshotId: args?.screenshotId ?? null,
         observationId: args?.observationId ?? null,
         fromHumanPanel: false,
+        ...(args?.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
         settings,
         context,
         signal,
@@ -6435,1622 +4474,13 @@ export function createDiveService({
         output: JSON.stringify(res, null, 2),
       };
     }
-    if (emergencyState.latched) {
-      return {
-        isError: true,
-        output: JSON.stringify(formatErrorPayload({
-          code: 'emergency_stop_latched',
-          emergencyLatched: true,
-          emergencyEpoch: emergencyState.epoch,
-          executed: 0,
-          results: [],
-          message: 'Action blocked: Emergency Stop is latched. Clear Emergency Stop explicitly before resuming automation.',
-        }), null, 2),
-      };
-    }
-    await ensureLocalDriverForSettings(settings);
-    const entryLocalTakeoverEpoch = localTakeoverEpoch;
-    const entryLocalAbortSignal = localTakeoverAbortController.signal;
-    const rawActions = Array.isArray(args?.actions) ? args.actions : [];
-    if (rawActions.length === 0 || rawActions.length > 16) {
-      return {
-        isError: true,
-        output: JSON.stringify({ ok: false, code: 'invalid_actions', message: 'dive_act requires 1..16 actions.' }),
-      };
-    }
-
-    const quickRequestedTargetId = typeof args?.targetId === 'string' && args.targetId.trim() ? args.targetId.trim() : null;
-    const quickSelectedTargetId = typeof selectedTargetId === 'string' && selectedTargetId.trim() ? selectedTargetId.trim() : '';
-    const quickTargetLooksLocal = quickRequestedTargetId
-      ? isLocalTargetId(quickRequestedTargetId)
-      : (!quickSelectedTargetId || isLocalTargetId(quickSelectedTargetId));
-    const hasMutatingActions = rawActions.some((action) => action?.kind !== 'wait' && action?.kind !== 'clipboard_get');
-    let entryExpectedGeneration;
-    let entryExpectedEpoch;
-    if (quickTargetLooksLocal) {
-      const quickTargetId = quickRequestedTargetId || quickSelectedTargetId || 'local:primary';
-      if (!localCleanupConfirmed) {
-        return localCleanupUnconfirmedActResult(quickTargetId);
-      }
-      if (hasMutatingActions) {
-        const opBusy = await checkActiveOperatorCollisionForTarget({
-          isLocal: true,
-          targetId: quickTargetId,
-          settings,
-          signal,
-        });
-        if (opBusy) return opBusy;
-      }
-      const activeLocalLedger = getActiveLocalTakeoverLedger();
-      if (activeLocalLedger) {
-        return {
-          isError: true,
-          output: JSON.stringify({
-            ok: false,
-            code: 'human_takeover_active',
-            targetId: quickTargetId,
-            takeoverActive: true,
-            controlledBy: 'human',
-            reason: activeLocalLedger.takeoverReason || 'Human Takeover is active on this target.',
-            executed: 0,
-            results: [],
-            message: `Action blocked: target "${quickTargetId}" is locked under Human Takeover. Wait for the user to release takeover in the Preview Panel.`,
-          }, null, 2),
-        };
-      }
-      if (settings.operationMode === 'background_strict' && rawActions.some((action) => action?.kind !== 'wait')) {
-        return {
-          isError: true,
-          output: JSON.stringify({
-            ok: false,
-            code: 'background_strict_denied',
-            targetId: quickTargetId,
-            executed: 0,
-            results: [],
-            message: `Action denied: operationMode is background_strict on local target "${quickTargetId}", so shared mouse/keyboard writes are disabled. Only wait actions are allowed.`,
-          }, null, 2),
-        };
-      }
-      const entryDrv = getDriver();
-      if (typeof entryDrv?.status === 'function') {
-        let entryStatus;
-        try {
-          entryStatus = await entryDrv.status({ signal });
-        } catch (statusError) {
-          return {
-            isError: true,
-            output: JSON.stringify({
-              ok: false,
-              code: 'driver_status_failed',
-              targetId: quickTargetId,
-              executed: 0,
-              results: [],
-              message: `Cannot verify local core session status before action: ${statusError?.message || String(statusError)}`,
-            }, null, 2),
-          };
-        }
-        if (!entryStatus || typeof entryStatus !== 'object' || entryStatus.ok === false) {
-          return {
-            isError: true,
-            output: JSON.stringify({
-              ok: false,
-              code: 'driver_status_failed',
-              targetId: quickTargetId,
-              executed: 0,
-              results: [],
-              message: `Cannot verify local core session status before action: ${entryStatus?.message || entryStatus?.error || 'driver status unavailable'}`,
-            }, null, 2),
-          };
-        }
-        const entryCoreState = extractCoreSessionState(entryStatus);
-        if (CORE_STOPPED_STATES.has(entryCoreState)) {
-          markLocalTakeoverLocked({ reason: 'Core session stopped', targetId: quickTargetId });
-          return {
-            isError: true,
-            output: JSON.stringify({
-              ok: false,
-              code: 'human_takeover_active',
-              targetId: quickTargetId,
-              takeoverActive: true,
-              controlledBy: 'human',
-              reason: 'Core session stopped',
-              sessionState: entryCoreState,
-              executed: 0,
-              results: [],
-              message: `Action blocked: local core session is ${entryCoreState}. Wait for the user to hand back control from the Preview Panel.`,
-            }, null, 2),
-          };
-        }
-        entryExpectedGeneration = entryStatus?.session?.generation_id;
-        entryExpectedEpoch = entryStatus?.session?.execution_epoch;
-      }
-    }
-
-    const coordinateMode = assertCoordinateMode(args?.coordinateMode || 'normalized_1000');
-    const zoomRelative = Boolean(args?.zoomRelative);
-    const observeAfter = args?.observeAfter !== undefined ? Boolean(args.observeAfter) : true;
-    const settleMs = args?.settleMs === undefined ? undefined : Math.min(5000, Math.max(0, Math.round(Number(args.settleMs))));
-    const rawOverrideHumanTakeover = typeof args?.overrideHumanTakeover === 'boolean'
-      ? args.overrideHumanTakeover
-      : undefined;
-
-    let target;
-    let ledger;
-    try {
-      ({ target, ledger } = await resolveActiveTarget(args?.targetId, { context, signal }));
-    } catch (resolveError) {
-      if (resolveError?.code === 'target_not_found'
-        || resolveError?.code === 'target_unavailable'
-        || resolveError?.code === 'window_enumeration_failed') {
-        return {
-          isError: true,
-          output: JSON.stringify(formatErrorPayload({
-            code: resolveError.code,
-            targetId: resolveError.targetId || args?.targetId || selectedTargetId || null,
-            ...(resolveError.frozenSelectedTargetId ? { frozenSelectedTargetId: resolveError.frozenSelectedTargetId } : {}),
-            message: resolveError.message,
-            executed: 0,
-            results: [],
-          }), null, 2),
-        };
-      }
-      throw resolveError;
-    }
-
-    if (!target._provider && !localCleanupConfirmed) {
-      return localCleanupUnconfirmedActResult(target.id);
-    }
-
-    if (hasMutatingActions) {
-      const opBusy = await checkActiveOperatorCollisionForTarget({
-        isLocal: !target._provider,
-        targetId: target.id,
-        settings,
-        signal,
-      });
-      if (opBusy) return opBusy;
-    }
-
-    const isPhoneTarget = target.platform === 'android'
-      || target.kind === 'android_phone'
-      || target.kind === 'phone'
-      || String(target.id || '').startsWith('phone:');
-    const takeoverKind = ledger.takeoverKind
-      || target.control?.kind
-      || (ledger.acquiredBy === 'agent' ? 'agent_pause' : 'manual_lock');
-    const overridePolicy = resolveOverrideHumanTakeoverPolicy(rawOverrideHumanTakeover, {
-      isPhoneTarget,
-      takeoverKind,
-      emergencyLatched: emergencyState.latched,
-    });
-    const overrideHumanTakeover = overridePolicy.effective;
-
-    if (emergencyState.latched) {
-      return {
-        isError: true,
-        output: JSON.stringify(formatErrorPayload({
-          code: 'emergency_stop_latched',
-          targetId: target.id,
-          emergencyLatched: true,
-          emergencyEpoch: emergencyState.epoch,
-          executed: 0,
-          results: [],
-          message: 'Action blocked: Emergency Stop is latched.',
-        }), null, 2),
-      };
-    }
-
-    if ((ledger.takeoverActive && !overrideHumanTakeover) || (!target._provider && isAnyLocalTakeoverActive())) {
-      const activeLedger = ledger.takeoverActive ? ledger : getActiveLocalTakeoverLedger();
-      return {
-        isError: true,
-        output: JSON.stringify({
-          ok: false,
-          code: 'human_takeover_active',
-          targetId: target.id,
-          takeoverActive: true,
-          controlledBy: 'human',
-          reason: activeLedger?.takeoverReason || 'Human Takeover is active on this target.',
-          executed: 0,
-          message: `Action blocked: target "${target.id}" is locked under Human Takeover. Wait for the user to release takeover in the Preview Panel.`,
-        }, null, 2),
-      };
-    }
-
-    if (target.kind === 'local-window'
-      && (!hasValidBounds(target.bounds) || !Array.isArray(target.capabilities) || !target.capabilities.includes('click'))) {
-      return {
-        isError: true,
-        output: JSON.stringify({
-          ok: false,
-          code: 'window_target_not_writable',
-          targetId: target.id,
-          executed: 0,
-          results: [],
-          message: `Window target "${target.id}" has no valid bounds or cannot accept coordinate input through the active driver.`,
-        }, null, 2),
-      };
-    }
-
-    const drv = getDriver();
-    let batchTakeoverEpoch = null;
-    let batchAbortSignal = null;
-    let batchExpectedGeneration;
-    let batchExpectedEpoch;
-    if (!target._provider) {
-      batchTakeoverEpoch = entryLocalTakeoverEpoch;
-      batchAbortSignal = entryLocalAbortSignal;
-      batchExpectedGeneration = entryExpectedGeneration;
-      batchExpectedEpoch = entryExpectedEpoch;
-      if (localTakeoverEpoch !== batchTakeoverEpoch) {
-        return localTakeoverSupersededResult(target.id, 0, []);
-      }
-      if (typeof drv.status === 'function') {
-        let currentStatus;
-        try {
-          currentStatus = await drv.status({ signal });
-        } catch (statusError) {
-          return {
-            isError: true,
-            output: JSON.stringify({
-              ok: false,
-              code: 'driver_status_failed',
-              targetId: target.id,
-              executed: 0,
-              results: [],
-              message: `Cannot verify local core session status before action: ${statusError?.message || String(statusError)}`,
-            }, null, 2),
-          };
-        }
-        if (!currentStatus || typeof currentStatus !== 'object' || currentStatus.ok === false) {
-          return {
-            isError: true,
-            output: JSON.stringify({
-              ok: false,
-              code: 'driver_status_failed',
-              targetId: target.id,
-              executed: 0,
-              results: [],
-              message: `Cannot verify local core session status before action: ${currentStatus?.message || currentStatus?.error || 'driver status unavailable'}`,
-            }, null, 2),
-          };
-        }
-        const coreState = extractCoreSessionState(currentStatus);
-        if (CORE_STOPPED_STATES.has(coreState)) {
-          markLocalTakeoverLocked({ reason: 'Core session stopped', targetId: target.id, ledger });
-          return {
-            isError: true,
-            output: JSON.stringify({
-              ok: false,
-              code: 'human_takeover_active',
-              targetId: target.id,
-              takeoverActive: true,
-              controlledBy: 'human',
-              reason: 'Core session stopped',
-              sessionState: coreState,
-              executed: 0,
-              results: [],
-              message: `Action blocked: local core session is ${coreState}. Wait for the user to hand back control from the Preview Panel.`,
-            }, null, 2),
-          };
-        }
-        const currentGeneration = currentStatus?.session?.generation_id;
-        const currentEpoch = currentStatus?.session?.execution_epoch;
-        if (currentGeneration !== batchExpectedGeneration || currentEpoch !== batchExpectedEpoch) {
-          return localTakeoverSupersededResult(target.id, 0, []);
-        }
-        if (ledger.lastObservation) {
-          const liveObsId = currentStatus?.session?.observation_id;
-          const cachedGen = ledger.lastObservation.generationId;
-          const hadBridgeObs = Number.isInteger(ledger.lastObservation.bridgeObservationId);
-          const generationChanged = typeof currentGeneration === 'number'
-            && typeof cachedGen === 'number'
-            && cachedGen !== currentGeneration;
-          const serverClearedObs = hadBridgeObs && liveObsId === null;
-          if (generationChanged || serverClearedObs) {
-            // Core changed generation (out-of-band stop/resume) or explicitly cleared a bound bridge frame:
-            // invalidate the public guard too so stale screenshots fail closed, while cold-start non-bridge SoM stays valid.
-            ledger.lastObservation.observationId = null;
-            ledger.lastObservation.screenshotId = null;
-            ledger.lastObservation.bridgeObservationId = null;
-            ledger.lastObservation.sameFrameZoomAvailable = false;
-            ledger.lastObservation.generationId = typeof currentGeneration === 'number' ? currentGeneration : null;
-          }
-        }
-      }
-      if (localTakeoverEpoch !== batchTakeoverEpoch) {
-        return localTakeoverSupersededResult(target.id, 0, []);
-      }
-      if (!localCleanupConfirmed) {
-        return localCleanupUnconfirmedActResult(target.id);
-      }
-      if (ledger.takeoverActive || isAnyLocalTakeoverActive()) {
-        const activeLedger = ledger.takeoverActive ? ledger : getActiveLocalTakeoverLedger();
-        return {
-          isError: true,
-          output: JSON.stringify({
-            ok: false,
-            code: 'human_takeover_active',
-            targetId: target.id,
-            takeoverActive: true,
-            controlledBy: 'human',
-            reason: activeLedger?.takeoverReason || 'Human Takeover is active on this target.',
-            executed: 0,
-            results: [],
-            message: `Action blocked: target "${target.id}" is locked under Human Takeover. Wait for the user to release takeover in the Preview Panel.`,
-          }, null, 2),
-        };
-      }
-    }
-
-    const requestedObservationGuard = args?.observationId !== undefined && args?.observationId !== null && String(args.observationId).trim() !== ''
-      ? String(args.observationId).trim()
-      : (args?.screenshotId !== undefined && args?.screenshotId !== null && String(args.screenshotId).trim() !== ''
-          ? String(args.screenshotId).trim()
-          : '');
-    if (requestedObservationGuard) {
-      const latestObs = ledger.lastObservation || null;
-      const expectedObsId = latestObs?.observationId ?? null;
-      const expectedScreenshotId = latestObs?.screenshotId ?? (expectedObsId !== null ? String(expectedObsId) : null);
-      const idMatches = Boolean(
-        latestObs
-        && ((expectedObsId !== null && String(expectedObsId) === requestedObservationGuard)
-          || (expectedScreenshotId !== null && String(expectedScreenshotId) === requestedObservationGuard)),
-      );
-      let geometryChanged = false;
-      if (latestObs?.logicalSize && target?.dimensions) {
-        if (Math.round(Number(latestObs.logicalSize.width)) !== Math.round(Number(target.dimensions.width))
-          || Math.round(Number(latestObs.logicalSize.height)) !== Math.round(Number(target.dimensions.height))) {
-          geometryChanged = true;
-        }
-      }
-      if (!target._provider && latestObs?.targetOrigin && target?.bounds) {
-        if (Math.round(Number(latestObs.targetOrigin.x)) !== Math.round(Number(target.bounds.x))
-          || Math.round(Number(latestObs.targetOrigin.y)) !== Math.round(Number(target.bounds.y))) {
-          geometryChanged = true;
-        }
-      }
-      if (!idMatches || geometryChanged) {
-        return {
-          isError: true,
-          output: JSON.stringify(formatErrorPayload({
-            code: 'stale_observation',
-            targetId: target.id,
-            providedObservationId: requestedObservationGuard,
-            expectedObservationId: expectedObsId,
-            expectedScreenshotId,
-            geometryChanged,
-            executed: 0,
-            results: [],
-            message: !latestObs || (expectedObsId === null && expectedScreenshotId === null)
-              ? `Observation guard "${requestedObservationGuard}" failed on "${target.id}": no active observation is recorded. Call dive_observe first.`
-              : (geometryChanged
-                  ? `Observation "${requestedObservationGuard}" is stale on "${target.id}": target geometry changed since the screenshot was captured. Call dive_observe to refresh coordinates.`
-                  : `Observation "${requestedObservationGuard}" is stale on "${target.id}" (latest is "${expectedScreenshotId || expectedObsId}"). Call dive_observe before acting.`),
-          }), null, 2),
-        };
-      }
-    }
-
-    const logicalSize = ledger.lastObservation?.logicalSize || {
-      width: target.dimensions.width,
-      height: target.dimensions.height,
+    return {
+      isError: true,
+      output: JSON.stringify(formatErrorPayload(deviceRuntimeUnavailablePayload(rtState, {
+        targetId: args?.targetId,
+        operation: 'dive_act',
+      })), null, 2),
     };
-    const targetOrigin = target._provider
-      ? { x: 0, y: 0 }
-      : (ledger.lastObservation?.targetOrigin || { x: target.bounds.x, y: target.bounds.y });
-
-    const geometryContext = {
-      coordinateMode,
-      zoomRelative,
-      logicalSize,
-      targetOrigin,
-      lastObservation: ledger.lastObservation,
-    };
-    let resolvedActions = rawActions;
-    let lastPoint = null;
-    if (target._provider) {
-      ({ actions: resolvedActions, lastPoint } = resolveActionsGeometry(rawActions, geometryContext));
-    }
-
-    if (target._provider) {
-      const remapToTargetPx = zoomRelative || coordinateMode === 'image_pixels';
-      const wireActions = resolvedActions.map((act) => {
-        const { resolvedPoint, resolvedStart, resolvedEnd, key, keys, ...rest } = act;
-        const normalizedKeys = keys !== undefined ? keys : key;
-        const out = { ...rest };
-        if (act.kind === 'key') out.keys = normalizedKeys;
-        if (act.kind === 'hold_key') out.key = typeof key === 'string' ? key : (Array.isArray(keys) ? keys[0] : '');
-        if (remapToTargetPx) {
-          if (resolvedPoint) {
-            out.x = resolvedPoint.targetX;
-            out.y = resolvedPoint.targetY;
-          }
-          if (resolvedStart && resolvedEnd) {
-            out.startX = resolvedStart.targetX;
-            out.startY = resolvedStart.targetY;
-            out.endX = resolvedEnd.targetX;
-            out.endY = resolvedEnd.targetY;
-          }
-        }
-        return out;
-      });
-
-      const nativeRemoteScreenshotId = typeof ledger.lastObservation?.providerScreenshotId === 'string'
-        && ledger.lastObservation.providerScreenshotId.trim()
-        ? ledger.lastObservation.providerScreenshotId.trim()
-        : null;
-      const actRequestId = typeof args?.requestId === 'string' && args.requestId.trim() ? args.requestId.trim() : null;
-      const remoteActBody = {
-        targetId: target.id,
-        coordinateMode: remapToTargetPx ? 'target_pixels' : coordinateMode,
-        actions: wireActions,
-        overrideHumanTakeover,
-        ...(actRequestId ? { requestId: actRequestId, call_id: actRequestId } : {}),
-        ...(requestedObservationGuard && nativeRemoteScreenshotId
-          ? { screenshotId: nativeRemoteScreenshotId }
-          : {}),
-      };
-      const finalizeRemoteExecutedPrefix = (remotePayload) => {
-        if (!remotePayload || typeof remotePayload !== 'object') {
-          return {
-            executed: 0,
-            results: [],
-            lastPoint: null,
-            hasPrefixFields: false,
-            extraPrefixFields: {},
-          };
-        }
-        const remoteResults = Array.isArray(remotePayload.results) ? remotePayload.results : [];
-        const remoteIsDryRun = Boolean(remotePayload.dryRun);
-        const hasExecutedNumber = Number.isFinite(remotePayload.executed);
-        const remoteExecutedCount = hasExecutedNumber
-          ? Number(remotePayload.executed)
-          : remoteResults.filter((r) => {
-              if (r?.ok === false) return false;
-              const st = typeof r?.outcome === 'string'
-                ? r.outcome.toLowerCase()
-                : (typeof r?.outcome?.status === 'string' ? r.outcome.status.toLowerCase() : null);
-              return st !== 'planned' && st !== 'accepted';
-            }).length;
-
-        let remoteExecutedLastPoint = null;
-        let remoteExecutedLastKind = null;
-        if (!remoteIsDryRun && remoteExecutedCount > 0) {
-          const executedLimit = Math.min(resolvedActions.length, remoteExecutedCount);
-          for (let i = 0; i < executedLimit; i += 1) {
-            const rItem = remoteResults[i];
-            if (rItem?.ok === false) break;
-            const rStatus = typeof rItem?.outcome === 'string'
-              ? rItem.outcome.toLowerCase()
-              : (typeof rItem?.outcome?.status === 'string' ? rItem.outcome.status.toLowerCase() : null);
-            if (rStatus === 'planned' || rStatus === 'accepted') continue;
-            const act = resolvedActions[i];
-            if (act?.resolvedPoint) {
-              remoteExecutedLastPoint = formatActionPoint(act.resolvedPoint, coordinateMode);
-              remoteExecutedLastKind = act.kind;
-            } else if (act?.resolvedStart && act?.resolvedEnd) {
-              remoteExecutedLastPoint = {
-                ...formatActionPoint(act.resolvedEnd, coordinateMode),
-                startNormX: act.resolvedStart.normX,
-                startNormY: act.resolvedStart.normY,
-              };
-              remoteExecutedLastKind = act.kind;
-            }
-          }
-        }
-
-        const providerLastPoint = (!remoteIsDryRun && remoteExecutedCount > 0 && remotePayload.lastPoint && typeof remotePayload.lastPoint === 'object')
-          ? remotePayload.lastPoint
-          : null;
-        const formattedLastPoint = (!remoteIsDryRun && remoteExecutedCount > 0)
-          ? (providerLastPoint ?? remoteExecutedLastPoint)
-          : null;
-
-        const eventPoint = remoteExecutedLastPoint
-          ?? (providerLastPoint && Number.isFinite(providerLastPoint.normX) && Number.isFinite(providerLastPoint.normY)
-              ? providerLastPoint
-              : null);
-        if (eventPoint) {
-          ledger.lastAction = {
-            kind: remoteExecutedLastKind || eventPoint.kind || 'act',
-            normX: eventPoint.normX,
-            normY: eventPoint.normY,
-            startNormX: eventPoint.startNormX,
-            startNormY: eventPoint.startNormY,
-            atMs: Date.now(),
-          };
-          broadcastStreamEvent({ type: 'action', targetId: target.id, lastAction: ledger.lastAction });
-        }
-
-        const extraPrefixFields = {
-          ...(hasExecutedNumber || remoteResults.length > 0 ? { executed: remoteExecutedCount } : {}),
-          ...(remoteResults.length > 0 ? { results: remoteResults } : {}),
-          ...(formattedLastPoint ? { lastPoint: formattedLastPoint } : {}),
-          ...(remotePayload.effect !== undefined ? { effect: remotePayload.effect } : {}),
-          ...(remotePayload.replaySuppressed !== undefined ? { replaySuppressed: Boolean(remotePayload.replaySuppressed) } : {}),
-        };
-        return {
-          executed: remoteExecutedCount,
-          results: remoteResults,
-          lastPoint: formattedLastPoint,
-          hasPrefixFields: Object.keys(extraPrefixFields).length > 0,
-          extraPrefixFields,
-        };
-      };
-
-      let remoteActRes;
-      try {
-        remoteActRes = await actProviderTarget(
-          target._provider,
-          remoteActBody,
-          {
-            signal,
-            fromHumanPanel: false,
-            ...(injectedRemoteActTimeoutMs !== null ? { timeoutMs: injectedRemoteActTimeoutMs } : {}),
-          },
-        );
-      } catch (remoteError) {
-        const prefix = finalizeRemoteExecutedPrefix(remoteError?.responseBody);
-        return {
-          isError: true,
-          output: JSON.stringify(formatErrorPayload({
-            code: normalizeRemoteProviderErrorCode(remoteError),
-            message: remoteError?.message || 'Remote provider action failed.',
-            ...(remoteError?.name ? { errorName: remoteError.name } : {}),
-            ...(Number.isInteger(remoteError?.status) ? { httpStatus: remoteError.status } : {}),
-            ...(remoteError?.remoteRequestSent !== undefined ? { remoteRequestSent: Boolean(remoteError.remoteRequestSent) } : {}),
-            ...(remoteError?.remoteOutcomePending ? { remoteOutcomePending: true } : {}),
-            ...(remoteError?.domainLockHeldUntilSettled ? { domainLockHeldUntilSettled: true } : {}),
-            ...prefix.extraPrefixFields,
-            targetId: target.id,
-          }), null, 2),
-        };
-      }
-
-      if (!remoteActRes?.ok && remoteActRes?.code === 'human_takeover_active') {
-        const prefix = finalizeRemoteExecutedPrefix(remoteActRes);
-        ledger.takeoverActive = true;
-        ledger.controlledBy = 'human';
-        ledger.acquiredBy = 'human';
-        fastSummaryCache.at = 0;
-        broadcastStreamEvent({
-          type: 'takeover',
-          targetId: target.id,
-          takeoverActive: true,
-          controlledBy: 'human',
-        });
-        return {
-          isError: true,
-          output: JSON.stringify(formatErrorPayload({
-            ...remoteActRes,
-            ...prefix.extraPrefixFields,
-            code: 'human_takeover_active',
-            message: remoteActRes.message || remoteActRes.error || 'Human Takeover is active on this target.',
-          }), null, 2),
-        };
-      }
-
-      const failedRemoteStep = Array.isArray(remoteActRes?.results)
-        ? remoteActRes.results.find((r) => r?.ok === false)
-        : null;
-      if (!remoteActRes || remoteActRes.ok === false || failedRemoteStep) {
-        const prefix = finalizeRemoteExecutedPrefix(remoteActRes);
-        return {
-          isError: true,
-          output: JSON.stringify(formatErrorPayload({
-            ...(remoteActRes && typeof remoteActRes === 'object' ? remoteActRes : {}),
-            ...prefix.extraPrefixFields,
-            code: remoteActRes?.code || failedRemoteStep?.code || 'provider_action_failed',
-            message: remoteActRes?.message || remoteActRes?.error || failedRemoteStep?.message || failedRemoteStep?.error || 'Remote provider action failed.',
-            targetId: target.id,
-          }), null, 2),
-        };
-      }
-
-      const settledRemote = finalizeRemoteExecutedPrefix(remoteActRes);
-      const remoteActionSummary = {
-        executed: settledRemote.executed,
-        results: settledRemote.results,
-        lastPoint: settledRemote.lastPoint,
-      };
-
-      if (!observeAfter) {
-        return {
-          output: JSON.stringify({
-            ...remoteActRes,
-            ok: true,
-            targetId: target.id,
-            ...remoteActionSummary,
-          }, null, 2),
-        };
-      }
-
-      try {
-        await sleepMs(settleMs ?? DEFAULT_ACT_SETTLE_MS, signal);
-        const postObs = await captureTargetObservation({
-          targetId: target.id,
-          context,
-          signal,
-          recordObservation: true,
-        });
-        return formatObservationToolOutput(postObs, {
-          actionResult: remoteActionSummary,
-        }, context?.imageIn !== false);
-      } catch (obsErr) {
-        if (signal?.aborted) throw obsErr;
-        return {
-          output: JSON.stringify({
-            ok: true,
-            targetId: target.id,
-            actionResult: remoteActionSummary,
-            observeAfterFailed: true,
-            observeAfterError: stripDesktopErrorPrefix(obsErr?.message || String(obsErr)),
-            observeAfterErrorCode: obsErr?.code || 'observe_failed',
-          }, null, 2),
-        };
-      }
-    }
-
-    if (settings.operationMode === 'background_strict' && rawActions.some((a) => a?.kind !== 'wait')) {
-      return {
-        isError: true,
-        output: JSON.stringify(formatErrorPayload({
-          code: 'background_strict_denied',
-          targetId: target.id,
-          executed: 0,
-          results: [],
-          message: `Action denied: operationMode is background_strict on local target "${target.id}", so shared mouse/keyboard writes are disabled. Only wait actions are allowed.`,
-        }), null, 2),
-      };
-    }
-
-    await ensureDriverCapabilitiesLoaded(drv, { signal });
-    const rawLocalCaps = getRawDriverCapabilities(drv);
-    const autoFallbackAllowed = isAutoFallbackEnabled(drv);
-
-    const results = [];
-    let executed = 0;
-    let planned = 0;
-    let accepted = 0;
-    let executedWireStepsTotal = 0;
-    let wireStepsProcessedTotal = 0;
-    let lastExecutedCoordKind = null;
-    const recordExecutedCoordPoint = (pt, kind) => {
-      if (!pt) return;
-      lastPoint = pt;
-      lastExecutedCoordKind = kind || 'act';
-    };
-    const publishExecutedLastAction = () => {
-      if (!lastPoint) return null;
-      ledger.lastAction = {
-        kind: lastExecutedCoordKind || 'act',
-        normX: lastPoint.normX,
-        normY: lastPoint.normY,
-        startNormX: lastPoint.startNormX,
-        startNormY: lastPoint.startNormY,
-        atMs: Date.now(),
-      };
-      broadcastStreamEvent({ type: 'action', targetId: target.id, lastAction: ledger.lastAction });
-      return lastPoint;
-    };
-    const localWriteOpts = {
-      signal,
-      expectedGenerationId: batchExpectedGeneration,
-      expectedExecutionEpoch: batchExpectedEpoch,
-    };
-    const hasBatchObservationId = Number.isInteger(ledger.lastObservation?.bridgeObservationId)
-      && ledger.lastObservation.bridgeObservationId > 0;
-    // Displacement checks and background-strict wait semantics stay on the
-    // per-action JS path; every other contiguous run of deterministic local
-    // actions is submitted as one CoreAction::Batch through the driver.
-    const canAggregateLocalBatch = driverSupportsExecuteBatch(drv)
-      && target.kind !== 'local-window'
-      && (!isRustBridgeDriver(drv) || hasBatchObservationId)
-      && settings.operationMode !== 'background_strict'
-      && !settings.autoYield;
-
-    function validateBatchCoordinatePair(rawX, rawY, xLabel, yLabel) {
-      if (rawX === undefined || rawX === null || rawY === undefined || rawY === null) {
-        return `Missing required coordinate(s) '${xLabel}' / '${yLabel}'.`;
-      }
-      const x = Number(rawX);
-      const y = Number(rawY);
-      if (!Number.isFinite(x) || !Number.isFinite(y)) {
-        return `Coordinates (${String(rawX)}, ${String(rawY)}) must be finite numbers.`;
-      }
-      if (coordinateMode === 'normalized_1000' && (x < 0 || x > 1000 || y < 0 || y > 1000)) {
-        return `norm1000 point (${x}, ${y}) outside [0, 1000]`;
-      }
-      if (coordinateMode === 'normalized_01' && (x < 0 || x > 1 || y < 0 || y > 1)) {
-        return `normalized_01 point (${x}, ${y}) outside [0, 1]`;
-      }
-      return null;
-    }
-
-    function prevalidateBatchAction(act) {
-      if (!act || typeof act !== 'object') {
-        return 'Action must be an object.';
-      }
-      switch (act.kind) {
-        case 'click': {
-          const coordErr = validateBatchCoordinatePair(act.x, act.y, 'x', 'y');
-          if (coordErr) return coordErr;
-          if (act.count !== undefined && act.count !== null) {
-            const countNum = Number(act.count);
-            if (!Number.isFinite(countNum) || Math.round(countNum) < 1 || Math.round(countNum) > 255) {
-              return 'click count must be between 1 and 255';
-            }
-          }
-          return null;
-        }
-        case 'move':
-          return validateBatchCoordinatePair(act.x, act.y, 'x', 'y');
-        case 'mouse_down':
-        case 'mouse_up': {
-          const hasX = act.x !== undefined && act.x !== null;
-          const hasY = act.y !== undefined && act.y !== null;
-          if (hasX !== hasY) {
-            return `${act.kind} requires both x and y or neither`;
-          }
-          if (hasX && hasY) {
-            return validateBatchCoordinatePair(act.x, act.y, 'x', 'y');
-          }
-          return null;
-        }
-        case 'drag': {
-          const startErr = validateBatchCoordinatePair(act.startX, act.startY, 'startX', 'startY');
-          if (startErr) return startErr;
-          return validateBatchCoordinatePair(act.endX, act.endY, 'endX', 'endY');
-        }
-        case 'scroll': {
-          const coordErr = validateBatchCoordinatePair(act.x, act.y, 'x', 'y');
-          if (coordErr) return coordErr;
-          const dx = act.deltaX === undefined || act.deltaX === null ? 0 : Number(act.deltaX);
-          const dy = act.deltaY === undefined || act.deltaY === null ? 0 : Number(act.deltaY);
-          if (!Number.isFinite(dx) || !Number.isFinite(dy)) {
-            return 'mouseScroll delta must be finite';
-          }
-          if (Math.abs(dy) <= 0.001 && Math.abs(dx) <= 0.001) {
-            return 'mouseScroll requires a non-zero deltaY';
-          }
-          return null;
-        }
-        case 'key': {
-          const chordInput = act.keys !== undefined ? act.keys : act.key;
-          if (Array.isArray(chordInput)) {
-            if (chordInput.length === 0 || chordInput.some((token) => !String(token ?? '').trim())) {
-              return 'Key chord has no valid keys';
-            }
-          } else if (typeof chordInput !== 'string' || !chordInput.trim()) {
-            return "missing key chord 'keys'";
-          }
-          return null;
-        }
-        default:
-          return null;
-      }
-    }
-
-    async function runLocalBatchSegment(
-      segment,
-      segmentStartIndex,
-      wireStepOffset,
-      executedBefore,
-      plannedBefore,
-      resultsBefore,
-    ) {
-      const wireSteps = [];
-      const wireToAction = [];
-      const lastWireOfAction = new Map();
-      const totalWireOfAction = new Map();
-      for (let i = 0; i < segment.length; i += 1) {
-        const act = segment[i];
-        const firstWireForThisAction = wireSteps.length;
-        const preValidationError = prevalidateBatchAction(act);
-        if (preValidationError) {
-          const publishedPt = publishExecutedLastAction();
-          return {
-            failure: {
-              isError: true,
-              output: JSON.stringify(formatErrorPayload({
-                code: 'invalid_params',
-                message: preValidationError,
-                targetId: target.id,
-                executed: executedBefore,
-                executedSteps: executedWireStepsTotal,
-                ...(plannedBefore > 0 ? { planned: plannedBefore } : {}),
-                results: resultsBefore,
-                ...(publishedPt ? { lastPoint: publishedPt } : {}),
-                failedActionIndex: segmentStartIndex + i,
-                failedStepIndex: wireStepOffset + firstWireForThisAction,
-                failedAction: act?.kind || 'unknown',
-              }), null, 2),
-            },
-          };
-        }
-        const pushWire = (step) => {
-          wireSteps.push(step);
-          wireToAction.push(i);
-          lastWireOfAction.set(i, wireSteps.length - 1);
-          totalWireOfAction.set(i, (totalWireOfAction.get(i) || 0) + 1);
-        };
-        const hasPoint = act.x !== undefined && act.x !== null && act.y !== undefined && act.y !== null;
-        switch (act.kind) {
-          case 'click':
-            pushWire({
-              kind: 'click',
-              x: Number(act.x),
-              y: Number(act.y),
-              button: act.button || 'left',
-              count: act.count === undefined || act.count === null ? 1 : Number(act.count),
-            });
-            break;
-          case 'move':
-            pushWire({
-              kind: 'move',
-              x: Number(act.x),
-              y: Number(act.y),
-            });
-            break;
-          case 'mouse_down':
-          case 'mouse_up':
-            pushWire({
-              kind: act.kind,
-              ...(hasPoint ? { x: Number(act.x), y: Number(act.y) } : {}),
-              button: act.button || 'left',
-            });
-            break;
-          case 'drag':
-            pushWire({
-              kind: 'drag',
-              startX: Number(act.startX),
-              startY: Number(act.startY),
-              endX: Number(act.endX),
-              endY: Number(act.endY),
-              button: 'left',
-            });
-            break;
-          case 'scroll':
-            pushWire({
-              kind: 'scroll',
-              x: Number(act.x),
-              y: Number(act.y),
-              deltaX: Number(act.deltaX) || 0,
-              deltaY: Number(act.deltaY) || 0,
-            });
-            break;
-          case 'type':
-            pushWire({
-              kind: 'type',
-              text: String(act.text ?? ''),
-              mode: String(act.mode || 'auto'),
-            });
-            if (Boolean(act.submit)) {
-              pushWire({ kind: 'key', keys: ['Enter'] });
-            }
-            break;
-          case 'key': {
-            const chordInput = act.keys !== undefined ? act.keys : act.key;
-            pushWire({
-              kind: 'key',
-              keys: Array.isArray(chordInput)
-                ? chordInput.map((token) => String(token))
-                : (typeof chordInput === 'string' ? chordInput : ''),
-            });
-            break;
-          }
-          case 'wait':
-            pushWire({
-              kind: 'wait',
-              durationMs: resolveWaitDurationMs(act.durationMs),
-            });
-            break;
-          default:
-            break;
-        }
-      }
-
-      const totalWaitMs = wireSteps.reduce((sum, step) => sum + (step.kind === 'wait' ? Number(step.durationMs) || 0 : 0), 0);
-      const batchTimeoutMs = Math.max(15_000, wireSteps.length * 1_500 + totalWaitMs + 5_000);
-      const lastObs = ledger.lastObservation || null;
-      const sourceObservationId = Number.isInteger(lastObs?.bridgeObservationId) && lastObs.bridgeObservationId > 0
-        ? lastObs.bridgeObservationId
-        : null;
-      const batchParams = {
-        ...localWriteOpts,
-        timeoutMs: batchTimeoutMs,
-        sourceObservationId,
-        coordinateMode,
-        zoomRelative,
-        viewGeometry: lastObs?.viewGeometry ?? null,
-      };
-      const resolveUnindexedBatchFailureMeta = (errObj) => {
-        const explicitWireIdx = Number.isInteger(errObj?.stepIndex)
-          ? errObj.stepIndex
-          : (Number.isInteger(errObj?.index) ? errObj.index : null);
-        if (explicitWireIdx !== null && wireToAction[explicitWireIdx] !== undefined) {
-          const jsIdx = wireToAction[explicitWireIdx];
-          return {
-            failedActionIndex: segmentStartIndex + jsIdx,
-            failedStepIndex: wireStepOffset + explicitWireIdx,
-            failedAction: segment[jsIdx]?.kind || 'batch',
-            targetAct: segment[jsIdx] || { kind: 'batch' },
-          };
-        }
-        if (segment.length === 1) {
-          return {
-            failedActionIndex: segmentStartIndex,
-            failedStepIndex: wireStepOffset,
-            failedAction: segment[0]?.kind || 'batch',
-            targetAct: segment[0] || { kind: 'batch' },
-          };
-        }
-        return {
-          failedActionIndex: null,
-          failedStepIndex: null,
-          failedAction: 'batch',
-          targetAct: { kind: 'batch' },
-        };
-      };
-      let receipt;
-      try {
-        receipt = await drv.executeBatch(wireSteps, batchParams);
-      } catch (batchError) {
-        if (localTakeoverEpoch !== batchTakeoverEpoch) {
-          publishExecutedLastAction();
-          return { failure: localTakeoverSupersededResult(target.id, executedBefore, resultsBefore) };
-        }
-        const meta = resolveUnindexedBatchFailureMeta(batchError);
-        const normErr = normalizeKeyActionFailure(
-          meta.targetAct.kind,
-          batchError?.code || 'local_action_failed',
-          batchError?.message || String(batchError),
-          meta.targetAct,
-        );
-        const publishedPt = publishExecutedLastAction();
-        return {
-          failure: {
-            isError: true,
-            output: JSON.stringify(formatErrorPayload({
-              code: normErr.code,
-              message: normErr.message,
-              targetId: target.id,
-              executed: executedBefore,
-              executedSteps: executedWireStepsTotal,
-              ...(plannedBefore > 0 ? { planned: plannedBefore } : {}),
-              results: resultsBefore,
-              ...(publishedPt ? { lastPoint: publishedPt } : {}),
-              failedActionIndex: meta.failedActionIndex,
-              failedStepIndex: meta.failedStepIndex,
-              failedAction: meta.failedAction,
-            }), null, 2),
-          },
-        };
-      }
-      if (!receipt || typeof receipt !== 'object' || receipt.ok !== true || !Array.isArray(receipt.items)) {
-        const meta = resolveUnindexedBatchFailureMeta(receipt);
-        const normErr = normalizeKeyActionFailure(
-          meta.targetAct.kind,
-          receipt?.code || 'local_action_failed',
-          receipt?.message || receipt?.error || 'Local batch action failed.',
-          meta.targetAct,
-        );
-        const publishedPt = publishExecutedLastAction();
-        return {
-          failure: {
-            isError: true,
-            output: JSON.stringify(formatErrorPayload({
-              code: normErr.code,
-              message: normErr.message,
-              targetId: target.id,
-              executed: executedBefore,
-              executedSteps: executedWireStepsTotal,
-              ...(plannedBefore > 0 ? { planned: plannedBefore } : {}),
-              results: resultsBefore,
-              ...(publishedPt ? { lastPoint: publishedPt } : {}),
-              failedActionIndex: meta.failedActionIndex,
-              failedStepIndex: meta.failedStepIndex,
-              failedAction: meta.failedAction,
-            }), null, 2),
-          },
-        };
-      }
-
-      const cleanupAttempted = receipt.cleanup?.attempted === true;
-      const cleanupConfirmed = receipt.cleanup?.confirmed === true;
-      if (cleanupAttempted && !cleanupConfirmed) {
-        localCleanupConfirmed = false;
-      }
-      const itemsByIndex = new Map();
-      for (const item of receipt.items) {
-        if (item && Number.isInteger(item.index)) itemsByIndex.set(item.index, item);
-      }
-
-      const addedResults = [];
-      let executedAfter = executedBefore;
-      let plannedAfter = plannedBefore;
-      let segmentExecutedWireSteps = 0;
-      let segmentLastPoint = null;
-      let segmentLastCoordKind = null;
-      let failureWireIndex = -1;
-      let failureItem = null;
-      const actionOutcomes = new Map();
-
-      const resolveActionPointInfo = (act) => {
-        try {
-          const { actions: [resolved], lastPoint: stepPt } = resolveActionsGeometry([act], geometryContext);
-          return { resolved, stepPt };
-        } catch {
-          return { resolved: null, stepPt: null };
-        }
-      };
-
-      for (let wireIndex = 0; wireIndex < wireSteps.length; wireIndex += 1) {
-        const item = itemsByIndex.get(wireIndex);
-        const outcome = typeof item?.outcome === 'string' ? item.outcome.toLowerCase() : '';
-        if (!item || !BATCH_NON_ERROR_OUTCOMES.has(outcome)) {
-          failureWireIndex = wireIndex;
-          failureItem = item || {
-            index: wireIndex,
-            outcome: outcome || 'missing',
-            code: 'missing_step_receipt',
-            detail: `Local batch receipt omitted step ${wireIndex}`,
-          };
-          break;
-        }
-        if (BATCH_EXECUTED_OUTCOMES.has(outcome)) {
-          segmentExecutedWireSteps += 1;
-        }
-        const jsIndex = wireToAction[wireIndex];
-        let outcomesForAction = actionOutcomes.get(jsIndex);
-        if (!outcomesForAction) {
-          outcomesForAction = [];
-          actionOutcomes.set(jsIndex, outcomesForAction);
-        }
-        outcomesForAction.push(outcome);
-        if (lastWireOfAction.get(jsIndex) === wireIndex) {
-          const act = segment[jsIndex];
-          const actionOutcome = outcomesForAction.every((stepOutcome) => stepOutcome === 'planned')
-            ? 'planned'
-            : (outcomesForAction.includes('applied_unverified')
-                ? 'applied_unverified'
-                : (outcomesForAction.some((stepOutcome) => BATCH_EXECUTED_OUTCOMES.has(stepOutcome))
-                    ? 'executed'
-                    : outcome));
-          const actionActuallyExecuted = actionOutcome !== 'planned' && actionOutcome !== 'accepted';
-          if (actionOutcome === 'planned') {
-            plannedAfter += 1;
-          } else {
-            executedAfter += 1;
-          }
-          const { resolved, stepPt } = resolveActionPointInfo(act);
-          if (actionActuallyExecuted && stepPt) {
-            segmentLastPoint = {
-              ...formatActionPoint(stepPt, coordinateMode),
-              ...(stepPt.startNormX !== undefined ? { startNormX: stepPt.startNormX, startNormY: stepPt.startNormY } : {}),
-            };
-            segmentLastCoordKind = act.kind;
-          }
-          const entry = { kind: act.kind, outcome: actionOutcome };
-          const hasPoint = act.x !== undefined && act.x !== null && act.y !== undefined && act.y !== null;
-          if (hasPoint && (act.kind === 'click' || act.kind === 'move' || act.kind === 'scroll'
-            || act.kind === 'mouse_down' || act.kind === 'mouse_up')) {
-            entry.point = resolved?.resolvedPoint
-              ? formatActionPoint(resolved.resolvedPoint, coordinateMode)
-              : { x: Number(act.x), y: Number(act.y), screenX: Number(act.x), screenY: Number(act.y), normX: 0, normY: 0, coordinateMode };
-          } else if (act.kind === 'drag') {
-            entry.start = resolved?.resolvedStart
-              ? formatActionPoint(resolved.resolvedStart, coordinateMode)
-              : { x: Number(act.startX), y: Number(act.startY), screenX: Number(act.startX), screenY: Number(act.startY), normX: 0, normY: 0, coordinateMode };
-            entry.end = resolved?.resolvedEnd
-              ? formatActionPoint(resolved.resolvedEnd, coordinateMode)
-              : { x: Number(act.endX), y: Number(act.endY), screenX: Number(act.endX), screenY: Number(act.endY), normX: 0, normY: 0, coordinateMode };
-          } else if (act.kind === 'type') {
-            entry.mode = act.mode || 'auto';
-            entry.length = String(act.text ?? '').length;
-          }
-          addedResults.push(entry);
-        }
-      }
-      if (failureWireIndex < 0) {
-        const mergedResults = [...resultsBefore, ...addedResults];
-        if (segmentLastPoint) {
-          recordExecutedCoordPoint(segmentLastPoint, segmentLastCoordKind);
-        }
-        if (localTakeoverEpoch !== batchTakeoverEpoch) {
-          publishExecutedLastAction();
-          return { failure: localTakeoverSupersededResult(target.id, executedAfter, mergedResults) };
-        }
-        return {
-          executed: executedAfter,
-          planned: plannedAfter,
-          results: mergedResults,
-          executedWireSteps: segmentExecutedWireSteps,
-          wireStepsCount: wireSteps.length,
-          lastPoint: segmentLastPoint,
-          lastKind: segmentLastCoordKind,
-        };
-      }
-
-      if (segmentLastPoint) {
-        recordExecutedCoordPoint(segmentLastPoint, segmentLastCoordKind);
-      }
-
-      // Front-loaded validation failures may put Skipped items before the
-      // actual Failed item; report the failed step itself when present.
-      const explicitFailure = receipt.items.find((item) => {
-        if (!item || !Number.isInteger(item.index) || wireToAction[item.index] === undefined) return false;
-        const outcome = typeof item.outcome === 'string' ? item.outcome.toLowerCase() : '';
-        return outcome === 'failed' || outcome === 'interrupted' || outcome === 'in_flight_unknown';
-      });
-      if (explicitFailure) {
-        failureWireIndex = explicitFailure.index;
-        failureItem = explicitFailure;
-      }
-
-      const failedJsIndex = wireToAction[failureWireIndex] ?? 0;
-      const failedAct = segment[failedJsIndex] || segment[0] || { kind: 'batch' };
-      const failedActionIndex = segmentStartIndex + failedJsIndex;
-      const failedStepIndex = wireStepOffset + failureWireIndex;
-
-      // Detect partial multi-step action (e.g. type + submit where type ran but Enter failed).
-      const partialCompletedOutcomes = actionOutcomes.get(failedJsIndex) || [];
-      let partialActionProgress = null;
-      if (partialCompletedOutcomes.length > 0 && lastWireOfAction.get(failedJsIndex) !== undefined) {
-        const failedSubStep = wireSteps[failureWireIndex]?.kind || 'submit';
-        const totalSubSteps = totalWireOfAction.get(failedJsIndex) || (partialCompletedOutcomes.length + 1);
-        partialActionProgress = {
-          actionIndex: failedActionIndex,
-          kind: failedAct.kind,
-          completedSubSteps: partialCompletedOutcomes.length,
-          totalSubSteps,
-          failedSubStep,
-        };
-        addedResults.push({
-          kind: failedAct.kind,
-          outcome: 'partial',
-          ...(failedAct.kind === 'type'
-            ? { mode: failedAct.mode || 'auto', length: String(failedAct.text ?? '').length }
-            : {}),
-          completedSubSteps: partialCompletedOutcomes.length,
-          totalSubSteps,
-          failedSubStep,
-        });
-      }
-
-      const mergedResults = [...resultsBefore, ...addedResults];
-      const failedOutcome = typeof failureItem.outcome === 'string' ? failureItem.outcome.toLowerCase() : 'failed';
-      let failureCode = failureItem.code || (failedOutcome === 'interrupted' ? 'cancelled' : 'local_action_failed');
-      let failureMessage = failureItem.detail || failureItem.code || `Local driver action failed (${failureCode}).`;
-      let cleanupError = cleanupAttempted && !cleanupConfirmed
-        ? (receipt.cleanup?.error || 'Batch cleanup unconfirmed')
-        : null;
-      const failureText = `${failureItem.code || ''} ${failureItem.detail || ''}`;
-      if (failureText.includes('uipi_elevated_window')) {
-        failureCode = 'uipi_elevated_window';
-        const uipiCleanup = await releaseInputsIfSupported(drv, { signal });
-        if (!uipiCleanup.ok && uipiCleanup.error) cleanupError = uipiCleanup.error;
-        failureMessage = `${failureMessage} Ask the user to complete this step in the elevated window, relaunch the target app without elevation, or switch focus via dive_windows.`;
-      } else {
-        const normalizedKeyErr = normalizeKeyActionFailure(failedAct.kind, failureCode, failureMessage, failedAct);
-        failureCode = normalizedKeyErr.code;
-        failureMessage = normalizedKeyErr.message;
-      }
-      const publishedPt = publishExecutedLastAction();
-      if (localTakeoverEpoch !== batchTakeoverEpoch) {
-        return { failure: localTakeoverSupersededResult(target.id, executedAfter, mergedResults) };
-      }
-      return {
-        failure: {
-          isError: true,
-          output: JSON.stringify(formatErrorPayload({
-            code: failureCode,
-            message: failureMessage,
-            targetId: target.id,
-            executed: executedAfter,
-            executedSteps: executedWireStepsTotal + segmentExecutedWireSteps,
-            ...(plannedAfter > 0 ? { planned: plannedAfter } : {}),
-            results: mergedResults,
-            ...(publishedPt ? { lastPoint: publishedPt } : {}),
-            failedActionIndex,
-            failedStepIndex,
-            failedAction: failedAct.kind,
-            ...(partialActionProgress ? { partialActionProgress } : {}),
-            ...(failedOutcome && failedOutcome !== 'failed'
-              ? { outcome: { status: failedOutcome, ...(failureItem.code ? { code: failureItem.code } : {}), ...(failureItem.detail ? { message: failureItem.detail } : {}) } }
-              : {}),
-            ...(cleanupError ? { cleanupError } : {}),
-          }), null, 2),
-        },
-      };
-    }
-
-    function resolveSerialAction(index) {
-      const { actions: [resolved], lastPoint: stepPoint } = resolveActionsGeometry([rawActions[index]], geometryContext);
-      const formattedPoint = stepPoint
-        ? {
-            ...formatActionPoint(stepPoint, coordinateMode),
-            ...(stepPoint.startNormX !== undefined ? { startNormX: stepPoint.startNormX, startNormY: stepPoint.startNormY } : {}),
-          }
-        : null;
-      return { act: resolved, stepPoint: formattedPoint };
-    }
-
-    let resolvedIpcExecutionMode;
-    let usedLocalSerialPath = false;
-    const isIpcFallbackDryRun = async () => {
-      if (resolvedIpcExecutionMode === undefined) {
-        resolvedIpcExecutionMode = await resolveIpcResidentExecutionMode(drv, settings, { signal });
-      }
-      return resolvedIpcExecutionMode === 'dry_run';
-    };
-
-    for (let actionIndex = 0; actionIndex < rawActions.length; actionIndex += 1) {
-      const rawAct = rawActions[actionIndex];
-      if (localTakeoverEpoch !== batchTakeoverEpoch) {
-        publishExecutedLastAction();
-        return localTakeoverSupersededResult(target.id, executed, results);
-      }
-      signal?.throwIfAborted?.();
-      if (!overrideHumanTakeover) {
-        const guard = await checkLocalTakeoverGuard({
-          target,
-          ledger,
-          settings,
-          executedCount: executed,
-          signal,
-        });
-        if (guard.tripped) {
-          const publishedPt = publishExecutedLastAction();
-          return {
-            isError: true,
-            output: JSON.stringify({
-              ...guard.payload,
-              ...(results.length > 0 ? { results } : {}),
-              ...(publishedPt ? { lastPoint: publishedPt } : {}),
-            }, null, 2),
-          };
-        }
-      }
-      if (localTakeoverEpoch !== batchTakeoverEpoch) {
-        publishExecutedLastAction();
-        return localTakeoverSupersededResult(target.id, executed, results);
-      }
-
-      const canBatchThisAct = canAggregateLocalBatch
-        && isBatchableLocalAction(rawAct)
-        && !(autoFallbackAllowed && actionNeedsAutoFallback(rawAct, rawLocalCaps, target, { canUseBatch: true }));
-      if (canBatchThisAct) {
-        let segmentEnd = actionIndex + 1;
-        while (segmentEnd < rawActions.length
-          && isBatchableLocalAction(rawActions[segmentEnd])
-          && !(autoFallbackAllowed && actionNeedsAutoFallback(rawActions[segmentEnd], rawLocalCaps, target, { canUseBatch: true }))) {
-          segmentEnd += 1;
-        }
-        const batchRes = await runLocalBatchSegment(
-          rawActions.slice(actionIndex, segmentEnd),
-          actionIndex,
-          wireStepsProcessedTotal,
-          executed,
-          planned,
-          results,
-        );
-        if (batchRes.failure) return batchRes.failure;
-        executed = batchRes.executed;
-        planned = batchRes.planned ?? planned;
-        executedWireStepsTotal += batchRes.executedWireSteps ?? 0;
-        wireStepsProcessedTotal += batchRes.wireStepsCount ?? (segmentEnd - actionIndex);
-        results.length = 0;
-        results.push(...batchRes.results);
-        actionIndex = segmentEnd - 1;
-        continue;
-      }
-
-      let act = rawAct || { kind: 'unknown' };
-      let stepPoint = null;
-      let stepDrv = drv;
-      let stepRes = null;
-      try {
-        ({ act, stepPoint } = resolveSerialAction(actionIndex));
-        stepDrv = (autoFallbackAllowed && actionNeedsAutoFallback(act, rawLocalCaps, target, { canUseBatch: false }))
-          ? getAutoFallbackDriver()
-          : drv;
-        const isFallbackWrite = stepDrv !== drv && act.kind !== 'clipboard_get' && act.kind !== 'wait';
-      if (isFallbackWrite && await isIpcFallbackDryRun()) {
-        stepRes = {
-          ok: true,
-          blocked: false,
-          outcome: { status: 'planned' },
-          ...(act.kind === 'type' ? { mode: act.mode || 'auto', length: String(act.text ?? '').length } : {}),
-        };
-      } else switch (act.kind) {
-        case 'click': {
-          const pt = act.resolvedPoint;
-          stepRes = await stepDrv.mouseClick({
-            screenX: pt.screenX,
-            screenY: pt.screenY,
-            button: act.button || 'left',
-            count: act.count || 1,
-            modifiers: act.modifiers || [],
-          }, localWriteOpts);
-          break;
-        }
-        case 'move': {
-          const pt = act.resolvedPoint;
-          stepRes = normalizeMoveDriverResult(await stepDrv.mouseMove(pt.screenX, pt.screenY, localWriteOpts));
-          break;
-        }
-        case 'mouse_down': {
-          const pt = act.resolvedPoint;
-          stepRes = await stepDrv.mouseDown({
-            hasCoords: Boolean(pt),
-            screenX: pt?.screenX || 0,
-            screenY: pt?.screenY || 0,
-            button: act.button || 'left',
-          }, localWriteOpts);
-          break;
-        }
-        case 'mouse_up': {
-          const pt = act.resolvedPoint;
-          stepRes = await stepDrv.mouseUp({
-            hasCoords: Boolean(pt),
-            screenX: pt?.screenX || 0,
-            screenY: pt?.screenY || 0,
-            button: act.button || 'left',
-          }, localWriteOpts);
-          break;
-        }
-        case 'drag': {
-          stepRes = await stepDrv.mouseDrag({
-            startX: act.resolvedStart.screenX,
-            startY: act.resolvedStart.screenY,
-            endX: act.resolvedEnd.screenX,
-            endY: act.resolvedEnd.screenY,
-            button: act.button || 'left',
-            durationMs: act.durationMs || 220,
-          }, localWriteOpts);
-          break;
-        }
-        case 'scroll': {
-          const pt = act.resolvedPoint;
-          stepRes = await stepDrv.mouseScroll({
-            screenX: pt.screenX,
-            screenY: pt.screenY,
-            deltaX: Number(act.deltaX) || 0,
-            deltaY: Number(act.deltaY) || 0,
-          }, localWriteOpts);
-          break;
-        }
-        case 'type': {
-          stepRes = await stepDrv.typeText({
-            text: act.text ?? '',
-            mode: act.mode || 'auto',
-            submit: Boolean(act.submit),
-          }, localWriteOpts);
-          break;
-        }
-        case 'key': {
-          const chordInput = act.keys !== undefined ? act.keys : act.key;
-          stepRes = await stepDrv.keyChord(chordInput, localWriteOpts);
-          break;
-        }
-        case 'hold_key': {
-          const holdInput = act.key || (Array.isArray(act.keys) ? act.keys[0] : '');
-          stepRes = await stepDrv.holdKey(holdInput, act.durationMs || 250, localWriteOpts);
-          break;
-        }
-        case 'wait': {
-          const waitDur = resolveWaitDurationMs(act.durationMs);
-          const waitSignal = signal ? AbortSignal.any([signal, batchAbortSignal]) : batchAbortSignal;
-          await sleepMs(waitDur, waitSignal);
-          stepRes = { blocked: false, waitedMs: waitDur };
-          break;
-        }
-        case 'clipboard_get': {
-          const clip = await stepDrv.clipboardGet({ signal });
-          if (clip && typeof clip === 'object'
-            && ('ok' in clip || 'blocked' in clip || 'outcome' in clip || 'error' in clip || 'code' in clip)) {
-            stepRes = clip;
-          } else {
-            const text = typeof clip?.text === 'string' ? clip.text : '';
-            const formats = Array.isArray(clip?.formats) ? clip.formats : (text.length > 0 ? ['UnicodeText'] : []);
-            const hasText = clip?.hasText !== undefined ? Boolean(clip.hasText) : text.length > 0;
-            stepRes = { ok: true, blocked: false, text, hasText, formats };
-          }
-          break;
-        }
-        case 'clipboard_set': {
-          const clipSet = await stepDrv.clipboardSet(act.text ?? '', localWriteOpts);
-          if (clipSet && typeof clipSet === 'object'
-            && ('ok' in clipSet || 'blocked' in clipSet || 'outcome' in clipSet || 'error' in clipSet || 'code' in clipSet)) {
-            stepRes = clipSet;
-          } else {
-            stepRes = { ok: true, blocked: false, length: String(act.text ?? '').length };
-          }
-          break;
-        }
-        default: {
-          const unsupportedErr = new Error(`Unsupported action kind: ${String(act.kind)}`);
-          unsupportedErr.code = 'unsupported_action';
-          throw unsupportedErr;
-        }
-      }
-      } catch (stepError) {
-        const publishedPt = publishExecutedLastAction();
-        if (localTakeoverEpoch !== batchTakeoverEpoch) {
-          return localTakeoverSupersededResult(target.id, executed, results);
-        }
-        const defaultCode = /Invalid action coordinates|zoomRelative|Unsupported coordinateMode/i.test(String(stepError?.message || ''))
-          ? 'invalid_params'
-          : 'local_action_failed';
-        const failure = normalizeKeyActionFailure(
-          act.kind,
-          stepError?.code || defaultCode,
-          stepError?.message || String(stepError),
-          act,
-        );
-        return {
-          isError: true,
-          output: JSON.stringify(formatErrorPayload({
-            code: failure.code,
-            message: failure.message,
-            targetId: target.id,
-            executed,
-            executedSteps: executedWireStepsTotal,
-            ...(planned > 0 ? { planned } : {}),
-            ...(accepted > 0 ? { accepted } : {}),
-            results,
-            ...(publishedPt ? { lastPoint: publishedPt } : {}),
-            failedActionIndex: actionIndex,
-            failedStepIndex: wireStepsProcessedTotal,
-            failedAction: act.kind,
-          }), null, 2),
-        };
-      }
-
-      if (stepRes?.blocked && stepRes?.code === 'uipi_elevated_window') {
-        const publishedPt = publishExecutedLastAction();
-        const uipiCleanup = await releaseInputsIfSupported(stepDrv, { signal });
-        const uipiCleanupError = uipiCleanup.ok ? null : uipiCleanup.error;
-        return {
-          isError: true,
-          output: JSON.stringify(formatErrorPayload({
-            code: 'uipi_elevated_window',
-            targetId: target.id,
-            executed,
-            executedSteps: executedWireStepsTotal,
-            ...(planned > 0 ? { planned } : {}),
-            ...(accepted > 0 ? { accepted } : {}),
-            results,
-            ...(publishedPt ? { lastPoint: publishedPt } : {}),
-            failedActionIndex: actionIndex,
-            failedStepIndex: wireStepsProcessedTotal,
-            failedAction: act.kind,
-            ...(uipiCleanupError ? { cleanupError: uipiCleanupError } : {}),
-            window: {
-              hwnd: stepRes.hwnd,
-              title: stepRes.title,
-              processName: stepRes.processName,
-              pid: stepRes.pid,
-            },
-            message: `${stepRes.message} Ask the user to complete this step in the elevated window, relaunch the target app without elevation, or switch focus via dive_windows.`,
-          }), null, 2),
-        };
-      }
-
-      if (isDriverStepFailure(stepRes)) {
-        const publishedPt = publishExecutedLastAction();
-        const rawFailure = describeDriverStepFailure(stepRes);
-        const failure = normalizeKeyActionFailure(act.kind, rawFailure.code, rawFailure.message, act);
-        return {
-          isError: true,
-          output: JSON.stringify(formatErrorPayload({
-            code: failure.code,
-            message: failure.message,
-            targetId: target.id,
-            executed,
-            executedSteps: executedWireStepsTotal,
-            ...(planned > 0 ? { planned } : {}),
-            ...(accepted > 0 ? { accepted } : {}),
-            results,
-            ...(publishedPt ? { lastPoint: publishedPt } : {}),
-            failedActionIndex: actionIndex,
-            failedStepIndex: wireStepsProcessedTotal,
-            failedAction: act.kind,
-            ...(stepRes?.blocked === true ? { blocked: true } : {}),
-            ...(stepRes?.outcome !== undefined ? { outcome: stepRes.outcome } : {}),
-          }), null, 2),
-        };
-      }
-
-      if (stepRes?.cursor && Number.isFinite(stepRes.cursor.x) && Number.isFinite(stepRes.cursor.y)) {
-        ledger.lastSyntheticCursor = {
-          screenX: stepRes.cursor.x,
-          screenY: stepRes.cursor.y,
-          atMs: Date.now(),
-        };
-      }
-
-      const stepOutcomeStatus = typeof stepRes?.outcome?.status === 'string'
-        ? stepRes.outcome.status.toLowerCase()
-        : null;
-      if (stepOutcomeStatus === 'planned') {
-        planned += 1;
-      } else if (stepOutcomeStatus === 'accepted') {
-        accepted += 1;
-      } else {
-        executed += 1;
-        executedWireStepsTotal += 1;
-        if (stepPoint) {
-          recordExecutedCoordPoint(stepPoint, act.kind);
-        }
-      }
-      wireStepsProcessedTotal += 1;
-
-      const clipText = typeof stepRes?.text === 'string' ? stepRes.text : '';
-      const clipFormats = Array.isArray(stepRes?.formats)
-        ? stepRes.formats
-        : (clipText.length > 0 ? ['UnicodeText'] : []);
-      const clipHasText = stepRes?.hasText !== undefined ? Boolean(stepRes.hasText) : clipText.length > 0;
-
-      results.push({
-        kind: act.kind,
-        ...(stepOutcomeStatus ? { outcome: stepOutcomeStatus } : { outcome: 'executed' }),
-        ...(act.resolvedPoint ? { point: formatActionPoint(act.resolvedPoint, coordinateMode) } : {}),
-        ...(act.resolvedStart && act.resolvedEnd
-          ? {
-              start: formatActionPoint(act.resolvedStart, coordinateMode),
-              end: formatActionPoint(act.resolvedEnd, coordinateMode),
-            }
-          : {}),
-        ...(act.kind === 'clipboard_get' ? { text: clipText, hasText: clipHasText, formats: clipFormats } : {}),
-        ...(act.kind === 'type' ? { mode: stepRes?.mode || act.mode || 'auto', length: stepRes?.length ?? String(act.text ?? '').length } : {}),
-      });
-      usedLocalSerialPath = true;
-    }
-
-    publishExecutedLastAction();
-
-    const actSummary = {
-      ok: true,
-      targetId: target.id,
-      executed,
-      ...(planned > 0 ? { planned } : {}),
-      ...(accepted > 0 ? { accepted } : {}),
-      ...((planned > 0 || accepted > 0) && executed === 0 ? { dryRun: true } : {}),
-      results,
-      lastPoint,
-      takeoverActive: ledger.takeoverActive,
-    };
-
-    if (!observeAfter) {
-      return { output: JSON.stringify(actSummary, null, 2) };
-    }
-
-    const passiveBatch = !usedLocalSerialPath && rawActions.every(({ kind }) => kind === 'move' || kind === 'wait');
-    try {
-      await sleepMs(settleMs ?? (passiveBatch ? 0 : DEFAULT_ACT_SETTLE_MS), signal);
-      const postObs = await captureTargetObservation({
-        targetId: target.id,
-        context,
-        signal,
-        recordObservation: true,
-      });
-      return formatObservationToolOutput(postObs, { actionResult: actSummary }, context?.imageIn !== false);
-    } catch (obsErr) {
-      if (signal?.aborted) throw obsErr;
-      return {
-        output: JSON.stringify({
-          ok: true,
-          targetId: target.id,
-          actionResult: actSummary,
-          observeAfterFailed: true,
-          observeAfterError: stripDesktopErrorPrefix(obsErr?.message || String(obsErr)),
-          observeAfterErrorCode: obsErr?.code || 'observe_failed',
-        }, null, 2),
-      };
-    }
   }
 
   async function executeWindowsTool(args = {}, context = {}) {
@@ -8244,19 +4674,13 @@ export function createDiveService({
     }
 
     if (action !== 'list') {
-      if (emergencyState.latched) {
-        return {
-          isError: true,
-          output: JSON.stringify(formatErrorPayload({
-            code: 'emergency_stop_latched',
-            action,
-            emergencyLatched: true,
-            emergencyEpoch: emergencyState.epoch,
-            ...(args?.targetId ? { targetId: args.targetId } : {}),
-            message: `Window ${action} blocked: Emergency Stop is latched.`,
-          }), null, 2),
-        };
-      }
+      return {
+        isError: true,
+        output: JSON.stringify(formatErrorPayload(deviceRuntimeUnavailablePayload(rtState, {
+          targetId: args.targetId,
+          operation: `window ${action}`,
+        })), null, 2),
+      };
     }
 
     await ensureLocalDriverForSettings(settings);
@@ -8265,7 +4689,6 @@ export function createDiveService({
     const rawCaps = getRawDriverCapabilities(drv);
     const autoFallbackAllowed = isAutoFallbackEnabled(drv);
 
-    if (action === 'list') {
       const supportsFullWindowList = rawCaps.includes('windows');
       const listDrv = (!supportsFullWindowList && autoFallbackAllowed) ? getAutoFallbackDriver() : drv;
       const res = await listDrv.listWindows(args?.query || '', { signal });
@@ -8282,187 +4705,6 @@ export function createDiveService({
           windows,
         }, null, 2),
       };
-    }
-
-    if (action === 'rescue') {
-      return {
-        isError: true,
-        output: JSON.stringify(formatErrorPayload({
-          code: 'unsupported_capability',
-          action: 'rescue',
-          ...(args?.targetId ? { targetId: args.targetId } : {}),
-          message: 'Window rescue requires the mounted Wave 0 Rust cua-devices runtime or UU window adapter.',
-        }), null, 2),
-      };
-    }
-
-    if (isAnyLocalTakeoverActive()) {
-      return {
-        isError: true,
-        output: JSON.stringify(formatErrorPayload({
-          code: 'human_takeover_active',
-          action,
-          targetId: selectedTargetId || 'local:primary',
-          takeoverActive: true,
-          controlledBy: 'human',
-          localLocked: true,
-          message: `Window ${action} denied: a local target is currently locked under Human Takeover.`,
-        }), null, 2),
-      };
-    }
-    if (settings.operationMode === 'background_strict') {
-      return {
-        isError: true,
-        output: JSON.stringify(formatErrorPayload({
-          code: 'background_strict_denied',
-          action,
-          targetId: selectedTargetId || 'local:primary',
-          localLocked: isAnyLocalTakeoverActive(),
-          message: `Window ${action} denied: operationMode is background_strict, so focusing or restoring windows is disabled.`,
-        }), null, 2),
-      };
-    }
-    const windowOpBusy = await checkActiveOperatorCollisionForTarget({
-      isLocal: true,
-      targetId: selectedTargetId || 'local:primary',
-      settings,
-      signal,
-    });
-    if (windowOpBusy) return windowOpBusy;
-
-    const rawHandle = args?.hwnd || args?.windowId;
-    if (!rawHandle || typeof rawHandle !== 'string' || !rawHandle.trim()) {
-      return {
-        isError: true,
-        output: JSON.stringify(formatErrorPayload({
-          code: 'missing_hwnd',
-          action,
-          message: `${action} requires hwnd or windowId.`,
-        }), null, 2),
-      };
-    }
-
-    const supportsFocus = rawCaps.includes('windows_focus') || rawCaps.includes('windows');
-    const supportsRestore = rawCaps.includes('windows_restore') || rawCaps.includes('windows');
-    const winDrv = action === 'focus'
-      ? ((!supportsFocus && autoFallbackAllowed) ? getAutoFallbackDriver() : drv)
-      : ((!supportsRestore && autoFallbackAllowed) ? getAutoFallbackDriver() : drv);
-
-    const hwndText = rawHandle.trim();
-    if (winDrv !== drv) {
-      const residentMode = await resolveIpcResidentExecutionMode(drv, settings, { signal });
-      if (residentMode === 'dry_run') {
-        return {
-          output: JSON.stringify({
-            ok: true,
-            action,
-            dryRun: true,
-            executed: 0,
-            planned: 1,
-            outcome: 'planned',
-            window: { hwnd: hwndText, windowId: hwndText },
-          }, null, 2),
-        };
-      }
-    }
-
-    let win;
-    try {
-      win = action === 'focus'
-        ? await winDrv.focusWindow(hwndText, { signal })
-        : await winDrv.restoreWindow(hwndText, { signal });
-    } catch (winErr) {
-      if (winErr?.code === 'unsupported') throw winErr;
-      return {
-        isError: true,
-        output: JSON.stringify(normalizeWindowsError(winErr, action, hwndText), null, 2),
-      };
-    }
-
-    if (win && typeof win === 'object' && win.ok === false) {
-      return {
-        isError: true,
-        output: JSON.stringify(normalizeWindowsError(
-          { code: win.code, message: win.message || win.error || `Window ${action} failed.` },
-          action,
-          hwndText,
-        ), null, 2),
-      };
-    }
-
-    const missingFullWindowFields = !win
-      || !hasValidBounds(win?.bounds)
-      || win?.isMinimized === undefined || win?.isMinimized === null
-      || win?.isForeground === undefined || win?.isForeground === null
-      || win?.isElevated === undefined || win?.isElevated === null
-      || win?.dpi === undefined || win?.dpi === null || !Number.isFinite(Number(win?.dpi));
-    let enrichmentWarning = null;
-    if (missingFullWindowFields && (rawCaps.includes('windows') || autoFallbackAllowed)) {
-      const enrichDrv = (!rawCaps.includes('windows') && autoFallbackAllowed)
-        ? getAutoFallbackDriver()
-        : drv;
-      if (enrichDrv && typeof enrichDrv.listWindows === 'function') {
-        try {
-          const fallbackList = await enrichDrv.listWindows('', { signal });
-          const targetHwndLower = String(win?.hwnd ?? win?.windowId ?? hwndText).toLowerCase();
-          const matched = (Array.isArray(fallbackList?.windows) ? fallbackList.windows : [])
-            .find((entry) => String(entry?.hwnd ?? entry?.windowId ?? '').toLowerCase() === targetHwndLower);
-          if (matched) {
-            const pickPositive = (a, b) => {
-              if (a !== undefined && a !== null && Number.isFinite(Number(a)) && Number(a) > 0) return Number(a);
-              if (b !== undefined && b !== null && Number.isFinite(Number(b)) && Number(b) > 0) return Number(b);
-              return null;
-            };
-            const pickBool = (a, b) => {
-              if (a !== undefined && a !== null) return Boolean(a);
-              if (b !== undefined && b !== null) return Boolean(b);
-              return null;
-            };
-            win = {
-              ...matched,
-              ...(win && typeof win === 'object' ? win : {}),
-              bounds: hasValidBounds(win?.bounds) ? { ...win.bounds } : (hasValidBounds(matched.bounds) ? { ...matched.bounds } : null),
-              dpi: pickPositive(win?.dpi, matched.dpi),
-              scaleFactor: pickPositive(win?.scaleFactor, matched.scaleFactor),
-              processId: pickPositive(win?.processId, matched.processId),
-              isMinimized: pickBool(win?.isMinimized, matched.isMinimized),
-              isMaximized: pickBool(win?.isMaximized, matched.isMaximized),
-              isForeground: pickBool(win?.isForeground, matched.isForeground),
-              isElevated: pickBool(win?.isElevated, matched.isElevated),
-            };
-          }
-        } catch (enrichErr) {
-          enrichmentWarning = stripDesktopErrorPrefix(enrichErr?.message || String(enrichErr));
-        }
-      }
-    }
-
-    win = normalizeWindowRecord(win || { hwnd: hwndText }, hwndText);
-
-    let pinnedTargetId = null;
-    if (args?.pinTarget && win?.hwnd) {
-      pinnedTargetId = `local:window:${win.hwnd}`;
-      noteLocalLedgerKey(pinnedTargetId);
-      pinnedWindows.set(pinnedTargetId, {
-        hwnd: win.hwnd,
-        title: win.title || win.hwnd,
-        bounds: hasValidBounds(win?.bounds) ? { ...win.bounds } : null,
-        scaleFactor: win.scaleFactor ?? 1,
-        dpi: win.dpi ?? 96,
-      });
-      fastSummaryCache.at = 0;
-    }
-
-    return {
-      output: JSON.stringify({
-        ok: true,
-        action,
-        window: win,
-        metadataComplete: win?.metadataComplete !== false,
-        ...(enrichmentWarning ? { enrichmentWarning } : {}),
-        ...(pinnedTargetId ? { pinnedTargetId } : {}),
-      }, null, 2),
-    };
   }
 
   function parsePanelActionBody(body) {
@@ -8477,11 +4719,15 @@ export function createDiveService({
       const y = Number(env.norm1000Y ?? env.normY ?? env.y);
       const hasXY = Number.isFinite(x) && Number.isFinite(y);
       const softPreempt = Boolean(env.softPreempt);
+      const gestureId = typeof env.gestureId === 'string' && env.gestureId.trim() ? env.gestureId.trim() : null;
+      const gesturePhase = typeof env.gesturePhase === 'string' && env.gesturePhase.trim() ? env.gesturePhase.trim() : null;
       if (rawKind === 'pointer_down') {
         if (!hasXY) return { error: 'pointer_down requires finite coordinates.' };
         return {
           kind: 'mouse_down',
           softPreempt,
+          gestureId,
+          gesturePhase: gesturePhase || 'begin',
           isRelease: false,
           envelope: env,
           actions: [{ kind: 'mouse_down', x, y, button: env.button || 'left' }],
@@ -8492,25 +4738,34 @@ export function createDiveService({
         return {
           kind: 'move',
           softPreempt: false,
+          gestureId,
+          gesturePhase: gesturePhase || 'active',
           isRelease: false,
           envelope: env,
           actions: [{ kind: 'move', x, y }],
         };
       }
       if (rawKind === 'pointer_up' || rawKind === 'pointer_cancel') {
+        const reason = env.reason || rawKind;
+        const resolvedPhase = gesturePhase || 'end';
         return {
           kind: 'mouse_up',
           softPreempt: false,
-          isRelease: rawKind === 'pointer_cancel' || env.reason === 'target_switch_release',
-          reason: env.reason || rawKind,
+          gestureId,
+          gesturePhase: resolvedPhase,
+          endsGesture: resolvedPhase === 'end',
+          isRelease: rawKind === 'pointer_cancel' || reason === 'target_switch_release' || reason === 'window_blur' || reason === 'blur' || reason === 'stream_closed' || reason === 'stream_paused' || reason === 'target_lost',
+          reason,
           envelope: env,
-          actions: [{ kind: 'mouse_up', ...(hasXY ? { x, y } : {}), button: env.button || 'left' }],
+          actions: [{ kind: 'mouse_up', ...(env.moveOnRelease && hasXY ? { x, y } : {}), button: env.button || 'left' }],
         };
       }
       if (rawKind === 'wheel') {
         return {
           kind: 'scroll',
-          softPreempt: false,
+          softPreempt,
+          gestureId,
+          gesturePhase: gesturePhase || 'pulse',
           isRelease: false,
           envelope: env,
           actions: [{
@@ -8527,7 +4782,9 @@ export function createDiveService({
         if (!keyVal) return { error: 'key_down requires key or code.' };
         return {
           kind: 'key_down',
-          softPreempt: false,
+          softPreempt,
+          gestureId,
+          gesturePhase: gesturePhase || 'begin',
           isRelease: false,
           envelope: env,
           actions: [{
@@ -8541,9 +4798,13 @@ export function createDiveService({
       if (rawKind === 'key_up') {
         const keyVal = typeof env.key === 'string' && env.key ? env.key : String(env.code || '');
         if (!keyVal) return { error: 'key_up requires key or code.' };
+        const resolvedPhase = gesturePhase || 'end';
         return {
           kind: 'key_up',
           softPreempt: false,
+          gestureId,
+          gesturePhase: resolvedPhase,
+          endsGesture: resolvedPhase === 'end',
           isRelease: true,
           reason: env.reason || 'key_up',
           envelope: env,
@@ -8666,6 +4927,7 @@ export function createDiveService({
         kind,
         softPreempt: false,
         isRelease: kind === 'mouse_up',
+        endsGesture: kind === 'mouse_up',
         actions: [{ kind, ...(hasXY ? { x, y } : {}), button: src.button || 'left' }],
       };
     }
@@ -8676,6 +4938,7 @@ export function createDiveService({
         kind,
         softPreempt: false,
         isRelease: kind === 'key_up',
+        endsGesture: kind === 'key_up',
         actions: [{
           kind,
           key: keyVal,
@@ -8696,7 +4959,6 @@ export function createDiveService({
   }
 
   async function performPanelHumanAction(body = {}, context = {}, { fromHumanPanel = false } = {}) {
-    const trustedHumanPanel = fromHumanPanel === true;
     const settings = normalizeDiveSettings(context?.settings ?? activeSettings);
     const parsedAction = parsePanelActionBody(body);
     if (parsedAction.error) {
@@ -8712,494 +4974,189 @@ export function createDiveService({
       || (typeof body.inputEnvelope?.targetKey === 'string' && body.inputEnvelope.targetKey.trim())
       || (typeof body.targetId === 'string' && body.targetId.trim())
       || null;
-    const earlyRequestedTargetId = requestedTargetRaw;
     const earlySelectedTargetId = typeof selectedTargetId === 'string' && selectedTargetId.trim() ? selectedTargetId.trim() : '';
-    const earlyTargetLooksLocal = earlyRequestedTargetId
-      ? isLocalTargetId(earlyRequestedTargetId)
-      : (!earlySelectedTargetId || isLocalTargetId(earlySelectedTargetId));
     const rtState = await resolveActiveDeviceRuntime({ signal: context?.signal });
     if (rtState.active) {
-      const targetModKey = canonicalizeTargetKey(earlyRequestedTargetId || earlySelectedTargetId || 'local:primary');
-      let rustActions = parsedAction.actions;
-      let isReleaseAction = Boolean(parsedAction.isRelease);
+      const targetModKey = canonicalizeTargetKey(requestedTargetRaw || getSelectedTargetForScope(context) || earlySelectedTargetId || 'local:primary');
+      const panelSessionKey = resolvePanelSessionKey(body, context);
+      const panelTargetKey = JSON.stringify([panelSessionKey, targetModKey]);
+      const reason = parsedAction.reason || parsedAction.kind;
+      const ownerId = `dive-preview:${panelSessionKey}`;
+      let existingGesture = panelActiveGestures.get(panelTargetKey);
+      if (existingGesture?.usedNativePreempt && deviceRuntimeAdapter.isNativeTransport?.()
+        && !deviceRuntimeAdapter.hasGestureControl({ target: targetModKey, sessionId: panelSessionKey })) {
+        panelActiveGestures.delete(panelTargetKey);
+        if (parsedAction.gesturePhase !== 'begin') {
+          return { ok: false, code: 'gesture_closed', message: 'Input connection closed.', executed: 0 };
+        }
+        existingGesture = null;
+      }
+      const isContinuousBegin = parsedAction.kind === 'mouse_down' || parsedAction.kind === 'key_down';
+      const shouldPreempt = fromHumanPanel && !parsedAction.isRelease && !parsedAction.endsGesture
+        && parsedAction.kind !== 'move' && !existingGesture;
 
-      if (parsedAction.kind === 'key_down' && Array.isArray(parsedAction.actions) && parsedAction.actions.length === 1) {
-        const ka = parsedAction.actions[0];
-        const rawKeyVal = ka?.key;
-        const keyName = rawKeyVal === ' ' ? 'Space' : String(rawKeyVal || ka?.code || '').trim();
-        const lowKey = keyName.toLowerCase();
-        if (MODIFIER_KEY_NAMES.has(lowKey)) {
-          let state = panelPendingModifiers.get(targetModKey);
-          if (!state) {
-            state = { held: new Set(), used: false };
-            panelPendingModifiers.set(targetModKey, state);
+      let preemptedEpoch = null;
+      let preemptedControl = null;
+      let usedNativePreempt = false;
+      let startedPulsePreempt = false;
+      const collectedCleanupUnconfirmed = [];
+      const appendCleanupUnconfirmed = (val) => {
+        if (!val) return;
+        if (Array.isArray(val)) {
+          for (const item of val) {
+            if (typeof item === 'string' && item.trim()) collectedCleanupUnconfirmed.push(item);
           }
-          state.held.add(canonicalModifierName(keyName));
-          return {
-            ok: true,
-            targetId: targetModKey,
-            driverBackend: 'cua-devices',
-            executed: 0,
-            modifierDeferred: true,
-          };
+        } else if (typeof val === 'string' && val.trim()) {
+          collectedCleanupUnconfirmed.push(val);
         }
-        const state = panelPendingModifiers.get(targetModKey);
-        const combinedMods = [];
-        const seen = new Set();
-        const pushMod = (m) => {
-          const canon = canonicalModifierName(m);
-          if (canon && !seen.has(canon.toLowerCase())) {
-            seen.add(canon.toLowerCase());
-            combinedMods.push(canon);
+      };
+
+      if (shouldPreempt) {
+        const scope = resolveCallScope(context);
+        const preSnap = await deviceRuntimeAdapter.snapshot({ scope, signal: context?.signal });
+        recordRustSnapshot(preSnap);
+        const preRec = findSnapshotTargetRecord(preSnap, targetModKey);
+        const envelopeRev = parsedAction.envelope?.geometryRev;
+        const geometryRevMismatch = envelopeRev !== undefined
+          && envelopeRev !== null
+          && preRec?.geometry?.rev !== undefined
+          && Number.isFinite(Number(envelopeRev))
+          && Number(envelopeRev) !== Number(preRec.geometry.rev);
+
+        if (!geometryRevMismatch) {
+          const supportsNativePreempt = typeof deviceRuntimeAdapter.humanPreemptBegin === 'function'
+            && Boolean(deviceRuntimeAdapter.hasCapability?.('control.human_preempt.v1'));
+          if (supportsNativePreempt) {
+            try {
+              const pRes = await deviceRuntimeAdapter.humanPreemptBegin({
+                target: targetModKey,
+                sessionId: panelSessionKey,
+                ownerId,
+                cause: 'preview_human_preempt',
+                signal: context?.signal ?? null,
+              });
+              usedNativePreempt = true;
+              preemptedControl = pRes?.control || null;
+              appendCleanupUnconfirmed(pRes?.cleanup_unconfirmed);
+              const nextEp = Number(pRes?.control?.epoch ?? pRes?.epoch);
+              if (Number.isFinite(nextEp)) preemptedEpoch = nextEp;
+            } catch (preemptErr) {
+              // R5-06 / R6-02: Never misclassify post-send unknown errors as unsupported capability.
+              if (isUnknownDeliveryError(preemptErr) || preemptErr?.sent === true) {
+                throw preemptErr;
+              }
+              const code = String(preemptErr?.code || '').trim().toLowerCase();
+              const isExplicitPreDispatchUnsupported = code === 'unsupported'
+                || code === 'unsupported_capability'
+                || code === 'unsupported_request'
+                || code === 'unknown_request'
+                || code === 'not_implemented'
+                || code === 'method_not_found';
+              if (!isExplicitPreDispatchUnsupported) {
+                throw preemptErr;
+              }
+            }
           }
-        };
-        if (state && state.held.size > 0) {
-          for (const m of state.held) pushMod(m);
-          state.used = true;
+          if (!usedNativePreempt && (parsedAction.softPreempt || !parsedAction.envelope)
+            && typeof deviceRuntimeAdapter.takeover === 'function') {
+            // Preserve existing human holder (e.g. L2 manual_lock); only soft-preempt Free/Agent holders.
+            if (preRec && preRec.control?.holder !== 'human') {
+              const tkRes = await deviceRuntimeAdapter.takeover({
+                target: targetModKey,
+                actor: 'human',
+                kind: 'soft',
+                ownerId,
+                cause: 'preview_human_preempt',
+                signal: context?.signal ?? null,
+              });
+              preemptedControl = tkRes?.control || null;
+              appendCleanupUnconfirmed(tkRes?.cleanup_unconfirmed);
+              const nextEp = Number(tkRes?.control?.epoch ?? tkRes?.revoked_epoch);
+              if (Number.isFinite(nextEp)) preemptedEpoch = nextEp;
+            } else if (preRec?.control) {
+              preemptedControl = preRec.control;
+              const curEp = Number(preRec.control.epoch);
+              if (Number.isFinite(curEp)) preemptedEpoch = curEp;
+            }
+          }
+          const preBeginLeaseEpoch = parsedAction.envelope?.leaseEpoch !== undefined
+            && parsedAction.envelope?.leaseEpoch !== null
+            && Number.isFinite(Number(parsedAction.envelope.leaseEpoch))
+            ? Math.max(0, Math.trunc(Number(parsedAction.envelope.leaseEpoch)))
+            : null;
+          if (isContinuousBegin) {
+            panelActiveGestures.set(panelTargetKey, {
+              targetKey: targetModKey,
+              sessionKey: panelSessionKey,
+              ownerId,
+              usedNativePreempt,
+              preBeginLeaseEpoch,
+              confirmedLeaseEpoch: preemptedEpoch,
+            });
+          } else if (usedNativePreempt) {
+            startedPulsePreempt = true;
+          }
         }
-        if (Array.isArray(ka?.modifiers)) {
-          for (const m of ka.modifiers) pushMod(m);
-        }
-        rustActions = [{ kind: 'key', keys: [...combinedMods, keyName] }];
-      } else if (parsedAction.kind === 'key_up' && Array.isArray(parsedAction.actions) && parsedAction.actions.length === 1) {
-        const ka = parsedAction.actions[0];
-        const rawKeyVal = ka?.key;
-        const keyName = rawKeyVal === ' ' ? 'Space' : String(rawKeyVal || ka?.code || '').trim();
-        const lowKey = keyName.toLowerCase();
-        const reason = String(parsedAction.reason || parsedAction.envelope?.reason || '').trim();
-        const isBulkRelease = reason === 'target_switch_release'
-          || reason === 'blur'
-          || reason === 'cancel'
-          || reason === 'pointer_cancel';
-        if (isBulkRelease) {
-          panelPendingModifiers.delete(targetModKey);
-          rustActions = [{ kind: 'release_all' }];
-          isReleaseAction = true;
-        } else if (MODIFIER_KEY_NAMES.has(lowKey)) {
-          const canon = canonicalModifierName(keyName);
-          const state = panelPendingModifiers.get(targetModKey);
-          const wasUsed = Boolean(state?.used);
-          if (state) {
-            state.held.delete(canon);
-            if (state.held.size === 0) panelPendingModifiers.delete(targetModKey);
-          }
-          if (wasUsed) {
-            return {
-              ok: true,
-              targetId: targetModKey,
-              driverBackend: 'cua-devices',
-              executed: 0,
-              released: true,
-            };
-          }
-          rustActions = [{ kind: 'key', keys: [canon] }];
-          isReleaseAction = false;
-        } else {
-          // Regular non-modifier key_up: the paired key_down already dispatched atomic ActionStep::Key.
-          return {
-            ok: true,
-            targetId: targetModKey,
-            driverBackend: 'cua-devices',
-            executed: 0,
-            released: true,
-          };
+      } else if (existingGesture && existingGesture.confirmedLeaseEpoch !== null) {
+        // H1: If MOVE/UP/key_up belongs to this active gesture and was stamped with the pre-begin
+        // leaseEpoch before the begin ACK updated the router, advance it to the confirmed begin epoch
+        // (without disabling epoch_revoked for truly stale or externally revoked epochs).
+        const envLease = parsedAction.envelope?.leaseEpoch;
+        const envLeaseNum = envLease !== undefined && envLease !== null && Number.isFinite(Number(envLease))
+          ? Math.max(0, Math.trunc(Number(envLease)))
+          : null;
+        if (
+          envLeaseNum === null
+          || (existingGesture.preBeginLeaseEpoch !== null && envLeaseNum === existingGesture.preBeginLeaseEpoch)
+        ) {
+          preemptedEpoch = existingGesture.confirmedLeaseEpoch;
         }
       }
 
       const res = await actViaDeviceRuntime({
-        targetId: earlyRequestedTargetId,
-        actions: rustActions,
-        coordinateMode: body?.inputEnvelope?.coordinateMode || body?.coordinateMode || 'normalized_1000',
+        targetId: requestedTargetRaw || targetModKey,
+        actions: parsedAction.actions,
+        coordinateMode: body.inputEnvelope?.coordinateMode || body.coordinateMode || 'normalized_1000',
         observeAfter: false,
-        requestId: body?.requestId || body?.callId || '',
-        panelEnvelope: parsedAction.envelope || null,
-        isRelease: isReleaseAction,
-        fromHumanPanel: true,
+        requestId: body.requestId || body.callId || '',
+        panelEnvelope: parsedAction.envelope,
+        preemptedEpoch,
+        preemptedControl,
+        isRelease: parsedAction.isRelease,
+        fromHumanPanel,
         settings,
-        context,
-        signal: context?.signal ?? null,
+        context: { ...context, ownerId },
+        signal: context.signal,
       });
+      appendCleanupUnconfirmed(res.cleanup_unconfirmed);
+      const finish = parsedAction.endsGesture && existingGesture && res.ok;
+      if (startedPulsePreempt || (finish && existingGesture.usedNativePreempt)) {
+        try {
+          const end = await deviceRuntimeAdapter.humanGestureEnd({
+            target: targetModKey, sessionId: panelSessionKey, cause: reason, signal: context.signal,
+          });
+          if (end.control) res.control = end.control;
+          appendCleanupUnconfirmed(end.cleanup_unconfirmed);
+        } catch (error) {
+          res.gestureEndError = redactRuntimeMessage(error.message);
+          appendCleanupUnconfirmed(res.gestureEndError);
+          deviceRuntimeAdapter.closeGestureControl?.({ target: targetModKey, sessionId: panelSessionKey });
+        }
+      }
+      if (finish) panelActiveGestures.delete(panelTargetKey);
+
+      if (collectedCleanupUnconfirmed.length > 0) {
+        res.cleanupConfirmed = false;
+        res.cleanupUnconfirmed = collectedCleanupUnconfirmed;
+        res.cleanup_unconfirmed = collectedCleanupUnconfirmed;
+      }
+
       return res;
     }
-    if (earlyTargetLooksLocal && !localCleanupConfirmed) {
-      const earlyTargetId = earlyRequestedTargetId || earlySelectedTargetId || 'local:primary';
-      const earlyLedger = getLedgerEntry(canonicalLedgerKey(earlyTargetId, knownPrimaryMonitorId || 'local:monitor-0'));
-      return localCleanupUnconfirmedResult(earlyTargetId, earlyLedger);
-    }
-    if (emergencyState.latched) {
-      return {
-        ok: false,
-        code: 'emergency_stop_latched',
-        message: 'Panel input blocked while Emergency Stop is latched.',
-        targetId: earlyRequestedTargetId || earlySelectedTargetId || null,
-        emergencyLatched: true,
-        executed: 0,
-      };
-    }
-    await ensureLocalDriverForSettings(settings);
-    let target;
-    let ledger;
-    try {
-      ({ target, ledger } = await resolveActiveTarget(requestedTargetRaw, { context, signal: context?.signal ?? null }));
-    } catch (resolveError) {
-      if (resolveError?.code === 'target_not_found'
-        || resolveError?.code === 'target_unavailable'
-        || resolveError?.code === 'window_enumeration_failed') {
-        return {
-          isError: true,
-          ...formatErrorPayload({
-            code: resolveError.code,
-            message: resolveError.message,
-            targetId: resolveError.targetId || requestedTargetRaw || selectedTargetId || null,
-            ...(resolveError.frozenSelectedTargetId ? { frozenSelectedTargetId: resolveError.frozenSelectedTargetId } : {}),
-            executed: 0,
-          }),
-        };
-      }
-      throw resolveError;
-    }
-
-    if (target.kind === 'local-window'
-      && (!hasValidBounds(target.bounds) || !Array.isArray(target.capabilities) || !target.capabilities.includes('click'))) {
-      return {
-        isError: true,
-        ok: false,
-        code: 'window_target_not_writable',
-        executed: 0,
-        targetId: target.id,
-        message: `Window target "${target.id}" has no valid bounds or cannot accept coordinate input through the active driver.`,
-      };
-    }
-
-    const kind = parsedAction.kind;
-    const actions = parsedAction.actions;
-
-    if (!target._provider && !trustedHumanPanel && (ledger.takeoverActive || isAnyLocalTakeoverActive())) {
-      return {
-        ok: false,
-        code: 'human_takeover_active',
-        message: `Panel input on local target "${target.id}" was rejected because Human Takeover is active and the caller is not a trusted panel.`,
-        targetId: target.id,
-        takeoverActive: true,
-        controlledBy: ledger.takeoverActive ? (ledger.controlledBy || 'human') : 'human',
-        lastAction: ledger.lastAction || null,
-      };
-    }
-
-    if (!target._provider && !localCleanupConfirmed) {
-      return localCleanupUnconfirmedResult(target.id, ledger);
-    }
-
-    // For atomic soft takeover on remote/phone targets, submit takeover + first-DOWN in a single RPC
-    // instead of firing a separate pre-flight takeover RPC; and never engage takeover on a release event.
-    const atomicRemoteSoftPreempt = Boolean(target._provider && parsedAction.softPreempt);
-    const needsHumanTakeoverUpgrade = !parsedAction.isRelease
-      && !atomicRemoteSoftPreempt
-      && (!ledger.takeoverActive
-        || (trustedHumanPanel && (ledger.acquiredBy !== 'human' || (target._provider && !target.providerTakeoverActive))));
-    if (needsHumanTakeoverUpgrade) {
-      const takeoverRes = await applyTakeoverAction({
-        targetId: target.id,
-        takeoverActive: true,
-        reason: parsedAction.softPreempt ? 'Soft touch takeover from Dive Preview' : 'Interactive input from Dive Preview',
-      }, context, { fromHumanPanel: trustedHumanPanel });
-      if (takeoverRes.isError) {
-        const parsed = JSON.parse(takeoverRes.output);
-        if (!target._provider) {
-          return localCleanupUnconfirmedResult(target.id, ledger);
-        }
-        return {
-          ...parsed,
-          ok: false,
-          targetId: target.id,
-          takeoverActive: ledger.takeoverActive,
-          controlledBy: ledger.controlledBy,
-        };
-      }
-      if (!target._provider && !localCleanupConfirmed) {
-        return localCleanupUnconfirmedResult(target.id, ledger);
-      }
-      if (parsedAction.softPreempt) {
-        ledger.takeoverKind = 'soft';
-      }
-    }
-
-    const logicalSize = { width: target.dimensions.width, height: target.dimensions.height };
-    const targetOrigin = target._provider ? { x: 0, y: 0 } : { x: target.bounds.x, y: target.bounds.y };
-    const { actions: resolved, lastPoint } = resolveActionsGeometry(actions, {
-      coordinateMode: 'normalized_1000',
-      zoomRelative: false,
-      logicalSize,
-      targetOrigin,
+    return deviceRuntimeUnavailablePayload(rtState, {
+      targetId: requestedTargetRaw || earlySelectedTargetId || null,
+      operation: 'panel_action',
     });
-
-    let panelPlanned = 0;
-    let panelExecuted = 0;
-    if (target._provider) {
-      const adaptedActions = adaptRemotePanelActions(actions, target);
-      if (adaptedActions.length === 0) {
-        return {
-          ok: true,
-          targetId: target.id,
-          executed: 0,
-          adaptedRelease: true,
-          takeoverActive: ledger.takeoverActive,
-          controlledBy: ledger.controlledBy,
-        };
-      }
-      let remoteRes;
-      const remotePanelBody = {
-        targetId: target.id,
-        coordinateMode: 'normalized_1000',
-        actions: adaptedActions,
-        overrideHumanTakeover: trustedHumanPanel,
-        ...(parsedAction.softPreempt ? { softTakeover: true, takeoverKind: 'soft' } : {}),
-        ...(parsedAction.envelope ? {
-          subscriptionId: parsedAction.envelope.subscriptionId,
-          epoch: parsedAction.envelope.epoch,
-          geometryRev: parsedAction.envelope.geometryRev,
-        } : {}),
-      };
-      try {
-        remoteRes = await actProviderTarget(
-          target._provider,
-          remotePanelBody,
-          {
-            signal: context?.signal,
-            fromHumanPanel: trustedHumanPanel,
-            ...(injectedRemoteActTimeoutMs !== null ? { timeoutMs: injectedRemoteActTimeoutMs } : {}),
-          },
-        );
-      } catch (err) {
-        return {
-          ok: false,
-          code: normalizeRemoteProviderErrorCode(err),
-          message: err?.message || 'Remote provider action failed.',
-          ...(err?.name ? { errorName: err.name } : {}),
-          ...(Number.isInteger(err?.status) ? { httpStatus: err.status } : {}),
-          ...(err?.remoteRequestSent !== undefined ? { remoteRequestSent: Boolean(err.remoteRequestSent) } : {}),
-          ...(err?.remoteOutcomePending ? { remoteOutcomePending: true } : {}),
-          ...(err?.domainLockHeldUntilSettled ? { domainLockHeldUntilSettled: true } : {}),
-          targetId: target.id,
-          takeoverActive: ledger.takeoverActive,
-          controlledBy: ledger.controlledBy,
-        };
-      }
-      const failedStep = Array.isArray(remoteRes?.results)
-        ? remoteRes.results.find((r) => r?.ok === false)
-        : null;
-      if (!remoteRes || remoteRes.ok === false || failedStep) {
-        return {
-          ok: false,
-          code: remoteRes?.code || failedStep?.code || 'provider_action_failed',
-          message: remoteRes?.message || remoteRes?.error || failedStep?.message || failedStep?.error || 'Remote provider action failed.',
-          ...(Number.isInteger(remoteRes?.httpStatus) ? { httpStatus: remoteRes.httpStatus } : {}),
-          targetId: target.id,
-          takeoverActive: ledger.takeoverActive,
-          controlledBy: ledger.controlledBy,
-          ...(remoteRes?.executed !== undefined ? { executed: remoteRes.executed } : {}),
-          ...(Array.isArray(remoteRes?.results) ? { results: remoteRes.results } : {}),
-        };
-      }
-      if (atomicRemoteSoftPreempt) {
-        ledger.takeoverActive = true;
-        ledger.controlledBy = 'human';
-        ledger.acquiredBy = 'human';
-        ledger.takeoverKind = 'soft';
-        ledger.takeoverReason = 'Soft touch takeover from Dive Preview';
-        ledger.takeoverUpdatedAtMs = Date.now();
-        broadcastStreamEvent({
-          type: 'takeover',
-          targetId: target.id,
-          takeoverActive: true,
-          controlledBy: 'human',
-          acquiredBy: 'human',
-          takeoverKind: 'soft',
-          reason: ledger.takeoverReason,
-          control: { holder: 'human', kind: 'soft', epoch: Number(ledger.takeoverEpoch || 0) },
-        });
-      }
-      const remotePanelResults = Array.isArray(remoteRes.results) ? remoteRes.results : [];
-      const remotePanelDryRun = Boolean(remoteRes.dryRun);
-      const remotePanelExecuted = remotePanelDryRun
-        ? 0
-        : (Number.isFinite(remoteRes.executed)
-            ? Number(remoteRes.executed)
-            : remotePanelResults.filter((r) => r?.ok !== false && r?.outcome !== 'planned' && r?.outcome?.status !== 'planned').length);
-      const remotePanelPlanned = Number.isFinite(remoteRes.planned)
-        ? Number(remoteRes.planned)
-        : (remotePanelDryRun ? Math.max(1, remotePanelResults.length || resolved.length) : 0);
-      panelExecuted += remotePanelExecuted;
-      panelPlanned += remotePanelPlanned;
-    } else {
-      const drv = getDriver();
-      await ensureDriverCapabilitiesLoaded(drv, { signal: context?.signal });
-      const rawLocalCaps = getRawDriverCapabilities(drv);
-      const autoFallbackAllowed = isAutoFallbackEnabled(drv);
-      const writeOpts = {
-        signal: context?.signal,
-        ...(trustedHumanPanel ? { fromHumanPanel: true } : {}),
-      };
-      let panelIpcExecutionMode;
-      const isPanelIpcFallbackDryRun = async () => {
-        if (panelIpcExecutionMode === undefined) {
-          panelIpcExecutionMode = await resolveIpcResidentExecutionMode(drv, settings, { signal: context?.signal });
-        }
-        return panelIpcExecutionMode === 'dry_run';
-      };
-      for (const act of resolved) {
-        const stepDrv = (autoFallbackAllowed && actionNeedsAutoFallback(act, rawLocalCaps, target, { canUseBatch: false }))
-          ? getAutoFallbackDriver()
-          : drv;
-        let stepRes = null;
-        try {
-          if (stepDrv !== drv && await isPanelIpcFallbackDryRun()) {
-            panelPlanned += 1;
-            continue;
-          }
-          if (act.kind === 'click') {
-            stepRes = await stepDrv.mouseClick({
-              screenX: act.resolvedPoint.screenX,
-              screenY: act.resolvedPoint.screenY,
-              button: act.button,
-              count: act.count,
-              modifiers: act.modifiers || [],
-            }, writeOpts);
-          } else if (act.kind === 'mouse_down') {
-            if (typeof stepDrv.mouseDown === 'function') {
-              const pt = act.resolvedPoint;
-              stepRes = await stepDrv.mouseDown({
-                hasCoords: Boolean(pt),
-                screenX: pt?.screenX || 0,
-                screenY: pt?.screenY || 0,
-                button: act.button || 'left',
-              }, writeOpts);
-            } else {
-              stepRes = { ok: false, code: 'unsupported_capability', message: 'Local driver does not support mouse_down.' };
-            }
-          } else if (act.kind === 'mouse_up') {
-            if (typeof stepDrv.mouseUp === 'function') {
-              const pt = act.resolvedPoint;
-              stepRes = await stepDrv.mouseUp({
-                hasCoords: Boolean(pt),
-                screenX: pt?.screenX || 0,
-                screenY: pt?.screenY || 0,
-                button: act.button || 'left',
-              }, writeOpts);
-            } else if (parsedAction.isRelease && typeof stepDrv.releaseAllInputs === 'function') {
-              stepRes = await stepDrv.releaseAllInputs(writeOpts);
-            } else {
-              stepRes = { ok: false, code: 'unsupported_capability', message: 'Local driver does not support mouse_up.' };
-            }
-          } else if (act.kind === 'drag') {
-            stepRes = await stepDrv.mouseDrag({
-              startX: act.resolvedStart.screenX,
-              startY: act.resolvedStart.screenY,
-              endX: act.resolvedEnd.screenX,
-              endY: act.resolvedEnd.screenY,
-              button: act.button,
-              durationMs: act.durationMs,
-            }, writeOpts);
-          } else if (act.kind === 'scroll') {
-            stepRes = await stepDrv.mouseScroll({
-              screenX: act.resolvedPoint.screenX,
-              screenY: act.resolvedPoint.screenY,
-              deltaX: act.deltaX,
-              deltaY: act.deltaY,
-            }, writeOpts);
-          } else if (act.kind === 'move') {
-            stepRes = normalizeMoveDriverResult(await stepDrv.mouseMove(act.resolvedPoint.screenX, act.resolvedPoint.screenY, writeOpts));
-          } else if (act.kind === 'key') {
-            stepRes = await stepDrv.keyChord(act.keys !== undefined ? act.keys : act.key, writeOpts);
-          } else if (act.kind === 'key_down') {
-            if (typeof stepDrv.keyDown === 'function') {
-              stepRes = await stepDrv.keyDown(act.key, writeOpts);
-            } else {
-              stepRes = await stepDrv.keyChord(act.key, writeOpts);
-            }
-          } else if (act.kind === 'key_up') {
-            if (typeof stepDrv.keyUp === 'function') {
-              stepRes = await stepDrv.keyUp(act.key, writeOpts);
-            } else if (parsedAction.reason === 'target_switch_release' && typeof stepDrv.releaseAllInputs === 'function') {
-              stepRes = await stepDrv.releaseAllInputs(writeOpts);
-            } else {
-              stepRes = { ok: true };
-            }
-          } else if (act.kind === 'type') {
-            stepRes = await stepDrv.typeText({ text: act.text, mode: act.mode || 'auto', submit: act.submit }, writeOpts);
-          } else {
-            stepRes = { ok: false, code: 'unsupported_capability', message: `Local driver does not support panel action "${act.kind}".` };
-          }
-        } catch (stepError) {
-          return {
-            ok: false,
-            code: stepError?.code || 'local_action_failed',
-            message: stepError?.message || String(stepError),
-            targetId: target.id,
-            takeoverActive: ledger.takeoverActive,
-            controlledBy: ledger.controlledBy,
-          };
-        }
-        if (isDriverStepFailure(stepRes)) {
-          if (stepRes?.blocked === true && stepRes?.code === 'uipi_elevated_window') {
-            const uipiCleanup = await releaseInputsIfSupported(stepDrv, { signal: context?.signal });
-            if (!uipiCleanup.ok && uipiCleanup.error) {
-              ledger.lastTakeoverSignalError = uipiCleanup.error;
-            }
-          }
-          const failure = describeDriverStepFailure(stepRes, 'action_blocked');
-          return {
-            ok: false,
-            code: failure.code,
-            message: failure.message,
-            targetId: target.id,
-            takeoverActive: ledger.takeoverActive,
-            controlledBy: ledger.controlledBy,
-            ...(stepRes?.outcome !== undefined ? { outcome: stepRes.outcome } : {}),
-          };
-        }
-        const panelStepOutcome = typeof stepRes?.outcome?.status === 'string'
-          ? stepRes.outcome.status.toLowerCase()
-          : (typeof stepRes?.outcome === 'string' ? stepRes.outcome.toLowerCase() : null);
-        if (panelStepOutcome === 'planned' || panelStepOutcome === 'accepted') {
-          panelPlanned += 1;
-        } else {
-          panelExecuted += 1;
-        }
-      }
-    }
-
-    const panelIsDryRunOnly = panelExecuted === 0 && panelPlanned > 0;
-    if (lastPoint && panelExecuted > 0) {
-      ledger.lastAction = {
-        kind,
-        normX: lastPoint.normX,
-        normY: lastPoint.normY,
-        startNormX: lastPoint.startNormX,
-        startNormY: lastPoint.startNormY,
-        atMs: Date.now(),
-      };
-      broadcastStreamEvent({ type: 'action', targetId: target.id, lastAction: ledger.lastAction });
-    }
-    for (const sub of liveStreamSubscribers) {
-      try {
-        sub.nudgeFrame?.(target.id);
-      } catch {}
-    }
-
-    return {
-      ok: true,
-      targetId: target.id,
-      takeoverActive: ledger.takeoverActive,
-      controlledBy: ledger.controlledBy,
-      control: {
-        holder: ledger.takeoverActive ? 'human' : 'free',
-        kind: ledger.takeoverActive ? (ledger.takeoverKind || (ledger.acquiredBy === 'agent' ? 'agent_pause' : 'manual_lock')) : 'soft',
-        epoch: Number(ledger.takeoverEpoch || 0),
-      },
-      lastAction: panelIsDryRunOnly ? null : ledger.lastAction,
-      ...(panelPlanned > 0 ? { executed: panelExecuted, planned: panelPlanned, ...(panelExecuted === 0 ? { dryRun: true } : {}) } : {}),
-    };
   }
 
   async function handlePanelRequest(action, args = {}, context = {}, options = {}) {
@@ -9219,41 +5176,11 @@ export function createDiveService({
     if (action === 'state') {
       const rtState = await resolveActiveDeviceRuntime({ signal: context?.signal });
       if (rtState.active) {
-        let snap = await deviceRuntimeAdapter.snapshot({ signal: context?.signal });
-        let inv = recordRustSnapshot(snap);
-        const rawSettingsForPolicy = context?.settings ?? rawActiveSettings;
-        if (hasExplicitControlPolicyConfig(rawSettingsForPolicy)) {
-          const syncRes = await syncRustControlPolicyForSettings(activeSettings, {
-            rawSettings: rawSettingsForPolicy,
-            snap,
-            targetKey: inv.selectedTargetId || 'local:primary',
-            signal: context?.signal,
-          });
-          if (syncRes?.error) {
-            const isUnknownDelivery = isUnknownDeliveryError(syncRes.error);
-            return {
-              ok: false,
-              code: isUnknownDelivery ? 'delivery_unknown_after_send' : (syncRes.error?.code || 'control_policy_sync_failed'),
-              ...(isUnknownDelivery ? { deliveryStatus: 'unknown', remoteRequestSent: true } : {}),
-              message: redactRuntimeMessage(syncRes.error?.message || String(syncRes.error)),
-            };
-          }
-          if (syncRes?.synced) {
-            try {
-              snap = await deviceRuntimeAdapter.snapshot({ signal: context?.signal });
-              inv = recordRustSnapshot(snap);
-            } catch (refreshErr) {
-              const isUnknownDelivery = isUnknownDeliveryError(refreshErr);
-              return {
-                ok: false,
-                code: isUnknownDelivery ? 'delivery_unknown_after_send' : (refreshErr?.code || 'snapshot_refresh_failed'),
-                ...(isUnknownDelivery ? { deliveryStatus: 'unknown', remoteRequestSent: true } : {}),
-                message: redactRuntimeMessage(refreshErr?.message || String(refreshErr)),
-              };
-            }
-          }
-        }
-        const activeTarget = inv.targets.find((t) => t.id === inv.selectedTargetId) || null;
+        const scope = resolveCallScope(context);
+        const snap = await deviceRuntimeAdapter.snapshot({ scope, signal: context?.signal });
+        const inv = recordRustSnapshot(snap);
+        const effectiveSelected = (scope !== 'default' ? getSelectedTargetForScope(context) : null) || inv.selectedTargetId;
+        const activeTarget = inv.targets.find((t) => t.id === effectiveSelected) || null;
         const caps = getAdapterNegotiatedCapabilities();
         return {
           ok: true,
@@ -9265,12 +5192,13 @@ export function createDiveService({
             transientCredentials: caps.transientCredentials,
             screenV2: caps.screenV2,
             watch: caps.watch,
+            humanPreempt: Boolean(caps.humanPreempt),
             observeGridOverlay: Boolean(caps.observeGridOverlay),
           },
           ...(getDeviceRuntimeDiagnostics() ? { deviceRuntime: getDeviceRuntimeDiagnostics() } : {}),
           emergencyLatched: emergencyState.latched,
           emergencyEpoch: emergencyState.epoch,
-          selectedTargetId: inv.selectedTargetId,
+          selectedTargetId: effectiveSelected,
           targets: inv.targets,
           providers: [],
           takeoverActive: Boolean(activeTarget?.takeoverActive),
@@ -9279,105 +5207,55 @@ export function createDiveService({
           rustBridgeAvailable: true,
         };
       }
-      const stateSettings = normalizeDiveSettings(context?.settings ?? activeSettings);
-      const stateDriver = await ensureLocalDriverForSettings(stateSettings);
-      const inv = await collectAllTargets({
-        context,
-        fast: Boolean(body.fast),
-        providerTimeoutMs: FAST_PROVIDER_TARGETS_TIMEOUT_MS,
+      return { ...deviceRuntimeUnavailablePayload(rtState, { operation: 'state' }), capabilities: getAdapterNegotiatedCapabilities() };
+    }
+
+    if (action === 'setControlPolicy' || action === 'set_control_policy') {
+      const rtState = await resolveActiveDeviceRuntime({ signal: context?.signal });
+      if (!rtState.active) {
+        return {
+          ok: false,
+          code: 'device_runtime_unavailable',
+          message: 'Control policy updates require an active Rust cua-devices runtime.',
+        };
+      }
+      const rawPolicyInput = body.policy && typeof body.policy === 'object' ? body.policy : body;
+      const explicitPatch = parseExplicitControlPolicyPatch(rawPolicyInput);
+      const targetKey = body.targetId || body.target || getSelectedTargetForScope(context) || selectedTargetId || 'local:primary';
+      const syncRes = await syncRustControlPolicy({
+        policyPatch: explicitPatch,
+        targetKey,
+        signal: context?.signal,
       });
-      const activeTarget = inv.targets.find((t) => t.id === inv.selectedTargetId) || inv.targets[0];
-      const ledger = activeTarget ? getLedgerEntry(canonicalLedgerKey(activeTarget.id, inv.primaryMonitorId)) : null;
-      const fallbackCoexistence = {
-        operationMode: stateSettings.operationMode,
-        autoYield: stateSettings.autoYield,
-        takeoverThresholdPx: stateSettings.effectiveTakeoverThresholdPx,
-      };
-      const buildStatusFailure = (message) => ({
-        ok: false,
-        code: 'driver_status_failed',
-        message,
-        driverBackend: getDriverBackend(),
-        coexistence: null,
-        selectedTargetId: inv.selectedTargetId,
-        targets: inv.targets.map(stripInternalTargetFields),
-        providers: inv.providers,
-        virtualScreen: inv.virtualScreen,
-        takeoverActive: Boolean(ledger?.takeoverActive),
-        controlledBy: ledger?.controlledBy || 'agent',
-        takeoverReason: ledger?.takeoverReason || null,
-        sessionState: null,
-        lastAction: ledger?.lastAction || null,
-      });
-      let coexistence = { ...fallbackCoexistence };
-      let coreSessionState = null;
-      if (typeof stateDriver?.status === 'function') {
-        let statusResult;
+      if (syncRes?.error) {
+        const isUnknownDelivery = !syncRes.readFailed && isUnknownDeliveryError(syncRes.error);
+        return {
+          ok: false,
+          code: isUnknownDelivery ? 'delivery_unknown_after_send' : (syncRes.error?.code || 'control_policy_sync_failed'),
+          ...(isUnknownDelivery ? { deliveryStatus: 'unknown', remoteRequestSent: true } : {}),
+          message: redactRuntimeMessage(syncRes.error?.message || String(syncRes.error)),
+        };
+      }
+      let snap = null;
+      if (syncRes?.synced) {
         try {
-          statusResult = await stateDriver.status({ signal: context?.signal });
-        } catch (statusError) {
-          return buildStatusFailure(statusError?.message || String(statusError));
-        }
-        if (!statusResult || typeof statusResult !== 'object' || statusResult.ok === false) {
-          return buildStatusFailure(statusResult?.message || statusResult?.error || 'driver status unavailable');
-        }
-        const co = statusResult?.coexistence && typeof statusResult.coexistence === 'object'
-          ? statusResult.coexistence
-          : statusResult;
-        const rawMode = co?.operation_mode ?? co?.operationMode;
-        if (['preferred', 'background_strict', 'foreground', 'isolated'].includes(rawMode)) {
-          coexistence.operationMode = rawMode;
-        }
-        const rawAutoYield = co?.auto_yield ?? co?.autoYield;
-        if (typeof rawAutoYield === 'boolean') {
-          coexistence.autoYield = rawAutoYield;
-        }
-        const rawThreshold = Number(co?.deadband_px ?? co?.deadbandPx ?? co?.takeoverThresholdPx ?? co?.takeover_threshold_px);
-        if (Number.isFinite(rawThreshold)) {
-          coexistence.takeoverThresholdPx = Math.max(0, Math.round(rawThreshold));
-        }
-        coreSessionState = extractCoreSessionState(statusResult);
-        if (CORE_STOPPED_STATES.has(coreSessionState)) {
-          markLocalTakeoverLocked({
-            reason: 'Core session stopped',
-            targetId: activeTarget?.id || null,
-            ledger: activeTarget && !activeTarget._provider ? ledger : null,
-          });
+          snap = await deviceRuntimeAdapter.snapshot({ scope: resolveCallScope(context), signal: context?.signal });
+          recordRustSnapshot(snap);
+        } catch (refreshErr) {
+          const isUnknownDelivery = isUnknownDeliveryError(refreshErr);
+          return {
+            ok: false,
+            code: isUnknownDelivery ? 'delivery_unknown_after_send' : (refreshErr?.code || 'snapshot_refresh_failed'),
+            ...(isUnknownDelivery ? { deliveryStatus: 'unknown', remoteRequestSent: true } : {}),
+            message: redactRuntimeMessage(refreshErr?.message || String(refreshErr)),
+          };
         }
       }
-      const coreStopped = CORE_STOPPED_STATES.has(coreSessionState);
-      const takeoverActive = Boolean(ledger?.takeoverActive || coreStopped);
-      const liveInv = overlayLiveLedger(inv);
-      const strippedTargets = liveInv.targets.map(stripInternalTargetFields);
-      const snapshot = projectLegacyInventoryToSnapshot({
-        ...liveInv,
-        targets: strippedTargets,
-        emergencyLatched: emergencyState.latched,
-        emergencyEpoch: emergencyState.epoch,
-      });
       return {
         ok: true,
-        snapshot,
-        capabilities: {
-          emergencyStop: false,
-          lifecycle: false,
-          windowRescue: false,
-        },
-        ...(getDeviceRuntimeDiagnostics() ? { deviceRuntime: getDeviceRuntimeDiagnostics() } : {}),
-        emergencyLatched: emergencyState.latched,
-        emergencyEpoch: emergencyState.epoch,
-        selectedTargetId: inv.selectedTargetId,
-        targets: strippedTargets,
-        providers: inv.providers,
-        virtualScreen: inv.virtualScreen,
-        takeoverActive,
-        controlledBy: takeoverActive ? 'human' : (ledger?.controlledBy || 'agent'),
-        takeoverReason: ledger?.takeoverReason || (coreStopped ? 'Core session stopped' : null),
-        coexistence,
-        driverBackend: getDriverBackend(),
-        rustBridgeAvailable: getDriverBackend() === 'rust-bridge' || Boolean(activeDriverSelection?.probe?.found),
-        sessionState: coreSessionState,
-        lastAction: ledger?.lastAction || null,
+        synced: Boolean(syncRes?.synced),
+        ...(syncRes?.control ? { control: syncRes.control } : {}),
+        ...(snap ? { snapshot: snap } : {}),
       };
     }
 
@@ -9398,17 +5276,7 @@ export function createDiveService({
         reason: body.reason || (nextActive ? 'Locked from Dive Preview' : null),
         ...(body.retryCleanup === true ? { retryCleanup: true } : {}),
       }, context, { fromHumanPanel });
-      const parsed = JSON.parse(res.output);
-      if (parsed && typeof parsed === 'object' && parsed.ok !== false) {
-        const ctrlKind = parsed.takeoverActive ? (body.kind === 'soft' ? 'soft' : 'manual_lock') : 'soft';
-        parsed.control = {
-          holder: parsed.takeoverActive ? 'human' : 'free',
-          kind: ctrlKind,
-          epoch: Number(parsed.epoch || 0),
-          cause: parsed.reason || null,
-        };
-      }
-      return parsed;
+      return JSON.parse(res.output);
     }
 
     if (action === 'lifecycle') {
@@ -9570,8 +5438,8 @@ export function createDiveService({
       try {
         obs = await captureTargetObservation({
           targetId: body.targetId,
-          maxWidth: body.maxWidth || 1280,
-          maxHeight: body.maxHeight || 900,
+          ...(body.maxWidth !== undefined ? { maxWidth: body.maxWidth } : {}),
+          ...(body.maxHeight !== undefined ? { maxHeight: body.maxHeight } : {}),
           overlay: 'none',
           context,
           recordObservation: false,
@@ -9593,7 +5461,6 @@ export function createDiveService({
             obs.logicalSize,
           )
         : null;
-      if (obs.providerId === 'cua-devices') {
         return {
           ok: true,
           targetId: obs.targetId,
@@ -9602,27 +5469,11 @@ export function createDiveService({
           logicalSize: obs.logicalSize,
           cursorNorm,
           foregroundWindow: obs.foregroundWindow,
-          takeoverActive: Boolean(obs.takeoverActive),
-          controlledBy: obs.controlledBy || 'agent',
+          takeoverActive: obs.takeoverActive,
+          controlledBy: obs.controlledBy,
           lastAction: null,
           capturedAtMs: obs.capturedAtMs,
         };
-      }
-      const inv = fastSummaryCache.value || await collectAllTargets({ context, fast: true });
-      const ledger = getLedgerEntry(canonicalLedgerKey(obs.targetId, inv.primaryMonitorId));
-      return {
-        ok: true,
-        targetId: obs.targetId,
-        dataUrl: `data:image/png;base64,${obs.imageBase64}`,
-        imageSize: obs.imageSize,
-        logicalSize: obs.logicalSize,
-        cursorNorm,
-        foregroundWindow: obs.foregroundWindow,
-        takeoverActive: ledger.takeoverActive,
-        controlledBy: ledger.controlledBy,
-        lastAction: ledger.lastAction,
-        capturedAtMs: obs.capturedAtMs,
-      };
     }
 
     if (action === 'action') {
@@ -9653,9 +5504,10 @@ export function createDiveService({
     const body = args && typeof args === 'object' ? args : {};
     const rtState = await resolveActiveDeviceRuntime({ signal: session.signal });
     if (rtState.active && typeof deviceRuntimeAdapter.subscribeScreen === 'function' && deviceRuntimeAdapter.supportsScreenStream?.()) {
-      const snap = await deviceRuntimeAdapter.snapshot({ signal: session.signal });
+      const scope = resolveCallScope(context);
+      const snap = await deviceRuntimeAdapter.snapshot({ scope, signal: session.signal });
       recordRustSnapshot(snap);
-      let currentRecord = findSnapshotTargetRecord(snap, body.targetId || selectedTargetId || null);
+      let currentRecord = findSnapshotTargetRecord(snap, body.targetId || getSelectedTargetForScope(context) || selectedTargetId || null);
       if (!currentRecord) {
         const err = new Error(body.targetId
           ? `Target "${body.targetId}" was not found in the active Rust cua-devices catalog.`
@@ -9666,12 +5518,15 @@ export function createDiveService({
 
       const baseOffer = encodeScreenOfferToRust({
         offers: body.offers,
-        maxEdge: body.maxEdge ?? body.maxWidth ?? 1280,
-        fps: body.fps ?? 16,
+        maxEdge: body.maxEdge ?? body.maxWidth ?? null,
+        fps: body.fps ?? null,
         bitrate: body.bitrate,
         maxBufferedFrames: body.maxBufferedFrames,
         maxBufferedBytes: body.maxBufferedBytes,
       });
+      const maxBufferedBytes = body.maxBufferedBytes !== undefined && Number.isFinite(Number(body.maxBufferedBytes))
+        ? Math.max(0, Math.round(Number(body.maxBufferedBytes)))
+        : Math.round(1.5 * 1024 * 1024);
 
       let closed = false;
       let paused = false;
@@ -9681,6 +5536,29 @@ export function createDiveService({
       let activeRustStream = null;
       let currentTargetKey = currentRecord.key;
       let currentEpoch = 0;
+      let currentSubscriptionId = null;
+      let streamSessionId;
+
+      const releaseStreamSessionGestures = (reason) => {
+        for (const [k, gesture] of panelActiveGestures) {
+          if (gesture.sessionKey !== streamSessionId) continue;
+          panelActiveGestures.delete(k);
+          if (gesture.usedNativePreempt) {
+            // Rust end_gesture flushes just this owner on control EOF, including under ManualLock.
+            deviceRuntimeAdapter.closeGestureControl?.({ target: gesture.targetKey, sessionId: gesture.sessionKey });
+          } else {
+            void actViaDeviceRuntime({
+              targetId: gesture.targetKey, actions: [{ kind: 'release_all' }], observeAfter: false,
+              isRelease: true, fromHumanPanel: true, context: { ...context, ownerId: gesture.ownerId },
+            }).then((res) => {
+              if (!res.ok || res.cleanupConfirmed === false) {
+                broadcastStreamEvent({ type: 'cleanupUnconfirmed', targetId: gesture.targetKey, reason,
+                  cleanupConfirmed: false, cleanup_unconfirmed: res.cleanup_unconfirmed || [res.message] });
+              }
+            }).catch((error) => console.error('Dive input release failed', error));
+          }
+        }
+      };
 
       const teardownActiveSub = () => {
         subGeneration += 1;
@@ -9698,17 +5576,45 @@ export function createDiveService({
         }
       };
 
-      const dispatchTranslatedFrame = (translated) => {
+      const waitForDownstreamReady = async () => {
+        if (closed || session.signal?.aborted) return;
+        if (maxBufferedBytes <= 0 || typeof session.bufferedAmount !== 'function') return;
+        while (!closed && !session.signal?.aborted && session.bufferedAmount() > maxBufferedBytes) {
+          if (typeof session.waitDrain === 'function') {
+            await session.waitDrain(session.signal);
+          } else {
+            await sleepMs(8, session.signal).catch(() => {});
+          }
+        }
+      };
+
+      const dispatchTranslatedFrame = async (translated) => {
         if (closed || !translated) return;
         if (translated.kind === 'binary') {
-          session.sendBinary(translated.bytes);
+          await waitForDownstreamReady();
+          if (closed || session.signal?.aborted) return;
+          const sendRes = session.sendBinary(translated.bytes);
+          if (sendRes && typeof sendRes.then === 'function') {
+            await sendRes;
+          }
+          await waitForDownstreamReady();
           return;
         }
         if (translated.kind === 'control' && translated.message) {
           if (translated.message.type === 'ready' && translated.message.epoch !== undefined) {
             currentEpoch = Number(translated.message.epoch) >>> 0;
+            if (translated.message.subscriptionId) {
+              if (currentSubscriptionId && currentSubscriptionId !== String(translated.message.subscriptionId)) {
+                panelSubscriptionSessionMap.delete(currentSubscriptionId);
+              }
+              currentSubscriptionId = String(translated.message.subscriptionId);
+              panelSubscriptionSessionMap.set(currentSubscriptionId, streamSessionId);
+            }
           }
-          session.sendText(translated.message);
+          const sendRes = session.sendText(translated.message);
+          if (sendRes && typeof sendRes.then === 'function') {
+            await sendRes;
+          }
         }
       };
 
@@ -9717,6 +5623,8 @@ export function createDiveService({
         let sawTerminal = false;
         try {
           while (!closed && myGen === subGeneration && !session.signal?.aborted) {
+            await waitForDownstreamReady();
+            if (closed || myGen !== subGeneration || session.signal?.aborted) break;
             const next = await rustStream.next();
             if (next.done) {
               if (!closed && !paused && myGen === subGeneration && !session.signal?.aborted && !sawTerminal) {
@@ -9748,7 +5656,7 @@ export function createDiveService({
               if (msgType === 'ready') sawReady = true;
               if (msgType === 'lost' || msgType === 'closed') sawTerminal = true;
             }
-            dispatchTranslatedFrame(next.value);
+            await dispatchTranslatedFrame(next.value);
           }
         } catch (err) {
           if (!closed && myGen === subGeneration && !session.signal?.aborted && !err?.aborted) {
@@ -9763,7 +5671,8 @@ export function createDiveService({
           }
         } finally {
           if (activeRustStream === rustStream) {
-            try { rustStream.close?.(); } catch {}
+            releaseStreamSessionGestures('stream_eof');
+            rustStream.close?.();
             activeRustStream = null;
           }
         }
@@ -9771,6 +5680,7 @@ export function createDiveService({
 
       const openRustSubscription = async (targetRecord, runtimeInstance, { awaitReady = false } = {}) => {
         teardownActiveSub();
+        streamSessionId = `${resolvePanelSessionKey(body, context, 'panel')}:${randomUUID()}`;
         if (closed || session.signal?.aborted) return null;
         const myGen = ++subGeneration;
         const subAbort = new AbortController();
@@ -9791,6 +5701,8 @@ export function createDiveService({
         const rustStream = deviceRuntimeAdapter.subscribeScreen({
           binding,
           offer: baseOffer,
+          sessionId: streamSessionId,
+          includeHostToken: true,
           signal: subAbort.signal,
         });
         activeRustStream = rustStream;
@@ -9817,6 +5729,13 @@ export function createDiveService({
             if (msgType === 'ready') {
               readyMsg = next.value.message;
               currentEpoch = Number(readyMsg.epoch || 0) >>> 0;
+              if (readyMsg.subscriptionId) {
+                if (currentSubscriptionId && currentSubscriptionId !== String(readyMsg.subscriptionId)) {
+                  panelSubscriptionSessionMap.delete(currentSubscriptionId);
+                }
+                currentSubscriptionId = String(readyMsg.subscriptionId);
+                panelSubscriptionSessionMap.set(currentSubscriptionId, streamSessionId);
+              }
               break;
             }
             if (msgType === 'lost' || msgType === 'closed') {
@@ -9824,9 +5743,9 @@ export function createDiveService({
               err.code = msgType === 'lost' ? 'stream_lost_before_ready' : 'stream_closed_before_ready';
               throw err;
             }
-            dispatchTranslatedFrame(next.value);
+            await dispatchTranslatedFrame(next.value);
           } else {
-            dispatchTranslatedFrame(next.value);
+            await dispatchTranslatedFrame(next.value);
           }
         }
         if (!readyMsg) {
@@ -9842,6 +5761,10 @@ export function createDiveService({
         if (closed) return;
         closed = true;
         session.signal?.removeEventListener?.('abort', cleanup);
+        releaseStreamSessionGestures('stream_closed');
+        if (currentSubscriptionId) {
+          panelSubscriptionSessionMap.delete(currentSubscriptionId);
+        }
         teardownActiveSub();
         liveStreamSubscribers.delete(subscriber);
       };
@@ -9909,11 +5832,13 @@ export function createDiveService({
               if (!nextKey) return;
               void (async () => {
                 try {
+                  releaseStreamSessionGestures('target_switch_release');
                   const selReceipt = await deviceRuntimeAdapter.lifecycle({
                     target: nextKey,
                     op: 'select',
                     owner: resolveCallOwner(context, 'dive-preview'),
                     callId: resolveCallId('', 'panel-bind'),
+                    scope,
                     signal: session.signal,
                   });
                   if (isLifecycleReceiptFailure(selReceipt)) {
@@ -9930,7 +5855,7 @@ export function createDiveService({
                     }
                     return;
                   }
-                  const nextSnap = await deviceRuntimeAdapter.snapshot({ signal: session.signal });
+                  const nextSnap = await deviceRuntimeAdapter.snapshot({ scope, signal: session.signal });
                   recordRustSnapshot(nextSnap);
                   const nextRec = findSnapshotTargetRecord(nextSnap, nextKey);
                   if (!nextRec) {
@@ -9947,7 +5872,7 @@ export function createDiveService({
                   }
                   currentRecord = nextRec;
                   currentTargetKey = nextRec.key;
-                  selectedTargetId = nextRec.key;
+                  setSelectedTargetForScope(nextRec.key, context);
                   if (!paused && !closed) {
                     await openRustSubscription(nextRec, nextSnap.runtime_instance, { awaitReady: false });
                   }
@@ -10046,15 +5971,22 @@ export function createDiveService({
       };
     }
 
-    let currentTargetId = body.targetId || selectedTargetId || 'local:primary';
-    const maxWidth = Math.min(5120, Math.max(320, Math.round(Number(body.maxWidth) || 1280)));
-    const reqFps = Number(body.fps) || 16;
-    const intervalMs = Math.min(2000, Math.max(16, Math.round(1000 / Math.min(60, Math.max(1, reqFps)))));
+    let currentTargetId = body.targetId || getSelectedTargetForScope(context) || selectedTargetId || 'local:primary';
+    const maxWidth = body.maxWidth !== undefined && body.maxWidth !== null && Number.isFinite(Number(body.maxWidth))
+      ? Math.max(0, Math.round(Number(body.maxWidth)))
+      : undefined;
+    const maxHeight = body.maxHeight !== undefined && body.maxHeight !== null && Number.isFinite(Number(body.maxHeight))
+      ? Math.max(0, Math.round(Number(body.maxHeight)))
+      : undefined;
+    const reqFps = body.fps !== undefined && body.fps !== null && Number.isFinite(Number(body.fps))
+      ? Number(body.fps)
+      : 30;
+    const intervalMs = reqFps > 0 ? Math.max(1, Math.round(1000 / reqFps)) : 0;
     const maxBufferedBytes = body.maxBufferedBytes !== undefined && Number.isFinite(Number(body.maxBufferedBytes))
       ? Math.max(0, Math.round(Number(body.maxBufferedBytes)))
       : Math.round(1.5 * 1024 * 1024);
 
-    const { target, ledger } = await resolveActiveTarget(currentTargetId, {
+    const { target } = await resolveActiveTarget(currentTargetId, {
       context,
       signal: session.signal,
       fast: true,
@@ -10128,6 +6060,7 @@ export function createDiveService({
         return;
       }
       inFlight = true;
+      const captureStartedAtMs = Date.now();
       const frameTargetId = currentTargetId;
       const epochAtStart = targetEpoch;
       const nudgeSeqAtStart = pendingNudgeSeq;
@@ -10143,8 +6076,8 @@ export function createDiveService({
       try {
         const obs = await captureTargetObservation({
           targetId: frameTargetId,
-          maxWidth,
-          maxHeight: 1080,
+          ...(maxWidth !== undefined ? { maxWidth } : {}),
+          ...(maxHeight !== undefined ? { maxHeight } : {}),
           overlay: 'none',
           format: 'jpeg',
           quality: 82,
@@ -10252,7 +6185,9 @@ export function createDiveService({
           inFlight = false;
           if (!closed && !paused && !session.signal?.aborted) {
             const hasPendingNudge = pendingNudgeSeq > satisfiedNudgeSeq;
-            const nextDelay = captureSucceeded && hasPendingNudge ? 16 : intervalMs;
+            const elapsedMs = Date.now() - captureStartedAtMs;
+            const remainingIntervalMs = Math.max(0, intervalMs - elapsedMs);
+            const nextDelay = captureSucceeded && hasPendingNudge ? Math.min(16, remainingIntervalMs) : remainingIntervalMs;
             scheduleNextFrame(nextDelay);
           }
         }
@@ -10294,7 +6229,6 @@ export function createDiveService({
       }
       inFlight = false;
       if (!closed) {
-        const nextLedger = getLedgerEntry(canonicalLedgerKey(nextId, knownPrimaryMonitorId || 'local:monitor-0'));
         const dims = resolvedTarget?.dimensions;
         session.sendText({
           type: 'bound',
@@ -10313,9 +6247,7 @@ export function createDiveService({
                 },
               }
             : {}),
-          takeoverActive: Boolean(nextLedger?.takeoverActive),
-          controlledBy: nextLedger?.controlledBy || 'agent',
-          control: buildStreamControlSnapshot(resolvedTarget, nextLedger),
+          control: resolvedTarget.control ?? null,
         });
       }
       if (!closed && !paused) {
@@ -10336,9 +6268,7 @@ export function createDiveService({
         width: target.dimensions.width,
         height: target.dimensions.height,
         scaleFactor: target.dimensions.scaleFactor || 1,
-        takeoverActive: ledger.takeoverActive,
-        controlledBy: ledger.controlledBy,
-        control: buildStreamControlSnapshot(target, ledger),
+        control: target.control ?? null,
       },
       onText(rawText) {
         try {
@@ -10479,7 +6409,25 @@ export function createDiveService({
     };
   }
 
+  let serviceDisposePromise = null;
+  let activationSignal = null;
+  let activeGeneration = null;
+  function onActivationAbort() {
+    void dispose().catch((error) => console.error('Dive service cleanup failed', error));
+  }
+
   async function activate(appContext = {}) {
+    if (serviceDisposePromise) await serviceDisposePromise;
+    serviceDisposePromise = null;
+    activationSignal?.removeEventListener('abort', onActivationAbort);
+    if (activeGeneration !== deviceRuntimeAdapter?.bindingGeneration) {
+      panelActiveGestures.clear();
+      panelSubscriptionSessionMap.clear();
+      rustLastFrameRefs.clear();
+      rustSnapshotCache.value = null;
+      rustSnapshotCache.raw = null;
+      activeGeneration = deviceRuntimeAdapter?.bindingGeneration;
+    }
     if (appContext.dataDir) activeDataDir = appContext.dataDir;
     if (appContext.settings) {
       rawActiveSettings = appContext.settings;
@@ -10489,49 +6437,76 @@ export function createDiveService({
     await ensureLocalDriverForSettings(activeSettings);
     await ensureSelectionLoaded({ kikiHome: appContext.userHome ? path.join(appContext.userHome, '.kiki') : undefined });
     if (deviceRuntimeAdapter?.isMounted?.()) {
-      const rt = await resolveActiveDeviceRuntime({ signal: appContext.signal }).catch(() => null);
-      if (rt?.active && hasExplicitControlPolicyConfig(appContext.settings)) {
-        await syncRustControlPolicyForSettings(activeSettings, {
-          rawSettings: appContext.settings,
-          signal: appContext.signal,
-        });
-      }
+      await resolveActiveDeviceRuntime({ signal: appContext.signal }).catch(() => null);
     }
-    appContext.signal?.addEventListener?.('abort', () => {
-      void dispose();
-    }, { once: true });
+    activationSignal = appContext.signal;
+    activationSignal?.addEventListener('abort', onActivationAbort, { once: true });
+    if (activationSignal?.aborted) return dispose();
     return { ok: true };
   }
 
-  async function dispose() {
-    for (const child of activeOperatorFollowChildren.keys()) {
-      // Gently close follow observer CLI processes only; never tree-kill a shared daemon.
-      try { child.kill(); } catch {}
+  function dispose() {
+    if (serviceDisposePromise) {
+      return serviceDisposePromise;
     }
-    activeOperatorFollowChildren.clear();
-    if (ownsOperatorMcpPool) {
-      await operatorMcpPool.dispose();
-    }
-    for (const sub of Array.from(liveStreamSubscribers)) {
-      try { sub.sendMeta?.({ type: 'closing' }); } catch {}
-      try { sub.close?.(); } catch {}
-    }
-    liveStreamSubscribers.clear();
-    rustLastFrameRefs.clear();
-    rustSnapshotCache.value = null;
-    rustSnapshotCache.raw = null;
-    rustSnapshotCache.at = 0;
-    rustSnapshotCache.runtimeInstance = null;
-    panelPendingModifiers.clear();
-    try { deviceRuntimeAdapter?.dispose?.(); } catch {}
-    await disposeAutoFallbackDriver();
-    if (driver) {
-      const d = driver;
-      driver = null;
-      activeDriverSelection = null;
-      activeDriverKind = null;
-      await d.dispose();
-    }
+    serviceDisposePromise = (async () => {
+      activationSignal?.removeEventListener('abort', onActivationAbort);
+      activationSignal = null;
+      const cleanupErrors = [];
+      for (const child of activeOperatorFollowChildren.keys()) {
+        // Gently close follow observer CLI processes only; never tree-kill a shared daemon.
+        try { child.kill(); } catch {}
+      }
+      activeOperatorFollowChildren.clear();
+      if (ownsOperatorMcpPool) {
+        try {
+          await operatorMcpPool.dispose();
+        } catch (err) {
+          cleanupErrors.push(err);
+        }
+      }
+      for (const sub of Array.from(liveStreamSubscribers)) {
+        try { sub.sendMeta?.({ type: 'closing' }); } catch {}
+        try { sub.close?.(); } catch {}
+      }
+      liveStreamSubscribers.clear();
+      rustLastFrameRefs.clear();
+      selectedTargetByScope.clear();
+      scopedLastObservations.clear();
+      rustSnapshotCache.value = null;
+      rustSnapshotCache.raw = null;
+      rustSnapshotCache.at = 0;
+      rustSnapshotCache.runtimeInstance = null;
+      panelActiveGestures.clear();
+      panelSubscriptionSessionMap.clear();
+      if (typeof deviceRuntimeAdapter?.dispose === 'function') {
+        try {
+          await deviceRuntimeAdapter.dispose();
+        } catch (err) {
+          cleanupErrors.push(err);
+        }
+      }
+      try {
+        await disposeAutoFallbackDriver();
+      } catch (err) {
+        cleanupErrors.push(err);
+      }
+      if (driver) {
+        const d = driver;
+        driver = null;
+        activeDriverSelection = null;
+        activeDriverKind = null;
+        try {
+          await d.dispose();
+        } catch (err) {
+          cleanupErrors.push(err);
+        }
+      }
+      if (cleanupErrors.length > 0) {
+        throw cleanupErrors[0];
+      }
+    })();
+    return serviceDisposePromise;
   }
 
   function formatOperatorRequestErrorResult(requestError) {
@@ -10552,10 +6527,18 @@ export function createDiveService({
   }
 
   async function runOperatorTargetPreChecks(scope, { settings, context, signal }) {
+    const isReadOnlyObserve = scope?.isObserveOnly === true
+      && !scope.writesLocal
+      && !(Array.isArray(scope.remoteTargets) && scope.remoteTargets.some((r) => r?.writes))
+      && !(scope.writeResourceKeys instanceof Set && scope.writeResourceKeys.size > 0);
     const rtState = await resolveActiveDeviceRuntime({ signal });
     if (rtState.active) {
       const snap = await deviceRuntimeAdapter.snapshot({ signal });
       recordRustSnapshot(snap);
+      // D-05: Emergency Stop blocks write contracts, NEVER read-only mode="observe".
+      if (isReadOnlyObserve) {
+        return null;
+      }
       if (snap?.emergency_latched) {
         return formatOperatorRequestErrorResult({
           error: 'emergency_stop_latched',
@@ -10571,7 +6554,8 @@ export function createDiveService({
         }
         const lockedLocal = (Array.isArray(snap?.records) ? snap.records : []).find(
           (r) => (r.kind === 'local_display' || r.kind === 'local_window' || String(r.key || '').startsWith('local:'))
-            && (r.control?.holder === 'human' || r.control?.kind === 'agent_pause'),
+            && ((r.control?.holder === 'human' && (r.control?.kind !== 'soft' || r.control?.policy?.last_actor_wins === false))
+              || r.control?.kind === 'agent_pause'),
         );
         if (lockedLocal) {
           return formatOperatorRequestErrorResult({
@@ -10585,7 +6569,8 @@ export function createDiveService({
       for (const remoteRef of scope.remoteTargets) {
         if (!remoteRef.targetId || remoteRef.targetId.toLowerCase() === 'auto' || !remoteRef.writes) continue;
         const rec = findSnapshotTargetRecord(snap, remoteRef.targetId);
-        if (rec && (rec.control?.holder === 'human' || rec.control?.kind === 'agent_pause')) {
+        if (rec && ((rec.control?.holder === 'human' && (rec.control?.kind !== 'soft' || rec.control?.policy?.last_actor_wins === false))
+          || rec.control?.kind === 'agent_pause')) {
           return formatOperatorRequestErrorResult({
             error: 'human_takeover_active',
             detail: rec.control?.cause
@@ -10597,74 +6582,18 @@ export function createDiveService({
       return null;
     }
 
-    if (scope.touchesLocal) {
-      if (!localCleanupConfirmed) {
-        return formatOperatorRequestErrorResult({
-          error: 'takeover_cleanup_unconfirmed',
-          detail: 'Operator task blocked: previous local stop/input-release cleanup is unconfirmed.',
-        });
-      }
-      if (scope.writesLocal && isAnyLocalTakeoverActive()) {
-        const lockedEntry = getActiveLocalTakeoverLedger();
-        return formatOperatorRequestErrorResult({
-          error: 'human_takeover_active',
-          detail: lockedEntry?.takeoverReason
-            ? `Operator task blocked: local desktop is locked under Human Takeover (${lockedEntry.takeoverReason}).`
-            : 'Operator task blocked: local desktop is currently locked under Human Takeover.',
-        });
-      }
-      if (scope.writesLocal && settings.operationMode === 'background_strict') {
-        return formatOperatorRequestErrorResult({
-          error: 'background_strict_denied',
-          detail: 'Operator task denied: operationMode is background_strict, so local desktop writes are disabled.',
-        });
-      }
+    // The Operator CLI can cold-start the daemon; only its runtime can arbitrate the write.
+    if (!isReadOnlyObserve && emergencyState.latched) {
+      return formatOperatorRequestErrorResult({
+        error: 'emergency_stop_latched',
+        detail: 'Operator task blocked: Emergency Stop is latched.',
+      });
     }
-
-    for (const remoteRef of scope.remoteTargets) {
-      if (!remoteRef.targetId || remoteRef.targetId.toLowerCase() === 'auto' || !remoteRef.writes) continue;
-      const existingLedger = targetLedger.get(remoteRef.targetId);
-      if (existingLedger?.takeoverActive && existingLedger.acquiredBy === 'agent') {
-        return formatOperatorRequestErrorResult({
-          error: 'human_takeover_active',
-          detail: `Operator task blocked: remote target "${remoteRef.targetId}" is locked under Human Takeover.`,
-        });
-      }
-      let liveChecked = false;
-      try {
-        const remoteLookup = await resolveRemoteTarget(remoteRef.targetId, {
-          context,
-          signal,
-          fast: false,
-        });
-        if (remoteLookup?.target) {
-          liveChecked = true;
-          if (remoteLookup.target.providerTakeoverActive) {
-            const remoteLedger = getLedgerEntry(remoteRef.targetId);
-            remoteLedger.takeoverActive = true;
-            remoteLedger.controlledBy = 'human';
-            remoteLedger.acquiredBy = 'human';
-            return formatOperatorRequestErrorResult({
-              error: 'human_takeover_active',
-              detail: `Operator task blocked: remote target "${remoteRef.targetId}" is locked under Human Takeover on its provider.`,
-            });
-          }
-          if (existingLedger?.takeoverActive && existingLedger.acquiredBy !== 'agent') {
-            existingLedger.takeoverActive = false;
-            existingLedger.controlledBy = remoteLookup.target.controlledBy || 'agent';
-            existingLedger.acquiredBy = null;
-            existingLedger.takeoverReason = null;
-          }
-        }
-      } catch {
-        // Remote provider bus lookup is best-effort; fall back to local ledger when unavailable.
-      }
-      if (!liveChecked && existingLedger?.takeoverActive) {
-        return formatOperatorRequestErrorResult({
-          error: 'human_takeover_active',
-          detail: `Operator task blocked: remote target "${remoteRef.targetId}" is locked under Human Takeover.`,
-        });
-      }
+    if (scope.writesLocal && settings.operationMode === 'background_strict') {
+      return formatOperatorRequestErrorResult({
+        error: 'background_strict_denied',
+        detail: 'Operator task denied: operationMode is background_strict, so local desktop writes are disabled.',
+      });
     }
     return null;
   }
@@ -10863,8 +6792,6 @@ export function createDiveService({
           binaryPath: usedBinaryPath,
           admissionSettledPromise,
           preAdmissionFailed: false,
-          takeoverCancelRequested: false,
-          cancelInFlight: null,
           followChild: null,
           lastReceipt: null,
           createdAtMs: Date.now(),
@@ -10954,19 +6881,6 @@ export function createDiveService({
 
     if (!runRes.ok) {
       return formatOperatorRequestErrorResult(runRes.requestError);
-    }
-
-    // If panel takeover arrived during admission of a detached task, ensure it settles via directional cancel.
-    if (runRes.kind === 'task_view' && runRes.payload.state !== 'finished' && trackedEntry?.takeoverCancelRequested) {
-      const settled = await cancelTrackedOperatorTask(trackedEntry, {
-        reason: trackedEntry.takeoverCancelReason || 'human_takeover',
-        settings,
-      });
-      if (settled.taskView) {
-        return {
-          output: JSON.stringify(settled.taskView, null, 2),
-        };
-      }
     }
 
     return {
@@ -11082,9 +6996,15 @@ export function createDiveService({
 
     const configuredRpcTimeoutMs = resolveOperatorRpcTimeoutMs(settings);
     const normalizedConfigPath = typeof configPath === 'string' ? configPath.trim() : '';
+    const stableSubmissionId = typeof request.submission_id === 'string' && request.submission_id.trim()
+      ? request.submission_id.trim()
+      : randomUUID();
+    const effectiveRequest = request.submission_id === stableSubmissionId
+      ? request
+      : { ...request, submission_id: stableSubmissionId };
 
     const dispatchV2Run = () => runOperatorV2({
-      request,
+      request: effectiveRequest,
       detach,
       taskId,
       configPath: normalizedConfigPath,
@@ -11128,8 +7048,6 @@ export function createDiveService({
           binaryPath: usedBinaryPath,
           admissionSettledPromise,
           preAdmissionFailed: false,
-          takeoverCancelRequested: false,
-          cancelInFlight: null,
           followChild: null,
           lastReceipt: null,
           createdAtMs: Date.now(),
@@ -11264,24 +7182,6 @@ export function createDiveService({
 
     if (!runRes.ok) {
       return formatOperatorRequestErrorResult(runRes.requestError);
-    }
-
-    // If panel takeover arrived during admission of a detached started v2 task, settle via directional cancel.
-    if (
-      runRes.kind === 'run_ack'
-      && runRes.payload?.disposition === 'started'
-      && runRes.payload?.task_view?.state !== 'finished'
-      && trackedEntry?.takeoverCancelRequested
-    ) {
-      const settled = await cancelTrackedOperatorTask(trackedEntry, {
-        reason: trackedEntry.takeoverCancelReason || 'human_takeover',
-        settings,
-      });
-      if (settled.cancelResponse) {
-        return {
-          output: JSON.stringify(settled.cancelResponse, null, 2),
-        };
-      }
     }
 
     return {
@@ -11522,9 +7422,6 @@ export function createDiveService({
       : null;
     const observedTargetId = explicitObserveTargetId || executionTargetId;
 
-    if (!localCleanupConfirmed) {
-      return localCleanupUnconfirmedActResult(executionTargetId);
-    }
     const localOpBusy = await checkActiveOperatorCollisionForTarget({
       isLocal: true,
       targetId: executionTargetId,
@@ -11533,38 +7430,11 @@ export function createDiveService({
       skipColdSync: true,
     });
     if (localOpBusy) return localOpBusy;
-    if (isAnyLocalTakeoverActive()) {
-      const lockedEntry = getActiveLocalTakeoverLedger();
-      return {
-        isError: true,
-        output: JSON.stringify(formatErrorPayload({
-          code: 'human_takeover_active',
-          targetId: executionTargetId,
-          executionTargetId,
-          takeoverActive: true,
-          controlledBy: 'human',
-          reason: lockedEntry?.takeoverReason || 'Human Takeover is active on the local desktop.',
-          message: 'dive_run blocked: local desktop is currently locked under Human Takeover. Wait for the user to release takeover in Dive Preview.',
-        }), null, 2),
-      };
-    }
-    if (settings.operationMode === 'background_strict') {
-      return {
-        isError: true,
-        output: JSON.stringify(formatErrorPayload({
-          code: 'background_strict_denied',
-          targetId: executionTargetId,
-          executionTargetId,
-          message: 'dive_run denied: operationMode is background_strict, so shared foreground desktop automation is disabled.',
-        }), null, 2),
-      };
-    }
+    const blocked = await runOperatorTargetPreChecks({
+      touchesLocal: true, writesLocal: true, remoteTargets: [],
+    }, { settings, context, signal });
+    if (blocked) return blocked;
 
-    const entryLocalTakeoverEpoch = localTakeoverEpoch;
-    const entryLocalAbortSignal = localTakeoverAbortController.signal;
-    const runSignal = signal
-      ? AbortSignal.any([signal, entryLocalAbortSignal])
-      : entryLocalAbortSignal;
 
     const cliRes = await runDiveCli({
       prompt: args?.prompt,
@@ -11577,28 +7447,9 @@ export function createDiveService({
       hostPlatform: platform,
       ...(homeDir !== undefined ? { homeDir } : {}),
       ...(cliRepoRoot !== undefined ? { repoRoot: cliRepoRoot } : {}),
-      signal: runSignal,
+      signal,
       ...(cliSpawnProcess ? { spawnProcess: cliSpawnProcess } : (spawnProcess ? { spawnProcess } : {})),
     });
-
-    if (localTakeoverEpoch !== entryLocalTakeoverEpoch || entryLocalAbortSignal.aborted) {
-      const lockedEntry = getActiveLocalTakeoverLedger();
-      return {
-        isError: true,
-        output: JSON.stringify(formatErrorPayload({
-          code: 'human_takeover_active',
-          interruptedByTakeover: true,
-          targetId: executionTargetId,
-          executionTargetId,
-          takeoverActive: isAnyLocalTakeoverActive(),
-          controlledBy: isAnyLocalTakeoverActive() ? 'human' : 'agent',
-          reason: lockedEntry?.takeoverReason || 'Human Takeover interrupted the in-flight dive_run session.',
-          message: 'dive_run was stopped immediately because Human Takeover was engaged on the local desktop.',
-          ...(cliRes?.binaryPath ? { binaryPath: cliRes.binaryPath } : {}),
-          ...(cliRes?.elapsedMs !== undefined ? { elapsedMs: cliRes.elapsedMs } : {}),
-        }), null, 2),
-      };
-    }
 
     if (!cliRes.ok) {
       return {

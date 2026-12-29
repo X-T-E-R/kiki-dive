@@ -71,6 +71,10 @@ pub struct SurfaceAssemblyContext {
     pub config_path: Option<PathBuf>,
     pub remote_providers: Option<Vec<Arc<cua_targets::UuRemoteBusClient>>>,
     pub remote_bus_dir_override: Option<PathBuf>,
+    /// Optional outer lease owner ID (e.g. `operator:<task_id>`) held by Operator v2
+    /// so Phone/Remote surface controllers borrow the active write grant instead of
+    /// re-claiming and self-locking.
+    pub lease_owner_id: Option<String>,
 }
 
 /// Non-interactive stub source used when an individual tile is disabled by permissions,
@@ -170,6 +174,12 @@ pub async fn assemble_surface_router(
         .or_else(|| {
             crate::resident_daemon::shared_device_runtime_for_config(ctx.config_path.as_deref())
         });
+    let external_device_ipc: Option<Arc<cua_devices::DeviceIpcClient>> =
+        if shared_device_runtime.is_none() {
+            discover_external_device_ipc(ctx.config_path.as_deref())
+        } else {
+            None
+        };
     let mut shared_phone_runtime: Option<phone::PhoneRuntimeHandle> = None;
     let mut phone_discovery_attempted = false;
     let mut shared_remote_providers: Option<Vec<Arc<cua_targets::UuRemoteBusClient>>> =
@@ -182,9 +192,8 @@ pub async fn assemble_surface_router(
         let src_ref = tile.source_ref.trim();
         let redacted_ref = plan::redact_source_ref(src_ref);
         let stale_after = match tile.stale_after_ms {
-            Some(0) => None,
+            Some(0) | None => None,
             Some(ms) => Some(Duration::from_millis(ms)),
-            None => Some(Duration::from_millis(router::DEFAULT_STALE_AFTER_MS)),
         };
         let requested_read_only = matches!(tile.parsed_role(HitRole::Direct), HitRole::ReadOnly);
 
@@ -280,22 +289,33 @@ pub async fn assemble_surface_router(
                 } else {
                     if !phone_discovery_attempted {
                         phone_discovery_attempted = true;
-                        let runtime = shared_device_runtime
-                            .as_ref()
-                            .map(|rt| phone::PhoneRuntimeHandle::InProcess(Arc::clone(rt)))
-                            .unwrap_or_else(|| {
-                                phone::PhoneRuntimeHandle::attach_or_local_for_config(
+                        let runtime_res = match shared_device_runtime.as_ref() {
+                            Some(rt) => Ok(phone::PhoneRuntimeHandle::InProcess(Arc::clone(rt))),
+                            None => {
+                                phone::PhoneRuntimeHandle::open_or_attach_for_config(
                                     ctx.config_path.as_deref(),
                                 )
-                            });
-                        if ctx.phone_adapter.is_some()
-                            || phone::build_unified_phone_adapter_if_available(
-                                runtime.clone(),
-                                ctx.wireless_phones.clone(),
-                            )
-                            .is_some()
-                        {
-                            shared_phone_runtime = Some(runtime);
+                                .await
+                            }
+                        };
+                        match runtime_res {
+                            Ok(runtime) => {
+                                if ctx.phone_adapter.is_some()
+                                    || phone::build_unified_phone_adapter_if_available(
+                                        runtime.clone(),
+                                        ctx.wireless_phones.clone(),
+                                    )
+                                    .is_some()
+                                {
+                                    shared_phone_runtime = Some(runtime);
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    %err,
+                                    "phone:* surface could not attach to or own DeviceHost; refusing silent private runtime"
+                                );
+                            }
                         }
                     }
                     if let Some(ref runtime) = shared_phone_runtime {
@@ -304,13 +324,14 @@ pub async fn assemble_surface_router(
                                 .unwrap_or(phone::DEFAULT_PHONE_POLL_INTERVAL_MS),
                         );
                         (
-                            Arc::new(AndroidPhoneSource::spawn_with_runtime(
+                            Arc::new(AndroidPhoneSource::spawn_with_runtime_and_owner(
                                 src_ref,
                                 tile.label.clone(),
                                 rotation,
                                 runtime.clone(),
                                 interval,
                                 requested_read_only,
+                                ctx.lease_owner_id.clone(),
                             )?),
                             requested_read_only,
                         )
@@ -354,7 +375,7 @@ pub async fn assemble_surface_router(
                             select_native_remote_target(runtime, explicit_id.as_deref())
                     {
                         (
-                            Arc::new(RemoteTargetSource::spawn_from_device_runtime(
+                            Arc::new(RemoteTargetSource::spawn_from_device_runtime_with_owner(
                                 src_ref,
                                 tile.label.clone(),
                                 rotation,
@@ -362,32 +383,49 @@ pub async fn assemble_surface_router(
                                 Some(native_target_key),
                                 interval,
                                 requested_read_only,
+                                ctx.lease_owner_id.clone(),
                             )),
                             requested_read_only,
                         )
-                    } else {
+                    } else if let Some(ref ipc_client) = external_device_ipc
+                        && let Some(native_target_key) =
+                            select_ipc_remote_target(ipc_client, explicit_id.as_deref()).await
+                    {
+                        (
+                            Arc::new(RemoteTargetSource::spawn_from_device_ipc_with_owner(
+                                src_ref,
+                                tile.label.clone(),
+                                rotation,
+                                Arc::clone(ipc_client),
+                                Some(native_target_key),
+                                interval,
+                                requested_read_only,
+                                ctx.lease_owner_id.clone(),
+                            )),
+                            requested_read_only,
+                        )
+                    } else if ctx.remote_providers.is_some()
+                        || ctx.remote_bus_dir_override.is_some()
+                    {
+                        // Explicit legacy `kiki.cua.provider.v1` compatibility override only;
+                        // native DeviceRuntime / IPC is the sole default production remote path (D4).
                         let providers = match &shared_remote_providers {
                             Some(list) => list.clone(),
                             None => {
-                                let list =
-                                    if let Some(bus_dir) = ctx.remote_bus_dir_override.as_deref() {
-                                        cua_targets::discover_healthy_providers(
-                                            bus_dir,
-                                            Duration::from_millis(
-                                                cua_targets::DEFAULT_BUS_HEALTH_TIMEOUT_MS,
-                                            ),
-                                            cancel.child_token(),
-                                        )
-                                        .await
-                                    } else {
-                                        cua_targets::discover_default_healthy_providers(
-                                            Duration::from_millis(
-                                                cua_targets::DEFAULT_BUS_HEALTH_TIMEOUT_MS,
-                                            ),
-                                            cancel.child_token(),
-                                        )
-                                        .await
-                                    };
+                                let list = if let Some(bus_dir) =
+                                    ctx.remote_bus_dir_override.as_deref()
+                                {
+                                    cua_targets::discover_healthy_providers(
+                                        bus_dir,
+                                        Duration::from_millis(
+                                            cua_targets::DEFAULT_BUS_HEALTH_TIMEOUT_MS,
+                                        ),
+                                        cancel.child_token(),
+                                    )
+                                    .await
+                                } else {
+                                    Vec::new()
+                                };
                                 shared_remote_providers = Some(list.clone());
                                 list
                             }
@@ -415,13 +453,26 @@ pub async fn assemble_surface_router(
                                     SurfaceKind::RemoteDesktop,
                                     tile.label.clone(),
                                     format!(
-                                        "no usable native remote target or healthy kiki.cua.provider.v1 provider found for tile {:?}",
+                                        "no usable native remote target or explicit legacy provider found for tile {:?}",
                                         tile.id
                                     ),
                                 )),
                                 true,
                             )
                         }
+                    } else {
+                        (
+                            Arc::new(OfflineStubSource::new(
+                                &redacted_ref,
+                                SurfaceKind::RemoteDesktop,
+                                tile.label.clone(),
+                                format!(
+                                    "no usable native remote target found in DeviceRuntime for tile {:?}",
+                                    tile.id
+                                ),
+                            )),
+                            true,
+                        )
                     }
                 }
             } else if plan::strip_prefix_ascii_ci(src_ref, "camera:").is_some() {
@@ -524,14 +575,12 @@ fn is_usable_native_remote(record: &cua_devices::TargetRecord) -> bool {
             ))
 }
 
-fn select_native_remote_target(
-    runtime: &cua_devices::DeviceRuntime,
+fn select_native_remote_target_from_records(
+    records: &[cua_devices::TargetRecord],
     explicit_target: Option<&str>,
 ) -> Option<String> {
-    let snapshot = runtime.snapshot(&cua_devices::CatalogScope::default());
     if let Some(target_id) = explicit_target {
-        return snapshot
-            .records
+        return records
             .iter()
             .find(|r| {
                 is_usable_native_remote(r)
@@ -539,14 +588,61 @@ fn select_native_remote_target(
             })
             .map(|r| r.key.clone());
     }
-    snapshot
-        .records
+    records
         .iter()
         .find(|r| {
             is_usable_native_remote(r) && r.connection.phase == cua_devices::ConnectionPhase::Ready
         })
-        .or_else(|| snapshot.records.iter().find(|r| is_usable_native_remote(r)))
+        .or_else(|| records.iter().find(|r| is_usable_native_remote(r)))
         .map(|r| r.key.clone())
+}
+
+fn select_native_remote_target(
+    runtime: &cua_devices::DeviceRuntime,
+    explicit_target: Option<&str>,
+) -> Option<String> {
+    let snapshot = runtime.snapshot(&cua_devices::CatalogScope::default());
+    select_native_remote_target_from_records(&snapshot.records, explicit_target)
+}
+
+pub(crate) fn discover_external_device_ipc(
+    config_path: Option<&std::path::Path>,
+) -> Option<Arc<cua_devices::DeviceIpcClient>> {
+    let cfg_path = match config_path {
+        Some(p) => p.to_path_buf(),
+        None => {
+            let dir = deskdive::config::default_config_dir()?;
+            deskdive::config::resolve_readable_config_toml(&dir)
+                .map(|(p, _)| p)
+                .unwrap_or_else(|| dir.join(deskdive::config::PRIMARY_CONFIG_FILE_NAME))
+        }
+    };
+    let rt_file = crate::device_runtime_file::resolve_device_runtime_file_path(&cfg_path);
+    let disc = crate::device_runtime_file::DeviceRuntimeDescriptor::read_from(&rt_file)
+        .ok()
+        .flatten()
+        .or_else(|| {
+            // Attached residents may have a different config directory from the owner.
+            let base = crate::device_runtime_file::resolve_device_host_lock_base_override()
+                .or_else(|| cua_devices::host::device_host_lock_base_path().ok())?;
+            let path = base.with_file_name(cua_devices::host::DEVICE_HOST_DISCOVERY_FILE_NAME);
+            crate::device_runtime_file::DeviceRuntimeDescriptor::read_from(&path)
+                .ok()
+                .flatten()
+        })?;
+    if disc.endpoint.trim().is_empty() {
+        return None;
+    }
+    // D3: Automation surface clients NEVER attach `host_token`.
+    Some(Arc::new(cua_devices::DeviceIpcClient::new(disc.endpoint)))
+}
+
+async fn select_ipc_remote_target(
+    client: &cua_devices::DeviceIpcClient,
+    explicit_target: Option<&str>,
+) -> Option<String> {
+    let snap = client.snapshot(cua_devices::CatalogScope::default()).await.ok()?;
+    select_native_remote_target_from_records(&snap.records, explicit_target)
 }
 
 async fn select_remote_provider(
@@ -738,10 +834,16 @@ pub enum ProviderObservation {
     AndroidPhone {
         serial: String,
         seq: u64,
+        /// Exact DeviceRuntime geometry binding captured alongside this tile frame so
+        /// coordinate actions reject rotated/stale coordinates instead of rebinding (R4-11).
+        binding: Option<cua_devices::Binding>,
+        /// Physical touch dimensions `(w, h)` matching this tile frame's coordinate space.
+        source_dims: (u32, u32),
     },
     RemoteBus {
         target_id: String,
         screenshot_id: Option<String>,
+        seq: u64,
         logical_size: (u32, u32),
         crop_bounds: Option<Rect>,
     },
@@ -759,6 +861,9 @@ pub struct TileFrame {
     pub binding: TileBinding,
     pub seq: u64,
     pub received_at: Instant,
+    /// Wall-clock unix ms when the underlying source actually produced this frame
+    /// (preserved across keepalives so stale static frames are never stamped with `now`, R4-10).
+    pub captured_at_ms: u64,
     pub image: Arc<RgbaImage>,
     pub geometry: Arc<SourceGeometry>,
     pub proof: ProviderObservation,
@@ -885,6 +990,7 @@ impl EffectReceipt {
 pub struct SurfaceError {
     pub code: String,
     pub message: String,
+    pub delivery: cua_devices::DeliveryStatus,
 }
 
 impl SurfaceError {
@@ -893,7 +999,13 @@ impl SurfaceError {
         Self {
             code: code.into(),
             message: message.into(),
+            delivery: cua_devices::DeliveryStatus::NotDispatched,
         }
+    }
+
+    pub fn with_delivery(mut self, delivery: cua_devices::DeliveryStatus) -> Self {
+        self.delivery = delivery;
+        self
     }
 }
 

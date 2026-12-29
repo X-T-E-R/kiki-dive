@@ -51,7 +51,6 @@ pub const IPC_CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[cfg(feature = "byok")]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct IpcWireRequest {
     pub protocol_version: u32,
     pub request: IpcRequest,
@@ -72,7 +71,7 @@ impl From<super::ConfigApplyReport> for IpcResponse {
 /// bridges speak `CoreIpcRequest`, which has no way to answer an approval.
 #[cfg(feature = "byok")]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[serde(rename_all = "snake_case")]
 pub enum IpcRequest {
     Status,
     StatusCurrent,
@@ -412,6 +411,7 @@ pub enum IpcResponse {
     OperatorSteered(SteerAck),
     OperatorDiscover(DiscoverResponse),
     OperatorRunV2(OperatorRunAck),
+    OperatorRunError(super::RequestError),
     OperatorControlV2(OperatorControlV2Response),
     ObservationView {
         meta: cua_contract::ObservationMeta,
@@ -1197,7 +1197,6 @@ enum CoreWireSurface {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct CoreClientWireRequest {
     protocol_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3383,5 +3382,43 @@ mod core_tests {
             IpcResponse::ObservationView { image, .. } => assert_eq!(image, payload),
             other => panic!("unexpected variant: {other:?}"),
         }
+    }
+
+    #[test]
+    fn core_wire_request_tolerates_unknown_fields() {
+        let wire: CoreClientWireRequest = serde_json::from_str(
+            r#"{"protocol_version": 2, "future_field": "tolerated", "request": "status"}"#,
+        )
+        .expect("core wire request tolerates unknown fields");
+        assert_eq!(wire.protocol_version, 2);
+        assert!(wire.surface.is_none());
+        assert_eq!(wire.request, CoreIpcRequest::Status);
+    }
+
+    #[cfg(feature = "byok")]
+    #[test]
+    fn ipc_wire_request_and_requests_tolerate_unknown_fields() {
+        let status: IpcWireRequest = serde_json::from_str(
+            r#"{"protocol_version": 2, "future_field": "tolerated", "request": "status"}"#,
+        )
+        .expect("ipc wire request tolerates unknown fields");
+        assert_eq!(status.protocol_version, 2);
+        assert_eq!(status.request, IpcRequest::Status);
+
+        let prompt: IpcWireRequest = serde_json::from_str(
+            r#"{
+                "protocol_version": 2,
+                "request": {
+                    "prompt": {"text": "hello", "future_field": "tolerated"}
+                }
+            }"#,
+        )
+        .expect("ipc request struct variant tolerates unknown fields");
+        assert_eq!(
+            prompt.request,
+            IpcRequest::Prompt {
+                text: "hello".into()
+            }
+        );
     }
 }

@@ -82,6 +82,35 @@ pub fn relay(access: Access) -> impl IntoElement {
     let key_kept = move || -> SharedString {
         saved_key.get().and_then(|k| k.value).unwrap_or_default().into()
     };
+    let stored_key = move || -> Option<SharedString> {
+        saved_key
+            .get()
+            .and_then(|k| k.stored_value)
+            .filter(|v| !v.is_empty())
+            .map(SharedString::from)
+    };
+    let visible = signal(false);
+    let copied_stored = signal(false);
+    let copy_stored = move || {
+        draft.key_error.set(None);
+        let Some(key) = stored_key() else {
+            draft
+                .key_error
+                .set(Some("当前没有本地已存密钥可复制。".into()));
+            return;
+        };
+        spawn(async move {
+            if set_clipboard_text(key.to_string()).await == ClipboardWrite::Failed {
+                draft
+                    .key_error
+                    .set(Some("写入剪贴板失败，请手动查看并复制。".into()));
+                return;
+            }
+            copied_stored.set(true);
+            timer(COPIED).await;
+            copied_stored.set(false);
+        });
+    };
     let base_shown = move || draft.base.get().unwrap_or_else(|| saved_base.get().into());
     let key_shown = move || draft.key.get().unwrap_or_else(key_kept);
     let changed = computed(move || {
@@ -205,8 +234,8 @@ pub fn relay(access: Access) -> impl IntoElement {
                         view()
                             .gap(px(6.0))
                             .child(caption("中转密钥"))
-                            .child(key_field(draft, trying, key_shown, save).child(when(
-                                move || source.with(|s| s == "stored"),
+                            .child(key_field(draft, trying, visible, key_shown, save).child(when(
+                                move || source.with(|s| s == "stored") || stored_key().is_some(),
                                 move || {
                                     icon_button()
                                         .icon(Icon::Trash2)
@@ -219,7 +248,58 @@ pub fn relay(access: Access) -> impl IntoElement {
                             )))
                             .child(when(
                                 move || source.with(|s| s == "system_env"),
-                                || line("来自系统环境变量，它优先于保存在这里的密钥。"),
+                                move || {
+                                    view()
+                                        .gap(px(4.0))
+                                        .child(line(
+                                            "来自系统环境变量，它优先于保存在这里的密钥。",
+                                        ))
+                                        .child(when(
+                                            move || stored_key().is_some(),
+                                            move || {
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        text(move || {
+                                                            let val =
+                                                                stored_key().unwrap_or_default();
+                                                            if visible.get() {
+                                                                SharedString::from(format!(
+                                                                    "本地已存：{val}"
+                                                                ))
+                                                            } else {
+                                                                SharedString::from(
+                                                                    "本地已存：••••••••（点上方眼睛查看明文）",
+                                                                )
+                                                            }
+                                                        })
+                                                        .text_size(px(11.5))
+                                                        .text_color(theme::INK_SECONDARY),
+                                                    )
+                                                    .child(
+                                                        button()
+                                                            .icon(move || {
+                                                                Some(if copied_stored.get() {
+                                                                    Icon::Check
+                                                                } else {
+                                                                    Icon::Copy
+                                                                })
+                                                            })
+                                                            .label(move || {
+                                                                if copied_stored.get() {
+                                                                    "已复制本地"
+                                                                } else {
+                                                                    "复制本地已存"
+                                                                }
+                                                            })
+                                                            .small(true)
+                                                            .on_press(copy_stored),
+                                                    )
+                                            },
+                                        ))
+                                },
                             ))
                             .child(when(
                                 move || saved_key.error().is_some(),
@@ -257,10 +337,10 @@ pub fn relay(access: Access) -> impl IntoElement {
 fn key_field(
     draft: Draft,
     trying: Signal<bool>,
+    visible: Signal<bool>,
     shown: impl Fn() -> SharedString + Copy + 'static,
     save: impl Fn() + Copy + 'static,
 ) -> View {
-    let visible = signal(false);
     let copied = signal(false);
     let copy = move || {
         draft.key_error.set(None);

@@ -9,7 +9,6 @@ use deskdive::{
     daemon::ipc::{DaemonIpc, IpcRequest, IpcResponse, LocalIpcClient},
     overlay::ReviewAction,
 };
-use rust_cua::redact::redact_text;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -134,9 +133,9 @@ fn monitor_failure(detail: &str) -> String {
         ("Desktop operation failed: ", "键盘监听没能运行"),
         ("Desktop operation cancelled", "键盘监听被取消了"),
     ];
-    let detail = redact_text(detail.trim());
+    let detail = detail.trim();
     let known = KINDS.iter().find_map(|(kind, means)| Some((detail.strip_prefix(*kind)?, *means)));
-    let (code, means) = known.unwrap_or((detail.as_str(), "键盘监听没能运行"));
+    let (code, means) = known.unwrap_or((detail, "键盘监听没能运行"));
     let means = match code {
         "CGEventTap disabled" => "系统停掉了键盘监听",
         "hook lost" => "系统撤掉了键盘监听",
@@ -164,7 +163,7 @@ impl From<&ControlSurfaceState> for ControlHealth {
                 ..surface.hotkeys.clone()
             },
             speech: SpeechListenStatus {
-                detail: surface.speech.detail.as_deref().map(redact_text),
+                detail: surface.speech.detail.clone(),
                 ..surface.speech.clone()
             },
             hud: surface.hud,
@@ -207,7 +206,7 @@ pub async fn answer_confirmation(state: &DesktopAppState, id: Uuid, allow: bool)
         Ok(IpcResponse::Error { code, .. }) if code == "approval_not_pending" => {
             Err("这一步已经不在等待确认：可能已经超时，或在别处处理过了。".to_owned())
         }
-        Ok(IpcResponse::Error { message, .. }) => Err(format!("没能完成确认：{}", redact_text(&message))),
+        Ok(IpcResponse::Error { message, .. }) => Err(format!("没能完成确认：{message}")),
         Ok(_) => Err("没能完成确认：本地服务返回了意外的结果。".to_owned()),
         Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
             Err("本地服务没有及时回应，还不能确定这一步有没有执行。".to_owned())

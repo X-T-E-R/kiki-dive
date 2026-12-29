@@ -13,14 +13,12 @@ use deskdive::{
 };
 #[cfg(feature = "voice-hub")]
 use futures::{StreamExt, stream::BoxStream};
-use rust_cua::redact::redact_text;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use super::{
     ActiveEngineChannel, ControlActionReceipt, DAEMON_PROBE_TIMEOUT, DesktopAppState, Submission, apply_ptt_hotkey,
-    can_toggle_takeover, emit_assistant_snapshot, summon_capsule,
-    surface_action_error, toggle_takeover, trigger_estop,
+    emit_assistant_snapshot, summon_capsule, surface_action_error, trigger_estop,
 };
 #[cfg(feature = "voice-hub")]
 use super::{
@@ -34,9 +32,9 @@ use crate::{
 pub(super) async fn dispatch_global_hotkey(app: &DesktopApp, event: GlobalHotkeyEvent) {
     let result = match event {
         GlobalHotkeyEvent::Summon => summon_capsule(app).await.map(|_| ()),
-        // Nothing to take over: the key belongs to whatever app has the focus.
-        GlobalHotkeyEvent::Takeover if !can_toggle_takeover(app) => Ok(()),
-        GlobalHotkeyEvent::Takeover => toggle_takeover(app).await.and_then(undelivered),
+        // `Alt+T` (`GlobalHotkeyEvent::Takeover`) is handled exclusively by `resident_daemon`
+        // as the single authoritative symmetric toggle; avoid duplicate Pause/Resume dispatch.
+        GlobalHotkeyEvent::Takeover => Ok(()),
         GlobalHotkeyEvent::PttPressed => {
             apply_ptt_hotkey(app, true).await;
             Ok(())
@@ -474,7 +472,7 @@ impl DesktopAppState {
                     return app.turn_answered(Some(&app), &id, &receipt);
                 }
                 Ok(Ok(None)) => None,
-                Ok(Err(err)) => Some(redact_text(&err)),
+                Ok(Err(err)) => Some(err),
                 Err(_) => Some("活动对话会话已中断。".to_owned()),
             };
             app.turn_input_answered(Some(&app), &id, error);
@@ -571,6 +569,7 @@ mod tests {
             text_tx,
             overlay: None,
             audio_gate: None,
+            audio_uplink: None,
         };
         listen_with(&app, AssistantEngineKind::Skydive, channel);
         let mut events = app.subscribe();
@@ -641,6 +640,7 @@ mod tests {
                 text_tx: text_tx.clone(),
                 overlay: None,
                 audio_gate: None,
+                audio_uplink: None,
             },
         };
 

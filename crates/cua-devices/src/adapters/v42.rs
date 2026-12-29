@@ -827,19 +827,6 @@ impl DeviceAdapter for V42DeviceAdapter {
                     };
                 }
 
-                // F08: Validate unsupported semantics BEFORE sending any wire command.
-                if let ActionStep::Click { modifiers, .. } = step
-                    && !modifiers.is_empty()
-                {
-                    return AdapterStepOutcome::FailedBeforeDispatch {
-                        completed_steps: completed,
-                        error_code: "unsupported_click_modifiers".to_owned(),
-                        error_message: format!(
-                            "V42 control protocol does not support modified clicks ({modifiers:?}); refusing to drop modifiers"
-                        ),
-                    };
-                }
-
                 let res = match step {
                     ActionStep::Wait { duration_ms } => {
                         tokio::select! {
@@ -877,7 +864,7 @@ impl DeviceAdapter for V42DeviceAdapter {
                         y,
                         button,
                         count,
-                        ..
+                        modifiers,
                     } => {
                         let (px, py) = map_point_to_target_px(
                             *x,
@@ -889,11 +876,12 @@ impl DeviceAdapter for V42DeviceAdapter {
                         tokio::select! {
                             biased;
                             _ = cancel.cancelled() => Err(RemoteDriverError::Cancelled { operation: "v42_click".to_owned() }),
-                            r = session.click_with(
+                            r = session.click_with_modifiers(
                                 f64::from(px),
                                 f64::from(py),
                                 Self::map_button(*button),
                                 (*count).max(1),
+                                modifiers,
                             ) => r,
                         }
                     }
@@ -955,6 +943,13 @@ impl DeviceAdapter for V42DeviceAdapter {
                             ) => r,
                         }
                     }
+                    ActionStep::KeyDown { key } | ActionStep::KeyUp { key } if key.trim().is_empty() => {
+                        return AdapterStepOutcome::FailedBeforeDispatch {
+                            completed_steps: completed,
+                            error_code: "invalid_input".into(),
+                            error_message: "empty key".into(),
+                        };
+                    }
                     ActionStep::Key { keys } => {
                         if keys.is_empty() {
                             return AdapterStepOutcome::FailedBeforeDispatch {
@@ -1002,11 +997,53 @@ impl DeviceAdapter for V42DeviceAdapter {
 
                 match res {
                     Ok(_) => completed += 1,
-                    Err(RemoteDriverError::NotDispatched { reason }) => {
+                    // R3-10: Preserve explicit remote `409/human_controlling` as a deterministic
+                    // pre-dispatch refusal scoped to this target (never flattened into
+                    // `v42_dispatch_failed` / Unknown or conflated with local EmergencyStop).
+                    Err(RemoteDriverError::HumanTakeoverActive {
+                        target_id,
+                        external,
+                        reason,
+                    }) => {
                         return AdapterStepOutcome::FailedBeforeDispatch {
                             completed_steps: completed,
-                            error_code: "v42_not_dispatched".to_owned(),
+                            error_code: "human_takeover_active".to_owned(),
+                            error_message: format!(
+                                "remote target '{target_id}' is under human control (external={external}): {reason}"
+                            ),
+                        };
+                    }
+                    Err(RemoteDriverError::NotDispatched { reason }) => {
+                        let error_code = if reason.starts_with("v42_conflict") {
+                            "v42_conflict"
+                        } else {
+                            "v42_not_dispatched"
+                        };
+                        return AdapterStepOutcome::FailedBeforeDispatch {
+                            completed_steps: completed,
+                            error_code: error_code.to_owned(),
                             error_message: reason,
+                        };
+                    }
+                    Err(RemoteDriverError::AuthRequired { target_id, message }) => {
+                        return AdapterStepOutcome::FailedBeforeDispatch {
+                            completed_steps: completed,
+                            error_code: "v42_auth_required".to_owned(),
+                            error_message: format!("{target_id}: {message}"),
+                        };
+                    }
+                    Err(RemoteDriverError::AuthFailed { target_id, message }) => {
+                        return AdapterStepOutcome::FailedBeforeDispatch {
+                            completed_steps: completed,
+                            error_code: "v42_auth_failed".to_owned(),
+                            error_message: format!("{target_id}: {message}"),
+                        };
+                    }
+                    Err(RemoteDriverError::TargetStopped { target_id, reason }) => {
+                        return AdapterStepOutcome::FailedBeforeDispatch {
+                            completed_steps: completed,
+                            error_code: "v42_target_stopped".to_owned(),
+                            error_message: format!("{target_id}: {reason}"),
                         };
                     }
                     Err(RemoteDriverError::InvalidArguments(msg)) => {
@@ -1054,5 +1091,235 @@ impl DeviceAdapter for V42DeviceAdapter {
         _owner_id: Option<&str>,
     ) -> BoxFuture<'_, Result<(), DeviceError>> {
         Box::pin(async { Ok(()) })
+    }
+}
+
+#[cfg(test)]
+mod r3_v42_closure_tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    fn test_geometry() -> TargetGeometry {
+        build_target_geometry(1280, 720, (0, 0), None, 1)
+    }
+
+    async fn attach_mock_v42_session(
+        responses: Vec<Option<String>>,
+    ) -> (V42DeviceAdapter, tokio::task::JoinHandle<()>) {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client_read, client_write) = tokio::io::split(client_io);
+        let (server_read, mut server_write) = tokio::io::split(server_io);
+
+        let peer = tokio::spawn(async move {
+            server_write
+                .write_all(
+                    b"{\"event\":\"status\",\"control\":true,\"display\":{\"width\":1280,\"height\":720}}\n",
+                )
+                .await
+                .unwrap();
+            server_write.flush().await.unwrap();
+
+            let mut lines = BufReader::new(server_read).lines();
+            for reply_tpl in responses {
+                let Some(line) = lines.next_line().await.unwrap() else {
+                    break;
+                };
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let id = req.get("id").and_then(|v| v.as_u64()).unwrap_or(1);
+                match reply_tpl {
+                    Some(tpl) => {
+                        let out = tpl.replace("__ID__", &id.to_string());
+                        server_write.write_all(out.as_bytes()).await.unwrap();
+                        server_write.write_all(b"\n").await.unwrap();
+                        server_write.flush().await.unwrap();
+                    }
+                    None => {
+                        // Simulate mid-flight transport drop right after write.
+                        drop(server_write);
+                        return;
+                    }
+                }
+            }
+        });
+
+        let session = V42ControlSession::from_stdio(
+            "m1-test",
+            "v42:m1-test:desktop",
+            client_read,
+            client_write,
+        )
+        .await
+        .expect("v42 duplex handshake");
+
+        let adapter = V42DeviceAdapter::new();
+        adapter.attach_session_for_test("v42:m1-test:desktop", "m1-test", Arc::new(session));
+        (adapter, peer)
+    }
+
+    #[tokio::test]
+    async fn r3_10_adapter_distinguishes_human_takeover_409_generic_conflict_and_transport_drop() {
+        // 1. Explicit 409 human_controlling -> FailedBeforeDispatch("human_takeover_active").
+        // 2. Generic 409 resource_conflict -> FailedBeforeDispatch("v42_conflict").
+        // 3. Generic 409 conflict whose free-form message mentions "human" -> still FailedBeforeDispatch("v42_conflict").
+        // 4. Transport EOF -> UncertainAfterDispatch("v42_dispatch_failed").
+        let (adapter, peer) = attach_mock_v42_session(vec![
+            Some(
+                r#"{"id":__ID__,"ok":false,"error":{"status":409,"code":"human_controlling","message":"human is actively controlling remote desktop"}}"#
+                    .to_owned(),
+            ),
+            Some(
+                r#"{"id":__ID__,"ok":false,"error":{"status":409,"code":"resource_conflict","message":"window busy"}}"#
+                    .to_owned(),
+            ),
+            Some(
+                r#"{"id":__ID__,"ok":false,"error":{"status":409,"code":"conflict","message":"cannot rename human-resources folder while locked"}}"#
+                    .to_owned(),
+            ),
+            None,
+        ])
+        .await;
+
+        let click = vec![ActionStep::Click {
+            x: 120.0,
+            y: 240.0,
+            button: MouseButton::Left,
+            count: 1,
+            modifiers: Vec::new(),
+        }];
+        let geom = test_geometry();
+
+        // V42 only accepts atomic key chords. Unsupported edges must leave all replies unread.
+        for (step, code) in [
+            (ActionStep::KeyDown { key: "w".into() }, "unsupported_step"),
+            (ActionStep::KeyUp { key: "w".into() }, "unsupported_step"),
+            (ActionStep::KeyDown { key: String::new() }, "invalid_input"),
+        ] {
+            let result = adapter.execute_steps(
+                "v42:m1-test:desktop", &geom, 1, None, None, CoordinateMode::TargetPixels,
+                &[step], CancellationToken::new(),
+            ).await;
+            assert!(matches!(result, AdapterStepOutcome::FailedBeforeDispatch {
+                completed_steps: 0, ref error_code, ..
+            } if error_code == code));
+        }
+
+        let out_human = adapter
+            .execute_steps(
+                "v42:m1-test:desktop",
+                &geom,
+                1,
+                None,
+                None,
+                CoordinateMode::TargetPixels,
+                &click,
+                CancellationToken::new(),
+            )
+            .await;
+        match out_human {
+            AdapterStepOutcome::FailedBeforeDispatch {
+                completed_steps,
+                error_code,
+                error_message,
+            } => {
+                assert_eq!(completed_steps, 0);
+                assert_eq!(error_code, "human_takeover_active");
+                assert!(
+                    error_message.contains("external=true"),
+                    "msg: {error_message}"
+                );
+            }
+            other => panic!("expected FailedBeforeDispatch(human_takeover_active), got {other:?}"),
+        }
+
+        // 2. Generic HTTP 409 (not human_controlling) -> FailedBeforeDispatch("v42_conflict"),
+        // NEVER misclassified as human_takeover_active or UncertainAfterDispatch.
+        let out_conflict = adapter
+            .execute_steps(
+                "v42:m1-test:desktop",
+                &geom,
+                2,
+                None,
+                None,
+                CoordinateMode::TargetPixels,
+                &click,
+                CancellationToken::new(),
+            )
+            .await;
+        match out_conflict {
+            AdapterStepOutcome::FailedBeforeDispatch {
+                completed_steps,
+                error_code,
+                error_message,
+            } => {
+                assert_eq!(completed_steps, 0);
+                assert_eq!(error_code, "v42_conflict");
+                assert!(
+                    error_message.contains("resource_conflict"),
+                    "msg: {error_message}"
+                );
+            }
+            other => panic!("expected FailedBeforeDispatch(v42_conflict), got {other:?}"),
+        }
+
+        // 2b. Generic 409 whose free-form message happens to contain "human" MUST NOT be
+        // misclassified as human_takeover_active.
+        let out_human_word_conflict = adapter
+            .execute_steps(
+                "v42:m1-test:desktop",
+                &geom,
+                3,
+                None,
+                None,
+                CoordinateMode::TargetPixels,
+                &click,
+                CancellationToken::new(),
+            )
+            .await;
+        match out_human_word_conflict {
+            AdapterStepOutcome::FailedBeforeDispatch {
+                completed_steps,
+                error_code,
+                error_message,
+            } => {
+                assert_eq!(completed_steps, 0);
+                assert_eq!(error_code, "v42_conflict");
+                assert!(
+                    error_message.contains("human-resources"),
+                    "msg: {error_message}"
+                );
+            }
+            other => {
+                panic!("expected FailedBeforeDispatch(v42_conflict) for generic 409 mentioning 'human', got {other:?}")
+            }
+        }
+
+        // 3. Transport EOF after write -> UncertainAfterDispatch("v42_dispatch_failed").
+        let out_eof = adapter
+            .execute_steps(
+                "v42:m1-test:desktop",
+                &geom,
+                4,
+                None,
+                None,
+                CoordinateMode::TargetPixels,
+                &click,
+                CancellationToken::new(),
+            )
+            .await;
+        match out_eof {
+            AdapterStepOutcome::UncertainAfterDispatch {
+                completed_steps,
+                first_unknown_step,
+                error_code,
+                ..
+            } => {
+                assert_eq!(completed_steps, 0);
+                assert_eq!(first_unknown_step, 0);
+                assert_eq!(error_code, "v42_dispatch_failed");
+            }
+            other => panic!("expected UncertainAfterDispatch(v42_dispatch_failed), got {other:?}"),
+        }
+
+        peer.await.unwrap();
     }
 }

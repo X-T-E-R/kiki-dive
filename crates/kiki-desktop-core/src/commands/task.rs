@@ -4,10 +4,7 @@ use std::path::PathBuf;
 
 use cua_brain::skydive::UserTextFollowUp;
 use deskdive::config::AppConfig;
-use rust_cua::{
-    brain_run::{BrainRunResult, ChatFollowUpRequest, InputSource},
-    redact::redact_text,
-};
+use rust_cua::brain_run::{BrainRunResult, ChatFollowUpRequest, InputSource};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -284,7 +281,7 @@ pub async fn submit_capsule_task_with_source(
         outcome = ?receipt.outcome,
         elapsed_ms = started.elapsed().as_millis(),
         session_id = receipt.session_id.as_deref().unwrap_or(""),
-        error = receipt.error.as_deref().map(redact_text).unwrap_or_default(),
+        error = receipt.error.as_deref().unwrap_or(""),
         "submit_capsule_task_done"
     );
     receipt
@@ -386,7 +383,7 @@ async fn submit_followup_to_active_session(
             match answer {
                 Ok(Ok(result)) => submission.returned(result),
                 _ if !submission.is_current(&active.cancel) => submission.ended(),
-                Ok(Err(err)) => submission.failed("chat_turn_failed", redact_text(&err)),
+                Ok(Err(err)) => submission.failed("chat_turn_failed", err),
                 Err((code, message)) => submission.failed(code, message),
             }
         }
@@ -411,7 +408,7 @@ async fn submit_followup_to_active_session(
                 _ if !submission.is_current(&active.cancel) => submission.ended(),
                 Ok(Err(err)) => submission.failed(
                     "skydive_followup_failed",
-                    format!("向 SkyDive 会话续发失败：{}", redact_text(&err)),
+                    format!("向 SkyDive 会话续发失败：{err}"),
                 ),
                 Err((code, message)) => submission.failed(code, message),
             }
@@ -428,7 +425,7 @@ async fn submit_followup_to_active_session(
 fn summary_text(summary: &str) -> String {
     match summary.trim() {
         "" => "指令已完成。".to_owned(),
-        summary => redact_text(summary),
+        summary => summary.to_owned(),
     }
 }
 

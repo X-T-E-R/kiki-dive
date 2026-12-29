@@ -853,6 +853,82 @@ fn effective_a11y_budget(config: cua_contract::EffectiveA11yConfig) -> (usize, C
     (limit, options)
 }
 
+/// Structured truncation/incompleteness flags for a Win32 accessibility snapshot.
+///
+/// Any `true` field proves the returned `AxSummary.nodes` is not an exhaustive
+/// walk of the window tree, so negative presence predicates (`ax_present(exists=false)`)
+/// must treat zero hits as `Unknown` rather than `Matched`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Win32AxTruncation {
+    pub by_nodes: bool,
+    pub by_depth: bool,
+    pub by_text: bool,
+    pub by_summary_limit: bool,
+    pub by_time: bool,
+    pub by_cancel: bool,
+}
+
+impl Win32AxTruncation {
+    #[must_use]
+    pub const fn from_flags(
+        by_nodes: bool,
+        by_depth: bool,
+        by_text: bool,
+        by_summary_limit: bool,
+        by_time: bool,
+        by_cancel: bool,
+    ) -> Self {
+        Self {
+            by_nodes,
+            by_depth,
+            by_text,
+            by_summary_limit,
+            by_time,
+            by_cancel,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_incomplete(&self) -> bool {
+        self.by_nodes
+            || self.by_depth
+            || self.by_text
+            || self.by_summary_limit
+            || self.by_time
+            || self.by_cancel
+    }
+
+    #[must_use]
+    pub fn format_detail(&self) -> Option<String> {
+        if !self.is_incomplete() {
+            return None;
+        }
+        let mut reasons = Vec::new();
+        if self.by_nodes {
+            reasons.push("by_nodes");
+        }
+        if self.by_depth {
+            reasons.push("by_depth");
+        }
+        if self.by_text {
+            reasons.push("by_text");
+        }
+        if self.by_summary_limit {
+            reasons.push("by_summary_limit");
+        }
+        if self.by_time {
+            reasons.push("by_time");
+        }
+        if self.by_cancel {
+            reasons.push("by_cancel");
+        }
+        Some(format!(
+            "ax_tree_truncated: incomplete accessibility snapshot ({})",
+            reasons.join(",")
+        ))
+    }
+}
+
 #[cfg(feature = "byok")]
 #[allow(clippy::too_many_arguments)]
 fn summarize_visible_elements(
@@ -863,14 +939,16 @@ fn summarize_visible_elements(
     snapshot_seq: u32,
     window_hwnd: isize,
     window_pid: u32,
-) -> Vec<cua_contract::AxNodeSummary> {
+) -> (Vec<cua_contract::AxNodeSummary>, bool) {
     let mut nodes = Vec::with_capacity(elements.len().min(limit));
+    let mut summary_truncated = false;
     for (el, identity) in elements {
-        if nodes.len() >= limit {
-            break;
-        }
         if !el.states.visible {
             continue;
+        }
+        if nodes.len() >= limit {
+            summary_truncated = true;
+            break;
         }
         let is_password = el.states.password;
         let role = serde_json::to_value(el.role)
@@ -947,7 +1025,7 @@ fn summarize_visible_elements(
             is_password,
         });
     }
-    nodes
+    (nodes, summary_truncated)
 }
 
 #[cfg(not(feature = "byok"))]
@@ -955,14 +1033,16 @@ fn summarize_visible_elements(
     elements: Vec<ElementData>,
     limit: usize,
     text_cap_chars: usize,
-) -> Vec<cua_contract::AxNodeSummary> {
+) -> (Vec<cua_contract::AxNodeSummary>, bool) {
     let mut nodes = Vec::with_capacity(elements.len().min(limit));
+    let mut summary_truncated = false;
     for el in elements {
-        if nodes.len() >= limit {
-            break;
-        }
         if !el.states.visible {
             continue;
+        }
+        if nodes.len() >= limit {
+            summary_truncated = true;
+            break;
         }
         let is_password = el.states.password;
         let role = serde_json::to_value(el.role)
@@ -1029,7 +1109,7 @@ fn summarize_visible_elements(
             is_password,
         });
     }
-    nodes
+    (nodes, summary_truncated)
 }
 
 fn run_a11y_snapshot(
@@ -1139,8 +1219,10 @@ fn run_a11y_snapshot(
         };
     }
 
+    let capture_truncated = capture.truncated;
+
     #[cfg(feature = "byok")]
-    let nodes = {
+    let (nodes, summary_truncated) = {
         let elements: Vec<(ElementData, Option<cua_a11y::NodeIdentity>)> = capture
             .nodes
             .into_iter()
@@ -1164,7 +1246,7 @@ fn run_a11y_snapshot(
         )
     };
     #[cfg(not(feature = "byok"))]
-    let nodes = {
+    let (nodes, summary_truncated) = {
         let elements: Vec<ElementData> = capture
             .nodes
             .into_iter()
@@ -1173,12 +1255,21 @@ fn run_a11y_snapshot(
         summarize_visible_elements(elements, limit, config.text_cap_chars)
     };
 
+    let truncation = Win32AxTruncation::from_flags(
+        capture_truncated.by_nodes,
+        capture_truncated.by_depth,
+        capture_truncated.by_text,
+        summary_truncated,
+        capture_truncated.by_time,
+        capture_truncated.by_cancel,
+    );
+
     cua_contract::AxSummary {
         status: cua_contract::AxStatus::Ok,
         window_id: Some(win_id),
         window_title: title,
         sampled_at_ms,
-        detail: None,
+        detail: truncation.format_detail(),
         nodes,
     }
 }
@@ -2187,7 +2278,7 @@ mod tests {
 
         let mut store = SnapshotHandleStore::new();
         let seq = store.begin_snapshot(0x100, 42);
-        let nodes = summarize_visible_elements(
+        let (nodes, summary_truncated) = summarize_visible_elements(
             vec![
                 (hidden, None),
                 (password, None),
@@ -2202,6 +2293,7 @@ mod tests {
             42,
         );
         assert_eq!(nodes.len(), 2);
+        assert!(summary_truncated);
 
         assert_eq!(nodes[0].node_ref, format_snapshot_token(seq, 0));
         assert_eq!(nodes[0].role, "TextField");
@@ -2709,5 +2801,98 @@ mod tests {
         assert_eq!(unverified_focus.state, "executed");
         assert_eq!(unverified_focus.executed, 1);
         assert_eq!(unverified_focus.effect, "unverifiable");
+    }
+
+    #[test]
+    fn x01_win32_ax_truncation_marks_nodes_depth_and_summary_limit_but_not_complete_tree() {
+        // 1. Complete tree produces no truncation detail.
+        let complete = Win32AxTruncation::default();
+        assert!(!complete.is_incomplete());
+        assert_eq!(complete.format_detail(), None);
+
+        // 2. Node/depth truncation from capture surfaces explicit truncated/incomplete detail.
+        let t_nodes = Win32AxTruncation::from_flags(true, false, false, false, false, false);
+        assert!(t_nodes.is_incomplete());
+        let detail_nodes = t_nodes.format_detail().expect("by_nodes detail");
+        assert!(detail_nodes.contains("truncated") && detail_nodes.contains("incomplete"));
+        assert!(detail_nodes.contains("by_nodes"));
+
+        let t_depth = Win32AxTruncation::from_flags(false, true, false, false, false, false);
+        assert!(t_depth.is_incomplete());
+        assert!(t_depth.format_detail().unwrap().contains("by_depth"));
+
+        // 3. Summary limit cutting off a second visible element sets summary_truncated = true,
+        //    whereas trailing invisible elements do NOT falsely mark truncation.
+        let make_el = |name: &str, visible: bool, handle: u64| {
+            let mut el = ElementData::for_role(cua_a11y::Role::Button);
+            el.name = Some(name.to_owned());
+            el.handle = handle;
+            el.states.visible = visible;
+            el.states.enabled = true;
+            el
+        };
+
+        #[cfg(feature = "byok")]
+        {
+            let mut store = SnapshotHandleStore::new();
+            let seq = store.begin_snapshot(0x10, 100);
+            let (nodes, truncated) = summarize_visible_elements(
+                vec![
+                    (make_el("First", true, 1), None),
+                    (make_el("SecondButtonStillPresent", true, 2), None),
+                ],
+                1,
+                64,
+                &mut store,
+                seq,
+                0x10,
+                100,
+            );
+            assert_eq!(nodes.len(), 1);
+            assert!(truncated, "second visible element dropped by summary limit must set truncated");
+            let detail = Win32AxTruncation::from_flags(false, false, false, truncated, false, false)
+                .format_detail()
+                .expect("summary truncation detail");
+            assert!(detail.contains("truncated") && detail.contains("by_summary_limit"));
+
+            let seq2 = store.begin_snapshot(0x10, 100);
+            let (nodes_ok, not_truncated) = summarize_visible_elements(
+                vec![
+                    (make_el("OnlyVisible", true, 1), None),
+                    (make_el("HiddenTrailing", false, 2), None),
+                ],
+                1,
+                64,
+                &mut store,
+                seq2,
+                0x10,
+                100,
+            );
+            assert_eq!(nodes_ok.len(), 1);
+            assert!(!not_truncated, "trailing invisible element must not mark truncation");
+        }
+        #[cfg(not(feature = "byok"))]
+        {
+            let (nodes, truncated) = summarize_visible_elements(
+                vec![
+                    make_el("First", true, 1),
+                    make_el("SecondButtonStillPresent", true, 2),
+                ],
+                1,
+                64,
+            );
+            assert_eq!(nodes.len(), 1);
+            assert!(truncated);
+            let (nodes_ok, not_truncated) = summarize_visible_elements(
+                vec![
+                    make_el("OnlyVisible", true, 1),
+                    make_el("HiddenTrailing", false, 2),
+                ],
+                1,
+                64,
+            );
+            assert_eq!(nodes_ok.len(), 1);
+            assert!(!not_truncated);
+        }
     }
 }

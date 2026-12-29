@@ -26,7 +26,6 @@ use deskdive::{
         UserMessageDeliveryService,
     },
 };
-use rust_cua::redact::redact_text;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -297,7 +296,7 @@ async fn play_on_external_service(
     let heard = match applied {
         Ok(IpcResponse::Accepted | IpcResponse::DeliveryConfig(_)) => play_over_ipc(&client, cancel).await,
         // It would be heard in another voice than the one asked for.
-        Ok(IpcResponse::Error { message, .. }) => Err(redact_text(&message)),
+        Ok(IpcResponse::Error { message, .. }) => Err(message),
         _ => Err("外置守护服务没有应用试听用的朗读设置。".to_owned()),
     };
     // Without a patch it goes back to what is saved. An answer that is an error, or
@@ -348,7 +347,7 @@ async fn play_over_ipc(
         .await;
     let entry = match submitted {
         Ok(IpcResponse::DeliveryAccepted { id, .. }) => id.parse::<u64>().unwrap_or(0),
-        Ok(IpcResponse::Error { message, .. }) => return Err(redact_text(&message)),
+        Ok(IpcResponse::Error { message, .. }) => return Err(message),
         _ => return Err("外置守护服务拒绝了语音试听请求。".to_owned()),
     };
     let deadline = tokio::time::sleep(VOICE_PREVIEW_DEADLINE);

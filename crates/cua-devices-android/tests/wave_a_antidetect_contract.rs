@@ -1740,36 +1740,43 @@ async fn l3_get_clipboard_with_autosync_off_restore_policies_and_correlation_los
 
 #[test]
 fn l4_vision_guard_xhs_meituan_tier_s_configurable_and_risk_wall_no_lockout() {
+    // Default policy has empty tier_s_packages and allow_a11y_tree=true (no hardcoded 15-app auto-lock).
     let default_policy = VisionPolicy::default();
+    assert!(default_policy.allow_a11y_tree);
+    assert!(default_policy.tier_s_packages.is_empty());
     assert!(
-        default_policy
-            .tier_s_packages
-            .iter()
-            .any(|p| p == "com.xingin.xhs"),
-        "default Tier S must include com.xingin.xhs"
-    );
-    assert!(
-        default_policy
-            .tier_s_packages
-            .iter()
-            .any(|p| p == "com.sankuai.meituan"),
-        "default Tier S must include com.sankuai.meituan"
-    );
-    assert_eq!(
-        default_policy.tier_s_packages.len(),
-        DEFAULT_TIER_S_PACKAGES.len()
+        DEFAULT_TIER_S_PACKAGES.contains(&"com.xingin.xhs")
+            && DEFAULT_TIER_S_PACKAGES.contains(&"com.sankuai.meituan"),
+        "optional DEFAULT_TIER_S_PACKAGES preset stays available for opt-in"
     );
 
-    let guard = VisionGuard::new(default_policy.clone());
+    let default_guard = VisionGuard::new(default_policy.clone());
+    for pkg in ["com.xingin.xhs", "com.sankuai.meituan", "com.taobao.taobao"] {
+        let fg = ForegroundState::settled(pkg);
+        assert!(!default_guard.is_vision_only(&fg), "default empty tier_s_packages must not force pure vision on {pkg}");
+        default_guard
+            .check_a11y_allowed(&fg)
+            .expect("default empty tier_s_packages must allow a11y");
+    }
+
+    // Opting into the preset enables per-package Tier S pure-vision enforcement.
+    let preset_policy = VisionPolicy {
+        tier_s_packages: DEFAULT_TIER_S_PACKAGES
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
+        ..VisionPolicy::default()
+    };
+    let guard = VisionGuard::new(preset_policy.clone());
     for pkg in ["com.xingin.xhs", "com.sankuai.meituan"] {
         let fg = ForegroundState::settled(pkg);
-        assert!(guard.is_vision_only(&fg), "{pkg} must default to pure vision");
+        assert!(guard.is_vision_only(&fg), "{pkg} must enforce pure vision when in tier_s_packages");
         let err = guard
             .check_a11y_allowed(&fg)
-            .expect_err("default Tier S package must block a11y tree");
+            .expect_err("opted-in Tier S package must block a11y tree");
         assert!(matches!(err, AndroidError::TierSBlocked { .. }));
     }
-    // Positive control under the same default policy: non-Tier-S Settings is allowed.
+    // Positive control under the same policy: non-Tier-S Settings is allowed.
     assert!(
         guard
             .check_a11y_allowed(&ForegroundState::settled("com.android.settings"))
@@ -1784,8 +1791,7 @@ fn l4_vision_guard_xhs_meituan_tier_s_configurable_and_risk_wall_no_lockout() {
     );
 
     // User removes xhs & meituan from configurable tier_s_packages -> both are allowed.
-    // This proves the list is configurable, not hardcoded in the guard.
-    let mut custom_policy = default_policy;
+    let mut custom_policy = preset_policy;
     custom_policy
         .tier_s_packages
         .retain(|p| p != "com.xingin.xhs" && p != "com.sankuai.meituan");
@@ -1797,15 +1803,19 @@ fn l4_vision_guard_xhs_meituan_tier_s_configurable_and_risk_wall_no_lockout() {
             .check_a11y_allowed(&fg)
             .expect("user-removed Tier S package must be allowed");
     }
-    // Other default Tier S entries remain enforced.
+    // Other opted-in Tier S entries remain enforced.
     assert!(
         guard
             .check_a11y_allowed(&ForegroundState::settled("com.taobao.taobao"))
             .is_err()
     );
 
-    // Risk wall decision: zero cooldown (no 1800s lockout), no retry, human handoff required.
+    // Risk wall decision: zero cooldown (no 1800s lockout), no retry when Tier S opted in.
     let retry_guard = VisionGuard::new(VisionPolicy {
+        tier_s_packages: DEFAULT_TIER_S_PACKAGES
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
         risk_wall_max_retries: 3,
         ..VisionPolicy::default()
     });

@@ -64,7 +64,7 @@ impl ControlValidation {
                 )
             }
             Update::SceneDelta { changes, .. } => {
-                require(changes.len() <= 16, "Expected at most 16 shapes")?;
+                require(changes.len() <= 128, "Expected at most 128 shapes")?;
                 changes.iter().enumerate().try_for_each(|(i, shape)| {
                     Self::shape(shape).map_err(|error| match error {
                         ControlError::InvalidRequest(reason) => {
@@ -109,8 +109,8 @@ impl ControlValidation {
             Action::Scroll { target, delta } => {
                 check_target("target", target)?;
                 require(
-                    *delta != 0 && (-20..=20).contains(delta),
-                    "scroll.delta must be a nonzero integer in [-20,20]",
+                    *delta != 0 && (-1000..=1000).contains(delta),
+                    "scroll.delta must be a nonzero integer in [-1000,1000]",
                 )
             }
             Action::Key { chord } => {
@@ -140,7 +140,7 @@ impl ControlValidation {
     pub fn action_block(block: &ActionBlock) -> Result<(), ControlError> {
         require(
             (1..=ActionBlock::MAX_STEPS).contains(&block.steps().len()),
-            "Expected 1 to 32 steps",
+            "Expected 1 to 128 steps",
         )?;
         block
             .steps()
@@ -204,4 +204,61 @@ fn arrow(from: NormPoint, to: NormPoint) -> Result<(), ControlError> {
 fn label(at: NormPoint, text: &str) -> Result<(), ControlError> {
     point("label.at", at)?;
     nonblank(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::ActionBlockStep;
+
+    #[test]
+    fn relaxed_scroll_scene_delta_and_action_block_limits() {
+        let target = Target::Point(NormPoint { x: 0.5, y: 0.5 });
+        for ok_delta in [-1000, -120, -1, 1, 120, 1000] {
+            ControlValidation::action(&Action::Scroll {
+                target: target.clone(),
+                delta: ok_delta,
+            })
+            .unwrap_or_else(|e| panic!("delta={ok_delta} should pass: {e}"));
+        }
+        for bad_delta in [0, -1001, 1001] {
+            assert!(
+                ControlValidation::action(&Action::Scroll {
+                    target: target.clone(),
+                    delta: bad_delta,
+                })
+                .is_err(),
+                "delta={bad_delta} should fail"
+            );
+        }
+
+        let shape = OverlayShape::Circle {
+            center: NormPoint { x: 0.5, y: 0.5 },
+            radius_px: 12.0,
+        };
+        ControlValidation::update(&Update::SceneDelta {
+            base_revision: 1,
+            changes: vec![shape.clone(); 128],
+        })
+        .expect("128 shapes should pass");
+        assert!(
+            ControlValidation::update(&Update::SceneDelta {
+                base_revision: 1,
+                changes: vec![shape; 129],
+            })
+            .is_err(),
+            "129 shapes should fail"
+        );
+
+        assert_eq!(ActionBlock::MAX_STEPS, 128);
+        let step = ActionBlockStep::Wait { ms: 10 };
+        let block = ActionBlock::new(vec![step.clone(); 128]).expect("128 steps should pass");
+        assert_eq!(block.steps().len(), 128);
+        assert!(ActionBlock::new(vec![step; 129]).is_err());
+
+        // Forward-compatible deserialization of ActionBlockStep with unknown field.
+        let parsed: ActionBlockStep = serde_json::from_str(r#"{"wait":{"ms":25,"future_field":true}}"#)
+            .expect("ActionBlockStep must tolerate unknown fields");
+        assert_eq!(parsed, ActionBlockStep::Wait { ms: 25 });
+    }
 }

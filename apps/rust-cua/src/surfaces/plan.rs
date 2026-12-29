@@ -15,41 +15,18 @@ use tokio_util::sync::CancellationToken;
 use super::run_supervised_subprocess;
 
 /// ASCII case-insensitive prefix strip that preserves the exact original casing
-/// of the remainder (e.g. `Remote:uu:2` -> `Some("uu:2")`, `Display:\\.\DISPLAY2`
-/// -> `Some("\\\\.\\DISPLAY2")`).
-pub(crate) fn strip_prefix_ascii_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
-    let bytes = input.as_bytes();
-    let pbytes = prefix.as_bytes();
-    if bytes.len() >= pbytes.len() && bytes[..pbytes.len()].eq_ignore_ascii_case(pbytes) {
-        Some(&input[pbytes.len()..])
-    } else {
-        None
-    }
-}
+/// of the remainder (reuses `cua_contract::strip_prefix_ascii_ci`).
+pub(crate) use cua_contract::strip_prefix_ascii_ci;
 
-/// Redacts URL credentials (`scheme://user:pass@host`) and raw camera endpoints
-/// so error messages, JSON details, and stderr never echo secrets (AS3).
+/// Redacts URL credentials (`scheme://user:pass@host`) while preserving full local
+/// file paths (`camera:file:<path>`) and non-secret `camera:ffmpeg:*` parameters.
 pub(crate) fn redact_source_ref(raw: &str) -> String {
     let trimmed = raw.trim();
-    if let Some(rest) = strip_prefix_ascii_ci(trimmed, "camera:") {
-        if let Some(name) = strip_prefix_ascii_ci(rest, "test:") {
-            return format!("camera:test:{}", name.trim());
-        }
-        if let Some(path) = strip_prefix_ascii_ci(rest, "file:") {
-            let fname = Path::new(path.trim())
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("file");
-            return format!("camera:file:{fname}");
-        }
-        if strip_prefix_ascii_ci(rest, "ffmpeg:").is_some() {
-            return "camera:ffmpeg:<redacted>".to_owned();
-        }
-        return "camera:<redacted>".to_owned();
-    }
     if let Some(scheme_pos) = trimmed.find("://") {
         let after_scheme = &trimmed[scheme_pos + 3..];
-        let authority_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+        let authority_end = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
         let authority = &after_scheme[..authority_end];
         if let Some(at_pos) = authority.rfind('@') {
             let prefix = &trimmed[..scheme_pos + 3];
@@ -263,7 +240,7 @@ impl SurfacePlan {
             })?;
             let parsed_ratio = match ratio_tok {
                 Some(r) => Some(r.parse::<f64>().map_err(|_| {
-                    "invalid split_ratio in --surfaces spec (expected finite number in 0.1..=0.9)"
+                    "invalid split_ratio in --surfaces spec (expected finite number in (0.0, 1.0))"
                         .to_owned()
                 })?),
                 None => None,
@@ -398,10 +375,10 @@ impl SurfacePlan {
             }
         }
         if let Some(ratio) = self.split_ratio
-            && (!ratio.is_finite() || !(0.1..=0.9).contains(&ratio))
+            && (!ratio.is_finite() || ratio <= 0.0 || ratio >= 1.0)
         {
             return Err(format!(
-                "split_ratio {ratio} must be finite and within [0.1, 0.9]"
+                "split_ratio {ratio} must be finite and within (0.0, 1.0)"
             ));
         }
         Ok(())
@@ -491,11 +468,8 @@ pub async fn execute_layout_script_cancellable(
     }
 
     let parsed: LayoutScriptOutput = serde_json::from_slice(&output.stdout).map_err(|err| {
-        let snippet = String::from_utf8_lossy(&output.stdout);
-        format!(
-            "layout_script returned invalid JSON: {err} (stdout: {})",
-            snippet.chars().take(240).collect::<String>()
-        )
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        format!("layout_script returned invalid JSON: {err} (stdout: {stdout})")
     })?;
 
     let mut by_id: HashMap<String, LayoutScriptTileOut> = HashMap::new();
@@ -756,6 +730,73 @@ json.dump({"tiles": [
             assert!(
                 !stdout.contains(&pid.to_string()),
                 "M8 regression: grandchild PID {pid} survived layout_script timeout: {stdout}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn gate_purge_plan_preserves_camera_paths_full_stdout_and_open_split_ratio() {
+        // 1. redact_source_ref preserves camera:file full path & camera:ffmpeg params while
+        //    still redacting URL credentials (`scheme://user:pass@host`).
+        assert_eq!(
+            redact_source_ref("camera:file:C:\\Users\\demo\\clips\\desk.png"),
+            "camera:file:C:\\Users\\demo\\clips\\desk.png"
+        );
+        assert_eq!(
+            redact_source_ref("camera:ffmpeg:-f dshow -i video=USB Camera"),
+            "camera:ffmpeg:-f dshow -i video=USB Camera"
+        );
+        assert_eq!(
+            redact_source_ref("camera:ffmpeg:rtsp://alice:s3cr3t@10.0.0.5:554/stream1"),
+            "camera:ffmpeg:rtsp://<redacted>@10.0.0.5:554/stream1"
+        );
+
+        // 2. split_ratio accepts open interval (0.0, 1.0) including 0.05 and 0.95, rejects 0.0 and 1.0.
+        let narrow = SurfacePlan::from_spec_str("split@0.05:display:primary,camera:test:a")
+            .expect("0.05 within (0.0, 1.0)");
+        assert_eq!(narrow.split_ratio, Some(0.05));
+        let wide = SurfacePlan::from_spec_str("split@0.95:display:primary,camera:test:a")
+            .expect("0.95 within (0.0, 1.0)");
+        assert_eq!(wide.split_ratio, Some(0.95));
+        assert!(SurfacePlan::from_spec_str("split@0.0:display:primary,camera:test:a").is_err());
+        assert!(SurfacePlan::from_spec_str("split@1.0:display:primary,camera:test:a").is_err());
+
+        // 3. Invalid layout_script stdout > 240 chars is preserved verbatim (no 240-char truncation).
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let mut probe = tokio::process::Command::new(python);
+        probe.arg("--version");
+        super::super::configure_hidden_command(&mut probe);
+        if probe.output().await.is_ok() {
+            let tail_marker = "DIAG_TAIL_END_MARKER_400";
+            let long_script = format!("print('X' * 320 + '{tail_marker}')");
+            let inputs = vec![TileLayoutInput {
+                tile: TileId::new("A"),
+                label: "A".to_owned(),
+                kind: SurfaceKind::Custom,
+                binding: TileBinding {
+                    surface: SurfaceId::new("script:a"),
+                    domain: ControlDomain::new("script:A"),
+                    incarnation: 1,
+                    geometry_rev: 1,
+                },
+                role: HitRole::Direct,
+                status: TileStatus::Live,
+                transform: ViewTransform::new(SourceGeometry::full_screen(640, 360)),
+                z: 0,
+                custom_rect: None,
+                header_px: None,
+            }];
+            let cfg = LayoutScriptConfig {
+                command: python.to_owned(),
+                args: vec!["-c".to_owned(), long_script],
+                timeout_ms: Some(5_000),
+            };
+            let err = execute_layout_script(&cfg, (640, 360), &inputs)
+                .await
+                .expect_err("invalid JSON must fail");
+            assert!(
+                err.contains(tail_marker),
+                "layout_script error must NOT truncate stdout at 240 chars: {err}"
             );
         }
     }

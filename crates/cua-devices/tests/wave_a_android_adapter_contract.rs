@@ -339,8 +339,13 @@ async fn hot_config_update_propagates_to_vision_guard_and_live_router() {
     let rt = DeviceRuntime::new_in_memory();
     rt.register_android_adapter(Arc::clone(&adapter));
 
-    // Default config is StrictVisionOnly + Balanced + IfUnchanged.
-    assert_eq!(adapter.vision_guard().policy().mode, VisionMode::VisionOnly);
+    // Default config is AutoByForeground (allow_a11y_tree=true, empty tier_s_packages) + Balanced + IfUnchanged.
+    assert_eq!(
+        adapter.vision_guard().policy().mode,
+        VisionMode::AutoByForeground
+    );
+    assert!(adapter.vision_guard().policy().allow_a11y_tree);
+    assert!(adapter.vision_guard().policy().tier_s_packages.is_empty());
     let live_router = adapter
         .active_input_router("phone:DEMO_HOT")
         .expect("live router");
@@ -350,18 +355,18 @@ async fn hot_config_update_propagates_to_vision_guard_and_live_router() {
         ClipboardRestorePolicy::IfUnchanged
     );
 
-    // Hot-update via DeviceRuntime without reconnecting scrcpy.
+    // Hot-update via DeviceRuntime without reconnecting scrcpy (explicitly opt into StrictVisionOnly).
     let updated = rt.update_android_config(AndroidAdapterConfig {
         humanize_profile: HumanizeProfile::Raw,
         touch_transport: TouchTransport::ScrcpyTouch,
         clipboard_restore: ClipboardRestorePolicy::Off,
-        vision_policy: VisionPolicy::default(),
+        vision_policy: VisionPolicy::strict_vision_only(),
         ..AndroidAdapterConfig::default()
     });
     assert!(updated);
     assert_eq!(
         adapter.vision_guard().policy().mode,
-        VisionMode::AutoByForeground
+        VisionMode::VisionOnly
     );
     assert_eq!(live_router.human_config().profile, HumanizeProfile::Raw);
     assert_eq!(
@@ -595,9 +600,40 @@ async fn discover_targets_reports_screen_off_when_asleep_and_clear_when_awake() 
     assert_eq!(recs_awake.len(), 1);
     assert_eq!(recs_awake[0].connection.reason, None);
 
-    // R2 A03 (禁树不禁图): Default StrictVisionOnly + Tier-S WeChat with include_accessibility=true
-    // MUST STILL RETURN THE SCREENSHOT while honestly marking `tree_skipped` and incrementing
-    // `a11y_blocked_count`.
+    // Under default config (allow_a11y_tree=true, empty tier_s_packages), WeChat is NOT auto-blocked.
+    let obs_default = adapter_awake
+        .observe(
+            "phone:AWAKE_01",
+            &ObserveOptions {
+                passive: false,
+                encoding: FrameEncoding::Png,
+                quality: None,
+                max_size: None,
+                roi: None,
+                include_accessibility: true,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("default config allows observe with include_accessibility=true");
+    assert!(!obs_default.bytes.is_empty());
+    assert_eq!(obs_default.width, 4);
+    assert_eq!(obs_default.height, 4);
+    assert!(
+        !obs_default
+            .active_window_title
+            .as_deref()
+            .is_some_and(|t| t.starts_with("tree_skipped:")),
+        "default empty tier_s_packages must NOT block a11y on WeChat, got {:?}",
+        obs_default.active_window_title
+    );
+
+    // When user explicitly opts into StrictVisionOnly (禁树不禁图), observe skips the
+    // accessibility tree while still returning the screenshot and incrementing a11y_blocked_count.
+    adapter_awake.update_config(AndroidAdapterConfig {
+        vision_policy: VisionPolicy::strict_vision_only(),
+        ..AndroidAdapterConfig::default()
+    });
     let obs = adapter_awake
         .observe(
             "phone:AWAKE_01",
@@ -620,7 +656,7 @@ async fn discover_targets_reports_screen_off_when_asleep_and_clear_when_awake() 
         obs.active_window_title
             .as_deref()
             .is_some_and(|t| t.starts_with("tree_skipped:")),
-        "observe must honestly report tree_skipped, got {:?}",
+        "explicit StrictVisionOnly observe must honestly report tree_skipped, got {:?}",
         obs.active_window_title
     );
     assert!(adapter_awake.vision_guard().a11y_blocked_count() >= 1);
@@ -694,6 +730,39 @@ async fn r2_a03_risk_wall_halts_steps_with_zero_cooldown_and_clears_immediately(
     let adapter = AndroidDeviceAdapter::with_adb_client(adb.clone());
     adapter.attach_scrcpy_session_for_test("phone:RW_01", "RW_01", adb, Arc::clone(&sess));
 
+    // Default config (`risk_wall_handoff = false`) MUST NOT auto-lock writes on risk-wall reports.
+    let disabled_decision = adapter.report_risk_wall(
+        "phone:RW_01",
+        Some("com.taobao.taobao"),
+        RiskWallKind::SliderCaptcha,
+        0,
+    );
+    assert!(!disabled_decision.require_human_handoff);
+    let geom = default_geometry(1080, 2400);
+    let allowed_default = adapter
+        .execute_steps(
+            "phone:RW_01",
+            &geom,
+            1,
+            None,
+            None,
+            CoordinateMode::TargetPixels,
+            &[ActionStep::Key {
+                keys: vec!["Back".to_owned()],
+            }],
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(
+        matches!(allowed_default, AdapterStepOutcome::Executed { completed_steps: 1 }),
+        "default risk_wall_handoff=false must NOT block steps, got {allowed_default:?}"
+    );
+
+    // Explicitly opt into `risk_wall_handoff = true` -> now halts steps with 0 cooldown and clears immediately.
+    adapter.update_config(AndroidAdapterConfig {
+        risk_wall_handoff: true,
+        ..AndroidAdapterConfig::default()
+    });
     let decision = adapter.report_risk_wall(
         "phone:RW_01",
         Some("com.taobao.taobao"),
@@ -704,12 +773,11 @@ async fn r2_a03_risk_wall_halts_steps_with_zero_cooldown_and_clears_immediately(
     assert!(decision.require_human_handoff);
     assert_eq!(decision.cooldown_secs, 0, "risk wall must impose 0 forced cooldown");
 
-    let geom = default_geometry(1080, 2400);
     let blocked = adapter
         .execute_steps(
             "phone:RW_01",
             &geom,
-            1,
+            2,
             None,
             None,
             CoordinateMode::TargetPixels,

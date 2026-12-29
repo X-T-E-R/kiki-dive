@@ -597,6 +597,7 @@ async fn a_running_skydive_session_draws_as_the_new_settings_say() {
             text_tx: tokio::sync::mpsc::unbounded_channel().0,
             overlay: Some(drawing.clone()),
             audio_gate: None,
+            audio_uplink: None,
         },
     });
 
@@ -980,4 +981,54 @@ async fn change_config_deleting_last_valid_mcp_server_preserves_broken_sibling_a
     assert!(raw.contains("[tools.mcp.servers.spare]"), "{raw}");
     assert!(raw.contains("command = 3"), "{raw}");
     assert!(raw.contains("args = [\"preserve-me\"]"), "{raw}");
+}
+
+#[tokio::test]
+async fn uncompiled_tts_backend_and_unrelated_broken_fields_do_not_block_saving_skydive() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config_path = dir.path().join(deskdive::config::PRIMARY_CONFIG_FILE_NAME);
+    // Page B has an uncompiled TTS backend + an unrelated broken field (`routing.brain = "ghost"`).
+    fs::write(
+        &config_path,
+        concat!(
+            "version = 1\n",
+            "\n",
+            "[routing]\n",
+            "brain = \"ghost\"\n",
+            "\n",
+            "[delivery]\n",
+            "mode = \"sync_with_audio\"\n",
+            "[delivery.tts]\n",
+            "backend = \"voice_hub\"\n",
+            "\n",
+            "[skydive]\n",
+            "model = \"sd-initial\"\n",
+        ),
+    )
+    .expect("seed config");
+
+    let (app, _) = test_app(dir.path());
+    // Saving SkyDive (Page A) via `update_config` must succeed cleanly and preserve untouched Page B on disk.
+    let updated = app
+        .update_config(|cfg| {
+            cfg.skydive.model = "sd-updated".into();
+            cfg.skydive.instructions =
+                "Use sk-learn-classifier-2025 with order_98765432101234567890".into();
+            Ok(())
+        })
+        .expect("saving valid SkyDive fields must not cascade-fail on Page B");
+    assert_eq!(updated.skydive.model, "sd-updated");
+
+    // Even `save_config` with a full AppConfig carrying the unchanged broken `routing.brain = "ghost"`
+    // alongside a valid edit to SkyDive must persist the valid edit without rejecting it.
+    let mut full = updated.clone();
+    full.routing.brain = "ghost".into();
+    full.skydive.model = "sd-saved-full".into();
+    app.save_config(&full)
+        .expect("unchanged pre-existing broken field must not cascade-reject valid save");
+
+    let raw = fs::read_to_string(&config_path).expect("read config.toml");
+    assert!(raw.contains("model = \"sd-saved-full\""), "{raw}");
+    assert!(raw.contains("backend = \"voice_hub\""), "{raw}");
+    assert!(raw.contains("brain = \"ghost\""), "{raw}");
 }

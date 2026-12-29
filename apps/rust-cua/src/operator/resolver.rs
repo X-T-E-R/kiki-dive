@@ -158,7 +158,7 @@ fn wire_api_for_protocol(protocol: WireProtocol) -> Option<OpenAiWireApi> {
     }
 }
 
-fn protocol_wire_label(protocol: WireProtocol) -> &'static str {
+pub(crate) fn protocol_wire_label(protocol: WireProtocol) -> &'static str {
     match protocol {
         WireProtocol::OpenAiChat => "openai_chat",
         WireProtocol::OllamaChat => "ollama_chat",
@@ -505,8 +505,11 @@ pub(crate) async fn discover_with_runtime(
                 .map(|c| c.kind.clone())
                 .unwrap_or_default();
             let local_only = config.local_only;
+            let config_scope = config_path.to_string_lossy().into_owned();
             async move {
                 let res = probe_endpoint_models_coalesced(
+                    config_scope,
+                    pid.clone(),
                     probe_endpoint,
                     kind,
                     key,
@@ -1474,27 +1477,21 @@ pub(crate) fn resolve_operator_binding(
                 adjustments.push("brain_fallbacks:disabled_for_explicit_selection".to_owned());
             }
 
+            // R4-09: `wire` reflects parameters actually emitted on the wire, so leave it
+            // empty during `prepare` and populate only when the engine dispatches a real request.
             let binding_report = BindingReport {
                 requested,
                 resolved: ResolvedBinding {
                     engine: OperatorEngine::Byok,
                     provider: Some(route.provider_name.clone()),
-                    model: resolved_model.clone(),
+                    model: resolved_model,
                     reasoning_effort: route.reasoning_effort.clone(),
                     source,
                 },
-                wire: WireBinding {
-                    protocol: Some(protocol_wire_label(route.protocol).to_owned()),
-                    model: Some(resolved_model),
-                    reasoning_effort: wire_effort,
-                },
+                wire: WireBinding::default(),
                 confirmed: None,
                 adjustments,
-                context_fidelity: if contract.resume_from.is_some() {
-                    ContextFidelity::Summary
-                } else {
-                    ContextFidelity::None
-                },
+                context_fidelity: ContextFidelity::None,
             };
 
             Ok(ResolvedOperatorBinding {
@@ -1523,6 +1520,8 @@ pub(crate) fn resolve_operator_binding(
                     contract.skills.join(",")
                 ));
             }
+            // R4-09: `wire` reflects parameters actually emitted on the wire, so leave it
+            // empty during `prepare` and populate only when SkyDive connects/sends signaling.
             let binding_report = BindingReport {
                 requested,
                 resolved: ResolvedBinding {
@@ -1532,18 +1531,10 @@ pub(crate) fn resolve_operator_binding(
                     reasoning_effort: wire_effort.clone(),
                     source,
                 },
-                wire: WireBinding {
-                    protocol: Some("skydive_realtime".to_owned()),
-                    model: Some(chosen_model.clone()),
-                    reasoning_effort: wire_effort.clone(),
-                },
+                wire: WireBinding::default(),
                 confirmed: None,
                 adjustments,
-                context_fidelity: if contract.resume_from.is_some() {
-                    ContextFidelity::Summary
-                } else {
-                    ContextFidelity::None
-                },
+                context_fidelity: ContextFidelity::None,
             };
             Ok(ResolvedOperatorBinding {
                 engine: OperatorEngine::Skydive,
@@ -1747,9 +1738,13 @@ fn enforce_target_and_tool_permissions(
     Ok(())
 }
 
-/// Coalesce ONLY simultaneous in-flight probes for the exact same endpoint/kind/local_only key,
+/// Coalesce ONLY simultaneous in-flight probes for the exact same
+/// `(config_scope, provider_id, endpoint, kind, local_only, credential_hash)` key (R4-19),
 /// removing the entry as soon as the probe finishes (zero artificial cooldown after completion).
+/// Credentials are hashed in-memory with `xxh3_64` and never written into logs or errors.
 async fn probe_endpoint_models_coalesced(
+    config_scope: String,
+    provider_id: String,
     endpoint: String,
     kind: String,
     key: Option<String>,
@@ -1762,7 +1757,19 @@ async fn probe_endpoint_models_coalesced(
     static IN_FLIGHT: std::sync::OnceLock<std::sync::Mutex<InFlightMap>> =
         std::sync::OnceLock::new();
 
-    let cache_key = format!("{}|{}|{}", endpoint.trim(), kind.trim(), local_only);
+    let key_hash = key
+        .as_deref()
+        .map(|k| format!("{:016x}", xxhash_rust::xxh3::xxh3_64(k.as_bytes())))
+        .unwrap_or_else(|| "nokey".to_owned());
+    let cache_key = format!(
+        "{}|{}|{}|{}|{}|{}",
+        config_scope.trim(),
+        provider_id.trim(),
+        endpoint.trim(),
+        kind.trim(),
+        local_only,
+        key_hash
+    );
     let map = IN_FLIGHT.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
     let existing_rx = {

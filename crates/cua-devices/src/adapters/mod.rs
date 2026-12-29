@@ -44,6 +44,33 @@ pub use uu::UuRemoteDeviceAdapter;
 #[cfg(feature = "v42-cli")]
 pub use v42::V42DeviceAdapter;
 
+#[cfg(test)]
+async fn begin_preview(runtime: &crate::DeviceRuntime, target: &str, owner: &str) -> crate::WriteFence {
+    let begin = runtime.human_preempt_begin(target, owner, owner, None).await.unwrap();
+    assert!(begin.cleanup_unconfirmed.is_empty());
+    let arbiter = runtime.arbiter();
+    crate::WriteFence {
+        call_id: uuid::Uuid::new_v4().to_string(),
+        lease_epoch: begin.domains.iter().map(|d| arbiter.domain_epoch(d)).sum(),
+        domains: begin.domains,
+        owner_id: owner.into(),
+        arbiter,
+        lease_id: 0,
+        trusted_human_passthrough: true,
+    }
+}
+
+#[cfg(test)]
+async fn end_preview(runtime: &crate::DeviceRuntime, target: &str, owner: &str, still_active: bool) {
+    let end = runtime.human_gesture_end(target, owner, None).await.unwrap();
+    assert!(end.cleanup_unconfirmed.is_empty(), "{end:?}");
+    assert_eq!(end.released_adapters.len(), 1);
+    assert!(!end.domains.is_empty());
+    for domain in &end.domains {
+        assert_eq!(runtime.arbiter().has_active_human_gesture(domain), still_active);
+    }
+}
+
 /// Encoded observation output produced by [`encode_rgba_for_observe`].
 pub(crate) struct EncodedFrame {
     pub bytes: Arc<[u8]>,

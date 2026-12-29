@@ -9,6 +9,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use cua_contract::strip_prefix_ascii_ci;
 use futures::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -102,7 +103,7 @@ pub enum CriterionWhen {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CriterionCheck {
     WindowTitleEq {
         title: String,
@@ -134,7 +135,6 @@ pub enum CriterionCheck {
 
 /// Optional host-side read-only polling specification reusing [`CriterionCheck`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct WaitForSpec {
     pub check: CriterionCheck,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -146,7 +146,6 @@ pub struct WaitForSpec {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct AcceptanceCriterion {
     pub id: String,
     pub description: String,
@@ -193,7 +192,6 @@ impl SurfaceTileMode {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct OperatorSurfaceTile {
     pub id: String,
     #[serde(rename = "ref")]
@@ -202,7 +200,6 @@ pub struct OperatorSurfaceTile {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct OperatorSurfaces {
     #[serde(default)]
     pub layout: SurfaceLayoutPreference,
@@ -212,7 +209,6 @@ pub struct OperatorSurfaces {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct OperatorBudget {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
@@ -221,7 +217,6 @@ pub struct OperatorBudget {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct OperatorTaskContract {
     pub schema_version: u32,
     pub goal: String,
@@ -308,16 +303,6 @@ impl std::error::Error for OperatorValidationError {}
 
 fn is_non_blank(value: &str) -> bool {
     value.chars().any(|c| !c.is_whitespace())
-}
-
-fn strip_prefix_ascii_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
-    let bytes = input.as_bytes();
-    let pbytes = prefix.as_bytes();
-    if bytes.len() >= pbytes.len() && bytes[..pbytes.len()].eq_ignore_ascii_case(pbytes) {
-        Some(&input[pbytes.len()..])
-    } else {
-        None
-    }
 }
 
 fn is_local_target_ref(target: &str) -> bool {
@@ -431,7 +416,6 @@ impl From<ResourceAccess> for cua_contract::DomainAccess {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct ResourceReservation {
     pub key: OperatorResourceKey,
     pub access: ResourceAccess,
@@ -471,25 +455,88 @@ pub fn canonical_resource_keys_for_ref(raw: &str) -> Vec<OperatorResourceKey> {
         .collect()
 }
 
-/// Deduplicate reservations so each key appears once, upgrading to `Write` if any tile writes it.
+/// Deduplicate reservations while preserving tile/declaration order, upgrading to `Write` if any tile writes it.
 #[must_use]
 pub fn normalize_resource_reservations(
     raw: Vec<ResourceReservation>,
 ) -> Vec<ResourceReservation> {
-    let mut map: std::collections::BTreeMap<OperatorResourceKey, ResourceAccess> =
-        std::collections::BTreeMap::new();
+    let mut out: Vec<ResourceReservation> = Vec::with_capacity(raw.len());
     for item in raw {
-        map.entry(item.key)
-            .and_modify(|existing| {
-                if item.access == ResourceAccess::Write {
-                    *existing = ResourceAccess::Write;
-                }
-            })
-            .or_insert(item.access);
+        if let Some(existing) = out.iter_mut().find(|e| e.key == item.key) {
+            if item.access == ResourceAccess::Write {
+                existing.access = ResourceAccess::Write;
+            }
+        } else {
+            out.push(item);
+        }
     }
-    map.into_iter()
-        .map(|(key, access)| ResourceReservation { key, access })
-        .collect()
+    out
+}
+
+fn is_phone_auto_ref(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.eq_ignore_ascii_case("phone") || trimmed.eq_ignore_ascii_case("phone:auto")
+}
+
+fn ref_needs_dynamic_resolution(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.eq_ignore_ascii_case("phone")
+        || strip_prefix_ascii_ci(trimmed, "phone:").is_some()
+        || strip_prefix_ascii_ci(trimmed, "remote:").is_some()
+        || strip_prefix_ascii_ci(trimmed, "uu-device:").is_some()
+        || strip_prefix_ascii_ci(trimmed, "uuyc:").is_some()
+}
+
+/// Pin dynamic `phone` / `phone:auto` references in `contract` to the concrete serial selected
+/// in `resolved_resources`, excluding any phone serials already explicitly named on other tiles
+/// so mixed `phone:A` + `phone:auto` never misbinds `auto` to `A` (R4-08 / D5).
+#[must_use]
+pub fn pin_contract_targets_from_resources(
+    contract: &OperatorTaskContract,
+    resolved_resources: &[ResourceReservation],
+) -> OperatorTaskContract {
+    let mut pinned = contract.clone();
+    let explicit_phones: std::collections::HashSet<String> = contract
+        .static_resource_reservations()
+        .into_iter()
+        .filter_map(|r| match r.key {
+            OperatorResourceKey::Phone(s) if !s.eq_ignore_ascii_case("auto") => Some(s),
+            _ => None,
+        })
+        .collect();
+    let auto_phone_serial = resolved_resources
+        .iter()
+        .find_map(|r| match &r.key {
+            OperatorResourceKey::Phone(s)
+                if !s.eq_ignore_ascii_case("auto") && !explicit_phones.contains(s) =>
+            {
+                Some(s.clone())
+            }
+            _ => None,
+        })
+        .or_else(|| {
+            resolved_resources.iter().find_map(|r| match &r.key {
+                OperatorResourceKey::Phone(s) if !s.eq_ignore_ascii_case("auto") => {
+                    Some(s.clone())
+                }
+                _ => None,
+            })
+        });
+
+    if let Some(ref serial) = auto_phone_serial {
+        if let Some(ref mut surfaces) = pinned.surfaces {
+            for tile in &mut surfaces.tiles {
+                if is_phone_auto_ref(&tile.tile_ref) {
+                    tile.tile_ref = format!("phone:{serial}");
+                }
+            }
+        } else if let Some(Some(ref mut target)) = pinned.target
+            && is_phone_auto_ref(target)
+        {
+            *target = format!("phone:{serial}");
+        }
+    }
+    pinned
 }
 
 fn validate_criterion_check(
@@ -1026,6 +1073,37 @@ impl OperatorTaskContract {
         normalize_resource_reservations(raw)
     }
 
+    /// Whether this contract carries mutating intent — either by reserving a physical/browser
+    /// write domain OR by authorizing `OperatorMode::Execute` on software/MCP tools (`target: null`).
+    ///
+    /// Pure-tools (`target: null`) Execute contracts intentionally do not take physical domain
+    /// locks, yet still authorize non-idempotent side effects that must not be auto-replayed
+    /// after a predecessor turn settles with `has_unknown_delivery == true` (R4-06).
+    #[must_use]
+    pub fn has_mutating_intent(&self) -> bool {
+        if self.mode == OperatorMode::Execute {
+            return true;
+        }
+        self.static_resource_reservations()
+            .iter()
+            .any(|r| r.access == ResourceAccess::Write)
+    }
+
+    /// True when this contract references a possible target alias (`phone:*`, `remote:*`,
+    /// `uu-device:*`, `uuyc:*`) that must be resolved to a concrete hardware identity at queue
+    /// admission so write-domain epochs and templates bind to the real physical domain (R4-08 / D5).
+    #[must_use]
+    pub fn needs_dynamic_target_resolution(&self) -> bool {
+        if let Some(ref surfaces) = self.surfaces {
+            return surfaces
+                .tiles
+                .iter()
+                .any(|t| ref_needs_dynamic_resolution(&t.tile_ref));
+        }
+        self.effective_target_or_default()
+            .is_some_and(ref_needs_dynamic_resolution)
+    }
+
     /// Canonical target signature used to enforce `resume_from` target identity match.
     #[must_use]
     pub fn target_signature(&self) -> String {
@@ -1051,7 +1129,6 @@ impl OperatorTaskContract {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct TargetBinding {
     pub tile: Option<String>,
     pub target: String,
@@ -1132,7 +1209,6 @@ pub enum ActionRetrySafety {
 
 /// Per-action delivery evidence anchored by `call_id + action_index`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct ActionDeliveryRecord {
     pub call_id: String,
     pub action_index: usize,
@@ -1147,7 +1223,6 @@ pub struct ActionDeliveryRecord {
 
 /// Caller's requested 3-axis selection (before resolution).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct RequestedBinding {
     pub engine: OperatorEnginePreference,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1162,7 +1237,6 @@ pub struct RequestedBinding {
 
 /// Host-resolved concrete engine/provider/model/effort binding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct ResolvedBinding {
     pub engine: OperatorEngine,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1176,7 +1250,6 @@ pub struct ResolvedBinding {
 
 /// Actual wire-level parameters emitted to the upstream model/realtime protocol.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct WireBinding {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<String>,
@@ -1188,7 +1261,6 @@ pub struct WireBinding {
 
 /// Upstream server-confirmed parameters (populated ONLY when the server echoed/confirmed them).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct ConfirmedBinding {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -1210,7 +1282,6 @@ pub enum ContextFidelity {
 
 /// Complete binding provenance reported on each v2 turn (blueprint §二).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct BindingReport {
     pub requested: RequestedBinding,
     pub resolved: ResolvedBinding,
@@ -1237,7 +1308,6 @@ pub enum DiscoverScope {
 
 /// Parameters for `discover` (shared by `OperatorControl::Discover` and IPC).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct DiscoverRequest {
     #[serde(default)]
     pub scope: DiscoverScope,
@@ -1269,7 +1339,6 @@ pub enum ModelAvailabilityStatus {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct DiscoverEngineSummary {
     pub engine: OperatorEngine,
     pub available: bool,
@@ -1285,7 +1354,6 @@ pub struct DiscoverEngineSummary {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct DiscoverModelEntry {
     pub engine: OperatorEngine,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1302,7 +1370,6 @@ pub struct DiscoverModelEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct DiscoverTargetEntry {
     pub id: String,
     pub kind: String,
@@ -1323,7 +1390,6 @@ pub struct DiscoverTargetEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct DiscoverToolEntry {
     pub id: String,
     pub group: String,
@@ -1339,7 +1405,6 @@ pub struct DiscoverToolEntry {
 /// Sanitized allowlist response from `control({ op: "discover" })`.
 /// Never contains raw config objects, file paths, URLs, credential refs, env var names, or upstream bodies.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct DiscoverResponse {
     pub protocol_version: u32,
     pub supported_versions: Vec<u32>,
@@ -1371,7 +1436,6 @@ pub struct DiscoverResponse {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct VerificationEvidence {
     pub criterion_id: String,
     pub target: String,
@@ -1384,7 +1448,6 @@ pub struct VerificationEvidence {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct OperatorBlocker {
     pub code: String,
     pub detail: String,
@@ -1401,7 +1464,6 @@ pub enum ArtifactKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct OperatorArtifact {
     pub id: String,
     pub kind: ArtifactKind,
@@ -1420,7 +1482,6 @@ pub enum SideFindCategory {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct SideFind {
     pub category: SideFindCategory,
     pub title: String,
@@ -1430,7 +1491,6 @@ pub struct SideFind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct OperatorReceipt {
     pub schema_version: u32,
     #[schemars(with = "String")]
@@ -1579,7 +1639,7 @@ pub struct OperatorResumeSummary {
 
 /// Unified control request shared by CLI (`operator status/steer/cancel/discover`), daemon IPC, and MCP `operator_control`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "op", rename_all = "snake_case")]
 pub enum OperatorControl {
     Discover {
         #[serde(default)]
@@ -1689,7 +1749,6 @@ pub enum TaskState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct TaskEvent {
     pub seq: u64,
     pub timestamp_ms: u64,
@@ -1697,7 +1756,6 @@ pub struct TaskEvent {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct TaskView {
     #[schemars(with = "String")]
     pub task_id: Uuid,
@@ -1715,7 +1773,6 @@ pub struct TaskView {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct SteerAck {
     #[schemars(with = "String")]
     pub task_id: Uuid,
@@ -1778,7 +1835,6 @@ pub enum SubmissionDelivery {
 
 /// Pending human action or question held across a paused session (`paused_human` / `awaiting_input`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct PendingHumanInput {
     pub pending_id: String,
     #[schemars(with = "String")]
@@ -1793,7 +1849,6 @@ pub struct PendingHumanInput {
 
 /// Summary of one queued follow-up turn waiting behind the active turn of a session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct QueuedTurnSummary {
     #[schemars(with = "String")]
     pub task_id: Uuid,
@@ -1807,7 +1862,6 @@ pub struct QueuedTurnSummary {
 
 /// Durable session snapshot projected by `list`, `status`, and `operator status --active`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct OperatorSessionSummary {
     #[schemars(with = "String")]
     pub session_id: Uuid,
@@ -1839,7 +1893,6 @@ pub struct OperatorSessionSummary {
 
 /// Unified v2 `run` request envelope (blueprint §七).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct OperatorRunRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<String>")]
@@ -1949,7 +2002,6 @@ impl OperatorRunRequest {
 
 /// Immediate acknowledgement returned when admitting an [`OperatorRunRequest`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct OperatorRunAck {
     #[schemars(with = "String")]
     pub session_id: Uuid,
@@ -1974,7 +2026,6 @@ pub struct OperatorRunAck {
 
 /// Durable submission lookup view (`status` by `submission_id`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct SubmissionRecordView {
     #[schemars(with = "String")]
     pub submission_id: Uuid,
@@ -1992,7 +2043,6 @@ pub struct SubmissionRecordView {
 
 /// Paginated session directory returned by `control({ op: "list" })`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct OperatorSessionListPage {
     pub sessions: Vec<OperatorSessionSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2003,7 +2053,6 @@ pub struct OperatorSessionListPage {
 
 /// Structured trace event stored in SQLite and returned by `control({ op: "inspect" })` (blueprint §六).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct OperatorTraceEvent {
     pub seq: u64,
     #[schemars(with = "String")]
@@ -2065,7 +2114,6 @@ pub struct OperatorArtifactRegistration {
 
 /// Coverage metadata for cursor-paged `inspect` reads (blueprint §六).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct InspectCoverage {
     pub earliest_seq: u64,
     pub latest_seq: u64,
@@ -2075,7 +2123,6 @@ pub struct InspectCoverage {
 
 /// Paginated trace page returned by `control({ op: "inspect" })`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct OperatorInspectPage {
     #[schemars(with = "String")]
     pub session_id: Uuid,
@@ -2093,7 +2140,6 @@ pub struct OperatorInspectPage {
 
 /// One integrity-verified chunk returned by `control({ op: "artifact" })` (blueprint §六).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct OperatorArtifactChunk {
     #[schemars(with = "String")]
     pub task_id: Uuid,
@@ -2109,7 +2155,6 @@ pub struct OperatorArtifactChunk {
 
 /// Per-task snapshot inside `control({ op: "wait" })` response.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct WaitTaskState {
     #[schemars(with = "String")]
     pub task_id: Uuid,
@@ -2127,7 +2172,6 @@ pub struct WaitTaskState {
 
 /// Result of `control({ op: "wait" })` (blueprint §七).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct OperatorWaitResponse {
     pub ready: Vec<WaitTaskState>,
     pub pending: Vec<WaitTaskState>,
@@ -2136,7 +2180,6 @@ pub struct OperatorWaitResponse {
 
 /// Result of `control({ op: "status" })` in v2 (supports session, task, submission, or active list).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct OperatorStatusResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<OperatorSessionSummary>,
@@ -2150,7 +2193,6 @@ pub struct OperatorStatusResponse {
 
 /// Result of `control({ op: "cancel" })` in v2 (including frozen queued follow-ups).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct OperatorCancelResponse {
     #[schemars(with = "String")]
     pub task_id: Uuid,
@@ -2167,7 +2209,7 @@ pub struct OperatorCancelResponse {
 
 /// Unified v2 `control` request (blueprint §七).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "op", rename_all = "snake_case")]
 pub enum OperatorControlV2 {
     Discover {
         #[serde(default)]
@@ -2490,6 +2532,84 @@ impl OperatorStartError {
     }
 }
 
+/// Authoritative read-only action delivery snapshot exposed by the execution backend
+/// (`OperatorActionDeliveryTracker`) to the daemon supervisor on cleanup-grace timeout
+/// so SkyDive and BYOK share one source of truth without trace-log inference (R4-06 / D-03).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OperatorDeliverySnapshot {
+    pub action_deliveries: Vec<ActionDeliveryRecord>,
+    pub actions_planned: u64,
+    pub actions_executed: u64,
+    pub has_unknown_delivery: bool,
+}
+
+impl OperatorDeliverySnapshot {
+    #[must_use]
+    pub fn from_records(action_deliveries: Vec<ActionDeliveryRecord>) -> Self {
+        let actions_planned = action_deliveries.len() as u64;
+        let actions_executed = action_deliveries
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.delivery,
+                    ActionDeliveryStatus::DeliveredVerified
+                        | ActionDeliveryStatus::DeliveredUnverified
+                )
+            })
+            .count() as u64;
+        let has_unknown_delivery = action_deliveries
+            .iter()
+            .any(|r| r.delivery.is_uncertain_or_unknown());
+        Self {
+            action_deliveries,
+            actions_planned,
+            actions_executed,
+            has_unknown_delivery,
+        }
+    }
+}
+
+/// Closure returning the current authoritative [`OperatorDeliverySnapshot`] for a running turn.
+pub type OperatorDeliverySnapshotProvider =
+    Arc<dyn Fn() -> OperatorDeliverySnapshot + Send + Sync>;
+
+/// Shared registration slot passed via [`OperatorRunContext::delivery_snapshot`] so
+/// `OperatorRunner::prepare` can attach its live `OperatorActionDeliveryTracker` reader
+/// for both BYOK and SkyDive without duplicating delivery accounting.
+#[derive(Clone, Default)]
+pub struct DeliverySnapshotSlot {
+    provider: Arc<Mutex<Option<OperatorDeliverySnapshotProvider>>>,
+}
+
+impl DeliverySnapshotSlot {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(&self, provider: OperatorDeliverySnapshotProvider) {
+        *self.provider.lock().unwrap_or_else(|e| e.into_inner()) = Some(provider);
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> Option<OperatorDeliverySnapshot> {
+        let provider = self
+            .provider
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        Some(provider())
+    }
+}
+
+/// Concrete hardware-pinned contract + canonical resource reservations produced when resolving
+/// dynamic target/tile aliases (`phone:auto`, remote device aliases, etc.) (R4-08 / D5).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedContractTargets {
+    pub contract: OperatorTaskContract,
+    pub resources: Vec<ResourceReservation>,
+}
+
 pub struct OperatorRunContext {
     pub task_id: JobRef,
     pub session_id: Option<Uuid>,
@@ -2501,13 +2621,18 @@ pub struct OperatorRunContext {
     pub ipc_endpoint: PathBuf,
     pub config_path: PathBuf,
     pub config: AppConfig,
-    pub timeout_ms: u64,
+    /// Set once after engine selection and queue accounting, before `run` is polled. Zero is unlimited.
+    pub timeout_ms: Arc<std::sync::OnceLock<u64>>,
+    /// Upstream binding observations shared with the supervisor even if cleanup stalls.
+    pub binding_snapshot: tokio::sync::watch::Sender<Option<BindingReport>>,
     pub cancel: CancellationToken,
     pub cancel_reason: Arc<Mutex<Option<OperatorCancelReason>>>,
     pub progress: Arc<dyn Fn(String) + Send + Sync>,
     pub on_journal_bound: Option<Arc<dyn Fn(PathBuf, String) + Send + Sync>>,
     pub trace_sink: Option<Arc<dyn Fn(OperatorTraceEventInput) + Send + Sync>>,
     pub artifact_sink: Option<Arc<dyn Fn(OperatorArtifactRegistration) + Send + Sync>>,
+    /// Registration slot for the runner's authoritative action delivery snapshot reader (R4-06 / D-03).
+    pub delivery_snapshot: DeliverySnapshotSlot,
 }
 
 pub struct OperatorPreparedRun {
@@ -2532,6 +2657,28 @@ pub trait OperatorRunner: Send + Sync {
     ) -> BoxFuture<'static, Result<Vec<ResourceReservation>, OperatorStartError>> {
         let reservations = contract.static_resource_reservations();
         Box::pin(async move { Ok(reservations) })
+    }
+
+    /// Resolve dynamic target/tile aliases into BOTH a concrete hardware-pinned
+    /// [`OperatorTaskContract`] (per tile / single target) AND canonical [`ResourceReservation`]s
+    /// so session templates, queued write-domain epochs, mosaic tiles, and receipts all bind to
+    /// the exact same physical device. The contract retains routable `remote:` tile references;
+    /// only `resources` identifies the physical domains, including routes behind directory keys.
+    fn resolve_contract_targets(
+        &self,
+        contract: &OperatorTaskContract,
+        config: &AppConfig,
+    ) -> BoxFuture<'static, Result<ResolvedContractTargets, OperatorStartError>> {
+        let orig = contract.clone();
+        let fut = self.resolve_resources(contract, config);
+        Box::pin(async move {
+            let resources = normalize_resource_reservations(fut.await?);
+            let pinned_contract = pin_contract_targets_from_resources(&orig, &resources);
+            Ok(ResolvedContractTargets {
+                contract: pinned_contract,
+                resources,
+            })
+        })
     }
 
     fn prepare(&self, ctx: OperatorRunContext) -> Result<OperatorPreparedRun, OperatorStartError>;
@@ -3302,8 +3449,16 @@ mod tests {
                 .expect("status");
         assert!(status.validate().is_ok());
 
+        // Unknown fields on known control ops are tolerated for forward compatibility.
+        let forward_status: OperatorControl = serde_json::from_value(
+            json!({"op": "status", "task_id": tid, "text": "future_field"}),
+        )
+        .expect("unknown field on a known control op must deserialize");
+        assert!(forward_status.validate().is_ok());
+
+        // A genuinely invalid value for a known field is still rejected.
         let invalid_status: Result<OperatorControl, _> = serde_json::from_value(
-            json!({"op": "status", "task_id": tid, "text": "forbidden"}),
+            json!({"op": "status", "task_id": tid, "after_seq": "not-a-number"}),
         );
         assert!(invalid_status.is_err());
 
@@ -3386,5 +3541,111 @@ mod tests {
         let err_unknown = RequestError::new("admission_unknown", "pipe broken");
         let v_unknown = serde_json::to_value(&err_unknown).unwrap();
         assert!(v_unknown.get("admitted").is_none());
+    }
+
+    #[test]
+    fn operator_protocol_tolerates_unknown_fields() {
+        let contract: OperatorTaskContract = serde_json::from_value(json!({
+            "schema_version": 1,
+            "mode": "observe",
+            "goal": "Check current version field.",
+            "future_field": "tolerated",
+            "budget": {"timeout_ms": 5000, "future_field": "tolerated"},
+            "acceptance_criteria": [{
+                "id": "version",
+                "description": "Verify version field is v3",
+                "future_field": "tolerated",
+                "check": {
+                    "kind": "ax_value_eq",
+                    "window_title": "Report Details",
+                    "role": "TextField",
+                    "label": "Version",
+                    "value": "v3",
+                    "future_field": "tolerated"
+                }
+            }]
+        }))
+        .expect("contract with unknown fields deserializes");
+        assert!(contract.validate().is_ok());
+        assert_eq!(
+            contract.budget.as_ref().and_then(|b| b.timeout_ms),
+            Some(5000)
+        );
+
+        let run: OperatorRunRequest = serde_json::from_value(json!({
+            "contract": contract,
+            "future_field": "tolerated"
+        }))
+        .expect("run request with unknown fields deserializes");
+        assert!(run.validate().is_ok());
+
+        let tid = Uuid::new_v4();
+        let control: OperatorControl = serde_json::from_value(json!({
+            "op": "cancel",
+            "task_id": tid,
+            "future_field": "tolerated"
+        }))
+        .expect("control with unknown fields deserializes");
+        assert_eq!(control, OperatorControl::Cancel { task_id: tid });
+        assert!(control.validate().is_ok());
+
+        let control_v2: OperatorControlV2 = serde_json::from_value(json!({
+            "op": "cancel",
+            "task_id": tid,
+            "future_field": "tolerated"
+        }))
+        .expect("v2 control with unknown fields deserializes");
+        assert_eq!(control_v2, OperatorControlV2::Cancel { task_id: tid });
+        assert!(control_v2.validate().is_ok());
+
+        let discover: DiscoverResponse = serde_json::from_value(json!({
+            "protocol_version": 2,
+            "supported_versions": [1, 2],
+            "scope": "summary",
+            "future_field": "tolerated"
+        }))
+        .expect("discover response with unknown fields deserializes");
+        assert_eq!(discover.protocol_version, 2);
+
+        let receipt: OperatorReceipt = serde_json::from_value(json!({
+            "schema_version": 2,
+            "task_id": tid,
+            "session_id": null,
+            "engine": "byok",
+            "targets": [{
+                "tile": null,
+                "target": "local:primary",
+                "future_field": "tolerated"
+            }],
+            "rev": 1,
+            "status": "needs_human",
+            "completed": false,
+            "verified": false,
+            "summary": "needs confirmation",
+            "verification_evidence": [],
+            "blocker": {
+                "code": "approval_required",
+                "detail": "step needs approval",
+                "next_step": "approve",
+                "screenshot_path": null,
+                "future_field": "tolerated"
+            },
+            "artifacts": [{
+                "id": "a1",
+                "kind": "report",
+                "path": "/tmp/report.txt",
+                "target": "local:primary",
+                "future_field": "tolerated"
+            }],
+            "side_finds": [],
+            "actions_planned": 0,
+            "actions_executed": 0,
+            "cost_micro_usd": null,
+            "elapsed_ms": 12,
+            "warnings": [],
+            "future_field": "tolerated"
+        }))
+        .expect("receipt with unknown fields deserializes");
+        assert!(receipt.validate_invariants().is_ok());
     }
 }

@@ -53,21 +53,6 @@ impl RotatingLogFile {
     }
 
     fn write_bytes(&self, buf: &[u8]) -> io::Result<usize> {
-        let sanitized: std::borrow::Cow<'_, [u8]> = match std::str::from_utf8(buf) {
-            Ok(text) => {
-                let redacted = rust_cua::redact::redact_text(text);
-                if redacted == text {
-                    std::borrow::Cow::Borrowed(buf)
-                } else {
-                    std::borrow::Cow::Owned(redacted.into_bytes())
-                }
-            }
-            Err(_) => {
-                let lossy = String::from_utf8_lossy(buf);
-                std::borrow::Cow::Owned(rust_cua::redact::redact_text(&lossy).into_bytes())
-            }
-        };
-        let payload = sanitized.as_ref();
         let mut guard = self
             .inner
             .lock()
@@ -75,7 +60,7 @@ impl RotatingLogFile {
         let needs_rotate = guard
             .as_ref()
             .and_then(|f| f.metadata().ok())
-            .is_some_and(|meta| meta.len().saturating_add(payload.len() as u64) > self.max_bytes);
+            .is_some_and(|meta| meta.len().saturating_add(buf.len() as u64) > self.max_bytes);
         if needs_rotate {
             *guard = None;
             let rotated = rotated_log_path(&self.path);
@@ -86,7 +71,7 @@ impl RotatingLogFile {
             *guard = open_log_append(&self.path).ok();
         }
         if let Some(file) = guard.as_mut() {
-            file.write_all(payload)?;
+            file.write_all(buf)?;
             let _ = file.flush();
             Ok(buf.len())
         } else {
@@ -149,7 +134,6 @@ fn build_desktop_log_subscriber(log_path: PathBuf, max_bytes: u64) -> impl traci
 pub fn init_desktop_logging(config_dir: &Path) -> PathBuf {
     use tracing_subscriber::util::SubscriberInitExt;
 
-    rust_cua::redact::sync_redacted_secrets_from_dir(config_dir);
     let log_path = config_dir.join("run").join("desktop.log");
     let _ = build_desktop_log_subscriber(log_path.clone(), DESKTOP_LOG_MAX_BYTES).try_init();
     let report = std::panic::take_hook();

@@ -2,7 +2,8 @@
 set -eu
 
 version=${KIKIDIVE_VERSION:-latest}
-bin=${KIKIDIVE_INSTALL_DIR:-${XDG_BIN_HOME:-$HOME/.local/bin}}
+# R7-04: Align default Unix install path with Windows installer, troubleshooting guide, and dive-cli.mjs.
+bin=${KIKIDIVE_INSTALL_DIR:-$HOME/.kikidive/bin}
 repo=https://github.com/X-T-E-R/kiki-dive
 if [ "$version" = latest ]; then
     base=${KIKIDIVE_BASE_URL:-$repo/releases/latest/download}
@@ -29,8 +30,26 @@ asset=kikidive-$arch-$platform.tar.gz
 mkdir -p "$bin"
 bin=$(CDPATH='' cd "$bin" && pwd)
 [ ! -d "$bin/kikidive" ] || fail "$bin/kikidive is a directory"
-stage=$(mktemp -d "$bin/.kikidive.XXXXXXXX")
-trap 'rm -rf "$stage"' 0
+
+# R7-01: Unpack every release into an immutable private versioned directory
+# (keeping runtime shared libraries and `assets/scrcpy-server-v4.0.jar` isolated
+# from shared `$bin`) and switch `$bin/kikidive` with a single atomic rename.
+case "$bin" in
+    */.kikidive/bin) releases_root="$(dirname "$bin")/releases" ;;
+    *) releases_root="$bin/.kikidive-releases" ;;
+esac
+mkdir -p "$releases_root"
+
+stage=$(mktemp -d "$releases_root/.stage.XXXXXXXX")
+release_dir=""
+activated=0
+cleanup() {
+    if [ "$activated" -ne 1 ] && [ -n "$release_dir" ] && [ -d "$release_dir" ]; then
+        rm -rf "$release_dir"
+    fi
+    rm -rf "$stage"
+}
+trap cleanup 0
 trap 'exit 1' HUP INT TERM
 
 # Only an absent release asset permits a source build. A transport error or
@@ -71,8 +90,7 @@ if fetch "$asset"; then
     fi
     [ "${actual%% *}" = "$expected" ] || fail "SHA256 mismatch for $asset."
     printf 'SHA256 verified: %s\n' "$asset"
-    # Extract kikidive and any sibling runtime shared libraries (*.dylib / *.so*),
-    # rejecting unsafe paths before unpacking.
+    # Reject unsafe paths before unpacking.
     tar -tzf "$stage/$asset" >"$stage/contents"
     if awk '/^\// || /(^|\/)\.\.(\/|$)/ { found=1 } END { exit !found }' "$stage/contents"; then
         fail "Archive $asset contains unsafe paths."
@@ -102,19 +120,47 @@ else
     )
     src_dir="$stage/target/release"
     exe_src="$src_dir/kikidive"
+    if [ -f "$stage/src/crates/cua-devices-android/assets/scrcpy-server-v4.0.jar" ]; then
+        mkdir -p "$src_dir/assets"
+        cp "$stage/src/crates/cua-devices-android/assets/scrcpy-server-v4.0.jar" "$src_dir/assets/"
+        if [ -f "$stage/src/crates/cua-devices-android/assets/scrcpy-server-LICENSE" ]; then
+            cp "$stage/src/crates/cua-devices-android/assets/scrcpy-server-LICENSE" "$src_dir/assets/"
+        fi
+    fi
 fi
 
 [ -s "$exe_src" ] || fail 'The built or downloaded executable is empty.'
 chmod 755 "$exe_src"
+
+# Assemble complete immutable release payload before switching `$bin/kikidive`.
+mkdir -p "$stage/release"
+cp -p "$exe_src" "$stage/release/kikidive"
+chmod 755 "$stage/release/kikidive"
 for lib in "$src_dir"/*.dylib "$src_dir"/*.so "$src_dir"/*.so.*; do
     if [ -e "$lib" ] || [ -L "$lib" ]; then
-        name=$(basename "$lib")
-        rm -f "$bin/$name"
-        cp -a "$lib" "$bin/$name"
+        cp -a "$lib" "$stage/release/"
     fi
 done
-mv -f "$exe_src" "$bin/kikidive"
-printf 'Installed %s/kikidive\n' "$bin"
+if [ -d "$src_dir/assets" ]; then
+    cp -R "$src_dir/assets" "$stage/release/assets"
+fi
+for notice in LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_LICENSES; do
+    if [ -e "$src_dir/$notice" ]; then
+        cp -R "$src_dir/$notice" "$stage/release/$notice"
+    fi
+done
+
+safe_version=$(printf '%s' "$version" | tr -c 'A-Za-z0-9._-' '_')
+stamp=$(date -u +%Y%m%d%H%M%S 2>/dev/null || echo 0)
+release_dir="$releases_root/${safe_version}-${stamp}-$$"
+mv "$stage/release" "$release_dir"
+
+# Atomic single-rename entrypoint swap; sibling libraries in `$bin` are never modified.
+ln -s "$release_dir/kikidive" "$stage/kikidive.link"
+mv -f "$stage/kikidive.link" "$bin/kikidive"
+activated=1
+
+printf 'Installed %s/kikidive -> %s/kikidive\n' "$bin" "$release_dir"
 case ":${PATH:-}:" in
     *":$bin:"*) ;;
     *)
@@ -123,4 +169,4 @@ case ":${PATH:-}:" in
         ;;
 esac
 printf 'Default config path: ~/.kikidive/config.toml\n'
-printf 'Next step: kikidive doctor\n'
+printf 'Next step: kikidive doctor --no-hud\n'

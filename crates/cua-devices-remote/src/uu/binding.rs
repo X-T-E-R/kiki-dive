@@ -175,6 +175,19 @@ pub struct UuDisconnectReport {
 /// windows.
 pub trait UuTopologyProvider: Send + Sync {
     fn snapshot(&self) -> Result<UuTopologySnapshot, RemoteDriverError>;
+
+    /// Returns visible monitor rectangles and work areas for dynamic rescue bounds.
+    /// Defaults to live Win32 monitor enumeration on Windows when not overridden by a provider.
+    fn monitors(&self) -> Result<Vec<crate::uu::topology::MonitorRect>, RemoteDriverError> {
+        #[cfg(windows)]
+        {
+            crate::uu::topology::enumerate_live_monitors()
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Vec::new())
+        }
+    }
 }
 
 impl<F> UuTopologyProvider for F
@@ -217,6 +230,19 @@ impl UuTopologyProvider for LiveUuTopologyProvider {
         {
             Err(RemoteDriverError::Unsupported(
                 "Live UU topology provider is only supported on Windows".to_owned(),
+            ))
+        }
+    }
+
+    fn monitors(&self) -> Result<Vec<crate::uu::topology::MonitorRect>, RemoteDriverError> {
+        #[cfg(windows)]
+        {
+            crate::uu::topology::enumerate_live_monitors()
+        }
+        #[cfg(not(windows))]
+        {
+            Err(RemoteDriverError::Unsupported(
+                "Live UU monitor enumeration is only supported on Windows".to_owned(),
             ))
         }
     }

@@ -7,16 +7,14 @@
 //! - Single resident E1 IPC service via `crate::e1_client::E1Client` (all local
 //!   input writes attach-or-start the single resident daemon; zero parallel writers);
 //! - Canonical coordinate transforms via `cua_contract::CoordMapper` / `ViewGeometry`;
-//! - Cross-plugin `kiki.cua.provider.v1` remote target discovery and control via
-//!   `cua_targets` (`discover_default_healthy_providers`, `UuRemoteBusClient`).
+//! - Native multi-device discovery, observation, and arbitrated control via
+//!   `cua_devices::DeviceIpcClient` (`DeviceRuntime` + `UnifiedDomainArbiter`).
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use clap::{Args, Subcommand, ValueEnum};
 use cua_contract::{
     AxSummary, BatchReceipt, CaptureRequest, ClientIdentity, CoordMapper, CoreAction,
@@ -25,11 +23,7 @@ use cua_contract::{
     PngCompression, PngFilter, PointerState, Rect, ResizeFilter, SessionState, StepOutcome, Target,
     WindowInfo,
 };
-use cua_targets::{
-    CuaProviderLeaseSummary, DEFAULT_BUS_HEALTH_TIMEOUT_MS, TargetError, UuActRequest,
-    UuBusTargetRecord, UuObserveRequest, UuRemoteBusClient, UuTakeoverRequest,
-    discover_default_healthy_providers,
-};
+use cua_targets::TargetError;
 use deskdive::cli::ExitStatusCode;
 use deskdive::config::default_config_dir;
 use deskdive::desktop::{DesktopBackend, FocusCandidate, FocusMatch, platform_desktop};
@@ -46,13 +40,25 @@ use crate::error::{CodedError, Error};
 /// Default local target ID.
 pub const DEFAULT_TARGET_ID: &str = "local:primary";
 /// Maximum deterministic actions accepted in one `act` batch.
-pub const MAX_CLI_BATCH_ACTIONS: usize = 16;
+pub const MAX_CLI_BATCH_ACTIONS: usize = 128;
 /// State file name persisted under `<KIKIDIVE_HOME>/run/`.
 pub const CLI_TARGET_STATE_FILE: &str = "cli-target.json";
 
 // ---------------------------------------------------------------------------
 // Clap argument types
 // ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum EstopAction {
+    /// Inspect current global Emergency Stop latch state on the resident service.
+    Status,
+    /// Explicitly clear a latched global Emergency Stop on the resident DeviceRuntime and E1 service.
+    Clear {
+        /// Optional audit reason recorded when clearing the latch.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+}
 
 #[derive(Clone, Debug, Subcommand)]
 pub enum TargetsAction {
@@ -158,7 +164,9 @@ pub struct ActArgs {
     /// Target ID override (defaults to persisted cli-target.json or local:primary).
     #[arg(long, value_name = "ID")]
     pub target: Option<String>,
-    /// Ordered JSON array of 1..16 actions, or @<file> path to JSON actions.
+    /// Ordered JSON array of 1..128 actions, or @<file> path to JSON actions.
+    /// After independently verifying Android paste consumption, send a new action
+    /// {"kind":"confirm_paste","paste":<execution.paste>,"consumed":true} on the same phone.
     #[arg(long, value_name = "JSON|@FILE")]
     pub actions: Option<String>,
     /// Shorthand: click at normalized_1000 coordinate x,y (e.g. 420,310).
@@ -193,8 +201,8 @@ pub struct ActArgs {
     /// Capture and return a settled post-action PNG screenshot.
     #[arg(long)]
     pub observe_after: bool,
-    /// Milliseconds to settle before --observe-after capture.
-    #[arg(long, value_name = "MS", default_value_t = 180)]
+    /// Milliseconds to wait before --observe-after capture (0 captures immediately on new frame).
+    #[arg(long, value_name = "MS", default_value_t = 0)]
     pub settle_ms: u64,
     /// Interpret normalized_1000 coordinates relative to the last zoomed observe ROI on this target.
     #[arg(long)]
@@ -353,10 +361,6 @@ pub struct LastZoomContext {
 pub struct CliTargetState {
     #[serde(default = "default_target_id_string")]
     pub selected_target: String,
-    #[serde(default)]
-    pub takeover_active: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub takeover_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_zoom: Option<LastZoomContext>,
 }
@@ -365,8 +369,6 @@ impl Default for CliTargetState {
     fn default() -> Self {
         Self {
             selected_target: DEFAULT_TARGET_ID.to_owned(),
-            takeover_active: false,
-            takeover_reason: None,
             last_zoom: None,
         }
     }
@@ -376,11 +378,134 @@ pub fn cli_state_path_in(config_dir: &Path) -> PathBuf {
     config_dir.join("run").join(CLI_TARGET_STATE_FILE)
 }
 
+/// Returns `(scope_key, legacy_fnv_key, is_default_scope)`.
+/// Includes canonical explicit `--config` path when provided so `--config A.toml` and
+/// `--config B.toml` in the same directory/cwd never collide on state files (R7-03).
+pub fn resolve_cli_scope_keys(explicit_config: Option<&Path>) -> (String, String, bool) {
+    let env_scope = std::env::var_os("KIKIDIVE_SCOPE")
+        .or_else(|| std::env::var_os("KIKI_SESSION_ID"))
+        .map(|raw| raw.to_string_lossy().trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let base_raw = if let Some(ref explicit) = env_scope {
+        explicit.clone()
+    } else {
+        let cwd = std::env::current_dir()
+            .ok()
+            .and_then(|p| std::fs::canonicalize(&p).ok().or(Some(p)))
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| "default".to_owned());
+        #[cfg(windows)]
+        {
+            cwd.to_ascii_lowercase()
+        }
+        #[cfg(not(windows))]
+        {
+            cwd
+        }
+    };
+    let scoped_raw = if let Some(cfg) = explicit_config {
+        let norm = cua_contract::atomic_file::normalize_config_identity_path(cfg);
+        let cfg_str = norm.to_string_lossy();
+        #[cfg(windows)]
+        let cfg_norm = cfg_str.to_ascii_lowercase();
+        #[cfg(not(windows))]
+        let cfg_norm = cfg_str.into_owned();
+        format!("{base_raw}|cfg:{cfg_norm}")
+    } else {
+        base_raw.clone()
+    };
+    let is_default_scope = env_scope.is_none() && explicit_config.is_none();
+    (
+        scope_hash_key(&scoped_raw),
+        legacy_fnv_scope_hash_key(&scoped_raw),
+        is_default_scope,
+    )
+}
+
+/// Derive a deterministic per-caller scope key (explicit env scope/session or current
+/// working directory) so concurrent workspaces never share `selected_target` or `last_zoom`.
+pub fn current_cli_scope_key() -> String {
+    resolve_cli_scope_keys(None).0
+}
+
+pub fn scope_hash_key(raw: &str) -> String {
+    let hash = xxhash_rust::xxh3::xxh3_64(raw.as_bytes());
+    format!("scope-{hash:016x}")
+}
+
+/// Read-only fallback key for pre-xxhash scope files written by earlier builds.
+fn legacy_fnv_scope_hash_key(raw: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in raw.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("scope-{hash:016x}")
+}
+
+/// Loads scope-isolated CLI state, with one-time read-only migration:
+/// 1. Current xxhash scope file `<config_dir>/run/cli-scopes/<scope_key>.json`;
+/// 2. Pre-xxhash FNV scope file if present;
+/// 3. For the default scope only (`allow_legacy_target_migration == true`), migrates ONLY
+///    `selected_target` from legacy `<config_dir>/run/cli-target.json` (never copying old
+///    `last_zoom` or any deleted takeover lock) so upgraded users who pinned e.g. `phone:A`
+///    never silently fall back to `local:primary` (R7-02).
+pub fn load_cli_state_for_scope(
+    config_dir: &Path,
+    scope_key: &str,
+    legacy_fnv_key: Option<&str>,
+    allow_legacy_target_migration: bool,
+) -> Result<CliTargetState, Error> {
+    let primary_path = cli_state_path_for_scope(config_dir, scope_key);
+    if primary_path.exists() {
+        return load_cli_state(&primary_path);
+    }
+    if let Some(old_key) = legacy_fnv_key {
+        let old_scope_path = cli_state_path_for_scope(config_dir, old_key);
+        if old_scope_path.exists() {
+            return load_cli_state(&old_scope_path);
+        }
+    }
+    if allow_legacy_target_migration {
+        let legacy_path = cli_state_path_in(config_dir);
+        if legacy_path.exists() {
+            if let Ok(legacy_state) = load_cli_state(&legacy_path) {
+                let target = legacy_state.selected_target.trim();
+                if !target.is_empty() {
+                    return Ok(CliTargetState {
+                        selected_target: target.to_owned(),
+                        last_zoom: None,
+                    });
+                }
+            }
+        }
+    }
+    Ok(CliTargetState::default())
+}
+
+/// Scope-isolated CLI target & zoom state file under `<config_dir>/run/cli-scopes/`.
+pub fn cli_state_path_for_scope(config_dir: &Path, scope_key: &str) -> PathBuf {
+    config_dir
+        .join("run")
+        .join("cli-scopes")
+        .join(format!("{scope_key}.json"))
+}
+
 pub fn cli_captures_dir_in(config_dir: &Path) -> PathBuf {
     config_dir.join("run").join("captures")
 }
 
-fn resolve_config_dir() -> Result<PathBuf, Error> {
+fn resolve_config_dir_for(explicit_config: Option<&Path>) -> Result<PathBuf, Error> {
+    if let Some(cfg_path) = explicit_config {
+        let abs = if cfg_path.is_absolute() {
+            cfg_path.to_path_buf()
+        } else {
+            std::path::absolute(cfg_path)?
+        };
+        if let Some(parent) = abs.parent().filter(|p| !p.as_os_str().is_empty()) {
+            return Ok(parent.to_path_buf());
+        }
+    }
     default_config_dir().ok_or_else(|| {
         Box::new(CodedError::with_detail(
             ExitStatusCode::Config,
@@ -414,62 +539,12 @@ pub fn load_cli_state(path: &Path) -> Result<CliTargetState, Error> {
 
 pub fn save_cli_state(path: &Path, state: &CliTargetState) -> Result<(), Error> {
     if let Some(parent) = path.parent() {
-        ensure_private_dir(parent)?;
+        crate::resident_daemon::fs_ensure_private_dir(parent)?;
     }
     let mut bytes = serde_json::to_vec_pretty(state)?;
     bytes.push(b'\n');
-    write_atomic_file(path, &bytes)?;
+    cua_contract::atomic_file::replace_unlocked(path, &bytes)?;
     Ok(())
-}
-
-fn ensure_private_dir(dir: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir_all(dir)
-    }
-}
-
-fn write_atomic_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing parent directory"))?;
-    let name = path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid file name"))?;
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    let temporary = parent.join(format!(".{name}.tmp-{}-{stamp}", std::process::id()));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&temporary)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&temporary, path)?;
-    Ok(())
-}
-
-fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 fn print_json(value: &Value) -> Result<(), Error> {
@@ -557,6 +632,10 @@ pub enum CliAction {
     Wait {
         #[serde(default = "default_wait_ms", alias = "durationMs")]
         duration_ms: u64,
+    },
+    ConfirmPaste {
+        paste: cua_devices::model::PasteReference,
+        consumed: bool,
     },
     ClipboardGet,
     ClipboardSet {
@@ -683,6 +762,7 @@ impl CliAction {
                 "kind": "wait",
                 "durationMs": duration_ms,
             }),
+            Self::ConfirmPaste { .. } => json!(self),
             Self::ClipboardGet => json!({ "kind": "clipboard_get" }),
             Self::ClipboardSet { text } => json!({ "kind": "clipboard_set", "text": text }),
             Self::ReleaseAll => json!({ "kind": "release_all" }),
@@ -998,6 +1078,7 @@ pub fn translate_actions_to_core(
                     true,
                 )));
             }
+            CliAction::ConfirmPaste { .. } => return Err(usage_error("confirm_paste requires an Android phone")),
             CliAction::ReleaseAll => steps.push(CoreAction::ReleaseAll),
         }
     }
@@ -1298,13 +1379,8 @@ fn format_hwnd_hex(raw: usize) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Remote `kiki.cua.provider.v1` discovery helpers
+// Native DeviceRuntime & ADB discovery helpers
 // ---------------------------------------------------------------------------
-
-struct DiscoveredRemoteTarget {
-    client: Arc<UuRemoteBusClient>,
-    record: UuBusTargetRecord,
-}
 
 /// Bounded timeout for live Android ADB enumeration so hosts without ADB or with
 /// a slow ADB server never stall `targets list` or `operator discover`.
@@ -1353,35 +1429,69 @@ fn ipc_endpoints_match(a: &Path, b: &str) -> bool {
 }
 
 fn load_matching_device_runtime_discovery(
+    explicit_config: Option<&Path>,
     status_config_path: Option<&str>,
     expected_endpoint: Option<&Path>,
     expected_runtime_instance: Option<&str>,
-) -> Option<crate::device_runtime_file::DeviceIpcRuntimeDiscovery> {
+) -> Option<crate::device_runtime_file::DeviceRuntimeDescriptor> {
     let mut candidate_paths: Vec<PathBuf> = Vec::new();
-    if let Some(cfg) = status_config_path.map(str::trim).filter(|s| !s.is_empty()) {
+    let expected_cfg_norm = explicit_config
+        .map(cua_contract::atomic_file::normalize_config_identity_path);
+    if let Some(cfg) = explicit_config {
+        let abs = if cfg.is_absolute() {
+            cfg.to_path_buf()
+        } else {
+            std::path::absolute(cfg).unwrap_or_else(|_| cfg.to_path_buf())
+        };
         candidate_paths.push(
-            crate::device_runtime_file::resolve_device_runtime_file_path(Path::new(cfg)),
+            crate::device_runtime_file::resolve_device_runtime_file_path(&abs),
         );
+    } else {
+        if let Some(cfg) = status_config_path.map(str::trim).filter(|s| !s.is_empty()) {
+            candidate_paths.push(
+                crate::device_runtime_file::resolve_device_runtime_file_path(Path::new(cfg)),
+            );
+        }
+        if let Ok(cfg_dir) = resolve_config_dir_for(None) {
+            let p = crate::device_runtime_file::resolve_device_runtime_file_path(
+                &cfg_dir.join(deskdive::config::PRIMARY_CONFIG_FILE_NAME),
+            );
+            if !candidate_paths.contains(&p) {
+                candidate_paths.push(p);
+            }
+        }
     }
-    if let Ok(cfg_dir) = resolve_config_dir() {
-        let p = crate::device_runtime_file::resolve_device_runtime_file_path(
-            &cfg_dir.join(deskdive::config::PRIMARY_CONFIG_FILE_NAME),
-        );
-        if !candidate_paths.contains(&p) {
-            candidate_paths.push(p);
+    if expected_endpoint.is_some()
+        && expected_runtime_instance.is_some()
+        && let Some(base) = crate::device_runtime_file::resolve_device_host_lock_base_override()
+            .or_else(|| cua_devices::device_host_lock_base_path().ok())
+    {
+        let path = base.with_file_name(cua_devices::DEVICE_HOST_DISCOVERY_FILE_NAME);
+        if !candidate_paths.contains(&path) {
+            candidate_paths.push(path);
         }
     }
     for path in candidate_paths {
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(doc) =
-            serde_json::from_str::<crate::device_runtime_file::DeviceIpcRuntimeDiscovery>(&raw)
+        let Ok(Some(doc)) = crate::device_runtime_file::DeviceRuntimeDescriptor::read_from(&path)
         else {
             continue;
         };
         if doc.endpoint.trim().is_empty() {
             continue;
+        }
+        // R7-03: When `--config B.toml` is specified, reject a discovery file belonging to
+        // a different config file (`A.toml`) even if both share the same parent directory!
+        if let Some(ref req_cfg) = expected_cfg_norm {
+            let identity = doc
+                .config_path
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| expected_endpoint.and(expected_runtime_instance).and(status_config_path));
+            if !identity
+                .is_some_and(|p| cua_contract::atomic_file::normalize_config_identity_path(Path::new(p)) == *req_cfg)
+            {
+                continue;
+            }
         }
         if let Some(ep) = expected_endpoint
             && !ipc_endpoints_match(ep, &doc.endpoint)
@@ -1390,7 +1500,7 @@ fn load_matching_device_runtime_discovery(
         }
         if let Some(inst) = expected_runtime_instance
             && !inst.trim().is_empty()
-            && doc.runtime_instance != inst
+            && doc.runtime_instance.to_string() != inst
         {
             continue;
         }
@@ -1399,52 +1509,120 @@ fn load_matching_device_runtime_discovery(
     None
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeviceAccess {
+    Agent,
+    Trusted,
+    ResidentUi,
+}
+
 async fn connect_device_ipc(
     ipc_endpoint: &Path,
-    with_host_token: bool,
+    explicit_config: Option<&Path>,
+    access: DeviceAccess,
 ) -> Option<cua_devices::DeviceIpcClient> {
     use deskdive::daemon::DaemonIpc as _;
     let main_client = deskdive::daemon::LocalIpcClient::new(ipc_endpoint.to_path_buf())
         .with_timeout(Duration::from_secs(2));
     let (device_ep_from_status, status_config_path, status_runtime_instance) =
         match main_client.request(deskdive::daemon::IpcRequest::Status).await {
-            Ok(deskdive::daemon::IpcResponse::Status(status)) => (
-                status
-                    .device_ipc_endpoint
-                    .map(PathBuf::from)
-                    .filter(|p| !p.as_os_str().is_empty()),
-                status.config_path,
-                status.runtime_instance_id,
-            ),
+            Ok(deskdive::daemon::IpcResponse::Status(status)) => {
+                // R7-03: If explicit `--config B.toml` was requested and the running E1 daemon
+                // is bound to `A.toml`, do NOT borrow A's device endpoint or instance ID.
+                let cfg_matches = match (explicit_config, status.config_path.as_deref()) {
+                    (Some(req), Some(res)) if !res.trim().is_empty() => {
+                        cua_contract::atomic_file::normalize_config_identity_path(req)
+                            == cua_contract::atomic_file::normalize_config_identity_path(
+                                Path::new(res),
+                            )
+                    }
+                    _ => true,
+                };
+                if cfg_matches {
+                    (
+                        status
+                            .device_ipc_endpoint
+                            .map(PathBuf::from)
+                            .filter(|p| !p.as_os_str().is_empty()),
+                        status.config_path,
+                        status.runtime_instance_id,
+                    )
+                } else {
+                    return None;
+                }
+            }
             _ => (None, None, None),
         };
+    if access == DeviceAccess::ResidentUi && (device_ep_from_status.is_none() || status_runtime_instance.is_none()) {
+        return None;
+    }
     let discovery = load_matching_device_runtime_discovery(
+        explicit_config,
         status_config_path.as_deref(),
         device_ep_from_status.as_deref(),
         status_runtime_instance.as_deref(),
     );
-    let device_ep = device_ep_from_status
-        .or_else(|| discovery.as_ref().map(|d| PathBuf::from(&d.endpoint)))?;
+    let device_ep = if explicit_config.is_some() {
+        discovery.as_ref().map(|d| PathBuf::from(&d.endpoint))?
+    } else {
+        device_ep_from_status
+            .or_else(|| discovery.as_ref().map(|d| PathBuf::from(&d.endpoint)))?
+    };
     let mut client =
         cua_devices::DeviceIpcClient::new(device_ep).with_timeout(Duration::from_secs(5));
-    if with_host_token
+    if access != DeviceAccess::Agent
         && let Some(token) = discovery
             .as_ref()
-            .map(|d| d.host_token.trim())
+            .and_then(|d| d.host_token.as_deref())
+            .map(str::trim)
             .filter(|t| !t.is_empty())
     {
         client = client.with_host_token(token.to_owned());
     }
-    client.handshake("kikidive-cli", Vec::new()).await.ok()?;
+    let ack = client.handshake("kikidive-cli", Vec::new()).await.ok()?;
+    if discovery
+        .as_ref()
+        .is_some_and(|doc| ack.runtime_instance != doc.runtime_instance)
+        || status_runtime_instance
+            .as_deref()
+            .is_some_and(|id| id != ack.runtime_instance.to_string())
+    {
+        return None;
+    }
     Some(client)
 }
 
-async fn connect_active_device_ipc(ipc_endpoint: &Path) -> Option<cua_devices::DeviceIpcClient> {
-    connect_device_ipc(ipc_endpoint, false).await
+async fn connect_active_device_ipc(
+    ipc_endpoint: &Path,
+    explicit_config: Option<&Path>,
+) -> Option<cua_devices::DeviceIpcClient> {
+    connect_device_ipc(ipc_endpoint, explicit_config, DeviceAccess::Agent).await
 }
 
-async fn connect_trusted_device_ipc(ipc_endpoint: &Path) -> Option<cua_devices::DeviceIpcClient> {
-    connect_device_ipc(ipc_endpoint, true).await
+pub async fn connect_resident_ui(ipc_endpoint: &Path) -> Option<cua_devices::DeviceIpcClient> {
+    connect_device_ipc(ipc_endpoint, None, DeviceAccess::ResidentUi).await
+}
+
+pub(crate) async fn connect_trusted_device_ipc(
+    ipc_endpoint: &Path,
+    explicit_config: Option<&Path>,
+) -> Option<cua_devices::DeviceIpcClient> {
+    connect_device_ipc(ipc_endpoint, explicit_config, DeviceAccess::Trusted).await
+}
+
+fn find_device_runtime_target<'a>(
+    records: &'a [cua_devices::TargetRecord],
+    target_id: &str,
+) -> Option<&'a cua_devices::TargetRecord> {
+    let trimmed = target_id.trim();
+    let canonical = cua_devices::canonicalize_target_key(trimmed);
+    records.iter().find(|rec| {
+        rec.key.eq_ignore_ascii_case(trimmed)
+            || rec.key.eq_ignore_ascii_case(&canonical)
+            || rec.aliases.iter().any(|a| {
+                a.eq_ignore_ascii_case(trimmed) || a.eq_ignore_ascii_case(&canonical)
+            })
+    })
 }
 
 fn find_device_runtime_phone<'a>(
@@ -1518,6 +1696,22 @@ fn map_device_ipc_error(target_id: &str, err: cua_devices::DeviceError) -> Error
             format!("Emergency Stop is latched for '{target_id}'"),
             true,
         )),
+        cua_devices::DeviceError::TransportBeforeDispatch { message } => {
+            Box::new(CodedError::with_detail(
+                ExitStatusCode::Unavailable,
+                "transport_before_dispatch",
+                format!("Failed before dispatch on '{target_id}': {message}"),
+                true,
+            ))
+        }
+        cua_devices::DeviceError::DeliveryUnknownAfterSend { message } => {
+            Box::new(CodedError::with_detail(
+                ExitStatusCode::Runtime,
+                "delivery_unknown_after_send",
+                format!("Delivery unknown after send on '{target_id}' (do not blindly retry): {message}"),
+                true,
+            ))
+        }
         other => Box::new(CodedError::with_detail(
             ExitStatusCode::Runtime,
             "device_runtime_error",
@@ -1548,45 +1742,6 @@ fn is_phone_target_id(id: &str) -> bool {
     lower.starts_with("phone:") || lower.starts_with("android:")
 }
 
-async fn discover_remote_targets(
-    cancel: CancellationToken,
-) -> (Vec<CuaProviderLeaseSummary>, Vec<DiscoveredRemoteTarget>) {
-    let clients = discover_default_healthy_providers(
-        Duration::from_millis(DEFAULT_BUS_HEALTH_TIMEOUT_MS),
-        cancel.clone(),
-    )
-    .await;
-    let mut providers = Vec::with_capacity(clients.len());
-    let mut targets = Vec::new();
-    for client in clients {
-        providers.push(client.summary(true));
-        if let Ok(records) = client.list_targets(cancel.clone()).await {
-            for record in records {
-                targets.push(DiscoveredRemoteTarget {
-                    client: Arc::clone(&client),
-                    record,
-                });
-            }
-        }
-    }
-    (providers, targets)
-}
-
-async fn find_remote_target(
-    target_id: &str,
-    cancel: CancellationToken,
-) -> Result<DiscoveredRemoteTarget, Error> {
-    let (_, targets) = discover_remote_targets(cancel).await;
-    targets
-        .into_iter()
-        .find(|entry| entry.record.id == target_id)
-        .ok_or_else(|| {
-            map_target_error(TargetError::NotFound {
-                target_id: target_id.to_owned(),
-            })
-        })
-}
-
 // ---------------------------------------------------------------------------
 // Local Windows metadata enrichment (reusing Win32 APIs & deskdive UIPI)
 // ---------------------------------------------------------------------------
@@ -1612,25 +1767,14 @@ pub struct DetailedWindowEntry {
 #[cfg(target_os = "windows")]
 mod win32_window_meta {
     use super::*;
-    use std::time::Instant;
     use windows_sys::Win32::Foundation::{HWND, RECT};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
-        SW_RESTORE, ShowWindowAsync,
     };
-
-    const RESTORE_SETTLE_TIMEOUT: Duration = Duration::from_millis(150);
-    const RESTORE_SETTLE_POLL: Duration = Duration::from_millis(10);
 
     #[link(name = "user32")]
     unsafe extern "system" {
         fn GetDpiForWindow(hwnd: HWND) -> u32;
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    pub struct RestoreProbe {
-        pub request_accepted: bool,
-        pub confirmed: bool,
     }
 
     pub fn foreground_hwnd() -> Option<String> {
@@ -1679,48 +1823,6 @@ mod win32_window_meta {
         // SAFETY: IsIconic is a read-only window state query on a verified live HWND.
         let minimized = unsafe { IsIconic(hwnd) } != 0;
         Some((pid, bounds, dpi, elevated, minimized))
-    }
-
-    pub fn restore_hwnd(raw: usize) -> Result<RestoreProbe, Error> {
-        let hwnd = raw as HWND;
-        // SAFETY: IsWindow checks window existence before calling ShowWindowAsync.
-        if unsafe { IsWindow(hwnd) } == 0 {
-            return Err(Box::new(CodedError::with_detail(
-                ExitStatusCode::Unavailable,
-                "window_not_found",
-                format!("Window {} is no longer open", format_hwnd_hex(raw)),
-                true,
-            )));
-        }
-        // SAFETY: ShowWindowAsync with SW_RESTORE posts a restore request to a verified live HWND.
-        let request_accepted = unsafe { ShowWindowAsync(hwnd, SW_RESTORE) } != 0;
-        if !request_accepted {
-            return Ok(RestoreProbe {
-                request_accepted: false,
-                confirmed: false,
-            });
-        }
-        // Poll IsIconic until it clears (0ms when already un-minimized; bounded settle for async message queue).
-        let deadline = Instant::now() + RESTORE_SETTLE_TIMEOUT;
-        loop {
-            // SAFETY: IsWindow / IsIconic are read-only state queries.
-            if unsafe { IsWindow(hwnd) } == 0 {
-                return Err(Box::new(CodedError::with_detail(
-                    ExitStatusCode::Unavailable,
-                    "window_not_found",
-                    format!("Window {} closed during restore", format_hwnd_hex(raw)),
-                    true,
-                )));
-            }
-            let minimized = unsafe { IsIconic(hwnd) } != 0;
-            if !minimized || Instant::now() >= deadline {
-                return Ok(RestoreProbe {
-                    request_accepted: true,
-                    confirmed: !minimized,
-                });
-            }
-            std::thread::sleep(RESTORE_SETTLE_POLL);
-        }
     }
 }
 
@@ -1786,26 +1888,138 @@ fn filter_window_entries(
 // Command 1: `targets`
 // ---------------------------------------------------------------------------
 
+fn unconfirmed_control(detail: impl std::fmt::Display) -> Error {
+    Box::new(CodedError::with_detail(
+        ExitStatusCode::Runtime,
+        "control_unconfirmed",
+        format!("Control change unconfirmed: {detail}"),
+        true,
+    ))
+}
+
+pub async fn run_estop_with_config(
+    action: EstopAction,
+    ipc_endpoint: &Path,
+    explicit_config: Option<&Path>,
+    json_output: bool,
+) -> Result<(), Error> {
+    let e1 = E1Client::new(ipc_endpoint.to_path_buf());
+    match action {
+        EstopAction::Status => {
+            let device_client = connect_active_device_ipc(ipc_endpoint, explicit_config).await;
+            let daemon_state = e1.status().await.ok().map(|s| s.state);
+            let mut emergency_latched: Option<bool> = None;
+            let mut emergency_epoch: Option<u64> = None;
+            if let Some(ref client) = device_client
+                && let Ok(snap) = client.snapshot(cua_devices::CatalogScope::default()).await
+            {
+                emergency_latched = Some(snap.emergency_latched);
+                emergency_epoch = Some(snap.emergency_epoch);
+            }
+            let payload = json!({
+                "ok": true,
+                "emergency_latched": emergency_latched,
+                "emergency_epoch": emergency_epoch,
+                "daemon_state": daemon_state.map(|s| format!("{s:?}").to_ascii_lowercase()),
+                "source": if device_client.is_some() { "device_runtime" } else if daemon_state.is_some() { "e1_daemon" } else { "offline" },
+            });
+            if json_output {
+                print_json(&payload)?;
+            } else {
+                println!(
+                    "emergency_latched={}",
+                    match emergency_latched {
+                        Some(true) => "true",
+                        Some(false) => "false",
+                        None => "unknown",
+                    }
+                );
+            }
+            Ok(())
+        }
+        EstopAction::Clear { reason } => {
+            let client = connect_trusted_device_ipc(ipc_endpoint, explicit_config)
+                .await
+                .ok_or_else(|| unconfirmed_control("device owner unavailable; emergency_latched=unknown"))?;
+            let mut daemon_state = e1.status().await.ok().map(|s| s.state);
+            let receipt = client
+                .clear_emergency_stop(cua_devices::ActorOrigin::System)
+                .await
+                .map_err(|err| map_device_ipc_error("global", err))?;
+            if !receipt.emergency_latched
+                && matches!(daemon_state, Some(SessionState::Paused | SessionState::Terminated))
+            {
+                e1.resume()
+                    .await
+                    .map_err(|err| unconfirmed_control(format!("device latch cleared, E1 Resume failed: {err}")))?;
+                daemon_state = Some(e1.status().await.map_err(unconfirmed_control)?.state);
+                if matches!(daemon_state, Some(SessionState::Paused | SessionState::Terminated)) {
+                    return Err(unconfirmed_control("E1 remains paused or terminated after Resume"));
+                }
+            }
+            let snap = client.snapshot(Default::default()).await.map_err(unconfirmed_control)?;
+            let emergency_latched = snap.emergency_latched;
+            let emergency_epoch = snap.emergency_epoch;
+            let payload = json!({
+                "ok": !emergency_latched,
+                "action": "estop_clear",
+                "reason": reason,
+                "emergency_latched": emergency_latched,
+                "emergency_epoch": emergency_epoch,
+                "daemon_state": daemon_state.map(|s| format!("{s:?}").to_ascii_lowercase()),
+            });
+            if json_output {
+                print_json(&payload)?;
+            } else {
+                println!(
+                    "estop_clear  emergency_latched={}  daemon_state={}",
+                    emergency_latched,
+                    payload["daemon_state"].as_str().unwrap_or("offline")
+                );
+            }
+            if emergency_latched {
+                return Err(Box::new(CodedError::with_detail(
+                    ExitStatusCode::Runtime,
+                    "estop_clear_unconfirmed",
+                    "Emergency stop latch remained active after clear attempt",
+                    false,
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
 pub async fn run_targets(
     action: TargetsAction,
     ipc_endpoint: &Path,
     json_output: bool,
 ) -> Result<(), Error> {
-    let config_dir = resolve_config_dir()?;
-    let state_path = cli_state_path_in(&config_dir);
-    let mut state = load_cli_state(&state_path)?;
+    run_targets_with_config(action, ipc_endpoint, None, json_output).await
+}
+
+pub async fn run_targets_with_config(
+    action: TargetsAction,
+    ipc_endpoint: &Path,
+    explicit_config: Option<&Path>,
+    json_output: bool,
+) -> Result<(), Error> {
+    let config_dir = resolve_config_dir_for(explicit_config)?;
+    let (scope_key, legacy_fnv_key, is_default_scope) = resolve_cli_scope_keys(explicit_config);
+    let state_path = cli_state_path_for_scope(&config_dir, &scope_key);
+    let mut state = load_cli_state_for_scope(
+        &config_dir,
+        &scope_key,
+        Some(&legacy_fnv_key),
+        is_default_scope,
+    )?;
     let cancel = CancellationToken::new();
 
     match action {
         TargetsAction::List => {
             let (topology, daemon_state) = query_local_topology(ipc_endpoint).await?;
             let monitors = sorted_monitors(topology.monitors);
-            let local_takeover =
-                state.takeover_active || daemon_state.is_some_and(is_session_blocked);
-            let ((providers, remote_targets), device_client_opt) = tokio::join!(
-                discover_remote_targets(cancel.clone()),
-                connect_active_device_ipc(ipc_endpoint),
-            );
+            let device_client_opt = connect_active_device_ipc(ipc_endpoint, explicit_config).await;
             let mut discovery_warnings: Vec<Value> = Vec::new();
             let runtime_snapshot = if let Some(ref client) = device_client_opt {
                 match client.snapshot(cua_devices::CatalogScope::default()).await {
@@ -1837,6 +2051,11 @@ pub async fn run_targets(
             } else {
                 None
             };
+            let local_takeover = runtime_snapshot
+                .as_ref()
+                .and_then(|snap| find_device_runtime_target(&snap.records, DEFAULT_TARGET_ID))
+                .is_some_and(|rec| rec.control.holder == cua_devices::ControlHolder::Human)
+                || daemon_state.is_some_and(is_session_blocked);
             let runtime_phones: Vec<cua_devices::TargetRecord> = runtime_snapshot
                 .as_ref()
                 .map(|snap| {
@@ -1845,6 +2064,19 @@ pub async fn run_targets(
                         .filter(|rec| {
                             rec.kind == cua_devices::DeviceKind::AndroidPhone
                                 && device_record_is_online(rec)
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            let runtime_remotes: Vec<cua_devices::TargetRecord> = runtime_snapshot
+                .as_ref()
+                .map(|snap| {
+                    snap.records
+                        .iter()
+                        .filter(|rec| {
+                            rec.kind != cua_devices::DeviceKind::AndroidPhone
+                                && !is_local_target_id(&rec.key)
                         })
                         .cloned()
                         .collect()
@@ -1955,20 +2187,19 @@ pub async fn run_targets(
                     "selected": state.selected_target.eq_ignore_ascii_case(&phone.target_key),
                 }));
             }
-            for remote in &remote_targets {
-                let r = &remote.record;
-                let info = r.to_target_device_info();
+            for rec in &runtime_remotes {
+                let takeover_active = rec.control.holder == cua_devices::ControlHolder::Human;
+                let online = device_record_is_online(rec);
                 listed.push(json!({
-                    "id": r.id,
+                    "id": rec.key,
                     "kind": "remote_desktop",
-                    "label": r.label,
-                    "provider": info.provider,
-                    "state": info.state,
-                    "online": r.online,
-                    "takeover_active": r.is_human_takeover(),
-                    "bounds": info.bounds,
-                    "capabilities": r.capabilities,
-                    "selected": state.selected_target == r.id,
+                    "label": if rec.label.trim().is_empty() { rec.key.clone() } else { rec.label.clone() },
+                    "provider": "device-runtime",
+                    "online": online,
+                    "takeover_active": takeover_active,
+                    "controlled_by": control_holder_str(rec.control.holder),
+                    "capabilities": device_record_capabilities(rec),
+                    "selected": state.selected_target.eq_ignore_ascii_case(&rec.key),
                 }));
             }
 
@@ -1976,11 +2207,10 @@ pub async fn run_targets(
                 "ok": true,
                 "selected_target": state.selected_target,
                 "takeover_active": local_takeover,
-                "takeover_reason": state.takeover_reason,
                 "daemon_state": daemon_state,
+                "scope_key": scope_key,
                 "state_path": state_path,
                 "targets": listed,
-                "providers": providers,
             });
             if !discovery_warnings.is_empty() {
                 payload["discovery_warnings"] = Value::Array(discovery_warnings);
@@ -2046,7 +2276,7 @@ pub async fn run_targets(
                 })?;
                 format!("local:monitor-{idx}")
             } else if is_phone_target_id(trimmed) {
-                if let Some(client) = connect_active_device_ipc(ipc_endpoint).await {
+                if let Some(client) = connect_active_device_ipc(ipc_endpoint, explicit_config).await {
                     let snap = client
                         .snapshot(cua_devices::CatalogScope::default())
                         .await
@@ -2122,8 +2352,26 @@ pub async fn run_targets(
                     resolved.target_key.clone()
                 }
             } else {
-                let remote = find_remote_target(trimmed, cancel).await?;
-                remote.record.id
+                let Some(client) = connect_active_device_ipc(ipc_endpoint, explicit_config).await else {
+                    return Err(Box::new(CodedError::with_detail(
+                        ExitStatusCode::Unavailable,
+                        "service_unavailable",
+                        format!(
+                            "Resident DeviceRuntime is not running for target '{trimmed}'; start it with `kikidive daemon start --json`"
+                        ),
+                        true,
+                    )));
+                };
+                let snap = client
+                    .snapshot(cua_devices::CatalogScope::default())
+                    .await
+                    .map_err(|err| map_device_ipc_error(trimmed, err))?;
+                let Some(rec) = find_device_runtime_target(&snap.records, trimmed) else {
+                    return Err(map_target_error(TargetError::NotFound {
+                        target_id: trimmed.to_owned(),
+                    }));
+                };
+                rec.key.clone()
             };
 
             let previous = state.selected_target.clone();
@@ -2160,9 +2408,9 @@ pub async fn run_targets(
 
             if is_phone_target_id(&resolved_target) {
                 let device_client = match mode {
-                    TakeoverMode::Status => connect_active_device_ipc(ipc_endpoint).await,
+                    TakeoverMode::Status => connect_active_device_ipc(ipc_endpoint, explicit_config).await,
                     TakeoverMode::On | TakeoverMode::Off => {
-                        connect_trusted_device_ipc(ipc_endpoint).await
+                        connect_trusted_device_ipc(ipc_endpoint, explicit_config).await
                     }
                 };
                 if let Some(client) = device_client {
@@ -2308,7 +2556,8 @@ pub async fn run_targets(
                         let payload = json!({
                             "ok": true,
                             "target": resolved.target_key,
-                            "takeover_active": false,
+                            "takeover_active": Value::Null,
+                            "control_state": "unknown",
                             "controlled_by": Value::Null,
                             "online": true,
                             "source": "adb_direct",
@@ -2316,7 +2565,7 @@ pub async fn run_targets(
                         if json_output {
                             print_json(&payload)?;
                         } else {
-                            println!("target={}  takeover=off", resolved.target_key);
+                            println!("target={}  takeover=unknown", resolved.target_key);
                         }
                         return Ok(());
                     }
@@ -2335,34 +2584,92 @@ pub async fn run_targets(
             }
 
             if !is_local_target_id(&resolved_target) {
-                let remote = find_remote_target(&resolved_target, cancel.clone()).await?;
+                let device_client = match mode {
+                    TakeoverMode::Status => {
+                        connect_active_device_ipc(ipc_endpoint, explicit_config).await
+                    }
+                    TakeoverMode::On | TakeoverMode::Off => {
+                        connect_trusted_device_ipc(ipc_endpoint, explicit_config).await
+                    }
+                };
+                let Some(client) = device_client else {
+                    return Err(Box::new(CodedError::with_detail(
+                        ExitStatusCode::Unavailable,
+                        "service_unavailable",
+                        format!(
+                            "Resident DeviceRuntime is not running for target '{resolved_target}'; start it with `kikidive daemon start --json`"
+                        ),
+                        true,
+                    )));
+                };
+                let snap = client
+                    .snapshot(cua_devices::CatalogScope::default())
+                    .await
+                    .map_err(|err| map_device_ipc_error(&resolved_target, err))?;
+                let Some(rec) = find_device_runtime_target(&snap.records, &resolved_target) else {
+                    return Err(map_target_error(TargetError::NotFound {
+                        target_id: resolved_target.clone(),
+                    }));
+                };
+                let canonical_key = rec.key.clone();
                 let payload = match mode {
                     TakeoverMode::Status => json!({
                         "ok": true,
-                        "target": remote.record.id,
-                        "takeover_active": remote.record.is_human_takeover(),
-                        "controlled_by": remote.record.controlled_by,
-                        "online": remote.record.online,
+                        "target": canonical_key,
+                        "takeover_active": rec.control.holder == cua_devices::ControlHolder::Human,
+                        "controlled_by": control_holder_str(rec.control.holder),
+                        "control_kind": rec.control.kind,
+                        "control_epoch": rec.control.epoch,
+                        "online": device_record_is_online(rec),
+                        "source": "device_runtime",
                     }),
-                    TakeoverMode::On | TakeoverMode::Off => {
-                        let active = mode == TakeoverMode::On;
-                        let resp = remote
-                            .client
-                            .set_takeover(
-                                &UuTakeoverRequest {
-                                    target_id: remote.record.id.clone(),
-                                    active,
-                                    reason,
-                                },
-                                cancel,
+                    TakeoverMode::On => {
+                        let receipt = client
+                            .takeover(
+                                &canonical_key,
+                                cua_devices::ActorOrigin::Human,
+                                cua_devices::ControlKind::ManualLock,
+                                "kikidive-cli",
+                                reason,
                             )
                             .await
-                            .map_err(map_target_error)?;
+                            .map_err(|err| map_device_ipc_error(&canonical_key, err))?;
+                        let holder = receipt
+                            .control
+                            .as_ref()
+                            .map(|c| c.holder)
+                            .unwrap_or(cua_devices::ControlHolder::Human);
                         json!({
-                            "ok": resp.ok,
-                            "target": resp.target_id,
-                            "takeover_active": resp.takeover_active,
-                            "controlled_by": resp.controlled_by,
+                            "ok": true,
+                            "target": canonical_key,
+                            "takeover_active": holder == cua_devices::ControlHolder::Human,
+                            "controlled_by": control_holder_str(holder),
+                            "control_epoch": receipt.control.as_ref().map(|c| c.epoch).unwrap_or(0),
+                            "source": "device_runtime",
+                        })
+                    }
+                    TakeoverMode::Off => {
+                        let receipt = client
+                            .release_takeover(
+                                &canonical_key,
+                                cua_devices::ActorOrigin::Human,
+                                None,
+                                reason,
+                            )
+                            .await
+                            .map_err(|err| map_device_ipc_error(&canonical_key, err))?;
+                        let holder = receipt
+                            .control
+                            .as_ref()
+                            .map(|c| c.holder)
+                            .unwrap_or(cua_devices::ControlHolder::Free);
+                        json!({
+                            "ok": true,
+                            "target": canonical_key,
+                            "takeover_active": holder == cua_devices::ControlHolder::Human,
+                            "controlled_by": control_holder_str(holder),
+                            "control_epoch": receipt.control.as_ref().map(|c| c.epoch).unwrap_or(0),
+                            "source": "device_runtime",
                         })
                     }
                 };
@@ -2382,47 +2689,120 @@ pub async fn run_targets(
                 return Ok(());
             }
 
+            // Local target takeover delegates solely to the live DeviceRuntime / E1 authority
+            // (no persistent takeover write lock is written into `cli-target.json`).
             let e1 = E1Client::new(ipc_endpoint.to_path_buf());
+            let device_client = match mode {
+                TakeoverMode::Status => {
+                    connect_active_device_ipc(ipc_endpoint, explicit_config).await
+                }
+                TakeoverMode::On | TakeoverMode::Off => {
+                    connect_trusted_device_ipc(ipc_endpoint, explicit_config).await
+                }
+            };
             let mut daemon_state = e1.status().await.ok().map(|s| s.state);
+            let mut emergency_latched = None;
+            let mut runtime_takeover = false;
             match mode {
-                TakeoverMode::Status => {}
+                TakeoverMode::Status => {
+                    if let Some(ref client) = device_client
+                        && let Ok(snap) = client.snapshot(cua_devices::CatalogScope::default()).await
+                        && let Some(rec) = find_device_runtime_target(&snap.records, DEFAULT_TARGET_ID)
+                    {
+                        runtime_takeover = rec.control.holder == cua_devices::ControlHolder::Human;
+                        emergency_latched = Some(snap.emergency_latched);
+                    }
+                }
                 TakeoverMode::On => {
-                    state.takeover_active = true;
-                    state.takeover_reason = reason.or_else(|| Some("manual_cli_takeover".into()));
-                    save_cli_state(&state_path, &state)?;
-                    if daemon_state.is_some() {
-                        let _ = e1.pause().await;
-                        daemon_state = e1.status().await.ok().map(|s| s.state);
+                    if let Some(ref client) = device_client {
+                        let receipt = client
+                            .takeover(
+                                DEFAULT_TARGET_ID,
+                                cua_devices::ActorOrigin::Human,
+                                cua_devices::ControlKind::ManualLock,
+                                "kikidive-cli",
+                                reason.clone(),
+                            )
+                            .await
+                            .map_err(|err| map_device_ipc_error(DEFAULT_TARGET_ID, err))?;
+                        runtime_takeover = receipt
+                            .control
+                            .as_ref()
+                            .is_some_and(|c| c.holder == cua_devices::ControlHolder::Human);
+                        emergency_latched = Some(receipt.emergency_latched);
+                        if daemon_state.is_some() {
+                            e1.pause().await.map_err(unconfirmed_control)?;
+                            daemon_state = Some(e1.status().await.map_err(unconfirmed_control)?.state);
+                        }
+                    } else {
+                        return Err(Box::new(CodedError::with_detail(
+                            ExitStatusCode::Unavailable,
+                            "service_unavailable",
+                            "Resident Kiki Dive service is not running; start it with `kikidive daemon start --json` to toggle Human Takeover",
+                            true,
+                        )));
                     }
                 }
                 TakeoverMode::Off => {
-                    state.takeover_active = false;
-                    state.takeover_reason = None;
-                    save_cli_state(&state_path, &state)?;
-                    if matches!(daemon_state, Some(SessionState::Paused)) {
-                        let _ = e1.resume().await;
-                        daemon_state = e1.status().await.ok().map(|s| s.state);
+                    if let Some(ref client) = device_client {
+                        let receipt = client
+                            .release_takeover(
+                                DEFAULT_TARGET_ID,
+                                cua_devices::ActorOrigin::Human,
+                                None,
+                                reason.clone(),
+                            )
+                            .await
+                            .map_err(|err| map_device_ipc_error(DEFAULT_TARGET_ID, err))?;
+                        if !receipt.cleanup_unconfirmed.is_empty() {
+                            return Err(unconfirmed_control(receipt.cleanup_unconfirmed.join("; ")));
+                        }
+                        if !receipt.emergency_latched
+                            && matches!(daemon_state, Some(SessionState::Paused | SessionState::Terminated))
+                        {
+                            e1.resume()
+                                .await
+                                .map_err(|err| unconfirmed_control(format!("E1 Resume failed: {err}")))?;
+                            daemon_state = Some(e1.status().await.map_err(unconfirmed_control)?.state);
+                            if matches!(daemon_state, Some(SessionState::Paused | SessionState::Terminated)) {
+                                return Err(unconfirmed_control("E1 remains paused or terminated after Resume"));
+                            }
+                        }
+                        let snap = client.snapshot(Default::default()).await.map_err(unconfirmed_control)?;
+                        emergency_latched = Some(snap.emergency_latched);
+                        runtime_takeover = find_device_runtime_target(&snap.records, DEFAULT_TARGET_ID)
+                            .ok_or_else(|| unconfirmed_control("missing local control record"))?
+                            .control
+                            .holder
+                            == cua_devices::ControlHolder::Human;
+                        if runtime_takeover {
+                            return Err(unconfirmed_control("local takeover remains active"));
+                        }
+                    } else {
+                        return Err(unconfirmed_control(
+                            "device owner unavailable; emergency_latched=unknown",
+                        ));
                     }
                 }
             }
             let effective_takeover =
-                state.takeover_active || daemon_state.is_some_and(is_session_blocked);
+                runtime_takeover || (emergency_latched != Some(true) && daemon_state.is_some_and(is_session_blocked));
             let payload = json!({
                 "ok": true,
                 "target": resolved_target,
+                "emergency_latched": emergency_latched,
                 "takeover_active": effective_takeover,
-                "cli_takeover_active": state.takeover_active,
-                "takeover_reason": state.takeover_reason,
                 "daemon_state": daemon_state,
-                "state_path": state_path,
+                "source": if device_client.is_some() { "device_runtime" } else { "e1_daemon" },
             });
             if json_output {
                 print_json(&payload)?;
             } else {
                 println!(
-                    "target={}  takeover={}",
+                    "target={}  takeover={}  emergency_latched={}",
                     resolved_target,
-                    if effective_takeover { "on" } else { "off" }
+                    if effective_takeover { "on" } else { "off" },
+                    emergency_latched.map_or("unknown", |v| if v { "true" } else { "false" })
                 );
             }
             Ok(())
@@ -2488,7 +2868,8 @@ fn resolve_capture_output_path(
                 std::path::absolute(p)?
             }
         }
-        None => cli_captures_dir_in(config_dir).join(format!("{prefix}-{}.png", now_unix_ms())),
+        None => cli_captures_dir_in(config_dir)
+            .join(format!("{prefix}-{}.png", cua_devices::now_unix_ms())),
     };
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -2501,7 +2882,16 @@ pub async fn run_observe(
     ipc_endpoint: &Path,
     json_output: bool,
 ) -> Result<(), Error> {
-    let payload = execute_observe(args, ipc_endpoint, "observe").await?;
+    run_observe_with_config(args, ipc_endpoint, None, json_output).await
+}
+
+pub async fn run_observe_with_config(
+    args: ObserveArgs,
+    ipc_endpoint: &Path,
+    explicit_config: Option<&Path>,
+    json_output: bool,
+) -> Result<(), Error> {
+    let payload = execute_observe(args, ipc_endpoint, explicit_config, "observe").await?;
     if json_output {
         print_json(&payload)?;
     } else {
@@ -2521,11 +2911,18 @@ pub async fn run_observe(
 async fn execute_observe(
     args: ObserveArgs,
     ipc_endpoint: &Path,
+    explicit_config: Option<&Path>,
     file_prefix: &str,
 ) -> Result<Value, Error> {
-    let config_dir = resolve_config_dir()?;
-    let state_path = cli_state_path_in(&config_dir);
-    let mut state = load_cli_state(&state_path)?;
+    let config_dir = resolve_config_dir_for(explicit_config)?;
+    let (scope_key, legacy_fnv_key, is_default_scope) = resolve_cli_scope_keys(explicit_config);
+    let state_path = cli_state_path_for_scope(&config_dir, &scope_key);
+    let mut state = load_cli_state_for_scope(
+        &config_dir,
+        &scope_key,
+        Some(&legacy_fnv_key),
+        is_default_scope,
+    )?;
     let target_id = args
         .target
         .as_deref()
@@ -2543,12 +2940,22 @@ async fn execute_observe(
             &state_path,
             &mut state,
             ipc_endpoint,
+            explicit_config,
         )
         .await;
     }
 
     if !is_local_target_id(&target_id) {
-        return observe_remote_target(&target_id, &args, &out_path).await;
+        return observe_remote_target(
+            &target_id,
+            &args,
+            &out_path,
+            &state_path,
+            &mut state,
+            ipc_endpoint,
+            explicit_config,
+        )
+        .await;
     }
 
     // Local window target (`local:window:<hwnd>`)
@@ -2987,6 +3394,7 @@ async fn observe_phone_target(
     state_path: &Path,
     state: &mut CliTargetState,
     ipc_endpoint: &Path,
+    explicit_config: Option<&Path>,
 ) -> Result<Value, Error> {
     if args.overlay == OverlayKind::Som {
         return Err(Box::new(CodedError::with_detail(
@@ -2997,7 +3405,7 @@ async fn observe_phone_target(
         )));
     }
     let cancel = CancellationToken::new();
-    if let Some(client) = connect_active_device_ipc(ipc_endpoint).await {
+    if let Some(client) = connect_active_device_ipc(ipc_endpoint, explicit_config).await {
         let snap = client
             .snapshot(cua_devices::CatalogScope::default())
             .await
@@ -3206,7 +3614,8 @@ async fn observe_phone_target(
         "screen_height": finalized.screen_height,
         "coord_space": "normalized_1000",
         "overlay": args.overlay,
-        "takeover_active": false,
+        "takeover_active": Value::Null,
+        "control_state": "unknown",
         "controlled_by": Value::Null,
         "source": "adb_direct",
     });
@@ -3223,108 +3632,113 @@ async fn observe_remote_target(
     target_id: &str,
     args: &ObserveArgs,
     out_path: &Path,
+    state_path: &Path,
+    state: &mut CliTargetState,
+    ipc_endpoint: &Path,
+    explicit_config: Option<&Path>,
 ) -> Result<Value, Error> {
-    let cancel = CancellationToken::new();
-    let remote = find_remote_target(target_id, cancel.clone()).await?;
-    let mut req = UuObserveRequest::for_target(&remote.record.id);
-    if args.max_width > 0 {
-        req.max_width = Some(args.max_width);
-    }
-    if args.overlay != OverlayKind::None {
-        req.overlay = Some(args.overlay.as_str().to_owned());
-    }
-    if let Some(zoom) = args.zoom {
-        req.zoom = Some(json!({
-            "x": zoom.x,
-            "y": zoom.y,
-            "width": zoom.width,
-            "height": zoom.height,
-        }));
-    }
-    let resp = remote
-        .client
-        .observe(&req, cancel)
-        .await
-        .map_err(map_target_error)?;
-
-    let b64 = resp
-        .get("imageBase64")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            Box::new(CodedError::with_detail(
-                ExitStatusCode::Runtime,
-                "remote_invalid_observe",
-                "Remote provider /v1/observe response missing imageBase64",
-                true,
-            )) as Error
-        })?;
-    let raw_bytes = BASE64_STANDARD
-        .decode(b64)
-        .map_err(|err| format!("failed to decode remote imageBase64: {err}"))?;
-    let mime = resp
-        .get("mimeType")
-        .and_then(Value::as_str)
-        .unwrap_or("image/png");
-    let (png_bytes, decoded_w, decoded_h) = if mime.eq_ignore_ascii_case("image/png") {
-        let img = image::load_from_memory(&raw_bytes)
-            .map_err(|err| format!("remote provider returned invalid PNG: {err}"))?;
-        (raw_bytes, img.width(), img.height())
-    } else {
-        let img = image::load_from_memory(&raw_bytes)
-            .map_err(|err| format!("remote provider returned unreadable image: {err}"))?
-            .to_rgba8();
-        let (w, h) = img.dimensions();
-        let png = encode_png_rgba(&img, PngCompression::Fast, PngFilter::Sub)
-            .map_err(|err| format!("failed to re-encode remote image as PNG: {err}"))?;
-        (png, w, h)
+    let Some(client) = connect_active_device_ipc(ipc_endpoint, explicit_config).await else {
+        return Err(Box::new(CodedError::with_detail(
+            ExitStatusCode::Unavailable,
+            "service_unavailable",
+            format!(
+                "Resident DeviceRuntime is not running for remote target '{target_id}'; start it with `kikidive daemon start --json`"
+            ),
+            true,
+        )));
     };
-    std::fs::write(out_path, &png_bytes)?;
-
-    let image_width = resp
-        .pointer("/imageSize/width")
-        .and_then(Value::as_u64)
-        .map(|v| v as u32)
-        .unwrap_or(decoded_w);
-    let image_height = resp
-        .pointer("/imageSize/height")
-        .and_then(Value::as_u64)
-        .map(|v| v as u32)
-        .unwrap_or(decoded_h);
-    let screen_width = resp
-        .pointer("/logicalSize/width")
-        .or_else(|| resp.pointer("/dimensions/width"))
-        .and_then(Value::as_u64)
-        .map(|v| v as u32)
-        .or_else(|| remote.record.dimensions.as_ref().map(|d| d.width))
-        .unwrap_or(image_width);
-    let screen_height = resp
-        .pointer("/logicalSize/height")
-        .or_else(|| resp.pointer("/dimensions/height"))
-        .and_then(Value::as_u64)
-        .map(|v| v as u32)
-        .or_else(|| remote.record.dimensions.as_ref().map(|d| d.height))
-        .unwrap_or(image_height);
-
+    let snap = client
+        .snapshot(cua_devices::CatalogScope::default())
+        .await
+        .map_err(|err| map_device_ipc_error(target_id, err))?;
+    let Some(rec) = find_device_runtime_target(&snap.records, target_id) else {
+        return Err(map_target_error(TargetError::NotFound {
+            target_id: target_id.to_owned(),
+        }));
+    };
+    let canonical = rec.key.clone();
+    let server_grid = args.zoom.is_none() && args.overlay == OverlayKind::Grid;
+    let ipc_max_size = if args.zoom.is_some() {
+        None
+    } else {
+        (args.max_width > 0).then_some((args.max_width, u32::MAX))
+    };
+    let obs_opts = cua_devices::ObserveOptions {
+        passive: true,
+        encoding: cua_devices::FrameEncoding::Png,
+        max_size: ipc_max_size,
+        include_accessibility: args.a11y,
+        ..cua_devices::ObserveOptions::default()
+    };
+    let requested_overlay = server_grid.then_some(cua_devices::model::ObserveOverlay::Grid);
+    let frame = client
+        .observe_wire(&canonical, obs_opts, requested_overlay)
+        .await
+        .map_err(|err| map_device_ipc_error(&canonical, err))?;
+    let (src_w, src_h) = frame.frame_ref.transform.source_px;
+    let grid_already_applied =
+        frame.applied_overlay == Some(cua_devices::model::ObserveOverlay::Grid);
+    let needs_postprocess = args.zoom.is_some()
+        || (args.overlay != OverlayKind::None && !grid_already_applied)
+        || (args.max_width > 0 && frame.width > args.max_width);
+    let finalized = if needs_postprocess {
+        let mut processed = finalize_phone_png(&frame.bytes, args)?;
+        if src_w > 0 && src_h > 0 {
+            processed.screen_width = src_w;
+            processed.screen_height = src_h;
+        }
+        processed
+    } else {
+        FinalizedPhoneImage {
+            png_bytes: frame.bytes,
+            image_width: frame.width,
+            image_height: frame.height,
+            screen_width: if src_w > 0 { src_w } else { frame.width },
+            screen_height: if src_h > 0 { src_h } else { frame.height },
+            crop_bounds: None,
+        }
+    };
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(out_path, &finalized.png_bytes)?;
+    if args.zoom.is_some() || state.last_zoom.is_some() {
+        let screen_bounds = Rect {
+            x: 0,
+            y: 0,
+            width: finalized.screen_width.max(1),
+            height: finalized.screen_height.max(1),
+        };
+        state.last_zoom = args.zoom.map(|zoom| LastZoomContext {
+            target_id: canonical.clone(),
+            source_bounds: screen_bounds,
+            roi: finalized.crop_bounds.unwrap_or(screen_bounds),
+            image_width: finalized.image_width,
+            image_height: finalized.image_height,
+            zoom,
+        });
+        save_cli_state(state_path, state)?;
+    }
     let mut payload = json!({
         "ok": true,
-        "target": remote.record.id,
+        "target": canonical,
         "screenshot_path": out_path,
-        "image_width": image_width,
-        "image_height": image_height,
-        "screen_width": screen_width,
-        "screen_height": screen_height,
+        "image_width": finalized.image_width,
+        "image_height": finalized.image_height,
+        "screen_width": finalized.screen_width,
+        "screen_height": finalized.screen_height,
         "coord_space": "normalized_1000",
         "overlay": args.overlay,
-        "cursor": resp.get("cursor").cloned().unwrap_or(Value::Null),
-        "active_window": resp.get("foregroundWindow").cloned().unwrap_or(Value::Null),
+        "frame_seq": frame.frame_ref.source_seq,
+        "takeover_active": rec.control.holder == cua_devices::ControlHolder::Human,
+        "controlled_by": control_holder_str(rec.control.holder),
+        "source": "device_runtime",
     });
     if let Some(zoom) = args.zoom {
         payload["zoom"] = serde_json::to_value(zoom)?;
-    }
-    if args.a11y
-        && let Some(ax) = resp.get("accessibility").or_else(|| resp.get("accessibilitySummary"))
-    {
-        payload["a11y"] = ax.clone();
+        if let Some(roi) = finalized.crop_bounds {
+            payload["crop_bounds"] = serde_json::to_value(roi)?;
+        }
     }
     Ok(payload)
 }
@@ -3343,9 +3757,28 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<(), Error>>,
 {
-    let config_dir = resolve_config_dir()?;
-    let state_path = cli_state_path_in(&config_dir);
-    let state = load_cli_state(&state_path)?;
+    run_act_with_config(args, ipc_endpoint, None, json_output, ensure_local_resident).await
+}
+
+pub async fn run_act_with_config<F, Fut>(
+    args: ActArgs,
+    ipc_endpoint: &Path,
+    explicit_config: Option<&Path>,
+    json_output: bool,
+    ensure_local_resident: F,
+) -> Result<(), Error>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<(), Error>>,
+{
+    let config_dir = resolve_config_dir_for(explicit_config)?;
+    let (scope_key, legacy_fnv_key, is_default_scope) = resolve_cli_scope_keys(explicit_config);
+    let state = load_cli_state_for_scope(
+        &config_dir,
+        &scope_key,
+        Some(&legacy_fnv_key),
+        is_default_scope,
+    )?;
     let target_id = args
         .target
         .as_deref()
@@ -3356,19 +3789,17 @@ where
     let actions = resolve_act_actions(&args)?;
     let action_count = actions.len();
 
-    let exec_summary = if is_phone_target_id(&target_id) {
-        execute_phone_act(&target_id, &actions, &state, &args, ipc_endpoint).await?
-    } else if !is_local_target_id(&target_id) {
-        execute_remote_act(&target_id, &actions, args.zoom_relative).await?
+    let exec_summary = if is_phone_target_id(&target_id) || !is_local_target_id(&target_id) {
+        execute_device_runtime_act(
+            &target_id,
+            &actions,
+            &state,
+            &args,
+            ipc_endpoint,
+            explicit_config,
+        )
+        .await?
     } else {
-        if state.takeover_active && !args.override_takeover {
-            return Err(takeover_error(
-                state
-                    .takeover_reason
-                    .clone()
-                    .unwrap_or_else(|| "Human Takeover is active for local desktop".to_owned()),
-            ));
-        }
         // Validate deterministic local action parameters and zoom context BEFORE cold-starting
         // the resident daemon so usage/capability errors never leave a stray resident behind.
         if args.zoom_relative {
@@ -3386,29 +3817,13 @@ where
         execute_local_act(&target_id, &actions, &state, &args, ipc_endpoint).await?
     };
 
-    let mut payload = json!({
-        "ok": true,
-        "target": target_id,
-        "actions_requested": action_count,
-        "coord_space": "normalized_1000",
-        "zoom_relative": args.zoom_relative,
-        "execution": exec_summary,
-    });
-    if let Some(executed) = exec_summary.get("executed").and_then(Value::as_u64) {
-        payload["executed"] = json!(executed);
-    }
-    if let Some(planned) = exec_summary.get("planned").and_then(Value::as_u64) {
-        payload["planned"] = json!(planned);
-    }
-    if let Some(dry_run) = exec_summary.get("dry_run").and_then(Value::as_bool) {
-        payload["dry_run"] = json!(dry_run);
-    }
+    let mut payload = build_act_payload(&target_id, action_count, args.zoom_relative, &exec_summary);
 
     if args.observe_after {
         if args.settle_ms > 0 {
             tokio::time::sleep(Duration::from_millis(args.settle_ms)).await;
         }
-        let obs = execute_observe(
+        match execute_observe(
             ObserveArgs {
                 target: Some(target_id.clone()),
                 zoom: None,
@@ -3418,21 +3833,29 @@ where
                 a11y: false,
             },
             ipc_endpoint,
+            explicit_config,
             "act",
         )
-        .await?;
-        payload["screenshot_path"] = obs["screenshot_path"].clone();
-        payload["image_width"] = obs["image_width"].clone();
-        payload["image_height"] = obs["image_height"].clone();
-        payload["screen_width"] = obs["screen_width"].clone();
-        payload["screen_height"] = obs["screen_height"].clone();
-        payload["cursor"] = obs["cursor"].clone();
-        payload["active_window"] = obs["active_window"].clone();
+        .await
+        {
+            Ok(obs) => {
+                attach_observe_after_result(&mut payload, Ok(obs));
+            }
+            Err(obs_err) => {
+                // R3-03: Never lose the already-executed action summary if post-action
+                // observation or screenshot disk write fails.
+                attach_observe_after_result(&mut payload, Err(obs_err.to_string()));
+            }
+        }
     }
 
     if json_output {
         print_json(&payload)?;
     } else {
+        if let Some(detail) = cleanup_diagnostic(&exec_summary) {
+            println!("target={target_id} {detail}");
+            return Err(Box::new(CodedError::status(ExitStatusCode::Runtime, false)));
+        }
         let executed = exec_summary.get("executed").and_then(Value::as_u64);
         let planned = exec_summary.get("planned").and_then(Value::as_u64).unwrap_or(0);
         let accepted = exec_summary.get("accepted").and_then(Value::as_bool) == Some(true);
@@ -3449,13 +3872,88 @@ where
             let count = executed.unwrap_or(action_count as u64);
             print!("Executed {count} action(s) on {target_id}");
         }
+        if let Some(reference) = exec_summary.get("paste") {
+            print!("  paste={reference}");
+        }
         if let Some(path) = payload["screenshot_path"].as_str() {
             println!("  screenshot={path}");
+        } else if let Some(obs_err) = payload["observe_after_error"].as_str() {
+            println!("  observe_after_error={obs_err}");
         } else {
             println!();
         }
     }
+    if payload["ok"].as_bool() == Some(false) {
+        return Err(Box::new(CodedError::status(ExitStatusCode::Runtime, false)));
+    }
     Ok(())
+}
+
+fn cleanup_diagnostic(summary: &Value) -> Option<String> {
+    let cleanup = summary["cleanup_unconfirmed"].as_str()?;
+    Some(format!(
+        "call_id={} delivery_status={} completed_steps={} outcome={} error={} {} cleanup_unconfirmed={cleanup}",
+        summary["call_id"].as_str()?,
+        summary["delivery_status"].as_str()?,
+        summary["executed"],
+        summary["outcome"].as_str()?,
+        summary["error"].as_str()?,
+        summary["error_message"].as_str().unwrap_or_default(),
+    ))
+}
+
+pub(crate) fn build_act_payload(
+    target_id: &str,
+    action_count: usize,
+    zoom_relative: bool,
+    exec_summary: &Value,
+) -> Value {
+    let cleanup_unconfirmed = exec_summary
+        .get("cleanup_unconfirmed")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut payload = json!({
+        "ok": cleanup_unconfirmed.is_none(),
+        "target": target_id,
+        "actions_requested": action_count,
+        "coord_space": "normalized_1000",
+        "zoom_relative": zoom_relative,
+        "execution": exec_summary,
+    });
+    if let Some(detail) = cleanup_unconfirmed {
+        payload["error"] = json!(exec_summary["error"].as_str().unwrap_or("cleanup_unconfirmed"));
+        payload["cleanup_unconfirmed"] = json!(detail);
+    }
+    if let Some(executed) = exec_summary.get("executed").and_then(Value::as_u64) {
+        payload["executed"] = json!(executed);
+    }
+    if let Some(planned) = exec_summary.get("planned").and_then(Value::as_u64) {
+        payload["planned"] = json!(planned);
+    }
+    if let Some(dry_run) = exec_summary.get("dry_run").and_then(Value::as_bool) {
+        payload["dry_run"] = json!(dry_run);
+    }
+    payload
+}
+
+pub(crate) fn attach_observe_after_result(payload: &mut Value, obs: Result<Value, String>) {
+    match obs {
+        Ok(obs) => {
+            payload["observe_after_ok"] = json!(true);
+            payload["screenshot_path"] = obs["screenshot_path"].clone();
+            payload["image_width"] = obs["image_width"].clone();
+            payload["image_height"] = obs["image_height"].clone();
+            payload["screen_width"] = obs["screen_width"].clone();
+            payload["screen_height"] = obs["screen_height"].clone();
+            payload["cursor"] = obs["cursor"].clone();
+            payload["active_window"] = obs["active_window"].clone();
+        }
+        Err(err_msg) => {
+            payload["observe_after_ok"] = json!(false);
+            payload["observe_after_error"] = json!(err_msg);
+        }
+    }
 }
 
 fn map_norm1000_point(x: f64, y: f64, zoom: Option<ZoomRect>) -> Result<(f64, f64), Error> {
@@ -3563,6 +4061,9 @@ fn translate_actions_to_device_steps(
                     delta_y: delta_y.unwrap_or(0.0),
                 });
             }
+            CliAction::ConfirmPaste { paste, consumed } => {
+                steps.push(cua_devices::ActionStep::ConfirmPaste { paste: paste.clone(), consumed: *consumed });
+            }
             CliAction::Type { text, submit, .. } => {
                 steps.push(cua_devices::ActionStep::Type {
                     text: text.clone(),
@@ -3600,17 +4101,42 @@ fn translate_actions_to_device_steps(
     Ok(steps)
 }
 
-async fn execute_phone_act(
+fn device_action_budget(steps: &[cua_devices::ActionStep]) -> Duration {
+    use cua_devices::ActionStep::*;
+    // Same wire budget as the native IPC transport: envelope overhead, per-step
+    // dispatch and explicit input durations. Only act uses this extended deadline.
+    steps
+        .iter()
+        .fold(Duration::from_secs(5), |total, step| {
+            let ms = match step {
+                Wait { duration_ms }
+                | HoldKey { duration_ms, .. }
+                | LongPress { duration_ms, .. }
+                | Drag {
+                    duration_ms: Some(duration_ms),
+                    ..
+                } => *duration_ms,
+                _ => 0,
+            };
+            total
+                .saturating_add(Duration::from_millis(400))
+                .saturating_add(Duration::from_millis(ms))
+        })
+        .max(cua_devices::DEVICE_IPC_TIMEOUT)
+}
+
+pub(crate) async fn execute_device_runtime_act(
     target_id: &str,
     actions: &[CliAction],
     state: &CliTargetState,
     args: &ActArgs,
     ipc_endpoint: &Path,
+    explicit_config: Option<&Path>,
 ) -> Result<Value, Error> {
     let active_zoom = if args.zoom_relative {
         let Some(last) = state.last_zoom.as_ref() else {
             return Err(usage_error(
-                "--zoom-relative requires a prior `observe --zoom` on this phone target",
+                "--zoom-relative requires a prior `observe --zoom` on this target",
             ));
         };
         let canonical_target = cua_devices::canonicalize_target_key(target_id);
@@ -3629,12 +4155,12 @@ async fn execute_phone_act(
 
     // Use an untrusted (non-host-token) DeviceIpcClient so server-side Human ManualLock
     // and EmergencyStop invariants are enforced strictly by DeviceRuntime.
-    let Some(client) = connect_active_device_ipc(ipc_endpoint).await else {
+    let Some(client) = connect_active_device_ipc(ipc_endpoint, explicit_config).await else {
         return Err(Box::new(CodedError::with_detail(
             ExitStatusCode::Unavailable,
             "service_unavailable",
             format!(
-                "Resident DeviceRuntime is not running for phone target '{target_id}'; start it with `kikidive daemon start --json`"
+                "Resident DeviceRuntime is not running for target '{target_id}'; start it with `kikidive daemon start --json`"
             ),
             true,
         )));
@@ -3643,12 +4169,17 @@ async fn execute_phone_act(
         .snapshot(cua_devices::CatalogScope::default())
         .await
         .map_err(|err| map_device_ipc_error(target_id, err))?;
-    let Some(rec) = find_device_runtime_phone(&snap.records, target_id) else {
+    let rec_opt = if is_phone_target_id(target_id) {
+        find_device_runtime_phone(&snap.records, target_id)
+    } else {
+        find_device_runtime_target(&snap.records, target_id)
+    };
+    let Some(rec) = rec_opt else {
         return Err(Box::new(CodedError::with_detail(
             ExitStatusCode::Unavailable,
-            "target_offline",
+            "target_not_found",
             format!(
-                "Android phone target '{target_id}' is not online in DeviceRuntime (selected target remains frozen)"
+                "Target '{target_id}' is not registered or online in DeviceRuntime (selected target remains frozen)"
             ),
             true,
         )));
@@ -3658,15 +4189,26 @@ async fn execute_phone_act(
             ExitStatusCode::Unavailable,
             "target_offline",
             format!(
-                "Android phone target '{}' is offline (selected target remains frozen)",
+                "Target '{}' is offline (selected target remains frozen)",
                 rec.key
             ),
             true,
         )));
     }
-    if rec.control.holder == cua_devices::ControlHolder::Human && !args.override_takeover {
+    if rec.control.holder == cua_devices::ControlHolder::Human
+        && rec.control.kind == cua_devices::ControlKind::ManualLock
+    {
         return Err(takeover_error(format!(
-            "Human Takeover is active on Android phone target '{}'",
+            "Human ManualLock is active on target '{}'",
+            rec.key
+        )));
+    }
+    if rec.control.holder == cua_devices::ControlHolder::Human
+        && !rec.control.policy.last_actor_wins
+        && !args.override_takeover
+    {
+        return Err(takeover_error(format!(
+            "Human Takeover is active on target '{}'",
             rec.key
         )));
     }
@@ -3694,33 +4236,47 @@ async fn execute_phone_act(
         frame.frame_ref.binding
     };
 
-    let owner_id = format!("kikidive-cli-{}", std::process::id());
-    let lease = client
-        .claim(
-            vec![canonical.clone()],
-            owner_id.clone(),
-            args.override_takeover,
-        )
-        .await
-        .map_err(|err| map_device_ipc_error(&canonical, err))?;
-
+    let owner_id = format!("kikidive-cli-{}", Uuid::new_v4());
+    let override_human = args.override_takeover.then_some(true);
     let call_id = format!("cli-act-{}", Uuid::new_v4());
+    // Independent atomic CLI action delegates transient lease lifecycle to DeviceRuntime
+    // (`lease_id: None`) so a crashed CLI process never leaks an orphaned explicit lease (D3).
     let envelope = cua_devices::ActionEnvelope {
         binding,
-        lease_epoch: lease.epoch,
-        lease_id: Some(lease.lease_id),
+        lease_epoch: rec.control.epoch,
+        lease_id: None,
         owner_id,
         frame_ref: None,
-        call_id: call_id.clone(),
+        call_id,
         coordinate_mode: cua_devices::CoordinateMode::Normalized1000,
         steps,
         observe_after: false,
-        override_soft_takeover: args.override_takeover,
+        override_human_takeover: override_human,
     };
-    let act_res = client.act(envelope).await;
-    let _ = client.release_lease(lease.lease_id).await;
-    let receipt = act_res.map_err(|err| map_device_ipc_error(&canonical, err))?;
+    let client = client.with_timeout(device_action_budget(&envelope.steps));
+    if rec.kind != cua_devices::DeviceKind::AndroidPhone {
+        let receipt = client.act(envelope).await.map_err(|err| map_device_ipc_error(&canonical, err))?;
+        return device_action_summary(&canonical, receipt);
+    }
+    let mut receipt = crate::surfaces::phone::PhoneRuntimeHandle::Ipc(Arc::new(client))
+        .dispatch_agent_action(envelope, CancellationToken::new()).await
+        .map_err(|err| map_device_ipc_error(&canonical, err))?;
+    let paste = receipt.paste.take();
+    if let Some(reference) = &paste
+        && receipt.delivery_status == cua_devices::DeliveryStatus::Unknown
+        && let Some(message) = &mut receipt.error_message
+    {
+        message.push_str(&format!("; paste={}", json!(reference)));
+    }
+    let mut summary = device_action_summary(&canonical, receipt)?;
+    if let Some(reference) = paste {
+        summary["paste"] = json!(reference);
+    }
+    Ok(summary)
+}
 
+fn device_action_summary(canonical: &str, receipt: cua_devices::ActionReceipt) -> Result<Value, Error> {
+    let call_id = &receipt.call_id;
     let static_act_code = |raw: &str| -> (&'static str, ExitStatusCode) {
         match raw {
             "human_takeover_active" => ("human_takeover_active", ExitStatusCode::Blocked),
@@ -3736,10 +4292,26 @@ async fn execute_phone_act(
             "delivery_unknown" | "cancelled_in_flight" => {
                 ("delivery_unknown", ExitStatusCode::Runtime)
             }
-            _ => ("phone_act_failed", ExitStatusCode::Runtime),
+            _ => ("device_act_failed", ExitStatusCode::Runtime),
         }
     };
 
+    if receipt.cleanup_unconfirmed.is_some() {
+        return Ok(json!({
+            "ok": false,
+            "target": canonical,
+            "call_id": receipt.call_id,
+            "executed": receipt.completed_steps,
+            "accepted": receipt.delivery_status == cua_devices::DeliveryStatus::Accepted,
+            "delivery_status": receipt.delivery_status,
+            "outcome": receipt.outcome,
+            "source": "device_runtime",
+            "first_unknown_step": receipt.first_unknown_step,
+            "error": receipt.error_code.as_deref().unwrap_or("cleanup_unconfirmed"),
+            "error_message": receipt.error_message,
+            "cleanup_unconfirmed": receipt.cleanup_unconfirmed,
+        }));
+    }
     match receipt.delivery_status {
         cua_devices::DeliveryStatus::NotDispatched => {
             let raw_code = receipt
@@ -3760,14 +4332,11 @@ async fn execute_phone_act(
         cua_devices::DeliveryStatus::Unknown => {
             let raw_code = receipt.error_code.as_deref().unwrap_or("delivery_unknown");
             let (code, exit) = static_act_code(raw_code);
-            let msg = receipt
-                .error_message
-                .unwrap_or_else(|| format!("delivery status unknown for call_id={call_id}"));
-            let detail = if raw_code == code {
-                msg
-            } else {
-                format!("{raw_code}: {msg}")
-            };
+            let msg = receipt.error_message.unwrap_or_else(|| receipt.outcome.clone());
+            let detail = format!(
+                "{raw_code}: {msg} (call_id={call_id}, completed_steps={})",
+                receipt.completed_steps
+            );
             Err(Box::new(CodedError::with_detail(exit, code, detail, true)))
         }
         cua_devices::DeliveryStatus::Accepted
@@ -3796,31 +4365,6 @@ async fn execute_phone_act(
             }))
         }
     }
-}
-
-async fn execute_remote_act(
-    target_id: &str,
-    actions: &[CliAction],
-    zoom_relative: bool,
-) -> Result<Value, Error> {
-    let cancel = CancellationToken::new();
-    let remote = find_remote_target(target_id, cancel.clone()).await?;
-    if remote.record.is_human_takeover() {
-        return Err(takeover_error(format!(
-            "Human Takeover is active on remote target '{}'",
-            remote.record.id
-        )));
-    }
-    let wire_actions: Vec<Value> = actions.iter().map(CliAction::to_remote_json).collect();
-    let mut req = UuActRequest::new(&remote.record.id, wire_actions);
-    if zoom_relative {
-        req.zoom_relative = Some(true);
-    }
-    remote
-        .client
-        .act(&req, cancel)
-        .await
-        .map_err(map_target_error)
 }
 
 fn validate_local_zoom_context<'a>(
@@ -3972,7 +4516,14 @@ async fn execute_local_act(
             snapshot.session.state
         )));
     }
-    if snapshot.coexistence.operation_mode == OperationMode::BackgroundStrict {
+    // F5: In strict background mode, allow non-injecting batches (e.g. pure `Wait` steps)
+    // while continuing to block foreground mouse/keyboard/clipboard injection.
+    let has_foreground_injection = actions
+        .iter()
+        .any(|a| !matches!(a, CliAction::Wait { .. }));
+    if snapshot.coexistence.operation_mode == OperationMode::BackgroundStrict
+        && has_foreground_injection
+    {
         return Err(Box::new(CodedError::with_detail(
             ExitStatusCode::Blocked,
             "background_strict_denied",
@@ -4144,6 +4695,21 @@ async fn resolve_target_window_candidate(
 }
 
 pub async fn run_windows(action: WindowsAction, json_output: bool) -> Result<(), Error> {
+    let ep = deskdive::daemon::default_ipc_endpoint();
+    run_windows_with_config(action, &ep, None, json_output, || async { Ok(()) }).await
+}
+
+pub async fn run_windows_with_config<F, Fut>(
+    action: WindowsAction,
+    ipc_endpoint: &Path,
+    explicit_config: Option<&Path>,
+    json_output: bool,
+    ensure_local_resident: F,
+) -> Result<(), Error>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<(), Error>>,
+{
     let desktop = platform_desktop()?;
     match action {
         WindowsAction::List { query } => {
@@ -4187,7 +4753,25 @@ pub async fn run_windows(action: WindowsAction, json_output: bool) -> Result<(),
         } => {
             let target =
                 resolve_target_window_candidate(&desktop, hwnd.as_deref(), query.as_deref()).await?;
-            let focused = desktop.focus_window_by_id(&target.hwnd).await?;
+            // D1: Route window focus through resident `DeviceRuntime::window_action` so
+            // Local Human ManualLock and EmergencyStop are never bypassed by bare Win32 calls.
+            ensure_local_resident().await?;
+            let Some(client) = connect_active_device_ipc(ipc_endpoint, explicit_config).await else {
+                return Err(Box::new(CodedError::with_detail(
+                    ExitStatusCode::Unavailable,
+                    "service_unavailable",
+                    "Resident DeviceRuntime is not running; start it with `kikidive daemon start --json` to focus windows",
+                    true,
+                )));
+            };
+            let focused = client
+                .window_action(
+                    Some(DEFAULT_TARGET_ID.to_owned()),
+                    "focus",
+                    target.hwnd.clone(),
+                )
+                .await
+                .map_err(|err| map_device_ipc_error(DEFAULT_TARGET_ID, err))?;
             let refreshed = enrich_window(FocusCandidate {
                 id: target.hwnd.clone(),
                 title: target.title.clone(),
@@ -4235,9 +4819,16 @@ pub async fn run_windows(action: WindowsAction, json_output: bool) -> Result<(),
             }
 
             let pinned_target = if pin_target {
-                let config_dir = resolve_config_dir()?;
-                let state_path = cli_state_path_in(&config_dir);
-                let mut state = load_cli_state(&state_path)?;
+                let config_dir = resolve_config_dir_for(explicit_config)?;
+                let (scope_key, legacy_fnv_key, is_default_scope) =
+                    resolve_cli_scope_keys(explicit_config);
+                let state_path = cli_state_path_for_scope(&config_dir, &scope_key);
+                let mut state = load_cli_state_for_scope(
+                    &config_dir,
+                    &scope_key,
+                    Some(&legacy_fnv_key),
+                    is_default_scope,
+                )?;
                 let target_id = format!("local:window:{}", refreshed.hwnd);
                 state.selected_target = target_id.clone();
                 state.last_zoom = None;
@@ -4271,19 +4862,26 @@ pub async fn run_windows(action: WindowsAction, json_output: bool) -> Result<(),
         } => {
             let target =
                 resolve_target_window_candidate(&desktop, hwnd.as_deref(), query.as_deref()).await?;
-            #[cfg(target_os = "windows")]
-            let (request_accepted, restored) = {
-                let raw = parse_hwnd_value(&target.hwnd).ok_or_else(|| {
-                    usage_error(format!("invalid window handle '{}'", target.hwnd))
-                })?;
-                let probe = win32_window_meta::restore_hwnd(raw)?;
-                (probe.request_accepted, probe.confirmed)
+            // D1: Route window restore through resident `DeviceRuntime::window_action` so
+            // Local Human ManualLock and EmergencyStop are never bypassed.
+            ensure_local_resident().await?;
+            let Some(client) = connect_active_device_ipc(ipc_endpoint, explicit_config).await else {
+                return Err(Box::new(CodedError::with_detail(
+                    ExitStatusCode::Unavailable,
+                    "service_unavailable",
+                    "Resident DeviceRuntime is not running; start it with `kikidive daemon start --json` to restore windows",
+                    true,
+                )));
             };
-            #[cfg(not(target_os = "windows"))]
-            let (request_accepted, restored) = {
-                let ok = desktop.focus_window_by_id(&target.hwnd).await?;
-                (ok, ok)
-            };
+            let request_accepted = client
+                .window_action(
+                    Some(DEFAULT_TARGET_ID.to_owned()),
+                    "restore",
+                    target.hwnd.clone(),
+                )
+                .await
+                .map_err(|err| map_device_ipc_error(DEFAULT_TARGET_ID, err))?;
+            let restored = request_accepted;
             let refreshed = enrich_window(FocusCandidate {
                 id: target.hwnd.clone(),
                 title: target.title.clone(),
@@ -4335,9 +4933,16 @@ pub async fn run_windows(action: WindowsAction, json_output: bool) -> Result<(),
             }
 
             let pinned_target = if pin_target {
-                let config_dir = resolve_config_dir()?;
-                let state_path = cli_state_path_in(&config_dir);
-                let mut state = load_cli_state(&state_path)?;
+                let config_dir = resolve_config_dir_for(explicit_config)?;
+                let (scope_key, legacy_fnv_key, is_default_scope) =
+                    resolve_cli_scope_keys(explicit_config);
+                let state_path = cli_state_path_for_scope(&config_dir, &scope_key);
+                let mut state = load_cli_state_for_scope(
+                    &config_dir,
+                    &scope_key,
+                    Some(&legacy_fnv_key),
+                    is_default_scope,
+                )?;
                 let target_id = format!("local:window:{}", refreshed.hwnd);
                 state.selected_target = target_id.clone();
                 state.last_zoom = None;
@@ -4420,8 +5025,6 @@ mod tests {
 
         let saved = CliTargetState {
             selected_target: "local:monitor-1".to_owned(),
-            takeover_active: true,
-            takeover_reason: Some("user_edit".to_owned()),
             last_zoom: Some(LastZoomContext {
                 target_id: "local:monitor-1".to_owned(),
                 source_bounds: Rect {
@@ -4472,7 +5075,7 @@ mod tests {
         let from_file = parse_actions_spec(&format!("@{}", file.display())).expect("at file");
         assert_eq!(from_file.len(), 1);
 
-        let too_many: Vec<Value> = (0..17)
+        let too_many: Vec<Value> = (0..=MAX_CLI_BATCH_ACTIONS)
             .map(|_| json!({"kind": "wait", "durationMs": 10}))
             .collect();
         assert!(parse_actions_spec(&Value::Array(too_many).to_string()).is_err());
@@ -4742,6 +5345,7 @@ mod tests {
 
         struct MockPhoneAdapter {
             online: Arc<AtomicBool>,
+            fail_cleanup: Arc<AtomicBool>,
             png_bytes: Vec<u8>,
             received_steps: Arc<std::sync::Mutex<Vec<ActionStep>>>,
         }
@@ -4930,7 +5534,18 @@ mod tests {
                 let batch = steps.to_vec();
                 Box::pin(async move {
                     let count = batch.len();
-                    recorded.lock().unwrap().extend(batch);
+                    for (index, step) in batch.into_iter().enumerate() {
+                        if let ActionStep::Wait { duration_ms } = &step {
+                            tokio::time::sleep(Duration::from_millis(*duration_ms)).await;
+                        }
+                        recorded.lock().unwrap().push(step);
+                        if index == 1 && count == 2 {
+                            return AdapterStepOutcome::UncertainAfterDispatch {
+                                completed_steps: 1, first_unknown_step: 1,
+                                error_code: "delivery_unknown".into(), error_message: "lost phone ack".into(),
+                            };
+                        }
+                    }
                     AdapterStepOutcome::Executed {
                         completed_steps: count,
                     }
@@ -4938,10 +5553,16 @@ mod tests {
             }
 
             fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DeviceError>> {
-                Box::pin(async { Ok(()) })
+                Box::pin(async move {
+                    if self.fail_cleanup.load(Ordering::SeqCst) {
+                        return Err(DeviceError::AdapterFailure { message: "release rejected".into() });
+                    }
+                    Ok(())
+                })
             }
         }
 
+        let fail_cleanup = Arc::new(AtomicBool::new(false));
         let online_flag = Arc::new(AtomicBool::new(true));
         let received_steps = Arc::new(std::sync::Mutex::new(Vec::<ActionStep>::new()));
         let sample_img = image::RgbaImage::from_pixel(40, 20, image::Rgba([12, 34, 56, 255]));
@@ -4956,41 +5577,11 @@ mod tests {
             r"\\.\pipe\kikidive-ux04-main-{}",
             Uuid::new_v4().simple()
         ));
-        let desktop: Arc<dyn deskdive::desktop::DesktopBackend> = Arc::new(
-            deskdive::desktop::FakeDesktop::with_monitors(vec![deskdive::desktop::MonitorInfo {
-                id: "primary".into(),
-                bounds: deskdive::desktop::Rect {
-                    x: 0,
-                    y: 0,
-                    width: 64,
-                    height: 64,
-                },
-                scale_factor: 1.0,
-                primary: true,
-                work_area: None,
-            }])
-            .unwrap(),
-        );
-        let backends = crate::resident_daemon::Backends {
-            overlay: Some(Arc::new(deskdive::overlay::NoopOverlay::new())),
-            desktop: Some(desktop),
-            ..Default::default()
-        };
-        let (server, _default_runtime) =
-            crate::resident_daemon::launch_resident_daemon_with_device_runtime(
-                deskdive::config::AppConfig::default(),
-                deskdive::overlay::HudOptions::default(),
-                Some(tmp.path().to_path_buf()),
-                cfg_path.clone(),
-                true,
-                false,
-                backends,
-            )
-            .await
-            .expect("launch resident daemon");
-        let runtime = cua_devices::DeviceRuntime::new_in_memory();
+        let (server, mounted) = crate::resident_daemon::startup_tests::isolated_devices(tmp.path(), &main_pipe).await;
+        let runtime = mounted.host().runtime().unwrap().clone();
         runtime.register_adapter(Arc::new(MockPhoneAdapter {
             online: online_flag.clone(),
+            fail_cleanup: fail_cleanup.clone(),
             png_bytes,
             received_steps: Arc::clone(&received_steps),
         }));
@@ -5001,13 +5592,13 @@ mod tests {
         let ipc_task = crate::resident_daemon::spawn_resident_ipc_servers(
             main_pipe.clone(),
             server.clone(),
-            Arc::clone(&runtime),
-            cfg_path,
+            mounted,
         )
+        .await
         .expect("spawn resident + device ipc servers");
 
         // 1. Live untrusted DeviceIpc client sees phone:ux04-mock-999 and is rejected on human takeover
-        let client = connect_active_device_ipc(&main_pipe)
+        let client = connect_active_device_ipc(&main_pipe, None)
             .await
             .expect("connect to live DeviceIpcServer via DaemonServer status");
         let snap = client
@@ -5035,7 +5626,7 @@ mod tests {
         );
 
         // 2. Trusted CLI IPC path (`connect_trusted_device_ipc`) turns Human Takeover ON via real IPC write boundary
-        let trusted_client = connect_trusted_device_ipc(&main_pipe)
+        let trusted_client = connect_trusted_device_ipc(&main_pipe, None)
             .await
             .expect("connect trusted DeviceIpcClient using device-ipc.runtime.json host_token");
         assert!(trusted_client.has_host_token());
@@ -5081,12 +5672,13 @@ mod tests {
             out: None,
             override_takeover: false,
         };
-        let blocked_act = execute_phone_act(
+        let blocked_act = execute_device_runtime_act(
             "phone:ux04-mock-999",
             &click_action,
             &cli_state,
             &act_args,
             &main_pipe,
+            None,
         )
         .await
         .expect_err("human takeover must block phone act");
@@ -5114,12 +5706,13 @@ mod tests {
             .expect("read free phone");
         assert_eq!(rec_free.control.holder, cua_devices::ControlHolder::Free);
 
-        let act_res = execute_phone_act(
+        let act_res = execute_device_runtime_act(
             "phone:ux04-mock-999",
             &click_action,
             &cli_state,
             &act_args,
             &main_pipe,
+            None,
         )
         .await
         .expect("phone act succeeds once human takeover is released");
@@ -5138,6 +5731,29 @@ mod tests {
                 "unexpected phone step delivered: {:?}",
                 got[0]
             );
+        }
+
+        let text = parse_actions_spec(r#"[{"kind":"type","text":"编辑器"}]"#).unwrap();
+        let sent = execute_device_runtime_act("phone:ux04-mock-999", &text, &cli_state, &act_args, &main_pipe, Some(&cfg_path)).await.unwrap();
+        assert!(sent.get("paste").is_none(), "a Type without a pending clipboard snapshot has no restore ticket");
+
+        let mut batch = vec![CliAction::Wait { duration_ms: 50 }; 127];
+        batch.extend_from_slice(&click_action);
+        let summary = execute_device_runtime_act("phone:ux04-mock-999", &batch, &cli_state, &act_args, &main_pipe, Some(&cfg_path)).await.unwrap();
+        assert_eq!(summary["executed"], 128);
+        assert!(matches!(received_steps.lock().unwrap().last(), Some(ActionStep::Click { .. })));
+        for (count, delivery) in [(1, "accepted"), (2, "unknown")] {
+            let start = received_steps.lock().unwrap().len();
+            fail_cleanup.store(true, Ordering::SeqCst);
+            let actions = vec![click_action[0].clone(); count];
+            let summary = execute_device_runtime_act("phone:ux04-mock-999", &actions, &cli_state, &act_args, &main_pipe, Some(&cfg_path)).await.unwrap();
+            assert_eq!(received_steps.lock().unwrap().len(), start + count);
+            assert_eq!(summary["delivery_status"], delivery);
+            let text = cleanup_diagnostic(&summary).unwrap();
+            assert!(text.contains("completed_steps=1") && text.contains("release rejected"));
+            if count == 2 { assert!(text.contains("lost phone ack")); }
+            fail_cleanup.store(false, Ordering::SeqCst);
+            runtime.retry_release_inputs("phone:ux04-mock-999").await.unwrap();
         }
 
         // 5. Observe phone:ux04-mock-999 with `--zoom 0,0,500,500 --max-width 0` crops to 20x10 PNG and saves last_zoom
@@ -5162,6 +5778,7 @@ mod tests {
             &state_path,
             &mut cli_state,
             &main_pipe,
+            None,
         )
         .await
         .expect("observe phone with zoom via DeviceRuntime");
@@ -5196,6 +5813,7 @@ mod tests {
             &state_path,
             &mut cli_state,
             &main_pipe,
+            None,
         )
         .await
         .expect("observe server-scaled phone without overlay");
@@ -5220,6 +5838,7 @@ mod tests {
             &state_path,
             &mut cli_state,
             &main_pipe,
+            None,
         )
         .await
         .expect("observe scaled phone with grid overlay");
@@ -5248,6 +5867,7 @@ mod tests {
             &state_path,
             &mut cli_state,
             &main_pipe,
+            None,
         )
         .await
         .expect("observe phone with grid overlay");
@@ -5270,6 +5890,7 @@ mod tests {
             &state_path,
             &mut cli_state,
             &main_pipe,
+            None,
         )
         .await
         .expect_err("phone --overlay som must not fake success without a11y geometry");
@@ -5302,6 +5923,7 @@ mod tests {
             &state_path,
             &mut cli_state,
             &main_pipe,
+            None,
         )
         .await
         .expect_err("offline phone observe must fail with target_offline");
@@ -5312,6 +5934,244 @@ mod tests {
         assert_eq!(coded.exit, ExitStatusCode::Unavailable);
 
         server.cancellation_token().cancel();
-        let _ = ipc_task.await;
+        ipc_task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn gate_purge_cli_batch_actions_allows_up_to_128() {
+        assert_eq!(MAX_CLI_BATCH_ACTIONS, 128);
+        let batch_64: Vec<CliAction> = (0..64)
+            .map(|_| CliAction::Wait { duration_ms: 1 })
+            .collect();
+        validate_action_batch(&batch_64).expect("64 actions must pass");
+
+        let batch_128: Vec<CliAction> = (0..128)
+            .map(|_| CliAction::Wait { duration_ms: 1 })
+            .collect();
+        validate_action_batch(&batch_128).expect("128 actions must pass");
+
+        let batch_129: Vec<CliAction> = (0..129)
+            .map(|_| CliAction::Wait { duration_ms: 1 })
+            .collect();
+        assert!(
+            validate_action_batch(&batch_129).is_err(),
+            "129 actions must fail over MAX_CLI_BATCH_ACTIONS=128"
+        );
+    }
+
+    #[test]
+    fn r3_03_observe_after_write_failure_preserves_executed_action_summary() {
+        let exec_summary = json!({
+            "ok": true,
+            "source": "device_runtime",
+            "executed": 2,
+            "completed_steps": 2,
+            "target": "phone:demo-01"
+        });
+        let mut payload = build_act_payload("phone:demo-01", 2, false, &exec_summary);
+
+        // Simulate post-action screenshot write failure (e.g. unwritable `--out` path).
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir_as_file = tmp.path().join("cannot_write_dir_as_png");
+        std::fs::create_dir_all(&dir_as_file).expect("mkdir");
+        let write_err = std::fs::write(&dir_as_file, b"png-bytes")
+            .expect_err("writing a directory path as file must fail");
+
+        attach_observe_after_result(
+            &mut payload,
+            Err(format!(
+                "failed to write screenshot '{}': {write_err}",
+                dir_as_file.display()
+            )),
+        );
+
+        assert_eq!(payload["ok"], true);
+        assert_eq!(payload["executed"], 2);
+        assert_eq!(payload["execution"]["executed"], 2);
+        assert_eq!(payload["observe_after_ok"], false);
+        assert!(
+            payload["observe_after_error"]
+                .as_str()
+                .is_some_and(|s| s.contains("failed to write screenshot")),
+            "observe_after_error must preserve failure detail without discarding executed summary: {payload}"
+        );
+        assert!(payload.get("screenshot_path").is_none());
+    }
+
+    #[test]
+    fn d2_scope_key_isolates_last_zoom_across_workspaces() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let scope_a = scope_hash_key("C:/Workspaces/project-alpha");
+        let scope_b = scope_hash_key("C:/Workspaces/project-beta");
+        assert_ne!(scope_a, scope_b);
+
+        let path_a = cli_state_path_for_scope(tmp.path(), &scope_a);
+        let path_b = cli_state_path_for_scope(tmp.path(), &scope_b);
+        assert_ne!(path_a, path_b);
+
+        let state_a = CliTargetState {
+            selected_target: "phone:alpha-01".to_owned(),
+            last_zoom: Some(LastZoomContext {
+                target_id: "phone:alpha-01".to_owned(),
+                source_bounds: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1000,
+                    height: 2000,
+                },
+                roi: Rect {
+                    x: 100,
+                    y: 400,
+                    width: 300,
+                    height: 800,
+                },
+                image_width: 300,
+                image_height: 800,
+                zoom: ZoomRect {
+                    x: 100.0,
+                    y: 200.0,
+                    width: 300.0,
+                    height: 400.0,
+                },
+            }),
+        };
+        save_cli_state(&path_a, &state_a).expect("save scope A");
+
+        let state_b = CliTargetState {
+            selected_target: "local:desktop".to_owned(),
+            last_zoom: None,
+        };
+        save_cli_state(&path_b, &state_b).expect("save scope B");
+
+        let loaded_a = load_cli_state(&path_a).expect("load scope A");
+        let loaded_b = load_cli_state(&path_b).expect("load scope B");
+        assert_eq!(loaded_a.selected_target, "phone:alpha-01");
+        assert!(loaded_a.last_zoom.is_some());
+        assert_eq!(loaded_b.selected_target, "local:desktop");
+        assert!(
+            loaded_b.last_zoom.is_none(),
+            "workspace B must never inherit workspace A's last_zoom"
+        );
+    }
+
+    #[test]
+    fn r7_02_legacy_target_migration_and_config_scope_isolation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Write legacy `run/cli-target.json` with a pinned phone target AND an old zoom crop.
+        let legacy_path = cli_state_path_in(dir.path());
+        save_cli_state(
+            &legacy_path,
+            &CliTargetState {
+                selected_target: "phone:legacy-a".to_owned(),
+                last_zoom: Some(LastZoomContext {
+                    target_id: "phone:legacy-a".to_owned(),
+                    source_bounds: Rect {
+                        x: 0,
+                        y: 0,
+                        width: 1000,
+                        height: 2000,
+                    },
+                    roi: Rect {
+                        x: 100,
+                        y: 100,
+                        width: 400,
+                        height: 400,
+                    },
+                    image_width: 400,
+                    image_height: 400,
+                    zoom: ZoomRect {
+                        x: 100.0,
+                        y: 100.0,
+                        width: 400.0,
+                        height: 400.0,
+                    },
+                }),
+            },
+        )
+        .expect("save legacy cli-target.json");
+
+        // 1. Default scope migrates ONLY `selected_target` (never copying old `last_zoom`).
+        let migrated =
+            load_cli_state_for_scope(dir.path(), "scope-fresh-default", None, true).expect("load");
+        assert_eq!(migrated.selected_target, "phone:legacy-a");
+        assert!(migrated.last_zoom.is_none());
+
+        // 2. Non-default scope does NOT inherit legacy target.
+        let isolated =
+            load_cli_state_for_scope(dir.path(), "scope-other-ws", None, false).expect("load");
+        assert_eq!(isolated.selected_target, DEFAULT_TARGET_ID);
+
+        // 3. Explicit `--config A.toml` vs `--config B.toml` in the SAME directory produce
+        //    distinct scope keys so their target/zoom states never collide (R7-03).
+        let cfg_a = dir.path().join("A.toml");
+        let cfg_b = dir.path().join("B.toml");
+        let (key_a, _, default_a) = resolve_cli_scope_keys(Some(&cfg_a));
+        let (key_b, _, default_b) = resolve_cli_scope_keys(Some(&cfg_b));
+        assert!(!default_a && !default_b);
+        assert_ne!(
+            key_a, key_b,
+            "same-dir explicit --config A.toml and B.toml must derive distinct scope keys"
+        );
+    }
+
+    #[test]
+    fn w3c_wait_budget_and_cleanup_keep_the_dispatched_prefix() {
+        use cua_devices::{ActionStep, DeliveryStatus::*};
+        let waits = vec![ActionStep::Wait { duration_ms: 50 }; 128];
+        assert_eq!(device_action_budget(&waits), Duration::from_millis(62_600));
+        assert!(device_action_budget(&[ActionStep::Wait { duration_ms: 60_000 }]) > Duration::from_secs(60));
+        for (status, code) in [
+            (Accepted, None),
+            (Unknown, Some("delivery_unknown")),
+            (Accepted, Some("adapter_failure")),
+        ] {
+            let receipt = cua_devices::ActionReceipt {
+                call_id: "prefix-42".into(),
+                paste: None,
+                delivery_status: status,
+                outcome: "prefix sent".into(),
+                completed_steps: 2,
+                first_unknown_step: (status == Unknown).then_some(2),
+                error_code: code.map(str::to_owned),
+                error_message: code.map(|_| "third step lost".into()),
+                evidence_ref: None,
+                deduplicated: false,
+                observe_after_error: None,
+                cleanup_unconfirmed: Some("release timed out".into()),
+            };
+            let summary = device_action_summary("phone:demo", receipt).unwrap();
+            let payload = build_act_payload("phone:demo", 3, false, &summary);
+            assert_eq!(payload["ok"], false);
+            assert_eq!(payload["execution"]["delivery_status"], json!(status));
+            assert_eq!(payload["executed"], 2);
+            assert_eq!(payload["error"], code.unwrap_or("cleanup_unconfirmed"));
+            assert_eq!(payload["cleanup_unconfirmed"], "release timed out");
+            let text = cleanup_diagnostic(&summary).unwrap();
+            assert!(
+                text.contains("completed_steps=2") && text.contains("prefix-42") && text.contains("release timed out")
+            );
+            if let Some(code) = code {
+                assert!(text.contains(code) && text.contains("third step lost"));
+            }
+        }
+    }
+
+    #[test]
+    fn r3_03_build_act_payload_surfaces_cleanup_unconfirmed() {
+        let exec_summary = json!({
+            "ok": false,
+            "target": "phone:demo",
+            "executed": 2,
+            "error": "cleanup_unconfirmed",
+            "cleanup_unconfirmed": "release_all timed out on adb transport",
+        });
+        let payload = build_act_payload("phone:demo", 2, false, &exec_summary);
+        assert_eq!(payload["ok"].as_bool(), Some(false));
+        assert_eq!(payload["error"].as_str(), Some("cleanup_unconfirmed"));
+        assert_eq!(
+            payload["cleanup_unconfirmed"].as_str(),
+            Some("release_all timed out on adb transport")
+        );
+        assert_eq!(payload["execution"]["executed"].as_u64(), Some(2));
     }
 }

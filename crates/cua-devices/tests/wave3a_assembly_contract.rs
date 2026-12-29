@@ -616,7 +616,7 @@ async fn rfb_adapter_real_loopback_connect_observe_act_stream_and_takeover() {
                 modifiers: Vec::new(),
             }],
             observe_after: false,
-            override_soft_takeover: false,
+            override_human_takeover: Some(false),
         })
         .await
         .expect("rfb act");
@@ -750,8 +750,12 @@ async fn android_adapter_enforces_tier_s_vision_guard_and_zero_argv_pairing() {
     runtime.register_android_adapter(Arc::clone(&adapter));
     let _ = runtime.refresh_all(CancellationToken::new()).await;
 
-    // 1. Tier-S VisionGuard skips accessibility tree on WeChat while still returning the
-    //    real pure-vision screenshot (`tree_skipped`, 禁树不禁图).
+    // 1. Default config allows a11y on WeChat; explicit StrictVisionOnly skips accessibility tree
+    //    while still returning the real pure-vision screenshot (`tree_skipped`, 禁树不禁图).
+    adapter.update_config(cua_devices::AndroidAdapterConfig {
+        vision_policy: cua_devices_android::vision_guard::VisionPolicy::strict_vision_only(),
+        ..cua_devices::AndroidAdapterConfig::default()
+    });
     let a11y_obs = runtime
         .observe(
             "phone:TESTSER123",
@@ -1177,7 +1181,7 @@ async fn r1_f01_cross_target_release_isolation_and_inflight_drag_takeover_abort(
                     button: MouseButton::Left,
                 }],
                 observe_after: false,
-                override_soft_takeover: false,
+                override_human_takeover: Some(false),
             },
             CancellationToken::new(),
         )
@@ -1234,7 +1238,7 @@ async fn r1_f01_cross_target_release_isolation_and_inflight_drag_takeover_abort(
                         duration_ms: Some(1_500),
                     }],
                     observe_after: false,
-                    override_soft_takeover: false,
+                    override_human_takeover: Some(false),
                 },
                 CancellationToken::new(),
             )
@@ -2849,9 +2853,8 @@ async fn r1_s05_f07_f08_uu_coords_execution_mode_and_control_semantics() {
     stop_rfb.cancel();
 
     // F08 Part 4 (R2 falsifiable): Mount a REAL active `V42ControlSession::from_stdio` over
-    // `tokio::io::duplex` (with `control: true`), prove `Ctrl+Click` reaches the modifier check
-    // and fails with `unsupported_click_modifiers` + 0 wire commands, AND prove plain `Click`
-    // succeeds and writes a real click command to the duplex peer!
+    // `tokio::io::duplex` (with `control: true`), prove `Ctrl+Click` forwards `"modifiers":["Ctrl"]`
+    // on the wire AND prove plain `Click` writes a second click command without `modifiers`!
     let (client_read, mut peer_write) = tokio::io::duplex(4096);
     let (mut peer_read, client_write) = tokio::io::duplex(4096);
     let v42_wire_cmds = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -2907,17 +2910,18 @@ async fn r1_s05_f07_f08_uu_coords_execution_mode_and_control_semantics() {
             CancellationToken::new(),
         )
         .await;
-    assert!(
-        matches!(
-            v42_mod,
-            AdapterStepOutcome::FailedBeforeDispatch { ref error_code, .. }
-                if error_code == "unsupported_click_modifiers"
-        ),
-        "F08: active V42 session MUST reject Ctrl+Click with unsupported_click_modifiers (not target_not_found): {v42_mod:?}"
+    assert_eq!(
+        v42_mod,
+        AdapterStepOutcome::Executed { completed_steps: 1 },
+        "active V42 session MUST pass Ctrl+Click through with modifiers instead of rejecting: {v42_mod:?}"
     );
     assert!(
-        v42_wire_cmds.lock().is_empty(),
-        "F08: rejected V42 Ctrl+Click must emit 0 wire commands"
+        v42_wire_cmds
+            .lock()
+            .iter()
+            .any(|line| line.contains("\"op\":\"click\"") && line.contains("\"modifiers\":[\"Ctrl\"]")),
+        "V42 Ctrl+Click must forward modifiers on the wire, got: {:?}",
+        *v42_wire_cmds.lock()
     );
 
     // Symmetric positive control: plain Click on the SAME active V42 session reaches the peer!
@@ -2943,11 +2947,19 @@ async fn r1_s05_f07_f08_uu_coords_execution_mode_and_control_semantics() {
         v42_plain,
         AdapterStepOutcome::Executed { completed_steps: 1 }
     );
-    assert_eq!(
-        v42_wire_cmds.lock().len(),
-        1,
-        "F08 positive control: plain V42 Click must deliver 1 wire command"
-    );
+    {
+        let cmds = v42_wire_cmds.lock();
+        assert_eq!(
+            cmds.len(),
+            2,
+            "V42 Ctrl+Click + plain Click must deliver 2 wire commands, got: {cmds:?}"
+        );
+        assert!(
+            cmds[1].contains("\"op\":\"click\"") && !cmds[1].contains("\"modifiers\""),
+            "plain V42 Click must omit modifiers, got: {:?}",
+            cmds[1]
+        );
+    }
     let _ = v42_session.disconnect().await;
     v42_peer_task.abort();
 }
@@ -3056,7 +3068,7 @@ async fn r1_b09_trusted_host_human_panel_act_under_manual_lock_and_estop() {
                 modifiers: Vec::new(),
             }],
             observe_after: false,
-            override_soft_takeover: true,
+            override_human_takeover: Some(true),
         })
         .await
         .expect("act returns structured NotDispatched receipt");
@@ -3094,7 +3106,7 @@ async fn r1_b09_trusted_host_human_panel_act_under_manual_lock_and_estop() {
                 modifiers: Vec::new(),
             }],
             observe_after: false,
-            override_soft_takeover: false,
+            override_human_takeover: Some(false),
         })
         .await
         .expect("trusted human panel act");
@@ -3125,7 +3137,7 @@ async fn r1_b09_trusted_host_human_panel_act_under_manual_lock_and_estop() {
                 modifiers: Vec::new(),
             }],
             observe_after: false,
-            override_soft_takeover: true,
+            override_human_takeover: Some(true),
         })
         .await
         .expect("second agent act");
@@ -3160,7 +3172,7 @@ async fn r1_b09_trusted_host_human_panel_act_under_manual_lock_and_estop() {
                 modifiers: Vec::new(),
             }],
             observe_after: false,
-            override_soft_takeover: false,
+            override_human_takeover: Some(false),
         })
         .await
         .expect("act under estop");
@@ -3276,7 +3288,7 @@ async fn r2_s01_s03_b09_alias_and_canonical_share_single_physical_domain() {
                     modifiers: Vec::new(),
                 }],
                 observe_after: false,
-                override_soft_takeover: true,
+                override_human_takeover: Some(true),
             },
             CancellationToken::new(),
         )
@@ -3456,7 +3468,7 @@ async fn r2_f01_b09_nonblocking_rfb_connect_release_takeover_abort_and_pve_qga_a
                     button: MouseButton::Left,
                 }],
                 observe_after: false,
-                override_soft_takeover: false,
+                override_human_takeover: Some(false),
             },
             CancellationToken::new(),
         )
@@ -3526,7 +3538,7 @@ async fn r2_f01_b09_nonblocking_rfb_connect_release_takeover_abort_and_pve_qga_a
     let fref_a = obs_a.frame_ref.clone();
     let human_drag = tokio::spawn(async move {
         rt_human
-            .act_with_trust(
+            .act_with_origin(
                 ActionEnvelope {
                     binding: bind_a,
                     lease_epoch: lock_epoch,
@@ -3544,10 +3556,10 @@ async fn r2_f01_b09_nonblocking_rfb_connect_release_takeover_abort_and_pve_qga_a
                         duration_ms: Some(1_500),
                     }],
                     observe_after: false,
-                    override_soft_takeover: false,
+                    override_human_takeover: Some(false),
                 },
                 CancellationToken::new(),
-                true,
+                cua_contract::ActorOrigin::Human,
             )
             .await
     });
@@ -4297,7 +4309,7 @@ async fn r2_delta_s03_b09_phone_auto_second_connect_preserves_canonical_domain_a
                     modifiers: Vec::new(),
                 }],
                 observe_after: false,
-                override_soft_takeover: override_soft,
+                override_human_takeover: Some(override_soft),
             })
             .await
             .expect("blocked act returns structured receipt");
@@ -4315,29 +4327,32 @@ async fn r2_delta_s03_b09_phone_auto_second_connect_preserves_canonical_domain_a
         "S03/B09: blocked untrusted clients MUST produce 0 ADB input commands, got: {blocked_cmds:?}"
     );
 
-    // 5. Positive control: trusted panel WITH host_token still executes on the same phone!
-    let panel_act = trusted_panel
-        .act(ActionEnvelope {
-            binding: obs.frame_ref.binding.clone(),
-            lease_epoch: lock_epoch,
-            lease_id: None,
-            owner_id: "human-panel".to_owned(),
-            frame_ref: Some(obs.frame_ref.clone()),
-            call_id: "r2d-phone-panel-ok".to_owned(),
-            coordinate_mode: CoordinateMode::TargetPixels,
-            steps: vec![ActionStep::Click {
-                x: 120.0,
-                y: 240.0,
-                button: MouseButton::Left,
-                count: 1,
-                modifiers: Vec::new(),
-            }],
-            observe_after: false,
-            override_soft_takeover: false,
-        })
-        .await
-        .expect("trusted panel act");
-    assert_eq!(panel_act.outcome, "executed");
+    // An authenticated client is still an agent unless the preview explicitly selects Human.
+    let mut panel_input = ActionEnvelope {
+        binding: obs.frame_ref.binding.clone(),
+        lease_epoch: lock_epoch,
+        lease_id: None,
+        owner_id: "human-panel".to_owned(),
+        frame_ref: Some(obs.frame_ref.clone()),
+        call_id: "r2d-phone-panel-agent".to_owned(),
+        coordinate_mode: CoordinateMode::TargetPixels,
+        steps: vec![ActionStep::Click {
+            x: 120.0,
+            y: 240.0,
+            button: MouseButton::Left,
+            count: 1,
+            modifiers: Vec::new(),
+        }],
+        observe_after: false,
+        override_human_takeover: Some(false),
+    };
+    let blocked = trusted_panel.act(panel_input.clone()).await.unwrap();
+    assert_eq!(blocked.error_code.as_deref(), Some("human_takeover_active"));
+    assert!(input_cmds.lock().is_empty());
+    panel_input.call_id = "r2d-phone-panel-ok".to_owned();
+    let panel_act = trusted_panel.act_with_origin(panel_input, ActorOrigin::Human)
+        .await.expect("trusted panel act");
+    assert_eq!(panel_act.outcome, "executed", "{panel_act:?}");
     assert_eq!(panel_act.completed_steps, 1);
     let recorded = input_cmds.lock().clone();
     assert!(

@@ -108,14 +108,6 @@ pub(super) fn rejection(rejected: &[InvalidField]) -> String {
     format!("没有保存：{}", fields.join("；"))
 }
 
-/// Whether all of `cfg` is valid, for a change that makes no sense in part.
-pub(super) fn validate_config(cfg: &AppConfig) -> Result<(), String> {
-    match cfg.broken_rule() {
-        None => Ok(()),
-        Some(rule) => Err(format!("配置未通过校验：{rule}")),
-    }
-}
-
 /// Explicitly backs up an unreadable/corrupt `config.toml` (or corrupt legacy
 /// fallback source when `config.toml` does not exist yet) as raw bytes to
 /// `config.toml.corrupt-<unix_ms>.bak` and atomically writes a clean default
@@ -428,6 +420,9 @@ pub struct ConfigChangeReceipt {
     /// Why parts of the change have not reached the running service. The change
     /// itself is on disk.
     pub not_applied: Vec<String>,
+    /// Explicit notice when the configuration was saved while the local service is
+    /// offline and will take effect on next service startup.
+    pub deferred_notice: Option<String>,
 }
 
 /// Changes the saved configuration and applies it to everything running: the
@@ -539,19 +534,40 @@ async fn apply_config_change(
             not_applied.push(format!("插件悬浮层：{err}"));
         }
     }
-    // A SkyDive session draws on a HUD of its own, which the service does not reach.
+    // A SkyDive session draws on a HUD of its own and runs a live audio uplink
+    // that may need hot-rebind of device/barge-in settings.
     if let Some(ActiveEngineChannel::Skydive {
-        overlay: Some(overlay), ..
+        overlay,
+        audio_uplink,
+        ..
     }) = state.active_session().map(|session| session.channel)
     {
-        let ui = &snapshot.config.ui;
-        overlay.set_feedback_config(ui.feedback.clone());
-        overlay.set_hud_anchor(ui.hud_anchor);
-        overlay.set_hud_style(ui.hud_style);
+        if let Some(overlay) = overlay {
+            let ui = &snapshot.config.ui;
+            overlay.set_feedback_config(ui.feedback.clone());
+            overlay.set_hud_anchor(ui.hud_anchor);
+            overlay.set_hud_style(ui.hud_style);
+        }
+        let (_, _, audio_changed) = select_reload_sections(&changed);
+        if audio_changed
+            && let Some(uplink) = audio_uplink
+            && let Ok(resolved) = snapshot.config.resolve_audio_input(None, None, false)
+        {
+            match uplink.apply_live_audio_config_sync(resolved.effective, None).await {
+                Ok(Some(warn)) => not_applied.push(warn),
+                Ok(None) => {}
+                Err(err) => not_applied.push(err),
+            }
+        }
     }
+    let (live_issues, deferred_notice) = notify_live_runtime_controls_for_keys(
+        state.ipc_endpoint.clone(),
+        snapshot.config.local_only,
+        &changed,
+    )
+    .await;
     not_applied.extend(
-        notify_live_runtime_controls(state.ipc_endpoint.clone(), snapshot.config.local_only)
-            .await
+        live_issues
             .iter()
             .filter(|issue| concerns(&issue.field, &changed))
             .map(ConfigApplyIssue::describe),
@@ -581,7 +597,65 @@ async fn apply_config_change(
         snapshot,
         rejected,
         not_applied,
+        deferred_notice,
     }
+}
+
+/// Maps changed dotted TOML keys to `(reload_control, reload_delivery, reload_audio)`
+/// so saving an unrelated page (e.g., `ui.theme` or `chat.*`) never sends
+/// `ControlApplyConfig` and drops a held PTT key.
+pub(crate) fn select_reload_sections(changed: &[String]) -> (bool, bool, bool) {
+    if changed.is_empty() || changed.iter().any(|k| k.is_empty()) {
+        return (true, true, true);
+    }
+    let key_matches = |key: &str, prefix: &str| {
+        key == prefix
+            || key
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('.'))
+    };
+    let mut control = false;
+    let mut delivery = false;
+    let mut audio = false;
+    for key in changed {
+        if key_matches(key, "control")
+            || key_matches(key, "watch")
+            || key_matches(key, "devices")
+            || key_matches(key, "local_only")
+            || key_matches(key, "ui.hotkeys")
+            || key_matches(key, "ui.feedback")
+            || key_matches(key, "ui.skin")
+            || key_matches(key, "ui.locale")
+            || key_matches(key, "ui.hud_anchor")
+            || key_matches(key, "ui.hud_style")
+            || key_matches(key, "ui.hud_scale")
+            || key_matches(key, "ui.plugins.active_ui_pack")
+            || key_matches(key, "audio_input.ptt_shortcut")
+            || key_matches(key, "skydive.android")
+        {
+            control = true;
+        }
+        if key_matches(key, "delivery")
+            || key_matches(key, "tts_profiles")
+            || key_matches(key, "providers")
+            || key_matches(key, "routing")
+            || key_matches(key, "local_only")
+            || key_matches(key, "channels")
+        {
+            delivery = true;
+        }
+        if key_matches(key, "audio_input")
+            || key_matches(key, "providers")
+            || key_matches(key, "routing")
+            || key_matches(key, "local_only")
+            || key_matches(key, "channels")
+            || key_matches(key, "stt")
+            || key_matches(key, "voice")
+        {
+            audio = true;
+        }
+    }
+    (control, delivery, audio)
 }
 
 /// A failure that says nothing about the next attempt. Loading the settings
@@ -596,30 +670,99 @@ fn is_passing(kind: std::io::ErrorKind) -> bool {
     )
 }
 
-/// Has the running service reload the configuration. Returns what of it is not in
-/// force, whenever it was changed. A service that is not running takes it all
-/// when it starts.
+#[cfg(test)]
 pub(super) async fn notify_live_runtime_controls(
     ipc_endpoint: PathBuf,
     force_local_only: bool,
 ) -> Vec<ConfigApplyIssue> {
+    notify_live_runtime_controls_for_keys(ipc_endpoint, force_local_only, &[])
+        .await
+        .0
+}
+
+async fn notify_live_runtime_controls_for_keys(
+    ipc_endpoint: PathBuf,
+    force_local_only: bool,
+    changed: &[String],
+) -> (Vec<ConfigApplyIssue>, Option<String>) {
+    let (reload_control, reload_delivery, reload_audio) = select_reload_sections(changed);
+    if !reload_control && !reload_delivery && !reload_audio {
+        return (Vec::new(), None);
+    }
     let client = LocalIpcClient::new(ipc_endpoint).with_timeout(CONTROL_IPC_TIMEOUT);
-    let mut answer = client.apply_saved_config(force_local_only).await;
-    if answer.as_ref().is_err_and(|err| is_passing(err.kind())) {
-        answer = client.apply_saved_config(force_local_only).await;
+    let mut sections: Vec<(&'static str, IpcRequest)> = Vec::new();
+    if reload_control {
+        sections.push(("control", IpcRequest::ControlApplyConfig));
     }
-    match answer {
-        Ok(report) => report.failed.into_iter().chain(report.restart_required).collect(),
-        Err(err)
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-            ) =>
-        {
-            Vec::new()
+    if reload_delivery {
+        sections.push((
+            "delivery",
+            IpcRequest::DeliveryApplyConfig {
+                channel: None,
+                patch: None,
+                force_local_only,
+            },
+        ));
+    }
+    if reload_audio {
+        sections.push((
+            "audio_input",
+            IpcRequest::AudioApplyConfig {
+                channel: None,
+                patch: None,
+                force_local_only,
+            },
+        ));
+    }
+    let mut issues = Vec::new();
+    for (section, request) in sections {
+        let mut answer = client.request(request.clone()).await;
+        if answer.as_ref().is_err_and(|err| is_passing(err.kind())) {
+            answer = client.request(request).await;
         }
-        Err(err) => vec![ConfigApplyIssue::new("", format!("无法通知运行中的服务（{err}）"))],
+        match answer {
+            Ok(IpcResponse::Accepted) => {}
+            Ok(IpcResponse::ConfigApplied(part)) => {
+                issues.extend(part.failed);
+                issues.extend(part.restart_required);
+            }
+            Ok(IpcResponse::DeliveryConfig(effective)) => {
+                if effective.mode_downgrade_reason.as_deref() == Some("output_device_unavailable") {
+                    issues.push(ConfigApplyIssue::new(
+                        "delivery.tts.output_device",
+                        "所选输出设备不可用，暂时只显示文字",
+                    ));
+                }
+            }
+            Ok(IpcResponse::Error { message, .. }) => {
+                issues.push(ConfigApplyIssue::new(section, message));
+            }
+            Ok(other) => {
+                issues.push(ConfigApplyIssue::new(
+                    section,
+                    format!("本地服务返回了意外响应：{other:?}"),
+                ));
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return (
+                    Vec::new(),
+                    Some("配置已保存到磁盘，待本地服务启动后生效。".to_owned()),
+                );
+            }
+            Err(err) => {
+                issues.push(ConfigApplyIssue::new(
+                    section,
+                    format!("无法通知运行中的服务（{err}）"),
+                ));
+            }
+        }
     }
+    (issues, None)
 }
 
 /// Whether what is not in force belongs to a change of the keys `changed`. The

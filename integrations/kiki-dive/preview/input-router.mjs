@@ -11,9 +11,10 @@
  *      `(targetId, subscriptionId, epoch, geometryRev, leaseEpoch, seq, pointerId)` —
  *      never re-reading a later picker selection on release!
  *   4. Physical input lock when session is `lost`, `closed`, `idle`, `connecting`, or `paused`.
- *   5. Target-switch, pointercancel, and window-blur release + late old-generation UP discard.
- *   6. Atomic soft-takeover first-DOWN flag (`softPreempt: true`) driven solely by authoritative
- *      `control.policy.last_actor_wins` (never prefix-forced or optimistically flipping UI).
+ *   5. Target-switch, pointercancel, stream-close, and window-blur release + late old-generation UP discard.
+ *   6. First-touch human preemption (`softPreempt: true`) for pointer, keyboard, and wheel inputs
+ *      whenever control is not already held by the user — no "click Takeover first" gate in Free/Agent
+ *      states, and continuous gesture tracking with NO idle/10s timeout cutting off long presses.
  */
 
 import { createInputEnvelope, isEpochCurrent } from './wire-v2.mjs';
@@ -195,15 +196,37 @@ export function createInputRouter({
   let sessionPhase = 'idle'; // 'idle' | 'connecting' | 'streaming' | 'degraded' | 'paused' | 'lost' | 'closed'
   let readOnlyPreview = false;
   let inputSeq = 0;
+  let gestureSeq = 0;
+  let activeGestureId = null;
+  let gestureStartedAtMs = 0;
 
   // Track currently pressed pointers and keys bound to the exact target & epoch when pressed
-  const activePointers = new Map(); // pointerId -> { targetKey, subscriptionId, epoch, geometryRev, leaseEpoch, nativeX, nativeY, norm1000X, norm1000Y, button }
-  const activeKeys = new Map(); // code -> { targetKey, subscriptionId, epoch, geometryRev, leaseEpoch, key }
+  const activePointers = new Map(); // pointerId -> { targetKey, subscriptionId, epoch, geometryRev, leaseEpoch, gestureId, nativeX, nativeY, norm1000X, norm1000Y, button }
+  const activeKeys = new Map(); // code -> { targetKey, subscriptionId, epoch, geometryRev, leaseEpoch, gestureId, key }
   const discardedStalePointers = new Set();
 
   function nextSeq() {
     inputSeq = (inputSeq + 1) >>> 0;
     return inputSeq;
+  }
+
+  function ensureGestureStarted() {
+    if (!activeGestureId) {
+      activeGestureId = `gesture-${++gestureSeq}`;
+      gestureStartedAtMs = Date.now();
+      return { gestureId: activeGestureId, gesturePhase: 'begin' };
+    }
+    return { gestureId: activeGestureId, gesturePhase: 'active' };
+  }
+
+  function finishGestureIfIdle(fallbackGestureId = null) {
+    if (activePointers.size === 0 && activeKeys.size === 0) {
+      const endingId = activeGestureId || fallbackGestureId || null;
+      activeGestureId = null;
+      gestureStartedAtMs = 0;
+      return { gestureId: endingId, gesturePhase: 'end' };
+    }
+    return { gestureId: activeGestureId || fallbackGestureId || null, gesturePhase: 'active' };
   }
 
   function emitEnvelope(kind, payload, overrideBinding = null) {
@@ -232,7 +255,7 @@ export function createInputRouter({
     return { accepted: false, reason, ...extra };
   }
 
-  function canAcceptInteractiveInput({ allowSoftPreempt = false } = {}) {
+  function canAcceptInteractiveInput() {
     if (
       sessionPhase === 'lost'
       || sessionPhase === 'closed'
@@ -248,18 +271,28 @@ export function createInputRouter({
     if (readOnlyPreview) {
       return { ok: false, reason: 'read_only_preview' };
     }
-    if (controlState.holder === 'human') {
+    // ManualLock still needs a connection-bound gesture for EOF cleanup.
+    if (activeGestureId !== null) {
       return { ok: true, preempted: false };
     }
-    if (allowSoftPreempt && Boolean(binding.supportsSoftTakeover)) {
-      return { ok: true, preempted: true };
-    }
-    return { ok: false, reason: 'takeover_required' };
+    return { ok: true, preempted: true };
   }
 
   function releaseAllActiveInputs(reason = 'target_switch_release') {
     const released = [];
-    for (const [pointerId, ptr] of activePointers.entries()) {
+    const closingGestureId = activeGestureId;
+    const pointerEntries = Array.from(activePointers.entries());
+    const keyEntries = Array.from(activeKeys.entries());
+    const totalToRelease = pointerEntries.length + keyEntries.length;
+    activePointers.clear();
+    activeKeys.clear();
+    activeGestureId = null;
+    gestureStartedAtMs = 0;
+
+    let emittedIndex = 0;
+    for (const [pointerId, ptr] of pointerEntries) {
+      emittedIndex += 1;
+      const isLast = emittedIndex === totalToRelease;
       discardedStalePointers.add(pointerId);
       const env = emitEnvelope('pointer_cancel', {
         pointerId,
@@ -269,21 +302,25 @@ export function createInputRouter({
         norm1000Y: ptr.norm1000Y,
         button: ptr.button,
         reason,
+        ...(ptr.gestureId || closingGestureId ? { gestureId: ptr.gestureId || closingGestureId } : {}),
+        ...(isLast ? { gesturePhase: 'end' } : { gesturePhase: 'active' }),
       }, ptr);
       released.push(env);
     }
-    activePointers.clear();
 
-    for (const [code, keyRec] of activeKeys.entries()) {
+    for (const [code, keyRec] of keyEntries) {
+      emittedIndex += 1;
+      const isLast = emittedIndex === totalToRelease;
       const env = emitEnvelope('key_up', {
         pointerId: 0,
         key: keyRec.key,
         code,
         reason,
+        ...(keyRec.gestureId || closingGestureId ? { gestureId: keyRec.gestureId || closingGestureId } : {}),
+        ...(isLast ? { gesturePhase: 'end' } : { gesturePhase: 'active' }),
       }, keyRec);
       released.push(env);
     }
-    activeKeys.clear();
     return released;
   }
 
@@ -294,24 +331,54 @@ export function createInputRouter({
           ? nextBinding.leaseEpoch
           : Math.max(0, Math.trunc(Number(nextBinding.leaseEpoch) || 0)))
         : binding.leaseEpoch;
+      const nextTargetKey = nextBinding.targetKey ?? binding.targetKey;
+      const nextSubId = nextBinding.subscriptionId ?? binding.subscriptionId;
+      const nextEpoch = (nextBinding.epoch ?? binding.epoch) >>> 0;
+      const nextGeomRev = (nextBinding.geometryRev ?? binding.geometryRev) >>> 0;
+      const sameStream = nextTargetKey === binding.targetKey
+        && nextSubId === binding.subscriptionId
+        && nextEpoch === binding.epoch;
       binding = {
         ...binding,
         ...nextBinding,
-        epoch: (nextBinding.epoch ?? binding.epoch) >>> 0,
-        geometryRev: (nextBinding.geometryRev ?? binding.geometryRev) >>> 0,
+        epoch: nextEpoch,
+        geometryRev: nextGeomRev,
         leaseEpoch: nextLease,
       };
+      // Propagate confirmed leaseEpoch advances (e.g. from human_preempt_begin on DOWN)
+      // to active pointers/keys on the same stream so MOVE and UP carry the fresh epoch.
+      if (sameStream && nextBinding.leaseEpoch !== undefined) {
+        for (const ptr of activePointers.values()) {
+          if (ptr.targetKey === nextTargetKey && ptr.subscriptionId === nextSubId && ptr.epoch === nextEpoch) {
+            ptr.leaseEpoch = nextLease;
+          }
+        }
+        for (const keyRec of activeKeys.values()) {
+          if (keyRec.targetKey === nextTargetKey && keyRec.subscriptionId === nextSubId && keyRec.epoch === nextEpoch) {
+            keyRec.leaseEpoch = nextLease;
+          }
+        }
+      }
     },
 
     setControlState(nextControl) {
       controlState = { ...controlState, ...nextControl };
     },
 
+    getControlState() {
+      return { ...controlState };
+    },
+
     setSessionPhase(phase) {
+      if ((phase === 'lost' || phase === 'closed' || phase === 'paused') && (activePointers.size > 0 || activeKeys.size > 0)) {
+        releaseAllActiveInputs(phase === 'lost' ? 'target_lost' : `stream_${phase}`);
+      }
       sessionPhase = phase;
       if (phase === 'lost' || phase === 'closed') {
         activePointers.clear();
         activeKeys.clear();
+        activeGestureId = null;
+        gestureStartedAtMs = 0;
       }
     },
 
@@ -321,6 +388,16 @@ export function createInputRouter({
 
     getActiveInputCounts() {
       return { pointers: activePointers.size, keys: activeKeys.size };
+    },
+
+    getGestureState() {
+      return {
+        active: activeGestureId !== null,
+        gestureId: activeGestureId,
+        startedAtMs: gestureStartedAtMs,
+        pointers: activePointers.size,
+        keys: activeKeys.size,
+      };
     },
 
     beginTargetSwitch() {
@@ -335,21 +412,24 @@ export function createInputRouter({
       if (!mapped.inside) {
         return block('outside_surface');
       }
-      const gate = canAcceptInteractiveInput({ allowSoftPreempt: true });
+      const gate = canAcceptInteractiveInput();
       if (!gate.ok) {
         return block(gate.reason);
       }
 
       // Never optimistically flip controlState.holder = 'human' or fire a separate RPC:
-      // stamp `softPreempt: true` atomically on the single pointer_down envelope so the
-      // backend executes takeover + DOWN together and confirms via receipt.
+      // stamp `softPreempt: true` atomically on the pointer_down envelope so the
+      // backend executes human preempt + DOWN together and maintains the continuous
+      // gesture until real UP / CANCEL / window_blur / target switch / stream close.
       const softPreempted = Boolean(gate.preempted);
+      const { gestureId, gesturePhase } = ensureGestureStarted();
       const stamped = {
         targetKey: binding.targetKey,
         subscriptionId: binding.subscriptionId,
         epoch: binding.epoch,
         geometryRev: binding.geometryRev,
         leaseEpoch: binding.leaseEpoch,
+        gestureId,
         nativeX: mapped.nativeX,
         nativeY: mapped.nativeY,
         norm1000X: mapped.norm1000X,
@@ -363,12 +443,14 @@ export function createInputRouter({
         button,
         modifiers,
         softPreempt: softPreempted,
+        gestureId,
+        gesturePhase,
         nativeX: mapped.nativeX,
         nativeY: mapped.nativeY,
         norm1000X: mapped.norm1000X,
         norm1000Y: mapped.norm1000Y,
       }, stamped);
-      return { accepted: true, softPreempted, mapped, envelope };
+      return { accepted: true, softPreempt: softPreempted, softPreempted, mapped, envelope };
     },
 
     handlePointerMove({ pointerId = 1, uiX, uiY, layout, geometry }) {
@@ -379,10 +461,12 @@ export function createInputRouter({
       }
       if (sessionPhase === 'lost' || sessionPhase === 'closed' || sessionPhase === 'paused' || controlState.emergencyLatched) {
         activePointers.delete(pointerId);
+        finishGestureIfIdle(ptr.gestureId);
         return block(sessionPhase === 'lost' ? 'target_lost_frozen' : (controlState.emergencyLatched ? 'emergency_latched' : `session_${sessionPhase}`));
       }
       if (ptr.targetKey !== binding.targetKey || !isEpochCurrent(binding.epoch, ptr.epoch) || ptr.subscriptionId !== binding.subscriptionId) {
         activePointers.delete(pointerId);
+        finishGestureIfIdle(ptr.gestureId);
         return block('stale_pointer_epoch');
       }
       const mapped = surfacePointToNative(uiX, uiY, layout, geometry);
@@ -393,6 +477,7 @@ export function createInputRouter({
       const envelope = emitEnvelope('pointer_move', {
         pointerId,
         button: ptr.button,
+        ...(ptr.gestureId ? { gestureId: ptr.gestureId, gesturePhase: 'active' } : {}),
         nativeX: mapped.nativeX,
         nativeY: mapped.nativeY,
         norm1000X: mapped.norm1000X,
@@ -411,6 +496,7 @@ export function createInputRouter({
       if (!ptr) {
         return block('no_matching_pointer_down');
       }
+      const { gestureId, gesturePhase } = finishGestureIfIdle(ptr.gestureId);
       if (sourceEpoch !== null && !isEpochCurrent(binding.epoch, sourceEpoch)) {
         return block('stale_pointer_epoch');
       }
@@ -424,6 +510,8 @@ export function createInputRouter({
       const envelope = emitEnvelope('pointer_up', {
         pointerId,
         button: ptr.button,
+        moveOnRelease: mapped.norm1000X !== ptr.norm1000X || mapped.norm1000Y !== ptr.norm1000Y,
+        ...(gestureId ? { gestureId, gesturePhase } : {}),
         nativeX: mapped.nativeX,
         nativeY: mapped.nativeY,
         norm1000X: mapped.norm1000X,
@@ -437,9 +525,11 @@ export function createInputRouter({
       const ptr = activePointers.get(pointerId);
       activePointers.delete(pointerId);
       if (!ptr) return block('no_matching_pointer_down');
+      const { gestureId, gesturePhase } = finishGestureIfIdle(ptr.gestureId);
       const envelope = emitEnvelope('pointer_cancel', {
         pointerId,
         button: ptr.button,
+        ...(gestureId ? { gestureId, gesturePhase } : {}),
         nativeX: ptr.nativeX,
         nativeY: ptr.nativeY,
         norm1000X: ptr.norm1000X,
@@ -450,49 +540,73 @@ export function createInputRouter({
     },
 
     handleWheel({ uiX, uiY, deltaX = 0, deltaY = 0, layout, geometry }) {
-      const gate = canAcceptInteractiveInput({ allowSoftPreempt: false });
+      const gate = canAcceptInteractiveInput();
       if (!gate.ok) return block(gate.reason);
       const mapped = surfacePointToNative(uiX, uiY, layout, geometry);
       if (!mapped.inside) return block('outside_surface');
+      const softPreempted = Boolean(gate.preempted);
+      const gestureId = activeGestureId || `gesture-${++gestureSeq}`;
+      const gesturePhase = activeGestureId ? 'active' : 'pulse';
       const envelope = emitEnvelope('wheel', {
         pointerId: 0,
         deltaX,
         deltaY,
+        softPreempt: softPreempted,
+        gestureId,
+        gesturePhase,
         nativeX: mapped.nativeX,
         nativeY: mapped.nativeY,
         norm1000X: mapped.norm1000X,
         norm1000Y: mapped.norm1000Y,
       });
-      return { accepted: true, mapped, envelope };
+      return { accepted: true, softPreempt: softPreempted, softPreempted, mapped, envelope };
     },
 
     handleKeyDown({ key, code = key, modifiers = [] }) {
-      const gate = canAcceptInteractiveInput({ allowSoftPreempt: false });
+      if (activeKeys.has(code)) return { accepted: true, repeat: true };
+      const gate = canAcceptInteractiveInput();
       if (!gate.ok) return block(gate.reason);
+      const softPreempted = Boolean(gate.preempted);
+      const { gestureId, gesturePhase } = ensureGestureStarted();
       const stamped = {
         targetKey: binding.targetKey,
         subscriptionId: binding.subscriptionId,
         epoch: binding.epoch,
         geometryRev: binding.geometryRev,
         leaseEpoch: binding.leaseEpoch,
+        gestureId,
         key,
       };
       activeKeys.set(code, stamped);
-      const envelope = emitEnvelope('key_down', { pointerId: 0, key, code, modifiers }, stamped);
-      return { accepted: true, envelope };
+      const envelope = emitEnvelope('key_down', {
+        pointerId: 0,
+        key,
+        code,
+        modifiers,
+        softPreempt: softPreempted,
+        gestureId,
+        gesturePhase,
+      }, stamped);
+      return { accepted: true, softPreempt: softPreempted, softPreempted, envelope };
     },
 
     handleKeyUp({ key, code = key }) {
       const keyRec = activeKeys.get(code);
       activeKeys.delete(code);
       if (!keyRec) return block('no_matching_key_down');
+      const { gestureId, gesturePhase } = finishGestureIfIdle(keyRec.gestureId);
       if (keyRec.targetKey !== binding.targetKey || !isEpochCurrent(binding.epoch, keyRec.epoch) || keyRec.subscriptionId !== binding.subscriptionId) {
         return block('stale_key_epoch');
       }
       if (sessionPhase === 'lost' || sessionPhase === 'closed' || sessionPhase === 'paused' || controlState.emergencyLatched) {
         return block(sessionPhase === 'lost' ? 'target_lost_frozen' : (controlState.emergencyLatched ? 'emergency_latched' : `session_${sessionPhase}`));
       }
-      const envelope = emitEnvelope('key_up', { pointerId: 0, key, code }, keyRec);
+      const envelope = emitEnvelope('key_up', {
+        pointerId: 0,
+        key: keyRec.key,
+        code,
+        ...(gestureId ? { gestureId, gesturePhase } : {}),
+      }, keyRec);
       return { accepted: true, envelope };
     },
   };

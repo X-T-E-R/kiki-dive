@@ -22,7 +22,6 @@ pub const IPC_PROTOCOL_VERSION: u32 = 2;
 pub const MAX_BATCH_STEPS: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct IpcWireEnvelope<T> {
     pub protocol_version: u32,
     pub request: T,
@@ -88,7 +87,7 @@ pub enum SessionResetReason {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[serde(rename_all = "snake_case")]
 pub enum SessionResetOutcome {
     Reset {
         session_id: String,
@@ -234,7 +233,6 @@ pub struct ControlStatus {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct InstanceMetadata {
     pub pid: u32,
     pub nonce: Uuid,
@@ -579,7 +577,7 @@ pub enum DesktopDirectResponse {
 /// Closed model-free request set. Approvals, model calls and credential access
 /// stay local to their owning surfaces.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[serde(rename_all = "snake_case")]
 pub enum CoreIpcRequest {
     Status,
     /// Lightweight display topology and pointer query without capturing screen pixels.

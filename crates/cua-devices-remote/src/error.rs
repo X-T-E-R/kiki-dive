@@ -3,20 +3,18 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Scrubs a single secret value and any `KIKI_PVE_TICKET:<hex>` token from an
-/// error or log string before it leaves a driver boundary.
+/// Scrubs an explicit caller-supplied secret value from an error or log string
+/// before it leaves an authentication boundary, without running speculative
+/// regex or prefix scans over arbitrary local diagnostics.
 #[must_use]
 pub fn redact_secret(text: &str, secret: Option<&str>) -> String {
-    let mut out = text.to_owned();
-    if let Some(sec) = secret
-        && !sec.is_empty()
-    {
-        out = out.replace(sec, "[REDACTED]");
+    match secret {
+        Some(sec) if !sec.is_empty() => text.replace(sec, "[REDACTED]"),
+        _ => text.to_owned(),
     }
-    redact_pve_ticket_tokens(&out)
 }
 
-/// Scrubs all provided secret values and `KIKI_PVE_TICKET:<hex>` tokens.
+/// Scrubs all explicit caller-supplied secret values from `text`.
 #[must_use]
 pub fn redact_secrets<'a, I>(text: &str, secrets: I) -> String
 where
@@ -28,40 +26,19 @@ where
             out = out.replace(sec, "[REDACTED]");
         }
     }
-    redact_pve_ticket_tokens(&out)
+    out
 }
 
-/// Scrubs explicit caller-supplied runtime secrets and `KIKI_PVE_TICKET:<hex>`
-/// tokens from diagnostic text while preserving ordinary local stderr/stdout and
-/// upstream error messages verbatim for direct troubleshooting.
+/// Scrubs only explicit caller-supplied runtime secrets (e.g. a live password or
+/// one-time ticket value) from diagnostic text while preserving arbitrary local
+/// stderr/stdout and upstream error messages verbatim without speculative regex
+/// or prefix scanning.
 #[must_use]
 pub fn redact_diagnostic_text<'a, I>(text: &str, secrets: I) -> String
 where
     I: IntoIterator<Item = &'a str>,
 {
     redact_secrets(text, secrets)
-}
-
-fn redact_pve_ticket_tokens(input: &str) -> String {
-    const PREFIX: &str = "KIKI_PVE_TICKET:";
-    if !input.contains(PREFIX) {
-        return input.to_owned();
-    }
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(idx) = rest.find(PREFIX) {
-        out.push_str(&rest[..idx]);
-        out.push_str(PREFIX);
-        out.push_str("[REDACTED]");
-        let after = &rest[idx + PREFIX.len()..];
-        let hex_len = after
-            .bytes()
-            .take_while(|b| b.is_ascii_hexdigit())
-            .count();
-        rest = &after[hex_len..];
-    }
-    out.push_str(rest);
-    out
 }
 
 /// Structured capability snapshot attached to `UnicodeInputUnsupported`.
@@ -179,5 +156,32 @@ impl RemoteDriverError {
     #[must_use]
     pub fn is_unknown_delivery(&self) -> bool {
         matches!(self, Self::UnknownDelivery { .. })
+    }
+}
+
+#[cfg(test)]
+mod r3_error_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn r3_10_redaction_only_scrubs_explicit_secrets_without_speculative_prefix_scan() {
+        // Explicit runtime secret MUST be redacted.
+        let scrubbed = redact_diagnostic_text(
+            "auth failed for pw=SuperSecret99 with local ref KIKI_PVE_TICKET:deadbeef and detail=401",
+            ["SuperSecret99"],
+        );
+        assert!(!scrubbed.contains("SuperSecret99"));
+        assert!(scrubbed.contains("pw=[REDACTED]"));
+        // Arbitrary local diagnostic text is NOT mangled by speculative prefix scanning.
+        assert!(
+            scrubbed.contains("KIKI_PVE_TICKET:deadbeef") && scrubbed.contains("detail=401"),
+            "arbitrary local diagnostic body must stay intact: {scrubbed}"
+        );
+
+        // No secrets supplied -> original diagnostic text preserved verbatim.
+        let raw = "stderr: KIKI_PVE_TICKET:11223344 token=abc123 path=/tmp/diag";
+        assert_eq!(redact_diagnostic_text(raw, std::iter::empty::<&str>()), raw);
+        assert_eq!(redact_secret(raw, None), raw);
+        assert_eq!(redact_secret(raw, Some("")), raw);
     }
 }

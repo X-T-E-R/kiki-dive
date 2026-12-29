@@ -1027,6 +1027,7 @@ fn audio_config(clock: &Arc<ManualDeliveryClock>) -> SkydiveAudioUplinkConfig {
         session_id: "skydive-audio-session".to_owned(),
         audio,
         clock: clock_dyn,
+        barge_in_peak_threshold: 3_000,
     }
 }
 

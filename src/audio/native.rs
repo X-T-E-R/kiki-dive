@@ -292,17 +292,28 @@ impl AudioBackend for CpalAudio {
                         .await;
                         match open {
                             Ok(Ok((_stream, tx))) => {
-                                *voice_state.lock().unwrap_or_else(|e| e.into_inner()) =
-                                    VoiceDeviceState::Healthy;
-                                tokio::select! {
-                                    _ = tx.closed() => {}
-                                    Some(Err(error)) = errors.recv() => {
-                                        let reason = error.to_string();
-                                        *voice_state.lock().unwrap_or_else(|e| e.into_inner()) =
-                                            VoiceDeviceState::Degraded { reason: reason.clone() };
-                                        let _ = tx.send(Err(AudioError::Capture(reason))).await;
+                                // Like the default WASAPI supervisor, require the first packet.
+                                // Consuming its Ok notification must not disable later errors.
+                                let mut awaiting_packet = true;
+                                let reason = loop {
+                                    tokio::select! {
+                                        _ = tx.closed() => return,
+                                        event = errors.recv() => match event {
+                                            Some(Ok(())) => {
+                                                awaiting_packet = false;
+                                                *voice_state.lock().unwrap_or_else(|e| e.into_inner()) = VoiceDeviceState::Healthy;
+                                            }
+                                            Some(Err(error)) => break error.to_string(),
+                                            None => break "microphone stream closed".to_owned(),
+                                        },
+                                        _ = tokio::time::sleep(Duration::from_secs(2)), if awaiting_packet => {
+                                            break "WASAPI microphone started but delivered no PCM".to_owned();
+                                        }
                                     }
-                                }
+                                };
+                                *voice_state.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    VoiceDeviceState::Degraded { reason: reason.clone() };
+                                let _ = tx.send(Err(AudioError::Capture(reason))).await;
                             }
                             Ok(Err(error)) => {
                                 let reason = error.to_string();

@@ -4,19 +4,22 @@
 //! same-user named pipes / Unix 0o600 sockets + u32 BE bounded MessagePack
 //! framing) without modifying Form A's `CoreIpcRequest` or creating a cycle.
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use cua_contract::InstanceMetadata;
 use deskdive::daemon::ipc::local_transport::{
-    self, LocalListener, MAX_REQUEST, MAX_RESPONSE, ServerStream,
+    self, ClientStream, LocalListener, MAX_REQUEST, MAX_RESPONSE, ServerStream,
 };
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncReadExt;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use uuid::Uuid;
 
 use crate::credentials::IssuedCredentialRef;
@@ -35,6 +38,17 @@ pub const DEVICE_IPC_TIMEOUT: Duration = Duration::from_secs(15);
 /// directly onto the final observed raster prior to encoding.
 pub const CAP_OBSERVE_OVERLAY_GRID_V1: &str = "observe.overlay.grid.v1";
 
+/// IPC capability advertising native trusted-host H1 human gesture preemption
+/// (`human_preempt_begin` / `human_gesture_end`).
+pub const CAP_CONTROL_HUMAN_PREEMPT_V1: &str = "control.human_preempt.v1";
+pub const CAP_ACT_ORIGIN_V1: &str = "control.act_origin.v1";
+pub const CAP_GESTURE_EOF_V1: &str = "control.gesture_eof.v1";
+pub const CAP_ACT_TRISTATE_V1: &str = "control.act_override_tristate.v1";
+pub const CAP_LEASE_RECEIPT_V1: &str = "control.lease_receipt.v1";
+/// On an active stream/act, a final empty frame requests cancellation. The
+/// server closes its end only after the subscription or dispatch has drained.
+pub const CAP_DRAIN_V1: &str = "device.drain.v1";
+
 /// Baseline capabilities advertised by the Wave 0 `cua-devices` sub-endpoint
 /// (actual handshake announcements are computed dynamically from [`DeviceRuntime`]).
 pub const DEFAULT_DEVICE_CAPABILITIES: &[&str] = &[
@@ -43,6 +57,12 @@ pub const DEFAULT_DEVICE_CAPABILITIES: &[&str] = &[
     "lifecycle.v1",
     "arbiter.physical_domains.v1",
     "control.takeover.v1",
+    CAP_CONTROL_HUMAN_PREEMPT_V1,
+    CAP_ACT_ORIGIN_V1,
+    CAP_GESTURE_EOF_V1,
+    CAP_ACT_TRISTATE_V1,
+    CAP_LEASE_RECEIPT_V1,
+    CAP_DRAIN_V1,
     "control.emergency_stop.v1",
     "observe.passive_isolated.v1",
     CAP_OBSERVE_OVERLAY_GRID_V1,
@@ -51,8 +71,18 @@ pub const DEFAULT_DEVICE_CAPABILITIES: &[&str] = &[
 ];
 
 fn append_ipc_capabilities(caps: &mut Vec<String>, extra: &[String]) {
-    if !caps.iter().any(|c| c == CAP_OBSERVE_OVERLAY_GRID_V1) {
-        caps.push(CAP_OBSERVE_OVERLAY_GRID_V1.to_owned());
+    for cap in [
+        CAP_CONTROL_HUMAN_PREEMPT_V1,
+        CAP_OBSERVE_OVERLAY_GRID_V1,
+        CAP_ACT_ORIGIN_V1,
+        CAP_GESTURE_EOF_V1,
+        CAP_ACT_TRISTATE_V1,
+        CAP_LEASE_RECEIPT_V1,
+        CAP_DRAIN_V1,
+    ] {
+        if !caps.iter().any(|c| c == cap) {
+            caps.push(cap.to_owned());
+        }
     }
     for item in extra {
         if !caps.contains(item) {
@@ -68,6 +98,8 @@ fn append_ipc_capabilities(caps: &mut Vec<String>, extra: &[String]) {
 pub struct DeviceIpcWireRequest {
     pub protocol_version: u32,
     pub request: DeviceIpcRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_instance: Option<Uuid>,
     /// Optional process-local trusted host token authorizing `Human`/`System`
     /// takeover transitions and `EmergencyStop` / `ClearEmergencyStop` over IPC.
     /// Ordinary untrusted Agent clients omit this field and may only manage
@@ -124,9 +156,38 @@ pub enum DeviceIpcRequest {
         owner_id: String,
         #[serde(default)]
         override_soft_takeover: bool,
+        /// H2: When `true`, follow each domain's `ControlPolicy::last_actor_wins` (`None`)
+        /// instead of forcing `override_soft_takeover` as an explicit boolean override.
+        #[serde(default)]
+        use_domain_policy: bool,
     },
     ReleaseLease {
         lease_id: u64,
+        /// R6-02: Optional runtime instance guard preventing post-restart lease ID collision.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runtime_instance: Option<Uuid>,
+        /// R6-02: Optional owner identity guard preventing cross-owner lease release.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_id: Option<String>,
+    },
+    /// H1: Trusted-host human gesture begin (pointer/key/touch DOWN).
+    HumanPreemptBegin {
+        target: String,
+        session_id: String,
+        owner_id: String,
+        #[serde(default)]
+        cause: Option<String>,
+    },
+    /// H1: Trusted-host human gesture end (pointer/key/touch UP).
+    HumanGestureEnd {
+        target: String,
+        session_id: String,
+        #[serde(default)]
+        cause: Option<String>,
+    },
+    /// H3: Explicit retry of unconfirmed held-input cleanup on `target`.
+    RetryReleaseInputs {
+        target: String,
     },
     Observe {
         target: String,
@@ -138,6 +199,8 @@ pub enum DeviceIpcRequest {
     },
     Act {
         envelope: ActionEnvelope,
+        #[serde(default)]
+        actor_origin: Option<ActorOrigin>,
     },
     Takeover {
         target: String,
@@ -181,6 +244,8 @@ pub enum DeviceIpcRequest {
         binding: Binding,
         #[serde(default)]
         offer: ScreenOffer,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
     },
 }
 
@@ -218,15 +283,49 @@ impl std::fmt::Debug for DeviceIpcRequest {
                 target_keys,
                 owner_id,
                 override_soft_takeover,
+                use_domain_policy,
             } => f
                 .debug_struct("Claim")
                 .field("target_keys", target_keys)
                 .field("owner_id", owner_id)
                 .field("override_soft_takeover", override_soft_takeover)
+                .field("use_domain_policy", use_domain_policy)
                 .finish(),
-            Self::ReleaseLease { lease_id } => f
+            Self::ReleaseLease {
+                lease_id,
+                runtime_instance,
+                owner_id,
+            } => f
                 .debug_struct("ReleaseLease")
                 .field("lease_id", lease_id)
+                .field("runtime_instance", runtime_instance)
+                .field("owner_id", owner_id)
+                .finish(),
+            Self::HumanPreemptBegin {
+                target,
+                session_id,
+                owner_id,
+                cause,
+            } => f
+                .debug_struct("HumanPreemptBegin")
+                .field("target", target)
+                .field("session_id", session_id)
+                .field("owner_id", owner_id)
+                .field("cause", cause)
+                .finish(),
+            Self::HumanGestureEnd {
+                target,
+                session_id,
+                cause,
+            } => f
+                .debug_struct("HumanGestureEnd")
+                .field("target", target)
+                .field("session_id", session_id)
+                .field("cause", cause)
+                .finish(),
+            Self::RetryReleaseInputs { target } => f
+                .debug_struct("RetryReleaseInputs")
+                .field("target", target)
                 .finish(),
             Self::Observe {
                 target,
@@ -238,7 +337,11 @@ impl std::fmt::Debug for DeviceIpcRequest {
                 .field("options", options)
                 .field("overlay", overlay)
                 .finish(),
-            Self::Act { envelope } => f.debug_struct("Act").field("envelope", envelope).finish(),
+            Self::Act { envelope, actor_origin } => f
+                .debug_struct("Act")
+                .field("envelope", envelope)
+                .field("actor_origin", actor_origin)
+                .finish(),
             Self::Takeover {
                 target,
                 actor,
@@ -293,9 +396,14 @@ impl std::fmt::Debug for DeviceIpcRequest {
                 .field("action", action)
                 .field("window_id", window_id)
                 .finish(),
-            Self::SubscribeScreen { binding, offer } => f
+            Self::SubscribeScreen {
+                binding,
+                offer,
+                session_id,
+            } => f
                 .debug_struct("SubscribeScreen")
                 .field("binding", binding)
+                .field("session_id", session_id)
                 .field("offer", offer)
                 .finish(),
         }
@@ -329,6 +437,7 @@ pub enum DeviceIpcResponse {
     Lifecycle(LifecycleReceipt),
     Lease(DeviceLease),
     LeaseReleased,
+    ReleasedAdapters(Vec<String>),
     Observed(WireObservedFrame),
     ActReceipt(ActionReceipt),
     ControlTransition(ControlTransitionReceipt),
@@ -436,10 +545,16 @@ impl DeviceIpcServer {
         let cancel = self.cancel;
 
         Ok(tokio::spawn(async move {
+            let mut connections = JoinSet::new();
             loop {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => break,
+                    finished = connections.join_next(), if !connections.is_empty() => {
+                        if let Some(Err(err)) = finished {
+                            tracing::error!(%err, "device IPC handler failed");
+                        }
+                    }
                     accepted = listener.accept() => {
                         match accepted {
                             Ok(stream) => {
@@ -447,7 +562,7 @@ impl DeviceIpcServer {
                                 let extra = Arc::clone(&extra_caps);
                                 let htok = Arc::clone(&host_token);
                                 let conn_cancel = cancel.child_token();
-                                tokio::spawn(async move {
+                                connections.spawn(async move {
                                     if let Err(err) = handle_connection(stream, rt, extra, htok, conn_cancel).await {
                                         tracing::debug!(%err, "device IPC connection ended");
                                     }
@@ -460,19 +575,19 @@ impl DeviceIpcServer {
                     }
                 }
             }
+            drop(listener);
+            while let Some(result) = connections.join_next().await {
+                result.map_err(io::Error::other)?;
+            }
             Ok(())
         }))
     }
 }
 
-async fn wait_peer_eof(reader: &mut tokio::io::ReadHalf<ServerStream>) {
-    let mut buf = [0u8; 16];
-    loop {
-        match reader.read(&mut buf).await {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
-        }
-    }
+async fn wait_peer_close(reader: &mut tokio::io::ReadHalf<ServerStream>) {
+    // No further request is valid after a terminal operation. Either an empty
+    // cancellation frame or socket EOF ends its lifetime.
+    let _ = local_transport::receive_raw(reader, 0).await;
 }
 
 async fn handle_connection(
@@ -482,43 +597,118 @@ async fn handle_connection(
     host_token: Arc<String>,
     cancel: CancellationToken,
 ) -> io::Result<()> {
-    let wire: DeviceIpcWireRequest =
-        local_transport::receive_msgpack(&mut stream, MAX_REQUEST).await?;
-    if wire.protocol_version != DEVICE_IPC_PROTOCOL_VERSION {
-        let resp = DeviceIpcResponse::Error(DeviceError::ProtocolVersionMismatch {
-            client_version: wire.protocol_version,
-            server_version: DEVICE_IPC_PROTOCOL_VERSION,
-        });
-        return local_transport::send_msgpack(&mut stream, &resp, MAX_RESPONSE).await;
-    }
-
-    let is_trusted_host = wire
-        .host_token
-        .as_deref()
-        .is_some_and(|t| !t.is_empty() && t == host_token.as_str());
+    static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
+    let conn_id = NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed);
+    // This map belongs to this socket only. EOF destroys the legacy bare-ID
+    // authority, not the lease (a full claim receipt can still release it).
+    let mut issued = HashMap::<u64, DeviceLease>::new();
+    let (wire, is_trusted_host) = loop {
+        let mut wire: DeviceIpcWireRequest = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(()),
+            wire = local_transport::receive_msgpack(&mut stream, MAX_REQUEST) => wire?,
+        };
+        let trusted = wire
+            .host_token
+            .as_deref()
+            .is_some_and(|t| !t.is_empty() && t == host_token.as_str());
+        let response = if wire.protocol_version != DEVICE_IPC_PROTOCOL_VERSION {
+            DeviceIpcResponse::Error(DeviceError::ProtocolVersionMismatch {
+                client_version: wire.protocol_version,
+                server_version: DEVICE_IPC_PROTOCOL_VERSION,
+            })
+        } else if wire.runtime_instance.is_some_and(|id| id != runtime.runtime_instance()) {
+            DeviceIpcResponse::Error(DeviceError::StaleObservation {
+                reason: "IPC runtime_instance changed".into(),
+            })
+        } else {
+            match &mut wire.request {
+                DeviceIpcRequest::ReleaseLease {
+                    lease_id,
+                    runtime_instance,
+                    owner_id,
+                } => {
+                    if let Some(lease) = issued.get(lease_id) {
+                        runtime_instance.get_or_insert(lease.runtime_instance);
+                        owner_id.get_or_insert_with(|| lease.owner_id.clone());
+                    }
+                }
+                DeviceIpcRequest::Handshake { .. } | DeviceIpcRequest::Claim { .. } => {}
+                _ => break (wire, trusted),
+            }
+            let release = match &wire.request {
+                DeviceIpcRequest::ReleaseLease { lease_id, .. } => Some(*lease_id),
+                _ => None,
+            };
+            let response = dispatch_oneshot(wire.request, &runtime, &extra_caps, trusted, cancel.child_token()).await;
+            if let DeviceIpcResponse::Lease(lease) = &response {
+                issued.insert(lease.lease_id, lease.clone());
+            } else if let (Some(id), DeviceIpcResponse::LeaseReleased) = (release, &response) {
+                issued.remove(&id);
+            }
+            response
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(()),
+            sent = local_transport::send_msgpack(&mut stream, &response, MAX_RESPONSE) => sent?,
+        }
+    };
 
     let (mut read_half, mut write_half) = tokio::io::split(stream);
 
     match wire.request {
         DeviceIpcRequest::Watch { after_rev, scope } => {
             let mut watcher = runtime.watch(after_rev, &scope);
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => break,
-                    () = wait_peer_eof(&mut read_half) => break,
-                    ev = watcher.recv() => {
-                        let Some(ev) = ev else { break; };
+            tokio::select! {
+                _ = cancel.cancelled() => Ok(()),
+                _ = wait_peer_close(&mut read_half) => Ok(()),
+                status = async {
+                    while let Some(ev) = watcher.recv().await {
                         let resp = DeviceIpcResponse::WatchEvent(ev);
-                        if local_transport::send_msgpack(&mut write_half, &resp, MAX_RESPONSE).await.is_err() {
-                            break;
-                        }
+                        local_transport::send_msgpack(&mut write_half, &resp, MAX_RESPONSE).await?;
                     }
+                    Ok(())
+                } => status,
+            }
+        }
+        DeviceIpcRequest::HumanPreemptBegin {
+            target,
+            session_id,
+            owner_id,
+            cause,
+        } if is_trusted_host => {
+            let response = match runtime
+                .begin_gesture(&target, &session_id, &owner_id, cause, Some(conn_id))
+                .await
+            {
+                Ok(receipt) => DeviceIpcResponse::ControlTransition(receipt),
+                Err(err) => {
+                    return local_transport::send_msgpack(&mut write_half, &DeviceIpcResponse::Error(err), MAX_RESPONSE)
+                        .await;
+                }
+            };
+            let status = tokio::select! {
+                _ = cancel.cancelled() => Ok(()),
+                sent = local_transport::send_msgpack(&mut write_half, &response, MAX_RESPONSE) => sent,
+            };
+            if status.is_ok() {
+                tokio::select! {
+                    _ = cancel.cancelled() => {},
+                    _ = wait_peer_close(&mut read_half) => {},
                 }
             }
-            Ok(())
+            runtime
+                .end_gesture(&target, &session_id, Some("control_eof".into()), Some(conn_id))
+                .await;
+            status
         }
-        DeviceIpcRequest::SubscribeScreen { binding, offer } => {
+        DeviceIpcRequest::SubscribeScreen {
+            binding,
+            offer,
+            session_id,
+        } => {
+            let target = binding.key.clone();
             let sub = match runtime.subscribe(binding, &offer) {
                 Ok(sub) => sub,
                 Err(err) => {
@@ -530,62 +720,67 @@ async fn handle_connection(
                     .await;
                 }
             };
-            let ready_resp =
-                DeviceIpcResponse::ScreenFrame(WireScreenStreamFrame::Ready(sub.ready().clone()));
-            local_transport::send_msgpack(&mut write_half, &ready_resp, MAX_RESPONSE).await?;
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => break,
-                    () = wait_peer_eof(&mut read_half) => break,
-                    ev = sub.recv() => {
-                        let Some(ev) = ev else { break; };
-                        let wire_ev = match ev {
-                            ScreenEvent::Frame(pkt) => WireScreenStreamFrame::Media {
-                                wire_bytes: pkt.to_wire_bytes(),
-                            },
-                            ScreenEvent::Meta(meta) => WireScreenStreamFrame::Meta(meta),
-                            ScreenEvent::Lost(lost) => WireScreenStreamFrame::Lost(lost),
-                            ScreenEvent::Takeover(ctrl) => WireScreenStreamFrame::Takeover(ctrl),
-                            ScreenEvent::Closed { reason } => WireScreenStreamFrame::Closed { reason },
-                        };
-                        if local_transport::send_msgpack(
-                            &mut write_half,
-                            &DeviceIpcResponse::ScreenFrame(wire_ev),
-                            MAX_RESPONSE,
-                        ).await.is_err() {
-                            break;
-                        }
-                    }
+            let ready_resp = DeviceIpcResponse::ScreenFrame(WireScreenStreamFrame::Ready(sub.ready().clone()));
+            let pump = async {
+                local_transport::send_msgpack(&mut write_half, &ready_resp, MAX_RESPONSE).await?;
+                while let Some(ev) = sub.recv().await {
+                    let wire_ev = match ev {
+                        ScreenEvent::Frame(pkt) => WireScreenStreamFrame::Media {
+                            wire_bytes: pkt.to_wire_bytes(),
+                        },
+                        ScreenEvent::Meta(meta) => WireScreenStreamFrame::Meta(meta),
+                        ScreenEvent::Lost(lost) => WireScreenStreamFrame::Lost(lost),
+                        ScreenEvent::Takeover(ctrl) => WireScreenStreamFrame::Takeover(ctrl),
+                        ScreenEvent::Closed { reason } => WireScreenStreamFrame::Closed { reason },
+                    };
+                    local_transport::send_msgpack(
+                        &mut write_half,
+                        &DeviceIpcResponse::ScreenFrame(wire_ev),
+                        MAX_RESPONSE,
+                    )
+                    .await?;
                 }
-            }
+                Ok(())
+            };
+            let status = tokio::select! {
+                _ = cancel.cancelled() => Ok(()),
+                _ = wait_peer_close(&mut read_half) => Ok(()),
+                status = pump => status,
+            };
             sub.close();
-            Ok(())
+            if is_trusted_host && let Some(session) = session_id {
+                runtime
+                    .end_gesture(&target, &session, Some("screen_eof".into()), None)
+                    .await;
+            }
+            status
         }
         other => {
             // F07: Propagate peer disconnect directly into `req_cancel` so cancelling/dropping
             // an IPC client cancels its connect waiter or active action cleanly.
             let req_cancel = cancel.child_token();
-            let peer_cancel = req_cancel.clone();
-            let peer_watch = tokio::spawn(async move {
-                wait_peer_eof(&mut read_half).await;
-                peer_cancel.cancel();
-            });
-            let response = dispatch_oneshot(
-                other,
-                &runtime,
-                &extra_caps,
-                is_trusted_host,
-                req_cancel,
-            )
-            .await;
-            peer_watch.abort();
-            local_transport::send_msgpack(&mut write_half, &response, MAX_RESPONSE).await
+            let dispatch = dispatch_oneshot(other, &runtime, &extra_caps, is_trusted_host, req_cancel.clone());
+            tokio::pin!(dispatch);
+            let response = tokio::select! {
+                response = &mut dispatch => response,
+                _ = wait_peer_close(&mut read_half) => {
+                    req_cancel.cancel();
+                    dispatch.await;
+                    return Ok(());
+                }
+            };
+            tokio::select! {
+                _ = cancel.cancelled() => Ok(()),
+                status = local_transport::send_msgpack(&mut write_half, &response, MAX_RESPONSE) => status,
+            }
         }
     }
 }
 
-async fn dispatch_oneshot(
+/// Public oneshot IPC dispatcher so embedded hosts (e.g. `DeviceHost`, NAPI bridge)
+/// can dispatch `DeviceIpcRequest` directly against an in-process [`DeviceRuntime`]
+/// without spawning an extra socket hop (R6-03).
+pub async fn dispatch_oneshot(
     req: DeviceIpcRequest,
     runtime: &Arc<DeviceRuntime>,
     extra_caps: &[String],
@@ -632,17 +827,78 @@ async fn dispatch_oneshot(
             target_keys,
             owner_id,
             override_soft_takeover,
+            use_domain_policy,
+        } => {
+            let soft_override = if use_domain_policy {
+                None
+            } else {
+                Some(override_soft_takeover)
+            };
+            match runtime
+                .claim_async_with_policy(&target_keys, &owner_id, soft_override)
+                .await
+            {
+                Ok(lease) => DeviceIpcResponse::Lease(lease),
+                Err(err) => DeviceIpcResponse::Error(err),
+            }
+        }
+        DeviceIpcRequest::ReleaseLease {
+            lease_id,
+            runtime_instance: Some(instance),
+            owner_id: Some(owner),
         } => match runtime
-            .claim_async(&target_keys, &owner_id, override_soft_takeover)
+            .release_lease_checked(lease_id, Some(instance), Some(&owner))
             .await
         {
-            Ok(lease) => DeviceIpcResponse::Lease(lease),
-            Err(err) => DeviceIpcResponse::Error(err),
-        },
-        DeviceIpcRequest::ReleaseLease { lease_id } => match runtime.release_lease(lease_id).await {
             Ok(()) => DeviceIpcResponse::LeaseReleased,
             Err(err) => DeviceIpcResponse::Error(err),
         },
+        DeviceIpcRequest::ReleaseLease { .. } => DeviceIpcResponse::Error(DeviceError::NotPermitted {
+            reason: "release requires a full lease receipt outside the issuing connection".into(),
+        }),
+        DeviceIpcRequest::HumanPreemptBegin {
+            target,
+            session_id,
+            owner_id,
+            cause,
+        } => {
+            if !is_trusted_host {
+                return DeviceIpcResponse::Error(DeviceError::NotPermitted {
+                    reason: "human_preempt_begin over IPC requires trusted host token".to_owned(),
+                });
+            }
+            match runtime
+                .human_preempt_begin(&target, &session_id, &owner_id, cause)
+                .await
+            {
+                Ok(receipt) => DeviceIpcResponse::ControlTransition(receipt),
+                Err(err) => DeviceIpcResponse::Error(err),
+            }
+        }
+        DeviceIpcRequest::HumanGestureEnd {
+            target,
+            session_id,
+            cause,
+        } => {
+            if !is_trusted_host {
+                return DeviceIpcResponse::Error(DeviceError::NotPermitted {
+                    reason: "human_gesture_end over IPC requires trusted host token".to_owned(),
+                });
+            }
+            match runtime
+                .human_gesture_end(&target, &session_id, cause)
+                .await
+            {
+                Ok(receipt) => DeviceIpcResponse::ControlTransition(receipt),
+                Err(err) => DeviceIpcResponse::Error(err),
+            }
+        }
+        DeviceIpcRequest::RetryReleaseInputs { target } => {
+            match runtime.retry_release_inputs(&target).await {
+                Ok(adapters) => DeviceIpcResponse::ReleasedAdapters(adapters),
+                Err(err) => DeviceIpcResponse::Error(err),
+            }
+        }
         DeviceIpcRequest::Observe {
             target,
             options,
@@ -673,8 +929,14 @@ async fn dispatch_oneshot(
                 }
             }
         }
-        DeviceIpcRequest::Act { envelope } => {
-            match runtime.act_with_trust(envelope, cancel, is_trusted_host).await {
+        DeviceIpcRequest::Act { envelope, actor_origin } => {
+            let origin = actor_origin.unwrap_or(ActorOrigin::Agent);
+            if origin != ActorOrigin::Agent && !(origin == ActorOrigin::Human && is_trusted_host) {
+                return DeviceIpcResponse::Error(DeviceError::NotPermitted {
+                    reason: "only an authenticated host may submit explicit human input".into(),
+                });
+            }
+            match runtime.act_with_origin(envelope, cancel, origin).await {
                 Ok(receipt) => DeviceIpcResponse::ActReceipt(receipt),
                 Err(err) => DeviceIpcResponse::Error(err),
             }
@@ -826,6 +1088,15 @@ fn apply_ipc_observe_overlay(
     })
 }
 
+#[derive(Default)]
+struct ClientSession {
+    stop: CancellationToken,
+    tasks: TaskTracker,
+    stream_errors: Mutex<Vec<String>>,
+    leases: Mutex<HashMap<u64, DeviceLease>>,
+    gestures: Mutex<HashMap<(String, String), ClientStream>>,
+}
+
 /// Client for the versioned `cua-devices` sub-endpoint IPC.
 #[derive(Clone)]
 pub struct DeviceIpcClient {
@@ -833,6 +1104,9 @@ pub struct DeviceIpcClient {
     timeout: Duration,
     protocol_version: u32,
     host_token: Option<String>,
+    runtime_instance: Option<Uuid>,
+    can_drain: bool,
+    session: Arc<ClientSession>,
 }
 
 impl std::fmt::Debug for DeviceIpcClient {
@@ -857,6 +1131,9 @@ impl DeviceIpcClient {
             timeout: DEVICE_IPC_TIMEOUT,
             protocol_version: DEVICE_IPC_PROTOCOL_VERSION,
             host_token: None,
+            runtime_instance: None,
+            can_drain: false,
+            session: Arc::new(ClientSession::default()),
         }
     }
 
@@ -892,11 +1169,92 @@ impl DeviceIpcClient {
         &self.endpoint
     }
 
+    pub(crate) fn pin_instance(&mut self, ack: &DeviceHandshakeAck) {
+        self.runtime_instance = Some(ack.runtime_instance);
+        self.can_drain = ack.capabilities.iter().any(|cap| cap == CAP_DRAIN_V1);
+    }
+
+    async fn drain_stream(&self, stream: &mut ClientStream) {
+        if !self.can_drain || !self.session.stop.is_cancelled() {
+            return;
+        }
+        // A receive may have been interrupted mid-frame. Discard only the tail
+        // of this closing socket and use server EOF as the cleanup barrier.
+        let drain = async {
+            local_transport::send_raw(stream, &[], MAX_REQUEST).await?;
+            tokio::io::copy(stream, &mut tokio::io::sink()).await
+        };
+        let error = match tokio::time::timeout(self.timeout, drain).await {
+            Ok(Ok(_)) => return,
+            Ok(Err(err)) => err.to_string(),
+            Err(err) => err.to_string(),
+        };
+        self.session
+            .stream_errors
+            .lock()
+            .push(format!("stream cleanup unconfirmed: {error}"));
+    }
+
+    pub(crate) async fn dispose(&self) -> Vec<String> {
+        self.session.stop.cancel();
+        self.session.tasks.close();
+        self.session.tasks.wait().await;
+        let cleanup = Self {
+            session: Arc::new(ClientSession::default()),
+            ..self.clone()
+        };
+        let gestures = std::mem::take(&mut *self.session.gestures.lock());
+        let leases = std::mem::take(&mut *self.session.leases.lock());
+        let mut errors = std::mem::take(&mut *self.session.stream_errors.lock());
+        for ((target, session), stream) in gestures {
+            match cleanup
+                .human_gesture_end(target, session, Some("host_disposed".into()))
+                .await
+            {
+                Ok(receipt) => errors.extend(receipt.cleanup_unconfirmed),
+                Err(err) => errors.push(err.to_string()),
+            }
+            drop(stream);
+        }
+        for lease in leases.into_values() {
+            if let Err(err) = cleanup.release_lease_for(&lease).await {
+                errors.push(err.to_string());
+            }
+        }
+        errors
+    }
+
+    pub(crate) fn without_host_token(&self) -> Self {
+        Self {
+            host_token: None,
+            ..self.clone()
+        }
+    }
+
     pub async fn exchange(&self, request: DeviceIpcRequest) -> io::Result<DeviceIpcResponse> {
+        if !matches!(
+            request,
+            DeviceIpcRequest::Handshake { .. }
+                | DeviceIpcRequest::Snapshot { .. }
+                | DeviceIpcRequest::Observe { .. }
+                | DeviceIpcRequest::ListWindows { .. }
+                | DeviceIpcRequest::Watch { .. }
+                | DeviceIpcRequest::SubscribeScreen { .. }
+        ) {
+            return self
+                .exchange_mutating("device IPC", request)
+                .await
+                .map_err(io::Error::other);
+        }
+        let _op = self.session.tasks.token();
+        if self.session.stop.is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::NotConnected, "device client disposed"));
+        }
         tokio::time::timeout(self.timeout, async {
             let mut stream = local_transport::connect(&self.endpoint).await?;
             let wire = DeviceIpcWireRequest {
                 protocol_version: self.protocol_version,
+                runtime_instance: self.runtime_instance,
                 request,
                 host_token: self.host_token.clone(),
             };
@@ -910,13 +1268,18 @@ impl DeviceIpcClient {
     /// F05: Mutating IPC exchange that strictly separates pre-send transport errors
     /// ([`DeviceError::TransportBeforeDispatch`]) from post-send read/EOF/timeout
     /// ambiguity ([`DeviceError::DeliveryUnknownAfterSend`]).
-    async fn exchange_mutating(
+    pub(crate) async fn exchange_mutating(
         &self,
         op_label: &str,
         request: DeviceIpcRequest,
     ) -> Result<DeviceIpcResponse, DeviceError> {
-        let sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let sent_inner = std::sync::Arc::clone(&sent);
+        let _op = self.session.tasks.token();
+        if self.session.stop.is_cancelled() {
+            return Err(DeviceError::Cancelled {
+                reason: "device client disposed".into(),
+            });
+        }
+        let mut sent = false;
         let fut = async {
             let mut stream = local_transport::connect(&self.endpoint)
                 .await
@@ -925,6 +1288,7 @@ impl DeviceIpcClient {
                 })?;
             let wire = DeviceIpcWireRequest {
                 protocol_version: self.protocol_version,
+                runtime_instance: self.runtime_instance,
                 request,
                 host_token: self.host_token.clone(),
             };
@@ -933,17 +1297,53 @@ impl DeviceIpcClient {
                 .map_err(|e| DeviceError::TransportBeforeDispatch {
                     message: format!("{op_label}: {e}"),
                 })?;
-            sent_inner.store(true, std::sync::atomic::Ordering::Release);
-            local_transport::receive_msgpack::<DeviceIpcResponse>(&mut stream, MAX_RESPONSE)
-                .await
-                .map_err(|e| DeviceError::DeliveryUnknownAfterSend {
-                    message: format!("{op_label}: {e}"),
-                })
+            sent = true;
+            let response = tokio::select! {
+                result = local_transport::receive_msgpack::<DeviceIpcResponse>(&mut stream, MAX_RESPONSE) => result,
+                _ = self.session.stop.cancelled(), if matches!(wire.request, DeviceIpcRequest::Act { .. }) => {
+                    self.drain_stream(&mut stream).await;
+                    return Err(DeviceError::DeliveryUnknownAfterSend {
+                        message: format!("{op_label}: client disposed after dispatch"),
+                    });
+                }
+            }
+            .map_err(|e| DeviceError::DeliveryUnknownAfterSend {
+                message: format!("{op_label}: {e}"),
+            })?;
+            match (&wire.request, &response) {
+                (
+                    DeviceIpcRequest::HumanPreemptBegin { target, session_id, .. },
+                    DeviceIpcResponse::ControlTransition(_),
+                ) => {
+                    // DOWN owns its control socket until UP or the last client clone drops.
+                    self.session
+                        .gestures
+                        .lock()
+                        .insert((target.clone(), session_id.clone()), stream);
+                }
+                (
+                    DeviceIpcRequest::HumanGestureEnd { target, session_id, .. },
+                    DeviceIpcResponse::ControlTransition(_),
+                ) => {
+                    self.session
+                        .gestures
+                        .lock()
+                        .remove(&(target.clone(), session_id.clone()));
+                }
+                (_, DeviceIpcResponse::Lease(lease)) if self.runtime_instance.is_some() => {
+                    self.session.leases.lock().insert(lease.lease_id, lease.clone());
+                }
+                (DeviceIpcRequest::ReleaseLease { lease_id, .. }, DeviceIpcResponse::LeaseReleased) => {
+                    self.session.leases.lock().remove(lease_id);
+                }
+                _ => {}
+            }
+            Ok(response)
         };
         match tokio::time::timeout(self.timeout, fut).await {
             Ok(res) => res,
             Err(_) => {
-                if sent.load(std::sync::atomic::Ordering::Acquire) {
+                if sent {
                     Err(DeviceError::DeliveryUnknownAfterSend {
                         message: format!(
                             "{op_label}: device IPC timed out awaiting receipt after send"
@@ -1047,6 +1447,16 @@ impl DeviceIpcClient {
         owner_id: impl Into<String>,
         override_soft_takeover: bool,
     ) -> Result<DeviceLease, DeviceError> {
+        self.claim_with_policy(target_keys, owner_id, Some(override_soft_takeover))
+            .await
+    }
+
+    pub async fn claim_with_policy(
+        &self,
+        target_keys: Vec<String>,
+        owner_id: impl Into<String>,
+        soft_override: Option<bool>,
+    ) -> Result<DeviceLease, DeviceError> {
         let owner_id = owner_id.into();
         let label = format!("claim(owner={owner_id})");
         let resp = self
@@ -1055,7 +1465,8 @@ impl DeviceIpcClient {
                 DeviceIpcRequest::Claim {
                     target_keys,
                     owner_id,
-                    override_soft_takeover,
+                    override_soft_takeover: soft_override.unwrap_or(false),
+                    use_domain_policy: soft_override.is_none(),
                 },
             )
             .await?;
@@ -1069,15 +1480,115 @@ impl DeviceIpcClient {
     }
 
     pub async fn release_lease(&self, lease_id: u64) -> Result<(), DeviceError> {
+        self.release_lease_checked(lease_id, None, None).await
+    }
+
+    /// R6-02: Release a lease carrying its exact `runtime_instance` and `owner_id`.
+    pub async fn release_lease_for(&self, lease: &DeviceLease) -> Result<(), DeviceError> {
+        self.release_lease_checked(
+            lease.lease_id,
+            Some(lease.runtime_instance),
+            Some(lease.owner_id.clone()),
+        )
+        .await
+    }
+
+    pub async fn release_lease_checked(
+        &self,
+        lease_id: u64,
+        runtime_instance: Option<Uuid>,
+        owner_id: Option<String>,
+    ) -> Result<(), DeviceError> {
         let label = format!("release_lease(lease_id={lease_id})");
         let resp = self
-            .exchange_mutating(&label, DeviceIpcRequest::ReleaseLease { lease_id })
+            .exchange_mutating(
+                &label,
+                DeviceIpcRequest::ReleaseLease {
+                    lease_id,
+                    runtime_instance,
+                    owner_id,
+                },
+            )
             .await?;
         match resp {
             DeviceIpcResponse::LeaseReleased => Ok(()),
             DeviceIpcResponse::Error(err) => Err(err),
             other => Err(DeviceError::AdapterFailure {
                 message: format!("unexpected release_lease response: {other:?}"),
+            }),
+        }
+    }
+
+    pub async fn human_preempt_begin(
+        &self,
+        target: impl Into<String>,
+        session_id: impl Into<String>,
+        owner_id: impl Into<String>,
+        cause: Option<String>,
+    ) -> Result<ControlTransitionReceipt, DeviceError> {
+        let target = target.into();
+        let label = format!("human_preempt_begin(target={target})");
+        let resp = self
+            .exchange_mutating(
+                &label,
+                DeviceIpcRequest::HumanPreemptBegin {
+                    target,
+                    session_id: session_id.into(),
+                    owner_id: owner_id.into(),
+                    cause,
+                },
+            )
+            .await?;
+        match resp {
+            DeviceIpcResponse::ControlTransition(r) => Ok(r),
+            DeviceIpcResponse::Error(err) => Err(err),
+            other => Err(DeviceError::AdapterFailure {
+                message: format!("unexpected human_preempt_begin response: {other:?}"),
+            }),
+        }
+    }
+
+    pub async fn human_gesture_end(
+        &self,
+        target: impl Into<String>,
+        session_id: impl Into<String>,
+        cause: Option<String>,
+    ) -> Result<ControlTransitionReceipt, DeviceError> {
+        let target = target.into();
+        let label = format!("human_gesture_end(target={target})");
+        let resp = self
+            .exchange_mutating(
+                &label,
+                DeviceIpcRequest::HumanGestureEnd {
+                    target,
+                    session_id: session_id.into(),
+                    cause,
+                },
+            )
+            .await?;
+        match resp {
+            DeviceIpcResponse::ControlTransition(r) => Ok(r),
+            DeviceIpcResponse::Error(err) => Err(err),
+            other => Err(DeviceError::AdapterFailure {
+                message: format!("unexpected human_gesture_end response: {other:?}"),
+            }),
+        }
+    }
+
+    pub async fn retry_release_inputs(
+        &self,
+        target: impl Into<String>,
+    ) -> Result<Vec<String>, DeviceError> {
+        let target = target.into();
+        let label = format!("retry_release_inputs(target={target})");
+        let resp = self
+            .exchange_mutating(&label, DeviceIpcRequest::RetryReleaseInputs { target })
+            .await?;
+        match resp {
+            DeviceIpcResponse::ReleasedAdapters(adapters) => Ok(adapters),
+            DeviceIpcResponse::Error(err) => Err(err),
+            other => Err(DeviceError::AdapterFailure {
+                message: format!("unexpected retry_release_inputs response: {other:?}"),
             }),
         }
     }
@@ -1121,9 +1632,24 @@ impl DeviceIpcClient {
     /// ([`DeviceError::TransportBeforeDispatch`]) from post-send lost-receipt ambiguity
     /// ([`DeviceError::DeliveryUnknownAfterSend`]) (F05).
     pub async fn act(&self, envelope: ActionEnvelope) -> Result<ActionReceipt, DeviceError> {
+        self.act_with_origin(envelope, ActorOrigin::Agent).await
+    }
+
+    /// Preview input explicitly selects `Human`; a host token alone never changes origin.
+    pub async fn act_with_origin(
+        &self,
+        envelope: ActionEnvelope,
+        origin: ActorOrigin,
+    ) -> Result<ActionReceipt, DeviceError> {
         let label = format!("act(call_id={})", envelope.call_id);
         let resp = self
-            .exchange_mutating(&label, DeviceIpcRequest::Act { envelope })
+            .exchange_mutating(
+                &label,
+                DeviceIpcRequest::Act {
+                    envelope,
+                    actor_origin: Some(origin),
+                },
+            )
             .await?;
         match resp {
             DeviceIpcResponse::ActReceipt(r) => Ok(r),
@@ -1310,6 +1836,12 @@ impl DeviceIpcClient {
         after_rev: u64,
         scope: CatalogScope,
     ) -> Result<tokio::sync::mpsc::Receiver<WatchEvent>, DeviceError> {
+        let _op = self.session.tasks.token();
+        if self.session.stop.is_cancelled() {
+            return Err(DeviceError::Cancelled {
+                reason: "device client disposed".into(),
+            });
+        }
         let mut stream = local_transport::connect(&self.endpoint)
             .await
             .map_err(|e| DeviceError::TransportBeforeDispatch {
@@ -1317,6 +1849,7 @@ impl DeviceIpcClient {
             })?;
         let wire = DeviceIpcWireRequest {
             protocol_version: self.protocol_version,
+            runtime_instance: self.runtime_instance,
             request: DeviceIpcRequest::Watch { after_rev, scope },
             host_token: self.host_token.clone(),
         };
@@ -1326,20 +1859,25 @@ impl DeviceIpcClient {
                 message: e.to_string(),
             })?;
         let (tx, rx) = tokio::sync::mpsc::channel(64);
-        tokio::spawn(async move {
+        let client = self.clone();
+        let stop = self.session.stop.clone();
+        self.session.tasks.spawn(async move {
             loop {
                 let frame = tokio::select! {
                     biased;
+                    () = stop.cancelled() => break,
                     () = tx.closed() => break,
                     frame = local_transport::receive_msgpack::<DeviceIpcResponse>(&mut stream, MAX_RESPONSE) => frame,
                 };
                 let Ok(DeviceIpcResponse::WatchEvent(ev)) = frame else {
                     break;
                 };
-                if tx.send(ev).await.is_err() {
-                    break;
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    result = tx.send(ev) => if result.is_err() { break; },
                 }
             }
+            client.drain_stream(&mut stream).await;
         });
         Ok(rx)
     }
@@ -1350,6 +1888,22 @@ impl DeviceIpcClient {
         binding: Binding,
         offer: ScreenOffer,
     ) -> Result<(ScreenReady, tokio::sync::mpsc::Receiver<ScreenEvent>), DeviceError> {
+        self.subscribe_screen_for_session(binding, offer, None).await
+    }
+
+    /// Bind the screen lifetime to the corresponding `human_preempt_begin` session.
+    pub async fn subscribe_screen_for_session(
+        &self,
+        binding: Binding,
+        offer: ScreenOffer,
+        session_id: Option<String>,
+    ) -> Result<(ScreenReady, tokio::sync::mpsc::Receiver<ScreenEvent>), DeviceError> {
+        let _op = self.session.tasks.token();
+        if self.session.stop.is_cancelled() {
+            return Err(DeviceError::Cancelled {
+                reason: "device client disposed".into(),
+            });
+        }
         let channel_cap = offer.max_buffered_frames.max(1);
         let mut stream = local_transport::connect(&self.endpoint)
             .await
@@ -1358,7 +1912,12 @@ impl DeviceIpcClient {
             })?;
         let wire = DeviceIpcWireRequest {
             protocol_version: self.protocol_version,
-            request: DeviceIpcRequest::SubscribeScreen { binding, offer },
+            runtime_instance: self.runtime_instance,
+            request: DeviceIpcRequest::SubscribeScreen {
+                binding,
+                offer,
+                session_id,
+            },
             host_token: self.host_token.clone(),
         };
         local_transport::send_msgpack(&mut stream, &wire, MAX_REQUEST)
@@ -1382,10 +1941,13 @@ impl DeviceIpcClient {
             }
         };
         let (tx, rx) = tokio::sync::mpsc::channel(channel_cap);
-        tokio::spawn(async move {
+        let client = self.clone();
+        let stop = self.session.stop.clone();
+        self.session.tasks.spawn(async move {
             loop {
                 let frame = tokio::select! {
                     biased;
+                    () = stop.cancelled() => break,
                     () = tx.closed() => break,
                     frame = local_transport::receive_msgpack::<DeviceIpcResponse>(&mut stream, MAX_RESPONSE) => frame,
                 };
@@ -1405,10 +1967,12 @@ impl DeviceIpcClient {
                     WireScreenStreamFrame::Closed { reason } => ScreenEvent::Closed { reason },
                     WireScreenStreamFrame::Ready(_) => continue,
                 };
-                if tx.send(ev).await.is_err() {
-                    break;
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    result = tx.send(ev) => if result.is_err() { break; },
                 }
             }
+            client.drain_stream(&mut stream).await;
         });
         Ok((ready, rx))
     }

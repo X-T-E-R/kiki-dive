@@ -15,7 +15,7 @@ use cua_contract::{
 };
 use cua_devices_remote::error::RemoteDriverError;
 use cua_devices_remote::pve_qmp::PveQmpBridge;
-use cua_devices_remote::rfb::scancode::normalize_rfb_key_chord;
+use cua_devices_remote::rfb::scancode::{normalize_rfb_key_chord, resolve_key_token};
 use cua_devices_remote::rfb::{
     DirtyRect, DirtyRectFrameOptions, DirtyRectRef, DirtyRegion, FramebufferDeltaView,
     PveGuestCapabilities, RfbAction, RfbActionBatch, RfbClient, RfbSessionInfo,
@@ -26,7 +26,7 @@ use cua_devices_remote::types::{
     CanonicalRouteIdentity, ConnectionPhase as RemoteConnectionPhase, SecretString,
     parse_vnc_endpoint_host_port, validate_ssh_host_alias,
 };
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, join_all};
 use parking_lot::Mutex as SyncMutex;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -502,6 +502,9 @@ pub struct RfbPveDeviceAdapter {
     /// and alias keys connected with explicit `address`/`ssh_host`).
     bound_routes: Arc<SyncMutex<HashMap<String, CanonicalRouteIdentity>>>,
     capture_queues: Arc<SyncMutex<HashMap<CanonicalRouteIdentity, RfbCaptureQueue>>>,
+    /// Per-route last write-step `frame_seq` barrier so active post-action `observe` never
+    /// promotes a pre-action cached framebuffer into fresh post-action evidence (R3-02).
+    action_barriers: Arc<SyncMutex<HashMap<CanonicalRouteIdentity, u64>>>,
     obs_seq: AtomicU64,
 }
 
@@ -550,6 +553,7 @@ impl RfbPveDeviceAdapter {
             config,
             bound_routes: Arc::new(SyncMutex::new(HashMap::new())),
             capture_queues: Arc::new(SyncMutex::new(HashMap::new())),
+            action_barriers: Arc::new(SyncMutex::new(HashMap::new())),
             obs_seq: AtomicU64::new(0),
         }
     }
@@ -635,15 +639,35 @@ impl RfbPveDeviceAdapter {
         }
 
         if strip_prefix_ascii_ci(target_key, "vnc:").is_some() {
+            // R3-06: Preserve explicit `@ssh:<host>` tunnel context declared on `target_key`
+            // whenever `address` overrides only the endpoint host:port without supplying `ssh_host`.
+            let key_ssh_host = match CanonicalRouteIdentity::parse_target_id(target_key) {
+                Ok(CanonicalRouteIdentity::SshTunnelVnc { ssh_host, .. }) => Some(ssh_host),
+                _ => None,
+            };
             let base_route = match addr_override {
                 Some(addr) if strip_prefix_ascii_ci(addr, "vnc:").is_some() => {
-                    CanonicalRouteIdentity::parse_target_id(addr)
-                        .map_err(Self::map_remote_error)?
+                    let parsed = CanonicalRouteIdentity::parse_target_id(addr)
+                        .map_err(Self::map_remote_error)?;
+                    let explicit_direct = addr.to_ascii_lowercase().contains("@direct");
+                    if !explicit_direct
+                        && matches!(parsed, CanonicalRouteIdentity::DirectVnc { .. })
+                        && let Some(ref key_ssh) = key_ssh_host
+                    {
+                        Self::apply_ssh_override(parsed, Some(key_ssh.as_str()))?
+                    } else {
+                        parsed
+                    }
                 }
                 Some(addr) => {
                     let (host, port) = parse_vnc_endpoint_host_port(addr, 5900)
                         .map_err(Self::map_remote_error)?;
-                    CanonicalRouteIdentity::DirectVnc { host, port }
+                    let direct = CanonicalRouteIdentity::DirectVnc { host, port };
+                    if let Some(ref key_ssh) = key_ssh_host {
+                        Self::apply_ssh_override(direct, Some(key_ssh.as_str()))?
+                    } else {
+                        direct
+                    }
                 }
                 None => mgr.resolve_route(target_key).map_err(Self::map_remote_error)?,
             };
@@ -655,25 +679,33 @@ impl RfbPveDeviceAdapter {
         })
     }
 
+    /// Resolve a target key against active canonical routes first so bare short names
+    /// (e.g. `vnc:host:5900`) NEVER bypass ambiguity checks via `bound_routes` when both a
+    /// direct VNC session and an SSH-tunneled VNC session exist for the same address (R3-06).
+    fn resolve_route_strict(&self, target_key: &str) -> Result<CanonicalRouteIdentity, DeviceError> {
+        let active = self.manager.active_routes();
+        match CanonicalRouteIdentity::resolve_known(target_key, &active) {
+            Ok(route) => Ok(route.clone()),
+            Err(RemoteDriverError::NotFound(_)) => {
+                if let Some(bound) = self.bound_routes.lock().get(target_key).cloned() {
+                    return Ok(bound);
+                }
+                self.manager
+                    .resolve_route(target_key)
+                    .map_err(Self::map_remote_error)
+            }
+            // Ambiguous bare short name or invalid syntax MUST fail closed and surface candidates.
+            Err(err) => Err(Self::map_remote_error(err)),
+        }
+    }
+
     /// Resolve the single active canonical route + client for `target_key` with NO direct fallback
-    /// guessing (S01).
+    /// guessing (S01 + R3-06).
     fn resolve_active_client(
         &self,
         target_key: &str,
     ) -> Result<(CanonicalRouteIdentity, Arc<RfbClient<RfbStream>>), DeviceError> {
-        let bound = self.bound_routes.lock().get(target_key).cloned();
-        if let Some(route) = bound {
-            if let Some(client) = self.manager.client(&route) {
-                return Ok((route, client));
-            }
-            return Err(DeviceError::TargetNotFound {
-                target: target_key.to_owned(),
-            });
-        }
-        let route = self
-            .manager
-            .resolve_route(target_key)
-            .map_err(Self::map_remote_error)?;
+        let route = self.resolve_route_strict(target_key)?;
         let client = self
             .manager
             .client(&route)
@@ -696,8 +728,64 @@ impl RfbPveDeviceAdapter {
         format!("{}#{}", info.route.target_id(), info.generation)
     }
 
+    /// Projects truthful ASCII and Unicode text-input capabilities and degradation reasons
+    /// onto `usable` / `blocked_by` from live RFB ExtendedClipboard and PVE QMP/QGA probes (R3-09).
+    fn project_text_input_caps(
+        route: &CanonicalRouteIdentity,
+        supports: &cua_devices_remote::rfb::RfbSupports,
+        pve_caps: Option<&PveGuestCapabilities>,
+        has_pve_bridge: bool,
+        usable: &mut Vec<String>,
+        blocked: &mut BTreeMap<String, String>,
+    ) {
+        if !usable.iter().any(|c| c == "text_ascii") {
+            usable.push("text_ascii".to_owned());
+        }
+        let ext_clip_ready = supports.extended_clipboard && supports.unicode_clipboard;
+        match route {
+            CanonicalRouteIdentity::PveVncProxy { .. } => {
+                let Some(caps) = pve_caps else {
+                    blocked.insert(
+                        "text_unicode".to_owned(),
+                        "pve_capabilities_unprobed: QMP/QGA guest capabilities have not been probed"
+                            .to_owned(),
+                    );
+                    return;
+                };
+                if ext_clip_ready && caps.vdagent_configured && caps.vdagent_connected {
+                    usable.push("text_unicode".to_owned());
+                } else if caps.qga_available && has_pve_bridge {
+                    usable.push("text_unicode".to_owned());
+                } else {
+                    let detail = if caps.qga_available && !has_pve_bridge {
+                        "unicode_input_unsupported: qga_available_but_bridge_missing".to_owned()
+                    } else {
+                        format!(
+                            "unicode_input_unsupported: rfb_extended_clipboard={ext_clip_ready}, vdagent_configured={}, vdagent_connected={}, qga_available={}",
+                            caps.vdagent_configured, caps.vdagent_connected, caps.qga_available
+                        )
+                    };
+                    blocked.insert("text_unicode".to_owned(), detail);
+                }
+            }
+            CanonicalRouteIdentity::DirectVnc { .. }
+            | CanonicalRouteIdentity::SshTunnelVnc { .. } => {
+                if ext_clip_ready {
+                    usable.push("text_unicode".to_owned());
+                } else {
+                    blocked.insert(
+                        "text_unicode".to_owned(),
+                        "unicode_input_unsupported: extended_clipboard_not_negotiated".to_owned(),
+                    );
+                }
+            }
+        }
+    }
+
     fn project_session_state(
         info: Option<&RfbSessionInfo>,
+        pve_caps: Option<&PveGuestCapabilities>,
+        has_pve_bridge: bool,
     ) -> (
         TargetPresence,
         ConnectionPhase,
@@ -732,18 +820,30 @@ impl RfbPveDeviceAdapter {
         // generation; `runtime::apply_adapter_discovery` preserves per-target
         // generation whenever `live_ref` (`<route>#<mgr_gen>`) is unchanged.
         match info.phase {
-            RemoteConnectionPhase::Ready if info.ready => (
-                TargetPresence::Online,
-                ConnectionPhase::Ready,
-                1,
-                geometry,
-                vec![
+            RemoteConnectionPhase::Ready if info.ready => {
+                let mut usable = vec![
                     "observe".to_owned(),
                     "act".to_owned(),
                     "stream".to_owned(),
-                ],
-                BTreeMap::new(),
-            ),
+                ];
+                let mut blocked = BTreeMap::new();
+                Self::project_text_input_caps(
+                    &info.route,
+                    &info.supports,
+                    pve_caps,
+                    has_pve_bridge,
+                    &mut usable,
+                    &mut blocked,
+                );
+                (
+                    TargetPresence::Online,
+                    ConnectionPhase::Ready,
+                    1,
+                    geometry,
+                    usable,
+                    blocked,
+                )
+            }
             RemoteConnectionPhase::Verifying => {
                 let mut b = BTreeMap::new();
                 b.insert("act".to_owned(), "awaiting_real_pixel_frame".to_owned());
@@ -973,6 +1073,19 @@ impl RfbPveDeviceAdapter {
                     keys: keys.join("+"),
                 }])
             }
+            ActionStep::KeyDown { key } | ActionStep::KeyUp { key } => {
+                let down = matches!(step, ActionStep::KeyDown { .. });
+                let mut keys = resolve_key_token(key)
+                    .map_err(|err| ("invalid_input".to_owned(), err.to_string()))?;
+                if !down {
+                    keys.reverse();
+                }
+                Ok(keys.into_iter().map(|k| RfbAction::RawKey {
+                    down,
+                    keysym: k.keysym,
+                    xt_scancode: k.xt_scancode,
+                }).collect())
+            }
             ActionStep::HoldKey { key, duration_ms } => Ok(vec![RfbAction::HoldKey {
                 keys: key.clone(),
                 duration_ms: *duration_ms,
@@ -1029,27 +1142,21 @@ impl DeviceAdapter for RfbPveDeviceAdapter {
     }
 
     fn resolved_input_domains(&self, target_key: &str) -> Option<Vec<PhysicalDomainKey>> {
-        if let Some(route) = self.bound_routes.lock().get(target_key).cloned() {
-            return Some(canonical_domains_for_target(&route.target_id()));
-        }
-        if let Ok(devs) = self.store.load_devices()
-            && let Some(dev) = devs.into_iter().find(|d| d.key == target_key)
-            && let Some(route) = Self::saved_route_for_device(&self.manager, &dev)
+        // A parseable VNC alias is not evidence of a live route: an unqualified
+        // name also parses as a literal host on the default port.
+        let mut route = self.resolve_route_strict(target_key).ok();
+        if !route.as_ref().is_some_and(|r| self.manager.is_connected(r))
+            && let Ok(devices) = self.store.load_devices()
+            && let Some(saved) = devices.iter().find(|dev| dev.key == target_key)
+            && let Some(endpoint) = Self::saved_route_for_device(&self.manager, saved)
         {
-            return Some(canonical_domains_for_target(&route.target_id()));
+            route = Some(endpoint);
         }
-        self.manager
-            .resolve_route(target_key)
-            .ok()
-            .map(|route| canonical_domains_for_target(&route.target_id()))
+        route.map(|r| canonical_domains_for_target(&r.target_id()))
     }
 
     fn has_active_session(&self, target_key: &str) -> bool {
-        let bound = self.bound_routes.lock().get(target_key).cloned();
-        if let Some(route) = bound {
-            return self.manager.client(&route).is_some_and(|c| c.is_connected());
-        }
-        if let Ok(route) = self.manager.resolve_route(target_key) {
+        if let Ok(route) = self.resolve_route_strict(target_key) {
             return self.manager.client(&route).is_some_and(|c| c.is_connected());
         }
         false
@@ -1092,8 +1199,15 @@ impl DeviceAdapter for RfbPveDeviceAdapter {
                     }
                     None => None,
                 };
+                let pve_caps = route
+                    .as_ref()
+                    .and_then(|r| self.manager.pve_guest_capabilities(r));
                 let (presence, phase, generation, geom, usable, blocked) =
-                    Self::project_session_state(info.as_ref());
+                    Self::project_session_state(
+                        info.as_ref(),
+                        pve_caps.as_ref(),
+                        self.pve_bridge.is_some(),
+                    );
                 let kind = if strip_prefix_ascii_ci(&dev.key, "pve:").is_some() {
                     DeviceKind::PveVm
                 } else {
@@ -1126,6 +1240,8 @@ impl DeviceAdapter for RfbPveDeviceAdapter {
                             "observe".to_owned(),
                             "act".to_owned(),
                             "stream".to_owned(),
+                            "text_ascii".to_owned(),
+                            "text_unicode".to_owned(),
                         ],
                         usable,
                         blocked_by: blocked,
@@ -1148,8 +1264,13 @@ impl DeviceAdapter for RfbPveDeviceAdapter {
                 if let Some(info) = self.manager.session_info(route).await {
                     covered_routes.insert(route.clone());
                     covered_keys.insert(key.clone());
+                    let pve_caps = self.manager.pve_guest_capabilities(route);
                     let (presence, phase, generation, geom, usable, blocked) =
-                        Self::project_session_state(Some(&info));
+                        Self::project_session_state(
+                            Some(&info),
+                            pve_caps.as_ref(),
+                            self.pve_bridge.is_some(),
+                        );
                     let kind = match route {
                         CanonicalRouteIdentity::PveVncProxy { .. } => DeviceKind::PveVm,
                         _ => DeviceKind::VncDesktop,
@@ -1180,6 +1301,8 @@ impl DeviceAdapter for RfbPveDeviceAdapter {
                                 "observe".to_owned(),
                                 "act".to_owned(),
                                 "stream".to_owned(),
+                                "text_ascii".to_owned(),
+                                "text_unicode".to_owned(),
                             ],
                             usable,
                             blocked_by: blocked,
@@ -1203,8 +1326,13 @@ impl DeviceAdapter for RfbPveDeviceAdapter {
                     continue;
                 }
                 if let Some(info) = self.manager.session_info(&route).await {
+                    let pve_caps = self.manager.pve_guest_capabilities(&route);
                     let (presence, phase, generation, geom, usable, blocked) =
-                        Self::project_session_state(Some(&info));
+                        Self::project_session_state(
+                            Some(&info),
+                            pve_caps.as_ref(),
+                            self.pve_bridge.is_some(),
+                        );
                     let kind = match route {
                         CanonicalRouteIdentity::PveVncProxy { .. } => DeviceKind::PveVm,
                         _ => DeviceKind::VncDesktop,
@@ -1235,6 +1363,8 @@ impl DeviceAdapter for RfbPveDeviceAdapter {
                                 "observe".to_owned(),
                                 "act".to_owned(),
                                 "stream".to_owned(),
+                                "text_ascii".to_owned(),
+                                "text_unicode".to_owned(),
                             ],
                             usable,
                             blocked_by: blocked,
@@ -1357,7 +1487,8 @@ impl DeviceAdapter for RfbPveDeviceAdapter {
             }
 
             self.capture_queues.lock().remove(&route);
-            self.bound_routes.lock().insert(key.clone(), route);
+            self.action_barriers.lock().remove(&route);
+            self.bound_routes.lock().insert(key.clone(), route.clone());
             let geom = (info.width > 0 && info.height > 0).then(|| {
                 build_target_geometry(
                     u32::from(info.width),
@@ -1367,6 +1498,21 @@ impl DeviceAdapter for RfbPveDeviceAdapter {
                     (info.geometry_rev as u32).max(1),
                 )
             });
+            let mut usable_caps = vec![
+                "observe".to_owned(),
+                "act".to_owned(),
+                "stream".to_owned(),
+            ];
+            let mut blocked_by = BTreeMap::new();
+            let pve_caps = self.manager.pve_guest_capabilities(&route);
+            Self::project_text_input_caps(
+                &route,
+                &info.supports,
+                pve_caps.as_ref(),
+                self.pve_bridge.is_some(),
+                &mut usable_caps,
+                &mut blocked_by,
+            );
 
             Ok(AdapterConnectOutput {
                 live_ref: Some(Self::live_ref_for_info(&info)),
@@ -1376,13 +1522,11 @@ impl DeviceAdapter for RfbPveDeviceAdapter {
                     "observe".to_owned(),
                     "act".to_owned(),
                     "stream".to_owned(),
+                    "text_ascii".to_owned(),
+                    "text_unicode".to_owned(),
                 ],
-                usable_caps: vec![
-                    "observe".to_owned(),
-                    "act".to_owned(),
-                    "stream".to_owned(),
-                ],
-                blocked_by: BTreeMap::new(),
+                usable_caps,
+                blocked_by,
             })
         })
     }
@@ -1394,15 +1538,23 @@ impl DeviceAdapter for RfbPveDeviceAdapter {
     ) -> BoxFuture<'_, Result<(), DeviceError>> {
         let key = target_key.to_owned();
         Box::pin(async move {
-            // S01: Disconnect ONLY the single canonical route bound to `key` (or resolved
-            // via donor `resolve_route`), never guessing a second direct route.
-            let bound = self.bound_routes.lock().remove(&key);
-            let route = match bound {
-                Some(r) => Some(r),
-                None => self.manager.resolve_route(&key).ok(),
+            // S01 + R3-06: Resolve via strict canonical route check first so an ambiguous
+            // bare short name NEVER silently disconnects one of two coexisting routes.
+            let active = self.manager.active_routes();
+            let route = match CanonicalRouteIdentity::resolve_known(&key, &active) {
+                Ok(r) => Some(r.clone()),
+                Err(RemoteDriverError::NotFound(_)) => {
+                    let bound = self.bound_routes.lock().remove(&key);
+                    bound.or_else(|| self.manager.resolve_route(&key).ok())
+                }
+                Err(err) => return Err(Self::map_remote_error(err)),
             };
             if let Some(route) = route {
+                self.bound_routes
+                    .lock()
+                    .retain(|k, r| k != &key && r != &route);
                 self.capture_queues.lock().remove(&route);
+                self.action_barriers.lock().remove(&route);
                 self.manager
                     .disconnect_shared(&route)
                     .await
@@ -1427,6 +1579,11 @@ impl DeviceAdapter for RfbPveDeviceAdapter {
                 });
             }
             let (route, client) = self.resolve_active_client(&key)?;
+            let barrier_seq = if opts.passive {
+                None
+            } else {
+                self.action_barriers.lock().get(&route).copied()
+            };
             // F04: Actively request an incremental RFB framebuffer update so JPEG/PNG-only
             // polling subscribers (or after closing RectV1 while JPEG remains active) keep
             // receiving fresh frames instead of freezing on the initial cached framebuffer.
@@ -1452,74 +1609,101 @@ impl DeviceAdapter for RfbPveDeviceAdapter {
                     }
                 }
                 ok
+            } else if barrier_seq.is_some() {
+                // R3-02: After a write action, always issue a fresh incremental update request
+                // even if an earlier static observe left a sentinel `0` in the capture queue,
+                // so RFC 6143 servers that already dropped/coalesced the pre-action request
+                // deliver the post-action framebuffer update.
+                client.request_update(true).await.is_ok()
             } else {
                 // An unacknowledged observe-triggered incremental update is already in
                 // flight on this connection; reuse it directly to preserve a strict 1:1
                 // correspondence between wire requests and `RfbCaptureQueue::pending`.
                 client.is_connected()
             };
-            let (fb_width, fb_height, fb_geom_rev, fb_frame_seq, fb_rgba) = if update_sent {
-                let wait_timeout = self
-                    .config
-                    .frame_wait_timeout
-                    .min(Duration::from_millis(120));
-                let refreshed = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        return Err(DeviceError::Cancelled {
-                            reason: "rfb observe cancelled".to_owned(),
-                        });
+            let wait_after_seq = barrier_seq.unwrap_or(prev_seq);
+            let (fb_width, fb_height, fb_geom_rev, fb_frame_seq, fb_updated_at_ms, fb_rgba) =
+                if update_sent {
+                    let wait_timeout = self
+                        .config
+                        .frame_wait_timeout
+                        .min(Duration::from_millis(120));
+                    let refreshed = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            return Err(DeviceError::Cancelled {
+                                reason: "rfb observe cancelled".to_owned(),
+                            });
+                        }
+                        frame = client.wait_for_frame_after_with(wait_after_seq, wait_timeout, |view| {
+                            (
+                                view.width,
+                                view.height,
+                                view.geometry_rev,
+                                view.frame_seq,
+                                view.updated_at_ms,
+                                view.rgba.to_vec(),
+                            )
+                        }) => frame,
+                    };
+                    match refreshed {
+                        Some(new_fb) => {
+                            let mut queues = self.capture_queues.lock();
+                            queues.entry(route.clone()).or_default().sync_observed(new_fb.3);
+                            new_fb
+                        }
+                        None => {
+                            let cur = client
+                                .with_framebuffer(|rgba, meta| {
+                                    (
+                                        meta.width,
+                                        meta.height,
+                                        meta.geometry_rev,
+                                        meta.frame_seq,
+                                        meta.updated_at_ms,
+                                        rgba.to_vec(),
+                                    )
+                                })
+                                .await;
+                            let mut queues = self.capture_queues.lock();
+                            queues.entry(route.clone()).or_default().sync_observed(cur.3);
+                            cur
+                        }
                     }
-                    frame = client.wait_for_frame_after_with(prev_seq, wait_timeout, |view| {
-                        (
-                            view.width,
-                            view.height,
-                            view.geometry_rev,
-                            view.frame_seq,
-                            view.rgba.to_vec(),
-                        )
-                    }) => frame,
+                } else {
+                    client
+                        .with_framebuffer(|rgba, meta| {
+                            (
+                                meta.width,
+                                meta.height,
+                                meta.geometry_rev,
+                                meta.frame_seq,
+                                meta.updated_at_ms,
+                                rgba.to_vec(),
+                            )
+                        })
+                        .await
                 };
-                match refreshed {
-                    Some(new_fb) => {
-                        let mut queues = self.capture_queues.lock();
-                        queues.entry(route).or_default().sync_observed(new_fb.3);
-                        new_fb
-                    }
-                    None => {
-                        let cur = client
-                            .with_framebuffer(|rgba, meta| {
-                                (
-                                    meta.width,
-                                    meta.height,
-                                    meta.geometry_rev,
-                                    meta.frame_seq,
-                                    rgba.to_vec(),
-                                )
-                            })
-                            .await;
-                        let mut queues = self.capture_queues.lock();
-                        queues.entry(route).or_default().sync_observed(cur.3);
-                        cur
-                    }
-                }
-            } else {
-                client
-                    .with_framebuffer(|rgba, meta| {
-                        (
-                            meta.width,
-                            meta.height,
-                            meta.geometry_rev,
-                            meta.frame_seq,
-                            rgba.to_vec(),
-                        )
-                    })
-                    .await
-            };
             if !client.is_ready().await || fb_width == 0 || fb_height == 0 || fb_rgba.is_empty() {
                 return Err(DeviceError::AdapterFailure {
                     message: format!("RFB session '{key}' has no ready framebuffer yet"),
                 });
+            }
+            // R3-02: If an active post-action frame barrier is armed and no newer framebuffer
+            // update (`frame_seq > barrier_seq`) arrived before timeout, refuse to disguise the
+            // stale pre-action framebuffer as fresh post-action evidence.
+            if let Some(b_seq) = barrier_seq {
+                if fb_frame_seq <= b_seq {
+                    return Err(DeviceError::AdapterFailure {
+                        message: format!(
+                            "post_action_frame_stale: RFB session '{key}' received no framebuffer update after action (barrier_seq={b_seq}, current_seq={fb_frame_seq})"
+                        ),
+                    });
+                }
+                let mut barriers = self.action_barriers.lock();
+                if barriers.get(&route).copied() == Some(b_seq) {
+                    barriers.remove(&route);
+                }
             }
             let encoded = encode_rgba_for_observe(
                 fb_rgba,
@@ -1539,10 +1723,17 @@ impl DeviceAdapter for RfbPveDeviceAdapter {
             } else {
                 self.obs_seq.fetch_add(1, Ordering::Relaxed) + 1
             };
+            // R3-02: Preserve the framebuffer's real last-update timestamp instead of
+            // overwriting a cached/unchanged frame with `now_unix_ms()`.
+            let captured_at_ms = if fb_updated_at_ms > 0 {
+                fb_updated_at_ms
+            } else {
+                now_unix_ms()
+            };
             Ok(AdapterObserveOutput {
                 observation_id: obs_id,
                 source_seq: fb_frame_seq,
-                captured_at_ms: now_unix_ms(),
+                captured_at_ms,
                 encoding: encoded.encoding,
                 width: encoded.width,
                 height: encoded.height,
@@ -1929,11 +2120,12 @@ impl DeviceAdapter for RfbPveDeviceAdapter {
                 let _ = abort_tx.send(true);
             });
 
+            let owner = fence.as_ref().map(|f| f.owner_id.as_str());
             let mut completed = 0usize;
             let outcome = 'steps: {
                 for step in &steps_vec {
                     if cancel.is_cancelled() {
-                        let _ = client.release_all_inputs().await;
+                        let _ = client.release_inputs_for_owner(owner).await;
                         break 'steps AdapterStepOutcome::FailedBeforeDispatch {
                             completed_steps: completed,
                             error_code: "cancelled".to_owned(),
@@ -1943,7 +2135,7 @@ impl DeviceAdapter for RfbPveDeviceAdapter {
                     if let Some(ref f) = fence
                         && let Err(err) = f.verify_live()
                     {
-                        let _ = client.release_all_inputs().await;
+                        let _ = client.release_inputs_for_owner(owner).await;
                         break 'steps AdapterStepOutcome::FailedBeforeDispatch {
                             completed_steps: completed,
                             error_code: "lease_revoked".to_owned(),
@@ -1952,7 +2144,7 @@ impl DeviceAdapter for RfbPveDeviceAdapter {
                     }
 
                     if matches!(step, ActionStep::ReleaseAll) {
-                        if let Err(err) = client.release_all_inputs().await {
+                        if let Err(err) = client.release_inputs_for_owner(owner).await {
                             break 'steps AdapterStepOutcome::UncertainAfterDispatch {
                                 completed_steps: completed,
                                 first_unknown_step: completed,
@@ -1980,7 +2172,11 @@ impl DeviceAdapter for RfbPveDeviceAdapter {
                         }
                     };
 
-                    let batch = RfbActionBatch::new(rfb_actions);
+                    if !matches!(step, ActionStep::Wait { .. }) {
+                        let pre_seq = client.frame_seq().await;
+                        self.action_barriers.lock().insert(route.clone(), pre_seq);
+                    }
+                    let batch = RfbActionBatch { actions: rfb_actions, owner_id: owner.map(str::to_owned) };
                     let res = self
                         .manager
                         .execute_actions_with_abort(&route, &batch, abort_rx.clone())
@@ -2023,7 +2219,7 @@ impl DeviceAdapter for RfbPveDeviceAdapter {
                             };
                         }
                         Err(RemoteDriverError::UnknownDelivery { reason, .. }) => {
-                            let _ = client.release_all_inputs().await;
+                            let _ = client.release_inputs_for_owner(owner).await;
                             break 'steps AdapterStepOutcome::UncertainAfterDispatch {
                                 completed_steps: completed,
                                 first_unknown_step: completed,
@@ -2036,7 +2232,7 @@ impl DeviceAdapter for RfbPveDeviceAdapter {
                             };
                         }
                         Err(err) => {
-                            let _ = client.release_all_inputs().await;
+                            let _ = client.release_inputs_for_owner(owner).await;
                             break 'steps AdapterStepOutcome::UncertainAfterDispatch {
                                 completed_steps: completed,
                                 first_unknown_step: completed,
@@ -2065,14 +2261,15 @@ impl DeviceAdapter for RfbPveDeviceAdapter {
                 .into_iter()
                 .filter_map(|route| self.manager.client(&route))
                 .collect();
-            let mut first_err = None;
-            for client in clients {
-                if let Err(err) = client.release_all_inputs().await
-                    && first_err.is_none()
-                {
-                    first_err = Some(Self::map_remote_error(err));
-                }
-            }
+            // H3: Release all active RFB sessions concurrently so one slow/stalled
+            // remote server never blocks emergency key/button release on sibling sessions.
+            let results = join_all(clients.into_iter().map(|client| async move {
+                client.release_all_inputs().await
+            }))
+            .await;
+            let first_err = results
+                .into_iter()
+                .find_map(|res| res.err().map(Self::map_remote_error));
             match first_err {
                 Some(err) => Err(err),
                 None => Ok(()),
@@ -2083,30 +2280,29 @@ impl DeviceAdapter for RfbPveDeviceAdapter {
     fn release_inputs_for_target(
         &self,
         target_key: &str,
-        _owner_id: Option<&str>,
+        owner_id: Option<&str>,
     ) -> BoxFuture<'_, Result<(), DeviceError>> {
         let key = target_key.to_owned();
+        let owner = owner_id.map(str::to_owned);
         Box::pin(async move {
-            // F01: Release ONLY the single client bound to `key` (or whose canonical route
-            // matches `key`); NEVER disturb any other active RFB route or block behind
-            // another route's handshake.
-            let client = {
-                let bound = {
-                    let map = self.bound_routes.lock();
-                    map.get(&key).cloned().or_else(|| {
-                        map.values()
-                            .find(|r| r.target_id() == key)
-                            .cloned()
-                    })
-                };
-                let route = bound.or_else(|| self.manager.resolve_route(&key).ok());
-                route.and_then(|r| self.manager.client(&r))
+            // F01 + R3-06: Resolve via strict route lookup so an ambiguous bare short name
+            // never releases an unintended coexisting route.
+            let route = match self.resolve_route_strict(&key) {
+                Ok(r) => r,
+                Err(DeviceError::InvalidRequest { .. }) => {
+                    return Err(DeviceError::InvalidRequest {
+                        message: format!(
+                            "ambiguous RFB target key '{key}'; specify explicit @direct or @ssh:<host>"
+                        ),
+                    });
+                }
+                Err(_) => return Ok(()),
             };
-            let Some(client) = client else {
+            let Some(client) = self.manager.client(&route) else {
                 return Ok(());
             };
             client
-                .release_all_inputs()
+                .release_inputs_for_owner(owner.as_deref())
                 .await
                 .map_err(Self::map_remote_error)
         })
@@ -2326,5 +2522,543 @@ mod incremental_rect_v1_tests {
             build_rect_v1_packet_for_spec(&fb, None, 11, 1, 0, false, Some(valid_base), 5000)
                 .unwrap();
         assert!(reconnected.emitted_full_frame && reconnected.packet.header.is_full_frame());
+    }
+}
+
+#[cfg(test)]
+mod r3_rfb_closure_tests {
+    use super::*;
+    use crate::store::MemoryDeviceStore;
+    use cua_devices_remote::rfb::RfbSupports;
+    use cua_devices_remote::rfb::session::TunnelOpener;
+    use std::sync::atomic::{AtomicBool, AtomicU8};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn spawn_controllable_rfb_server(
+        allow_subsequent_frames: Arc<AtomicBool>,
+        pixel_fill: Arc<AtomicU8>,
+    ) -> (u16, tokio::task::JoinHandle<()>, tokio::sync::mpsc::UnboundedReceiver<(u8, u32)>) {
+        let (keys_tx, keys_rx) = tokio::sync::mpsc::unbounded_channel();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let allow_more = Arc::clone(&allow_subsequent_frames);
+                let fill = Arc::clone(&pixel_fill);
+                let keys_tx = keys_tx.clone();
+                tokio::spawn(async move {
+                    // RFB 3.8 handshake, SecurityType None (1)
+                    if stream.write_all(b"RFB 003.008\n").await.is_err() {
+                        return;
+                    }
+                    let mut client_ver = [0u8; 12];
+                    if stream.read_exact(&mut client_ver).await.is_err() {
+                        return;
+                    }
+                    if stream.write_all(&[1u8, 1u8]).await.is_err() {
+                        return;
+                    }
+                    let mut sec = [0u8; 1];
+                    if stream.read_exact(&mut sec).await.is_err() {
+                        return;
+                    }
+                    if stream.write_all(&0u32.to_be_bytes()).await.is_err() {
+                        return;
+                    }
+                    let mut shared_flag = [0u8; 1];
+                    if stream.read_exact(&mut shared_flag).await.is_err() {
+                        return;
+                    }
+                    // ServerInit: 8x8, 32bpp little-endian RGBX, name "mock"
+                    let mut init = Vec::new();
+                    init.extend_from_slice(&8u16.to_be_bytes());
+                    init.extend_from_slice(&8u16.to_be_bytes());
+                    init.extend_from_slice(&[
+                        32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0,
+                    ]);
+                    let name = b"mock";
+                    init.extend_from_slice(&(name.len() as u32).to_be_bytes());
+                    init.extend_from_slice(name);
+                    if stream.write_all(&init).await.is_err() {
+                        return;
+                    }
+
+                    let mut sent_initial = false;
+                    let mut hdr = [0u8; 1];
+                    while stream.read_exact(&mut hdr).await.is_ok() {
+                        match hdr[0] {
+                            0 => {
+                                // SetPixelFormat (19 bytes remaining)
+                                let mut buf = [0u8; 19];
+                                if stream.read_exact(&mut buf).await.is_err() {
+                                    break;
+                                }
+                            }
+                            2 => {
+                                // SetEncodings
+                                let mut pad_n = [0u8; 3];
+                                if stream.read_exact(&mut pad_n).await.is_err() {
+                                    break;
+                                }
+                                let n = u16::from_be_bytes([pad_n[1], pad_n[2]]) as usize;
+                                let mut encs = vec![0u8; n * 4];
+                                if stream.read_exact(&mut encs).await.is_err() {
+                                    break;
+                                }
+                            }
+                            3 => {
+                                // FramebufferUpdateRequest (9 bytes remaining)
+                                let mut req = [0u8; 9];
+                                if stream.read_exact(&mut req).await.is_err() {
+                                    break;
+                                }
+                                if !sent_initial || allow_more.load(Ordering::SeqCst) {
+                                    sent_initial = true;
+                                    let shade = fill.fetch_add(17, Ordering::SeqCst);
+                                    let mut msg = Vec::with_capacity(16 + 8 * 8 * 4);
+                                    msg.extend_from_slice(&[0u8, 0u8]);
+                                    msg.extend_from_slice(&1u16.to_be_bytes()); // 1 rect
+                                    msg.extend_from_slice(&0u16.to_be_bytes());
+                                    msg.extend_from_slice(&0u16.to_be_bytes());
+                                    msg.extend_from_slice(&8u16.to_be_bytes());
+                                    msg.extend_from_slice(&8u16.to_be_bytes());
+                                    msg.extend_from_slice(&0i32.to_be_bytes()); // Raw
+                                    for _ in 0..(8 * 8) {
+                                        msg.extend_from_slice(&[shade, shade, shade, 255]);
+                                    }
+                                    if stream.write_all(&msg).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            4 => {
+                                // KeyEvent (7 bytes remaining)
+                                let mut buf = [0u8; 7];
+                                if stream.read_exact(&mut buf).await.is_err() {
+                                    break;
+                                }
+                                let _ = keys_tx.send((buf[0], u32::from_be_bytes(buf[3..].try_into().unwrap())));
+                            }
+                            5 => {
+                                // PointerEvent (5 bytes remaining)
+                                let mut buf = [0u8; 5];
+                                if stream.read_exact(&mut buf).await.is_err() {
+                                    break;
+                                }
+                            }
+                            6 => {
+                                // ClientCutText
+                                let mut head = [0u8; 7];
+                                if stream.read_exact(&mut head).await.is_err() {
+                                    break;
+                                }
+                                let len = u32::from_be_bytes([head[3], head[4], head[5], head[6]])
+                                    as usize;
+                                let mut text = vec![0u8; len];
+                                if stream.read_exact(&mut text).await.is_err() {
+                                    break;
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                });
+            }
+        });
+        (port, handle, keys_rx)
+    }
+
+    #[tokio::test]
+    async fn d5_saved_vnc_alias_uses_stored_endpoint_unless_a_live_route_is_bound() {
+        const ALIAS: &str = "vnc:work-alias";
+        let runtime = crate::DeviceRuntime::new_in_memory();
+        let store = runtime.store();
+        store.upsert_device(crate::SavedDeviceRecord {
+            key: ALIAS.into(),
+            table_key: None,
+            kind: DeviceKind::VncDesktop,
+            label: "Work".into(),
+            serial: None,
+            provider: None,
+            resource_id: None,
+            endpoints: vec![crate::TargetEndpoint {
+                kind: "vnc".into(),
+                address: "127.0.0.1:5901".into(),
+                ssh_host: None,
+                route_id: None,
+            }],
+            metadata: BTreeMap::new(),
+        }).unwrap();
+        let adapter = Arc::new(RfbPveDeviceAdapter::new(store));
+        runtime.register_adapter(adapter.clone());
+        runtime.refresh_all(CancellationToken::new()).await;
+        let saved = vec![PhysicalDomainKey::Remote("vnc:127.0.0.1:5901".into())];
+        let snapshot = runtime.snapshot(&crate::CatalogScope::default());
+        let record = snapshot.records.iter().find(|r| r.key == ALIAS).unwrap();
+        assert_eq!(record.input_domains, saved);
+        assert!(!adapter.has_active_session(ALIAS));
+        assert_eq!(adapter.resolved_input_domains(ALIAS).unwrap(), saved);
+        assert_eq!(
+            adapter.resolved_input_domains("vnc:127.0.0.1").unwrap(),
+            [PhysicalDomainKey::Remote("vnc:127.0.0.1:5900".into())],
+        );
+
+        let (port, server, _) = spawn_controllable_rfb_server(
+            Arc::new(AtomicBool::new(false)), Arc::new(AtomicU8::new(30)),
+        ).await;
+        adapter.connect_with_context(ALIAS, AdapterConnectContext {
+            address: Some(format!("127.0.0.1:{port}")),
+            ..Default::default()
+        }, CancellationToken::new()).await.unwrap();
+        assert_eq!(
+            adapter.resolved_input_domains(ALIAS).unwrap(),
+            [PhysicalDomainKey::Remote(format!("vnc:127.0.0.1:{port}"))],
+        );
+        adapter.disconnect(ALIAS, CancellationToken::new()).await.unwrap();
+        server.abort();
+        assert_eq!(adapter.resolved_input_domains(ALIAS).unwrap(), saved);
+    }
+
+    #[tokio::test]
+    async fn r3_06_build_connect_route_preserves_ssh_and_ambiguous_short_key_never_guesses_direct() {
+        let store: Arc<dyn DeviceStore> = Arc::new(MemoryDeviceStore::new());
+        let adapter_for_parse = RfbPveDeviceAdapter::new(Arc::clone(&store));
+
+        // 1. Bare `address` override on `vnc:...@ssh:lab` must preserve SSH tunnel (never downgrade to DirectVnc).
+        let ctx_bare_addr = AdapterConnectContext {
+            address: Some("10.0.0.5:5909".to_owned()),
+            ..AdapterConnectContext::default()
+        };
+        let route = RfbPveDeviceAdapter::build_connect_route(
+            &adapter_for_parse.manager,
+            "vnc:10.0.0.5:5901@ssh:lab",
+            ctx_bare_addr.address.as_deref(),
+            ctx_bare_addr.ssh_host.as_deref(),
+        )
+        .expect("route parsed");
+        assert_eq!(
+            route,
+            CanonicalRouteIdentity::SshTunnelVnc {
+                ssh_host: "lab".to_owned(),
+                vnc_host: "10.0.0.5".to_owned(),
+                vnc_port: 5909,
+            }
+        );
+
+        // 2. Coexisting DirectVnc and SshTunnelVnc on the same host:port -> bare short key must fail
+        // with ambiguity listing both canonical routes, while explicit @direct / @ssh succeed.
+        let allow_more = Arc::new(AtomicBool::new(true));
+        let fill = Arc::new(AtomicU8::new(30));
+        let (port, server_handle, _) =
+            spawn_controllable_rfb_server(Arc::clone(&allow_more), Arc::clone(&fill)).await;
+
+        let mut mgr = RfbSessionManager::new();
+        let opener: TunnelOpener = Arc::new(move |_route, _timeout| {
+            Box::pin(async move {
+                let s = TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .map_err(|e| RemoteDriverError::ExecutionFailed(e.to_string()))?;
+                Ok(RfbStream::Tcp(s))
+            })
+        });
+        mgr.set_tunnel_opener(opener);
+        let adapter = RfbPveDeviceAdapter::with_manager_and_bridge(
+            store,
+            mgr,
+            None,
+            RfbPveAdapterConfig {
+                frame_wait_timeout: Duration::from_millis(80),
+                default_drag_duration_ms: 50,
+            },
+        );
+
+        let direct_key = format!("vnc:127.0.0.1:{port}@direct");
+        let ssh_key = format!("vnc:127.0.0.1:{port}@ssh:lab");
+        let short_key = format!("vnc:127.0.0.1:{port}");
+
+        adapter
+            .connect_with_context(
+                &direct_key,
+                AdapterConnectContext::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("connect direct");
+        adapter
+            .connect_with_context(
+                &ssh_key,
+                AdapterConnectContext::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("connect ssh tunnel");
+
+        let obs_err = adapter
+            .observe(&short_key, &ObserveOptions::default(), CancellationToken::new())
+            .await
+            .expect_err("ambiguous short key must fail observe");
+        let err_s = obs_err.to_string();
+        assert!(
+            err_s.contains("@direct") && err_s.contains("@ssh:lab"),
+            "ambiguity error must name both candidates: {err_s}"
+        );
+
+        let disc_err = adapter
+            .disconnect(&short_key, CancellationToken::new())
+            .await
+            .expect_err("ambiguous short key must fail disconnect");
+        assert!(
+            disc_err.to_string().contains("@direct") && disc_err.to_string().contains("@ssh:lab"),
+            "disconnect ambiguity error: {disc_err}"
+        );
+
+        // Explicit canonical keys each resolve cleanly.
+        let obs_direct = adapter
+            .observe(&direct_key, &ObserveOptions::default(), CancellationToken::new())
+            .await
+            .expect("direct observe");
+        assert_eq!((obs_direct.width, obs_direct.height), (8, 8));
+
+        let obs_ssh = adapter
+            .observe(&ssh_key, &ObserveOptions::default(), CancellationToken::new())
+            .await
+            .expect("ssh observe");
+        assert_eq!((obs_ssh.width, obs_ssh.height), (8, 8));
+
+        // H3: Concurrent release_all_inputs across both active RFB sessions succeeds.
+        adapter
+            .release_all_inputs()
+            .await
+            .expect("concurrent release_all_inputs");
+
+        adapter
+            .disconnect(&direct_key, CancellationToken::new())
+            .await
+            .expect("disconnect direct");
+        adapter
+            .disconnect(&ssh_key, CancellationToken::new())
+            .await
+            .expect("disconnect ssh");
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn micro_a_rfb_alias_end_releases_only_its_preview() {
+        use crate::adapters::{begin_preview, end_preview};
+        use crate::{ActionEnvelope, ActorOrigin, DeliveryStatus, LifecycleOp, LifecycleRequest, LifecycleStatus};
+        let (port, server, mut keys) = spawn_controllable_rfb_server(
+            Arc::new(AtomicBool::new(false)), Arc::new(AtomicU8::new(40)),
+        ).await;
+        let rt = crate::DeviceRuntime::new_in_memory();
+        let adapter = Arc::new(RfbPveDeviceAdapter::new(rt.store()));
+        rt.register_adapter(adapter.clone());
+        let target = "vnc:work-alias";
+        let conn = rt.lifecycle(LifecycleRequest {
+            target: target.into(), op: LifecycleOp::Connect, owner: "preview".into(),
+            call_id: "h1-connect".into(), scope: "default".into(), address: Some(format!("127.0.0.1:{port}")),
+            ssh_host: None, credential_ref: None, session_id: None, wait_ms: Some(5000),
+        }, CancellationToken::new()).await.unwrap();
+        assert_eq!(conn.status, LifecycleStatus::Ready);
+        let frame = rt.observe(target, ObserveOptions::default(), CancellationToken::new()).await.unwrap().frame_ref;
+        let a = begin_preview(&rt, target, "a").await;
+        let b = begin_preview(&rt, target, "b").await;
+        for (owner, key, code) in [(&a, "Control", 65507), (&b, "w", 119)] {
+            let receipt = rt.act_with_origin(ActionEnvelope {
+                binding: frame.binding.clone(), frame_ref: Some(frame.clone()),
+                lease_epoch: owner.lease_epoch, lease_id: None, owner_id: owner.owner_id.clone(),
+                call_id: key.into(), coordinate_mode: CoordinateMode::TargetPixels,
+                steps: vec![ActionStep::KeyDown { key: key.into() }], observe_after: false,
+                override_human_takeover: None,
+            }, CancellationToken::new(), ActorOrigin::Human).await.unwrap();
+            assert_eq!(receipt.delivery_status, DeliveryStatus::Accepted, "{receipt:?}");
+            assert_eq!(tokio::time::timeout(Duration::from_secs(2), keys.recv()).await.unwrap(), Some((1, code)));
+        }
+        for (owner, code, active) in [("a", 65507, true), ("b", 119, false)] {
+            end_preview(&rt, target, owner, active).await;
+            assert_eq!(tokio::time::timeout(Duration::from_secs(2), keys.recv()).await.unwrap(), Some((0, code)));
+            assert!(tokio::time::timeout(Duration::from_millis(80), keys.recv()).await.is_err());
+        }
+        adapter.disconnect(target, CancellationToken::new()).await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn r3_02_observe_preserves_fb_timestamp_and_rejects_stale_post_action_frame() {
+        let allow_more = Arc::new(AtomicBool::new(false));
+        let fill = Arc::new(AtomicU8::new(40));
+        let (port, server_handle, mut keys) =
+            spawn_controllable_rfb_server(Arc::clone(&allow_more), Arc::clone(&fill)).await;
+
+        let store: Arc<dyn DeviceStore> = Arc::new(MemoryDeviceStore::new());
+        let adapter = RfbPveDeviceAdapter::with_manager_and_bridge(
+            store,
+            RfbSessionManager::new(),
+            None,
+            RfbPveAdapterConfig {
+                frame_wait_timeout: Duration::from_millis(60),
+                default_drag_duration_ms: 50,
+            },
+        );
+        let key = format!("vnc:127.0.0.1:{port}@direct");
+        adapter
+            .connect_with_context(&key, AdapterConnectContext::default(), CancellationToken::new())
+            .await
+            .expect("connect");
+
+        // First observe reads initial frame (seq >= 1) with its true update timestamp.
+        let obs1 = adapter
+            .observe(&key, &ObserveOptions::default(), CancellationToken::new())
+            .await
+            .expect("initial observe");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Second observe without new server frame must keep the EXACT same captured_at_ms (never re-stamped).
+        let obs2 = adapter
+            .observe(&key, &ObserveOptions::default(), CancellationToken::new())
+            .await
+            .expect("cached observe without action barrier");
+        assert_eq!(obs2.source_seq, obs1.source_seq);
+        assert_eq!(
+            obs2.captured_at_ms, obs1.captured_at_ms,
+            "unchanged framebuffer must retain its true updated_at_ms instead of now_unix_ms()"
+        );
+
+        // Execute a write action -> arms post-action frame barrier.
+        let geom = obs1.geometry.clone();
+        let act = adapter
+            .execute_steps(
+                &key,
+                &geom,
+                obs1.observation_id,
+                None,
+                None,
+                CoordinateMode::TargetPixels,
+                &[
+                    ActionStep::KeyDown { key: "Control".into() },
+                    ActionStep::Click {
+                        x: 4.0,
+                        y: 4.0,
+                        button: MouseButton::Left,
+                        count: 1,
+                        modifiers: Vec::new(),
+                    },
+                    ActionStep::KeyUp { key: "Control".into() },
+                ],
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(matches!(act, AdapterStepOutcome::Executed { completed_steps: 3 }));
+        for down in [1, 0] {
+            let event = tokio::time::timeout(Duration::from_secs(2), keys.recv()).await.unwrap();
+            assert_eq!(event, Some((down, 0xffe3)), "RFB Control_L edge");
+        }
+
+        // Server still holds back new frames -> active observe MUST fail with post_action_frame_stale.
+        let stale_err = adapter
+            .observe(&key, &ObserveOptions::default(), CancellationToken::new())
+            .await
+            .expect_err("active post-action observe must reject stale cached frame");
+        assert!(
+            stale_err.to_string().contains("post_action_frame_stale"),
+            "unexpected error: {stale_err}"
+        );
+
+        // Passive preview observe is still allowed to read cached framebuffer.
+        let passive_obs = adapter
+            .observe(
+                &key,
+                &ObserveOptions {
+                    passive: true,
+                    ..ObserveOptions::default()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect("passive observe allowed");
+        assert_eq!(passive_obs.source_seq, obs1.source_seq);
+
+        // Once server pushes a genuinely new frame, active observe succeeds with newer seq & timestamp.
+        allow_more.store(true, Ordering::SeqCst);
+        let fresh = adapter
+            .observe(&key, &ObserveOptions::default(), CancellationToken::new())
+            .await
+            .expect("fresh post-action observe");
+        assert!(fresh.source_seq > obs1.source_seq);
+        assert!(fresh.captured_at_ms >= obs1.captured_at_ms);
+
+        adapter.disconnect(&key, CancellationToken::new()).await.ok();
+        server_handle.abort();
+    }
+
+    #[test]
+    fn r3_09_text_input_capability_projection_reflects_probed_qga_and_extended_clipboard() {
+        let pve_route = CanonicalRouteIdentity::PveVncProxy {
+            ssh_host: "pve-lab".to_owned(),
+            vmid: 103,
+        };
+        let direct_route = CanonicalRouteIdentity::DirectVnc {
+            host: "127.0.0.1".to_owned(),
+            port: 5901,
+        };
+        let no_ext = RfbSupports::default();
+        let with_ext = RfbSupports {
+            extended_clipboard: true,
+            unicode_clipboard: true,
+            ..RfbSupports::default()
+        };
+
+        // 1. PVE unprobed -> text_ascii usable, text_unicode blocked with pve_capabilities_unprobed.
+        let (mut u, mut b) = (Vec::new(), BTreeMap::new());
+        RfbPveDeviceAdapter::project_text_input_caps(&pve_route, &no_ext, None, true, &mut u, &mut b);
+        assert!(u.contains(&"text_ascii".to_owned()));
+        assert!(!u.contains(&"text_unicode".to_owned()));
+        assert!(b.get("text_unicode").is_some_and(|v| v.contains("pve_capabilities_unprobed")));
+
+        // 2. PVE with QGA available + bridge present -> text_unicode usable.
+        let qga_caps = PveGuestCapabilities {
+            qga_available: true,
+            vdagent_configured: false,
+            vdagent_connected: false,
+            ..PveGuestCapabilities::default()
+        };
+        let (mut u, mut b) = (Vec::new(), BTreeMap::new());
+        RfbPveDeviceAdapter::project_text_input_caps(
+            &pve_route,
+            &no_ext,
+            Some(&qga_caps),
+            true,
+            &mut u,
+            &mut b,
+        );
+        assert!(u.contains(&"text_unicode".to_owned()));
+        assert!(!b.contains_key("text_unicode"));
+
+        // 3. PVE with QGA unavailable and no vdagent -> text_unicode blocked with explicit reason.
+        let empty_caps = PveGuestCapabilities::default();
+        let (mut u, mut b) = (Vec::new(), BTreeMap::new());
+        RfbPveDeviceAdapter::project_text_input_caps(
+            &pve_route,
+            &no_ext,
+            Some(&empty_caps),
+            true,
+            &mut u,
+            &mut b,
+        );
+        assert!(!u.contains(&"text_unicode".to_owned()));
+        assert!(b.get("text_unicode").is_some_and(|v| v.contains("unicode_input_unsupported")));
+
+        // 4. Direct VNC without vs with ExtendedClipboard.
+        let (mut u, mut b) = (Vec::new(), BTreeMap::new());
+        RfbPveDeviceAdapter::project_text_input_caps(&direct_route, &no_ext, None, false, &mut u, &mut b);
+        assert!(!u.contains(&"text_unicode".to_owned()));
+        assert!(b.get("text_unicode").is_some_and(|v| v.contains("extended_clipboard_not_negotiated")));
+
+        let (mut u, mut b) = (Vec::new(), BTreeMap::new());
+        RfbPveDeviceAdapter::project_text_input_caps(&direct_route, &with_ext, None, false, &mut u, &mut b);
+        assert!(u.contains(&"text_unicode".to_owned()));
+        assert!(!b.contains_key("text_unicode"));
     }
 }

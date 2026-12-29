@@ -354,7 +354,7 @@ pub(super) async fn rebind_live(
     }
     if !slots.is_empty() {
         #[cfg(feature = "voice-hub")]
-        sync_active_skydive_gate_from_voice_state(state).await;
+        sync_active_skydive_gate_from_voice_state(state, app).await;
         emit_runtime_state(app, &fetch_voice_state(state).await);
     }
     problems

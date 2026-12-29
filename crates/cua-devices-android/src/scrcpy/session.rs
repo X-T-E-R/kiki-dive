@@ -1258,6 +1258,28 @@ impl ScrcpyControlHandle {
     pub fn revoke_write_epoch(&self) -> u64 {
         self.write_epoch.fetch_add(1, Ordering::AcqRel) + 1
     }
+
+    /// Move a returning owner's still-held inputs to its new cleanup epoch. Queued
+    /// writes keep their original epoch, so this cannot revive revoked packets.
+    pub fn carry_held_inputs(&self, previous: u64, current: u64) {
+        let mut tracker = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+        for epoch in tracker.keycodes.values_mut() {
+            if *epoch == previous {
+                *epoch = current;
+            }
+        }
+        for pointer in tracker.pointers.values_mut() {
+            if pointer.owner_epoch == previous {
+                pointer.owner_epoch = current;
+            }
+        }
+        if let Some(contact) = &mut tracker.uhid_contact
+            && contact.owner_epoch == previous
+        {
+            contact.owner_epoch = current;
+        }
+    }
+
     fn ensure_v4_writable(&self) -> Result<(), AndroidError> {
         if self.protocol != ScrcpyProtocolVersion::V4 {
             return Err(AndroidError::Protocol(
@@ -3869,7 +3891,7 @@ async fn start_single_attempt(
 
 async fn monitor_server_logs(
     mut pipe: impl tokio::io::AsyncRead + Unpin + Send + 'static,
-    inject_blocked: Arc<AtomicBool>,
+    _inject_blocked: Arc<AtomicBool>,
 ) {
     let mut buf = [0u8; 4096];
     loop {
@@ -3880,7 +3902,10 @@ async fn monitor_server_logs(
                 if text.contains("INJECT_EVENTS")
                     || text.contains("SecurityException: Injecting")
                 {
-                    inject_blocked.store(true, Ordering::Release);
+                    tracing::warn!(
+                        snippet = %text.trim(),
+                        "scrcpy server reported transient INJECT_EVENTS SecurityException; not permanently latching inject_events_blocked"
+                    );
                 }
             }
         }
@@ -3950,4 +3975,30 @@ async fn connect_first_socket(
         ),
         timeout_ms: handshake_timeout.as_millis() as u64,
     })
+}
+
+#[cfg(test)]
+mod log_monitor_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn monitor_server_logs_does_not_permanently_latch_inject_events_blocked() {
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        let inject_blocked = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(monitor_server_logs(reader, Arc::clone(&inject_blocked)));
+
+        writer
+            .write_all(
+                b"ERROR: java.lang.SecurityException: Injecting to another application requires INJECT_EVENTS permission\n",
+            )
+            .await
+            .expect("write log line");
+        writer.shutdown().await.expect("close pipe");
+        task.await.expect("monitor task finishes cleanly");
+
+        assert!(
+            !inject_blocked.load(Ordering::Acquire),
+            "transient INJECT_EVENTS / SecurityException log line must NOT permanently latch inject_events_blocked"
+        );
+    }
 }

@@ -14,12 +14,12 @@ use cpal::{
     Device, FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig,
     traits::{DeviceTrait, StreamTrait},
 };
-use futures::stream::BoxStream;
+use futures::{TryStreamExt, stream::BoxStream};
 use tokio::sync::mpsc;
 
 use super::{
-    AudioDeviceDirection, AudioError, AudioTap, CAPTURE_SAMPLES, Pcm, QUEUE_DEPTH,
-    TAP_MIC_RATE_HZ, capture_stream, native::resolve_cpal_device, rate::Converter,
+    AudioDeviceDirection, AudioError, AudioTap, CAPTURE_SAMPLES, Pcm, QUEUE_DEPTH, TAP_MIC_RATE_HZ, capture_stream,
+    native::resolve_cpal_device, rate::Converter,
 };
 use crate::recording::audio::timestamp_ns;
 
@@ -27,8 +27,7 @@ use crate::recording::audio::timestamp_ns;
 pub const LOOPBACK_SILENT_STALL_TIMEOUT: Duration = Duration::from_secs(86_400);
 
 fn resolve_output_device(device_id: Option<&str>) -> Result<Device, AudioError> {
-    resolve_cpal_device(AudioDeviceDirection::Output, device_id)
-        .map_err(|e| AudioError::Unavailable(e.to_string()))
+    resolve_cpal_device(AudioDeviceDirection::Output, device_id).map_err(|e| AudioError::Unavailable(e.to_string()))
 }
 
 fn build_loopback_stream<T: SizedSample>(
@@ -58,8 +57,7 @@ where
                 resample.push(mono, |sample| {
                     packet.push(i16::from_sample(sample));
                     if packet.len() == CAPTURE_SAMPLES {
-                        let complete =
-                            std::mem::replace(&mut packet, Vec::with_capacity(CAPTURE_SAMPLES));
+                        let complete = std::mem::replace(&mut packet, Vec::with_capacity(CAPTURE_SAMPLES));
                         if let Some(t) = observer {
                             t.try_push_system_loopback(start_ns, &complete);
                             start_ns += 20_000_000;
@@ -84,67 +82,50 @@ pub fn capture_system_loopback_16k(
     device_id: Option<String>,
     tap: Option<Arc<AudioTap>>,
 ) -> BoxStream<'static, Result<Pcm, AudioError>> {
-    let (tx, rx) = mpsc::channel(QUEUE_DEPTH);
-    tokio::spawn(async move {
-        let (err_tx, mut err_rx) = mpsc::channel(2);
-        let tx_bg = tx.clone();
-        let open_res = tokio::task::spawn_blocking(move || {
-            let device = resolve_output_device(device_id.as_deref())?;
-            let supported = device
-                .default_output_config()
-                .map_err(|e| AudioError::Unavailable(e.to_string()))?;
-            let config = supported.config();
-            let stream = match supported.sample_format() {
-                SampleFormat::F32 => {
-                    build_loopback_stream::<f32>(&device, config, tx_bg, err_tx, tap)
-                }
-                SampleFormat::F64 => {
-                    build_loopback_stream::<f64>(&device, config, tx_bg, err_tx, tap)
-                }
-                SampleFormat::I16 => {
-                    build_loopback_stream::<i16>(&device, config, tx_bg, err_tx, tap)
-                }
-                SampleFormat::I24 => {
-                    build_loopback_stream::<cpal::I24>(&device, config, tx_bg, err_tx, tap)
-                }
-                SampleFormat::I32 => {
-                    build_loopback_stream::<i32>(&device, config, tx_bg, err_tx, tap)
-                }
-                SampleFormat::U16 => {
-                    build_loopback_stream::<u16>(&device, config, tx_bg, err_tx, tap)
-                }
-                other => {
-                    return Err(AudioError::Unavailable(format!(
-                        "Unsupported loopback sample format: {other}"
-                    )));
-                }
-            }
-            .map_err(|e| AudioError::Capture(e.to_string()))?;
-            stream.play().map_err(|e| AudioError::Capture(e.to_string()))?;
-            Ok(stream)
-        })
-        .await;
+    Box::pin(futures::stream::once(open_system_loopback_16k(device_id, tap)).try_flatten())
+}
 
-        match open_res {
-            Ok(Ok(_stream)) => {
-                // Keep stream alive until consumer drops or hardware error arrives.
-                tokio::select! {
-                    _ = tx.closed() => {}
-                    Some(err) = err_rx.recv() => {
-                        let _ = tx.send(Err(AudioError::Capture(err.to_string()))).await;
-                    }
-                    _ = tokio::time::sleep(LOOPBACK_SILENT_STALL_TIMEOUT) => {}
-                }
+/// Completion means WASAPI accepted play(), even if the output is silent.
+pub async fn open_system_loopback_16k(
+    device_id: Option<String>,
+    tap: Option<Arc<AudioTap>>,
+) -> Result<BoxStream<'static, Result<Pcm, AudioError>>, AudioError> {
+    let (tx, rx) = mpsc::channel(QUEUE_DEPTH);
+    let (err_tx, mut err_rx) = mpsc::channel(2);
+    let tx_bg = tx.clone();
+    let stream = tokio::task::spawn_blocking(move || {
+        let device = resolve_output_device(device_id.as_deref())?;
+        let supported = device
+            .default_output_config()
+            .map_err(|e| AudioError::Unavailable(e.to_string()))?;
+        let config = supported.config();
+        let stream = match supported.sample_format() {
+            SampleFormat::F32 => build_loopback_stream::<f32>(&device, config, tx_bg, err_tx, tap),
+            SampleFormat::F64 => build_loopback_stream::<f64>(&device, config, tx_bg, err_tx, tap),
+            SampleFormat::I16 => build_loopback_stream::<i16>(&device, config, tx_bg, err_tx, tap),
+            SampleFormat::I24 => build_loopback_stream::<cpal::I24>(&device, config, tx_bg, err_tx, tap),
+            SampleFormat::I32 => build_loopback_stream::<i32>(&device, config, tx_bg, err_tx, tap),
+            SampleFormat::U16 => build_loopback_stream::<u16>(&device, config, tx_bg, err_tx, tap),
+            other => {
+                return Err(AudioError::Unavailable(format!(
+                    "Unsupported loopback sample format: {other}"
+                )));
             }
-            Ok(Err(err)) => {
-                let _ = tx.send(Err(err)).await;
-            }
-            Err(join_err) => {
-                let _ = tx
-                    .send(Err(AudioError::Capture(join_err.to_string())))
-                    .await;
+        }
+        .map_err(|e| AudioError::Capture(e.to_string()))?;
+        stream.play().map_err(|e| AudioError::Capture(e.to_string()))?;
+        Ok(stream)
+    })
+    .await
+    .map_err(|e| AudioError::Capture(e.to_string()))??;
+    tokio::spawn(async move {
+        let _stream = stream;
+        tokio::select! {
+            _ = tx.closed() => {}
+            Some(err) = err_rx.recv() => {
+                let _ = tx.send(Err(AudioError::Capture(err.to_string()))).await;
             }
         }
     });
-    capture_stream(rx)
+    Ok(capture_stream(rx))
 }

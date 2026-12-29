@@ -66,6 +66,7 @@ pub struct DesktopAppState {
     pub oauth_login: Arc<Mutex<Option<OAuthLoginHandle>>>,
     pub embedded_daemon: Arc<tokio::sync::Mutex<Option<EmbeddedDaemonHandle>>>,
     pub(super) service_links: Mutex<Option<ServiceLinks>>,
+    pub(super) device_authority: Mutex<Option<(uuid::Uuid, rust_cua::cua_devices::DeviceIpcClient)>>,
     pub daemon_lifecycle: Mutex<DaemonLifecycleState>,
     pub daemon_last_error: Mutex<Option<String>>,
     pub active_engine_session: Arc<Mutex<Option<ActiveEngineSession>>>,
@@ -169,6 +170,7 @@ impl DesktopAppState {
             oauth_login: Arc::new(Mutex::new(None)),
             embedded_daemon: Arc::new(tokio::sync::Mutex::new(None)),
             service_links: Mutex::new(None),
+            device_authority: Mutex::new(None),
             #[cfg(test)]
             simulated_service: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -385,6 +387,7 @@ impl DesktopAppState {
             });
         }
         let path = self.config_path();
+        let edited_keys = edited.clone();
         let mut changed = edited.clone();
         let written = update_app_config(&path, |on_disk| {
             // Another program wrote the target (or modified the legacy seed) since it was
@@ -405,8 +408,27 @@ impl DesktopAppState {
             }
         };
         let different = UnsavedChanges::between(&before, &report.config).names();
-        if !report.rejected.is_empty() && different.is_empty() {
-            return Err(rejection(&report.rejected).into());
+        let rejected = if edited_keys.is_empty() {
+            report.rejected
+        } else {
+            report
+                .rejected
+                .into_iter()
+                .filter(|field| {
+                    let overlaps = |a: &str, b: &str| {
+                        a.strip_prefix(b)
+                            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+                            || b.strip_prefix(a)
+                                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+                    };
+                    edited_keys
+                        .iter()
+                        .any(|key| overlaps(&field.path, key) || overlaps(&field.isolated_path, key))
+                })
+                .collect()
+        };
+        if !rejected.is_empty() && different.is_empty() {
+            return Err(rejection(&rejected).into());
         }
         changed.extend(different);
         // Without a daemon nothing else tells it.
@@ -416,7 +438,7 @@ impl DesktopAppState {
         }
         Ok(SavedConfig {
             config: report.config,
-            rejected: report.rejected,
+            rejected,
             changed,
         })
     }

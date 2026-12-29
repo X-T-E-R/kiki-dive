@@ -1110,12 +1110,25 @@ impl PromptCacheOptions {
 pub type DynamicReasoningEffortResolver =
     std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
+/// Dispatch and model echo are separate facts; neither requires stream completion.
+#[derive(Debug, Clone)]
+pub enum InferenceEvent {
+    Sent {
+        model: String,
+        reasoning_effort: Option<String>,
+    },
+    ModelEcho(String),
+}
+
+type InferenceObserver = std::sync::Arc<dyn Fn(InferenceEvent) + Send + Sync>;
+
 /// Both wire APIs consume bounded server-sent event streams. Chat also accepts
 /// a JSON response from compatible gateways that ignore streaming. Deltas fold into the same
 /// normalized completion. `ureq` is blocking and connection pooling keeps
 /// the steady-state process smaller than an async runtime.
 pub struct OpenAiCompatibleBackend {
     client: ureq::Agent,
+    inference_observer: Option<InferenceObserver>,
     endpoint: String,
     api_key: Option<String>,
     secret_handle: Option<SecretHandle>,
@@ -1279,6 +1292,7 @@ impl OpenAiCompatibleBackend {
             .build();
         Ok(Self {
             client: transport::client(config),
+            inference_observer: None,
             endpoint,
             api_key,
             secret_handle: None,
@@ -1619,7 +1633,7 @@ impl OpenAiCompatibleBackend {
         request: &CompletionRequest<'_>,
     ) -> Result<Value, BackendError> {
         let model = request.model.unwrap_or(&self.model);
-        let (body, _, _, _, _) = self.prepare_openai_request(request, model)?;
+        let (body, ..) = self.prepare_openai_request(request, model)?;
         Ok(body)
     }
 
@@ -1634,6 +1648,7 @@ impl OpenAiCompatibleBackend {
             OpenAiWireApi,
             ProviderCapabilities,
             Option<crate::providers::registry::ModelDescriptor>,
+            Option<String>,
         ),
         BackendError,
     > {
@@ -1689,7 +1704,19 @@ impl OpenAiCompatibleBackend {
             Some(route) => protocols::encode_request_for_route(&effective_request, &options, route)?,
             None => protocols::encode_request(&effective_request, &options)?,
         };
-        Ok((body, route, wire_api, capabilities, descriptor))
+        Ok((
+            body,
+            route,
+            wire_api,
+            capabilities,
+            descriptor,
+            effective_reasoning_effort,
+        ))
+    }
+
+    pub fn with_inference_observer(mut self, observer: impl Fn(InferenceEvent) + Send + Sync + 'static) -> Self {
+        self.inference_observer = Some(std::sync::Arc::new(observer));
+        self
     }
 
     pub fn with_max_retries(mut self, max_retries: u32) -> Result<Self, BackendError> {
@@ -1827,9 +1854,8 @@ impl OpenAiCompatibleBackend {
     ) -> Result<Completion, BackendError> {
         control.check_cancelled()?;
         let model = request.model.unwrap_or(&self.model);
-        let (mut body, route, wire_api, capabilities, descriptor) =
+        let (mut body, route, wire_api, capabilities, descriptor, effective_reasoning_effort) =
             self.prepare_openai_request(&request, model)?;
-        let effective_reasoning_effort = self.resolve_effective_reasoning_effort()?;
         let options = protocols::RequestOptions {
             wire_api,
             model,
@@ -2048,7 +2074,16 @@ impl OpenAiCompatibleBackend {
                 // fire when the stream goes completely silent.
                 .build();
         }
-        let response = transport::send_json(request_builder, &body, &cancelled);
+        let send = || transport::send_json(request_builder, &body, &cancelled);
+        let response = if let Some(observer) = self.inference_observer.clone() {
+            let event = InferenceEvent::Sent {
+                model: model.to_owned(),
+                reasoning_effort: effective_reasoning_effort.clone(),
+            };
+            transport::on_first_http_write(move || observer(event), send)
+        } else {
+            send()
+        };
         control.check_cancelled()?;
         let mut response = response?;
         let status = response.status().as_u16();
@@ -2076,6 +2111,13 @@ impl OpenAiCompatibleBackend {
                     .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
             });
         let mut checked_sink = |event| {
+            if let Some(observer) = &self.inference_observer
+                && let ProviderEvent::ResponseCreated { model: Some(model), .. }
+                | ProviderEvent::Completed { model: Some(model), .. } = &event
+                && !model.trim().is_empty()
+            {
+                observer(InferenceEvent::ModelEcho(model.clone()));
+            }
             control.check_cancelled()?;
             sink(event)
         };

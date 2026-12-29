@@ -31,6 +31,7 @@ use crate::stream::{MediaKind, ScreenHub};
 /// new owner's held gesture.
 #[derive(Clone)]
 pub struct WriteFence {
+    pub call_id: String,
     pub owner_id: String,
     pub lease_id: u64,
     pub lease_epoch: u64,
@@ -50,14 +51,10 @@ impl WriteFence {
                     epoch: self.arbiter.emergency_epoch(),
                 });
             }
+            let mut current_epoch = 0;
             for domain in &self.domains {
                 let cs = self.arbiter.control_state(domain);
-                if cs.epoch > self.lease_epoch {
-                    return Err(DeviceError::EpochRevoked {
-                        current_epoch: cs.epoch,
-                        supplied_epoch: self.lease_epoch,
-                    });
-                }
+                current_epoch += cs.epoch;
                 let allowed = cs.holder == cua_contract::ControlHolder::Free
                     || (cs.holder == cua_contract::ControlHolder::Human
                         && matches!(
@@ -74,6 +71,12 @@ impl WriteFence {
                         ),
                     });
                 }
+            }
+            if current_epoch != self.lease_epoch {
+                return Err(DeviceError::EpochRevoked {
+                    current_epoch,
+                    supplied_epoch: self.lease_epoch,
+                });
             }
             return Ok(());
         }
@@ -194,6 +197,9 @@ impl Drop for NativeStreamGuard {
 
 /// Pluggable device family adapter registered on [`crate::DeviceRuntime`].
 pub trait DeviceAdapter: Send + Sync {
+    /// Optional weak back-reference for adapter-driven control events, installed on registration.
+    fn bind_runtime(&self, _runtime: std::sync::Weak<crate::DeviceRuntime>) {}
+
     /// Stable adapter identifier (e.g. `"local-desktop"`).
     fn adapter_id(&self) -> &'static str;
 
@@ -234,7 +240,8 @@ pub trait DeviceAdapter: Send + Sync {
     /// target key is a saved alias or dynamic selector (e.g. `vnc:work-alias` ->
     /// `Remote("vnc:127.0.0.1:5901")`, or `phone:auto` -> `Phone("<serial>")`).
     ///
-    /// Returning `None` falls back to `canonical_domains_for_target(target_key)`.
+    /// `None` permits literal fallback; `Some(vec![])` is an endpoint without
+    /// verified physical identity and must not become a literal input domain.
     fn resolved_input_domains(&self, _target_key: &str) -> Option<Vec<PhysicalDomainKey>> {
         None
     }
@@ -361,6 +368,11 @@ pub trait DeviceAdapter: Send + Sync {
         steps: &[ActionStep],
         cancel: CancellationToken,
     ) -> BoxFuture<'_, AdapterStepOutcome>;
+
+    /// Returns the session's outstanding clipboard restore, not an inferred Type index.
+    fn pending_paste(&self, _target_key: &str) -> BoxFuture<'_, Option<crate::model::PasteReference>> {
+        Box::pin(async { None })
+    }
 
     /// Immediately release all keys/buttons/pointer slots held by this adapter in-place.
     fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DeviceError>>;
@@ -547,32 +559,20 @@ mod local_desktop {
             }
         }
 
-        fn take_owner_inputs(
-            &mut self,
-            owner: &str,
-        ) -> (Vec<cua_contract::MouseButton>, Vec<String>, bool) {
-            let slots: Vec<(u8, cua_contract::MouseButton)> = self
+        fn owner_inputs(&self, owner: &str) -> (Vec<cua_contract::MouseButton>, Vec<String>, bool) {
+            let buttons: Vec<_> = self
                 .button_owners
-                .iter()
-                .filter(|(_, (_, h))| h.as_str() == owner)
-                .map(|(s, (b, _))| (*s, *b))
+                .values()
+                .filter_map(|(button, holder)| (holder == owner).then_some(*button))
                 .collect();
-            let mut buttons = Vec::with_capacity(slots.len());
-            for (s, b) in slots {
-                self.button_owners.remove(&s);
-                buttons.push(b);
-            }
-            let keys: Vec<String> = self
+            let keys: Vec<_> = self
                 .key_owners
                 .iter()
-                .filter(|(_, h)| h.as_str() == owner)
-                .map(|(k, _)| k.clone())
+                .filter(|(_, holder)| holder.as_str() == owner)
+                .map(|(key, _)| key.clone())
                 .collect();
-            for k in &keys {
-                self.key_owners.remove(k);
-            }
-            let any_other_owner = !self.button_owners.is_empty() || !self.key_owners.is_empty();
-            (buttons, keys, any_other_owner)
+            let shared = buttons.len() != self.button_owners.len() || keys.len() != self.key_owners.len();
+            (buttons, keys, shared)
         }
 
         fn clear_all(&mut self) {
@@ -797,27 +797,32 @@ mod local_desktop {
                 .held_inputs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .take_owner_inputs(owner);
+                .owner_inputs(owner);
             if !any_other_owner {
-                return self
-                    .desktop
-                    .release_all_inputs()
-                    .await
-                    .map_err(|e| DeviceError::AdapterFailure {
-                        message: e.to_string(),
-                    });
+                return self.release_all_inputs().await;
             }
+            let failed = |err: DesktopError| DeviceError::AdapterFailure {
+                message: err.to_string(),
+            };
             for button in buttons {
-                let _ = self
-                    .desktop
+                self.desktop
                     .apply(obs_id, Primitive::Release { button }, CancellationToken::new())
-                    .await;
+                    .await
+                    .map_err(failed)?;
+                self.held_inputs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_release(button, owner);
             }
             for key in keys {
-                let _ = self
-                    .desktop
-                    .apply(obs_id, Primitive::KeyUp { key }, CancellationToken::new())
-                    .await;
+                self.desktop
+                    .apply(obs_id, Primitive::KeyUp { key: key.clone() }, CancellationToken::new())
+                    .await
+                    .map_err(failed)?;
+                self.held_inputs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_key_up(&key, owner);
             }
             Ok(())
         }
@@ -1136,6 +1141,14 @@ mod local_desktop {
     impl DeviceAdapter for LocalDesktopAdapter {
         fn adapter_id(&self) -> &'static str {
             "local-desktop"
+        }
+
+        fn capabilities(&self) -> &'static [&'static str] {
+            if LocalDesktopAdapter::is_write_allowed(self) {
+                &["local.desktop.v1", "local.desktop.input.v1"]
+            } else {
+                &["local.desktop.v1", "local.desktop.readonly.v1"]
+            }
         }
 
         fn owns_target(&self, target_key: &str) -> bool {
@@ -1778,7 +1791,54 @@ mod local_desktop {
                     .get(&bucket)
                     .cloned();
 
-                let effective_obs_id = if observation_id > 0 {
+                let preview =
+                    frame_transform.is_none() && write_fence.as_ref().is_some_and(|f| f.trusted_human_passthrough);
+                let effective_obs_id = if preview && cached_obs.is_none() {
+                    // DesktopBackend::apply needs a real writer ID. Only bootstrap it
+                    // on a cold display, without encoding or copying a screenshot.
+                    let observed = self
+                        .desktop
+                        .observe(CaptureRequest {
+                            monitor_id: geometry.display_id.clone(),
+                            max_size: None,
+                        })
+                        .await;
+                    let obs = match observed {
+                        Ok(obs) => obs,
+                        Err(err) => {
+                            return AdapterStepOutcome::FailedBeforeDispatch {
+                                completed_steps: 0,
+                                error_code: "desktop_observe_error".into(),
+                                error_message: err.to_string(),
+                            };
+                        }
+                    };
+                    let live = Self::resolve_monitor_id_from_topology(&target_key, &obs.monitors);
+                    if live.is_none_or(|m| Self::monitor_geometry(m, geometry.rev) != geometry) {
+                        return AdapterStepOutcome::FailedBeforeDispatch {
+                            completed_steps: 0,
+                            error_code: "stale_observation".into(),
+                            error_message: format!("display geometry changed on {target_key}"),
+                        };
+                    }
+                    self.writer_obs_by_target
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(
+                            bucket,
+                            WriterObsEntry {
+                                observation_id: obs.observation_id,
+                                transform: FrameTransform {
+                                    delivered_px: geometry.source_px,
+                                    source_px: geometry.source_px,
+                                    content_rect: geometry.content_rect,
+                                    crop_bounds: None,
+                                    rotation: geometry.rotation,
+                                },
+                            },
+                        );
+                    obs.observation_id
+                } else if observation_id > 0 {
                     observation_id
                 } else if let Some(ref entry) = cached_obs {
                     entry.observation_id
@@ -1792,9 +1852,13 @@ mod local_desktop {
                     };
                 };
 
-                let effective_transform = frame_transform
-                    .as_ref()
-                    .or_else(|| cached_obs.as_ref().map(|e| &e.transform));
+                let effective_transform = if preview {
+                    None
+                } else {
+                    frame_transform
+                        .as_ref()
+                        .or_else(|| cached_obs.as_ref().map(|e| &e.transform))
+                };
 
                 // Pre-validate and lower every step BEFORE emitting any OS side effect.
                 let mut lowered_steps: Vec<Vec<LoweredOp>> = Vec::with_capacity(steps.len());
@@ -2051,6 +2115,21 @@ mod local_desktop {
                                 chord: keys.clone(),
                             }));
                         }
+                        ActionStep::KeyDown { key } | ActionStep::KeyUp { key } => {
+                            if key.trim().is_empty() {
+                                return AdapterStepOutcome::FailedBeforeDispatch {
+                                    completed_steps: 0,
+                                    error_code: "invalid_input".to_owned(),
+                                    error_message: format!("step {idx}: empty key"),
+                                };
+                            }
+                            let key = key.clone();
+                            ops.push(LoweredOp::Primitive(if matches!(step, ActionStep::KeyDown { .. }) {
+                                Primitive::KeyDown { key }
+                            } else {
+                                Primitive::KeyUp { key }
+                            }));
+                        }
                         ActionStep::HoldKey { key, duration_ms } => {
                             ops.push(LoweredOp::Primitive(Primitive::KeyDown {
                                 key: key.clone(),
@@ -2071,6 +2150,7 @@ mod local_desktop {
                         | ActionStep::Sleep
                         | ActionStep::Launch { .. }
                         | ActionStep::OpenUrl { .. }
+                        | ActionStep::ConfirmPaste { .. }
                         | ActionStep::Shell { .. } => {
                             return AdapterStepOutcome::FailedBeforeDispatch {
                                 completed_steps: 0,
@@ -2360,16 +2440,12 @@ mod local_desktop {
 
         fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DeviceError>> {
             Box::pin(async move {
-                self.held_inputs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear_all();
                 self.desktop
                     .release_all_inputs()
                     .await
-                    .map_err(|e| DeviceError::AdapterFailure {
-                        message: e.to_string(),
-                    })
+                    .map_err(|e| DeviceError::AdapterFailure { message: e.to_string() })?;
+                self.held_inputs.lock().unwrap_or_else(|e| e.into_inner()).clear_all();
+                Ok(())
             })
         }
 

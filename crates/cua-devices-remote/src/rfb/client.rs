@@ -7,7 +7,7 @@
 //! framebuffer snapshot, capability/readiness state, clipboard policy,
 //! batch-action execution and delivery classification.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -142,6 +142,9 @@ pub struct FramebufferMeta {
     pub height: u16,
     pub geometry_rev: u64,
     pub frame_seq: u64,
+    /// Unix timestamp (ms) when the framebuffer last received a real server pixel update
+    /// (`0` if no pixel update has arrived yet). Never re-stamped on timeout reads.
+    pub updated_at_ms: u64,
 }
 
 /// Axis-aligned dirty region in framebuffer pixel coordinates.
@@ -190,6 +193,8 @@ pub struct FramebufferDeltaView<'a> {
     pub rgba: &'a [u8],
     pub geometry_rev: u64,
     pub frame_seq: u64,
+    /// Unix timestamp (ms) when this framebuffer update was actually received.
+    pub updated_at_ms: u64,
     /// The `frame_seq` immediately preceding this update (`0` on initial frame or resize).
     pub prev_frame_seq: u64,
     /// True once server pixel rectangles have covered the current framebuffer geometry.
@@ -319,8 +324,8 @@ impl Default for RfbTiming {
             scroll_step_ms: 15,
             key_down_ms: 14,
             key_gap_ms: 10,
-            hold_key_min_ms: 20,
-            hold_key_max_ms: 10_000,
+            hold_key_min_ms: 0,
+            hold_key_max_ms: 0,
             text_shift_settle_ms: 6,
             text_key_down_ms: 12,
             text_char_gap_ms: 10,
@@ -329,14 +334,14 @@ impl Default for RfbTiming {
             paste_gap_ms: 40,
             paste_key_down_ms: 20,
             paste_enter_gap_ms: 25,
-            drag_min_ms: 60,
-            drag_max_ms: 5_000,
+            drag_min_ms: 0,
+            drag_max_ms: 0,
             drag_step_ms: 25,
             drag_min_segments: 5,
             drag_max_segments: 20,
             drag_step_floor_ms: 8,
-            click_count_max: 3,
-            wait_max_ms: 30_000,
+            click_count_max: 0,
+            wait_max_ms: 0,
             scroll_direct_max: 20,
             scroll_divisor: 120,
             scroll_max_ticks: 20,
@@ -358,7 +363,7 @@ impl RfbTiming {
             key_down_ms: 0,
             key_gap_ms: 0,
             hold_key_min_ms: 0,
-            hold_key_max_ms: 10_000,
+            hold_key_max_ms: 0,
             text_shift_settle_ms: 0,
             text_key_down_ms: 0,
             text_char_gap_ms: 0,
@@ -1156,12 +1161,15 @@ pub enum RfbAction {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RfbActionBatch {
     pub actions: Vec<RfbAction>,
+    /// Local write-fence identity, never accepted from a wire payload.
+    #[serde(skip)]
+    pub owner_id: Option<String>,
 }
 
 impl RfbActionBatch {
     #[must_use]
     pub fn new(actions: Vec<RfbAction>) -> Self {
-        Self { actions }
+        Self { actions, owner_id: None }
     }
     #[must_use]
     pub fn len(&self) -> usize {
@@ -1178,7 +1186,7 @@ impl RfbActionBatch {
 
 impl From<Vec<RfbAction>> for RfbActionBatch {
     fn from(actions: Vec<RfbAction>) -> Self {
-        Self { actions }
+        Self::new(actions)
     }
 }
 
@@ -1200,10 +1208,18 @@ pub struct RfbBatchResult {
     pub bytes_sent: bool,
 }
 
-#[derive(Clone, Debug)]
-struct HeldKey {
-    keysym: u32,
-    xt_scancode: u32,
+#[derive(Default)]
+struct HeldInputs {
+    buttons: BTreeMap<String, u8>,
+    position: (u16, u16),
+    keys: BTreeMap<(u32, u32), BTreeSet<String>>,
+}
+
+enum ButtonChange {
+    Move,
+    Down(u8),
+    Up(u8),
+    Set(u8),
 }
 
 enum PreparedAction {
@@ -1250,6 +1266,7 @@ struct ClientState {
     cached_rgba: Option<Arc<[u8]>>,
     geometry_rev: u64,
     frame_seq: u64,
+    last_frame_updated_at_ms: u64,
     last_update_prev_seq: u64,
     last_update_requires_full_frame: bool,
     last_update_has_overlapping_copy: bool,
@@ -1279,10 +1296,6 @@ struct ClientState {
     server_clipboard_text_limit: usize,
     server_owns_clipboard: bool,
     clipboard_echo: bool,
-    held_button_mask: u8,
-    last_pointer_x: u16,
-    last_pointer_y: u16,
-    held_keys: BTreeMap<(u32, u32), HeldKey>,
     close_reason: Option<String>,
 }
 
@@ -1300,6 +1313,7 @@ impl ClientState {
             cached_rgba: None,
             geometry_rev: 1,
             frame_seq: 0,
+            last_frame_updated_at_ms: 0,
             last_update_prev_seq: 0,
             last_update_requires_full_frame: true,
             last_update_has_overlapping_copy: false,
@@ -1324,10 +1338,6 @@ impl ClientState {
             server_clipboard_text_limit: 0,
             server_owns_clipboard: true,
             clipboard_echo: false,
-            held_button_mask: 0,
-            last_pointer_x: 0,
-            last_pointer_y: 0,
-            held_keys: BTreeMap::new(),
             close_reason: None,
         }
     }
@@ -1338,6 +1348,7 @@ impl ClientState {
             height: self.fb.height(),
             geometry_rev: self.geometry_rev,
             frame_seq: self.frame_seq,
+            updated_at_ms: self.last_frame_updated_at_ms,
         }
     }
 
@@ -2057,6 +2068,10 @@ where
                     if has_pixel_change {
                         let prev_seq = st.frame_seq;
                         st.frame_seq = st.frame_seq.saturating_add(1);
+                        st.last_frame_updated_at_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
                         st.last_update_prev_seq = prev_seq;
                         st.last_update_has_overlapping_copy = update_had_overlapping_copy;
                         let force_full = update_resized
@@ -2187,6 +2202,8 @@ pub struct RfbClient<S> {
     shared: Arc<ClientShared>,
     writer: Arc<Mutex<WriteHalf<S>>>,
     reader_task: StdMutex<Option<JoinHandle<()>>>,
+    // Serialize each physical edge with its ledger update, never across a gesture sleep.
+    held: Mutex<HeldInputs>,
 }
 
 impl<S> RfbClient<S>
@@ -2507,6 +2524,7 @@ where
             shared,
             writer,
             reader_task: StdMutex::new(Some(reader_task)),
+            held: Mutex::default(),
         })
     }
 
@@ -2747,6 +2765,7 @@ where
                         rgba: st.fb.as_rgba(),
                         geometry_rev: st.geometry_rev,
                         frame_seq: st.frame_seq,
+                        updated_at_ms: st.last_frame_updated_at_ms,
                         prev_frame_seq: st.last_update_prev_seq,
                         pixel_ready: st.pixel_ready,
                         requires_full_frame: st.last_update_requires_full_frame,
@@ -2863,31 +2882,14 @@ where
                 reason: format!("RFB connection closed on {}", self.shared.target_id),
             });
         }
-        let (fb_w, fb_h, extended) = {
-            let st = self.shared.state.lock().await;
-            (
-                st.fb.width(),
-                st.fb.height(),
-                st.supports.extended_mouse_buttons,
-            )
-        };
-        let cx = x.min(fb_w.saturating_sub(1));
-        let cy = y.min(fb_h.saturating_sub(1));
-        {
-            let mut st = self.shared.state.lock().await;
-            st.held_button_mask = button_mask;
-            st.last_pointer_x = cx;
-            st.last_pointer_y = cy;
-        }
-        let msg = pointer_message(button_mask, cx, cy, extended);
-        write_client_bytes(&self.writer, &msg).await
+        self.send_pointer_raw("", Some((x.into(), y.into())), ButtonChange::Set(button_mask)).await
     }
 
     async fn send_pointer_raw(
         &self,
-        button_mask: u8,
-        x: i64,
-        y: i64,
+        owner: &str,
+        pos: Option<(i64, i64)>,
+        change: ButtonChange,
     ) -> Result<(), RemoteDriverError> {
         let (fb_w, fb_h, extended) = {
             let st = self.shared.state.lock().await;
@@ -2897,16 +2899,31 @@ where
                 st.supports.extended_mouse_buttons,
             )
         };
-        let cx = clamp_coord(x, fb_w);
-        let cy = clamp_coord(y, fb_h);
-        {
-            let mut st = self.shared.state.lock().await;
-            st.held_button_mask = button_mask;
-            st.last_pointer_x = cx;
-            st.last_pointer_y = cy;
+        let mut held = self.held.lock().await;
+        if let Some((x, y)) = pos {
+            held.position = (clamp_coord(x, fb_w), clamp_coord(y, fb_h));
         }
-        let msg = pointer_message(button_mask, cx, cy, extended);
-        write_client_bytes(&self.writer, &msg).await
+        let previous = held.buttons.get(owner).copied().unwrap_or(0);
+        let next = match change {
+            ButtonChange::Move => previous,
+            ButtonChange::Down(bits) => previous | bits,
+            ButtonChange::Up(bits) => previous & !bits,
+            ButtonChange::Set(bits) => bits,
+        };
+        let mask = held.buttons.iter().filter(|(id, _)| id.as_str() != owner)
+            .fold(next, |mask, (_, bits)| mask | bits);
+        // A partial DOWN might have reached the guest; keep it until a confirmed UP.
+        if next & !previous != 0 {
+            held.buttons.insert(owner.to_owned(), previous | next);
+        }
+        let (x, y) = held.position;
+        write_client_bytes(&self.writer, &pointer_message(mask, x, y, extended)).await?;
+        if next == 0 {
+            held.buttons.remove(owner);
+        } else if previous & !next != 0 {
+            held.buttons.insert(owner.to_owned(), next);
+        }
+        Ok(())
     }
 
     /// Sends a key event. Uses `QemuExtendedKeyEvent` when negotiated and
@@ -2922,64 +2939,63 @@ where
                 reason: format!("RFB connection closed on {}", self.shared.target_id),
             });
         }
-        self.send_key_event_inner(down, keysym, xt_scancode).await
+        self.send_key_event_inner("", down, keysym, xt_scancode).await
     }
 
     async fn send_key_event_inner(
         &self,
+        owner: &str,
         down: bool,
         keysym: u32,
         xt_scancode: u32,
     ) -> Result<(), RemoteDriverError> {
-        let msg = {
-            let mut st = self.shared.state.lock().await;
-            let qemu = st.supports.qemu_extended_key_event;
-            let key = (keysym, xt_scancode);
-            if down {
-                st.held_keys.insert(
-                    key,
-                    HeldKey {
-                        keysym,
-                        xt_scancode,
-                    },
-                );
-            }
-            key_message(down, keysym, xt_scancode, qemu)
-        };
-        write_client_bytes(&self.writer, &msg).await?;
+        let qemu = self.shared.state.lock().await.supports.qemu_extended_key_event;
+        let mut held = self.held.lock().await;
+        let key = (keysym, xt_scancode);
+        if down {
+            held.keys.entry(key).or_default().insert(owner.to_owned());
+        } else if let Some(owners) = held.keys.get_mut(&key)
+            && (owners.len() > 1 || !owners.contains(owner))
+        {
+            owners.remove(owner);
+            return Ok(());
+        }
+        write_client_bytes(&self.writer, &key_message(down, keysym, xt_scancode, qemu)).await?;
         if !down {
-            let mut st = self.shared.state.lock().await;
-            st.held_keys.remove(&(keysym, xt_scancode));
+            held.keys.remove(&key);
         }
         Ok(())
     }
 
-    /// Releases all currently held pointer buttons and keys (UP events).
     pub async fn release_all_inputs(&self) -> Result<(), RemoteDriverError> {
-        if !self.is_connected() {
-            return Ok(());
-        }
-        let (held_mask, last_x, last_y, extended, held_keys) = {
-            let st = self.shared.state.lock().await;
-            (
-                st.held_button_mask,
-                st.last_pointer_x,
-                st.last_pointer_y,
-                st.supports.extended_mouse_buttons,
-                st.held_keys
-                    .values()
-                    .map(|k| (k.keysym, k.xt_scancode))
-                    .collect::<Vec<_>>(),
-            )
-        };
-        if held_mask != 0 {
-            let msg = pointer_message(0, last_x, last_y, extended);
+        self.release_inputs_for_owner(None).await
+    }
+
+    /// Only the final holder of a physical key/button sends its wire UP.
+    pub async fn release_inputs_for_owner(&self, owner: Option<&str>) -> Result<(), RemoteDriverError> {
+        let supports = self.shared.state.lock().await.supports;
+        let mut held = self.held.lock().await;
+        if !held.buttons.is_empty() && owner.is_none_or(|id| held.buttons.contains_key(id)) {
+            let mask = held.buttons.iter().filter(|(id, _)| owner.is_some_and(|o| o != id.as_str()))
+                .fold(0, |mask, (_, bits)| mask | bits);
+            let (x, y) = held.position;
+            let msg = pointer_message(mask, x, y, supports.extended_mouse_buttons);
             write_client_bytes(&self.writer, &msg).await?;
-            let mut st = self.shared.state.lock().await;
-            st.held_button_mask = 0;
+            held.buttons.retain(|id, _| owner.is_some_and(|o| o != id));
         }
-        for (keysym, scancode) in held_keys {
-            self.send_key_event_inner(false, keysym, scancode).await?;
+        let keys: Vec<_> = held.keys.iter()
+            .filter(|(_, owners)| owner.is_none_or(|id| owners.contains(id)))
+            .map(|(&key, _)| key).collect();
+        for key in keys {
+            if let Some(id) = owner && let Some(owners) = held.keys.get_mut(&key)
+                && owners.len() > 1
+            {
+                owners.remove(id);
+                continue;
+            }
+            let msg = key_message(false, key.0, key.1, supports.qemu_extended_key_event);
+            write_client_bytes(&self.writer, &msg).await?;
+            held.keys.remove(&key);
         }
         Ok(())
     }
@@ -3483,6 +3499,7 @@ where
         pinned_ready_geometry_rev: Option<u64>,
         mut abort_rx: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Result<RfbBatchResult, RemoteDriverError> {
+        let owner = batch.owner_id.as_deref().unwrap_or_default();
         let (supports, start_geometry_rev, start_ready) = {
             let st = self.shared.state.lock().await;
             match pinned_ready_geometry_rev {
@@ -3521,52 +3538,27 @@ where
                     PreparedAction::Move { x, y } => {
                         self.check_batch_window(start_geometry_rev, start_ready, completed_steps, bytes_sent, abort_rx.as_ref()).await?;
                         bytes_sent = true;
-                        self.send_pointer_raw(0, x, y).await?;
+                        self.send_pointer_raw(owner, Some((x, y)), ButtonChange::Move).await?;
                         Ok(Some(format!("move({x},{y})")))
                     }
                     PreparedAction::Pointer { button_mask, x, y } => {
                         self.check_batch_window(start_geometry_rev, start_ready, completed_steps, bytes_sent, abort_rx.as_ref()).await?;
                         bytes_sent = true;
-                        self.send_pointer_raw(button_mask, x, y).await?;
+                        self.send_pointer_raw(owner, Some((x, y)), ButtonChange::Set(button_mask)).await?;
                         Ok(Some(format!("pointer(mask={button_mask},x={x},y={y})")))
                     }
                     PreparedAction::Click { x, y, button, count } => {
                         self.check_batch_window(start_geometry_rev, start_ready, completed_steps, bytes_sent, abort_rx.as_ref()).await?;
                         bytes_sent = true;
-                        let (fb_w, fb_h, extended, mut mask) = {
-                            let st = self.shared.state.lock().await;
-                            (
-                                st.fb.width(),
-                                st.fb.height(),
-                                st.supports.extended_mouse_buttons,
-                                st.held_button_mask,
-                            )
-                        };
-                        let cx = clamp_coord(x, fb_w);
-                        let cy = clamp_coord(y, fb_h);
-                        self.send_pointer_raw(mask, i64::from(cx), i64::from(cy)).await?;
+                        self.send_pointer_raw(owner, Some((x, y)), ButtonChange::Move).await?;
                         Self::sleep_ms_abortable(timing.pointer_settle_ms, abort_rx.as_mut()).await;
                         self.check_batch_window(start_geometry_rev, start_ready, completed_steps, bytes_sent, abort_rx.as_ref()).await?;
                         for c in 0..count {
                             self.check_batch_window(start_geometry_rev, start_ready, completed_steps, bytes_sent, abort_rx.as_ref()).await?;
-                            mask = {
-                                let mut st = self.shared.state.lock().await;
-                                st.held_button_mask |= button;
-                                st.last_pointer_x = cx;
-                                st.last_pointer_y = cy;
-                                st.held_button_mask
-                            };
-                            let down_msg = pointer_message(mask, cx, cy, extended);
-                            write_client_bytes(&self.writer, &down_msg).await?;
+                            self.send_pointer_raw(owner, Some((x, y)), ButtonChange::Down(button)).await?;
                             Self::sleep_ms_abortable(timing.click_down_ms, abort_rx.as_mut()).await;
                             self.check_batch_window(start_geometry_rev, start_ready, completed_steps, bytes_sent, abort_rx.as_ref()).await?;
-                            mask = {
-                                let mut st = self.shared.state.lock().await;
-                                st.held_button_mask &= !button;
-                                st.held_button_mask
-                            };
-                            let up_msg = pointer_message(mask, cx, cy, extended);
-                            write_client_bytes(&self.writer, &up_msg).await?;
+                            self.send_pointer_raw(owner, Some((x, y)), ButtonChange::Up(button)).await?;
                             if c + 1 < count {
                                 Self::sleep_ms_abortable(timing.double_click_gap_ms, abort_rx.as_mut()).await;
                             }
@@ -3576,62 +3568,18 @@ where
                     PreparedAction::MouseDown { pos, button } => {
                         self.check_batch_window(start_geometry_rev, start_ready, completed_steps, bytes_sent, abort_rx.as_ref()).await?;
                         bytes_sent = true;
-                        let (fb_w, fb_h, extended, mut mask, mut px, mut py) = {
-                            let st = self.shared.state.lock().await;
-                            (
-                                st.fb.width(),
-                                st.fb.height(),
-                                st.supports.extended_mouse_buttons,
-                                st.held_button_mask,
-                                st.last_pointer_x,
-                                st.last_pointer_y,
-                            )
-                        };
-                        if let Some((x, y)) = pos {
-                            px = clamp_coord(x, fb_w);
-                            py = clamp_coord(y, fb_h);
-                            let move_msg = pointer_message(mask, px, py, extended);
-                            write_client_bytes(&self.writer, &move_msg).await?;
+                        if pos.is_some() {
+                            self.send_pointer_raw(owner, pos, ButtonChange::Move).await?;
                             Self::sleep_ms_abortable(timing.pointer_settle_ms, abort_rx.as_mut()).await;
                             self.check_batch_window(start_geometry_rev, start_ready, completed_steps, bytes_sent, abort_rx.as_ref()).await?;
                         }
-                        mask = {
-                            let mut st = self.shared.state.lock().await;
-                            st.held_button_mask |= button;
-                            st.last_pointer_x = px;
-                            st.last_pointer_y = py;
-                            st.held_button_mask
-                        };
-                        let msg = pointer_message(mask, px, py, extended);
-                        write_client_bytes(&self.writer, &msg).await?;
+                        self.send_pointer_raw(owner, pos, ButtonChange::Down(button)).await?;
                         Ok(Some(format!("mouse_down(button={button})")))
                     }
                     PreparedAction::MouseUp { pos, button } => {
                         self.check_batch_window(start_geometry_rev, start_ready, completed_steps, bytes_sent, abort_rx.as_ref()).await?;
                         bytes_sent = true;
-                        let (fb_w, fb_h, extended, mut px, mut py) = {
-                            let st = self.shared.state.lock().await;
-                            (
-                                st.fb.width(),
-                                st.fb.height(),
-                                st.supports.extended_mouse_buttons,
-                                st.last_pointer_x,
-                                st.last_pointer_y,
-                            )
-                        };
-                        if let Some((x, y)) = pos {
-                            px = clamp_coord(x, fb_w);
-                            py = clamp_coord(y, fb_h);
-                        }
-                        let new_mask = {
-                            let mut st = self.shared.state.lock().await;
-                            st.held_button_mask &= !button;
-                            st.last_pointer_x = px;
-                            st.last_pointer_y = py;
-                            st.held_button_mask
-                        };
-                        let msg = pointer_message(new_mask, px, py, extended);
-                        write_client_bytes(&self.writer, &msg).await?;
+                        self.send_pointer_raw(owner, pos, ButtonChange::Up(button)).await?;
                         Ok(Some(format!("mouse_up(button={button})")))
                     }
                     PreparedAction::Drag {
@@ -3644,32 +3592,19 @@ where
                     } => {
                         self.check_batch_window(start_geometry_rev, start_ready, completed_steps, bytes_sent, abort_rx.as_ref()).await?;
                         bytes_sent = true;
-                        let (fb_w, fb_h, extended, base_mask) = {
+                        let (fb_w, fb_h) = {
                             let st = self.shared.state.lock().await;
-                            (
-                                st.fb.width(),
-                                st.fb.height(),
-                                st.supports.extended_mouse_buttons,
-                                st.held_button_mask,
-                            )
+                            (st.fb.width(), st.fb.height())
                         };
                         let sx = clamp_coord(start_x, fb_w);
                         let sy = clamp_coord(start_y, fb_h);
                         let ex = clamp_coord(end_x, fb_w);
                         let ey = clamp_coord(end_y, fb_h);
-                        let move_msg = pointer_message(base_mask, sx, sy, extended);
-                        write_client_bytes(&self.writer, &move_msg).await?;
+                        let start = Some((start_x, start_y));
+                        self.send_pointer_raw(owner, start, ButtonChange::Move).await?;
                         Self::sleep_ms_abortable(timing.drag_start_settle_ms, abort_rx.as_mut()).await;
                         self.check_batch_window(start_geometry_rev, start_ready, completed_steps, bytes_sent, abort_rx.as_ref()).await?;
-                        let held_mask = base_mask | button;
-                        {
-                            let mut st = self.shared.state.lock().await;
-                            st.held_button_mask = held_mask;
-                            st.last_pointer_x = sx;
-                            st.last_pointer_y = sy;
-                        }
-                        let down_msg = pointer_message(held_mask, sx, sy, extended);
-                        write_client_bytes(&self.writer, &down_msg).await?;
+                        self.send_pointer_raw(owner, start, ButtonChange::Down(button)).await?;
                         Self::sleep_ms_abortable(timing.drag_press_settle_ms, abort_rx.as_mut()).await;
                         let raw_segments = match timing.drag_step_ms {
                             0 => 1usize,
@@ -3694,49 +3629,18 @@ where
                                 (f64::from(sx) + (f64::from(ex) - f64::from(sx)) * t).round() as i64;
                             let iy =
                                 (f64::from(sy) + (f64::from(ey) - f64::from(sy)) * t).round() as i64;
-                            let ix_c = clamp_coord(ix, fb_w);
-                            let iy_c = clamp_coord(iy, fb_h);
-                            {
-                                let mut st = self.shared.state.lock().await;
-                                st.held_button_mask = held_mask;
-                                st.last_pointer_x = ix_c;
-                                st.last_pointer_y = iy_c;
-                            }
-                            let step_msg = pointer_message(held_mask, ix_c, iy_c, extended);
-                            write_client_bytes(&self.writer, &step_msg).await?;
+                            self.send_pointer_raw(owner, Some((ix, iy)), ButtonChange::Move).await?;
                             Self::sleep_ms_abortable(step_sleep, abort_rx.as_mut()).await;
                         }
                         self.check_batch_window(start_geometry_rev, start_ready, completed_steps, bytes_sent, abort_rx.as_ref()).await?;
-                        let end_mask = held_mask & !button;
-                        {
-                            let mut st = self.shared.state.lock().await;
-                            st.held_button_mask = end_mask;
-                            st.last_pointer_x = ex;
-                            st.last_pointer_y = ey;
-                        }
-                        let end_msg = pointer_message(end_mask, ex, ey, extended);
-                        write_client_bytes(&self.writer, &end_msg).await?;
+                        self.send_pointer_raw(owner, Some((end_x, end_y)), ButtonChange::Up(button)).await?;
                         Ok(Some(format!("drag(button={button},duration_ms={duration_ms})")))
                     }
                     PreparedAction::Scroll { pos, delta_x, delta_y } => {
                         self.check_batch_window(start_geometry_rev, start_ready, completed_steps, bytes_sent, abort_rx.as_ref()).await?;
                         bytes_sent = true;
-                        let (fb_w, fb_h, extended, mut mask, mut px, mut py) = {
-                            let st = self.shared.state.lock().await;
-                            (
-                                st.fb.width(),
-                                st.fb.height(),
-                                st.supports.extended_mouse_buttons,
-                                st.held_button_mask,
-                                st.last_pointer_x,
-                                st.last_pointer_y,
-                            )
-                        };
-                        if let Some((x, y)) = pos {
-                            px = clamp_coord(x, fb_w);
-                            py = clamp_coord(y, fb_h);
-                            let move_msg = pointer_message(mask, px, py, extended);
-                            write_client_bytes(&self.writer, &move_msg).await?;
+                        if pos.is_some() {
+                            self.send_pointer_raw(owner, pos, ButtonChange::Move).await?;
                             Self::sleep_ms_abortable(timing.pointer_settle_ms, abort_rx.as_mut()).await;
                             self.check_batch_window(start_geometry_rev, start_ready, completed_steps, bytes_sent, abort_rx.as_ref()).await?;
                         }
@@ -3763,26 +3667,8 @@ where
                         let y_bit = if delta_y > 0 { WHEEL_DOWN } else { WHEEL_UP };
                         for i in 0..y_ticks {
                             self.check_batch_window(start_geometry_rev, start_ready, completed_steps, bytes_sent, abort_rx.as_ref()).await?;
-                            mask = {
-                                let mut st = self.shared.state.lock().await;
-                                st.held_button_mask |= y_bit;
-                                st.held_button_mask
-                            };
-                            write_client_bytes(
-                                &self.writer,
-                                &pointer_message(mask, px, py, extended),
-                            )
-                            .await?;
-                            mask = {
-                                let mut st = self.shared.state.lock().await;
-                                st.held_button_mask &= !y_bit;
-                                st.held_button_mask
-                            };
-                            write_client_bytes(
-                                &self.writer,
-                                &pointer_message(mask, px, py, extended),
-                            )
-                            .await?;
+                            self.send_pointer_raw(owner, pos, ButtonChange::Down(y_bit)).await?;
+                            self.send_pointer_raw(owner, pos, ButtonChange::Up(y_bit)).await?;
                             if i + 1 < y_ticks {
                                 Self::sleep_ms_abortable(timing.scroll_step_ms, abort_rx.as_mut()).await;
                             }
@@ -3791,26 +3677,8 @@ where
                         let x_bit = if delta_x > 0 { WHEEL_RIGHT } else { WHEEL_LEFT };
                         for i in 0..x_ticks {
                             self.check_batch_window(start_geometry_rev, start_ready, completed_steps, bytes_sent, abort_rx.as_ref()).await?;
-                            mask = {
-                                let mut st = self.shared.state.lock().await;
-                                st.held_button_mask |= x_bit;
-                                st.held_button_mask
-                            };
-                            write_client_bytes(
-                                &self.writer,
-                                &pointer_message(mask, px, py, extended),
-                            )
-                            .await?;
-                            mask = {
-                                let mut st = self.shared.state.lock().await;
-                                st.held_button_mask &= !x_bit;
-                                st.held_button_mask
-                            };
-                            write_client_bytes(
-                                &self.writer,
-                                &pointer_message(mask, px, py, extended),
-                            )
-                            .await?;
+                            self.send_pointer_raw(owner, pos, ButtonChange::Down(x_bit)).await?;
+                            self.send_pointer_raw(owner, pos, ButtonChange::Up(x_bit)).await?;
                             if i + 1 < x_ticks {
                                 Self::sleep_ms_abortable(timing.scroll_step_ms, abort_rx.as_mut()).await;
                             }
@@ -3822,13 +3690,13 @@ where
                         bytes_sent = true;
                         for key in &chord {
                             self.check_batch_window(start_geometry_rev, start_ready, completed_steps, bytes_sent, abort_rx.as_ref()).await?;
-                            self.send_key_event_inner(true, key.keysym, key.xt_scancode)
+                            self.send_key_event_inner(owner, true, key.keysym, key.xt_scancode)
                                 .await?;
                             Self::sleep_ms_abortable(timing.key_down_ms, abort_rx.as_mut()).await;
                         }
                         for (i, key) in chord.iter().enumerate().rev() {
                             self.check_batch_window(start_geometry_rev, start_ready, completed_steps, bytes_sent, abort_rx.as_ref()).await?;
-                            self.send_key_event_inner(false, key.keysym, key.xt_scancode)
+                            self.send_key_event_inner(owner, false, key.keysym, key.xt_scancode)
                                 .await?;
                             if i > 0 {
                                 Self::sleep_ms_abortable(timing.key_gap_ms, abort_rx.as_mut()).await;
@@ -3842,13 +3710,13 @@ where
                         bytes_sent = true;
                         for key in &chord {
                             self.check_batch_window(start_geometry_rev, start_ready, completed_steps, bytes_sent, abort_rx.as_ref()).await?;
-                            self.send_key_event_inner(true, key.keysym, key.xt_scancode)
+                            self.send_key_event_inner(owner, true, key.keysym, key.xt_scancode)
                                 .await?;
                         }
                         Self::sleep_ms_abortable(duration_ms, abort_rx.as_mut()).await;
                         for key in chord.iter().rev() {
                             self.check_batch_window(start_geometry_rev, start_ready, completed_steps, bytes_sent, abort_rx.as_ref()).await?;
-                            self.send_key_event_inner(false, key.keysym, key.xt_scancode)
+                            self.send_key_event_inner(owner, false, key.keysym, key.xt_scancode)
                                 .await?;
                         }
                         Ok(Some(format!("hold_key(duration_ms={duration_ms})")))
@@ -3860,19 +3728,19 @@ where
                         for (i, key) in chars.iter().enumerate() {
                             self.check_batch_window(start_geometry_rev, start_ready, completed_steps, bytes_sent, abort_rx.as_ref()).await?;
                             if key.shift {
-                                self.send_key_event_inner(true, shift.keysym, shift.xt_scancode)
+                                self.send_key_event_inner(owner, true, shift.keysym, shift.xt_scancode)
                                     .await?;
                                 Self::sleep_ms_abortable(timing.text_shift_settle_ms, abort_rx.as_mut()).await;
                             }
-                            self.send_key_event_inner(true, key.keysym, key.xt_scancode)
+                            self.send_key_event_inner(owner, true, key.keysym, key.xt_scancode)
                                 .await?;
                             Self::sleep_ms_abortable(timing.text_key_down_ms, abort_rx.as_mut()).await;
                             self.check_batch_window(start_geometry_rev, start_ready, completed_steps, bytes_sent, abort_rx.as_ref()).await?;
-                            self.send_key_event_inner(false, key.keysym, key.xt_scancode)
+                            self.send_key_event_inner(owner, false, key.keysym, key.xt_scancode)
                                 .await?;
                             if key.shift {
                                 Self::sleep_ms_abortable(timing.text_shift_settle_ms, abort_rx.as_mut()).await;
-                                self.send_key_event_inner(false, shift.keysym, shift.xt_scancode)
+                                self.send_key_event_inner(owner, false, shift.keysym, shift.xt_scancode)
                                     .await?;
                             }
                             if i + 1 < chars.len() {
@@ -3885,10 +3753,10 @@ where
                                 Self::sleep_ms_abortable(timing.text_enter_gap_ms, abort_rx.as_mut()).await;
                             }
                             let ret = ascii_char_to_rfb_key('\n')?;
-                            self.send_key_event_inner(true, ret.keysym, ret.xt_scancode)
+                            self.send_key_event_inner(owner, true, ret.keysym, ret.xt_scancode)
                                 .await?;
                             Self::sleep_ms_abortable(timing.enter_down_ms, abort_rx.as_mut()).await;
-                            self.send_key_event_inner(false, ret.keysym, ret.xt_scancode)
+                            self.send_key_event_inner(owner, false, ret.keysym, ret.xt_scancode)
                                 .await?;
                         }
                         Ok(Some(format!(
@@ -3903,22 +3771,22 @@ where
                         Self::sleep_ms_abortable(timing.paste_gap_ms, abort_rx.as_mut()).await;
                         self.check_batch_window(start_geometry_rev, start_ready, completed_steps, bytes_sent, abort_rx.as_ref()).await?;
                         for key in &paste_chord {
-                            self.send_key_event_inner(true, key.keysym, key.xt_scancode)
+                            self.send_key_event_inner(owner, true, key.keysym, key.xt_scancode)
                                 .await?;
                         }
                         Self::sleep_ms_abortable(timing.paste_key_down_ms, abort_rx.as_mut()).await;
                         for key in paste_chord.iter().rev() {
-                            self.send_key_event_inner(false, key.keysym, key.xt_scancode)
+                            self.send_key_event_inner(owner, false, key.keysym, key.xt_scancode)
                                 .await?;
                         }
                         if submit {
                             Self::sleep_ms_abortable(timing.paste_enter_gap_ms, abort_rx.as_mut()).await;
                             self.check_batch_window(start_geometry_rev, start_ready, completed_steps, bytes_sent, abort_rx.as_ref()).await?;
                             let ret = ascii_char_to_rfb_key('\n')?;
-                            self.send_key_event_inner(true, ret.keysym, ret.xt_scancode)
+                            self.send_key_event_inner(owner, true, ret.keysym, ret.xt_scancode)
                                 .await?;
                             Self::sleep_ms_abortable(timing.enter_down_ms, abort_rx.as_mut()).await;
-                            self.send_key_event_inner(false, ret.keysym, ret.xt_scancode)
+                            self.send_key_event_inner(owner, false, ret.keysym, ret.xt_scancode)
                                 .await?;
                         }
                         Ok(Some(format!(
@@ -3935,7 +3803,7 @@ where
                     PreparedAction::RawKey { down, keysym, xt_scancode } => {
                         self.check_batch_window(start_geometry_rev, start_ready, completed_steps, bytes_sent, abort_rx.as_ref()).await?;
                         bytes_sent = true;
-                        self.send_key_event_inner(down, keysym, xt_scancode).await?;
+                        self.send_key_event_inner(owner, down, keysym, xt_scancode).await?;
                         Ok(Some(format!(
                             "raw_key(down={down},keysym=0x{keysym:04x},scancode=0x{xt_scancode:02x})"
                         )))
@@ -3986,7 +3854,7 @@ where
                     if bytes_sent {
                         // Release any still-held button/key on the best-effort
                         // basis, but never replay the failed (or remaining) action.
-                        let _ = self.release_all_inputs().await;
+                        let _ = self.release_inputs_for_owner(batch.owner_id.as_deref()).await;
                         return match err {
                             RemoteDriverError::UnknownDelivery {
                                 completed_steps: reported,

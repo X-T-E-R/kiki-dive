@@ -11,7 +11,7 @@ Check `supported_versions`, `engines` and defaults. `target_counts.phone` counts
 
 Use UTF-8 JSON files in the current directory (e.g. `{"op":"status","active":true}` in `control.json`), or replace either file option with `--stdin` and pipe one object. Wrap a v2 contract in `contract`; a bare contract selects the legacy CLI path. `--detach` is a CLI flag, not a JSON property. MCP returns an acknowledgement. Attached CLI waits for a **started** turn; queued or steered submissions return immediately.
 
-Example `task.json` or run-tool arguments, for a phone already showing Settings. Use `phone:auto` only when the first online ADB device is the intended one; otherwise replace it with `phone:` plus the actual serial.
+Example `task.json` or run-tool arguments, for a phone already showing Settings. `phone:auto` prefers an already-`Ready` online phone, then sorts lexicographically by serial (never assume raw ADB listing order); with multiple phones, always replace it with `phone:` plus the actual serial.
 
 ```json
 {

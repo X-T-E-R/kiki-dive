@@ -71,8 +71,37 @@ impl UnifiedDomainArbiter {
     }
 
     #[must_use]
+    pub fn domain_epochs(&self, domains: &[PhysicalDomainKey]) -> BTreeMap<PhysicalDomainKey, u64> {
+        self.core.domain_epochs(domains)
+    }
+
+    pub fn verify_per_domain_epochs(
+        &self,
+        expected: &BTreeMap<PhysicalDomainKey, u64>,
+    ) -> Result<(), DeviceError> {
+        self.core
+            .verify_per_domain_epochs(expected)
+            .map_err(DeviceError::from)
+    }
+
+    #[must_use]
     pub fn control_state(&self, key: &PhysicalDomainKey) -> ControlState {
         self.core.control_state(key)
+    }
+
+    #[must_use]
+    pub fn effective_control_state(&self, domains: &[PhysicalDomainKey]) -> ControlState {
+        self.core.effective_control_state(domains)
+    }
+
+    #[must_use]
+    pub fn has_active_human_gesture(&self, key: &PhysicalDomainKey) -> bool {
+        self.core.has_active_human_gesture(key)
+    }
+
+    #[must_use]
+    pub fn active_human_gesture_sessions(&self, key: &PhysicalDomainKey) -> Vec<String> {
+        self.core.active_human_gesture_sessions(key)
     }
 
     pub fn set_policy(&self, key: PhysicalDomainKey, policy: ControlPolicy) -> ControlState {
@@ -102,6 +131,50 @@ impl UnifiedDomainArbiter {
             emergency_epoch: acquired.emergency_epoch,
             cancel: bridge_cancel(&acquired.cancel),
         })
+    }
+
+    pub fn acquire_lease_with_policy(
+        &self,
+        owner_id: &str,
+        reservations: &[DomainReservation],
+        soft_override: Option<bool>,
+    ) -> Result<AcquiredLease, Vec<DomainConflict>> {
+        let acquired =
+            self.core
+                .acquire_lease_with_policy(owner_id, reservations, soft_override)?;
+        Ok(AcquiredLease {
+            receipt: acquired.receipt,
+            emergency_epoch: acquired.emergency_epoch,
+            cancel: bridge_cancel(&acquired.cancel),
+        })
+    }
+
+    pub fn acquire_ephemeral_lease(
+        &self,
+        owner_id: &str,
+        reservations: &[DomainReservation],
+        soft_override: Option<bool>,
+    ) -> Result<AcquiredLease, Vec<DomainConflict>> {
+        let acquired =
+            self.core
+                .acquire_ephemeral_lease(owner_id, reservations, soft_override)?;
+        Ok(AcquiredLease {
+            receipt: acquired.receipt,
+            emergency_epoch: acquired.emergency_epoch,
+            cancel: bridge_cancel(&acquired.cancel),
+        })
+    }
+
+    pub fn active_grant_for_owner(
+        &self,
+        owner_id: &str,
+        domains: &[PhysicalDomainKey],
+    ) -> Result<Option<(u64, u64, CancellationToken)>, DeviceError> {
+        let found = self
+            .core
+            .active_grant_for_owner(owner_id, domains)
+            .map_err(DeviceError::from)?;
+        Ok(found.map(|(gid, epoch, tok)| (gid, epoch, bridge_cancel(&tok))))
     }
 
     pub fn verify_dispatch_authority(
@@ -141,6 +214,27 @@ impl UnifiedDomainArbiter {
         reason: impl Into<String>,
     ) -> (u64, Vec<RevokedGrantSummary>) {
         self.core.revoke_domains_detailed(domains, reason)
+    }
+
+    pub fn human_preempt_begin(
+        &self,
+        domains: &[PhysicalDomainKey],
+        session_id: &str,
+        owner_id: &str,
+        cause: Option<String>,
+    ) -> Result<(ControlState, u64, Vec<RevokedGrantSummary>), DeviceError> {
+        self.core
+            .human_preempt_begin(domains, session_id, owner_id, cause)
+            .map_err(DeviceError::from)
+    }
+
+    pub fn human_gesture_end(
+        &self,
+        domains: &[PhysicalDomainKey],
+        session_id: &str,
+        cause: Option<String>,
+    ) -> (ControlState, u64, bool) {
+        self.core.human_gesture_end(domains, session_id, cause)
     }
 
     pub fn engage_takeover(
@@ -236,6 +330,16 @@ impl UnifiedDomainArbiter {
         grant_id: u64,
     ) -> Option<(u64, String, Vec<PhysicalDomainKey>)> {
         self.core.quarantine_for_release(grant_id)
+    }
+
+    pub fn quarantine_for_release_checked(
+        &self,
+        grant_id: u64,
+        expected_owner_id: Option<&str>,
+    ) -> Result<Option<(u64, String, Vec<PhysicalDomainKey>)>, DeviceError> {
+        self.core
+            .quarantine_for_release_checked(grant_id, expected_owner_id)
+            .map_err(DeviceError::from)
     }
 }
 

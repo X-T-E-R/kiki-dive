@@ -15,6 +15,7 @@ pub mod adapter;
 pub mod adapters;
 pub mod arbiter;
 pub mod credentials;
+pub mod host;
 #[cfg(feature = "ipc")]
 pub mod ipc;
 pub mod model;
@@ -46,22 +47,32 @@ pub use cua_contract::{
     PhysicalDomainKey, ReservationReceipt, canonical_domains_for_target, canonicalize_target_key,
     normalize_domain_reservations,
 };
+pub use host::{
+    DEVICE_HOST_DISCOVERY_FILE_NAME, DEVICE_HOST_LOCK_NAME, DEVICE_RUNTIME_FILE_SCHEMA_VERSION, DeviceHost,
+    DeviceHostConfig, DeviceHostDisposeReport, DeviceHostLock, DeviceHostMode, DeviceRuntimeDescriptor,
+    device_host_lock_base_path,
+};
 #[cfg(feature = "ipc")]
 pub use ipc::{
-    DEFAULT_DEVICE_CAPABILITIES, DEVICE_IPC_TIMEOUT, DeviceHandshakeAck, DeviceIpcClient,
-    DeviceIpcRequest, DeviceIpcResponse, DeviceIpcServer, DeviceIpcWireRequest,
-    WireScreenStreamFrame, default_device_ipc_endpoint, device_endpoint_for_main,
+    CAP_ACT_ORIGIN_V1, CAP_ACT_TRISTATE_V1, CAP_CONTROL_HUMAN_PREEMPT_V1, CAP_DRAIN_V1, CAP_GESTURE_EOF_V1,
+    CAP_LEASE_RECEIPT_V1, DEFAULT_DEVICE_CAPABILITIES, DEVICE_IPC_TIMEOUT, DeviceHandshakeAck, DeviceIpcClient,
+    DeviceIpcRequest, DeviceIpcResponse, DeviceIpcServer, DeviceIpcWireRequest, WireScreenStreamFrame,
+    default_device_ipc_endpoint, device_endpoint_for_main, dispatch_oneshot,
 };
 pub use model::{
     ActionEnvelope, ActionReceipt, ActionStep, ActorOrigin, Binding, CapabilityState, CatalogScope,
-    ConnectionPhase, ConnectionState, ControlHolder, ControlKind, ControlPolicy, ControlState,
-    ControlTransitionReceipt, CoordinateMode, DEVICE_IPC_PROTOCOL_VERSION, DeliveryStatus,
-    DeviceError, DeviceKind, DeviceLease, FrameEncoding, FrameRef, FrameTransform, LifecycleOp,
-    LifecycleReceipt, LifecycleRequest, LifecycleStatus, LocalWindowEntry, MAX_ACTION_BATCH_STEPS,
-    ObserveOptions, ObservedFrame, RuntimeConfig, SnapshotFreshness, SnapshotResponse,
-    TargetEndpoint, TargetGeometry, TargetOrigin, TargetPresence, TargetRecord, WatchEvent,
-    WireObservedFrame, is_default_phone_display_name, normalize_scope, now_unix_ms,
+    CleanupUnconfirmedInfo, ConnectionPhase, ConnectionState, ControlHolder, ControlKind,
+    ControlPolicy, ControlState, ControlTransitionReceipt, CoordinateMode,
+    DEVICE_IPC_PROTOCOL_VERSION, DeliveryStatus, DeviceError, DeviceKind, DeviceLease,
+    FrameEncoding, FrameRef, FrameTransform, LifecycleOp, LifecycleReceipt, LifecycleRequest,
+    LifecycleStatus, LocalWindowEntry, MAX_ACTION_BATCH_STEPS, ObserveOptions, ObservedFrame,
+    RuntimeConfig, SnapshotFreshness, SnapshotResponse, TargetEndpoint, TargetGeometry,
+    TargetOrigin, TargetPresence, TargetRecord, WatchEvent, WireObservedFrame,
+    is_default_phone_display_name, normalize_scope, now_unix_ms,
 };
+pub use model::ActionEnvelope as ActionBatchRequest;
+#[cfg(feature = "ipc")]
+pub use ipc::DeviceIpcRequest as DeviceRequest;
 pub use runtime::{CatalogWatcher, DeviceRuntime};
 pub use schema_projection::{
     compact_device_four_tool_projection, compose_six_tool_projection, projection_byte_len,

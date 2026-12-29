@@ -30,10 +30,26 @@ use crate::{
 /// Default Win32 AX value text cap (`src/desktop/win32/a11y_host.rs`).
 pub const DEFAULT_AX_TEXT_CAP_CHARS: usize = 200;
 
+/// Retrieval IDs and producer sequence numbers are independent, including on RFB.
+#[derive(Clone, Debug)]
+pub struct ObservationId {
+    pub id: String,
+    pub source_seq: Option<u64>,
+}
+
+impl From<&str> for ObservationId {
+    fn from(id: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            source_seq: None,
+        }
+    }
+}
+
 /// Fresh host observation snapshot bound to a concrete task target or surface tile.
 #[derive(Clone, Debug)]
 pub struct HostObservationSample {
-    pub observation_id: String,
+    pub observation_id: ObservationId,
     pub at_ms: u64,
     pub target: String,
     pub tile: Option<String>,
@@ -94,18 +110,27 @@ impl HostObservationSample {
         });
 
         let ax_complete = meta.accessibility.as_ref().is_some_and(|ax| {
-            ax.status == AxStatus::Ok
-                && ax.detail.as_deref().is_none_or(|d| {
-                    let lower = d.to_ascii_lowercase();
-                    !lower.contains("truncat")
-                        && !lower.contains("limit")
-                        && !lower.contains("partial")
-                        && !lower.contains("incomplete")
-                })
+            let detail_clean = ax.detail.as_deref().is_none_or(|d| {
+                let lower = d.to_ascii_lowercase();
+                !lower.contains("truncat")
+                    && !lower.contains("limit")
+                    && !lower.contains("partial")
+                    && !lower.contains("incomplete")
+                    && !lower.contains("cap")
+                    && !lower.contains("overflow")
+                    && !lower.contains("timeout")
+            });
+            // X-01: Treat a node list that hit the hard default/host cap as potentially
+            // truncated when no explicit completion guarantee is present.
+            let hit_node_cap = ax.nodes.len() >= cua_contract::DEFAULT_A11Y_MAX_NODES as usize;
+            ax.status == AxStatus::Ok && detail_clean && !hit_node_cap
         });
 
         Self {
-            observation_id: meta.observation_id.to_string(),
+            observation_id: ObservationId {
+                id: meta.observation_id.to_string(),
+                source_seq: Some(meta.observation_id),
+            },
             at_ms: now_ms(),
             target,
             tile,
@@ -134,7 +159,10 @@ impl HostObservationSample {
         observed_text: Option<String>,
     ) -> Self {
         Self {
-            observation_id: format!("pure-tools:{}:{tag}", task_id.simple()),
+            observation_id: ObservationId {
+                id: format!("pure-tools:{}:{tag}", task_id.simple()),
+                source_seq: None,
+            },
             at_ms: now_ms(),
             target,
             tile: None,
@@ -155,19 +183,13 @@ impl HostObservationSample {
 
     #[must_use]
     pub fn is_valid_fresh_readback(&self, min_exclusive_obs_id: Option<u64>) -> bool {
-        if self.observation_id.trim().is_empty() || self.derived_from_source || self.is_placeholder {
+        if self.observation_id.id.trim().is_empty() || self.derived_from_source || self.is_placeholder {
             return false;
         }
         if self.active_window_on_bound_monitor == Some(false) {
             return false;
         }
-        if let Some(min_id) = min_exclusive_obs_id
-            && let Ok(parsed) = self.observation_id.parse::<u64>()
-            && parsed <= min_id
-        {
-            return false;
-        }
-        true
+        min_exclusive_obs_id.is_none_or(|min| self.observation_id.source_seq.is_some_and(|seq| seq > min))
     }
 }
 
@@ -215,6 +237,22 @@ pub fn settle_operator_receipt_with_wait_for(
     input: SettlementInput,
     wait_for_outcomes: &HashMap<String, WaitForOutcome>,
 ) -> OperatorReceipt {
+    settle_operator_receipt_with_wait_for_and_tile_freshness(
+        input,
+        wait_for_outcomes,
+        &HashMap::new(),
+    )
+}
+
+/// Authoritative settlement function additionally accepting per-tile pre-action frame
+/// watermarks (`tile_id -> last_pre_action_seq`) so stale pre-action keepalives on one tile
+/// are never accepted as post-action proof even when another tile refreshed (R4-10).
+#[must_use]
+pub fn settle_operator_receipt_with_wait_for_and_tile_freshness(
+    input: SettlementInput,
+    wait_for_outcomes: &HashMap<String, WaitForOutcome>,
+    per_tile_min_fresh: &HashMap<String, u64>,
+) -> OperatorReceipt {
     let default_target = input
         .targets
         .first()
@@ -238,6 +276,20 @@ pub fn settle_operator_receipt_with_wait_for(
     // Evaluate every acceptance criterion independently from host samples.
     let mut evidence = Vec::with_capacity(input.criteria.len());
     for criterion in &input.criteria {
+        let effective_tile = criterion.tile.as_deref().or_else(|| {
+            if input.targets.len() == 1 {
+                input.targets[0].tile.as_deref()
+            } else {
+                None
+            }
+        });
+        let tile_min_fresh = if input.actions_executed > 0 {
+            effective_tile
+                .and_then(|tid| per_tile_min_fresh.get(tid).copied())
+                .or(input.min_fresh_observation_id)
+        } else {
+            None
+        };
         let ev = evaluate_criterion(
             criterion,
             &default_target,
@@ -249,17 +301,13 @@ pub fn settle_operator_receipt_with_wait_for(
                 .accepted_report
                 .as_ref()
                 .and_then(|r| r.final_sample.as_ref()),
-            if input.actions_executed > 0 {
-                input.min_fresh_observation_id
-            } else {
-                None
-            },
+            tile_min_fresh,
             wait_for_outcomes.get(&criterion.id),
         );
         evidence.push(ev);
     }
 
-    // Project up to 3 untrusted side_finds with redaction.
+    // Project all untrusted side_finds without silent truncation.
     let side_finds: Vec<SideFind> = input
         .accepted_report
         .as_ref()
@@ -268,7 +316,6 @@ pub fn settle_operator_receipt_with_wait_for(
                 .report
                 .side_finds
                 .iter()
-                .take(3)
                 .map(|n| SideFind {
                     category: n.category,
                     title: redact_text(&n.title),
@@ -280,22 +327,11 @@ pub fn settle_operator_receipt_with_wait_for(
         })
         .unwrap_or_default();
 
-    let (mut status, mut summary, mut blocker) = if !input.cleanup_confirmed {
-        if let Some(reason) = input.cancel_reason {
-            warnings.push(format!("original_stop_reason:{}", reason.blocker_code()));
-        }
-        (
-            OperatorStatus::Failed,
-            "Task stopped but input/session cleanup could not be confirmed.".to_owned(),
-            Some(OperatorBlocker {
-                code: "cleanup_unconfirmed".into(),
-                detail: "Host could not confirm held input release or session cleanup.".into(),
-                next_step: "Inspect local desktop input state and destination before retrying."
-                    .into(),
-                screenshot_path: None,
-            }),
-        )
-    } else if let Some(reason) = input.cancel_reason {
+    if !input.cleanup_confirmed && !warnings.iter().any(|w| w == "cleanup_unconfirmed") {
+        warnings.push("cleanup_unconfirmed".to_owned());
+    }
+
+    let (mut status, mut summary, mut blocker) = if let Some(reason) = input.cancel_reason {
         let code = reason.blocker_code();
         let detail: String = match reason {
             OperatorCancelReason::CallerCancelled => "Task cancelled by caller request.".into(),
@@ -361,6 +397,19 @@ pub fn settle_operator_receipt_with_wait_for(
                 (OperatorStatus::Blocked, accepted.report.summary.clone(), b)
             }
         }
+    } else if !input.cleanup_confirmed {
+        (
+            OperatorStatus::Failed,
+            "Task stopped without a terminal report and input/session cleanup could not be confirmed."
+                .to_owned(),
+            Some(OperatorBlocker {
+                code: "cleanup_unconfirmed".into(),
+                detail: "Host could not confirm held input release or session cleanup.".into(),
+                next_step: "Inspect local desktop input state and destination before retrying."
+                    .into(),
+                screenshot_path: first_screenshot_path(&input.artifacts),
+            }),
+        )
     } else {
         (
             OperatorStatus::Failed,
@@ -375,9 +424,9 @@ pub fn settle_operator_receipt_with_wait_for(
         )
     };
 
-    // Host invariants override model completion claims!
+    // Host invariants override model completion claims for hard mismatches / DryRun / pending steer.
     if status == OperatorStatus::Completed {
-        // Execute mode cannot claim completion on DryRun or zero executed actions.
+        // Execute mode cannot claim completion on DryRun.
         if input.mode == OperatorMode::Execute && input.execution_mode == ExecutionMode::DryRun {
             status = OperatorStatus::Blocked;
             blocker = Some(OperatorBlocker {
@@ -389,18 +438,9 @@ pub fn settle_operator_receipt_with_wait_for(
                 next_step: "Switch execution mode out of DryRun and issue a fresh contract.".into(),
                 screenshot_path: first_screenshot_path(&input.artifacts),
             });
-        } else if input.mode == OperatorMode::Execute && input.actions_executed == 0 {
-            status = OperatorStatus::Blocked;
-            blocker = Some(OperatorBlocker {
-                code: "evidence_missing".into(),
-                detail: "Execute contract recorded 0 executed actions; refusing to mark execution completed.".into(),
-                next_step: "Verify whether the target already reflects the desired state via an observe/read_only contract or retry execution.".into(),
-                screenshot_path: first_screenshot_path(&input.artifacts),
-            });
-        } else if evidence.is_empty()
-            || evidence
-                .iter()
-                .any(|e| e.result == VerificationResult::Missing)
+        } else if evidence
+            .iter()
+            .any(|e| e.result == VerificationResult::Missing)
         {
             let missing_ids: Vec<&str> = evidence
                 .iter()
@@ -464,19 +504,6 @@ pub fn settle_operator_receipt_with_wait_for(
                 next_step: "Inspect current state and submit a new contract if needed.".into(),
                 screenshot_path: first_screenshot_path(&input.artifacts),
             });
-        } else if input.has_unknown_delivery
-            || input
-                .action_deliveries
-                .iter()
-                .any(|d| d.delivery.is_uncertain_or_unknown())
-        {
-            status = OperatorStatus::Blocked;
-            blocker = Some(OperatorBlocker {
-                code: "delivery_uncertain".into(),
-                detail: "One or more write actions have uncertain or unknown delivery outcome; cannot certify completion.".into(),
-                next_step: "Perform read-only verification of target state before deciding whether to retry.".into(),
-                screenshot_path: first_screenshot_path(&input.artifacts),
-            });
         }
     }
 
@@ -485,9 +512,34 @@ pub fn settle_operator_receipt_with_wait_for(
             .action_deliveries
             .iter()
             .any(|d| d.delivery.is_uncertain_or_unknown());
+    if effective_has_unknown_delivery
+        && !warnings.iter().any(|w| w.contains("delivery_uncertain"))
+    {
+        warnings.push(
+            "delivery_uncertain: one or more write actions had uncertain delivery outcome; inspect action_deliveries."
+                .to_owned(),
+        );
+    }
 
     let completed = status == OperatorStatus::Completed;
+    // R4-12: Separate "state already satisfied" from "write in this turn verified".
+    // Do NOT block `completed` when 0 actions ran (pre-existing state can validly satisfy the goal),
+    // but an `Execute` contract cannot claim `verified: true` without actual delivered write evidence.
+    let execute_zero_actions =
+        completed && input.mode == OperatorMode::Execute && input.actions_executed == 0;
+    if execute_zero_actions
+        && !evidence.is_empty()
+        && !warnings
+            .iter()
+            .any(|w| w.contains("state_already_satisfied_zero_actions"))
+    {
+        warnings.push(
+            "state_already_satisfied_zero_actions: criteria matched with 0 executed actions; write not verified in this turn."
+                .to_owned(),
+        );
+    }
     let verified = completed
+        && !execute_zero_actions
         && !evidence.is_empty()
         && evidence.iter().all(|e| {
             e.result == VerificationResult::Matched
@@ -594,7 +646,7 @@ fn evaluate_criterion(
                 kind: verification_kind_for_check(&wf.check),
                 result: outcome.result,
                 observed: redact_text(&outcome.observed),
-                observation_id: sample.map(|s| s.observation_id.clone()),
+                observation_id: sample.map(|s| s.observation_id.id.clone()),
                 at_ms: sample.map_or_else(now_ms, |s| s.at_ms),
                 artifact_id: sample.and_then(|s| s.artifact_id.clone()),
             };
@@ -611,7 +663,7 @@ fn evaluate_criterion(
                     kind: verification_kind_for_check(&wf.check),
                     result: VerificationResult::Matched,
                     observed: redact_text(&outcome.observed),
-                    observation_id: Some(sample.observation_id.clone()),
+                    observation_id: Some(sample.observation_id.id.clone()),
                     at_ms: sample.at_ms,
                     artifact_id: sample.artifact_id.clone(),
                 };
@@ -696,7 +748,7 @@ fn evaluate_criterion(
                     kind: VerificationKind::WindowTitleEq,
                     result: VerificationResult::Missing,
                     observed: String::new(),
-                    observation_id: Some(sample.observation_id.clone()),
+                    observation_id: Some(sample.observation_id.id.clone()),
                     at_ms: sample.at_ms,
                     artifact_id: sample.artifact_id.clone(),
                 };
@@ -712,7 +764,7 @@ fn evaluate_criterion(
                     VerificationResult::Mismatch
                 },
                 observed: redact_text(&win.title),
-                observation_id: Some(sample.observation_id.clone()),
+                observation_id: Some(sample.observation_id.id.clone()),
                 at_ms: sample.at_ms,
                 artifact_id: sample.artifact_id.clone(),
             }
@@ -738,7 +790,7 @@ fn evaluate_criterion(
                 kind: VerificationKind::AxValueEq,
                 result,
                 observed: redact_text(&observed),
-                observation_id: Some(sample.observation_id.clone()),
+                observation_id: Some(sample.observation_id.id.clone()),
                 at_ms: sample.at_ms,
                 artifact_id: sample.artifact_id.clone(),
             }
@@ -763,7 +815,7 @@ fn evaluate_criterion(
                 kind: VerificationKind::WindowPresent,
                 result,
                 observed: redact_text(&observed),
-                observation_id: Some(sample.observation_id.clone()),
+                observation_id: Some(sample.observation_id.id.clone()),
                 at_ms: sample.at_ms,
                 artifact_id: sample.artifact_id.clone(),
             }
@@ -794,7 +846,7 @@ fn evaluate_criterion(
                 kind: VerificationKind::AxPresent,
                 result,
                 observed: redact_text(&observed),
-                observation_id: Some(sample.observation_id.clone()),
+                observation_id: Some(sample.observation_id.id.clone()),
                 at_ms: sample.at_ms,
                 artifact_id: sample.artifact_id.clone(),
             }
@@ -815,7 +867,7 @@ fn evaluate_criterion(
                 kind: VerificationKind::TextContains,
                 result,
                 observed: redact_text(&observed),
-                observation_id: Some(sample.observation_id.clone()),
+                observation_id: Some(sample.observation_id.id.clone()),
                 at_ms: sample.at_ms,
                 artifact_id: sample.artifact_id.clone(),
             }
@@ -831,7 +883,7 @@ fn evaluate_criterion(
                     kind: VerificationKind::Visual,
                     result: VerificationResult::Missing,
                     observed: String::new(),
-                    observation_id: Some(sample.observation_id.clone()),
+                    observation_id: Some(sample.observation_id.id.clone()),
                     at_ms: sample.at_ms,
                     artifact_id: sample.artifact_id.clone(),
                 };
@@ -842,7 +894,7 @@ fn evaluate_criterion(
                 kind: VerificationKind::Visual,
                 result: VerificationResult::Review,
                 observed: redact_text(obs_text),
-                observation_id: Some(sample.observation_id.clone()),
+                observation_id: Some(sample.observation_id.id.clone()),
                 at_ms: sample.at_ms,
                 artifact_id: sample.artifact_id.clone(),
             }
@@ -1332,17 +1384,19 @@ fn evaluate_ax_value_eq(
     let Some(actual) = node.value.as_deref() else {
         return (VerificationResult::Mismatch, String::new());
     };
+
+    // X-01: Reject values that exceed the configured AX text cap or carry a truncation
+    // sentinel not present in the expected string instead of falsely proving equality/mismatch.
     let cap = sample
         .ax_text_cap_chars
         .unwrap_or(DEFAULT_AX_TEXT_CAP_CHARS);
-    let char_len = actual.chars().count();
-    let looks_truncated = cap > 3
-        && char_len >= cap.saturating_sub(1)
-        && (actual.ends_with('…') || actual.ends_with("..."));
-    if looks_truncated {
+    if cap > 0
+        && (expected_value.chars().count() > cap
+            || (actual.ends_with('…') && !expected_value.ends_with('…')))
+    {
         return (
-            VerificationResult::Mismatch,
-            format!("truncated_ax_value:{actual}"),
+            VerificationResult::Unknown,
+            format!("ax_value_truncated_at_cap({cap}): {actual}"),
         );
     }
 
@@ -1365,4 +1419,323 @@ fn now_ms() -> u64 {
         .elapsed()
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::operator::delivery::{ModelFinding, ModelReportPayload, ModelSideNote};
+    use cua_contract::AxNodeSummary;
+    use deskdive::daemon::{
+        ActionDeliveryStatus, ActionRetrySafety, SideFindCategory,
+    };
+
+    fn sample_with_window(title: &str) -> HostObservationSample {
+        HostObservationSample {
+            observation_id: "100".into(),
+            at_ms: 1_700_000_000_000,
+            target: "local:desktop".into(),
+            tile: None,
+            derived_from_source: false,
+            is_placeholder: false,
+            active_window: Some(WindowInfo {
+                id: "w1".into(),
+                title: title.into(),
+                app: Some("app.exe".into()),
+                bounds: None,
+                editable: Some(true),
+            }),
+            accessibility: None,
+            bound_monitor_id: None,
+            observed_monitor_id: None,
+            active_window_on_bound_monitor: None,
+            ax_text_cap_chars: Some(200),
+            artifact_id: None,
+            windows: Some(vec![title.into()]),
+            ax_complete: true,
+            observed_text: None,
+        }
+    }
+
+    fn base_completed_input(
+        criteria: Vec<AcceptanceCriterion>,
+        findings: Vec<ModelFinding>,
+        side_finds: Vec<ModelSideNote>,
+    ) -> SettlementInput {
+        let sample = sample_with_window("Dashboard");
+        SettlementInput {
+            schema_version: 2,
+            task_id: Uuid::new_v4(),
+            session_id: Some("sess-test".into()),
+            engine: OperatorEngine::Byok,
+            mode: OperatorMode::Execute,
+            execution_mode: ExecutionMode::Standard,
+            criteria,
+            targets: vec![TargetBinding {
+                tile: None,
+                target: "local:desktop".into(),
+            }],
+            rev: 0,
+            has_pending_steer: false,
+            has_unknown_delivery: false,
+            binding: None,
+            action_deliveries: Vec::new(),
+            accepted_report: Some(AcceptedOperatorReport {
+                report: ModelReportPayload {
+                    rev: 0,
+                    status: ModelReportStatus::Completed,
+                    summary: "Task done".into(),
+                    findings,
+                    blocker: None,
+                    side_finds,
+                },
+                final_sample: Some(sample.clone()),
+                accepted_at_ms: 1_700_000_000_001,
+            }),
+            checkpoints: HashMap::new(),
+            final_samples: vec![sample],
+            min_fresh_observation_id: None,
+            actions_planned: 0,
+            actions_executed: 0,
+            cost_micro_usd: None,
+            elapsed_ms: 25,
+            artifacts: Vec::new(),
+            warnings: Vec::new(),
+            cleanup_confirmed: true,
+            cancel_reason: None,
+            host_blocker: None,
+        }
+    }
+
+    #[test]
+    fn gate_purge_completed_allows_empty_criteria_zero_actions_uncertain_history_and_unconfirmed_cleanup() {
+        // 1. Empty criteria + Execute mode + 0 executed actions -> Completed (not Blocked).
+        let empty_input = base_completed_input(Vec::new(), Vec::new(), Vec::new());
+        let empty_receipt = settle_operator_receipt(empty_input);
+        assert_eq!(empty_receipt.status, OperatorStatus::Completed);
+        assert!(empty_receipt.completed);
+        assert!(empty_receipt.blocker.is_none());
+
+        // 2. DryRun mode in Execute still blocks with mode_blocked.
+        let mut dry_input = base_completed_input(Vec::new(), Vec::new(), Vec::new());
+        dry_input.execution_mode = ExecutionMode::DryRun;
+        let dry_receipt = settle_operator_receipt(dry_input);
+        assert_eq!(dry_receipt.status, OperatorStatus::Blocked);
+        assert_eq!(
+            dry_receipt.blocker.as_ref().map(|b| b.code.as_str()),
+            Some("mode_blocked")
+        );
+
+        // 3. Historical DeliveryUncertain + !cleanup_confirmed -> Completed with warnings & full action_deliveries.
+        let mut mixed_input = base_completed_input(
+            vec![AcceptanceCriterion {
+                id: "c1".into(),
+                description: "Dashboard active".into(),
+                tile: None,
+                when: CriterionWhen::Final,
+                check: Some(CriterionCheck::WindowTitleEq {
+                    title: "Dashboard".into(),
+                }),
+                wait_for: None,
+            }],
+            vec![ModelFinding {
+                criterion_id: "c1".into(),
+                observed: "Dashboard".into(),
+            }],
+            (0..5)
+                .map(|i| ModelSideNote {
+                    category: SideFindCategory::Status,
+                    title: format!("note-{i}"),
+                    detail: String::new(),
+                    anchor: String::new(),
+                })
+                .collect(),
+        );
+        mixed_input.cleanup_confirmed = false;
+        mixed_input.has_unknown_delivery = true;
+        mixed_input.action_deliveries = vec![
+            ActionDeliveryRecord {
+                call_id: "step-1".into(),
+                action_index: 0,
+                target: "local:desktop".into(),
+                delivery: ActionDeliveryStatus::DeliveryUncertain,
+                retry: ActionRetrySafety::Unsafe,
+                next: Some("read_only_verify_before_retry".into()),
+                detail: Some("paste_unacked".into()),
+            },
+            ActionDeliveryRecord {
+                call_id: "step-2".into(),
+                action_index: 0,
+                target: "local:desktop".into(),
+                delivery: ActionDeliveryStatus::DeliveredVerified,
+                retry: ActionRetrySafety::Unsafe,
+                next: None,
+                detail: None,
+            },
+        ];
+        let mixed_receipt = settle_operator_receipt(mixed_input);
+        assert_eq!(mixed_receipt.status, OperatorStatus::Completed);
+        assert!(mixed_receipt.completed);
+        assert!(mixed_receipt.blocker.is_none());
+        assert_eq!(mixed_receipt.action_deliveries.len(), 2);
+        assert_eq!(
+            mixed_receipt.side_finds.len(),
+            5,
+            "side_finds must not be silently truncated to 3"
+        );
+        assert!(
+            mixed_receipt
+                .warnings
+                .iter()
+                .any(|w| w.contains("delivery_uncertain")),
+            "expected delivery_uncertain warning: {:?}",
+            mixed_receipt.warnings
+        );
+        assert!(
+            mixed_receipt.warnings.iter().any(|w| w == "cleanup_unconfirmed"),
+            "expected cleanup_unconfirmed warning: {:?}",
+            mixed_receipt.warnings
+        );
+
+        // 4. Symmetric negative: !cleanup_confirmed with NO accepted report/cancel still fails cleanly.
+        let mut no_report_input = base_completed_input(Vec::new(), Vec::new(), Vec::new());
+        no_report_input.accepted_report = None;
+        no_report_input.cleanup_confirmed = false;
+        let failed_receipt = settle_operator_receipt(no_report_input);
+        assert_eq!(failed_receipt.status, OperatorStatus::Failed);
+        assert_eq!(
+            failed_receipt.blocker.as_ref().map(|b| b.code.as_str()),
+            Some("cleanup_unconfirmed")
+        );
+    }
+
+    #[test]
+    fn gate_purge_ax_value_eq_does_not_falsely_reject_ellipsis_text() {
+        let ellipsis_value = format!("{}...", "a".repeat(197));
+        assert_eq!(ellipsis_value.chars().count(), 200);
+        let mut sample = sample_with_window("Editor");
+        sample.accessibility = Some(AxSummary {
+            status: AxStatus::Ok,
+            detail: None,
+            window_id: Some("w1".into()),
+            window_title: Some("Editor".into()),
+            sampled_at_ms: 1_700_000_000_000,
+            nodes: vec![AxNodeSummary {
+                node_ref: "n1".into(),
+                role: "TextField".into(),
+                label: Some("Summary".into()),
+                value: Some(ellipsis_value.clone()),
+                states: vec![],
+                bounds: None,
+                is_password: false,
+            }],
+        });
+        let (res, observed) = evaluate_ax_value_eq(
+            &sample,
+            "Editor",
+            "TextField",
+            "Summary",
+            &ellipsis_value,
+        );
+        assert_eq!(res, VerificationResult::Matched);
+        assert_eq!(observed, ellipsis_value);
+    }
+
+    #[test]
+    fn r4_10_per_tile_min_fresh_rejects_pre_action_keepalive_even_when_sibling_tile_updates() {
+        let criterion = AcceptanceCriterion {
+            id: "c_phone".into(),
+            description: "phone screen updated after tap".into(),
+            tile: Some("P1".into()),
+            when: CriterionWhen::Final,
+            check: None,
+            wait_for: None,
+        };
+        let make_phone_sample = |tile: &str, target: &str, seq: u64| HostObservationSample {
+            observation_id: ObservationId {
+                id: format!("{target}:{seq}"),
+                source_seq: Some(seq),
+            },
+            at_ms: 1_700_000_000_000,
+            target: target.into(),
+            tile: Some(tile.into()),
+            derived_from_source: false,
+            is_placeholder: false,
+            active_window: None,
+            accessibility: None,
+            bound_monitor_id: None,
+            observed_monitor_id: None,
+            active_window_on_bound_monitor: None,
+            ax_text_cap_chars: None,
+            artifact_id: None,
+            windows: None,
+            ax_complete: false,
+            observed_text: None,
+        };
+        let mut watermarks = HashMap::new();
+        watermarks.insert("P1".to_owned(), 5u64);
+
+        // 1. P1 stays at pre-action frame 5 while sibling P2 advances to frame 99 -> P1 MUST be Missing!
+        let stale_p1 = make_phone_sample("P1", "phone:A", 5);
+        let fresh_p2 = make_phone_sample("P2", "phone:B", 99);
+        let mut stale_input = base_completed_input(
+            vec![criterion.clone()],
+            vec![ModelFinding {
+                criterion_id: "c_phone".into(),
+                observed: "saw updated screen".into(),
+            }],
+            Vec::new(),
+        );
+        stale_input.final_samples = vec![stale_p1.clone(), fresh_p2.clone()];
+        if let Some(ref mut rep) = stale_input.accepted_report {
+            rep.final_sample = Some(stale_p1);
+        }
+        stale_input.targets = vec![
+            TargetBinding { tile: Some("P1".into()), target: "phone:A".into() },
+            TargetBinding { tile: Some("P2".into()), target: "phone:B".into() },
+        ];
+        stale_input.actions_executed = 1;
+        let stale_receipt = settle_operator_receipt_with_wait_for_and_tile_freshness(
+            stale_input,
+            &HashMap::new(),
+            &watermarks,
+        );
+        assert_eq!(
+            stale_receipt.verification_evidence[0].result,
+            VerificationResult::Missing
+        );
+
+        // 2. P1 advances to frame 6 (> 5) -> accepted as post-action proof!
+        let fresh_p1 = make_phone_sample("P1", "phone:A", 6);
+        let mut fresh_input = base_completed_input(
+            vec![criterion],
+            vec![ModelFinding {
+                criterion_id: "c_phone".into(),
+                observed: "saw updated screen".into(),
+            }],
+            Vec::new(),
+        );
+        fresh_input.final_samples = vec![fresh_p1.clone(), fresh_p2];
+        if let Some(ref mut rep) = fresh_input.accepted_report {
+            rep.final_sample = Some(fresh_p1);
+        }
+        fresh_input.targets = vec![
+            TargetBinding { tile: Some("P1".into()), target: "phone:A".into() },
+            TargetBinding { tile: Some("P2".into()), target: "phone:B".into() },
+        ];
+        fresh_input.actions_executed = 1;
+        let fresh_receipt = settle_operator_receipt_with_wait_for_and_tile_freshness(
+            fresh_input,
+            &HashMap::new(),
+            &watermarks,
+        );
+        assert_eq!(
+            fresh_receipt.verification_evidence[0].result,
+            VerificationResult::Review
+        );
+        assert_eq!(
+            fresh_receipt.verification_evidence[0].observation_id.as_deref(),
+            Some("phone:A:6")
+        );
+    }
 }

@@ -411,10 +411,15 @@ impl PhysicalInputTracker {
         estop: Option<&str>,
         double_escape_window: Duration,
     ) {
+        let next_ptt = ptt.and_then(ParsedChord::parse);
+        let ptt_changed = self.ptt_chord.as_ref().map(|c| c.normalized.as_str())
+            != next_ptt.as_ref().map(|c| c.normalized.as_str());
         self.summon_chord = summon.and_then(ParsedChord::parse);
         self.takeover_chord = takeover.and_then(ParsedChord::parse);
-        self.ptt_chord = ptt.and_then(ParsedChord::parse);
-        self.ptt_currently_held = false;
+        self.ptt_chord = next_ptt;
+        if ptt_changed {
+            self.ptt_currently_held = false;
+        }
         self.set_estop_config(estop, double_escape_window);
     }
 
@@ -1501,6 +1506,64 @@ mod tests {
                 false,
             ),
             PhysicalInputAction::Stop
+        );
+    }
+
+    #[test]
+    fn r5_02_hot_reload_unrelated_hotkeys_preserves_ptt_held_state() {
+        let mut tracker = PhysicalInputTracker::default();
+        tracker.set_hotkeys_config(
+            Some("Alt+Space"),
+            Some("Alt+P"),
+            Some("F8"),
+            Some("Ctrl+Alt+Escape"),
+            Duration::from_millis(500),
+        );
+        let now = Instant::now();
+        let policy = CoexistencePolicy::default();
+        let (_, hotkey) = tracker.evaluate_with_hotkeys(
+            &policy,
+            None,
+            &phys(
+                InputKind::Key {
+                    key: "F8".into(),
+                    pressed: true,
+                },
+                now,
+            ),
+            SessionState::Ready,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(hotkey, Some(GlobalHotkeyEvent::PttPressed));
+        assert!(tracker.is_ptt_held());
+
+        // Hot-reloading unrelated hotkeys (summon / estop / double-escape) while PTT stays F8
+        // MUST keep `is_ptt_held() == true`.
+        tracker.set_hotkeys_config(
+            Some("Ctrl+Shift+K"),
+            Some("Alt+Shift+P"),
+            Some("f8"),
+            Some("Ctrl+Shift+Escape"),
+            Duration::ZERO,
+        );
+        assert!(
+            tracker.is_ptt_held(),
+            "R5-02: unrelated hotkey hot-reload must not drop an actively held PTT key"
+        );
+
+        // Changing the PTT chord itself MUST release `is_ptt_held()`.
+        tracker.set_hotkeys_config(
+            Some("Ctrl+Shift+K"),
+            Some("Alt+Shift+P"),
+            Some("F9"),
+            Some("Ctrl+Shift+Escape"),
+            Duration::ZERO,
+        );
+        assert!(
+            !tracker.is_ptt_held(),
+            "changing the PTT chord itself must clear held state"
         );
     }
 }

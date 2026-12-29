@@ -45,7 +45,7 @@ fn main() -> ExitCode {
         backend: backend.clone().into(),
     })
     .capabilities(kiki_dive::capabilities());
-    let _ = platform::run_app(
+    let exit_code = platform::run_app(
         platform::AppSource::Rust(root),
         platform::AppOptions {
             title: "Kiki Dive".to_owned(),
@@ -61,6 +61,6 @@ fn main() -> ExitCode {
 
     runtime.block_on(app.shutdown_embedded_daemon_async());
     runtime.shutdown_timeout(STOP_WITHIN);
-    tracing::info!("desktop_exit");
-    ExitCode::SUCCESS
+    tracing::info!(?exit_code, "desktop_exit");
+    exit_code
 }

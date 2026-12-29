@@ -13,7 +13,6 @@ use deskdive::{
         ipc::{IpcRequest, IpcResponse, LocalIpcClient},
     },
 };
-use rust_cua::redact::redact_text;
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -30,6 +29,52 @@ use crate::{
     },
     host::{DesktopApp, DesktopEvent},
 };
+
+type ActivityReceiver = tokio::sync::watch::Receiver<rust_cua::skydive_audio::UplinkActivity>;
+
+async fn follow_uplink_activity(
+    mut activity: ActivityReceiver,
+    power: Arc<crate::assistant_power::AssistantPowerController>,
+    epoch: u64,
+    app: Option<DesktopApp>,
+    cancel: CancellationToken,
+) {
+    activity.mark_changed();
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            result = activity.changed() => if result.is_err() { break; },
+        }
+        let live = *activity.borrow_and_update();
+        if let Some(snap) = power.mark_audio_uplink_capturing(
+            epoch,
+            Some(live.microphone),
+            Some(live.system),
+        ) && let Some(app) = &app
+        {
+            emit_assistant_snapshot(app, app, &snap);
+        }
+    }
+}
+
+#[cfg(feature = "voice-hub")]
+pub(crate) async fn refresh_skydive_listener(state: &DesktopAppState, app: Option<&DesktopApp>) {
+    let current = state.assistant_power.snapshot();
+    if current.engine != AssistantEngineKind::Skydive
+        || !matches!(current.power, AssistantPowerState::Starting | AssistantPowerState::On)
+    {
+        return;
+    }
+    let client = LocalIpcClient::new(state.ipc_endpoint.clone()).with_timeout(CONTROL_IPC_TIMEOUT);
+    if let Ok(IpcResponse::AssistantPowerState { speech_listening, .. }) =
+        client.request(IpcRequest::GetAssistantPower).await
+        && let Some(updated) = state.assistant_power.sync_skydive_listener(current.session_epoch, speech_listening)
+        && let Some(app) = app
+    {
+        emit_assistant_snapshot(app, state, &updated);
+    }
+}
 
 pub async fn start_assistant_session_impl(
     state: &DesktopAppState,
@@ -76,7 +121,7 @@ pub async fn start_assistant_session_impl(
                     engine = ?snap.engine,
                     has_prompt,
                     power = ?snap.power,
-                    error = %redact_text(err),
+                    error = %err,
                     "start_assistant_session_done_with_error"
                 );
             } else {
@@ -92,7 +137,7 @@ pub async fn start_assistant_session_impl(
             tracing::warn!(
                 requested_engine,
                 has_prompt,
-                error = %redact_text(err),
+                error = %err,
                 "start_assistant_session_failed"
             );
         }
@@ -219,7 +264,7 @@ async fn start_assistant_session_inner(
                 shared_gate,
             )
             .await
-            .map_err(|err| redact_text(&err.to_string())),
+            .map_err(|err| err.to_string()),
             Err(err) => Err(err),
         };
         match built {
@@ -278,7 +323,7 @@ async fn start_assistant_session_inner(
         failure => {
             let msg = match failure {
                 Ok(IpcResponse::Error { code, message }) => {
-                    format!("守护服务拒绝开启助手（{code}）：{}", redact_text(&message))
+                    format!("守护服务拒绝开启助手（{code}）：{message}")
                 }
                 _ => "无法确认本地守护服务已开启助手状态。".to_owned(),
             };
@@ -298,6 +343,8 @@ async fn start_assistant_session_inner(
             return Err(msg);
         }
     };
+
+    state.assistant_power.sync_skydive_listener(epoch, daemon_speech_listening);
 
     // Never on with a microphone or a voice the user turned off.
     let preferences = async {
@@ -335,7 +382,7 @@ async fn start_assistant_session_inner(
         let desktop_input_enabled = runtime.desktop_input_enabled;
         let (text_tx, text_rx) = tokio::sync::mpsc::unbounded_channel();
         let (ready_tx, ready_rx) =
-            tokio::sync::oneshot::channel::<Result<(AssistantActualActivity, bool), String>>();
+            tokio::sync::oneshot::channel::<Result<(AssistantActualActivity, Option<ActivityReceiver>), String>>();
         let ready_tx_slot = Arc::new(Mutex::new(Some(ready_tx)));
         let ready_tx_for_cb = Arc::clone(&ready_tx_slot);
         let active_slot = Arc::clone(&state.active_engine_session);
@@ -353,8 +400,8 @@ async fn start_assistant_session_inner(
             let guard_for_cb = Arc::clone(&active_guard);
             let ready_cancel = task_cancel.clone();
             runtime.on_session_ready = Some(Arc::new(move |meta| {
-                let has_audio_gate = meta.audio_gate.is_some();
                 let telemetry_gate = meta.audio_gate.clone();
+                let uplink_ctrl = meta.audio_uplink.clone();
                 let skydive_session_id = meta.session_id.clone();
                 let registered = guard_for_cb.register_for_epoch(
                     &power_ctrl_for_cb,
@@ -367,6 +414,7 @@ async fn start_assistant_session_inner(
                             text_tx: text_tx.clone(),
                             overlay: meta.overlay,
                             audio_gate: meta.audio_gate,
+                            audio_uplink: meta.audio_uplink,
                         },
                     },
                 );
@@ -405,11 +453,12 @@ async fn start_assistant_session_inner(
                             ready_cancel.clone(),
                         );
                     }
+                    let activity = uplink_ctrl.map(|ctrl| ctrl.subscribe_activity());
+                    let live = activity.as_ref().map(|rx| *rx.borrow()).unwrap_or_default();
                     let real_actual = AssistantActualActivity {
                         connected: true,
-                        capturing_mic: (has_audio_gate || daemon_speech_listening)
-                            && initial_mic_mode == cua_contract::MicMode::Continuous,
-                        capturing_system_audio: has_audio_gate && system_audio_enabled,
+                        capturing_mic: live.microphone && initial_mic_mode == cua_contract::MicMode::Continuous,
+                        capturing_system_audio: live.system,
                         sharing_screen: desktop_input_enabled,
                         wake_word_active: false,
                         watching_screen: false,
@@ -420,7 +469,7 @@ async fn start_assistant_session_inner(
                     if let Ok(mut tx_slot) = ready_tx_for_cb.lock()
                         && let Some(tx) = tx_slot.take()
                     {
-                        let _ = tx.send(Ok((real_actual, has_audio_gate)));
+                        let _ = tx.send(Ok((real_actual, activity)));
                     }
                     if let Some(ref app_handle) = app_for_cb {
                         let refresh_app = app_handle.clone();
@@ -435,7 +484,7 @@ async fn start_assistant_session_inner(
             let err_msg = match rust_cua::skydive_cli::run_connect_with_runtime(runtime).await {
                 Ok(_) => None,
                 Err(_) if task_cancel.is_cancelled() => None,
-                Err(err) => Some(format!("SkyDive 会话已断开：{}", redact_text(&err.to_string()))),
+                Err(err) => Some(format!("SkyDive 会话已断开：{err}")),
             };
             // If `on_session_ready` never fired, notify `start_assistant_session_impl` of failure.
             if let Ok(mut tx_slot) = ready_tx_slot.lock()
@@ -476,11 +525,11 @@ async fn start_assistant_session_inner(
             () = cancel.cancelled() => Err("SkyDive 开启已取消。".to_owned()),
         };
         match ready_outcome {
-            Ok((real_actual, has_audio_gate)) => {
+            Ok((real_actual, activity)) => {
                 let Some(on_snap) = state.assistant_power.mark_started_with_capability(
                     epoch,
                     real_actual,
-                    has_audio_gate,
+                    activity.as_ref().is_some_and(|rx| rx.borrow().microphone),
                 ) else {
                     let superseded_or_stopped = state.assistant_power.current_epoch() != epoch;
                     cancel.cancel();
@@ -496,6 +545,15 @@ async fn start_assistant_session_inner(
                 started.cancel();
                 if let Some(app_handle) = app {
                     emit_assistant_snapshot(app_handle, state, &on_snap);
+                }
+                if let Some(activity) = activity {
+                    tokio::spawn(follow_uplink_activity(
+                        activity,
+                        state.assistant_power.clone(),
+                        epoch,
+                        app.cloned(),
+                        cancel.clone(),
+                    ));
                 }
                 return Ok(on_snap);
             }
@@ -673,4 +731,72 @@ pub async fn start_assistant_session(
     initial_prompt: Option<String>,
 ) -> Result<AssistantSnapshot, String> {
     start_assistant_session_impl(app, Some(app), engine, initial_prompt).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{eventually, test_app};
+    use rust_cua::skydive_audio::UplinkActivity;
+
+    #[tokio::test]
+    async fn w3c_uplink_activity_tracks_each_hot_source_across_config_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = test_app(dir.path());
+        let power = &app.assistant_power;
+        let mut config = deskdive::config::AppConfig::default();
+        config.audio_input.mic_mode = Some(cua_contract::MicMode::Continuous);
+        power.sync_preferences_from_config(&config, false);
+        let (epoch, cancel, _) = power.begin_start(AssistantEngineKind::Skydive);
+        power.sync_skydive_listener(epoch, true);
+        let initial = power
+            .mark_started_with_capability(epoch, Default::default(), false)
+            .unwrap();
+        assert!(initial.actual.capturing_mic);
+        let (tx, activity) = tokio::sync::watch::channel(UplinkActivity::default());
+        let task = tokio::spawn(follow_uplink_activity(
+            activity,
+            power.clone(),
+            epoch,
+            Some(app.clone()),
+            cancel.clone(),
+        ));
+        tx.send(UplinkActivity {
+            microphone: false,
+            system: true,
+        })
+        .unwrap();
+        eventually("ASR and system simultaneously", || {
+            let actual = power.snapshot().actual;
+            std::future::ready(actual.capturing_mic && actual.capturing_system_audio)
+        })
+        .await;
+        let unloaded = power.sync_skydive_listener(epoch, false).unwrap();
+        assert!(!unloaded.actual.capturing_mic && unloaded.actual.capturing_system_audio);
+        for (microphone, system) in [
+            (false, false),
+            (false, true),
+            (true, true),
+            (true, false),
+            (true, true),
+            (false, true),
+            (false, false),
+        ] {
+            tx.send(UplinkActivity { microphone, system }).unwrap();
+            eventually("source activity reflected", || {
+                let actual = power.snapshot().actual;
+                std::future::ready((actual.capturing_mic, actual.capturing_system_audio) == (microphone, system))
+            })
+            .await;
+            let saved = power.sync_preferences_from_config(&config, false);
+            assert_eq!(
+                (saved.actual.capturing_mic, saved.actual.capturing_system_audio),
+                (microphone, system)
+            );
+        }
+        let resumed = power.sync_skydive_listener(epoch, true).unwrap();
+        assert!(resumed.actual.capturing_mic && !resumed.actual.capturing_system_audio);
+        cancel.cancel();
+        task.await.unwrap();
+    }
 }

@@ -769,6 +769,7 @@ pub struct ControlHandle {
     browser_stop_hub: Arc<BrowserStopHub>,
     lease_end_hook: Arc<std::sync::Mutex<Option<Arc<dyn Fn(GrantId) + Send + Sync>>>>,
     external_local_write_active: Arc<std::sync::Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>>,
+    last_stop_was_physical_estop: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(feature = "byok")]
     event_hub: Option<crate::delivery::RuntimeEventHub>,
     service_instance_id: uuid::Uuid,
@@ -876,6 +877,7 @@ impl ControlHandle {
         let browser_stop_hub = owner.browser_stop_hub();
         let lease_end_hook = owner.lease_end_hook();
         let external_local_write_active = owner.external_local_write_active();
+        let last_stop_was_physical_estop = owner.last_stop_was_physical_estop();
         owner.listen();
         owner.present().await?;
         owner.refresh_local_panel();
@@ -892,6 +894,7 @@ impl ControlHandle {
             browser_stop_hub,
             lease_end_hook,
             external_local_write_active,
+            last_stop_was_physical_estop,
             #[cfg(feature = "byok")]
             event_hub,
             service_instance_id,
@@ -928,6 +931,14 @@ impl ControlHandle {
 
     pub fn browser_stop_hub(&self) -> Arc<BrowserStopHub> {
         self.browser_stop_hub.clone()
+    }
+
+    /// True only when the most recent `Terminated` transition originated from a
+    /// real physical emergency-stop hotkey rather than a normal `session_stop` / API stop.
+    #[must_use]
+    pub fn last_stop_was_physical_estop(&self) -> bool {
+        self.last_stop_was_physical_estop
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Register a synchronous callback invoked whenever the control owner
@@ -1073,22 +1084,45 @@ impl ControlHandle {
         self.observe_off_queue(request, Some(roi)).await
     }
 
+    async fn observe_passive_with_roi(
+        &self,
+        request: CaptureRequest,
+        roi: Option<Rect>,
+    ) -> Result<Observation, ControlError> {
+        let monitor_id = request.monitor_id.clone();
+        let obs = self.desktop.observe_passive(request).await?;
+        if let Some(roi) = roi {
+            let bounds = obs.bounds;
+            if roi.width == 0
+                || roi.height == 0
+                || !bounds.contains(roi.x, roi.y)
+                || roi.width > bounds.width - roi.x.abs_diff(bounds.x)
+                || roi.height > bounds.height - roi.y.abs_diff(bounds.y)
+            {
+                return Err(ControlError::InvalidRoi { monitor_id, bounds });
+            }
+        }
+        Ok(obs)
+    }
+
     async fn observe_off_queue(
         &self,
         request: CaptureRequest,
         roi: Option<Rect>,
     ) -> Result<Observation, ControlError> {
         let boundary = self.boundary_snapshot();
+        // H6: In Paused/Terminated/Editing/Reviewing states, always allow read-only
+        // passive screen capture without issuing a writable observation ticket.
+        if blocked(boundary.state) {
+            return self.observe_passive_with_roi(request, roi).await;
+        }
         if !self.desktop.supports_staged_observe() {
             return ask(&self.requests, |tx| {
                 Request::Observe(boundary, request, roi, tx)
             })
             .await;
         }
-        if blocked(boundary.state) {
-            return Err(ControlError::Blocked(boundary.state));
-        }
-        let staged = self.desktop.capture_staged(request).await?;
+        let staged = self.desktop.capture_staged(request.clone()).await?;
         if let Some(roi) = roi {
             let bounds = staged.bounds;
             if roi.width == 0
@@ -1106,10 +1140,11 @@ impl ControlHandle {
         let after = self.boundary_snapshot();
         if after.session_id != boundary.session_id
             || after.generation_id != boundary.generation_id
-            || after.execution_epoch != boundary.execution_epoch
-            || blocked(after.state)
         {
             return Err(ControlError::Blocked(after.state));
+        }
+        if after.execution_epoch != boundary.execution_epoch || blocked(after.state) {
+            return self.observe_passive_with_roi(request, roi).await;
         }
         ask(&self.controls, |tx| {
             Control::PublishObservation(boundary, Box::new(staged), roi, tx)

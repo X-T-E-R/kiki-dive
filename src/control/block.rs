@@ -12,7 +12,7 @@ use crate::{desktop::MouseButton, models::Target, overlay::PreviewGeometry};
 pub struct ActionBlock(Vec<ActionBlockStep>);
 
 impl ActionBlock {
-    pub const MAX_STEPS: usize = 32;
+    pub const MAX_STEPS: usize = 128;
 
     pub fn new(steps: Vec<ActionBlockStep>) -> Result<Self, ControlError> {
         let block = Self(steps);
@@ -46,7 +46,7 @@ fn default_click_count() -> u8 {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[serde(rename_all = "snake_case")]
 pub enum ActionBlockStep {
     Move {
         target: Target,
@@ -95,7 +95,7 @@ impl From<ActionBlockStep> for Action {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "status", rename_all = "snake_case")]
 pub enum BlockOutcome {
     Planned {
         planned_steps: usize,

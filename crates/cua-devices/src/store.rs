@@ -45,8 +45,8 @@ pub struct SavedDeviceRecord {
     pub metadata: BTreeMap<String, String>,
 }
 
-/// Persistent manual human lock (soft touch takeovers and live connection
-/// generations are intentionally excluded from persistence).
+/// Legacy persisted manual-lock schema kept only for backward-compatible
+/// deserialization of older `device-state.json` files (H7: never re-applied on startup).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedManualLock {
     pub domain: PhysicalDomainKey,
@@ -55,18 +55,28 @@ pub struct PersistedManualLock {
     pub updated_at_ms: u64,
 }
 
-/// Lightweight persisted runtime state: scope selections, persistent manual
-/// human locks, and latched emergency stop (so daemon restart never silently
-/// clears an active emergency stop).
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+/// Lightweight persisted runtime preferences (`device-state.json`).
+///
+/// H7: Persists only harmless preferences such as `selected_by_scope`. Legacy
+/// `manual_locks` and `emergency_*` fields remain `#[serde(default)]` so older
+/// on-disk files deserialize cleanly without resurrecting ghost locks across restarts.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimePersistedState {
     #[serde(default)]
     pub selected_by_scope: BTreeMap<String, String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub manual_locks: BTreeMap<String, PersistedManualLock>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub emergency_latched: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub emergency_epoch: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emergency_reason: Option<String>,

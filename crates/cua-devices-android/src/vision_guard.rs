@@ -19,8 +19,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::AndroidError;
 
-/// Default configurable Tier S (strict anti-bot / high-sensitivity) package patterns.
+/// Optional preset of strict anti-bot / high-sensitivity package patterns.
 ///
+/// Not enabled by default (`VisionPolicy::default().tier_s_packages` is empty);
+/// callers or user configs may opt into this preset or supply custom package patterns.
 /// Patterns match exact package names or dot-delimited package prefixes (case-insensitive).
 pub const DEFAULT_TIER_S_PACKAGES: &[&str] = &[
     // Taobao & Xianyu
@@ -117,10 +119,7 @@ impl Default for VisionPolicy {
     fn default() -> Self {
         Self {
             mode: VisionMode::AutoByForeground,
-            tier_s_packages: DEFAULT_TIER_S_PACKAGES
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect(),
+            tier_s_packages: Vec::new(),
             allow_a11y_tree: true,
             risk_wall_max_retries: 0,
         }
@@ -128,13 +127,15 @@ impl Default for VisionPolicy {
 }
 
 impl VisionPolicy {
-    /// Builds a strict pure-vision policy that never allows any accessibility tree call.
+    /// Builds a strict pure-vision policy (`VisionMode::VisionOnly`, `allow_a11y_tree = false`)
+    /// without injecting any hardcoded default package blocklist.
     #[must_use]
     pub fn strict_vision_only() -> Self {
         Self {
             mode: VisionMode::VisionOnly,
+            tier_s_packages: Vec::new(),
             allow_a11y_tree: false,
-            ..Self::default()
+            risk_wall_max_retries: 0,
         }
     }
 
@@ -162,6 +163,9 @@ impl VisionPolicy {
     pub fn is_vision_only(&self, foreground: &ForegroundState) -> bool {
         if !self.allow_a11y_tree || matches!(self.mode, VisionMode::VisionOnly) {
             return true;
+        }
+        if self.tier_s_packages.is_empty() {
+            return false;
         }
         match foreground {
             ForegroundState::Unknown | ForegroundState::Transitioning { .. } => true,
@@ -264,6 +268,9 @@ impl VisionGuard {
                     .to_owned(),
                 foreground_package: foreground.package().map(str::to_owned),
             });
+        }
+        if policy.tier_s_packages.is_empty() {
+            return Ok(());
         }
         match foreground {
             ForegroundState::Unknown => {

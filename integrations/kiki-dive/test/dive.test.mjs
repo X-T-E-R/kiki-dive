@@ -37,10 +37,8 @@ import {
   encodeRgbaPng,
   isValidPngBuffer,
 } from '../lib/png-utils.mjs';
-import {
-  createCuaProviderServer,
-  resolveCuaProviderBusDir,
-} from '../lib/provider-bus.mjs';
+import { createCuaProviderServer } from './loopback-provider.mjs';
+import { resolveCuaProviderBusDir } from '../lib/provider-bus.mjs';
 import {
   createRustBridge,
   probeRustBridgeBinary,
@@ -681,8 +679,7 @@ test('cross-plugin kiki.cua.provider.v1 bus shares uu:*, pve:*, and v42:* remote
       actions: [{ kind: 'click', x: 500, y: 500 }],
       observeAfter: false,
     }, {});
-    assert.equal(Boolean(actRes.isError), false, actRes.output);
-    assert.equal(receivedActs.length, 1);
+    assert.equal(JSON.parse(actRes.output).code, 'device_runtime_unavailable');
 
     const panelActRes = await service.handlePanelRequest(
       'action',
@@ -690,19 +687,8 @@ test('cross-plugin kiki.cua.provider.v1 bus shares uu:*, pve:*, and v42:* remote
       {},
       { fromHumanPanel: true },
     );
-    assert.equal(panelActRes.ok, true, JSON.stringify(panelActRes));
-    assert.equal(receivedActs.length, 2);
-    assert.equal(receivedActs[1].overrideHumanTakeover, true);
-
-    // Engage remote takeover -> 409 blocks dive_act
-    uuTakeover = true;
-    const blocked = await service.executeTool('dive_act', {
-      targetId: 'uu:1516862',
-      actions: [{ kind: 'click', x: 500, y: 500 }],
-      observeAfter: false,
-    }, {});
-    assert.equal(blocked.isError, true);
-    assert.equal(JSON.parse(blocked.output).code, 'human_takeover_active');
+    assert.equal(panelActRes.code, 'device_runtime_unavailable');
+    assert.deepEqual(receivedActs, []);
   } finally {
     await service.dispose();
     await uuProvider.close();
@@ -846,16 +832,12 @@ if (mode === 'ok') {
         assert.equal(parsed.code, expectedCode);
       }
 
-      // 4) Manual Human Takeover blocks dive_run before spawning CLI
+      // An unavailable runtime cannot create a local lock that blocks the CLI later.
       cliMode = 'ok';
-      const beforeTakeoverCount = spawnedCalls.length;
-      await runService.executeTool('dive_targets', { action: 'takeover', targetId: 'local:primary', takeoverActive: true }, {});
-      const beforeBlockedRunCount = spawnedCalls.length;
-      const blockedRun = await runService.executeTool('dive_run', { prompt: 'Should be blocked' }, {});
-      assert.equal(blockedRun.isError, true);
-      assert.equal(JSON.parse(blockedRun.output).code, 'human_takeover_active');
-      assert.equal(spawnedCalls.length, beforeBlockedRunCount);
-      assert.equal(spawnedCalls.slice(beforeTakeoverCount).some((c) => c.args.includes('run')), false);
+      const pause = await runService.executeTool('dive_targets', { action: 'takeover', targetId: 'local:primary', takeoverActive: true }, {});
+      assert.equal(JSON.parse(pause.output).code, 'device_runtime_unavailable');
+      const next = await runService.executeTool('dive_run', { prompt: 'No ghost lock', observeAfter: false }, {});
+      assert.equal(JSON.parse(next.output).ok, true);
     } finally {
       await runService.dispose();
     }
@@ -865,71 +847,6 @@ if (mode === 'ok') {
     assert.equal(emptyPrompt.ok, false);
     assert.equal(emptyPrompt.code, 'invalid_prompt');
   } finally {
-    await rm(workDir, { recursive: true, force: true });
-  }
-});
-
-test('autoYield defaults to false (normal mouse moves do not interrupt dive_act) while explicit autoYield and manual Takeover stay enforced', async () => {
-  const workDir = await makeIsolatedTmpDir('auto-yield');
-  const driver = createTestDriver();
-  const service = createDiveService({
-    localDriver: driver,
-    env: { KIKI_CUA_BUS_DIR: path.join(workDir, 'bus') },
-    dataDir: path.join(workDir, 'state'),
-  });
-  try {
-    // Default settings: autoYield=false, takeoverThresholdPx=0
-    const first = await service.executeTool('dive_act', {
-      actions: [{ kind: 'click', x: 500, y: 500 }],
-      observeAfter: false,
-    }, { settings: {} });
-    assert.equal(Boolean(first.isError), false, first.output);
-
-    for (const delta of [1, 48, 250]) {
-      driver.setPhysicalCursor(driver.state.cursor.x + delta, driver.state.cursor.y);
-      const res = await service.executeTool('dive_act', {
-        actions: [{ kind: 'click', x: 300, y: 300 }, { kind: 'type', text: 'hello' }],
-        observeAfter: false,
-      }, { settings: {} });
-      assert.equal(Boolean(res.isError), false, `delta=${delta} must not interrupt when autoYield=false`);
-      const parsed = JSON.parse(res.output);
-      assert.equal(parsed.ok, true);
-      assert.equal(parsed.executed, 2);
-      assert.equal(parsed.takeoverActive, false);
-    }
-    assert.equal(driver.state.stopCalls, 0);
-
-    // Explicit autoYield=true trips beyond threshold
-    driver.setPhysicalCursor(driver.state.cursor.x + 120, driver.state.cursor.y);
-    const tripped = await service.executeTool('dive_act', {
-      actions: [{ kind: 'click', x: 400, y: 400 }],
-      observeAfter: false,
-    }, { settings: { autoYield: true, takeoverThresholdPx: 60 } });
-    assert.equal(tripped.isError, true);
-    const trippedJson = JSON.parse(tripped.output);
-    assert.equal(trippedJson.code, 'human_takeover_active');
-    assert.equal(trippedJson.thresholdPx, 60);
-
-    // Agent cannot self-release human takeover; trusted panel can
-    const forgedUnlock = await service.executeTool('dive_targets', {
-      action: 'takeover',
-      targetId: 'local:primary',
-      takeoverActive: false,
-      fromHumanPanel: true,
-    }, {});
-    assert.equal(forgedUnlock.isError, true);
-    assert.equal(JSON.parse(forgedUnlock.output).code, 'human_takeover_active');
-
-    const panelUnlock = await service.handlePanelRequest(
-      'takeover',
-      { targetId: 'local:primary', active: false },
-      {},
-      { fromHumanPanel: true },
-    );
-    assert.equal(panelUnlock.ok, true);
-    assert.equal(panelUnlock.takeoverActive, false);
-  } finally {
-    await service.dispose();
     await rm(workDir, { recursive: true, force: true });
   }
 });
@@ -1039,21 +956,22 @@ test('Kiki hostRunner JSON-RPC lifecycle (handshake, register, activate, panel-r
   }
 });
 
-test('P2-01: real entry.mjs without fake driver lease injection delivers remote dive_act and panel action to isolated loopback provider', async () => {
+test('P2-01 (D4 Anti-Slop): real entry.mjs refuses legacy kiki.cua.provider.v1 write fallback when DeviceRuntime is offline, and routes writes exclusively through DeviceRuntime when online', async () => {
   const workDir = await makeIsolatedTmpDir('p2-01-entry-remote');
   const fakeKikiHome = path.join(workDir, 'kiki-home');
   const sharedBusDir = path.join(fakeKikiHome, 'plugins', 'data', 'kiki-cua', 'providers');
   const diveDataDir = path.join(fakeKikiHome, 'plugins', 'data', 'kiki-dive');
   await mkdir(sharedBusDir, { recursive: true });
 
-  const received = [];
-  let remoteTakeover = false;
+  const legacyReceived = [];
+  let directoryReads = 0;
   const provider = await createCuaProviderServer({
     providerId: 'kiki-uu-remote',
     displayName: 'Isolated Loopback Provider',
     busDir: sharedBusDir,
     handlers: {
       async listTargets() {
+        directoryReads++;
         return [
           {
             id: 'uu:loopback-1',
@@ -1061,23 +979,20 @@ test('P2-01: real entry.mjs without fake driver lease injection delivers remote 
             label: 'Loopback Remote Desktop',
             platform: 'win32',
             online: true,
-            takeoverActive: remoteTakeover,
-            controlledBy: remoteTakeover ? 'human' : 'agent',
+            takeoverActive: false,
+            controlledBy: 'agent',
             dimensions: { width: 1280, height: 720, scaleFactor: 1 },
             capabilities: ['screenshot', 'click', 'move', 'type', 'key', 'takeover'],
           },
         ];
       },
       async act(body) {
-        if (remoteTakeover && !body.overrideHumanTakeover) {
-          return { ok: false, code: 'human_takeover_active', takeoverActive: true, message: 'Locked by human' };
-        }
-        received.push(body);
+        legacyReceived.push(body);
         return { ok: true, executed: body.actions.length, results: body.actions.map((a) => ({ kind: a.kind, ok: true })) };
       },
       async takeover({ active }) {
-        remoteTakeover = Boolean(active);
-        return { ok: true, takeoverActive: remoteTakeover, controlledBy: remoteTakeover ? 'human' : 'agent' };
+        legacyReceived.push({ op: 'takeover', active });
+        return { ok: true, takeoverActive: Boolean(active), controlledBy: active ? 'human' : 'agent' };
       },
     },
   });
@@ -1093,32 +1008,157 @@ test('P2-01: real entry.mjs without fake driver lease injection delivers remote 
   const ctx = {
     kikiHome: fakeKikiHome,
     dataDir: diveDataDir,
-    settings: { driverBackend: 'legacy' },
+    settings: { driverBackend: 'legacy', deviceRuntimeFile: path.join(workDir, 'missing-runtime.json') },
   };
   await entryMod.activate(ctx);
   try {
     const diveAct = registeredTools.get('dive_act');
+    const diveTargets = registeredTools.get('dive_targets');
     assert.equal(typeof diveAct, 'function');
 
-    const toolRes = await diveAct({
+    // 1) Offline native DeviceRuntime: MUST fail honestly with device_runtime_unavailable
+    // and NEVER fall through to legacy kiki.cua.provider.v1 writes or fake takeover locks!
+    const offlineToolRes = await diveAct({
       targetId: 'uu:loopback-1',
       actions: [{ kind: 'click', x: 500, y: 500 }],
       observeAfter: false,
     }, ctx);
-    assert.equal(Boolean(toolRes.isError), false, toolRes.output);
-    assert.equal(received.length, 1);
-    assert.equal(received[0].targetId, 'uu:loopback-1');
-    assert.equal(received[0].actions[0].kind, 'click');
+    assert.equal(offlineToolRes.isError, true);
+    assert.equal(JSON.parse(offlineToolRes.output).code, 'device_runtime_unavailable');
 
-    const panelRes = await entryMod.handlePanelRequest('action', {
+    const offlinePanelRes = await entryMod.handlePanelRequest('action', {
       targetId: 'uu:loopback-1',
       kind: 'click',
       x: 320,
       y: 240,
     }, ctx);
-    assert.equal(panelRes.ok, true, JSON.stringify(panelRes));
-    assert.equal(received.length, 2);
-    assert.equal(received[1].overrideHumanTakeover, true);
+    assert.equal(offlinePanelRes.ok, false);
+    assert.equal(offlinePanelRes.code, 'device_runtime_unavailable');
+
+    const offlineTakeoverRes = await diveTargets({
+      action: 'takeover',
+      targetId: 'uu:loopback-1',
+      takeoverActive: true,
+    }, ctx);
+    assert.equal(offlineTakeoverRes.isError, true);
+    assert.equal(JSON.parse(offlineTakeoverRes.output).code, 'device_runtime_unavailable');
+    assert.equal(legacyReceived.length, 0, 'Offline DeviceRuntime MUST deliver 0 writes to legacy kiki.cua.provider.v1');
+
+    const noAuthority = await entryMod.handlePanelRequest('state', {}, ctx);
+    assert.equal(noAuthority.code, 'device_runtime_unavailable');
+    assert.equal(noAuthority.takeoverActive, undefined);
+    assert.equal(noAuthority.snapshot, undefined);
+    await entryMod.activate({ ...ctx, deviceRuntimeTransport: null });
+    const targetId = 'uu:loopback-1';
+    const selection = await diveTargets({ targetId, action: 'select' }, ctx);
+    assert.equal(JSON.parse(selection.output).selectedTargetId, targetId);
+    assert.ok(directoryReads > 0, 'The same provider must be reachable for discovery');
+    const click = { kind: 'click', x: 320, y: 240 };
+    for (const denied of [
+      await entryMod.handlePanelRequest('action', { targetId, ...click }, ctx),
+      await entryMod.handlePanelRequest('takeover', { targetId, active: true }, ctx),
+      JSON.parse((await diveAct({ targetId, actions: [click] }, ctx)).output),
+      JSON.parse((await diveTargets({ targetId, action: 'takeover', takeoverActive: true }, ctx)).output),
+    ]) {
+      assert.equal(denied.ok, false);
+      assert.equal(denied.code, 'device_runtime_unavailable');
+    }
+    assert.deepEqual(legacyReceived, []);
+
+    // 2) Positive control: once DeviceRuntime transport is connected, entry.mjs delivers both tool & panel writes to DeviceRuntime
+    const runtimeActs = [];
+    const runtimeInstance = '11111111-1111-4111-8111-111111111111';
+    const mockRuntimeTransport = {
+      async exchange(env) {
+        const req = env.request;
+        if (req.op === 'handshake') {
+          return {
+            type: 'handshake_ack',
+            payload: {
+              protocol_version: 1,
+              runtime_instance: runtimeInstance,
+              pid: process.pid,
+              capabilities: ['catalog.snapshot.l0', 'arbiter.physical_domains.v1', 'control.takeover.v1', 'control.human_preempt.v1'],
+            },
+          };
+        }
+        if (req.op === 'snapshot') {
+          return {
+            type: 'snapshot',
+            payload: {
+              runtime_instance: runtimeInstance,
+              rev: 1,
+              selected: 'uu-device:loopback-1',
+              freshness: 'fresh',
+              emergency_latched: false,
+              emergency_epoch: 0,
+              records: [{
+                key: 'uu-device:loopback-1',
+                aliases: ['uu:loopback-1'],
+                kind: 'remote_desktop',
+                label: 'Loopback Remote Desktop',
+                presence: 'online',
+                connection: { phase: 'ready', generation: 1 },
+                caps: { supported: ['observe', 'click'], usable: ['observe', 'click'], blocked_by: {} },
+                geometry: { rev: 1, source_px: [1280, 720], logical_px: [1280, 720], origin_px: [0, 0], dpi: 1 },
+                control: { holder: 'free', kind: 'soft', epoch: 1, policy: { auto_yield: false, deadband_px: 48, last_actor_wins: true } },
+              }],
+            },
+          };
+        }
+        if (req.op === 'human_preempt_begin' || req.op === 'human_gesture_end') {
+          return {
+            type: 'control_transition',
+            payload: {
+              target_key: req.target,
+              domains: [],
+              control: { holder: 'human', kind: 'soft', epoch: 2, policy: { auto_yield: false, deadband_px: 48, last_actor_wins: true } },
+              emergency_latched: false,
+              emergency_epoch: 0,
+              revoked_epoch: 2,
+              released_adapters: [],
+              cleanup_unconfirmed: [],
+            },
+          };
+        }
+        if (req.op === 'act') {
+          runtimeActs.push({ actor_origin: req.actor_origin ?? null, envelope: req.envelope });
+          return {
+            type: 'act_receipt',
+            payload: {
+              call_id: req.envelope.call_id,
+              delivery_status: 'executed_with_evidence',
+              outcome: 'executed',
+              completed_steps: req.envelope.steps.length,
+              deduplicated: false,
+            },
+          };
+        }
+        throw new Error(`Unexpected op: ${req.op}`);
+      },
+      async dispose() {},
+    };
+    await entryMod.activate({ ...ctx, deviceRuntimeTransport: mockRuntimeTransport, deviceHostToken: 'host-tok-p201' });
+
+    const onlineToolRes = await diveAct({
+      targetId: 'uu:loopback-1',
+      actions: [{ kind: 'click', x: 500, y: 500 }],
+      observeAfter: false,
+    }, ctx);
+    assert.equal(Boolean(onlineToolRes.isError), false, onlineToolRes.output);
+    assert.equal(runtimeActs.length, 1);
+    assert.equal(runtimeActs[0].actor_origin, 'agent');
+
+    const onlinePanelRes = await entryMod.handlePanelRequest('action', {
+      targetId: 'uu:loopback-1',
+      kind: 'click',
+      x: 320,
+      y: 240,
+    }, ctx);
+    assert.equal(onlinePanelRes.ok, true, JSON.stringify(onlinePanelRes));
+    assert.equal(runtimeActs.length, 2);
+    assert.equal(runtimeActs[1].actor_origin, 'human');
+    assert.equal(legacyReceived.length, 0, 'Online DeviceRuntime MUST still deliver 0 writes to legacy kiki.cua.provider.v1');
   } finally {
     await entryMod.deactivate();
     await provider.close();
@@ -1126,376 +1166,7 @@ test('P2-01: real entry.mjs without fake driver lease injection delivers remote 
   }
 });
 
-test('P2-02: Human Takeover immediately aborts in-flight dive_run, IPC stop-only cleanup hands back cleanly, and failed embedded cleanup still locks', async () => {
-  const workDir = await makeIsolatedTmpDir('p2-02-takeover');
-  const emptyHome = path.join(workDir, 'empty-home');
-  const emptyRepo = path.join(workDir, 'empty-repo');
-  const binDir = path.join(workDir, 'bin');
-  await mkdir(binDir, { recursive: true });
-
-  const cliBinName = process.platform === 'win32' ? 'kikidive.exe' : 'kikidive';
-  const fakeCliPath = path.join(binDir, cliBinName);
-  await writeFile(fakeCliPath, '', 'utf8');
-
-  const markerFile = path.join(workDir, 'post-abort-marker.txt');
-  const longRunScript = path.join(workDir, 'long-dive-cli.mjs');
-  await writeFile(
-    longRunScript,
-    `import { writeFileSync } from 'node:fs';
-const mode = process.env.LONG_CLI_MODE || 'slow';
-if (mode === 'fast') {
-  process.stdout.write(JSON.stringify({ completed: true, summary: 'fast ok', actions_executed: 1 }) + '\\n');
-  process.exit(0);
-}
-setTimeout(() => {
-  writeFileSync(${JSON.stringify(markerFile)}, 'ran-to-end');
-  process.stdout.write(JSON.stringify({ completed: true, summary: 'should have aborted' }) + '\\n');
-  process.exit(0);
-}, 10_000);
-`,
-    'utf8',
-  );
-
-  // Part A + B: IPC-mode Rust bridge where stop() is authoritative and releaseAll() returns Unsupported (-32004)
-  let ipcCoreState = 'running';
-  let ipcStopCalls = 0;
-  let ipcReleaseAllCalls = 0;
-  let ipcResumeCalls = 0;
-  let ipcClickCalls = 0;
-  let ipcGeneration = 1;
-  let ipcEpoch = 1;
-
-  const ipcDriver = {
-    platform: process.platform,
-    backend: 'rust-bridge',
-    isReady: () => true,
-    getBackendMode: () => 'ipc',
-    getReadyInfo: () => ({
-      backend: 'cua-kiki-bridge',
-      mode: 'ipc',
-      capabilities: ['screenshot', 'zoom', 'grid', 'click', 'move', 'drag', 'scroll', 'type', 'key', 'takeover', 'executeBatch'],
-    }),
-    warmup: async () => ({ ok: true }),
-    status: async () => ({
-      ok: true,
-      mode: 'ipc',
-      capabilities: ['screenshot', 'zoom', 'grid', 'click', 'move', 'drag', 'scroll', 'type', 'key', 'takeover', 'executeBatch'],
-      session: { state: ipcCoreState, generation_id: ipcGeneration, execution_epoch: ipcEpoch },
-    }),
-    setCoexistence: async () => ({ ok: true }),
-    listMonitors: async () => ({
-      virtualScreen: { x: 0, y: 0, width: 1920, height: 1080 },
-      cursor: { x: 100, y: 100 },
-      monitors: [{ id: 'local:monitor-0', index: 0, deviceName: 'Primary', primary: true, bounds: { x: 0, y: 0, width: 1920, height: 1080 }, dpiX: 96, scaleFactor: 1 }],
-    }),
-    getCursorPos: async () => ({ x: 100, y: 100 }),
-    capture: async () => ({
-      imageBase64: createSyntheticSurfacePng(32, 18, { x: 16, y: 9, radius: 4 }).toString('base64'),
-      imageSize: { width: 32, height: 18 },
-      logicalSize: { width: 1920, height: 1080 },
-      targetOrigin: { x: 0, y: 0 },
-      cursor: { x: 100, y: 100 },
-      observationId: 42,
-      sameFrameZoomAvailable: false,
-    }),
-    mouseClick: async () => {
-      ipcClickCalls += 1;
-      return { ok: true, blocked: false, outcome: { status: 'executed', observation_id: 42 } };
-    },
-    executeBatch: async (steps) => {
-      ipcClickCalls += steps.length;
-      return {
-        ok: true,
-        items: steps.map((_, idx) => ({ index: idx, outcome: 'executed' })),
-        cleanup: { attempted: false, confirmed: true },
-      };
-    },
-    stop: async () => {
-      ipcStopCalls += 1;
-      ipcCoreState = 'paused';
-      ipcEpoch += 1;
-      return { ok: true, session: { state: ipcCoreState, generation_id: ipcGeneration, execution_epoch: ipcEpoch } };
-    },
-    resume: async () => {
-      ipcResumeCalls += 1;
-      ipcCoreState = 'running';
-      ipcEpoch += 1;
-      return { ok: true, session: { state: ipcCoreState, generation_id: ipcGeneration, execution_epoch: ipcEpoch } };
-    },
-    releaseAllInputs: async () => {
-      ipcReleaseAllCalls += 1;
-      const err = new Error('unsupported: releaseAll without terminating the session is not exposed by CoreIpcRequest v2');
-      err.code = 'unsupported';
-      err.rpcCode = -32004;
-      throw err;
-    },
-    dispose: async () => {},
-  };
-
-  let cliMode = 'slow';
-  let childSpawnedResolve;
-  const childSpawned = new Promise((resolve) => { childSpawnedResolve = resolve; });
-
-  const service = createDiveService({
-    env: { KIKI_CUA_BUS_DIR: path.join(workDir, 'bus'), PATH: binDir },
-    homeDir: emptyHome,
-    bridgeRepoRoot: emptyRepo,
-    cliRepoRoot: emptyRepo,
-    dataDir: path.join(workDir, 'state'),
-    rustBridgeFactory: () => ipcDriver,
-    cliSpawnProcess: (_exe, args, opts) => {
-      const child = spawn(process.execPath, [longRunScript, ...args], {
-        ...opts,
-        env: { ...process.env, LONG_CLI_MODE: cliMode },
-      });
-      childSpawnedResolve?.();
-      childSpawnedResolve = null;
-      return child;
-    },
-  });
-
-  // Create a stub bridge file so auto selects rustBridgeFactory
-  const fakeBridge = path.join(binDir, process.platform === 'win32' ? 'cua-kiki-bridge.exe' : 'cua-kiki-bridge');
-  await writeFile(fakeBridge, '', 'utf8');
-
-  try {
-    await service.activate({ dataDir: path.join(workDir, 'state'), settings: { driverBackend: 'auto' } });
-
-    // Launch slow in-flight dive_run
-    const inFlightRun = service.executeTool('dive_run', {
-      prompt: 'Long running task',
-      observeAfter: true,
-    }, { settings: { driverBackend: 'auto' } });
-
-    await childSpawned;
-    await new Promise((r) => setTimeout(r, 80));
-
-    // Engage Human Takeover from panel while dive_run is in flight
-    const takeoverRes = await service.handlePanelRequest(
-      'takeover',
-      { targetId: 'local:primary', active: true, reason: 'human_grabbed_control' },
-      { settings: { driverBackend: 'auto' } },
-      { fromHumanPanel: true },
-    );
-    assert.equal(takeoverRes.ok, true, JSON.stringify(takeoverRes));
-    assert.equal(takeoverRes.takeoverActive, true);
-    assert.equal(ipcStopCalls, 1, 'IPC stop() must be called on takeover');
-    assert.equal(ipcReleaseAllCalls, 0, 'IPC mode must not call unsupported releaseAllInputs()');
-
-    // In-flight dive_run must abort immediately with human_takeover_active
-    const runResult = await inFlightRun;
-    assert.equal(runResult.isError, true);
-    const runJson = JSON.parse(runResult.output);
-    assert.equal(runJson.ok, false);
-    assert.equal(runJson.code, 'human_takeover_active');
-    assert.equal(runJson.interruptedByTakeover, true);
-    assert.equal(existsSync(markerFile), false, 'Aborted dive_run must not complete or run further steps');
-
-    // Hand back control from panel -> must succeed (not locked by unsupported releaseAll!)
-    const handbackRes = await service.handlePanelRequest(
-      'takeover',
-      { targetId: 'local:primary', active: false },
-      { settings: { driverBackend: 'auto' } },
-      { fromHumanPanel: true },
-    );
-    assert.equal(handbackRes.ok, true, JSON.stringify(handbackRes));
-    assert.equal(handbackRes.takeoverActive, false);
-    assert.equal(ipcResumeCalls, 1);
-
-    // New dive_run and dive_act work cleanly after handback
-    cliMode = 'fast';
-    const nextRun = await service.executeTool('dive_run', {
-      prompt: 'Quick follow-up',
-      observeAfter: false,
-    }, { settings: { driverBackend: 'auto' } });
-    assert.equal(Boolean(nextRun.isError), false, nextRun.output);
-    assert.equal(JSON.parse(nextRun.output).ok, true);
-
-    const nextAct = await service.executeTool('dive_act', {
-      actions: [{ kind: 'click', x: 500, y: 500 }],
-      observeAfter: false,
-    }, { settings: { driverBackend: 'auto' } });
-    assert.equal(Boolean(nextAct.isError), false, nextAct.output);
-    assert.equal(JSON.parse(nextAct.output).executed, 1);
-    assert.equal(ipcClickCalls, 1);
-    assert.equal(existsSync(markerFile), false, 'Old aborted task must never resume after handback');
-
-    // Part C: Embedded mode returning Unsupported on releaseAllInputs must NEVER be treated as cleaned up
-    const brokenEmbeddedDriver = {
-      ...ipcDriver,
-      getBackendMode: () => 'embedded',
-      getReadyInfo: () => ({ backend: 'cua-kiki-bridge', mode: 'embedded', capabilities: ['screenshot', 'click', 'takeover'] }),
-      status: async () => ({ ok: true, mode: 'embedded', capabilities: ['screenshot', 'click', 'takeover'], session: { state: 'running', generation_id: 1, execution_epoch: 1 } }),
-      stop: async () => ({ ok: true }),
-      releaseAllInputs: async () => {
-        const err = new Error('unsupported');
-        err.code = 'unsupported';
-        err.rpcCode = -32004;
-        throw err;
-      },
-    };
-    const embeddedSvc = createDiveService({
-      env: { KIKI_CUA_BUS_DIR: path.join(workDir, 'bus-emb'), PATH: binDir },
-      homeDir: emptyHome,
-      bridgeRepoRoot: emptyRepo,
-      dataDir: path.join(workDir, 'state-emb'),
-      rustBridgeFactory: () => brokenEmbeddedDriver,
-    });
-    try {
-      await embeddedSvc.activate({ dataDir: path.join(workDir, 'state-emb'), settings: { driverBackend: 'rust-bridge' } });
-      const badTakeover = await embeddedSvc.handlePanelRequest(
-        'takeover',
-        { targetId: 'local:primary', active: true },
-        { settings: { driverBackend: 'rust-bridge' } },
-        { fromHumanPanel: true },
-      );
-      assert.equal(badTakeover.ok, false);
-      assert.equal(badTakeover.code, 'takeover_cleanup_failed');
-      const blockedHandback = await embeddedSvc.handlePanelRequest(
-        'takeover',
-        { targetId: 'local:primary', active: false },
-        { settings: { driverBackend: 'rust-bridge' } },
-        { fromHumanPanel: true },
-      );
-      assert.equal(blockedHandback.ok, false);
-      assert.equal(blockedHandback.code, 'takeover_cleanup_unconfirmed');
-    } finally {
-      await embeddedSvc.dispose();
-    }
-  } finally {
-    await service.dispose();
-    await rm(workDir, { recursive: true, force: true });
-  }
-});
-
-test('P2-03: DryRun batch (planned) and serial (planned/accepted) outcomes report executed:0 and preserve per-item outcome vs Standard executed', async () => {
-  const workDir = await makeIsolatedTmpDir('p2-03-dryrun');
-  const binDir = path.join(workDir, 'bin');
-  await mkdir(binDir, { recursive: true });
-  const fakeBridge = path.join(binDir, process.platform === 'win32' ? 'cua-kiki-bridge.exe' : 'cua-kiki-bridge');
-  await writeFile(fakeBridge, '', 'utf8');
-
-  let executionMode = 'dry_run';
-  const bridgeDouble = {
-    platform: process.platform,
-    backend: 'rust-bridge',
-    isReady: () => true,
-    getBackendMode: () => 'ipc',
-    getReadyInfo: () => ({
-      backend: 'cua-kiki-bridge',
-      mode: 'ipc',
-      capabilities: ['screenshot', 'zoom', 'grid', 'click', 'move', 'drag', 'scroll', 'type', 'key', 'takeover', 'executeBatch'],
-    }),
-    warmup: async () => ({ ok: true }),
-    status: async () => ({
-      ok: true,
-      mode: 'ipc',
-      capabilities: ['screenshot', 'zoom', 'grid', 'click', 'move', 'drag', 'scroll', 'type', 'key', 'takeover', 'executeBatch'],
-      session: { state: 'running', generation_id: 1, execution_epoch: 1 },
-    }),
-    setCoexistence: async () => ({ ok: true }),
-    listMonitors: async () => ({
-      virtualScreen: { x: 0, y: 0, width: 1920, height: 1080 },
-      cursor: { x: 50, y: 50 },
-      monitors: [{ id: 'local:monitor-0', index: 0, deviceName: 'Primary', primary: true, bounds: { x: 0, y: 0, width: 1920, height: 1080 }, dpiX: 96, scaleFactor: 1 }],
-    }),
-    getCursorPos: async () => ({ x: 50, y: 50 }),
-    capture: async () => ({
-      imageBase64: createSyntheticSurfacePng(32, 18, { x: 16, y: 9, radius: 4 }).toString('base64'),
-      imageSize: { width: 32, height: 18 },
-      logicalSize: { width: 1920, height: 1080 },
-      targetOrigin: { x: 0, y: 0 },
-      cursor: { x: 50, y: 50 },
-      observationId: 10,
-      sameFrameZoomAvailable: false,
-    }),
-    executeBatch: async (steps) => ({
-      ok: true,
-      // Simulate cua-kiki-bridge protocol.rs:2514 which counts Planned in receipt.executed
-      executed: steps.length,
-      items: steps.map((_, index) => ({
-        index,
-        outcome: executionMode === 'dry_run' ? 'planned' : 'executed',
-      })),
-      cleanup: { attempted: false, confirmed: true },
-    }),
-    mouseClick: async () => ({
-      ok: true,
-      blocked: false,
-      outcome: executionMode === 'dry_run'
-        ? { status: 'accepted', observation_id: 10 }
-        : { status: 'executed', observation_id: 10, queued_ms: 1, execution_ms: 2 },
-    }),
-    stop: async () => ({ ok: true }),
-    dispose: async () => {},
-  };
-
-  const service = createDiveService({
-    env: { KIKI_CUA_BUS_DIR: path.join(workDir, 'bus'), PATH: binDir },
-    homeDir: path.join(workDir, 'home'),
-    bridgeRepoRoot: path.join(workDir, 'repo'),
-    dataDir: path.join(workDir, 'state'),
-    rustBridgeFactory: () => bridgeDouble,
-  });
-
-  try {
-    // 1) Observe first to populate observationId so executeBatch path is taken
-    const obsRes = await service.executeTool('dive_observe', {}, { settings: { driverBackend: 'rust-bridge' } });
-    assert.equal(Boolean(obsRes.isError), false, JSON.stringify(obsRes));
-
-    // 2) DryRun batch: executed MUST be 0, planned MUST be 2, dryRun MUST be true
-    executionMode = 'dry_run';
-    const dryBatch = await service.executeTool('dive_act', {
-      actions: [
-        { kind: 'move', x: 200, y: 200 },
-        { kind: 'click', x: 500, y: 500 },
-      ],
-      observeAfter: false,
-    }, { settings: { driverBackend: 'rust-bridge' } });
-    assert.equal(Boolean(dryBatch.isError), false, dryBatch.output);
-    const dryBatchJson = JSON.parse(dryBatch.output);
-    assert.equal(dryBatchJson.ok, true);
-    assert.equal(dryBatchJson.executed, 0);
-    assert.equal(dryBatchJson.planned, 2);
-    assert.equal(dryBatchJson.dryRun, true);
-    assert.deepEqual(dryBatchJson.results.map((r) => r.outcome), ['planned', 'planned']);
-
-    // 3) DryRun serial path (autoYield/threshold disables batch aggregation)
-    const drySerial = await service.executeTool('dive_act', {
-      actions: [{ kind: 'click', x: 500, y: 500 }],
-      observeAfter: false,
-    }, { settings: { driverBackend: 'rust-bridge', autoYield: true, takeoverThresholdPx: 60 } });
-    assert.equal(Boolean(drySerial.isError), false, drySerial.output);
-    const drySerialJson = JSON.parse(drySerial.output);
-    assert.equal(drySerialJson.ok, true);
-    assert.equal(drySerialJson.executed, 0);
-    assert.equal(drySerialJson.accepted, 1);
-    assert.equal(drySerialJson.dryRun, true);
-    assert.equal(drySerialJson.results[0].outcome, 'accepted');
-
-    // 4) Standard mode batch: executed MUST equal 2, planned/dryRun omitted
-    executionMode = 'standard';
-    const stdBatch = await service.executeTool('dive_act', {
-      actions: [
-        { kind: 'move', x: 200, y: 200 },
-        { kind: 'click', x: 500, y: 500 },
-      ],
-      observeAfter: false,
-    }, { settings: { driverBackend: 'rust-bridge' } });
-    assert.equal(Boolean(stdBatch.isError), false, stdBatch.output);
-    const stdBatchJson = JSON.parse(stdBatch.output);
-    assert.equal(stdBatchJson.ok, true);
-    assert.equal(stdBatchJson.executed, 2);
-    assert.equal(stdBatchJson.planned, undefined);
-    assert.equal(stdBatchJson.dryRun, undefined);
-    assert.deepEqual(stdBatchJson.results.map((r) => r.outcome), ['executed', 'executed']);
-  } finally {
-    await service.dispose();
-    await rm(workDir, { recursive: true, force: true });
-  }
-});
-
-test('P2-04: auto mode dynamically routes unsupported capabilities (SoM, windows, restore, clipboard, hold_key, window-target) to built-in driver while strict rust-bridge fails honestly', async () => {
+test('P2-04: auto-mode SoM and window reads use available drivers, writes require the runtime', async () => {
   const workDir = await makeIsolatedTmpDir('p2-04-auto-routing');
   const binDir = path.join(workDir, 'bin');
   await mkdir(binDir, { recursive: true });
@@ -1651,75 +1322,20 @@ test('P2-04: auto mode dynamically routes unsupported capabilities (SoM, windows
     assert.equal(rustCalls.filter((c) => c.method === 'capture' && c.overlay === 'som').length, 0);
     assert.equal(legacyCalls.filter((c) => c.method === 'capture').length, 1);
 
-    // Windows list (full bounds/dpi/elevated), focus + pinTarget, restore -> all route to built-in in IPC mode
     const winList = JSON.parse((await autoService.executeTool('dive_windows', { action: 'list' }, { settings: { driverBackend: 'auto' } })).output);
     assert.equal(winList.ok, true);
     assert.ok(winList.windows[0].bounds && winList.windows[0].dpi);
     assert.equal(rustCalls.filter((c) => c.method === 'listWindows').length, 0);
 
     const winFocus = JSON.parse((await autoService.executeTool('dive_windows', { action: 'focus', hwnd: '0x1042A', pinTarget: true }, { settings: { driverBackend: 'auto' } })).output);
-    assert.equal(winFocus.ok, true);
-    assert.equal(winFocus.pinnedTargetId, 'local:window:0x1042A');
+    assert.equal(winFocus.code, 'device_runtime_unavailable');
 
     const winRestore = JSON.parse((await autoService.executeTool('dive_windows', { action: 'restore', hwnd: '0x1042A' }, { settings: { driverBackend: 'auto' } })).output);
-    assert.equal(winRestore.ok, true);
+    assert.equal(winRestore.code, 'device_runtime_unavailable');
     assert.equal(rustCalls.filter((c) => c.method === 'restoreWindow').length, 0);
 
-    // Window-scoped observe & act work in auto mode
     const winObs = await autoService.executeTool('dive_observe', { targetId: 'local:window:0x1042A' }, { settings: { driverBackend: 'auto' } });
     assert.equal(Boolean(winObs.isError), false, JSON.stringify(winObs));
-    const winAct = await autoService.executeTool('dive_act', {
-      targetId: 'local:window:0x1042A',
-      actions: [{ kind: 'click', x: 500, y: 500 }],
-      observeAfter: false,
-    }, { settings: { driverBackend: 'auto' } });
-    assert.equal(Boolean(winAct.isError), false, winAct.output);
-
-    // Clipboard, hold_key, modifier click route to built-in; plain click routes to Rust
-    const mixedAct = await autoService.executeTool('dive_act', {
-      targetId: 'local:primary',
-      actions: [
-        { kind: 'clipboard_set', text: 'dive-auto-clip' },
-        { kind: 'clipboard_get' },
-        { kind: 'hold_key', key: 'Space', durationMs: 60 },
-        { kind: 'click', x: 400, y: 400, modifiers: ['Control'] },
-        { kind: 'click', x: 500, y: 500 },
-      ],
-      observeAfter: false,
-    }, { settings: { driverBackend: 'auto' } });
-    assert.equal(Boolean(mixedAct.isError), false, mixedAct.output);
-    const mixedJson = JSON.parse(mixedAct.output);
-    assert.equal(mixedJson.executed, 5);
-    assert.equal(mixedJson.results[1].text, 'dive-auto-clip');
-    assert.equal(rustCalls.filter((c) => ['clipboardSet', 'clipboardGet', 'holdKey'].includes(c.method)).length, 0);
-    // Because the most recent local:primary capture was SoM (built-in driver without Rust observationId),
-    // plain click safely uses Rust mouseClick instead of sending a null sourceObservationId to executeBatch.
-    assert.equal(rustCalls.filter((c) => c.method === 'mouseClick').length, 1);
-
-    // After a fresh Rust capture (which supplies observationId), plain click aggregates into Rust executeBatch
-    const freshRustObs = await autoService.executeTool('dive_observe', { targetId: 'local:primary' }, { settings: { driverBackend: 'auto' } });
-    assert.equal(Boolean(freshRustObs.isError), false, JSON.stringify(freshRustObs));
-    const batchedAct = await autoService.executeTool('dive_act', {
-      targetId: 'local:primary',
-      actions: [{ kind: 'click', x: 500, y: 500 }],
-      observeAfter: false,
-    }, { settings: { driverBackend: 'auto' } });
-    assert.equal(Boolean(batchedAct.isError), false, batchedAct.output);
-    assert.equal(rustCalls.filter((c) => c.method === 'executeBatch').length, 1);
-
-    // Same takeover guard blocks fallback-routed actions too!
-    await autoService.handlePanelRequest('takeover', { targetId: 'local:primary', active: true }, { settings: { driverBackend: 'auto' } }, { fromHumanPanel: true });
-    const blockedRestore = await autoService.executeTool('dive_windows', { action: 'restore', hwnd: '0x1042A' }, { settings: { driverBackend: 'auto' } });
-    assert.equal(blockedRestore.isError, true);
-    assert.equal(JSON.parse(blockedRestore.output).code, 'human_takeover_active');
-    const blockedClip = await autoService.executeTool('dive_act', {
-      targetId: 'local:primary',
-      actions: [{ kind: 'clipboard_set', text: 'blocked' }],
-      observeAfter: false,
-    }, { settings: { driverBackend: 'auto' } });
-    assert.equal(blockedClip.isError, true);
-    assert.equal(JSON.parse(blockedClip.output).code, 'human_takeover_active');
-    assert.ok(legacyCalls.some((c) => c.method === 'releaseAllInputs'), 'Takeover must also release fallback driver inputs');
   } finally {
     await autoService.dispose();
   }
@@ -1745,7 +1361,7 @@ test('P2-04: auto mode dynamically routes unsupported capabilities (SoM, windows
       observeAfter: false,
     }, { settings: { driverBackend: 'rust-bridge' } });
     assert.equal(strictClip.isError, true);
-    assert.equal(JSON.parse(strictClip.output).code, 'unsupported');
+    assert.equal(JSON.parse(strictClip.output).code, 'device_runtime_unavailable');
   } finally {
     await strictService.dispose();
     await rm(workDir, { recursive: true, force: true });
@@ -1886,7 +1502,6 @@ test('Real binary E2E: cua-kiki-bridge (no-resident embedded vs isolated DryRun 
       await strictEmbSvc.dispose();
     }
 
-    // 3. Isolated DryRun resident (IPC mode): auto routing + DryRun executed:0 + IPC takeover/handback without killing daemon
     const dryEndpoint = process.platform === 'win32'
       ? `\\\\.\\pipe\\kiki-dive-test-ipc-${process.pid}-${Date.now()}`
       : path.join(workDir, 'dryrun.sock');
@@ -1945,27 +1560,7 @@ test('Real binary E2E: cua-kiki-bridge (no-resident embedded vs isolated DryRun 
         actions: [{ kind: 'move', x: 500, y: 500 }],
         observeAfter: false,
       }, { settings: ipcSettings });
-      assert.equal(Boolean(dryAct.isError), false, dryAct.output);
-      const dryActJson = JSON.parse(dryAct.output);
-      assert.equal(dryActJson.ok, true);
-      assert.equal(dryActJson.executed, 0);
-      assert.equal(dryActJson.dryRun, true);
-
-      const tkOn = await ipcSvc.handlePanelRequest('takeover', { targetId: 'local:primary', active: true, reason: 'ipc_e2e' }, { settings: ipcSettings }, { fromHumanPanel: true });
-      assert.equal(tkOn.ok, true, JSON.stringify(tkOn));
-      assert.equal(tkOn.takeoverActive, true);
-
-      const blockedAct = await ipcSvc.executeTool('dive_act', { actions: [{ kind: 'move', x: 500, y: 500 }], observeAfter: false }, { settings: ipcSettings });
-      assert.equal(blockedAct.isError, true);
-      assert.equal(JSON.parse(blockedAct.output).code, 'human_takeover_active');
-
-      const tkOff = await ipcSvc.handlePanelRequest('takeover', { targetId: 'local:primary', active: false }, { settings: ipcSettings }, { fromHumanPanel: true });
-      assert.equal(tkOff.ok, true, JSON.stringify(tkOff));
-      assert.equal(tkOff.takeoverActive, false);
-
-      const postAct = await ipcSvc.executeTool('dive_act', { actions: [{ kind: 'move', x: 500, y: 500 }], observeAfter: false }, { settings: ipcSettings });
-      assert.equal(Boolean(postAct.isError), false, postAct.output);
-      assert.equal(JSON.parse(postAct.output).executed, 0);
+    assert.equal(JSON.parse(dryAct.output).code, 'device_runtime_unavailable');
       assert.equal(daemon.exitCode, null);
     } finally {
       await ipcSvc.dispose();
@@ -2021,236 +1616,11 @@ test('Real binary E2E: cua-kiki-bridge (no-resident embedded vs isolated DryRun 
       await toggleSvc.dispose();
     }
 
-    // 5. R2-2: Through real entry.mjs against isolated DryRun IPC resident, auto fallback writes
-    // (hold_key with invalid & valid keys, clipboard_set, serial mouse_down/up) MUST NOT enter C# Win32 writes or mutate clipboard.
-    const prevEnvEndpoint = process.env.RUSTCUA_IPC_ENDPOINT;
-    process.env.RUSTCUA_IPC_ENDPOINT = dryEndpoint;
-    const entryModR2 = await import(`../entry.mjs?realbin-r2=${Date.now()}`);
-    const r2Tools = new Map();
-    entryModR2.register({ registerTool(def, h) { r2Tools.set(def.name, h); } });
-    const r2Ctx = {
-      kikiHome: path.join(workDir, 'kiki-home-r2'),
-      dataDir: path.join(workDir, 'data-r2'),
-      settings: {
-        driverBackend: 'auto',
-        bridgeBinaryPath: realBridgeBinPath,
-        cliBinaryPath: realCliBinPath,
-      },
-    };
-    await entryModR2.activate(r2Ctx);
-    try {
-      const diveAct = r2Tools.get('dive_act');
-      const diveWindows = r2Tools.get('dive_windows');
-      // Capture current real clipboard baseline via read-only clipboard_get
-      const clipBeforeRes = await diveAct({ actions: [{ kind: 'clipboard_get' }], observeAfter: false }, r2Ctx);
-      assert.equal(Boolean(clipBeforeRes.isError), false, clipBeforeRes.output);
-      const clipBeforeText = JSON.parse(clipBeforeRes.output).results[0].text;
-
-      const sentinelClip = `__KIKI_DIVE_DRYRUN_SENTINEL_${Date.now()}__`;
-      const dryFallbackRes = await diveAct({
-        actions: [
-          { kind: 'hold_key', key: 'NON_KEY_R2_CONTROL', durationMs: 60 },
-          { kind: 'hold_key', key: 'Space', durationMs: 60 },
-          { kind: 'clipboard_set', text: sentinelClip },
-          { kind: 'mouse_down', x: 500, y: 500, button: 'left' },
-          { kind: 'mouse_up', x: 500, y: 500, button: 'left' },
-        ],
-        observeAfter: false,
-      }, r2Ctx);
-      assert.equal(Boolean(dryFallbackRes.isError), false, `DryRun fallback write must plan instead of entering C# writer: ${dryFallbackRes.output}`);
-      const dryFallbackJson = JSON.parse(dryFallbackRes.output);
-      assert.equal(dryFallbackJson.ok, true);
-      assert.equal(dryFallbackJson.executed, 0);
-      assert.equal(dryFallbackJson.planned, 5);
-      assert.equal(dryFallbackJson.dryRun, true);
-      assert.deepEqual(
-        dryFallbackJson.results.map((r) => [r.kind, r.outcome]),
-        [
-          ['hold_key', 'planned'],
-          ['hold_key', 'planned'],
-          ['clipboard_set', 'planned'],
-          ['mouse_down', 'planned'],
-          ['mouse_up', 'planned'],
-        ],
-      );
-
-      // Verify real clipboard was NOT mutated
-      const clipAfterRes = await diveAct({ actions: [{ kind: 'clipboard_get' }], observeAfter: false }, r2Ctx);
-      assert.equal(Boolean(clipAfterRes.isError), false, clipAfterRes.output);
-      assert.equal(JSON.parse(clipAfterRes.output).results[0].text, clipBeforeText);
-
-      // Also verify entry.mjs bidirectional mode toggle on same loaded instance
-      const r2StrictCtx = { ...r2Ctx, settings: { ...r2Ctx.settings, driverBackend: 'rust-bridge' } };
-      const strictWinRes = await diveWindows({ action: 'list' }, r2StrictCtx);
-      assert.equal(strictWinRes.isError, true);
-      assert.equal(JSON.parse(strictWinRes.output).code, 'unsupported');
-      const autoWinRes = await diveWindows({ action: 'list' }, r2Ctx);
-      assert.equal(Boolean(autoWinRes.isError), false, autoWinRes.output);
-      assert.ok(JSON.parse(autoWinRes.output).count > 0);
-    } finally {
-      await entryModR2.deactivate();
-      if (prevEnvEndpoint === undefined) delete process.env.RUSTCUA_IPC_ENDPOINT;
-      else process.env.RUSTCUA_IPC_ENDPOINT = prevEnvEndpoint;
-    }
   } finally {
     if (daemon && daemon.exitCode === null) {
       try { daemon.kill(); } catch {}
       await new Promise((r) => setTimeout(r, 200));
     }
-    await rm(workDir, { recursive: true, force: true });
-  }
-});
-
-test('R2 seams (unit): same-bridge driverBackend toggle updates policy without respawn, serial mouse_down/up routes by actual path, and IPC DryRun vs Standard gates fallback writes', async () => {
-  const workDir = await makeIsolatedTmpDir('r2-seams-unit');
-  const binDir = path.join(workDir, 'bin');
-  await mkdir(binDir, { recursive: true });
-  const fakeBridge = path.join(binDir, process.platform === 'win32' ? 'cua-kiki-bridge.exe' : 'cua-kiki-bridge');
-  const fakeCli = path.join(binDir, process.platform === 'win32' ? 'kikidive.exe' : 'kikidive');
-  await writeFile(fakeBridge, '', 'utf8');
-  await writeFile(fakeCli, '', 'utf8');
-
-  const statusScript = path.join(workDir, 'daemon-status-cli.mjs');
-  await writeFile(
-    statusScript,
-    `const mode = process.env.MOCK_RESIDENT_MODE || 'dry_run';
-process.stdout.write(JSON.stringify({
-  settings: { mode },
-  instance: { pid: 12345 },
-}) + '\\n');
-process.exit(0);
-`,
-    'utf8',
-  );
-
-  let bridgeInstantiations = 0;
-  let fallbackWriteCount = 0;
-  let residentMode = 'dry_run';
-
-  const makeBridge = () => {
-    bridgeInstantiations += 1;
-    const caps = ['screenshot', 'zoom', 'grid', 'click', 'move', 'drag', 'scroll', 'type', 'key', 'takeover', 'executeBatch'];
-    return {
-      platform: process.platform,
-      backend: 'rust-bridge',
-      isReady: () => true,
-      getBackendMode: () => 'ipc',
-      getBackendInstance: () => ({ pid: 12345, service_instance_id: `inst-${residentMode}` }),
-      getReadyInfo: () => ({ backend: 'cua-kiki-bridge', mode: 'ipc', capabilities: caps, instance: { pid: 12345, service_instance_id: `inst-${residentMode}` } }),
-      warmup: async () => ({ ok: true }),
-      status: async () => ({ ok: true, mode: 'ipc', capabilities: caps, session: { state: 'running', generation_id: 1, execution_epoch: 1 }, instance: { pid: 12345, service_instance_id: `inst-${residentMode}` } }),
-      setCoexistence: async () => ({ ok: true }),
-      listMonitors: async () => ({
-        virtualScreen: { x: 0, y: 0, width: 1920, height: 1080 },
-        cursor: { x: 50, y: 50 },
-        monitors: [{ id: 'local:monitor-0', index: 0, deviceName: 'Primary', primary: true, bounds: { x: 0, y: 0, width: 1920, height: 1080 }, dpiX: 96, scaleFactor: 1 }],
-      }),
-      getCursorPos: async () => ({ x: 50, y: 50 }),
-      listWindows: async () => {
-        const err = new Error('unsupported: window enumeration is not exposed by CoreIpcRequest v2');
-        err.code = 'unsupported';
-        throw err;
-      },
-      mouseDown: async () => {
-        const err = new Error('unsupported: mouseDown cannot be expressed by CoreAction v2');
-        err.code = 'unsupported';
-        throw err;
-      },
-      mouseUp: async () => {
-        const err = new Error('unsupported: mouseUp cannot be expressed by CoreAction v2');
-        err.code = 'unsupported';
-        throw err;
-      },
-      stop: async () => ({ ok: true }),
-      dispose: async () => {},
-    };
-  };
-
-  const makeFallback = () => {
-    const base = createTestDriver();
-    return {
-      ...base,
-      holdKey: async (...args) => { fallbackWriteCount += 1; return base.holdKey(...args); },
-      clipboardSet: async (...args) => { fallbackWriteCount += 1; return base.clipboardSet(...args); },
-      mouseDown: async (...args) => { fallbackWriteCount += 1; return base.mouseDown(...args); },
-      mouseUp: async (...args) => { fallbackWriteCount += 1; return base.mouseUp(...args); },
-      restoreWindow: async (...args) => { fallbackWriteCount += 1; return base.restoreWindow(...args); },
-    };
-  };
-
-  const svc = createDiveService({
-    env: { KIKI_CUA_BUS_DIR: path.join(workDir, 'bus'), PATH: binDir },
-    homeDir: path.join(workDir, 'home'),
-    bridgeRepoRoot: path.join(workDir, 'repo'),
-    cliRepoRoot: path.join(workDir, 'repo'),
-    dataDir: path.join(workDir, 'state'),
-    rustBridgeFactory: makeBridge,
-    legacyDriverFactory: makeFallback,
-    cliSpawnProcess: (_exe, args, opts) => spawn(process.execPath, [statusScript, ...args], {
-      ...opts,
-      env: { ...process.env, MOCK_RESIDENT_MODE: residentMode },
-    }),
-  });
-
-  try {
-    const strictCfg = { driverBackend: 'rust-bridge', bridgeBinaryPath: fakeBridge, cliBinaryPath: fakeCli };
-    const autoCfg = { driverBackend: 'auto', bridgeBinaryPath: fakeBridge, cliBinaryPath: fakeCli };
-
-    // 1) strict -> auto -> strict -> auto without respawning bridge
-    await assert.rejects(() => svc.executeTool('dive_windows', { action: 'list' }, { settings: strictCfg }), /unsupported/i);
-    const autoList = JSON.parse((await svc.executeTool('dive_windows', { action: 'list' }, { settings: autoCfg })).output);
-    assert.equal(autoList.ok, true);
-    await assert.rejects(() => svc.executeTool('dive_windows', { action: 'list' }, { settings: strictCfg }), /unsupported/i);
-    assert.equal(bridgeInstantiations, 1, 'Toggling driverBackend on same bridge must reuse live instance');
-
-    // 2) DryRun IPC: serial mouse_down/up (no observationId -> cannot batch!), hold_key, clipboard_set, restoreWindow do NOT call fallback driver
-    residentMode = 'dry_run';
-    const dryRes = await svc.executeTool('dive_act', {
-      actions: [
-        { kind: 'hold_key', key: 'Space', durationMs: 50 },
-        { kind: 'clipboard_set', text: 'nope' },
-        { kind: 'mouse_down', x: 500, y: 500 },
-        { kind: 'mouse_up', x: 500, y: 500 },
-      ],
-      observeAfter: false,
-    }, { settings: autoCfg });
-    assert.equal(Boolean(dryRes.isError), false, dryRes.output);
-    const dryJson = JSON.parse(dryRes.output);
-    assert.equal(dryJson.executed, 0);
-    assert.equal(dryJson.planned, 4);
-    assert.equal(dryJson.dryRun, true);
-    const dryRestore = JSON.parse((await svc.executeTool('dive_windows', { action: 'restore', hwnd: '0x1042A' }, { settings: autoCfg })).output);
-    assert.equal(dryRestore.dryRun, true);
-    assert.equal(dryRestore.executed, 0);
-    assert.equal(dryRestore.planned, 1);
-    assert.equal(fallbackWriteCount, 0, 'DryRun IPC must never invoke real fallback writers');
-
-    // 3) Standard IPC: fallback writes execute normally!
-    residentMode = 'standard';
-    const stdRes = await svc.executeTool('dive_act', {
-      actions: [
-        { kind: 'hold_key', key: 'Space', durationMs: 50 },
-        { kind: 'clipboard_set', text: 'yes' },
-        { kind: 'mouse_down', x: 500, y: 500 },
-        { kind: 'mouse_up', x: 500, y: 500 },
-      ],
-      observeAfter: false,
-    }, { settings: autoCfg });
-    assert.equal(Boolean(stdRes.isError), false, stdRes.output);
-    const stdJson = JSON.parse(stdRes.output);
-    assert.equal(stdJson.executed, 4);
-    assert.equal(stdJson.dryRun, undefined);
-    assert.equal(fallbackWriteCount, 4, 'Standard IPC must still run built-in fallback writes normally');
-
-    // 4) Strict rust-bridge serial mouse_down fails honestly without falling back
-    const strictDown = await svc.executeTool('dive_act', {
-      actions: [{ kind: 'mouse_down', x: 500, y: 500 }],
-      observeAfter: false,
-    }, { settings: strictCfg });
-    assert.equal(strictDown.isError, true);
-    assert.equal(JSON.parse(strictDown.output).code, 'unsupported');
-  } finally {
-    await svc.dispose();
     await rm(workDir, { recursive: true, force: true });
   }
 });

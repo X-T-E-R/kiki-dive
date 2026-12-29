@@ -186,7 +186,7 @@ impl Default for ControlPolicy {
         Self {
             auto_yield: false,
             deadband_px: crate::policy::DEFAULT_DEADBAND_PX,
-            last_actor_wins: false,
+            last_actor_wins: true,
         }
     }
 }
@@ -309,7 +309,16 @@ struct ActiveWriteGrant {
     domain_epochs: BTreeMap<PhysicalDomainKey, u64>,
     epoch: u64,
     emergency_epoch: u64,
+    /// True for explicit outer task/session leases (`try_acquire` / `acquire_lease*`);
+    /// false for standalone atomic-action ephemeral grants so concurrent calls with the
+    /// same `owner_id` cannot silently borrow each other's temporary lease (D3).
+    borrowable_outer_grant: bool,
     cancel: ArbiterCancelToken,
+}
+
+struct HumanGesture {
+    owner: String,
+    connection: Option<u64>,
 }
 
 #[derive(Default)]
@@ -318,6 +327,10 @@ struct ArbiterInner {
     active: HashMap<u64, ActiveWriteGrant>,
     quarantined: HashMap<u64, ActiveWriteGrant>,
     control_by_domain: BTreeMap<PhysicalDomainKey, ControlState>,
+    /// Active continuous human gesture session IDs per physical domain (H1).
+    /// While non-empty, agent writes are blocked without any 10s auto-clear timer
+    /// until explicit `human_gesture_end`, `release_takeover`, disconnect, or estop.
+    human_gestures: BTreeMap<PhysicalDomainKey, BTreeMap<String, HumanGesture>>,
     emergency_latched: bool,
     emergency_epoch: u64,
     emergency_reason: Option<String>,
@@ -345,14 +358,69 @@ impl UnifiedDomainArbiter {
         map: &'a mut BTreeMap<PhysicalDomainKey, ControlState>,
         key: &PhysicalDomainKey,
     ) -> &'a mut ControlState {
-        map.entry(key.clone()).or_insert_with(|| {
-            let mut state = ControlState::default();
-            if matches!(key, PhysicalDomainKey::Phone(_)) {
-                // 63A §7.2: Android defaults to last-actor-wins soft takeover.
-                state.policy.last_actor_wins = true;
+        map.entry(key.clone()).or_default()
+    }
+
+    fn effective_control_state_locked(
+        inner: &ArbiterInner,
+        domains: &[PhysicalDomainKey],
+    ) -> ControlState {
+        if domains.is_empty() {
+            return ControlState::default();
+        }
+        let mut states: Vec<(&PhysicalDomainKey, ControlState, bool)> =
+            Vec::with_capacity(domains.len());
+        for key in domains {
+            let st = inner
+                .control_by_domain
+                .get(key)
+                .cloned()
+                .unwrap_or_default();
+            let gesture_active = inner
+                .human_gestures
+                .get(key)
+                .is_some_and(|s| !s.is_empty());
+            states.push((key, st, gesture_active));
+        }
+
+        let rank = |st: &ControlState, gesture: bool| -> u8 {
+            match (st.holder, st.kind) {
+                (ControlHolder::Human, ControlKind::ManualLock) => 5,
+                (ControlHolder::Human, ControlKind::Soft) if gesture => 4,
+                (ControlHolder::Human, ControlKind::Soft) => 3,
+                (ControlHolder::Agent, ControlKind::AgentPause) => 2,
+                (ControlHolder::Agent, _) => 1,
+                _ if gesture => 4,
+                _ => 0,
             }
-            state
-        })
+        };
+
+        let (_, winner, _) = states
+            .iter()
+            .max_by_key(|(_, st, gesture)| (rank(st, *gesture), st.epoch))
+            .expect("domains checked non-empty");
+
+        // The wire carries one scalar. Every component is monotonic within a runtime;
+        // summing them advances the ticket even when a smaller component changes.
+        let epoch = states.iter().map(|(_, st, _)| st.epoch).sum();
+        let auto_yield = states.iter().any(|(_, st, _)| st.policy.auto_yield);
+        let deadband_px = states
+            .iter()
+            .find(|(k, _, _)| **k == PhysicalDomainKey::Local)
+            .or_else(|| states.first())
+            .map_or(crate::policy::DEFAULT_DEADBAND_PX, |(_, st, _)| {
+                st.policy.deadband_px
+            });
+        let last_actor_wins = states.iter().all(|(_, st, _)| st.policy.last_actor_wins);
+
+        let mut out = winner.clone();
+        out.epoch = epoch;
+        out.policy = ControlPolicy {
+            auto_yield,
+            deadband_px,
+            last_actor_wins,
+        };
+        out
     }
 
     /// Inspect current emergency-stop epoch.
@@ -371,6 +439,49 @@ impl UnifiedDomainArbiter {
             .unwrap_or(0)
     }
 
+    /// Inspect per-domain control epochs for a compound target's domain set (D5).
+    #[must_use]
+    pub fn domain_epochs(&self, domains: &[PhysicalDomainKey]) -> BTreeMap<PhysicalDomainKey, u64> {
+        let guard = self.lock_inner();
+        let mut out = BTreeMap::new();
+        for key in domains {
+            let epoch = guard
+                .control_by_domain
+                .get(key)
+                .map(|c| c.epoch)
+                .unwrap_or(0);
+            out.insert(key.clone(), epoch);
+        }
+        out
+    }
+
+    /// Verify that EVERY domain in `expected` still matches its exact recorded epoch (D5).
+    pub fn verify_per_domain_epochs(
+        &self,
+        expected: &BTreeMap<PhysicalDomainKey, u64>,
+    ) -> Result<(), ArbiterError> {
+        let guard = self.lock_inner();
+        if guard.emergency_latched {
+            return Err(ArbiterError::EmergencyStopLatched {
+                epoch: guard.emergency_epoch,
+            });
+        }
+        for (key, &expected_epoch) in expected {
+            let current_epoch = guard
+                .control_by_domain
+                .get(key)
+                .map(|c| c.epoch)
+                .unwrap_or(0);
+            if current_epoch != expected_epoch {
+                return Err(ArbiterError::EpochRevoked {
+                    current_epoch,
+                    supplied_epoch: expected_epoch,
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Inspect the current control state for a physical domain.
     #[must_use]
     pub fn control_state(&self, key: &PhysicalDomainKey) -> ControlState {
@@ -379,13 +490,36 @@ impl UnifiedDomainArbiter {
             .control_by_domain
             .get(key)
             .cloned()
-            .unwrap_or_else(|| {
-                let mut state = ControlState::default();
-                if matches!(key, PhysicalDomainKey::Phone(_)) {
-                    state.policy.last_actor_wins = true;
-                }
-                state
-            })
+            .unwrap_or_default()
+    }
+
+    /// Inspect the aggregated effective control state across ALL domains belonging to a
+    /// compound target (e.g. UU `[Remote, Local]`): reflects the strictest active control
+    /// state across any constituent domain and reports the aggregate epoch (D5).
+    #[must_use]
+    pub fn effective_control_state(&self, domains: &[PhysicalDomainKey]) -> ControlState {
+        let guard = self.lock_inner();
+        Self::effective_control_state_locked(&guard, domains)
+    }
+
+    /// Whether a continuous human gesture (`human_preempt_begin` without matching
+    /// `human_gesture_end`) is currently active on `key` (H1).
+    #[must_use]
+    pub fn has_active_human_gesture(&self, key: &PhysicalDomainKey) -> bool {
+        self.lock_inner()
+            .human_gestures
+            .get(key)
+            .is_some_and(|s| !s.is_empty())
+    }
+
+    /// List active human gesture session IDs currently holding `key` (H1).
+    #[must_use]
+    pub fn active_human_gesture_sessions(&self, key: &PhysicalDomainKey) -> Vec<String> {
+        self.lock_inner()
+            .human_gestures
+            .get(key)
+            .map(|s| s.keys().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Update the configurable coexistence policy (`auto_yield`, `deadband_px`,
@@ -424,7 +558,7 @@ impl UnifiedDomainArbiter {
         inner: &ArbiterInner,
         reservations: &[DomainReservation],
         owner_id: Option<&str>,
-        allow_soft_override: bool,
+        soft_override: Option<bool>,
     ) -> Vec<DomainConflict> {
         let mut conflicts = Vec::new();
         for res in reservations {
@@ -437,6 +571,29 @@ impl UnifiedDomainArbiter {
                     holder_id: "emergency_stop".to_owned(),
                     reason: "emergency_stop_latched".to_owned(),
                     epoch: inner.emergency_epoch,
+                });
+                continue;
+            }
+            if inner
+                .human_gestures
+                .get(&res.key)
+                .is_some_and(|s| !s.is_empty())
+            {
+                let (holder_id, epoch) = inner
+                    .control_by_domain
+                    .get(&res.key)
+                    .map(|c| {
+                        (
+                            c.owner_id.clone().unwrap_or_else(|| "human".to_owned()),
+                            c.epoch,
+                        )
+                    })
+                    .unwrap_or_else(|| ("human".to_owned(), 0));
+                conflicts.push(DomainConflict {
+                    key: res.key.clone(),
+                    holder_id,
+                    reason: "human_gesture_active".to_owned(),
+                    epoch,
                 });
                 continue;
             }
@@ -454,17 +611,20 @@ impl UnifiedDomainArbiter {
                         });
                         continue;
                     }
-                    (ControlHolder::Human, ControlKind::Soft) if !allow_soft_override => {
-                        conflicts.push(DomainConflict {
-                            key: res.key.clone(),
-                            holder_id: ctrl
-                                .owner_id
-                                .clone()
-                                .unwrap_or_else(|| "human".to_owned()),
-                            reason: "human_soft_takeover".to_owned(),
-                            epoch: ctrl.epoch,
-                        });
-                        continue;
+                    (ControlHolder::Human, ControlKind::Soft) => {
+                        let allow_soft = soft_override.unwrap_or(ctrl.policy.last_actor_wins);
+                        if !allow_soft {
+                            conflicts.push(DomainConflict {
+                                key: res.key.clone(),
+                                holder_id: ctrl
+                                    .owner_id
+                                    .clone()
+                                    .unwrap_or_else(|| "human".to_owned()),
+                                reason: "human_soft_takeover".to_owned(),
+                                epoch: ctrl.epoch,
+                            });
+                            continue;
+                        }
                     }
                     (ControlHolder::Agent, ControlKind::AgentPause) => {
                         if ctrl.owner_id.as_deref() != owner_id {
@@ -507,22 +667,31 @@ impl UnifiedDomainArbiter {
         conflicts
     }
 
-    /// Acquire an atomic multi-domain lease with explicit soft-takeover policy check
-    /// and a per-lease [`ArbiterCancelToken`].
-    pub fn acquire_lease(
+    fn acquire_lease_internal(
         &self,
         owner_id: &str,
         reservations: &[DomainReservation],
-        override_soft_takeover: bool,
+        soft_override: Option<bool>,
+        borrowable_outer_grant: bool,
+        expected_epochs: Option<&BTreeMap<PhysicalDomainKey, u64>>,
     ) -> Result<AcquiredDomainLease, Vec<DomainConflict>> {
         let normalized = normalize_domain_reservations(reservations);
         let mut inner = self.lock_inner();
-        let conflicts = Self::collect_conflicts(
-            &inner,
-            &normalized,
-            Some(owner_id),
-            override_soft_takeover,
-        );
+        if let Some(expected) = expected_epochs {
+            for res in &normalized {
+                let current = inner.control_by_domain.get(&res.key);
+                let epoch = current.map_or(0, |c| c.epoch);
+                if expected.get(&res.key) != Some(&epoch) {
+                    return Err(vec![DomainConflict {
+                        key: res.key.clone(),
+                        epoch,
+                        holder_id: current.and_then(|c| c.owner_id.clone()).unwrap_or_default(),
+                        reason: "epoch_revoked".into(),
+                    }]);
+                }
+            }
+        }
+        let conflicts = Self::collect_conflicts(&inner, &normalized, Some(owner_id), soft_override);
         if !conflicts.is_empty() {
             return Err(conflicts);
         }
@@ -534,7 +703,6 @@ impl UnifiedDomainArbiter {
             .map(|r| r.key.clone())
             .collect();
 
-        let mut max_epoch = 0u64;
         let mut domain_epochs = BTreeMap::new();
         for key in &write_keys {
             let ctrl = Self::control_mut(&mut inner.control_by_domain, key);
@@ -546,8 +714,10 @@ impl UnifiedDomainArbiter {
             ctrl.owner_id = Some(owner_id.to_owned());
             ctrl.cause = None;
             domain_epochs.insert(key.clone(), ctrl.epoch);
-            max_epoch = max_epoch.max(ctrl.epoch);
         }
+        // Explicit leases are identified by grant_id, with the exact epoch map
+        // stored on the grant. Keep their existing summary field wire-compatible.
+        let epoch = domain_epochs.values().copied().max().unwrap_or(0);
 
         let emergency_epoch = inner.emergency_epoch;
         let cancel = ArbiterCancelToken::new();
@@ -558,8 +728,9 @@ impl UnifiedDomainArbiter {
                     owner_id: owner_id.to_owned(),
                     write_keys,
                     domain_epochs,
-                    epoch: max_epoch,
+                    epoch,
                     emergency_epoch,
+                    borrowable_outer_grant,
                     cancel: cancel.clone(),
                 },
             );
@@ -568,12 +739,128 @@ impl UnifiedDomainArbiter {
         Ok(AcquiredDomainLease {
             receipt: ReservationReceipt {
                 grant_id,
-                epoch: max_epoch,
+                epoch,
                 domains: normalized,
             },
             emergency_epoch,
             cancel,
         })
+    }
+
+    /// Acquire an atomic multi-domain lease using tri-state `soft_override`:
+    /// - `None`: follow each domain's `ControlPolicy.last_actor_wins` (default `true`).
+    /// - `Some(true)`: reclaim `Soft` takeover regardless of policy.
+    /// - `Some(false)`: defer to `Soft` takeover even when `last_actor_wins` is `true`.
+    ///
+    /// `ManualLock`, active `HumanGesture`, and `EmergencyStop` are NEVER overridden.
+    pub fn acquire_lease_with_policy(
+        &self,
+        owner_id: &str,
+        reservations: &[DomainReservation],
+        soft_override: Option<bool>,
+    ) -> Result<AcquiredDomainLease, Vec<DomainConflict>> {
+        self.acquire_lease_internal(owner_id, reservations, soft_override, true, None)
+    }
+
+    /// Acquire a non-borrowable ephemeral write lease for a single atomic action (D3).
+    /// Concurrent standalone calls sharing the same `owner_id` cannot borrow this grant.
+    pub fn acquire_ephemeral_lease(
+        &self,
+        owner_id: &str,
+        reservations: &[DomainReservation],
+        soft_override: Option<bool>,
+    ) -> Result<AcquiredDomainLease, Vec<DomainConflict>> {
+        self.acquire_lease_internal(owner_id, reservations, soft_override, false, None)
+    }
+
+    /// Atomically check each domain captured before a possible async holder reclamation.
+    pub fn acquire_ephemeral_lease_at_epochs(
+        &self,
+        owner_id: &str,
+        reservations: &[DomainReservation],
+        soft_override: Option<bool>,
+        expected_epochs: &BTreeMap<PhysicalDomainKey, u64>,
+    ) -> Result<AcquiredDomainLease, Vec<DomainConflict>> {
+        self.acquire_lease_internal(owner_id, reservations, soft_override, false, Some(expected_epochs))
+    }
+
+    /// Acquire an atomic multi-domain lease with explicit boolean soft-takeover flag
+    /// (backward-compatible signature; prefer [`Self::acquire_lease_with_policy`] for
+    /// tri-state `Option<bool>` semantics).
+    pub fn acquire_lease(
+        &self,
+        owner_id: &str,
+        reservations: &[DomainReservation],
+        override_soft_takeover: bool,
+    ) -> Result<AcquiredDomainLease, Vec<DomainConflict>> {
+        self.acquire_lease_with_policy(owner_id, reservations, Some(override_soft_takeover))
+    }
+
+    /// Look up an already-active write grant owned by `owner_id` that covers ALL
+    /// requested `domains`, has not been cancelled or epoch-revoked, and is not
+    /// blocked by emergency stop, human takeover, or quarantine.
+    ///
+    /// Used by sub-executors running inside an outer leased task (such as Operator v2
+    /// holding `operator:<task_id>`) so they can borrow the active outer lease without
+    /// re-acquiring or prematurely releasing it.
+    pub fn active_grant_for_owner(
+        &self,
+        owner_id: &str,
+        domains: &[PhysicalDomainKey],
+    ) -> Result<Option<(u64, u64, ArbiterCancelToken)>, ArbiterError> {
+        let inner = self.lock_inner();
+        if inner.emergency_latched {
+            return Err(ArbiterError::EmergencyStopLatched {
+                epoch: inner.emergency_epoch,
+            });
+        }
+        if owner_id.trim().is_empty() || domains.is_empty() {
+            return Ok(None);
+        }
+        for key in domains {
+            if inner
+                .human_gestures
+                .get(key)
+                .is_some_and(|s| !s.is_empty())
+            {
+                return Ok(None);
+            }
+            if let Some(ctrl) = inner.control_by_domain.get(key)
+                && ctrl.holder == ControlHolder::Human
+            {
+                return Ok(None);
+            }
+            if inner
+                .quarantined
+                .values()
+                .any(|q| q.write_keys.contains(key))
+            {
+                return Ok(None);
+            }
+        }
+        for (&grant_id, grant) in &inner.active {
+            if !grant.borrowable_outer_grant
+                || grant.owner_id != owner_id
+                || grant.cancel.is_cancelled()
+                || grant.emergency_epoch != inner.emergency_epoch
+            {
+                continue;
+            }
+            let covers_all = domains.iter().all(|key| {
+                if !grant.write_keys.contains(key) {
+                    return false;
+                }
+                let granted_epoch = grant.domain_epochs.get(key).copied().unwrap_or(0);
+                match inner.control_by_domain.get(key) {
+                    Some(ctrl) => ctrl.epoch == granted_epoch && ctrl.holder != ControlHolder::Human,
+                    None => granted_epoch == 0,
+                }
+            });
+            if covers_all {
+                return Ok(Some((grant_id, grant.epoch, grant.cancel.clone())));
+            }
+        }
+        Ok(None)
     }
 
     /// Re-verify right at the dispatch boundary that `lease_id` and `expected_epoch`
@@ -659,13 +946,10 @@ impl UnifiedDomainArbiter {
         }
 
         // Ephemeral (lease_id = None): verify each required domain directly.
-        // For multi-domain targets (e.g. UU with [Remote(2), Local(4)]), callers supply
-        // the target's reported control epoch (max across domains); reject whenever
-        // the aggregate epoch mismatches or any domain is under human takeover.
-        let mut max_current_epoch = 0u64;
+        let mut current_epoch = 0u64;
         for key in domains {
             if let Some(ctrl) = inner.control_by_domain.get(key) {
-                max_current_epoch = max_current_epoch.max(ctrl.epoch);
+                current_epoch += ctrl.epoch;
                 if ctrl.holder == ControlHolder::Human {
                     return Err(ArbiterError::HumanTakeoverActive {
                         domain: key.display_label(),
@@ -677,9 +961,9 @@ impl UnifiedDomainArbiter {
                 }
             }
         }
-        if !domains.is_empty() && max_current_epoch != expected_epoch {
+        if !domains.is_empty() && current_epoch != expected_epoch {
             return Err(ArbiterError::EpochRevoked {
-                current_epoch: max_current_epoch,
+                current_epoch,
                 supplied_epoch: expected_epoch,
             });
         }
@@ -698,6 +982,14 @@ impl UnifiedDomainArbiter {
     #[must_use]
     pub fn emergency_reason(&self) -> Option<String> {
         self.lock_inner().emergency_reason.clone()
+    }
+
+    /// Tear down an owner generation without synthesizing a physical emergency stop.
+    pub fn revoke_runtime_grants(&self) {
+        let domains: Vec<_> = self.lock_inner().control_by_domain.keys().cloned().collect();
+        if !domains.is_empty() {
+            self.revoke_domains_for_disconnect(&domains, "device_host_disposed");
+        }
     }
 
     /// Revoke all active write grants touching `domains` on target disconnect or
@@ -723,6 +1015,7 @@ impl UnifiedDomainArbiter {
             let mut inner = self.lock_inner();
             let mut max_epoch = 0u64;
             for key in domains {
+                inner.human_gestures.remove(key);
                 let ctrl = Self::control_mut(&mut inner.control_by_domain, key);
                 ctrl.epoch = ctrl.epoch.saturating_add(1);
                 if ctrl.holder == ControlHolder::Agent {
@@ -763,6 +1056,183 @@ impl UnifiedDomainArbiter {
             listener(event.clone());
         }
         (revoked_epoch, revoked_grants)
+    }
+
+    /// H1: First human DOWN preemption + continuous gesture begin.
+    ///
+    /// Immediately revokes all in-flight Agent write grants touching `domains`,
+    /// bumps domain epochs so stale/queued agent steps cannot race back in, marks
+    /// `session_id` as an active continuous human gesture (with NO 10s timeout),
+    /// and NEVER downgrades a pre-existing `Human / ManualLock`.
+    pub fn human_preempt_begin(
+        &self,
+        domains: &[PhysicalDomainKey],
+        session_id: &str,
+        owner_id: &str,
+        cause: Option<String>,
+    ) -> Result<(ControlState, u64, Vec<RevokedGrantSummary>), ArbiterError> {
+        self.begin_gesture_on_connection(domains, session_id, owner_id, cause, None)
+    }
+
+    pub fn begin_gesture_on_connection(
+        &self,
+        domains: &[PhysicalDomainKey],
+        session_id: &str,
+        owner_id: &str,
+        cause: Option<String>,
+        connection: Option<u64>,
+    ) -> Result<(ControlState, u64, Vec<RevokedGrantSummary>), ArbiterError> {
+        let session_id = session_id.trim();
+        if session_id.is_empty() || owner_id.trim().is_empty() {
+            return Err(ArbiterError::NotPermitted {
+                reason: "human_preempt_begin requires non-empty session_id and owner_id".to_owned(),
+            });
+        }
+        let (state_out, revoked_epoch, listeners, cancelled_tokens, revoked_grants) = {
+            let mut inner = self.lock_inner();
+            if inner.emergency_latched {
+                return Err(ArbiterError::EmergencyStopLatched {
+                    epoch: inner.emergency_epoch,
+                });
+            }
+            let to_remove: Vec<u64> = inner
+                .active
+                .iter()
+                .filter(|(_, grant)| grant.write_keys.iter().any(|k| domains.contains(k)))
+                .map(|(id, _)| *id)
+                .collect();
+            let mut tokens = Vec::new();
+            let mut revoked = Vec::new();
+            for id in to_remove {
+                if let Some(grant) = inner.active.remove(&id) {
+                    revoked.push(RevokedGrantSummary {
+                        owner_id: grant.owner_id,
+                        write_keys: grant.write_keys,
+                    });
+                    tokens.push(grant.cancel);
+                }
+            }
+
+            for key in domains {
+                let had_revoked = revoked.iter().any(|g| g.write_keys.contains(key));
+                let gestures = inner.human_gestures.entry(key.clone()).or_default();
+                let was_idle = gestures.is_empty();
+                gestures.insert(
+                    session_id.to_owned(),
+                    HumanGesture {
+                        owner: owner_id.to_owned(),
+                        connection,
+                    },
+                );
+
+                let ctrl = Self::control_mut(&mut inner.control_by_domain, key);
+                if ctrl.holder == ControlHolder::Human && ctrl.kind == ControlKind::ManualLock {
+                    // Never downgrade an existing ManualLock!
+                    if had_revoked {
+                        ctrl.epoch = ctrl.epoch.saturating_add(1);
+                    }
+                } else {
+                    if had_revoked || ctrl.holder != ControlHolder::Human || was_idle {
+                        ctrl.epoch = ctrl.epoch.saturating_add(1);
+                    }
+                    ctrl.holder = ControlHolder::Human;
+                    ctrl.kind = ControlKind::Soft;
+                    ctrl.owner_id = Some(owner_id.to_owned());
+                    ctrl.cause = cause.clone().or_else(|| Some("human_preempt_gesture".to_owned()));
+                }
+            }
+            let effective = Self::effective_control_state_locked(&inner, domains);
+            let effective_epoch = effective.epoch;
+            (effective, effective_epoch, inner.listeners.clone(), tokens, revoked)
+        };
+
+        for token in cancelled_tokens {
+            token.cancel();
+        }
+        let event = DomainRevocationEvent {
+            domains: domains.to_vec(),
+            epoch: revoked_epoch,
+            emergency_stop: false,
+            reason: cause.unwrap_or_else(|| "human_preempt_gesture".to_owned()),
+        };
+        for listener in listeners {
+            listener(event.clone());
+        }
+        Ok((state_out, revoked_epoch, revoked_grants))
+    }
+
+    /// H1: Explicitly end a continuous human gesture (`UP` / `CANCEL` / `blur` /
+    /// stream close / target disconnect).
+    ///
+    /// Preserves `ManualLock` if active; otherwise settles cleanly into `Soft` once
+    /// the last overlapping human gesture session on that domain finishes so new
+    /// intents can naturally reclaim control via `policy.last_actor_wins`.
+    pub fn human_gesture_end(
+        &self,
+        domains: &[PhysicalDomainKey],
+        session_id: &str,
+        cause: Option<String>,
+    ) -> (ControlState, u64, bool) {
+        let (control, epoch, ended, _) = self.end_gesture_with_owner(domains, session_id, cause, None);
+        (control, epoch, ended)
+    }
+
+    /// Return a release owner only on its last UP. Other panels may still hold
+    /// keys on the same physical device, including under ManualLock.
+    pub fn end_gesture_with_owner(
+        &self,
+        domains: &[PhysicalDomainKey],
+        session_id: &str,
+        cause: Option<String>,
+        expected_connection: Option<u64>,
+    ) -> (ControlState, u64, bool, Option<String>) {
+        let session_id = session_id.trim();
+        let mut inner = self.lock_inner();
+        let mut ended_any = false;
+        let mut owner = None;
+        for key in domains {
+            let mut removed_here = false;
+            if let Some(set) = inner.human_gestures.get_mut(key) {
+                if expected_connection.is_some()
+                    && set.get(session_id).is_none_or(|g| g.connection != expected_connection)
+                {
+                    continue;
+                }
+                if let Some(ended) = set.remove(session_id) {
+                    owner = Some(ended.owner);
+                    removed_here = true;
+                    ended_any = true;
+                }
+                if set.is_empty() {
+                    inner.human_gestures.remove(key);
+                }
+            }
+            let still_active = inner
+                .human_gestures
+                .get(key)
+                .is_some_and(|s| !s.is_empty());
+            if removed_here && !still_active {
+                let ctrl = Self::control_mut(&mut inner.control_by_domain, key);
+                if !(ctrl.holder == ControlHolder::Human && ctrl.kind == ControlKind::ManualLock) {
+                    ctrl.holder = ControlHolder::Human;
+                    ctrl.kind = ControlKind::Soft;
+                    if let Some(ref c) = cause {
+                        ctrl.cause = Some(c.clone());
+                    }
+                }
+            }
+        }
+        let effective = Self::effective_control_state_locked(&inner, domains);
+        let epoch = effective.epoch;
+        let release_owner = owner.filter(|id| {
+            !domains.iter().any(|key| {
+                inner
+                    .human_gestures
+                    .get(key)
+                    .is_some_and(|sessions| sessions.values().any(|v| &v.owner == id))
+            })
+        });
+        (effective, epoch, ended_any, release_owner)
     }
 
     /// Linearized high-priority takeover (human manual lock, human soft touch, or
@@ -815,8 +1285,7 @@ impl UnifiedDomainArbiter {
                     }
                 }
             }
-            let mut max_epoch = 0u64;
-            let mut last_state = ControlState::default();
+
             for key in domains {
                 let ctrl = Self::control_mut(&mut inner.control_by_domain, key);
                 ctrl.epoch = ctrl.epoch.saturating_add(1);
@@ -824,8 +1293,6 @@ impl UnifiedDomainArbiter {
                 ctrl.kind = kind;
                 ctrl.owner_id = Some(owner_id.to_owned());
                 ctrl.cause = cause.clone();
-                max_epoch = max_epoch.max(ctrl.epoch);
-                last_state = ctrl.clone();
             }
             let mut tokens = Vec::new();
             let mut revoked = Vec::new();
@@ -844,7 +1311,8 @@ impl UnifiedDomainArbiter {
                     tokens.push(grant.cancel);
                 }
             }
-            (last_state, max_epoch, inner.listeners.clone(), tokens, revoked)
+            let control = Self::effective_control_state_locked(&inner, domains);
+            (control.clone(), control.epoch, inner.listeners.clone(), tokens, revoked)
         };
 
         for token in cancelled_tokens {
@@ -921,8 +1389,7 @@ impl UnifiedDomainArbiter {
             if already_same_soft && to_remove.is_empty() {
                 return None;
             }
-            let mut max_epoch = 0u64;
-            let mut last_state = ControlState::default();
+
             for key in domains {
                 let ctrl = Self::control_mut(&mut inner.control_by_domain, key);
                 ctrl.epoch = ctrl.epoch.saturating_add(1);
@@ -930,8 +1397,6 @@ impl UnifiedDomainArbiter {
                 ctrl.kind = ControlKind::Soft;
                 ctrl.owner_id = Some(owner_id.to_owned());
                 ctrl.cause = cause.clone();
-                max_epoch = max_epoch.max(ctrl.epoch);
-                last_state = ctrl.clone();
             }
             let mut tokens = Vec::new();
             let mut revoked = Vec::new();
@@ -944,7 +1409,8 @@ impl UnifiedDomainArbiter {
                     tokens.push(grant.cancel);
                 }
             }
-            (last_state, max_epoch, inner.listeners.clone(), tokens, revoked)
+            let control = Self::effective_control_state_locked(&inner, domains);
+            (control.clone(), control.epoch, inner.listeners.clone(), tokens, revoked)
         };
 
         for token in cancelled_tokens {
@@ -1025,19 +1491,17 @@ impl UnifiedDomainArbiter {
                 }
             }
         }
-        let mut max_epoch = 0u64;
-        let mut last_state = ControlState::default();
         for key in domains {
+            inner.human_gestures.remove(key);
             let ctrl = Self::control_mut(&mut inner.control_by_domain, key);
             ctrl.epoch = ctrl.epoch.saturating_add(1);
             ctrl.holder = ControlHolder::Free;
             ctrl.kind = ControlKind::Soft;
             ctrl.owner_id = None;
             ctrl.cause = cause.clone();
-            max_epoch = max_epoch.max(ctrl.epoch);
-            last_state = ctrl.clone();
         }
-        Ok((last_state, max_epoch))
+        let control = Self::effective_control_state_locked(&inner, domains);
+        Ok((control.clone(), control.epoch))
     }
 
     /// Release a soft takeover lock ONLY if it is currently owned by `expected_owner_id`.
@@ -1052,8 +1516,6 @@ impl UnifiedDomainArbiter {
     ) -> Option<(ControlState, u64)> {
         let mut inner = self.lock_inner();
         let mut changed = false;
-        let mut max_epoch = 0u64;
-        let mut last_state = ControlState::default();
         for key in domains {
             if let Some(ctrl) = inner.control_by_domain.get_mut(key)
                 && ctrl.holder == ControlHolder::Human
@@ -1065,12 +1527,14 @@ impl UnifiedDomainArbiter {
                 ctrl.kind = ControlKind::Soft;
                 ctrl.owner_id = None;
                 ctrl.cause = cause.clone();
-                max_epoch = max_epoch.max(ctrl.epoch);
-                last_state = ctrl.clone();
                 changed = true;
             }
         }
-        changed.then_some((last_state, max_epoch))
+        changed.then(|| {
+            let control = Self::effective_control_state_locked(&inner, domains);
+            let epoch = control.epoch;
+            (control, epoch)
+        })
     }
 
     /// Evaluate physical human pointer motion against the domain's configurable
@@ -1106,6 +1570,7 @@ impl UnifiedDomainArbiter {
             inner.emergency_latched = true;
             inner.emergency_epoch = inner.emergency_epoch.saturating_add(1);
             inner.emergency_reason = Some(reason.clone());
+            inner.human_gestures.clear();
             let mut domains: Vec<PhysicalDomainKey> =
                 inner.control_by_domain.keys().cloned().collect();
             if !domains.contains(&PhysicalDomainKey::Local) {
@@ -1159,22 +1624,51 @@ impl UnifiedDomainArbiter {
         &self,
         grant_id: u64,
     ) -> Option<(u64, String, Vec<PhysicalDomainKey>)> {
+        self.quarantine_for_release_checked(grant_id, None)
+            .ok()
+            .flatten()
+    }
+
+    /// Owner-checked variant of [`Self::quarantine_for_release`] (R6-02).
+    ///
+    /// When `expected_owner_id` is `Some(req)` and the active grant `grant_id` is owned
+    /// by a different owner, returns `Err(ArbiterError::NotPermitted)` WITHOUT removing
+    /// or cancelling the active grant.
+    pub fn quarantine_for_release_checked(
+        &self,
+        grant_id: u64,
+        expected_owner_id: Option<&str>,
+    ) -> Result<Option<(u64, String, Vec<PhysicalDomainKey>)>, ArbiterError> {
+        let req_owner = expected_owner_id;
         let (qid, owner_id, domains, tok) = {
             let mut inner = self.lock_inner();
-            let grant = inner.active.remove(&grant_id)?;
+            if let Some(req) = req_owner
+                && let Some(active_grant) = inner.active.get(&grant_id)
+                && active_grant.owner_id != req
+            {
+                return Err(ArbiterError::NotPermitted {
+                    reason: format!(
+                        "lease {grant_id} is owned by '{}', not '{req}'",
+                        active_grant.owner_id
+                    ),
+                });
+            }
+            let Some(grant) = inner.active.remove(&grant_id) else {
+                return Ok(None);
+            };
             let tok = grant.cancel.clone();
             let owner_id = grant.owner_id.clone();
             let domains = grant.write_keys.clone();
             if domains.is_empty() {
                 drop(inner);
                 tok.cancel();
-                return None;
+                return Ok(None);
             }
             inner.quarantined.insert(grant_id, grant);
             (grant_id, owner_id, domains, tok)
         };
         tok.cancel();
-        Some((qid, owner_id, domains))
+        Ok(Some((qid, owner_id, domains)))
     }
 }
 
@@ -1184,7 +1678,7 @@ impl DomainArbiter for UnifiedDomainArbiter {
         owner_id: &str,
         reservations: &[DomainReservation],
     ) -> Result<ReservationReceipt, Vec<DomainConflict>> {
-        self.acquire_lease(owner_id, reservations, false)
+        self.acquire_lease_with_policy(owner_id, reservations, None)
             .map(|acquired| acquired.receipt)
     }
 
@@ -1256,6 +1750,7 @@ impl DomainArbiter for UnifiedDomainArbiter {
                 domain_epochs,
                 epoch,
                 emergency_epoch,
+                borrowable_outer_grant: false,
                 cancel: ArbiterCancelToken::new(),
             },
         );
@@ -1582,5 +2077,412 @@ mod tests {
                 DomainReservation::write(PhysicalDomainKey::Phone("a".into())),
             ]
         );
+    }
+
+    #[test]
+    fn active_grant_for_owner_borrows_matching_grant_and_honors_revocations() {
+        let arbiter = UnifiedDomainArbiter::new();
+        let phone = PhysicalDomainKey::Phone("ca03b197".into());
+        let remote = PhysicalDomainKey::Remote("pve:lab:103".into());
+        let owner = "operator:61b569ff-e144-4802-aa73-1361ef7facb2";
+
+        // No grant yet -> None.
+        assert!(
+            arbiter
+                .active_grant_for_owner(owner, std::slice::from_ref(&phone))
+                .expect("query empty")
+                .is_none()
+        );
+
+        // Operator acquires write grant on phone + remote.
+        let receipt = arbiter
+            .try_acquire(
+                owner,
+                &[
+                    DomainReservation::write(phone.clone()),
+                    DomainReservation::write(remote.clone()),
+                ],
+            )
+            .expect("operator acquires outer write grant");
+
+        // Same owner covering single subset domain or full set -> Some((grant_id, epoch, token)).
+        let (gid, gep, tok) = arbiter
+            .active_grant_for_owner(owner, std::slice::from_ref(&phone))
+            .expect("borrow phone")
+            .expect("must find active grant for phone");
+        assert_eq!(gid, receipt.grant_id);
+        assert_eq!(gep, receipt.epoch);
+        assert!(!tok.is_cancelled());
+
+        let (gid2, _, _) = arbiter
+            .active_grant_for_owner(owner, &[phone.clone(), remote.clone()])
+            .expect("borrow both")
+            .expect("must find active grant for both domains");
+        assert_eq!(gid2, receipt.grant_id);
+
+        // Different owner, uncovered domain, or empty domain slice -> None.
+        assert!(
+            arbiter
+                .active_grant_for_owner("operator:other-task", std::slice::from_ref(&phone))
+                .expect("other owner")
+                .is_none()
+        );
+        assert!(
+            arbiter
+                .active_grant_for_owner(owner, &[phone.clone(), PhysicalDomainKey::Local])
+                .expect("uncovered domain")
+                .is_none()
+        );
+        assert!(
+            arbiter
+                .active_grant_for_owner(owner, &[])
+                .expect("empty domains")
+                .is_none()
+        );
+
+        // Quarantined domain -> None.
+        let qid = arbiter.quarantine(receipt.grant_id).expect("quarantine");
+        assert!(tok.is_cancelled());
+        assert!(
+            arbiter
+                .active_grant_for_owner(owner, std::slice::from_ref(&phone))
+                .expect("quarantined query")
+                .is_none()
+        );
+        arbiter.release_quarantine(qid);
+
+        // Re-acquire and verify HumanTakeover immediately invalidates lookup.
+        let receipt2 = arbiter
+            .try_acquire(owner, &[DomainReservation::write(phone.clone())])
+            .expect("reacquire after quarantine");
+        assert!(
+            arbiter
+                .active_grant_for_owner(owner, std::slice::from_ref(&phone))
+                .expect("active before takeover")
+                .is_some()
+        );
+        arbiter
+            .engage_takeover(
+                std::slice::from_ref(&phone),
+                ActorOrigin::Human,
+                ControlKind::ManualLock,
+                "human",
+                Some("user_touch".into()),
+            )
+            .expect("human takeover");
+        assert!(
+            arbiter
+                .active_grant_for_owner(owner, std::slice::from_ref(&phone))
+                .expect("takeover invalidates grant")
+                .is_none()
+        );
+        arbiter.release(receipt2.grant_id);
+        arbiter
+            .release_takeover(std::slice::from_ref(&phone), ActorOrigin::Human, None)
+            .expect("release takeover");
+
+        // Re-acquire and verify EmergencyStopLatched returns Err(EmergencyStopLatched).
+        let _receipt3 = arbiter
+            .try_acquire(owner, &[DomainReservation::write(phone.clone())])
+            .expect("reacquire after takeover release");
+        let (estop_epoch, _) = arbiter.engage_emergency_stop("panic".into());
+        assert_eq!(
+            arbiter
+                .active_grant_for_owner(owner, std::slice::from_ref(&phone))
+                .expect_err("estop must error"),
+            ArbiterError::EmergencyStopLatched { epoch: estop_epoch }
+        );
+    }
+
+    #[test]
+    fn v2_tri_state_soft_override_defaults_and_manual_estop_floors() {
+        let arbiter = UnifiedDomainArbiter::new();
+        let local = PhysicalDomainKey::Local;
+        let phone = PhysicalDomainKey::Phone("dev-1".into());
+        let remote = PhysicalDomainKey::Remote("vnc:10.0.0.1:5900".into());
+
+        // All device families default to last_actor_wins = true, auto_yield = false, deadband_px = 48.
+        for key in [&local, &phone, &remote] {
+            let policy = arbiter.control_state(key).policy;
+            assert!(policy.last_actor_wins, "{key:?} must default last_actor_wins=true");
+            assert!(!policy.auto_yield, "{key:?} must default auto_yield=false");
+            assert_eq!(policy.deadband_px, crate::policy::DEFAULT_DEADBAND_PX);
+        }
+
+        // Engage Soft takeover on Local.
+        arbiter
+            .engage_takeover(
+                std::slice::from_ref(&local),
+                ActorOrigin::Human,
+                ControlKind::Soft,
+                "human",
+                Some("soft_touch".into()),
+            )
+            .expect("soft takeover");
+
+        // Explicit Some(false) / acquire_lease(..., false) yields to Soft.
+        let deferred = arbiter
+            .acquire_lease("agent-defer", &[DomainReservation::write(local.clone())], false)
+            .expect_err("explicit false must yield to Soft");
+        assert_eq!(deferred[0].reason, "human_soft_takeover");
+
+        // None (try_acquire / acquire_lease_with_policy(..., None)) follows policy.last_actor_wins = true.
+        let reclaimed = arbiter
+            .try_acquire("agent-new", &[DomainReservation::write(local.clone())])
+            .expect("try_acquire with default last_actor_wins=true must reclaim Soft");
+        arbiter.release(reclaimed.grant_id);
+
+        // When user explicitly sets policy.last_actor_wins = false, None yields while Some(true) overrides Soft.
+        arbiter.set_policy(
+            local.clone(),
+            ControlPolicy {
+                auto_yield: false,
+                deadband_px: 48,
+                last_actor_wins: false,
+            },
+        );
+        arbiter
+            .engage_takeover(
+                std::slice::from_ref(&local),
+                ActorOrigin::Human,
+                ControlKind::Soft,
+                "human",
+                Some("soft_touch_2".into()),
+            )
+            .expect("soft takeover 2");
+        let yielded = arbiter
+            .try_acquire("agent-policy-defer", &[DomainReservation::write(local.clone())])
+            .expect_err("policy last_actor_wins=false must block None override");
+        assert_eq!(yielded[0].reason, "human_soft_takeover");
+        let forced = arbiter
+            .acquire_lease_with_policy(
+                "agent-force",
+                &[DomainReservation::write(local.clone())],
+                Some(true),
+            )
+            .expect("explicit Some(true) reclaims Soft");
+        arbiter.release(forced.receipt.grant_id);
+
+        // ManualLock and EmergencyStop are NEVER penetrated even by Some(true).
+        arbiter
+            .engage_takeover(
+                std::slice::from_ref(&local),
+                ActorOrigin::Human,
+                ControlKind::ManualLock,
+                "human",
+                Some("manual_lock".into()),
+            )
+            .expect("manual lock");
+        let blocked_manual = arbiter
+            .acquire_lease_with_policy(
+                "agent-force",
+                &[DomainReservation::write(local.clone())],
+                Some(true),
+            )
+            .expect_err("ManualLock must never be penetrated");
+        assert_eq!(blocked_manual[0].reason, "human_manual_lock");
+
+        arbiter.engage_emergency_stop("physical_hotkey".into());
+        let blocked_estop = arbiter
+            .acquire_lease_with_policy(
+                "agent-force",
+                &[DomainReservation::write(phone.clone())],
+                Some(true),
+            )
+            .expect_err("EmergencyStop must never be penetrated");
+        assert_eq!(blocked_estop[0].reason, "emergency_stop_latched");
+    }
+
+    #[test]
+    fn h1_human_preempt_begin_and_gesture_end_preserve_manual_lock_and_block_agent() {
+        let arbiter = UnifiedDomainArbiter::new();
+        let phone = PhysicalDomainKey::Phone("p-a".into());
+
+        // Agent holds active write lease.
+        let agent_lease = arbiter
+            .acquire_lease_with_policy("agent-1", &[DomainReservation::write(phone.clone())], None)
+            .expect("agent acquires");
+        assert!(!agent_lease.cancel.is_cancelled());
+
+        // First human DOWN immediately revokes in-flight agent grant and starts continuous gesture.
+        let (st, epoch, revoked) = arbiter
+            .human_preempt_begin(
+                std::slice::from_ref(&phone),
+                "panel-session-1",
+                "human-panel",
+                Some("pointer_down".into()),
+            )
+            .expect("preempt begin");
+        assert!(agent_lease.cancel.is_cancelled());
+        assert_eq!(revoked.len(), 1);
+        assert_eq!(revoked[0].owner_id, "agent-1");
+        assert_eq!(st.holder, ControlHolder::Human);
+        assert_eq!(st.kind, ControlKind::Soft);
+        assert!(epoch > agent_lease.receipt.epoch);
+        assert!(arbiter.has_active_human_gesture(&phone));
+
+        // During continuous gesture, even explicit Some(true) is blocked by human_gesture_active.
+        let during = arbiter
+            .acquire_lease_with_policy(
+                "agent-2",
+                &[DomainReservation::write(phone.clone())],
+                Some(true),
+            )
+            .expect_err("active human gesture must block agent");
+        assert_eq!(during[0].reason, "human_gesture_active");
+
+        // Overlapping second session keeps gesture active after first ends.
+        arbiter
+            .human_preempt_begin(
+                std::slice::from_ref(&phone),
+                "panel-session-2",
+                "human-panel",
+                Some("second_finger".into()),
+            )
+            .expect("overlap begin");
+        let (_, _, ended1) =
+            arbiter.human_gesture_end(std::slice::from_ref(&phone), "panel-session-1", None);
+        assert!(ended1);
+        assert!(arbiter.has_active_human_gesture(&phone));
+
+        // Ending last session settles into Soft; new intent reclaims cleanly via last_actor_wins.
+        let (after_end, _, ended2) = arbiter.human_gesture_end(
+            std::slice::from_ref(&phone),
+            "panel-session-2",
+            Some("pointer_up".into()),
+        );
+        assert!(ended2);
+        assert!(!arbiter.has_active_human_gesture(&phone));
+        assert_eq!(after_end.holder, ControlHolder::Human);
+        assert_eq!(after_end.kind, ControlKind::Soft);
+
+        let reclaimed = arbiter
+            .try_acquire("agent-new", &[DomainReservation::write(phone.clone())])
+            .expect("new intent reclaims Soft after gesture end");
+        arbiter.release(reclaimed.grant_id);
+
+        // Pre-existing ManualLock is NEVER downgraded by human_preempt_begin / human_gesture_end.
+        arbiter
+            .engage_takeover(
+                std::slice::from_ref(&phone),
+                ActorOrigin::Human,
+                ControlKind::ManualLock,
+                "human",
+                Some("locked".into()),
+            )
+            .expect("manual lock");
+        let (st_ml, _, _) = arbiter
+            .human_preempt_begin(
+                std::slice::from_ref(&phone),
+                "panel-ml",
+                "human-panel",
+                None,
+            )
+            .expect("preempt under manual lock");
+        assert_eq!(st_ml.kind, ControlKind::ManualLock);
+        let (st_ml_end, _, _) =
+            arbiter.human_gesture_end(std::slice::from_ref(&phone), "panel-ml", None);
+        assert_eq!(st_ml_end.kind, ControlKind::ManualLock);
+    }
+
+    #[test]
+    fn d3_ephemeral_grant_is_not_borrowable_while_outer_grant_is() {
+        let arbiter = UnifiedDomainArbiter::new();
+        let phone = PhysicalDomainKey::Phone("p-d3".into());
+
+        let eph = arbiter
+            .acquire_ephemeral_lease("shared-agent", &[DomainReservation::write(phone.clone())], None)
+            .expect("acquire ephemeral");
+        assert!(
+            arbiter
+                .active_grant_for_owner("shared-agent", std::slice::from_ref(&phone))
+                .expect("lookup")
+                .is_none(),
+            "D3: ephemeral atomic lease must NOT be borrowable by another call with same owner_id"
+        );
+        arbiter.release(eph.receipt.grant_id);
+
+        let outer = arbiter
+            .acquire_lease_with_policy("operator:task-1", &[DomainReservation::write(phone.clone())], None)
+            .expect("acquire outer");
+        let borrowed = arbiter
+            .active_grant_for_owner("operator:task-1", std::slice::from_ref(&phone))
+            .expect("lookup")
+            .expect("outer grant remains borrowable");
+        assert_eq!(borrowed.0, outer.receipt.grant_id);
+        arbiter.release(outer.receipt.grant_id);
+    }
+
+    #[test]
+    fn d5_effective_control_state_aggregates_uu_compound_domains_and_checks_per_domain_epochs() {
+        let arbiter = UnifiedDomainArbiter::new();
+        let uu_domains = canonical_domains_for_target("uu-device:demo-1");
+        assert_eq!(uu_domains.len(), 2);
+
+        // Lock ONLY Local -> UU effective control state MUST report ManualLock & Local epoch!
+        arbiter
+            .engage_takeover(
+                &[PhysicalDomainKey::Local],
+                ActorOrigin::Human,
+                ControlKind::ManualLock,
+                "human",
+                Some("local_lock".into()),
+            )
+            .expect("lock local");
+        let eff_locked = arbiter.effective_control_state(&uu_domains);
+        assert_eq!(eff_locked.holder, ControlHolder::Human);
+        assert_eq!(eff_locked.kind, ControlKind::ManualLock);
+        assert_eq!(eff_locked.epoch, 1);
+
+        // Release Local -> Local epoch advances to 2 while Remote stays 0.
+        arbiter
+            .release_takeover(&[PhysicalDomainKey::Local], ActorOrigin::Human, None)
+            .expect("release local");
+        let eff_free = arbiter.effective_control_state(&uu_domains);
+        assert_eq!(eff_free.holder, ControlHolder::Free);
+        assert_eq!(eff_free.epoch, 2);
+
+        // Per-domain epochs catch smaller component (Remote 0 -> 1) advancing even while max is 2!
+        let snapshot_epochs = arbiter.domain_epochs(&uu_domains);
+        assert_eq!(snapshot_epochs[&PhysicalDomainKey::Local], 2);
+        assert_eq!(snapshot_epochs[&uu_domains[0]], 0);
+        arbiter.verify_per_domain_epochs(&snapshot_epochs).expect("fresh match");
+
+        arbiter.revoke_domains_for_disconnect(std::slice::from_ref(&uu_domains[0]), "remote_reset");
+        assert!(matches!(
+            arbiter.verify_per_domain_epochs(&snapshot_epochs),
+            Err(ArbiterError::EpochRevoked {
+                current_epoch: 1,
+                supplied_epoch: 0
+            })
+        ));
+    }
+
+    #[test]
+    fn r6_02_checked_quarantine_for_release_rejects_mismatched_owner_without_dropping_grant() {
+        let arbiter = UnifiedDomainArbiter::new();
+        let phone = PhysicalDomainKey::Phone("p-r6".into());
+        let lease = arbiter
+            .acquire_lease_with_policy("new-owner", &[DomainReservation::write(phone.clone())], None)
+            .expect("acquire");
+
+        let err = arbiter
+            .quarantine_for_release_checked(lease.receipt.grant_id, Some("stale-owner"))
+            .expect_err("wrong owner must be rejected");
+        assert!(matches!(err, ArbiterError::NotPermitted { .. }));
+        assert!(
+            arbiter.has_active_write(&phone),
+            "rejected release must leave active grant untouched"
+        );
+        assert!(!lease.cancel.is_cancelled());
+
+        let (qid, owner, domains) = arbiter
+            .quarantine_for_release_checked(lease.receipt.grant_id, Some("new-owner"))
+            .expect("matching owner")
+            .expect("quarantined");
+        assert_eq!(qid, lease.receipt.grant_id);
+        assert_eq!(owner, "new-owner");
+        assert_eq!(domains, vec![phone]);
+        arbiter.release_quarantine(qid);
     }
 }

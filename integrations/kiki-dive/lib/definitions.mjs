@@ -70,7 +70,7 @@ export const OPERATOR_CONTROL_SCHEMA = {
     active_only: { type: 'boolean' },
     after_seq: { type: 'integer', minimum: 0 },
     cursor: { type: 'string' },
-    limit: { type: 'integer', minimum: 1 },
+    limit: { type: 'integer', minimum: 0 },
     artifact_id: { type: 'string' },
     offset: { type: 'integer', minimum: 0 },
     length: { type: 'integer', minimum: 1 },
@@ -492,6 +492,9 @@ export function validateDiveRunArgs(rawArgs) {
   }
 
   if (presentLegacyKeys.length > 0) {
+    if (rawArgs.timeoutMs !== undefined && !isSafeIntInRange(rawArgs.timeoutMs, 0)) {
+      return invalidInput('dive_run.timeoutMs must be a non-negative safe integer.');
+    }
     return {
       ok: true,
       branch: 'prompt',
@@ -704,8 +707,8 @@ export function validateOperatorControlArgs(rawArgs) {
     if (rawArgs.cursor !== undefined && !isNonBlankString(rawArgs.cursor)) {
       return invalidInput('dive_control.cursor must be a non-blank string.');
     }
-    if (rawArgs.limit !== undefined && !isSafeIntInRange(rawArgs.limit, 1)) {
-      return invalidInput('dive_control.limit must be a positive safe integer.');
+    if (rawArgs.limit !== undefined && !isSafeIntInRange(rawArgs.limit, 0)) {
+      return invalidInput('dive_control.limit must be a non-negative safe integer.');
     }
     return {
       ok: true,
@@ -730,8 +733,8 @@ export function validateOperatorControlArgs(rawArgs) {
     if (rawArgs.cursor !== undefined && !isNonBlankString(rawArgs.cursor)) {
       return invalidInput('dive_control.cursor must be a non-blank string.');
     }
-    if (rawArgs.limit !== undefined && !isSafeIntInRange(rawArgs.limit, 1)) {
-      return invalidInput('dive_control.limit must be a positive safe integer.');
+    if (rawArgs.limit !== undefined && !isSafeIntInRange(rawArgs.limit, 0)) {
+      return invalidInput('dive_control.limit must be a non-negative safe integer.');
     }
     if (rawArgs.active_only !== undefined && typeof rawArgs.active_only !== 'boolean') {
       return invalidInput('dive_control.active_only must be a boolean.');
@@ -763,8 +766,8 @@ export function validateOperatorControlArgs(rawArgs) {
     if (rawArgs.cursor !== undefined && !isNonBlankString(rawArgs.cursor)) {
       return invalidInput('dive_control.cursor must be a non-blank string.');
     }
-    if (rawArgs.limit !== undefined && !isSafeIntInRange(rawArgs.limit, 1)) {
-      return invalidInput('dive_control.limit must be a positive safe integer.');
+    if (rawArgs.limit !== undefined && !isSafeIntInRange(rawArgs.limit, 0)) {
+      return invalidInput('dive_control.limit must be a non-negative safe integer.');
     }
     return {
       ok: true,
@@ -887,8 +890,8 @@ export function validateOperatorControlArgs(rawArgs) {
     if (rawArgs.after_seq !== undefined && !isSafeIntInRange(rawArgs.after_seq, 0)) {
       return invalidInput('dive_control.after_seq must be a non-negative safe integer.');
     }
-    if (rawArgs.limit !== undefined && !isSafeIntInRange(rawArgs.limit, 1)) {
-      return invalidInput('dive_control.limit must be a positive safe integer.');
+    if (rawArgs.limit !== undefined && !isSafeIntInRange(rawArgs.limit, 0)) {
+      return invalidInput('dive_control.limit must be a non-negative safe integer.');
     }
 
     const isV2OnlySelector = rawArgs.session_id !== undefined || rawArgs.submission_id !== undefined || rawArgs.active === true;
@@ -986,12 +989,12 @@ export const DIVE_SETTINGS_SCHEMA = {
       defaultMaxWidth: {
         type: 'number',
         title: 'Default maximum capture width',
-        description: 'Default screenshot width limit in pixels (clamped to integer 640..3840).',
+        description: 'Default screenshot maximum width in pixels: 0 means native resolution (no scaling); any non-negative integer is allowed.',
         default: 1280,
         localizations: {
           'zh-CN': {
             title: '默认最大截图宽度',
-            description: '默认截图缩放上限像素宽度（整数范围 640..3840）。',
+            description: '默认截图缩放上限像素宽度：0 表示原始分辨率（不缩放），允许任意非负整数。',
           },
         },
       },
@@ -1044,9 +1047,10 @@ function parseOptionalBoolean(value) {
 
 export function normalizeDiveSettings(raw = {}) {
   const src = raw && typeof raw === 'object' ? raw : {};
-  const rawMaxW = Number(src.defaultMaxWidth);
-  const defaultMaxWidth = Number.isFinite(rawMaxW)
-    ? Math.min(3840, Math.max(640, Math.round(rawMaxW)))
+  const hasExplicitMaxW = src.defaultMaxWidth !== undefined && src.defaultMaxWidth !== null && src.defaultMaxWidth !== '';
+  const rawMaxW = hasExplicitMaxW ? Number(src.defaultMaxWidth) : NaN;
+  const defaultMaxWidth = hasExplicitMaxW && Number.isFinite(rawMaxW)
+    ? Math.max(0, Math.round(rawMaxW))
     : 1280;
 
   const hasExplicitTakeoverThreshold = src.takeoverThresholdPx !== undefined
@@ -1060,20 +1064,10 @@ export function normalizeDiveSettings(raw = {}) {
     : (hasExplicitDeadband ? Number(src.deadbandPx) : NaN);
   const hasValidExplicitThreshold = (hasExplicitTakeoverThreshold || hasExplicitDeadband) && Number.isFinite(rawThreshold);
   const configuredThreshold = hasValidExplicitThreshold
-    ? Math.min(2000, Math.max(0, Math.round(rawThreshold)))
+    ? Math.max(0, Math.round(rawThreshold))
     : 0;
   const explicitAutoYield = parseOptionalBoolean(src.autoYield);
-  let autoYield = false;
-  if (explicitAutoYield === true) {
-    autoYield = true;
-  } else if (explicitAutoYield === false) {
-    autoYield = false;
-  } else if (
-    configuredThreshold > 0
-    && (configuredThreshold !== DEFAULT_AUTO_YIELD_THRESHOLD_PX || (!hasExplicitTakeoverThreshold && hasExplicitDeadband))
-  ) {
-    autoYield = true;
-  }
+  const autoYield = explicitAutoYield === true;
   const effectiveTakeoverThresholdPx = autoYield
     ? (hasValidExplicitThreshold ? configuredThreshold : DEFAULT_AUTO_YIELD_THRESHOLD_PX)
     : 0;
@@ -1104,7 +1098,7 @@ export function normalizeDiveSettings(raw = {}) {
   };
   const operatorMcpIdleTimeoutMs = parseOptionalNonNegativeMs(src.operatorMcpIdleTimeoutMs);
   const operatorMcpBootTimeoutMs = parseOptionalPositiveMs(src.operatorMcpBootTimeoutMs);
-  const operatorMcpRpcTimeoutMs = parseOptionalPositiveMs(src.operatorMcpRpcTimeoutMs);
+  const operatorMcpRpcTimeoutMs = parseOptionalNonNegativeMs(src.operatorMcpRpcTimeoutMs);
   const operatorMcpShutdownGraceMs = parseOptionalNonNegativeMs(src.operatorMcpShutdownGraceMs);
   const cliTargetsTimeoutMs = parseOptionalNonNegativeMs(src.cliTargetsTimeoutMs);
 
@@ -1166,35 +1160,6 @@ export const DIVE_ACT_KINDS = [
 
 export const DIVE_WINDOW_ACTIONS = ['list', 'focus', 'restore', 'rescue'];
 
-/**
- * Resolve effective soft-takeover override behavior while strictly preserving
- * the distinction between omitted (`undefined`), explicit `false`, and explicit `true`.
- *
- * - Manual locks and latched emergency stops are NEVER overridden.
- * - Soft Android touch takeovers default to `lastActorWins` (reclaimed when omitted or true),
- *   and yield when `overrideHumanTakeover` is explicitly `false`.
- */
-export function resolveOverrideHumanTakeoverPolicy(rawOverride, {
-  isPhoneTarget = false,
-  takeoverKind = 'manual_lock',
-  emergencyLatched = false,
-} = {}) {
-  const explicit = typeof rawOverride === 'boolean' ? rawOverride : undefined;
-  if (emergencyLatched) {
-    return { explicit, effective: false, reason: 'emergency_latched' };
-  }
-  if (takeoverKind === 'manual_lock' || takeoverKind === 'agent_pause') {
-    return { explicit, effective: false, reason: takeoverKind };
-  }
-  if (isPhoneTarget && takeoverKind === 'soft') {
-    if (explicit === false) {
-      return { explicit, effective: false, reason: 'explicit_defer' };
-    }
-    return { explicit, effective: true, reason: explicit === true ? 'explicit_reclaim' : 'default_last_actor_wins' };
-  }
-  return { explicit, effective: false, reason: 'non_soft_or_non_phone' };
-}
-
 const coordinateModeProperty = {
   type: 'string',
   enum: COORDINATE_MODES,
@@ -1224,7 +1189,7 @@ const actionItemSchema = {
       description: '[x, y, width, height] in coordinateMode.',
     },
     button: { type: 'string', enum: ['left', 'right', 'middle'] },
-    count: { type: 'integer', minimum: 1, maximum: 3 },
+    count: { type: 'integer', minimum: 1 },
     modifiers: { type: 'array', items: { type: 'string' } },
     deltaX: { type: 'number' },
     deltaY: { type: 'number' },
@@ -1233,7 +1198,7 @@ const actionItemSchema = {
     mode: { type: 'string', enum: ['auto', 'unicode', 'clipboard'] },
     key: { type: 'string' },
     keys: { type: 'array', items: { type: 'string' } },
-    durationMs: { type: 'integer', minimum: 0, maximum: 10000 },
+    durationMs: { type: 'integer', minimum: 0 },
     value: { type: 'string' },
     argv: { type: 'array', minItems: 1, items: { type: 'string' } },
     root: { type: 'boolean' },
@@ -1277,6 +1242,7 @@ export const definitions = [
       additionalProperties: false,
     },
     accesses: [{ kind: 'all' }],
+    concurrencySafe: true,
     disclosure: 'inline',
   },
   {
@@ -1287,8 +1253,8 @@ export const definitions = [
       type: 'object',
       properties: {
         targetId: { type: 'string', description: 'Optional canonical target key; defaults to selected target.' },
-        maxWidth: { type: 'integer', minimum: 240, maximum: 3840, default: 1280 },
-        maxHeight: { type: 'integer', minimum: 240, maximum: 3840, default: 900 },
+        maxWidth: { type: 'integer', minimum: 0, default: 1280 },
+        maxHeight: { type: 'integer', minimum: 0, description: 'Optional maximum capture height in pixels; 0 or omitted preserves native height without forcing downscale.' },
         zoom: {
           type: 'object',
           description: 'Native crop region in coordinateMode before downscaling.',
@@ -1310,8 +1276,8 @@ export const definitions = [
         },
         format: { type: 'string', enum: ['png', 'jpeg'] },
         quality: { type: 'integer', minimum: 1, maximum: 100 },
-        maxAccessibilityNodes: { type: 'integer', minimum: 1, maximum: 256 },
-        maxAccessibilityDepth: { type: 'integer', minimum: 1, maximum: 32 },
+        maxAccessibilityNodes: { type: 'integer', minimum: 1 },
+        maxAccessibilityDepth: { type: 'integer', minimum: 1 },
       },
       required: [],
       additionalProperties: false,
@@ -1323,7 +1289,7 @@ export const definitions = [
   {
     schemaVersion: 1,
     name: 'dive_act',
-    description: 'Execute 1..16 ordered deterministic micro-actions on one bound device target under physical input-domain arbitration, screenshotId geometry guard, and optional post-action observation.',
+    description: 'Execute 1..128 ordered deterministic micro-actions on one bound device target under physical input-domain arbitration, screenshotId geometry guard, and optional post-action observation.',
     parameters: {
       type: 'object',
       properties: {
@@ -1345,9 +1311,9 @@ export const definitions = [
         actions: {
           type: 'array',
           minItems: 1,
-          maxItems: 16,
+          maxItems: 128,
           items: actionItemSchema,
-          description: 'Ordered batch of 1..16 deterministic actions.',
+          description: 'Ordered batch of 1..128 deterministic actions.',
         },
         observeAfter: {
           type: 'boolean',
@@ -1357,7 +1323,6 @@ export const definitions = [
         settleMs: {
           type: 'integer',
           minimum: 0,
-          maximum: 5000,
           description: 'Delay (ms) before post-action observation (0 for passive local batches; 180 default for mutating/remote).',
         },
         overrideHumanTakeover: {
@@ -1373,6 +1338,7 @@ export const definitions = [
       additionalProperties: false,
     },
     accesses: [{ kind: 'all' }],
+    concurrencySafe: true,
     disclosure: 'inline',
   },
   {
@@ -1398,6 +1364,7 @@ export const definitions = [
       additionalProperties: false,
     },
     accesses: [{ kind: 'all' }],
+    concurrencySafe: true,
     disclosure: 'deferred',
   },
   {
@@ -1422,7 +1389,7 @@ export const definitions = [
         prompt: { type: 'string' },
         headless: { type: 'boolean', default: true },
         reasoningEffort: { type: 'string', enum: REASONING_EFFORTS },
-        timeoutMs: { type: 'integer', minimum: 1000, maximum: 600000, default: 180000 },
+        timeoutMs: { type: 'integer', minimum: 0, default: 180000, description: 'Execution timeout in milliseconds; 0 means unlimited.' },
         observeAfter: { type: 'boolean', default: true },
         targetId: { type: 'string' },
       },
@@ -1441,6 +1408,7 @@ export const definitions = [
       },
     },
     accesses: [{ kind: 'all' }],
+    concurrencySafe: true,
     disclosure: 'deferred',
   },
   {
@@ -1449,6 +1417,7 @@ export const definitions = [
     description: 'Discover capabilities and topic docs (summary|models|targets|tools|schema), or inspect/wait/cancel Operator tasks and read chunked artifacts.',
     parameters: OPERATOR_CONTROL_SCHEMA,
     accesses: [{ kind: 'all' }],
+    concurrencySafe: true,
     disclosure: 'deferred',
   },
 ];

@@ -362,6 +362,19 @@ impl RfbSessionManager {
         self.set_pve_guest_capabilities_shared(route, caps);
     }
 
+    /// Returns the last probed guest-side PVE capabilities recorded for `route`, if any.
+    #[must_use]
+    pub fn pve_guest_capabilities(
+        &self,
+        route: &CanonicalRouteIdentity,
+    ) -> Option<PveGuestCapabilities> {
+        self.pve_caps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(route)
+            .cloned()
+    }
+
     /// Attaches the QMP/QGA bridge used for PVE QGA clipboard delivery.
     pub fn set_pve_qmp_bridge(&mut self, bridge: Arc<PveQmpBridge>) {
         self.pve_bridge = Some(bridge);
@@ -1111,7 +1124,7 @@ impl RfbSessionManager {
                             keys: "Enter".to_owned(),
                         });
                     }
-                    let paste_batch = RfbActionBatch::new(paste_actions);
+                    let paste_batch = RfbActionBatch { actions: paste_actions, owner_id: batch.owner_id.clone() };
                     let delegated_res = match abort_rx.clone() {
                         Some(rx) => {
                             client
@@ -1139,7 +1152,7 @@ impl RfbSessionManager {
                     completed_steps += 1;
                 }
                 other => {
-                    let single_batch = RfbActionBatch::new(vec![other.clone()]);
+                    let single_batch = RfbActionBatch { actions: vec![other.clone()], owner_id: batch.owner_id.clone() };
                     let delegated_res = match abort_rx.clone() {
                         Some(rx) => {
                             client

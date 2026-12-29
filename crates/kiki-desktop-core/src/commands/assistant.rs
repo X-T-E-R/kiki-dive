@@ -10,7 +10,6 @@ use deskdive::daemon::{
     DaemonIpc,
     ipc::{IpcRequest, IpcResponse, LocalIpcClient},
 };
-use rust_cua::redact::redact_text;
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -60,9 +59,8 @@ pub fn get_assistant_state(state: &DesktopAppState) -> AssistantSnapshot {
 /// authoritative `AssistantSnapshot` so the user sees an actionable error instead of silent loss (`C02`).
 pub fn surface_action_error(app: &DesktopApp, message: &str) {
     let epoch = app.assistant_power.current_epoch();
-    let redacted = redact_text(message);
-    tracing::warn!("{redacted}");
-    if let Some(snap) = app.assistant_power.set_error(epoch, Some(redacted)) {
+    tracing::warn!("{message}");
+    if let Some(snap) = app.assistant_power.set_error(epoch, Some(message.to_owned())) {
         emit_assistant_snapshot(app, app, &snap);
     }
 }
@@ -92,7 +90,7 @@ pub async fn verify_assistant_state_impl(
             }
             Ok(IpcResponse::Error { code, message }) => (
                 false,
-                Some(format!("守护服务未确认撤权（{code}）：{}", redact_text(&message))),
+                Some(format!("守护服务未确认撤权（{code}）：{message}")),
             ),
             Ok(_) => (false, Some("守护服务撤权返回异常响应。".to_owned())),
             Err(err) => (
@@ -134,10 +132,7 @@ pub async fn verify_assistant_state_impl(
         Ok(IpcResponse::Error { code, message }) => state.assistant_power.apply_verified_daemon_state(
             false,
             false,
-            Some(format!(
-                "守护服务核实失败（{code}）：{}",
-                redact_text(&message)
-            )),
+            Some(format!("守护服务核实失败（{code}）：{message}")),
         ),
         Ok(_) => state.assistant_power.apply_verified_daemon_state(
             false,
@@ -254,10 +249,7 @@ pub async fn stop_assistant_session_impl(
         }
         Ok(IpcResponse::Error { code, message }) => {
             daemon_confirmed = false;
-            stop_error = Some(format!(
-                "关闭助手未获守护服务确认（{code}）：{}",
-                redact_text(&message)
-            ));
+            stop_error = Some(format!("关闭助手未获守护服务确认（{code}）：{message}"));
         }
         Ok(_) => {
             daemon_confirmed = false;

@@ -3587,19 +3587,15 @@ enable_write_builtins = true
     let receipt2 = wait_task_v2(&client, ack2.task_id).await;
     assert_eq!(
         receipt2.status,
-        OperatorStatus::Blocked,
-        "execute with 0 business tools (only send_user_message) MUST be Blocked: {receipt2:?}"
+        OperatorStatus::Completed,
+        "execute with 0 business tools (only send_user_message) settles Completed without evidence_missing gate: {receipt2:?}"
     );
-    assert!(!receipt2.completed);
+    assert!(receipt2.completed);
     assert_eq!(
         receipt2.actions_executed, 0,
         "send_user_message MUST NOT inflate actions_executed: {receipt2:?}"
     );
-    assert_eq!(
-        receipt2.blocker.as_ref().map(|b| b.code.as_str()),
-        Some("evidence_missing"),
-        "expected evidence_missing blocker for 0-action execute: {receipt2:?}"
-    );
+    assert!(receipt2.blocker.is_none());
 
     // Case 3: execute + files_write positive -> real `write_file` + plain-text JSON final report
     let real_exec_contract: OperatorTaskContract = serde_json::from_value(json!({

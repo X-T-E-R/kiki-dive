@@ -176,7 +176,7 @@
         "kind": "all"
       }
     ],
-    "description": "Execute 1..16 ordered deterministic micro-actions on one bound device target under physical input-domain arbitration, geometry guard, and optional post-action observation.",
+    "description": "Execute 1..128 ordered deterministic micro-actions on one bound device target under physical input-domain arbitration, geometry guard, and optional post-action observation.",
     "disclosure": "inline",
     "name": "dive_act",
     "parameters": {
@@ -316,7 +316,7 @@
             ],
             "type": "object"
           },
-          "maxItems": 16,
+          "maxItems": 128,
           "minItems": 1,
           "type": "array"
         },

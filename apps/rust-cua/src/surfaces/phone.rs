@@ -32,6 +32,8 @@ use cua_devices::model::{
     LifecycleRequest, ObserveOptions, ObservedFrame, TargetPresence, TargetRecord,
 };
 use cua_devices::{AndroidDeviceAdapter, DeviceRuntime};
+use cua_devices_android::input::resolve_physical_touch_dims;
+use cua_devices_android::scrcpy::session::LatestDecodedFrame;
 use cua_targets::{
     AndroidDeviceRecord, AndroidPhoneAdapter, PhoneActionReceipt, PhoneRuntimeBridge,
     PhoneScreenshot, TargetDeviceState, TargetError,
@@ -56,85 +58,130 @@ static CALL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn next_call_id(prefix: &str) -> String {
     let seq = CALL_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("{prefix}-{}-{seq}", std::process::id())
+    format!("{prefix}-{}-{seq}", uuid::Uuid::new_v4().simple())
 }
 
 /// Authoritative handle to the single `cua-devices` phone runtime — either the in-process
-/// resident daemon's [`DeviceRuntime`] or a cross-process [`DeviceIpcClient`] attached via
-/// `run/device-ipc.runtime.json`.
+/// resident daemon's [`DeviceRuntime`], a cross-process [`DeviceIpcClient`], or a unified
+/// [`cua_devices::host::DeviceHost`] (Owned under the per-user domain lock or Attached).
 #[derive(Clone)]
 pub enum PhoneRuntimeHandle {
     InProcess(Arc<DeviceRuntime>),
     Ipc(Arc<DeviceIpcClient>),
+    Host(Arc<cua_devices::host::DeviceHost>),
 }
 
 impl PhoneRuntimeHandle {
-    /// Resolves the authoritative phone runtime in strict priority order:
-    /// 1. In-process resident daemon `DeviceRuntime` (`shared_device_runtime()`),
-    /// 2. Running external resident daemon via `run/device-ipc.runtime.json` (`DeviceIpcClient`),
-    /// 3. Single process-local `DeviceRuntime` installed into `SHARED_DEVICE_RUNTIME` when no
-    ///    resident daemon is running (standalone embedded CLI / offline test).
+    /// Resolves the authoritative phone runtime via `DeviceHost::open_or_attach` in strict order:
+    /// 1. In-process resident daemon `DeviceRuntime` (`shared_device_runtime_for_config`),
+    /// 2. Live physical-domain owner attached over IPC (`DeviceHostMode::Attached`),
+    /// 3. Sole physical-domain owner under the per-user lock (`DeviceHostMode::Owned`).
     ///
-    /// Resolves the active configuration file via `deskdive::config::resolve_readable_config_toml`
-    /// (`config.toml` primary with read-only legacy `deskdive.toml` fallback), never hardcoding
-    /// `deskdive.toml`.
-    #[must_use]
-    pub fn attach_or_local() -> Self {
-        Self::attach_or_local_for_config(None)
-    }
-
-    /// Resolves the authoritative phone runtime for an optional explicit configuration file
-    /// (such as `--config <other>/config.toml`). When `config_path` is `Some`, prefers an
-    /// in-process shared runtime matching that exact config path, else attaches to that
-    /// config directory's `run/device-ipc.runtime.json` or bootstraps a local runtime from it
-    /// (never falling back to the default config directory).
-    #[must_use]
-    pub fn attach_or_local_for_config(config_path: Option<&std::path::Path>) -> Self {
+    /// Never silently constructs a lock-free second owner when another owner holds the
+    /// domain lock or IPC attach fails (R6-01 / D4).
+    pub async fn open_or_attach_for_config(
+        config_path: Option<&std::path::Path>,
+    ) -> Result<Self, DeviceError> {
         if let Some(rt) = crate::resident_daemon::shared_device_runtime_for_config(config_path) {
-            return Self::InProcess(rt);
+            return Ok(Self::InProcess(rt));
         }
-        if let Some(explicit) = config_path {
-            let install_shared = crate::resident_daemon::shared_device_runtime().is_none();
-            return Self::attach_for_config(explicit, install_shared);
-        }
-        let cfg_dir = deskdive::config::default_config_dir()
-            .unwrap_or_else(|| std::path::PathBuf::from("."));
-        let cfg_path = deskdive::config::resolve_readable_config_toml(&cfg_dir)
-            .map(|(p, _)| p)
-            .unwrap_or_else(|| cfg_dir.join(deskdive::config::PRIMARY_CONFIG_FILE_NAME));
-        Self::attach_for_config(&cfg_path, true)
+        let cfg_path = match config_path {
+            Some(explicit) => explicit.to_path_buf(),
+            None => {
+                let cfg_dir = deskdive::config::default_config_dir()
+                    .unwrap_or_else(|| std::path::PathBuf::from("."));
+                deskdive::config::resolve_readable_config_toml(&cfg_dir)
+                    .map(|(p, _)| p)
+                    .unwrap_or_else(|| cfg_dir.join(deskdive::config::PRIMARY_CONFIG_FILE_NAME))
+            }
+        };
+        let install_shared = config_path.is_none()
+            || crate::resident_daemon::shared_device_runtime().is_none();
+        Self::open_or_attach_with_config(&cfg_path, install_shared).await
     }
 
-    /// Attaches to an external resident daemon discovered from `cfg_path`'s sibling
-    /// `run/device-ipc.runtime.json`, or bootstraps a local [`DeviceRuntime`] from `cfg_path`.
-    #[must_use]
-    pub fn attach_for_config(cfg_path: &std::path::Path, install_shared: bool) -> Self {
-        let rt_file = crate::device_runtime_file::resolve_device_runtime_file_path(cfg_path);
-        if let Ok(raw) = std::fs::read_to_string(&rt_file)
-            && let Ok(disc) =
-                serde_json::from_str::<crate::device_runtime_file::DeviceIpcRuntimeDiscovery>(&raw)
-            && !disc.endpoint.trim().is_empty()
-        {
-            let mut client = DeviceIpcClient::new(disc.endpoint);
-            if !disc.host_token.trim().is_empty() {
-                client = client.with_host_token(disc.host_token);
+    /// Attaches to an external resident daemon or acquires the single per-user physical-domain
+    /// lock via [`cua_devices::host::DeviceHost::open_or_attach`].
+    pub async fn open_or_attach_with_config(
+        cfg_path: &std::path::Path,
+        install_shared: bool,
+    ) -> Result<Self, DeviceError> {
+        if let Some(rt) = crate::resident_daemon::shared_device_runtime_for_config(Some(cfg_path)) {
+            return Ok(Self::InProcess(rt));
+        }
+        let cfg_owned = cfg_path.to_path_buf();
+        let discovery_path = crate::device_runtime_file::resolve_device_runtime_file_path(cfg_path);
+        let lock_base_path =
+            crate::device_runtime_file::resolve_device_host_lock_base_override();
+        let ipc_endpoint = lock_base_path.as_ref().map(|lock_base| {
+            let suffix = uuid::Uuid::new_v4().simple();
+            if cfg!(windows) {
+                format!(r"\\.\pipe\kiki-dive-device-isolated-{suffix}")
+            } else {
+                lock_base
+                    .with_file_name(format!("device-ipc-{suffix}.sock"))
+                    .to_string_lossy()
+                    .into_owned()
             }
-            return Self::Ipc(Arc::new(client));
-        }
+        });
+        let host_cfg = cua_devices::host::DeviceHostConfig {
+            lock_base_path,
+            discovery_path: Some(discovery_path),
+            config_path: Some(cfg_owned.clone()),
+            ipc_endpoint,
+            on_owner_dispose: Some(Arc::new(
+                crate::resident_daemon::clear_shared_device_runtime_if_instance,
+            )),
+            ..cua_devices::host::DeviceHostConfig::default()
+        };
+        let host = cua_devices::host::DeviceHost::open_or_attach(
+            move |instance, runtime_config| {
+                let rt = crate::resident_daemon::build_device_runtime_for_host_closure(
+                    instance,
+                    runtime_config,
+                    &cfg_owned,
+                );
+                if install_shared {
+                    crate::resident_daemon::install_shared_device_runtime_for_config(
+                        Arc::clone(&rt),
+                        Some(cfg_owned),
+                    );
+                }
+                rt
+            },
+            host_cfg,
+        )
+        .await?;
+        Ok(Self::Host(Arc::new(host)))
+    }
 
-        // No daemon running anywhere on this config path: bootstrap ONE shared local DeviceRuntime
-        // so all callers in this standalone process still share a single arbiter & adapter.
-        let rt = DeviceRuntime::new_in_memory();
-        let store = cua_devices::TomlConfigDeviceStore::for_config_path(cfg_path.to_path_buf());
-        let initial_cfg = crate::resident_daemon::load_android_adapter_config(cfg_path, &store);
-        rt.register_android_adapter(Arc::new(AndroidDeviceAdapter::with_config(initial_cfg)));
-        if install_shared {
-            crate::resident_daemon::install_shared_device_runtime_for_config(
-                Arc::clone(&rt),
-                Some(cfg_path.to_path_buf()),
-            );
+    /// Deterministically disposes an owned/attached [`DeviceHost`] when this handle wraps one.
+    pub async fn dispose(&self) {
+        if let Self::Host(host) = self {
+            let _ = host.dispose().await;
         }
-        Self::InProcess(rt)
+    }
+
+    /// Returns `true` when this handle operates over cross-process device IPC (either direct
+    /// [`Self::Ipc`] or [`Self::Host`] in `Attached` mode).
+    #[must_use]
+    pub fn is_ipc(&self) -> bool {
+        match self {
+            Self::InProcess(_) => false,
+            Self::Ipc(_) => true,
+            Self::Host(host) => host.ipc_client().is_some(),
+        }
+    }
+
+    /// Returns an automation-scoped [`DeviceIpcClient`] (no `host_token` attached;
+    /// `DeviceIpcClient::act` sends `ActorOrigin::Agent` so automation never impersonates
+    /// trusted human host controls, D3).
+    fn ipc_client_agent(&self) -> Option<DeviceIpcClient> {
+        match self {
+            Self::InProcess(_) => None,
+            Self::Ipc(client) => Some((**client).clone()),
+            Self::Host(host) => host.ipc_client().cloned(),
+        }
     }
 
     /// Wraps a specific [`AndroidDeviceAdapter`] inside a [`DeviceRuntime`] (primarily for
@@ -151,46 +198,52 @@ impl PhoneRuntimeHandle {
         match self {
             Self::InProcess(rt) => Some(rt),
             Self::Ipc(_) => None,
+            Self::Host(host) => host.runtime(),
         }
     }
 
-    pub async fn discover_phone_records(
+    pub async fn discover_phone_records(&self, cancel: CancellationToken) -> Result<Vec<TargetRecord>, DeviceError> {
+        Ok(self
+            .catalog_records(true, cancel)
+            .await?
+            .into_iter()
+            .filter(|r| r.kind == DeviceKind::AndroidPhone)
+            .collect())
+    }
+
+    pub(crate) async fn catalog_records(
         &self,
+        refresh_phones: bool,
         cancel: CancellationToken,
     ) -> Result<Vec<TargetRecord>, DeviceError> {
-        match self {
-            Self::InProcess(rt) => {
+        if let Some(rt) = self.in_process_runtime() {
+            if refresh_phones {
                 let _ = rt.refresh_adapter("android-phone", cancel).await;
-                let snap = rt.snapshot(&CatalogScope::default());
-                Ok(snap
-                    .records
-                    .into_iter()
-                    .filter(|r| r.kind == DeviceKind::AndroidPhone)
-                    .collect())
             }
-            Self::Ipc(client) => {
-                let _ = client
-                    .lifecycle(LifecycleRequest {
-                        target: "phone:auto".to_owned(),
-                        op: LifecycleOp::Refresh,
-                        owner: format!("rust-cua-{}", std::process::id()),
-                        call_id: next_call_id("phone-refresh"),
-                        scope: "default".to_owned(),
-                        address: None,
-                        ssh_host: None,
-                        credential_ref: None,
-                        session_id: None,
-                        wait_ms: Some(1_200),
-                    })
-                    .await;
-                let snap = client.snapshot(CatalogScope::default()).await?;
-                Ok(snap
-                    .records
-                    .into_iter()
-                    .filter(|r| r.kind == DeviceKind::AndroidPhone)
-                    .collect())
-            }
+            return Ok(rt.snapshot(&CatalogScope::default()).records);
         }
+        let client = self.ipc_client_agent().ok_or_else(|| {
+            DeviceError::AdapterFailure {
+                message: "phone runtime handle has neither in-process runtime nor IPC client".into(),
+            }
+        })?;
+        if refresh_phones {
+            let _ = client
+                .lifecycle(LifecycleRequest {
+                    target: "phone:auto".to_owned(),
+                    op: LifecycleOp::Refresh,
+                    owner: format!("rust-cua-{}", std::process::id()),
+                    call_id: next_call_id("phone-refresh"),
+                    scope: "default".to_owned(),
+                    address: None,
+                    ssh_host: None,
+                    credential_ref: None,
+                    session_id: None,
+                    wait_ms: Some(1_200),
+                })
+                .await;
+        }
+        Ok(client.snapshot(CatalogScope::default()).await?.records)
     }
 
     pub async fn connect_wireless(
@@ -211,31 +264,32 @@ impl PhoneRuntimeHandle {
             session_id: None,
             wait_ms: Some(5_000),
         };
-        match self {
-            Self::InProcess(rt) => {
-                rt.lifecycle(req, cancel.clone()).await?;
-                let records = self.discover_phone_records(cancel).await?;
-                find_phone_record(&records, address).cloned().ok_or_else(|| {
-                    DeviceError::TargetNotFound {
-                        target: format!("phone:{address}"),
-                    }
-                })
-            }
-            Self::Ipc(client) => {
-                client.lifecycle(req).await?;
-                let snap = client.snapshot(CatalogScope::default()).await?;
-                let phones: Vec<TargetRecord> = snap
-                    .records
-                    .into_iter()
-                    .filter(|r| r.kind == DeviceKind::AndroidPhone)
-                    .collect();
-                find_phone_record(&phones, address).cloned().ok_or_else(|| {
-                    DeviceError::TargetNotFound {
-                        target: format!("phone:{address}"),
-                    }
-                })
-            }
+        if let Some(rt) = self.in_process_runtime() {
+            rt.lifecycle(req, cancel.clone()).await?;
+            let records = self.discover_phone_records(cancel).await?;
+            return find_phone_record(&records, address).cloned().ok_or_else(|| {
+                DeviceError::TargetNotFound {
+                    target: format!("phone:{address}"),
+                }
+            });
         }
+        let client = self.ipc_client_agent().ok_or_else(|| {
+            DeviceError::AdapterFailure {
+                message: "phone runtime handle has neither in-process runtime nor IPC client".into(),
+            }
+        })?;
+        client.lifecycle(req).await?;
+        let snap = client.snapshot(CatalogScope::default()).await?;
+        let phones: Vec<TargetRecord> = snap
+            .records
+            .into_iter()
+            .filter(|r| r.kind == DeviceKind::AndroidPhone)
+            .collect();
+        find_phone_record(&phones, address).cloned().ok_or_else(|| {
+            DeviceError::TargetNotFound {
+                target: format!("phone:{address}"),
+            }
+        })
     }
 
     pub async fn ensure_connected_record(
@@ -243,18 +297,31 @@ impl PhoneRuntimeHandle {
         target_or_serial: &str,
         cancel: CancellationToken,
     ) -> Result<(uuid::Uuid, TargetRecord), DeviceError> {
+        self.connected_record(target_or_serial, cancel, true).await
+    }
+
+    async fn connected_record(
+        &self,
+        target_or_serial: &str,
+        cancel: CancellationToken,
+        allow_connect: bool,
+    ) -> Result<(uuid::Uuid, TargetRecord), DeviceError> {
         let key = normalize_phone_target_key(target_or_serial);
-        let snap = match self {
-            Self::InProcess(rt) => {
-                let s = rt.snapshot(&CatalogScope::default());
-                if find_phone_record(&s.records, target_or_serial).is_none() {
-                    let _ = rt.refresh_adapter("android-phone", cancel.clone()).await;
-                    rt.snapshot(&CatalogScope::default())
-                } else {
-                    s
-                }
+        let snap = if let Some(rt) = self.in_process_runtime() {
+            let s = rt.snapshot(&CatalogScope::default());
+            if allow_connect && find_phone_record(&s.records, target_or_serial).is_none() {
+                let _ = rt.refresh_adapter("android-phone", cancel.clone()).await;
+                rt.snapshot(&CatalogScope::default())
+            } else {
+                s
             }
-            Self::Ipc(client) => client.snapshot(CatalogScope::default()).await?,
+        } else {
+            let client = self.ipc_client_agent().ok_or_else(|| {
+                DeviceError::AdapterFailure {
+                    message: "phone runtime handle has neither in-process runtime nor IPC client".into(),
+                }
+            })?;
+            client.snapshot(CatalogScope::default()).await?
         };
         if let Some(rec) = find_phone_record(&snap.records, target_or_serial)
             && rec.presence == TargetPresence::Online
@@ -262,6 +329,11 @@ impl PhoneRuntimeHandle {
             && rec.geometry.is_some()
         {
             return Ok((snap.runtime_instance, rec.clone()));
+        }
+        if !allow_connect {
+            return Err(DeviceError::StaleObservation {
+                reason: format!("original phone connection '{key}' is unavailable for release"),
+            });
         }
 
         let req = LifecycleRequest {
@@ -277,24 +349,25 @@ impl PhoneRuntimeHandle {
             session_id: None,
             wait_ms: Some(5_000),
         };
-        match self {
-            Self::InProcess(rt) => {
-                rt.lifecycle(req, cancel).await?;
-                let snap2 = rt.snapshot(&CatalogScope::default());
-                let rec = find_phone_record(&snap2.records, target_or_serial)
-                    .cloned()
-                    .ok_or_else(|| DeviceError::TargetNotFound { target: key })?;
-                Ok((snap2.runtime_instance, rec))
-            }
-            Self::Ipc(client) => {
-                client.lifecycle(req).await?;
-                let snap2 = client.snapshot(CatalogScope::default()).await?;
-                let rec = find_phone_record(&snap2.records, target_or_serial)
-                    .cloned()
-                    .ok_or_else(|| DeviceError::TargetNotFound { target: key })?;
-                Ok((snap2.runtime_instance, rec))
-            }
+        if let Some(rt) = self.in_process_runtime() {
+            rt.lifecycle(req, cancel).await?;
+            let snap2 = rt.snapshot(&CatalogScope::default());
+            let rec = find_phone_record(&snap2.records, target_or_serial)
+                .cloned()
+                .ok_or_else(|| DeviceError::TargetNotFound { target: key })?;
+            return Ok((snap2.runtime_instance, rec));
         }
+        let client = self.ipc_client_agent().ok_or_else(|| {
+            DeviceError::AdapterFailure {
+                message: "phone runtime handle has neither in-process runtime nor IPC client".into(),
+            }
+        })?;
+        client.lifecycle(req).await?;
+        let snap2 = client.snapshot(CatalogScope::default()).await?;
+        let rec = find_phone_record(&snap2.records, target_or_serial)
+            .cloned()
+            .ok_or_else(|| DeviceError::TargetNotFound { target: key })?;
+        Ok((snap2.runtime_instance, rec))
     }
 
     pub async fn observe(
@@ -306,21 +379,24 @@ impl PhoneRuntimeHandle {
         let (_rt_id, rec) = self
             .ensure_connected_record(target_or_serial, cancel.clone())
             .await?;
-        match self {
-            Self::InProcess(rt) => rt.observe(&rec.key, options, cancel).await,
-            Self::Ipc(client) => {
-                let wire = client.observe(&rec.key, options).await?;
-                Ok(ObservedFrame {
-                    frame_ref: wire.frame_ref,
-                    encoding: wire.encoding,
-                    width: wire.width,
-                    height: wire.height,
-                    bytes: wire.bytes,
-                    pointer: wire.pointer,
-                    active_window_title: wire.active_window_title,
-                })
-            }
+        if let Some(rt) = self.in_process_runtime() {
+            return rt.observe(&rec.key, options, cancel).await;
         }
+        let client = self.ipc_client_agent().ok_or_else(|| {
+            DeviceError::AdapterFailure {
+                message: "phone runtime handle has neither in-process runtime nor IPC client".into(),
+            }
+        })?;
+        let wire = client.observe(&rec.key, options).await?;
+        Ok(ObservedFrame {
+            frame_ref: wire.frame_ref,
+            encoding: wire.encoding,
+            width: wire.width,
+            height: wire.height,
+            bytes: wire.bytes,
+            pointer: wire.pointer,
+            active_window_title: wire.active_window_title,
+        })
     }
 
     /// Executes `steps` strictly through the single authoritative `DeviceRuntime` (or
@@ -332,82 +408,153 @@ impl PhoneRuntimeHandle {
         steps: Vec<ActionStep>,
         cancel: CancellationToken,
     ) -> Result<ActionReceipt, DeviceError> {
+        self.execute_steps_with_lease_mode(target_or_serial, owner_id, false, steps, cancel)
+            .await
+    }
+
+    /// Executes `steps` strictly through the single authoritative `DeviceRuntime` (or
+    /// `DeviceIpcClient`).
+    ///
+    /// - When `borrow_existing_lease == false` (standalone CLI/chat): acquires an
+    ///   ephemeral lease (`claim`), dispatches `act`, and releases via `release_lease`.
+    /// - When `borrow_existing_lease == true` (inside an outer Operator v2 task holding
+    ///   `operator:<task_id>`): dispatches `act` with `lease_id: None, lease_epoch: 0`
+    ///   so `DeviceRuntime` borrows the outer active write grant without re-claiming or
+    ///   prematurely releasing it.
+    pub async fn execute_steps_with_lease_mode(
+        &self,
+        target_or_serial: &str,
+        owner_id: &str,
+        borrow_existing_lease: bool,
+        steps: Vec<ActionStep>,
+        cancel: CancellationToken,
+    ) -> Result<ActionReceipt, DeviceError> {
+        self.execute_steps_with_binding(
+            target_or_serial,
+            owner_id,
+            borrow_existing_lease,
+            None,
+            None,
+            steps,
+            cancel,
+        )
+        .await
+    }
+
+    /// Executes `steps` with optional tile-frame geometry binding verification (R4-11).
+    /// When `observed_binding` or `observed_dims` is supplied (coordinate actions), verifies
+    /// the live device geometry still matches the tile frame the coordinates were unprojected
+    /// from and passes `observed_binding` directly instead of silently rebinding to a rotated
+    /// geometry. `ReleaseAll` callers pass `None` so cleanup always succeeds.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_steps_with_binding(
+        &self,
+        target_or_serial: &str,
+        owner_id: &str,
+        borrow_existing_lease: bool,
+        observed_binding: Option<Binding>,
+        observed_dims: Option<(u32, u32)>,
+        steps: Vec<ActionStep>,
+        cancel: CancellationToken,
+    ) -> Result<ActionReceipt, DeviceError> {
+        let release = matches!(steps.as_slice(), [ActionStep::ReleaseAll]);
+        let confirmation = steps.iter().any(|step| matches!(step, ActionStep::ConfirmPaste { .. }));
         let (runtime_instance, rec) = self
-            .ensure_connected_record(target_or_serial, cancel.clone())
+            .connected_record(target_or_serial, cancel.clone(), !release && !confirmation)
             .await?;
         let canonical = rec.key.clone();
-        let geom_rev = rec.geometry.as_ref().map_or(1, |g| g.rev.max(1));
-        let binding = Binding {
-            runtime_instance,
-            key: canonical.clone(),
-            connection_generation: rec.connection.generation,
-            geometry_rev: geom_rev,
+        // R4-11: Check BOTH live decoded scrcpy video geometry (when in-process) AND catalog
+        // geometry so a rotation that already happened in scrcpy before catalog refresh is caught!
+        let live_scrcpy_geom = self
+            .in_process_runtime()
+            .and_then(|rt| rt.android_adapter())
+            .and_then(|a| a.active_scrcpy_session(&canonical))
+            .filter(|s| !s.is_closed())
+            .map(|s| s.video_geometry());
+        let catalog_geom_rev = rec.geometry.as_ref().map_or(0, |g| g.rev);
+        let live_dims = rec.geometry.as_ref().map(|g| {
+            live_scrcpy_geom.map_or(g.source_px, |vg| {
+                resolve_physical_touch_dims(g.source_px, (vg.width, vg.height))
+            })
+        });
+        let live_geom_rev = live_scrcpy_geom.map_or(catalog_geom_rev, |vg| {
+            catalog_geom_rev.max(u32::try_from(vg.geometry_rev).unwrap_or(u32::MAX))
+        });
+        if !release && let Some(expected_dims) = observed_dims
+            && let Some(actual_dims) = live_dims
+            && actual_dims != (0, 0)
+            && actual_dims != expected_dims
+        {
+            return Err(DeviceError::StaleObservation {
+                reason: format!(
+                    "phone '{}' geometry changed from {}x{} to {}x{}; refresh required before clicking",
+                    canonical,
+                    expected_dims.0,
+                    expected_dims.1,
+                    actual_dims.0,
+                    actual_dims.1
+                ),
+            });
+        }
+        let binding = if let Some(mut obs_binding) = observed_binding {
+            if release {
+                // Keep the original runtime, key and generation; only geometry is irrelevant.
+                obs_binding.geometry_rev = catalog_geom_rev;
+            } else if obs_binding.geometry_rev > 0 && obs_binding.geometry_rev != live_geom_rev {
+                return Err(DeviceError::StaleObservation {
+                    reason: format!(
+                        "phone '{}' geometry_rev advanced from {} to {}; refresh required before clicking",
+                        canonical, obs_binding.geometry_rev, live_geom_rev
+                    ),
+                });
+            }
+            obs_binding
+        } else {
+            Binding {
+                runtime_instance,
+                key: canonical.clone(),
+                connection_generation: rec.connection.generation,
+                // DeviceRuntime validates the catalog ticket even for ReleaseAll.
+                geometry_rev: catalog_geom_rev,
+            }
         };
 
-        match self {
-            Self::InProcess(rt) => {
-                let lease = rt.claim(std::slice::from_ref(&canonical), owner_id, false)?;
-                let envelope = ActionEnvelope {
-                    binding,
-                    lease_epoch: lease.epoch,
-                    lease_id: Some(lease.lease_id),
-                    owner_id: owner_id.to_owned(),
-                    frame_ref: None,
-                    call_id: next_call_id("phone-act"),
-                    coordinate_mode: CoordinateMode::TargetPixels,
-                    steps,
-                    observe_after: false,
-                    override_soft_takeover: false,
-                };
-                let act_res = rt.act(envelope, cancel).await;
-                let rel_res = rt.release_lease(lease.lease_id).await;
-                match (act_res, rel_res) {
-                    (Ok(receipt), Ok(())) => Ok(receipt),
-                    (Ok(receipt), Err(rel_err)) => {
-                        if receipt.error_code.is_some()
-                            || receipt.delivery_status == DeliveryStatus::Unknown
-                        {
-                            Ok(receipt)
-                        } else {
-                            Err(rel_err)
-                        }
-                    }
-                    (Err(err), _) => Err(err),
-                }
-            }
-            Self::Ipc(client) => {
-                let lease = client
-                    .claim(vec![canonical.clone()], owner_id.to_owned(), false)
-                    .await?;
-                let envelope = ActionEnvelope {
-                    binding,
-                    lease_epoch: lease.epoch,
-                    lease_id: Some(lease.lease_id),
-                    owner_id: owner_id.to_owned(),
-                    frame_ref: None,
-                    call_id: next_call_id("phone-act"),
-                    coordinate_mode: CoordinateMode::TargetPixels,
-                    steps,
-                    observe_after: false,
-                    override_soft_takeover: false,
-                };
-                let act_res = client.act(envelope).await;
-                let rel_res = client.release_lease(lease.lease_id).await;
-                match (act_res, rel_res) {
-                    (Ok(receipt), Ok(())) => Ok(receipt),
-                    (Ok(receipt), Err(rel_err)) => {
-                        if receipt.error_code.is_some()
-                            || receipt.delivery_status == DeliveryStatus::Unknown
-                        {
-                            Ok(receipt)
-                        } else {
-                            Err(rel_err)
-                        }
-                    }
-                    (Err(err), _) => Err(err),
-                }
-            }
+        let envelope = ActionEnvelope {
+            binding,
+            lease_epoch: if borrow_existing_lease { 0 } else { rec.control.epoch },
+            lease_id: None,
+            owner_id: owner_id.to_owned(),
+            frame_ref: None,
+            call_id: next_call_id("phone-act"),
+            coordinate_mode: CoordinateMode::TargetPixels,
+            steps,
+            observe_after: false,
+            override_human_takeover: None,
+        };
+        self.dispatch_agent_action(envelope, cancel).await
+    }
+
+    /// CLI, BYOK and tiles use the same write authority for Type and explicit paste confirmation.
+    pub(crate) async fn dispatch_agent_action(
+        &self,
+        envelope: ActionEnvelope,
+        cancel: CancellationToken,
+    ) -> Result<ActionReceipt, DeviceError> {
+        // D3: Automation phone actions explicitly run as `ActorOrigin::Agent` (`rt.act` /
+        // `client.act` with host_token stripped) so they NEVER bypass manual locks.
+        if let Some(rt) = self.in_process_runtime() {
+            return rt
+                .act_with_origin(envelope, cancel, cua_devices::ActorOrigin::Agent)
+                .await;
         }
+        let client = self.ipc_client_agent().ok_or_else(|| {
+            DeviceError::AdapterFailure {
+                message: "phone runtime handle has neither in-process runtime nor IPC client".into(),
+            }
+        })?;
+        client
+            .act_with_origin(envelope, cua_devices::ActorOrigin::Agent)
+            .await
     }
 }
 
@@ -422,16 +569,33 @@ fn normalize_phone_target_key(target_or_serial: &str) -> String {
     }
 }
 
-fn strip_phone_prefix(key: &str) -> &str {
+pub(crate) fn strip_phone_prefix(key: &str) -> &str {
     super::plan::strip_prefix_ascii_ci(key, "phone:")
         .or_else(|| super::plan::strip_prefix_ascii_ci(key, "android:"))
         .unwrap_or(key)
 }
 
-fn find_phone_record<'a>(
-    records: &'a [TargetRecord],
-    target_or_serial: &str,
-) -> Option<&'a TargetRecord> {
+/// Deterministically picks one online Android phone serial for `phone:auto` when one or
+/// more devices are online: prefers an already-ready (`ConnectionPhase::Ready`) device,
+/// then sorts stably by serial/key to avoid random jitter across polls.
+#[must_use]
+pub(crate) fn select_auto_phone_serial(records: &[TargetRecord]) -> Option<String> {
+    records
+        .iter()
+        .filter(|r| r.kind == DeviceKind::AndroidPhone && r.presence == TargetPresence::Online)
+        .filter_map(|r| {
+            let serial = match r.input_domains.as_slice() {
+                [cua_contract::PhysicalDomainKey::Phone(serial)] => serial.as_str(),
+                _ => strip_phone_prefix(&r.key),
+            };
+            (!serial.eq_ignore_ascii_case("auto") && !cua_devices_android::adb::is_wireless_tcp_address(serial))
+                .then_some((r.connection.phase != ConnectionPhase::Ready, serial))
+        })
+        .min()
+        .map(|(_, serial)| serial.to_owned())
+}
+
+pub(crate) fn find_phone_record<'a>(records: &'a [TargetRecord], target_or_serial: &str) -> Option<&'a TargetRecord> {
     let raw = target_or_serial.trim();
     let bare = strip_phone_prefix(raw);
     records.iter().find(|r| {
@@ -445,12 +609,7 @@ fn find_phone_record<'a>(
 }
 
 fn target_record_to_android_record(rec: &TargetRecord) -> AndroidDeviceRecord {
-    let serial = rec
-        .connection
-        .live_ref
-        .clone()
-        .or_else(|| rec.endpoints.first().map(|e| e.address.clone()))
-        .unwrap_or_else(|| strip_phone_prefix(&rec.key).to_owned());
+    let serial = strip_phone_prefix(&rec.key).to_owned();
     let (raw_state, state) = match rec.presence {
         TargetPresence::Online => ("device".to_owned(), TargetDeviceState::OnlineObserved),
         _ => ("offline".to_owned(), TargetDeviceState::Offline),
@@ -483,12 +642,29 @@ fn target_record_to_android_record(rec: &TargetRecord) -> AndroidDeviceRecord {
 /// and every BYOK screenshot preserves separate physical vs preview dimensions.
 pub struct DeviceRuntimePhoneBridge {
     runtime: PhoneRuntimeHandle,
+    lease_owner_id: Option<String>,
 }
 
 impl DeviceRuntimePhoneBridge {
     #[must_use]
     pub fn new(runtime: PhoneRuntimeHandle) -> Self {
-        Self { runtime }
+        Self {
+            runtime,
+            lease_owner_id: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_lease_owner(mut self, lease_owner_id: Option<String>) -> Self {
+        self.lease_owner_id = lease_owner_id.filter(|s| !s.trim().is_empty());
+        self
+    }
+
+    fn effective_owner_and_borrow(&self) -> (&str, bool) {
+        match self.lease_owner_id.as_deref() {
+            Some(owner) => (owner, true),
+            None => ("byok-phone-tool", false),
+        }
     }
 }
 
@@ -499,29 +675,40 @@ pub fn build_unified_phone_adapter_if_available(
     runtime: PhoneRuntimeHandle,
     wireless_phones: Vec<String>,
 ) -> Option<AndroidPhoneAdapter> {
-    let available = match &runtime {
-        PhoneRuntimeHandle::Ipc(_) => true,
-        PhoneRuntimeHandle::InProcess(rt) => {
-            rt.android_adapter()
-                .is_some_and(|_| {
-                    cua_devices_android::adb::AndroidAdbClient::discover(
-                        &cua_devices_android::adb::AdbDiscoveryOptions::default(),
-                    )
-                    .is_some()
-                })
-                || !rt
-                    .snapshot(&CatalogScope::default())
-                    .records
-                    .iter()
-                    .filter(|r| r.kind == DeviceKind::AndroidPhone)
-                    .collect::<Vec<_>>()
-                    .is_empty()
-        }
+    build_unified_phone_adapter_with_owner_if_available(runtime, wireless_phones, None)
+}
+
+/// Same as [`build_unified_phone_adapter_if_available`], propagating an optional outer
+/// `lease_owner_id` (e.g. `operator:<task_id>`) so BYOK phone tools borrow the outer
+/// Operator v2 write lease instead of re-claiming and self-locking.
+#[must_use]
+pub fn build_unified_phone_adapter_with_owner_if_available(
+    runtime: PhoneRuntimeHandle,
+    wireless_phones: Vec<String>,
+    lease_owner_id: Option<String>,
+) -> Option<AndroidPhoneAdapter> {
+    let available = if let Some(rt) = runtime.in_process_runtime() {
+        rt.android_adapter()
+            .is_some_and(|_| {
+                cua_devices_android::adb::AndroidAdbClient::discover(
+                    &cua_devices_android::adb::AdbDiscoveryOptions::default(),
+                )
+                .is_some()
+            })
+            || !rt
+                .snapshot(&CatalogScope::default())
+                .records
+                .iter()
+                .filter(|r| r.kind == DeviceKind::AndroidPhone)
+                .collect::<Vec<_>>()
+                .is_empty()
+    } else {
+        runtime.is_ipc()
     };
     if !available {
         return None;
     }
-    let bridge = Arc::new(DeviceRuntimePhoneBridge::new(runtime));
+    let bridge = Arc::new(DeviceRuntimePhoneBridge::new(runtime).with_lease_owner(lease_owner_id));
     Some(AndroidPhoneAdapter::from_runtime_bridge(bridge).with_wireless_addresses(wireless_phones))
 }
 
@@ -533,7 +720,15 @@ fn map_device_err_to_target(serial: &str, err: DeviceError) -> TargetError {
             target_id: format!("android:{serial}"),
             reason: target,
         },
-        DeviceError::ResourceBusy { detail } => TargetError::Transport(format!("device_busy: {detail}")),
+        DeviceError::HumanTakeoverActive { domain, .. } => {
+            TargetError::HumanTakeover { target_id: domain }
+        }
+        DeviceError::ResourceBusy { detail } => {
+            TargetError::Transport(format!("resource_busy: {detail}"))
+        }
+        DeviceError::EmergencyStopLatched { epoch } => {
+            TargetError::Transport(format!("emergency_stop_latched (epoch={epoch})"))
+        }
         other => TargetError::Transport(other.to_string()),
     }
 }
@@ -543,34 +738,52 @@ fn action_receipt_to_phone_receipt(receipt: ActionReceipt) -> PhoneActionReceipt
         receipt.delivery_status,
         DeliveryStatus::Accepted | DeliveryStatus::ExecutedWithEvidence
     ) && receipt.error_code.is_none();
-    if confirmed {
-        PhoneActionReceipt::confirmed()
+    if confirmed && receipt.cleanup_unconfirmed.is_none() {
+        return PhoneActionReceipt::confirmed();
+    }
+    let delivery_status = match receipt.delivery_status {
+        DeliveryStatus::NotDispatched => "not_dispatched",
+        DeliveryStatus::Accepted => "accepted",
+        DeliveryStatus::ExecutedWithEvidence => "executed_with_evidence",
+        DeliveryStatus::Unknown => "uncertain_after_dispatch",
+    };
+    let mut message = receipt.error_message.unwrap_or(receipt.outcome);
+    let fallback = if let Some(reason) = receipt.cleanup_unconfirmed {
+        message = format!(
+            "{delivery_status}, completed_steps={}: {message}; cleanup_unconfirmed: {reason}",
+            receipt.completed_steps
+        );
+        "cleanup_unconfirmed"
     } else {
-        PhoneActionReceipt {
-            ok: false,
-            acked: false,
-            delivery_status: match receipt.delivery_status {
-                DeliveryStatus::NotDispatched => "not_dispatched".to_owned(),
-                DeliveryStatus::Accepted => "accepted".to_owned(),
-                DeliveryStatus::ExecutedWithEvidence => "executed_with_evidence".to_owned(),
-                DeliveryStatus::Unknown => "uncertain_after_dispatch".to_owned(),
-            },
-            error_code: receipt.error_code.or_else(|| Some("delivery_unconfirmed".to_owned())),
-            error_message: receipt.error_message.or(Some(receipt.outcome)),
-        }
+        "delivery_unconfirmed"
+    };
+    PhoneActionReceipt {
+        ok: false,
+        acked: confirmed,
+        delivery_status: delivery_status.to_owned(),
+        error_code: Some(receipt.error_code.unwrap_or_else(|| fallback.to_owned())),
+        error_message: Some(message),
     }
 }
 
 fn map_device_err_to_surface(err: DeviceError) -> SurfaceError {
     match err {
+        DeviceError::DeliveryUnknownAfterSend { message } => {
+            SurfaceError::new("delivery_unknown_after_send", message).with_delivery(DeliveryStatus::Unknown)
+        }
         DeviceError::Cancelled { reason } => SurfaceError::new("cancelled", reason),
         DeviceError::InvalidRequest { message } => SurfaceError::new("invalid_arguments", message),
         DeviceError::TargetNotFound { target } => SurfaceError::new("surface_offline", target),
-        DeviceError::ResourceBusy { detail } => SurfaceError::new("human_takeover_active", detail),
-        DeviceError::EmergencyStopLatched { epoch } => SurfaceError::new(
+        DeviceError::HumanTakeoverActive { domain, reason } => SurfaceError::new(
             "human_takeover_active",
+            format!("human takeover active on {domain}: {reason}"),
+        ),
+        DeviceError::ResourceBusy { detail } => SurfaceError::new("resource_busy", detail),
+        DeviceError::EmergencyStopLatched { epoch } => SurfaceError::new(
+            "emergency_stop_latched",
             format!("emergency stop latched (epoch={epoch})"),
         ),
+        DeviceError::StaleObservation { reason } => SurfaceError::new("stale_observation", reason),
         DeviceError::EpochRevoked {
             current_epoch,
             supplied_epoch,
@@ -718,11 +931,13 @@ impl PhoneRuntimeBridge for DeviceRuntimePhoneBridge {
         cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<PhoneActionReceipt, TargetError>> {
         Box::pin(async move {
+            let (owner, borrow) = self.effective_owner_and_borrow();
             let receipt = self
                 .runtime
-                .execute_steps(
+                .execute_steps_with_lease_mode(
                     serial,
-                    "byok-phone-tool",
+                    owner,
+                    borrow,
                     vec![ActionStep::Click {
                         x: f64::from(x),
                         y: f64::from(y),
@@ -749,11 +964,13 @@ impl PhoneRuntimeBridge for DeviceRuntimePhoneBridge {
         cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<PhoneActionReceipt, TargetError>> {
         Box::pin(async move {
+            let (owner, borrow) = self.effective_owner_and_borrow();
             let receipt = self
                 .runtime
-                .execute_steps(
+                .execute_steps_with_lease_mode(
                     serial,
-                    "byok-phone-tool",
+                    owner,
+                    borrow,
                     vec![ActionStep::Drag {
                         start_x: f64::from(x1),
                         start_y: f64::from(y1),
@@ -777,11 +994,13 @@ impl PhoneRuntimeBridge for DeviceRuntimePhoneBridge {
         cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<PhoneActionReceipt, TargetError>> {
         Box::pin(async move {
+            let (owner, borrow) = self.effective_owner_and_borrow();
             let receipt = self
                 .runtime
-                .execute_steps(
+                .execute_steps_with_lease_mode(
                     serial,
-                    "byok-phone-tool",
+                    owner,
+                    borrow,
                     vec![ActionStep::Type {
                         text: text.to_owned(),
                         submit: false,
@@ -801,11 +1020,13 @@ impl PhoneRuntimeBridge for DeviceRuntimePhoneBridge {
         cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<PhoneActionReceipt, TargetError>> {
         Box::pin(async move {
+            let (owner, borrow) = self.effective_owner_and_borrow();
             let receipt = self
                 .runtime
-                .execute_steps(
+                .execute_steps_with_lease_mode(
                     serial,
-                    "byok-phone-tool",
+                    owner,
+                    borrow,
                     vec![ActionStep::Key {
                         keys: vec![keycode.to_owned()],
                     }],
@@ -837,6 +1058,7 @@ struct PhoneControlHandle {
     runtime: PhoneRuntimeHandle,
     bound_serial: Arc<RwLock<Option<String>>>,
     wake: Arc<Notify>,
+    lease_owner_id: Option<String>,
 }
 
 impl SurfaceControl for PhoneControlHandle {
@@ -851,10 +1073,22 @@ impl SurfaceControl for PhoneControlHandle {
         source_size: (u32, u32),
         cancel: CancellationToken,
     ) -> SessionFuture<'_, Result<EffectReceipt, SurfaceError>> {
-        let observed_serial = match observation {
-            Some(ProviderObservation::AndroidPhone { serial, .. }) => Some(serial.clone()),
-            _ => None,
+        let (observed_serial, observed_binding, observed_dims) = match observation {
+            Some(ProviderObservation::AndroidPhone {
+                serial,
+                binding,
+                source_dims,
+                ..
+            }) => (Some(serial.clone()), binding.clone(), Some(*source_dims)),
+            _ => (None, None, None),
         };
+        let is_coord_action = matches!(
+            action,
+            SurfaceAction::Tap { .. }
+                | SurfaceAction::Swipe { .. }
+                | SurfaceAction::LongPress { .. }
+                | SurfaceAction::Scroll { .. }
+        );
         Box::pin(async move {
             let serial = match observed_serial {
                 Some(serial) => serial,
@@ -891,7 +1125,7 @@ impl SurfaceControl for PhoneControlHandle {
                                 x: f64::from(*x),
                                 y: f64::from(*y),
                                 button: MouseButton::Left,
-                                count: (*count).clamp(1, 2) as u8,
+                                count: (*count).clamp(1, u32::from(u8::MAX)) as u8,
                                 modifiers: Vec::new(),
                             }],
                             format!("phone_tap({x},{y})"),
@@ -911,7 +1145,7 @@ impl SurfaceControl for PhoneControlHandle {
                         end_x: f64::from(*x2),
                         end_y: f64::from(*y2),
                         button: MouseButton::Left,
-                        duration_ms: Some(u64::from((*duration_ms).clamp(50, 10_000))),
+                        duration_ms: Some(u64::from((*duration_ms).max(1))),
                     }],
                     "phone_swipe".to_owned(),
                 ),
@@ -919,7 +1153,7 @@ impl SurfaceControl for PhoneControlHandle {
                     vec![ActionStep::LongPress {
                         x: f64::from(*x),
                         y: f64::from(*y),
-                        duration_ms: u64::from((*duration_ms).clamp(350, 5_000)),
+                        duration_ms: u64::from((*duration_ms).max(1)),
                     }],
                     format!("phone_long_press({x},{y})"),
                 ),
@@ -966,29 +1200,75 @@ impl SurfaceControl for PhoneControlHandle {
 
             // Unified single-runtime path: every action executes strictly through
             // `DeviceRuntime` / `DeviceIpcClient` with lease & domain arbitration (no legacy bypass).
-            let owner = format!("mosaic-phone-{}", self.domain.0);
+            let (owner, borrow_existing_lease) = match self.lease_owner_id.as_deref() {
+                Some(owner) => (owner.to_owned(), true),
+                None => (format!("mosaic-phone-{}", self.domain.0), false),
+            };
+            // R4-11: Carry the exact tile-frame geometry binding for coordinate actions so
+            // rotated/stale frames trigger refresh instead of clicking wrong coordinates;
+            // `ReleaseAll` and non-coordinate actions bypass geometry checks so cleanup succeeds.
+            let (check_binding, check_dims) = if is_coord_action {
+                (observed_binding, observed_dims)
+            } else if matches!(action, SurfaceAction::ReleaseAll) {
+                (observed_binding, None)
+            } else {
+                (None, None)
+            };
             match self
                 .runtime
-                .execute_steps(&serial, &owner, steps, cancel.clone())
+                .execute_steps_with_binding(
+                    &serial,
+                    &owner,
+                    borrow_existing_lease,
+                    check_binding,
+                    check_dims,
+                    steps,
+                    cancel.clone(),
+                )
                 .await
             {
                 Ok(receipt) => {
+                    // R3-03: Surface `cleanup_unconfirmed` honestly instead of swallowing it as clean `ok: true`.
+                    if let Some(detail) = receipt
+                        .cleanup_unconfirmed
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.wake.notify_one();
+                        return Err(SurfaceError::new(
+                            "cleanup_unconfirmed",
+                            format!(
+                                "executed {} step(s) ({applied_summary}) but transient lease cleanup was unconfirmed: {detail}",
+                                receipt.completed_steps,
+                            ),
+                        ).with_delivery(receipt.delivery_status));
+                    }
                     let confirmed = matches!(
                         receipt.delivery_status,
                         DeliveryStatus::Accepted | DeliveryStatus::ExecutedWithEvidence
                     ) && receipt.error_code.is_none();
                     if confirmed {
                         self.wake.notify_one();
-                        Ok(EffectReceipt::applied(applied_summary))
+                        let mut effect = EffectReceipt::applied(applied_summary);
+                        if let Some(paste) = receipt.paste {
+                            effect.raw = Some(json!({"paste": paste}));
+                        }
+                        Ok(effect)
                     } else {
                         let code = receipt
                             .error_code
                             .unwrap_or_else(|| "execution_failed".to_owned());
                         let msg = receipt.error_message.unwrap_or(receipt.outcome);
-                        Err(SurfaceError::new(code, msg))
+                        Err(SurfaceError::new(code, msg).with_delivery(receipt.delivery_status))
                     }
                 }
-                Err(err) => Err(map_device_err_to_surface(err)),
+                Err(err) => {
+                    if matches!(err, DeviceError::StaleObservation { .. }) {
+                        self.wake.notify_one();
+                    }
+                    Err(map_device_err_to_surface(err))
+                }
             }
         })
     }
@@ -1076,23 +1356,6 @@ pub struct AndroidPhoneSource {
 }
 
 impl AndroidPhoneSource {
-    pub fn spawn(
-        source_ref: &str,
-        label: Option<String>,
-        rotation: SurfaceRotation,
-        interval: Duration,
-        read_only: bool,
-    ) -> Result<Self, String> {
-        Self::spawn_with_runtime(
-            source_ref,
-            label,
-            rotation,
-            PhoneRuntimeHandle::attach_or_local(),
-            resolve_fallback_poll_interval(interval),
-            read_only,
-        )
-    }
-
     pub fn spawn_with_device_adapter(
         source_ref: &str,
         label: Option<String>,
@@ -1118,6 +1381,26 @@ impl AndroidPhoneSource {
         runtime: PhoneRuntimeHandle,
         interval: Duration,
         read_only: bool,
+    ) -> Result<Self, String> {
+        Self::spawn_with_runtime_and_owner(
+            source_ref,
+            label,
+            rotation,
+            runtime,
+            interval,
+            read_only,
+            None,
+        )
+    }
+
+    pub fn spawn_with_runtime_and_owner(
+        source_ref: &str,
+        label: Option<String>,
+        rotation: SurfaceRotation,
+        runtime: PhoneRuntimeHandle,
+        interval: Duration,
+        read_only: bool,
+        lease_owner_id: Option<String>,
     ) -> Result<Self, String> {
         let trimmed = source_ref.trim();
         let selector = if trimmed.eq_ignore_ascii_case("phone")
@@ -1156,6 +1439,7 @@ impl AndroidPhoneSource {
             runtime: runtime.clone(),
             bound_serial: Arc::clone(&bound_serial),
             wake: Arc::clone(&wake),
+            lease_owner_id: lease_owner_id.filter(|s| !s.trim().is_empty()),
         };
 
         let task_cancel = cancel.clone();
@@ -1345,6 +1629,35 @@ impl<'a> FramePublisher<'a> {
         }
     }
 
+    fn publish_decoded(&mut self, rt: &DeviceRuntime, serial: &str, frame: &LatestDecodedFrame) {
+        let snap = rt.snapshot(&CatalogScope::default());
+        let Some(rec) = find_phone_record(&snap.records, serial) else {
+            return self.publish_offline(format!("phone '{serial}' left the catalog"));
+        };
+        let touch_dims = resolve_physical_touch_dims(
+            rec.geometry.as_ref().map_or((0, 0), |g| g.source_px),
+            (frame.video_width, frame.video_height),
+        );
+        let binding = Binding {
+            runtime_instance: snap.runtime_instance,
+            key: rec.key.clone(),
+            connection_generation: rec.connection.generation,
+            geometry_rev: rec.geometry.as_ref().map_or(0, |g| g.rev),
+        };
+        let captured_ms = cua_devices::now_unix_ms()
+            .saturating_sub(u64::try_from(frame.received_at.elapsed().as_millis()).unwrap_or(0));
+        self.publish_live(
+            strip_phone_prefix(&rec.key),
+            (*frame.rgba).clone(),
+            touch_dims,
+            Some(frame.seq),
+            Some(frame.geometry_rev),
+            Some(binding),
+            Some(captured_ms),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn publish_live(
         &mut self,
         serial: &str,
@@ -1352,20 +1665,27 @@ impl<'a> FramePublisher<'a> {
         touch_dims: (u32, u32),
         source_seq: Option<u64>,
         source_geom_rev: Option<u64>,
+        source_binding: Option<Binding>,
+        captured_at_ms: Option<u64>,
     ) {
         let geom_changed = self.last_dims.is_some_and(|prev| prev != touch_dims)
+            || self.last_live.as_ref().is_some_and(|frame| {
+                matches!(&frame.proof, ProviderObservation::AndroidPhone { binding, .. } if binding != &source_binding)
+            })
             || source_geom_rev.is_some_and(|rev| {
                 self.last_source_geom_rev > 0 && rev != self.last_source_geom_rev
             });
         let content_hash = xxhash_rust::xxh3::xxh3_64(image.as_raw());
-        // A05: Never fabricate a bumped `seq` or fresh `Instant::now()` when the incoming frame
-        // has the exact same pixels and source sequence (and neither offline nor geometry changed).
+        // Static-screen keepalive: when pixels and source sequence are unchanged (and neither
+        // offline nor geometry changed), preserve `seq` and `captured_at_ms` without bumping
+        // them while refreshing `received_at` so a live static screen never ages into `Stale`.
         if !self.was_offline
             && !geom_changed
             && self.last_live.is_some()
             && self.last_frame_hash == Some(content_hash)
             && (source_seq.is_none() || self.last_source_seq == source_seq)
         {
+            self.refresh_keepalive();
             return;
         }
         if self.was_offline {
@@ -1393,15 +1713,34 @@ impl<'a> FramePublisher<'a> {
             },
             seq: self.seq,
             received_at: Instant::now(),
+            captured_at_ms: captured_at_ms.unwrap_or_else(cua_devices::now_unix_ms),
             image: Arc::new(image),
             geometry: Arc::new(geom),
             proof: ProviderObservation::AndroidPhone {
                 serial: serial.to_owned(),
-                seq: self.seq,
+                seq: source_seq.unwrap_or(self.seq),
+                binding: source_binding,
+                source_dims: touch_dims,
             },
         });
         self.last_live = Some(Arc::clone(&frame));
         let _ = self.tx.send(Arc::new(TileState::Live(frame)));
+    }
+
+    fn refresh_keepalive(&mut self) {
+        if let Some(prev) = self.last_live.as_ref() {
+            let refreshed = Arc::new(TileFrame {
+                binding: prev.binding.clone(),
+                seq: prev.seq,
+                received_at: Instant::now(),
+                captured_at_ms: prev.captured_at_ms,
+                image: Arc::clone(&prev.image),
+                geometry: Arc::clone(&prev.geometry),
+                proof: prev.proof.clone(),
+            });
+            self.last_live = Some(Arc::clone(&refreshed));
+            let _ = self.tx.send(Arc::new(TileState::Live(refreshed)));
+        }
     }
 
     fn publish_offline(&mut self, reason: String) {
@@ -1442,45 +1781,23 @@ async fn run_unified_phone_capture_loop(
 
         let force_reconnect = retry_stream_now.swap(false, Ordering::AcqRel);
 
-        // 1. Resolve `phone:auto` honestly with ZERO silent fallback when 2+ phones are online.
+        // 1. Resolve `phone:auto` deterministically (prefer ready device, else sorted first
+        //    online phone) and pin `pinned_serial` so bound control never drifts.
         if pinned_serial.is_none() {
             match runtime.discover_phone_records(cancel.clone()).await {
                 Ok(records) => {
-                    let online: Vec<&TargetRecord> = records
-                        .iter()
-                        .filter(|r| r.presence == TargetPresence::Online)
-                        .collect();
-                    match online.len() {
-                        0 => {
-                            publisher.publish_offline("no online Android phone found".to_owned());
-                            wait_or_cancel(
-                                interval.max(Duration::from_millis(50)),
-                                &wake,
-                                &cancel,
-                            )
-                            .await;
-                            continue;
-                        }
-                        1 => {
-                            let s = target_record_to_android_record(online[0]).serial;
-                            pinned_serial = Some(s.clone());
-                            *bound_serial.write().unwrap_or_else(|e| e.into_inner()) = Some(s);
-                        }
-                        _ => {
-                            let ids: Vec<String> =
-                                online.iter().map(|r| r.key.clone()).collect();
-                            publisher.publish_offline(format!(
-                                "ambiguous Android target: multiple phones online ({}); specify phone:<serial>",
-                                ids.join(", ")
-                            ));
-                            wait_or_cancel(
-                                interval.max(Duration::from_millis(100)),
-                                &wake,
-                                &cancel,
-                            )
-                            .await;
-                            continue;
-                        }
+                    if let Some(chosen) = select_auto_phone_serial(&records) {
+                        pinned_serial = Some(chosen.clone());
+                        *bound_serial.write().unwrap_or_else(|e| e.into_inner()) = Some(chosen);
+                    } else {
+                        publisher.publish_offline("no online Android phone found".to_owned());
+                        wait_or_cancel(
+                            interval.max(Duration::from_millis(50)),
+                            &wake,
+                            &cancel,
+                        )
+                        .await;
+                        continue;
                     }
                 }
                 Err(err) => {
@@ -1514,20 +1831,7 @@ async fn run_unified_phone_capture_loop(
                 let mut last_seq = 0u64;
                 if let Some(frame) = scrcpy.latest_decoded_frame() {
                     last_seq = frame.seq;
-                    let touch_dims = rt
-                        .snapshot(&CatalogScope::default())
-                        .records
-                        .into_iter()
-                        .find(|r| r.key == key || strip_phone_prefix(&r.key) == serial.as_str())
-                        .and_then(|r| r.geometry.map(|g| g.source_px))
-                        .unwrap_or((frame.video_width, frame.video_height));
-                    publisher.publish_live(
-                        serial,
-                        (*frame.rgba).clone(),
-                        touch_dims,
-                        Some(frame.seq),
-                        Some(scrcpy.video_geometry().geometry_rev.max(frame.geometry_rev)),
-                    );
+                    publisher.publish_decoded(rt, serial, &frame);
                 }
 
                 let stream_started = Instant::now();
@@ -1559,20 +1863,7 @@ async fn run_unified_phone_capture_loop(
                                 && frame.seq > last_seq
                             {
                                 last_seq = frame.seq;
-                                let touch_dims = rt
-                                    .snapshot(&CatalogScope::default())
-                                    .records
-                                    .into_iter()
-                                    .find(|r| r.key == key || strip_phone_prefix(&r.key) == serial.as_str())
-                                    .and_then(|r| r.geometry.map(|g| g.source_px))
-                                    .unwrap_or((frame.video_width, frame.video_height));
-                                publisher.publish_live(
-                                    serial,
-                                    (*frame.rgba).clone(),
-                                    touch_dims,
-                                    Some(frame.seq),
-                                    Some(scrcpy.video_geometry().geometry_rev.max(frame.geometry_rev)),
-                                );
+                                publisher.publish_decoded(rt, serial, &frame);
                             }
                         }
                         _ = tokio::time::sleep(wait_dur) => {
@@ -1612,11 +1903,16 @@ async fn run_unified_phone_capture_loop(
                                         touch_dims,
                                         Some(obs.frame_ref.source_seq),
                                         Some(u64::from(obs.frame_ref.binding.geometry_rev)),
+                                        Some(obs.frame_ref.binding),
+                                        Some(obs.frame_ref.captured_at_ms),
                                     );
                                 }
+                            } else if publisher.last_live.is_some() {
+                                // Live scrcpy connection on a static screen: refresh `received_at`
+                                // without bumping `seq` so explicit staleness timers do not drop
+                                // an alive static phone frame to Stale.
+                                publisher.refresh_keepalive();
                             }
-                            // A05: Never overwrite `received_at` with `Instant::now()` when no
-                            // genuinely new video frame arrived from scrcpy.
                         }
                     }
                 }
@@ -1659,6 +1955,8 @@ async fn run_unified_phone_capture_loop(
                         touch_dims,
                         Some(obs.frame_ref.source_seq),
                         Some(u64::from(obs.frame_ref.binding.geometry_rev)),
+                        Some(obs.frame_ref.binding),
+                        Some(obs.frame_ref.captured_at_ms),
                     );
                 }
                 Err(err) => {
@@ -1822,6 +2120,98 @@ mod tests {
         (addr, pkts, kill_tx)
     }
 
+    #[tokio::test]
+    async fn w3b_r4_11_rotation_keeps_release_on_catalog_binding() {
+        let (addr, _packets, _kill) = spawn_dual_socket_mock(false).await;
+        let (adb, _) = TestMockAdb::new(|args| {
+            if args.first().map(String::as_str) == Some("devices") {
+                return ok_adb("List of devices attached\nROT_01\tdevice model:Mi14\n");
+            }
+            if args.iter().any(|s| s == "size") {
+                return ok_adb("Physical size: 1080x2400\n");
+            }
+            ok_adb("")
+        });
+        let session = Arc::new(
+            ScrcpyV4Session::connect_dual_socket_tcp(
+                "ROT_01",
+                addr,
+                ScrcpyLaunchConfig::active_control(),
+                Duration::from_secs(3),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap(),
+        );
+        let adapter = Arc::new(AndroidDeviceAdapter::with_adb_client(adb.clone()));
+        adapter.attach_scrcpy_session_for_test("phone:ROT_01", "ROT_01", adb, session.clone());
+        let runtime = PhoneRuntimeHandle::from_android_adapter(adapter.clone());
+        let rt = runtime.in_process_runtime().unwrap();
+        rt.refresh_adapter("android-phone", CancellationToken::new())
+            .await
+            .unwrap();
+        let original = rt.current_binding("phone:ROT_01").unwrap();
+        assert_eq!(original.geometry_rev, 1);
+        let src = AndroidPhoneSource::spawn_with_runtime(
+            "phone:ROT_01",
+            None,
+            SurfaceRotation::Deg0,
+            runtime.clone(),
+            Duration::from_secs(60),
+            false,
+        )
+        .unwrap();
+        adapter.notify_display_rotation("phone:ROT_01", 180).unwrap();
+        assert!(session.video_geometry().geometry_rev > 1);
+        assert_eq!(rt.current_binding("phone:ROT_01").unwrap(), original);
+        let ctrl = src.control().unwrap();
+        let stale = ctrl
+            .execute(
+                SurfaceAction::Tap {
+                    x: 7,
+                    y: 9,
+                    button: "left".into(),
+                    count: 1,
+                },
+                Some(&ProviderObservation::AndroidPhone {
+                    serial: "ROT_01".into(),
+                    seq: 1,
+                    binding: Some(original.clone()),
+                    source_dims: (1080, 2400),
+                }),
+                (1080, 2400),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(stale.code, "stale_observation");
+        assert!(
+            ctrl.execute(SurfaceAction::ReleaseAll, None, (1080, 2400), CancellationToken::new())
+                .await
+                .unwrap()
+                .accepted
+        );
+        let mut obsolete = original;
+        obsolete.connection_generation += 1;
+        let failed = ctrl
+            .execute(
+                SurfaceAction::ReleaseAll,
+                Some(&ProviderObservation::AndroidPhone {
+                    serial: "ROT_01".into(),
+                    seq: 1,
+                    binding: Some(obsolete),
+                    source_dims: (1080, 2400),
+                }),
+                (1080, 2400),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(failed.code, "stale_observation");
+        src.shutdown().await;
+        session.shutdown().await;
+    }
+
     #[test]
     fn key_mapping_distinguishes_backspace_and_forward_delete() {
         assert_eq!(map_skydive_key_to_android("backspace"), "KEYCODE_DEL");
@@ -1932,7 +2322,7 @@ mod tests {
             )
             .await
             .expect_err("concurrent Mosaic/Operator write while CLI holds lease MUST fail");
-        assert_eq!(conflict.code, "human_takeover_active");
+        assert_eq!(conflict.code, "resource_busy");
         rt.release_lease(cli_lease.lease_id)
             .await
             .expect("release CLI lease");
@@ -2087,7 +2477,7 @@ mod tests {
                         button: cua_contract::MouseButton::Left,
                     }],
                     observe_after: false,
-                    override_soft_takeover: false,
+                    override_human_takeover: Some(false),
                 },
                 CancellationToken::new(),
             )
@@ -2110,7 +2500,7 @@ mod tests {
                     coordinate_mode: CoordinateMode::TargetPixels,
                     steps: vec![ActionStep::ReleaseAll],
                     observe_after: false,
-                    override_soft_takeover: false,
+                    override_human_takeover: Some(false),
                 },
                 CancellationToken::new(),
             )
@@ -2129,14 +2519,28 @@ mod tests {
 
     #[tokio::test]
     async fn unified_r2_a01_auto_ambiguity_does_not_pick_first_and_disconnect_does_not_drift() {
-        let (adb, _) = TestMockAdb::new(|args| {
+        let mut png_bytes = Vec::new();
+        let img = RgbaImage::from_pixel(16, 16, image::Rgba([11, 22, 33, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .expect("encode png");
+        let (adb, _) = TestMockAdb::new(move |args| {
             if args.first().map(String::as_str) == Some("devices") {
+                // Intentionally unsorted order (PHONE_B first) to verify deterministic sorted selection.
                 return ok_adb(
-                    "List of devices attached\nPHONE_A\tdevice model:Mi12S\nPHONE_B\tdevice model:Mi14\n",
+                    "List of devices attached\nPHONE_B\tdevice model:Mi14\nPHONE_A\tdevice model:Mi12S\n",
                 );
             }
             if args.iter().any(|a| a == "size") {
                 return ok_adb("Physical size: 1080x2400\n");
+            }
+            if args.iter().any(|a| a == "screencap") {
+                return Ok(AdbCommandOutput {
+                    status_code: Some(0),
+                    stdout: png_bytes.clone(),
+                    stderr: String::new(),
+                    stdout_exceeded_limit: false,
+                });
             }
             ok_adb("")
         });
@@ -2155,12 +2559,12 @@ mod tests {
 
         let mut rx = src.latest();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        let mut saw_ambiguous = false;
+        let mut bound_serial = None;
         while tokio::time::Instant::now() < deadline {
-            if let TileState::Offline { ref reason, .. } = **rx.borrow()
-                && reason.contains("ambiguous")
+            if let TileState::Live(ref frame) = **rx.borrow()
+                && let ProviderObservation::AndroidPhone { ref serial, .. } = frame.proof
             {
-                saw_ambiguous = true;
+                bound_serial = Some(serial.clone());
                 break;
             }
             if tokio::time::timeout(Duration::from_millis(200), rx.changed())
@@ -2170,15 +2574,34 @@ mod tests {
                 break;
             }
         }
-        assert!(
-            saw_ambiguous,
-            "phone:auto with 2 online phones MUST report ambiguous offline instead of picking first phone"
+        assert_eq!(
+            bound_serial.as_deref(),
+            Some("PHONE_A"),
+            "phone:auto with multiple online phones must deterministically select & pin sorted first online serial"
         );
         src.shutdown().await;
     }
 
-    #[tokio::test]
-    async fn unified_r2_a01_a04_a05_config_toml_ipc_clipboard_honesty_and_frame_dedup() {
+    struct ClipboardFixture {
+        tmp: tempfile::TempDir,
+        session: Arc<ScrcpyV4Session>,
+        cancel: CancellationToken,
+        server: tokio::task::JoinHandle<std::io::Result<()>>,
+        clipboard: Arc<Mutex<String>>,
+        writes: Arc<Mutex<Vec<(String, bool)>>>,
+        consume: Arc<Notify>,
+        editor: watch::Receiver<String>,
+    }
+
+    impl ClipboardFixture {
+        async fn shutdown(self) {
+            self.cancel.cancel();
+            tokio::time::timeout(Duration::from_secs(2), self.server).await.unwrap().unwrap().unwrap();
+            self.session.shutdown().await;
+        }
+    }
+
+    async fn clipboard_fixture(policy: cua_devices_android::input::ClipboardRestorePolicy) -> ClipboardFixture {
         use cua_devices::ipc::DeviceIpcServer;
         use cua_devices_android::scrcpy::protocol::{ControlMsgType, DeviceMsgType};
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -2202,7 +2625,15 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr_ack = listener.local_addr().expect("addr");
-        let (_kill_tx, mut kill_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_cancel = CancellationToken::new();
+        let stop = server_cancel.clone();
+        let clipboard = Arc::new(Mutex::new(String::from("saved")));
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let consume = Arc::new(Notify::new());
+        let (editor_tx, editor) = watch::channel(String::new());
+        let phone_clipboard = clipboard.clone();
+        let set_log = writes.clone();
+        let process_paste = consume.clone();
         tokio::spawn(async move {
             let Ok((mut vs, _)) = listener.accept().await else {
                 return;
@@ -2222,11 +2653,17 @@ mod tests {
             sess[8..12].copy_from_slice(&2400u32.to_be_bytes());
             let _ = vs.write_all(&sess).await;
 
+            let mut paste_pending = false;
             loop {
                 let mut typ = [0u8; 1];
                 let n = tokio::select! {
                     biased;
-                    _ = &mut kill_rx => break,
+                    _ = stop.cancelled() => break,
+                    _ = process_paste.notified(), if paste_pending => {
+                        paste_pending = false;
+                        editor_tx.send_replace(phone_clipboard.lock().unwrap().clone());
+                        continue;
+                    }
                     r = cs.read_exact(&mut typ) => r,
                 };
                 if n.is_err() {
@@ -2243,6 +2680,10 @@ mod tests {
                     if cs.read_exact(&mut body).await.is_err() {
                         break;
                     }
+                    let text = String::from_utf8(body).unwrap();
+                    paste_pending = h[8] != 0;
+                    *phone_clipboard.lock().unwrap() = text.clone();
+                    set_log.lock().unwrap().push((text, paste_pending));
                     let mut ack = [0u8; 9];
                     ack[0] = DeviceMsgType::AckClipboard as u8;
                     ack[1..9].copy_from_slice(&seq.to_be_bytes());
@@ -2252,7 +2693,10 @@ mod tests {
                     if cs.read_exact(&mut rest).await.is_err() {
                         break;
                     }
-                    let resp = [DeviceMsgType::Clipboard as u8, 0, 0, 0, 0];
+                    let current = phone_clipboard.lock().unwrap().clone();
+                    let mut resp = vec![DeviceMsgType::Clipboard as u8];
+                    resp.extend_from_slice(&(current.len() as u32).to_be_bytes());
+                    resp.extend_from_slice(current.as_bytes());
                     let _ = cs.write_all(&resp).await;
                 } else {
                     break;
@@ -2273,7 +2717,7 @@ mod tests {
         );
         let mut fast_cfg = cua_devices::AndroidAdapterConfig::default();
         fast_cfg.humanize_profile = cua_devices_android::input::HumanizeProfile::Fast;
-        fast_cfg.clipboard_restore = cua_devices_android::input::ClipboardRestorePolicy::Off;
+        fast_cfg.clipboard_restore = policy;
         let dev_adapter = Arc::new(AndroidDeviceAdapter::with_adb_client_and_config(
             adb.clone(),
             fast_cfg,
@@ -2296,7 +2740,6 @@ mod tests {
             std::process::id(),
             CALL_SEQ.fetch_add(1, Ordering::Relaxed)
         );
-        let server_cancel = CancellationToken::new();
         let server_handle = DeviceIpcServer::new(
             std::path::PathBuf::from(&endpoint),
             Arc::clone(&daemon_rt),
@@ -2308,24 +2751,114 @@ mod tests {
 
         let rt_file = crate::device_runtime_file::resolve_device_runtime_file_path(&cfg_path);
         std::fs::create_dir_all(rt_file.parent().unwrap()).expect("mkdir run");
-        std::fs::write(
-            &rt_file,
-            serde_json::to_string(&crate::device_runtime_file::DeviceIpcRuntimeDiscovery {
-                schema_version: 1,
-                endpoint: endpoint.clone(),
-                protocol_version: 1,
-                runtime_instance: daemon_rt.runtime_instance().to_string(),
-                pid: std::process::id(),
-                host_token: "r2-host-token".to_owned(),
-            })
-            .unwrap(),
-        )
-        .expect("write runtime discovery");
+        let desc = crate::device_runtime_file::DeviceRuntimeDescriptor {
+            schema_version: 1,
+            started_at_ms: cua_devices::now_unix_ms(),
+            endpoint: endpoint.clone(),
+            transport: if cfg!(windows) { "named_pipe" } else { "unix_socket" }.to_owned(),
+            token: None,
+            host_token: Some("r2-host-token".to_owned()),
+            runtime_instance: daemon_rt.runtime_instance(),
+            pid: std::process::id(),
+            protocol_version: 1,
+            capabilities: Vec::new(),
+            config_path: Some(cfg_path.to_string_lossy().into_owned()),
+        };
+        desc.write_atomic(&rt_file).expect("write runtime discovery");
+        ClipboardFixture {
+            tmp, session: sess_ack, cancel: server_cancel, server: server_handle,
+            clipboard, writes, consume, editor,
+        }
+    }
 
-        let attached = PhoneRuntimeHandle::attach_for_config(&cfg_path, false);
+    impl ClipboardFixture {
+        async fn cli_act(&self, actions: Value) -> Result<Value, crate::error::Error> {
+            use crate::cua_cli::{ActArgs, CliTargetState, execute_device_runtime_act, resolve_act_actions};
+            use clap::Parser;
+            #[derive(Parser)]
+            struct Act {
+                #[command(flatten)]
+                args: ActArgs,
+            }
+            let target = "phone:IPC_PHONE_01";
+            let args = Act::try_parse_from(["act", "--target", target, "--actions", &actions.to_string()]).unwrap().args;
+            let steps = resolve_act_actions(&args)?;
+            let main_pipe = std::path::PathBuf::from(format!(r"\\.\pipe\no-e1-{}", uuid::Uuid::new_v4()));
+            execute_device_runtime_act(target, &steps, &CliTargetState::default(), &args, &main_pipe,
+                Some(&self.tmp.path().join("config.toml"))).await
+        }
+
+        async fn read_editor(&mut self, expected: &str) {
+            assert_eq!(*self.clipboard.lock().unwrap(), expected);
+            self.consume.notify_one();
+            tokio::time::timeout(Duration::from_secs(2), self.editor.changed()).await.unwrap().unwrap();
+            assert_eq!(*self.editor.borrow(), expected);
+        }
+    }
+
+    async fn check_stopped_paste(actions: Value, text: &str, completed: usize) {
+        let mut phone = clipboard_fixture(cua_devices_android::input::ClipboardRestorePolicy::IfUnchanged).await;
+        let detail = phone.cli_act(actions).await.unwrap_err().to_string();
+        assert!(detail.contains("text_paste_needs_visual_verification"), "{detail}");
+        assert!(detail.contains(&format!("completed_steps={completed}")), "{detail}");
+        assert_eq!(*phone.writes.lock().unwrap(), [(text.to_owned(), true)]);
+        assert!(phone.editor.borrow().is_empty());
+        phone.read_editor(text).await;
+        let raw = detail.split_once("; paste=").unwrap().1;
+        let paste = serde_json::Deserializer::from_str(raw).into_iter::<Value>().next().unwrap().unwrap();
+        assert_eq!(paste["step_index"], 0);
+        let confirm = |p: &Value| json!([{"kind":"confirm_paste", "paste":p, "consumed":true}]);
+        let mut wrong = paste.clone();
+        wrong["step_index"] = json!(completed + 1);
+        assert!(phone.cli_act(confirm(&wrong)).await.unwrap_err().to_string().contains("stale_paste"));
+        assert_eq!(phone.writes.lock().unwrap().len(), 1);
+        let restored = phone.cli_act(confirm(&paste)).await.unwrap();
+        assert_eq!(restored["ok"], true);
+        assert_eq!(*phone.clipboard.lock().unwrap(), "saved");
+        assert_eq!(phone.writes.lock().unwrap()[1], ("saved".into(), false));
+
+        let no_paste = phone.cli_act(json!([
+            {"kind":"click","x":10,"y":20,"button":"right"}, {"kind":"type","text":"未投递"}
+        ])).await.unwrap_err().to_string();
+        assert!(no_paste.contains("unsupported_touch_modifier") && !no_paste.contains("paste="), "{no_paste}");
+        let normal = phone.cli_act(json!([{"kind":"type","text":"己"}])).await.unwrap();
+        phone.read_editor("己").await;
+        let tag = &normal["paste"];
+        assert_eq!(tag["call_id"], normal["call_id"]);
+        assert!(crate::cua_cli::parse_actions_spec(&json!([{"kind":"confirm_paste","paste":tag,"consume":true}]).to_string()).is_err());
+        *phone.clipboard.lock().unwrap() = "third".into();
+        let skipped = phone.cli_act(confirm(tag)).await.unwrap_err().to_string();
+        assert!(skipped.contains("clipboard_user_modified"), "{skipped}");
+        assert_eq!(*phone.clipboard.lock().unwrap(), "third");
+        assert_eq!(phone.writes.lock().unwrap().len(), 3);
+        phone.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn r3_01_cli_submit_deferral_returns_dispatched_type() {
+        check_stopped_paste(json!([
+            {"kind":"type","text":"乙","submit":true}, {"kind":"type","text":"丙"}
+        ]), "乙", 0).await;
+    }
+
+    #[tokio::test]
+    async fn r3_01_cli_enter_deferral_returns_dispatched_type() {
+        check_stopped_paste(json!([
+            {"kind":"type","text":"丁"}, {"kind":"key","key":"Enter"}, {"kind":"type","text":"戊"}
+        ]), "丁", 1).await;
+    }
+
+    #[tokio::test]
+    async fn unified_r2_a01_a04_a05_config_toml_ipc_clipboard_honesty_and_frame_dedup() {
+        let fixture = clipboard_fixture(cua_devices_android::input::ClipboardRestorePolicy::Off).await;
+        let tmp = &fixture.tmp;
+        let cfg_path = tmp.path().join("config.toml");
+        let attached = PhoneRuntimeHandle::open_or_attach_with_config(&cfg_path, false)
+            .await
+            .expect("open_or_attach_with_config must attach to live IPC daemon");
         assert!(
-            matches!(attached, PhoneRuntimeHandle::Ipc(_)),
-            "attach_for_config must attach to external IPC daemon discovered from config.toml"
+            attached.is_ipc(),
+            "open_or_attach_with_config must attach to external IPC daemon discovered from config.toml"
         );
         assert!(
             !tmp.path().join("deskdive.toml").exists(),
@@ -2371,40 +2904,869 @@ mod tests {
             "ACKed clipboard paste must not include error_code: {text_res}"
         );
 
-        // 3. A05: FramePublisher MUST NOT fabricate bumped `seq` or overwrite `received_at` when
-        //    receiving an identical image & source_seq.
+        // 3. Static-screen keepalive: FramePublisher MUST keep `seq` unchanged while
+        //    refreshing `received_at` when receiving identical pixels so static phone screens
+        //    never age into `Stale`.
         let sid = SurfaceId::new("phone:IPC_PHONE_01");
         let dom = ControlDomain::new("android:IPC_PHONE_01");
         let (tx, rx) = watch::channel(Arc::new(TileState::Starting));
         let mut pubr = FramePublisher::new(&sid, &dom, SurfaceRotation::Deg0, &tx);
         let img1 = RgbaImage::from_pixel(16, 16, image::Rgba([10, 20, 30, 255]));
-        pubr.publish_live("IPC_PHONE_01", img1.clone(), (1080, 2400), Some(7), Some(1));
+        pubr.publish_live("IPC_PHONE_01", img1.clone(), (1080, 2400), Some(7), Some(1), None, None);
         let first = match &**rx.borrow() {
             TileState::Live(f) => Arc::clone(f),
             other => panic!("expected Live, got {other:?}"),
         };
         tokio::time::sleep(Duration::from_millis(20)).await;
-        pubr.publish_live("IPC_PHONE_01", img1, (1080, 2400), Some(7), Some(1));
+        pubr.publish_live("IPC_PHONE_01", img1, (1080, 2400), Some(7), Some(1), None, None);
         let after_dup = match &**rx.borrow() {
             TileState::Live(f) => Arc::clone(f),
             other => panic!("expected Live, got {other:?}"),
         };
         assert_eq!(after_dup.seq, first.seq, "duplicate frame must NOT bump seq");
-        assert_eq!(
-            after_dup.received_at, first.received_at,
-            "duplicate frame must NOT fabricate new received_at"
+        assert!(
+            after_dup.received_at > first.received_at,
+            "duplicate static frame MUST refresh received_at keepalive timestamp"
         );
 
         let img2 = RgbaImage::from_pixel(16, 16, image::Rgba([90, 80, 70, 255]));
-        pubr.publish_live("IPC_PHONE_01", img2, (1080, 2400), Some(8), Some(1));
+        pubr.publish_live("IPC_PHONE_01", img2, (1080, 2400), Some(8), Some(1), None, None);
         let second = match &**rx.borrow() {
             TileState::Live(f) => Arc::clone(f),
             other => panic!("expected Live, got {other:?}"),
         };
         assert_eq!(second.seq, 8, "changed frame must advance seq");
 
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn operator_lease_borrow_phone_in_process_and_ipc_skydive_and_byok() {
+        use cua_contract::{DomainArbiter as _, DomainReservation, PhysicalDomainKey};
+        use cua_devices::ipc::DeviceIpcServer;
+        use cua_devices::{ActorOrigin, ControlKind};
+        use cua_targets::TargetToolRunner as _;
+
+        let serial = "OP_PHONE_01";
+        let phone_key = format!("phone:{serial}");
+        let phone_domain = PhysicalDomainKey::Phone(serial.to_owned());
+        let operator_owner = "operator:61b569ff-e144-4802-aa73-1361ef7facb2";
+
+        let (addr, pkts, _kill) = spawn_dual_socket_mock(false).await;
+        let (adb, _adb_calls) = TestMockAdb::new(|args| {
+            if args.first().map(String::as_str) == Some("devices") {
+                return ok_adb("List of devices attached\nOP_PHONE_01\tdevice model:Mi12SUltra\n");
+            }
+            if args.iter().any(|a| a == "size") {
+                return ok_adb("Physical size: 1080x2400\n");
+            }
+            ok_adb("")
+        });
+        let sess = Arc::new(
+            ScrcpyV4Session::connect_dual_socket_tcp(
+                serial,
+                addr,
+                ScrcpyLaunchConfig::active_control(),
+                Duration::from_secs(3),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("connect mock scrcpy"),
+        );
+        let mut fast_cfg = cua_devices::AndroidAdapterConfig::default();
+        fast_cfg.humanize_profile = cua_devices_android::input::HumanizeProfile::Fast;
+        let dev_adapter = Arc::new(AndroidDeviceAdapter::with_adb_client_and_config(
+            adb.clone(),
+            fast_cfg,
+        ));
+        dev_adapter.attach_scrcpy_session_for_test(
+            &phone_key,
+            serial,
+            adb,
+            Arc::clone(&sess),
+        );
+
+        let daemon_rt = DeviceRuntime::new_in_memory();
+        daemon_rt.register_android_adapter(Arc::clone(&dev_adapter));
+        daemon_rt
+            .refresh_adapter("android-phone", CancellationToken::new())
+            .await
+            .expect("refresh android adapter");
+
+        // Spin up real cross-process DeviceIpcServer bound to the same DeviceRuntime / arbiter.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg_path = tmp.path().join("config.toml");
+        std::fs::write(&cfg_path, "").expect("write config");
+        let endpoint = format!(
+            "\\\\.\\pipe\\kikidive-op-lease-phone-{}-{}",
+            std::process::id(),
+            CALL_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let server_cancel = CancellationToken::new();
+        let server_handle = DeviceIpcServer::new(
+            std::path::PathBuf::from(&endpoint),
+            Arc::clone(&daemon_rt),
+            server_cancel.clone(),
+        )
+        .with_host_control_token("op-phone-host-token")
+        .spawn()
+        .expect("spawn device IPC server");
+        let rt_file = crate::device_runtime_file::resolve_device_runtime_file_path(&cfg_path);
+        std::fs::create_dir_all(rt_file.parent().unwrap()).expect("mkdir run");
+        let desc = crate::device_runtime_file::DeviceRuntimeDescriptor {
+            schema_version: 1,
+            started_at_ms: cua_devices::now_unix_ms(),
+            endpoint: endpoint.clone(),
+            transport: if cfg!(windows) { "named_pipe" } else { "unix_socket" }.to_owned(),
+            token: None,
+            host_token: Some("op-phone-host-token".to_owned()),
+            runtime_instance: daemon_rt.runtime_instance(),
+            pid: std::process::id(),
+            protocol_version: 1,
+            capabilities: Vec::new(),
+            config_path: Some(cfg_path.to_string_lossy().into_owned()),
+        };
+        desc.write_atomic(&rt_file).expect("write discovery");
+
+        let inproc_handle = PhoneRuntimeHandle::InProcess(Arc::clone(&daemon_rt));
+        let ipc_handle = PhoneRuntimeHandle::open_or_attach_with_config(&cfg_path, false)
+            .await
+            .expect("attach to live IPC daemon");
+        assert!(ipc_handle.is_ipc());
+
+        let total_rx_bytes = || -> usize { pkts.lock().unwrap().iter().map(Vec::len).sum() };
+        let wait_rx_gt = |prev: usize| {
+            let pkts = Arc::clone(&pkts);
+            async move {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        let cur: usize = pkts.lock().unwrap().iter().map(Vec::len).sum();
+                        if cur > prev {
+                            return cur;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("expected scrcpy control bytes on receiver")
+            }
+        };
+
+        // Simulate `operator_v2.rs:302` holding the outer write grant on the shared arbiter.
+        let arbiter = daemon_rt.arbiter().as_contract();
+        let outer = arbiter
+            .try_acquire(
+                operator_owner,
+                &[DomainReservation::write(phone_domain.clone())],
+            )
+            .expect("operator acquires outer phone write grant");
+
+        // 1. Positive (SkyDive AndroidPhoneSource In-Process + IPC): 2 consecutive actions + ReleaseAll succeed and keep outer grant alive.
+        for (label, handle) in [("inproc", inproc_handle.clone()), ("ipc", ipc_handle.clone())] {
+            let src = AndroidPhoneSource::spawn_with_runtime_and_owner(
+                &phone_key,
+                Some(format!("OpPhone-{label}")),
+                SurfaceRotation::Deg0,
+                handle,
+                Duration::from_secs(60),
+                false,
+                Some(operator_owner.to_owned()),
+            )
+            .expect("spawn phone source with operator owner");
+            let ctrl = src.control().expect("writable phone control");
+
+            let before1 = total_rx_bytes();
+            let tap1 = ctrl
+                .execute(
+                    SurfaceAction::Tap {
+                        x: 300,
+                        y: 600,
+                        button: "left".to_owned(),
+                        count: 1,
+                    },
+                    None,
+                    (1080, 2400),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{label} tap1 failed: {e:?}"));
+            assert!(tap1.accepted);
+            let after1 = wait_rx_gt(before1).await;
+
+            let key2 = ctrl
+                .execute(
+                    SurfaceAction::Key {
+                        key: "Back".to_owned(),
+                    },
+                    None,
+                    (1080, 2400),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{label} key2 failed: {e:?}"));
+            assert!(key2.accepted);
+            let _after2 = wait_rx_gt(after1).await;
+
+            let rel = ctrl
+                .execute(
+                    SurfaceAction::ReleaseAll,
+                    None,
+                    (1080, 2400),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{label} ReleaseAll failed: {e:?}"));
+            assert!(rel.accepted);
+
+            // Outer grant MUST STILL be active!
+            let (gid, _, _) = arbiter
+                .active_grant_for_owner(operator_owner, std::slice::from_ref(&phone_domain))
+                .expect("query outer grant")
+                .expect("outer grant must remain active after SkyDive actions + ReleaseAll");
+            assert_eq!(gid, outer.grant_id);
+            src.shutdown().await;
+        }
+
+        // 2. Positive (BYOK DeviceRuntimePhoneBridge In-Process + IPC): tap + keyevent succeed and keep outer grant alive.
+        for (label, handle) in [("inproc", inproc_handle.clone()), ("ipc", ipc_handle.clone())] {
+            let byok = AndroidPhoneAdapter::from_runtime_bridge(Arc::new(
+                DeviceRuntimePhoneBridge::new(handle)
+                    .with_lease_owner(Some(operator_owner.to_owned())),
+            ));
+            let before = total_rx_bytes();
+            let tap_res = byok
+                .invoke(
+                    "phone_tap",
+                    json!({"serial": serial, "x": 400, "y": 800}),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{label} BYOK tap failed: {e:?}"));
+            assert_eq!(tap_res["ok"], json!(true), "{label} BYOK tap: {tap_res}");
+            let after = wait_rx_gt(before).await;
+
+            let key_res = byok
+                .invoke(
+                    "phone_keyevent",
+                    json!({"serial": serial, "keycode": "KEYCODE_BACK"}),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{label} BYOK keyevent failed: {e:?}"));
+            assert_eq!(key_res["ok"], json!(true), "{label} BYOK key: {key_res}");
+            let _ = wait_rx_gt(after).await;
+
+            assert!(
+                arbiter.has_active_write(&phone_domain),
+                "outer grant must stay active after {label} BYOK actions"
+            );
+        }
+
+        // 3. Negative 1 (Cross-owner mutex): standalone / other-operator writers MUST be rejected with `resource_busy` (0 writes).
+        let other_src = AndroidPhoneSource::spawn_with_runtime_and_owner(
+            &phone_key,
+            Some("OtherOp".to_owned()),
+            SurfaceRotation::Deg0,
+            ipc_handle.clone(),
+            Duration::from_secs(60),
+            false,
+            Some("operator:other-task-id".to_owned()),
+        )
+        .expect("spawn other owner source");
+        let standalone_src = AndroidPhoneSource::spawn_with_runtime(
+            &phone_key,
+            Some("Standalone".to_owned()),
+            SurfaceRotation::Deg0,
+            inproc_handle.clone(),
+            Duration::from_secs(60),
+            false,
+        )
+        .expect("spawn standalone source");
+        let op_ipc_src = AndroidPhoneSource::spawn_with_runtime_and_owner(
+            &phone_key,
+            Some("OpAfterRevoke".to_owned()),
+            SurfaceRotation::Deg0,
+            ipc_handle.clone(),
+            Duration::from_secs(60),
+            false,
+            Some(operator_owner.to_owned()),
+        )
+        .expect("spawn op ipc source");
+        // Let initial passive/observe startup packets (e.g. 1-byte ResetVideo) settle before measuring write delta.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let other_ctrl = other_src.control().expect("other ctrl");
+        let bytes_before_conflict = total_rx_bytes();
+        let conflict = other_ctrl
+            .execute(
+                SurfaceAction::Key {
+                    key: "Home".to_owned(),
+                },
+                None,
+                (1080, 2400),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("other operator owner must be rejected while outer grant is held");
+        assert_eq!(conflict.code, "resource_busy");
+
+        let standalone_conflict = standalone_src
+            .control()
+            .expect("standalone ctrl")
+            .execute(
+                SurfaceAction::Key {
+                    key: "Home".to_owned(),
+                },
+                None,
+                (1080, 2400),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("standalone writer must be rejected while outer grant is held");
+        assert_eq!(standalone_conflict.code, "resource_busy");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            total_rx_bytes(),
+            bytes_before_conflict,
+            "rejected cross-owner writes must send 0 bytes to scrcpy receiver"
+        );
+        other_src.shutdown().await;
+        standalone_src.shutdown().await;
+
+        // 4. Negative 2 (HumanTakeover & EmergencyStop immediate revocation): same operator owner MUST be rejected with 0 writes.
+        let op_ipc_ctrl = op_ipc_src.control().expect("op ipc ctrl");
+
+        daemon_rt
+            .takeover(
+                &phone_key,
+                ActorOrigin::Human,
+                ControlKind::ManualLock,
+                "human",
+                Some("human_override".to_owned()),
+            )
+            .await
+            .expect("engage human takeover");
+        let bytes_before_takeover = total_rx_bytes();
+        let takeover_err = op_ipc_ctrl
+            .execute(
+                SurfaceAction::Key {
+                    key: "Back".to_owned(),
+                },
+                None,
+                (1080, 2400),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("same operator owner must fail immediately after human takeover");
+        assert!(
+            matches!(
+                takeover_err.code.as_str(),
+                "epoch_revoked" | "human_takeover_active"
+            ),
+            "unexpected error after human takeover: {takeover_err:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            total_rx_bytes(),
+            bytes_before_takeover,
+            "write rejected by human takeover must send 0 bytes to receiver"
+        );
+
+        // Release takeover, re-acquire outer grant, then engage EmergencyStop -> emergency_stop_latched (0 writes).
+        daemon_rt
+            .release_takeover(&phone_key, ActorOrigin::Human, None)
+            .await
+            .expect("release takeover");
+        let _outer2 = arbiter
+            .try_acquire(
+                operator_owner,
+                &[DomainReservation::write(phone_domain.clone())],
+            )
+            .expect("reacquire outer grant");
+        daemon_rt
+            .emergency_stop("phone_operator_lease_estop".to_owned())
+            .await;
+        let bytes_before_estop = total_rx_bytes();
+        let estop_err = op_ipc_ctrl
+            .execute(
+                SurfaceAction::Key {
+                    key: "Back".to_owned(),
+                },
+                None,
+                (1080, 2400),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("same operator owner must fail immediately after emergency stop");
+        assert_eq!(estop_err.code, "emergency_stop_latched");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            total_rx_bytes(),
+            bytes_before_estop,
+            "write rejected by emergency stop must send 0 bytes to receiver"
+        );
+
+        op_ipc_src.shutdown().await;
         server_cancel.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
-        sess_ack.shutdown().await;
+        sess.shutdown().await;
+    }
+
+    mod recording {
+        use super::*;
+        use cua_devices::{
+            AdapterConnectOutput, AdapterObserveOutput, AdapterStepOutcome, CapabilityState, ConnectionState, ControlState,
+            DeviceAdapter, FrameTransform, TargetGeometry, TargetOrigin, WriteFence,
+        };
+
+        struct RecordingPhoneAdapter {
+            steps: Arc<Mutex<Vec<ActionStep>>>,
+            obs_seq: AtomicU64,
+            png: Vec<u8>,
+            fail_release: bool,
+            uncertain: bool,
+        }
+
+        fn rec_geom() -> TargetGeometry {
+            TargetGeometry {
+                rev: 1,
+                source_px: (1080, 2400),
+                logical_px: (1080, 2400),
+                origin_px: (0, 0),
+                crop: None,
+                content_rect: cua_contract::Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1080,
+                    height: 2400,
+                },
+                rotation: 0,
+                dpi: 96.0,
+                display_id: None,
+            }
+        }
+
+        impl DeviceAdapter for RecordingPhoneAdapter {
+            fn adapter_id(&self) -> &'static str {
+                "android-phone"
+            }
+
+            fn owns_target(&self, target_key: &str) -> bool {
+                target_key == "phone:REC_01"
+            }
+
+            fn discover_targets(
+                &self,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'_, Result<Vec<TargetRecord>, DeviceError>> {
+                Box::pin(async {
+                    Ok(vec![TargetRecord {
+                        key: "phone:REC_01".to_owned(),
+                        aliases: Vec::new(),
+                        kind: DeviceKind::AndroidPhone,
+                        label: "RecPhone".to_owned(),
+                        origin: TargetOrigin::Discovered,
+                        saved: false,
+                        endpoints: Vec::new(),
+                        presence: TargetPresence::Online,
+                        connection: ConnectionState {
+                            phase: ConnectionPhase::Ready,
+                            generation: 1,
+                            live_ref: Some("rec-live".to_owned()),
+                            transport: Some("adb".to_owned()),
+                            reason: None,
+                        },
+                        caps: CapabilityState {
+                            supported: vec!["observe".into(), "act".into()],
+                            usable: vec!["observe".into(), "act".into()],
+                            blocked_by: Default::default(),
+                        },
+                        last_verified_at_ms: Some(cua_contract::now_unix_ms()),
+                        stale_since_ms: None,
+                        geometry: Some(rec_geom()),
+                        input_domains: vec![cua_contract::PhysicalDomainKey::Phone("REC_01".to_owned())],
+                        control: ControlState::default(),
+                        revision: 1,
+                    }])
+                })
+            }
+
+            fn connect(
+                &self,
+                _target_key: &str,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'_, Result<AdapterConnectOutput, DeviceError>> {
+                Box::pin(async {
+                    Err(DeviceError::UnsupportedCapability {
+                        capability: "connect".to_owned(),
+                    })
+                })
+            }
+
+            fn disconnect(&self, _target_key: &str, _cancel: CancellationToken) -> BoxFuture<'_, Result<(), DeviceError>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn observe(
+                &self,
+                _target_key: &str,
+                _options: &ObserveOptions,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'_, Result<AdapterObserveOutput, DeviceError>> {
+                let seq = self.obs_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                let bytes = self.png.clone();
+                Box::pin(async move {
+                    Ok(AdapterObserveOutput {
+                        observation_id: seq,
+                        source_seq: 1,
+                        captured_at_ms: cua_contract::now_unix_ms(),
+                        encoding: FrameEncoding::Png,
+                        width: 16,
+                        height: 16,
+                        geometry: rec_geom(),
+                        bytes: Arc::from(bytes.into_boxed_slice()),
+                        pointer: None,
+                        active_window_title: None,
+                        crop_applied: None,
+                    })
+                })
+            }
+
+            fn execute_steps(
+                &self,
+                _target_key: &str,
+                _geometry: &TargetGeometry,
+                _observation_id: u64,
+                _frame_transform: Option<&FrameTransform>,
+                _write_fence: Option<&WriteFence>,
+                _coordinate_mode: CoordinateMode,
+                steps: &[ActionStep],
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'_, AdapterStepOutcome> {
+                let recorded = Arc::clone(&self.steps);
+                let uncertain = self.uncertain;
+                let owned = steps.to_vec();
+                let count = owned.len();
+                Box::pin(async move {
+                    recorded.lock().unwrap().extend(owned);
+                    if uncertain {
+                        return AdapterStepOutcome::UncertainAfterDispatch {
+                            completed_steps: 0,
+                            first_unknown_step: 0,
+                            error_code: "after_write".into(),
+                            error_message: "link lost".into(),
+                        };
+                    }
+                    AdapterStepOutcome::Executed { completed_steps: count }
+                })
+            }
+
+            fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DeviceError>> {
+                Box::pin(async {
+                    if self.fail_release {
+                        return Err(DeviceError::AdapterFailure {
+                            message: "release ACK lost".into(),
+                        });
+                    }
+                    Ok(())
+                })
+            }
+        }
+
+        #[tokio::test]
+        async fn w3b_h3_byok_reports_actual_delivery_and_failed_ephemeral_release() {
+            for uncertain in [false, true] {
+                let rt = DeviceRuntime::new_in_memory();
+                let steps = Arc::new(Mutex::new(Vec::new()));
+                rt.register_adapter(Arc::new(RecordingPhoneAdapter {
+                    steps: steps.clone(),
+                    obs_seq: AtomicU64::new(0),
+                    png: Vec::new(),
+                    fail_release: true,
+                    uncertain,
+                }));
+                rt.refresh_all(CancellationToken::new()).await;
+                let phone = AndroidPhoneAdapter::from_runtime_bridge(Arc::new(DeviceRuntimePhoneBridge::new(
+                    PhoneRuntimeHandle::InProcess(rt),
+                )));
+                let result = phone
+                    .invoke(
+                        cua_targets::PHONE_TAP_TOOL,
+                        json!({"serial":"REC_01", "x":51,"y":73}),
+                        CancellationToken::new(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(steps.lock().unwrap().len(), 1);
+                assert_eq!(result["ok"], false, "{result}");
+                assert_eq!(result["acked"], !uncertain);
+                assert_eq!(
+                    result["delivery_status"],
+                    if uncertain {
+                        "uncertain_after_dispatch"
+                    } else {
+                        "accepted"
+                    }
+                );
+                assert_eq!(
+                    result["error_code"],
+                    if uncertain {
+                        "after_write"
+                    } else {
+                        "cleanup_unconfirmed"
+                    }
+                );
+                let msg = result["error_message"].as_str().unwrap();
+                assert!(msg.contains("release ACK lost"), "{msg}");
+                assert!(msg.contains(if uncertain {
+                    "completed_steps=0"
+                } else {
+                    "completed_steps=1"
+                }));
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn w3b_r4_11_scaled_video_tile_tap_reaches_physical_center() {
+            use crate::surfaces::router::{RegisteredSurface, SurfaceRouter, SurfaceRouterConfig};
+            use cua_brain::skydive::{MonotonicClock, SurfaceDispatch, SurfaceRouteDecision, TileId};
+            let rt = DeviceRuntime::new_in_memory();
+            let steps = Arc::new(Mutex::new(Vec::new()));
+            rt.register_adapter(Arc::new(RecordingPhoneAdapter {
+                steps: steps.clone(),
+                obs_seq: AtomicU64::new(0),
+                png: Vec::new(),
+                fail_release: false,
+                uncertain: false,
+            }));
+            rt.refresh_all(CancellationToken::new()).await;
+            let src = Arc::new(
+                AndroidPhoneSource::spawn_with_runtime(
+                    "phone:REC_01",
+                    None,
+                    SurfaceRotation::Deg0,
+                    PhoneRuntimeHandle::InProcess(rt.clone()),
+                    Duration::from_secs(60),
+                    false,
+                )
+                .unwrap(),
+            );
+            let (tx, rx) = watch::channel(Arc::new(TileState::Starting));
+            let mut publisher = FramePublisher::new(src.surface_id(), src.domain(), SurfaceRotation::Deg0, &tx);
+            publisher.publish_decoded(
+                &rt,
+                "REC_01",
+                &LatestDecodedFrame {
+                    session_epoch: 1,
+                    seq: 7,
+                    pts_us: 0,
+                    received_at: Instant::now(),
+                    geometry_rev: 1,
+                    video_width: 488,
+                    video_height: 1080,
+                    rgba: Arc::new(RgbaImage::new(488, 1080)),
+                },
+            );
+            let plan = crate::surfaces::SurfacePlan::from_spec_str("phone:REC_01").unwrap();
+            let router = SurfaceRouter::new(
+                SurfaceRouterConfig::from_plan(&plan, (488, 1080)),
+                vec![RegisteredSurface {
+                    tile_id: TileId::new("P1"),
+                    label: "Phone".into(),
+                    role: HitRole::Direct,
+                    rotation: SurfaceRotation::Deg0,
+                    custom_rect: None,
+                    z: 0,
+                    header_px: None,
+                    stale_after: None,
+                    surface: src.clone(),
+                    rx,
+                }],
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            let scene = router.current_scene();
+            let rect = scene.tile("P1").unwrap().content;
+            let click = cua_brain::skydive::protocol::parse_command(&json!({
+                "type":"click", "x":rect.x + rect.width/2, "y":rect.y + rect.height/2
+            }))
+            .unwrap();
+            assert!(matches!(
+                router.route_command("tap", &click, (0, 0), &MonotonicClock::new()),
+                SurfaceRouteDecision::ExternalExecuted { .. }
+            ));
+            assert!(
+                matches!(steps.lock().unwrap().as_slice(), [ActionStep::Click { x, y, .. }]
+                if (x-540.0).abs() <= 2.0 && (y-1200.0).abs() <= 2.0)
+            );
+            router.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn gate_purge_phone_action_params_unclamped_and_static_screen_stays_live() {
+            let mut png = Vec::new();
+            let img = RgbaImage::from_pixel(16, 16, image::Rgba([5, 6, 7, 255]));
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .expect("png");
+            let recorded = Arc::new(Mutex::new(Vec::new()));
+            let rt = DeviceRuntime::new_in_memory();
+            rt.register_adapter(Arc::new(RecordingPhoneAdapter {
+                steps: Arc::clone(&recorded),
+                obs_seq: AtomicU64::new(0),
+                png,
+                fail_release: false,
+                uncertain: false,
+            }));
+            rt.refresh_all(CancellationToken::new()).await;
+
+            let handle = PhoneRuntimeHandle::InProcess(Arc::clone(&rt));
+            let src = AndroidPhoneSource::spawn_with_runtime(
+                "phone:REC_01",
+                Some("Rec".to_owned()),
+                SurfaceRotation::Deg0,
+                handle,
+                Duration::from_secs(60),
+                false,
+            )
+            .expect("spawn rec phone");
+            let ctrl = src.control().expect("writable");
+
+            // 1. Triple-tap count=3 must NOT be clamped to 2.
+            ctrl.execute(
+                SurfaceAction::Tap {
+                    x: 500,
+                    y: 600,
+                    button: "left".to_owned(),
+                    count: 3,
+                },
+                None,
+                (1080, 2400),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("triple tap");
+
+            // 2. Short LongPress duration_ms=120 must NOT be forced up to 350ms.
+            ctrl.execute(
+                SurfaceAction::LongPress {
+                    x: 300,
+                    y: 400,
+                    duration_ms: 120,
+                },
+                None,
+                (1080, 2400),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("short long_press");
+
+            // 3. Fast Swipe (20ms) and slow Swipe (15000ms) must NOT be clamped to 50..=10000ms.
+            ctrl.execute(
+                SurfaceAction::Swipe {
+                    x1: 100,
+                    y1: 200,
+                    x2: 100,
+                    y2: 800,
+                    duration_ms: 20,
+                },
+                None,
+                (1080, 2400),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("fast swipe");
+            ctrl.execute(
+                SurfaceAction::Swipe {
+                    x1: 100,
+                    y1: 800,
+                    x2: 100,
+                    y2: 200,
+                    duration_ms: 15_000,
+                },
+                None,
+                (1080, 2400),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("slow swipe");
+
+            {
+                let got = recorded.lock().unwrap();
+                assert_eq!(got.len(), 4);
+                assert!(
+                    matches!(got[0], ActionStep::Click { count: 3, .. }),
+                    "triple tap must preserve count=3, got {:?}",
+                    got[0]
+                );
+                assert!(
+                    matches!(got[1], ActionStep::LongPress { duration_ms: 120, .. }),
+                    "long_press must preserve 120ms, got {:?}",
+                    got[1]
+                );
+                assert!(
+                    matches!(
+                        got[2],
+                        ActionStep::Drag {
+                            duration_ms: Some(20),
+                            ..
+                        }
+                    ),
+                    "fast swipe must preserve 20ms, got {:?}",
+                    got[2]
+                );
+                assert!(
+                    matches!(
+                        got[3],
+                        ActionStep::Drag {
+                            duration_ms: Some(15_000),
+                            ..
+                        }
+                    ),
+                    "slow swipe must preserve 15000ms, got {:?}",
+                    got[3]
+                );
+            }
+            src.shutdown().await;
+
+            // 4. Default SurfacePlan assembly disables stale_after (None) so a static phone
+            //    frame older than 8s stays Live without being downgraded to Stale.
+            assert_eq!(crate::surfaces::router::DEFAULT_STALE_AFTER_MS, 0);
+            let plan = crate::surfaces::SurfacePlan::from_spec_str("phone:REC_01").expect("plan");
+            let router = crate::surfaces::assemble_surface_router(
+                &plan,
+                (640, 360),
+                crate::surfaces::SurfaceAssemblyContext {
+                    local_desktop: None,
+                    local_emergency_stop: None,
+                    android_enabled: true,
+                    phone_adapter: None,
+                    wireless_phones: Vec::new(),
+                    remote_enabled: false,
+                    device_runtime: Some(Arc::clone(&rt)),
+                    config_path: None,
+                    remote_providers: None,
+                    remote_bus_dir_override: None,
+                    lease_owner_id: None,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect("assemble phone router");
+            let live_ok = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Some((_obs, _num, false, Some(_))) = router.operator_tile_snapshot_with_image("P1") {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("phone live frame");
+            assert!(live_ok);
+            router.shutdown().await;
+        }
     }
 }

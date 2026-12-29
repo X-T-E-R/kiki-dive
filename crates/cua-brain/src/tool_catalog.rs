@@ -302,6 +302,20 @@ impl SendArtifactArgs {
     }
 }
 
+/// Resolves the effective byte budget for user message/artifact text.
+///
+/// - `0` means unlimited (`None`).
+/// - Any positive byte budget `n` is respected verbatim (`Some(n)`) with no
+///   non-monotonic jump between `4096` and `4097`.
+#[must_use]
+pub const fn effective_text_byte_limit(configured: usize) -> Option<usize> {
+    if configured == 0 {
+        None
+    } else {
+        Some(configured)
+    }
+}
+
 fn validate_non_empty_text(
     field: &str,
     value: &str,
@@ -317,9 +331,11 @@ fn validate_non_empty_text(
             "{field} must not be empty or whitespace-only"
         )));
     }
-    if value.len() > max_bytes {
+    if let Some(limit) = effective_text_byte_limit(max_bytes)
+        && value.len() > limit
+    {
         return Err(ToolError::InvalidArguments(format!(
-            "{field} exceeds maximum byte budget ({} > {max_bytes})",
+            "{field} exceeds maximum byte budget ({} > {limit})",
             value.len()
         )));
     }
@@ -1780,7 +1796,7 @@ mod tests {
                 !mosaic_names.contains(&forbidden),
                 "unbound tool {forbidden} must be excluded from SurfaceMosaic projection: {mosaic_names:?}"
             );
-            assert!(
+        assert!(
                 mosaic
                     .hidden
                     .iter()
@@ -1788,5 +1804,37 @@ mod tests {
                 "expected {forbidden} to be recorded in hidden list"
             );
         }
+    }
+
+    #[test]
+    fn r4_20_max_text_bytes_zero_is_unlimited_and_positive_limits_are_monotonic() {
+        let payload_8k = "a".repeat(8 * 1024);
+        let msg = SendUserMessageArgs {
+            text: payload_8k.clone(),
+            continue_work: false,
+            severity: DeliverySeverity::Normal,
+        };
+        // 0 means unlimited directly in validate().
+        msg.validate(0).expect("0 budget must be unlimited");
+        // Monotonic positive limits: 4096 rejects 4097 bytes, 4097 accepts 4097 bytes (no 4096->256KiB inversion).
+        let payload_4097 = "b".repeat(4097);
+        let msg_4097 = SendUserMessageArgs {
+            text: payload_4097,
+            continue_work: false,
+            severity: DeliverySeverity::Normal,
+        };
+        assert!(msg_4097.validate(4096).is_err());
+        msg_4097.validate(4097).expect("4097 budget must accept 4097 bytes");
+        assert_eq!(effective_text_byte_limit(0), None);
+        assert_eq!(effective_text_byte_limit(4096), Some(4096));
+        assert_eq!(effective_text_byte_limit(4097), Some(4097));
+
+        let artifact = SendArtifactArgs {
+            kind: ArtifactKind::Markdown,
+            title: "Long report".into(),
+            content: payload_8k,
+            language: None,
+        };
+        artifact.validate(0, 0).expect("0 budgets must be unlimited for artifact");
     }
 }

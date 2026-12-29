@@ -500,7 +500,13 @@ async fn w2_01_live_focus_conflict_null_fallback_and_tier_s_risk_wall() {
     });
 
     let client = AndroidAdbClient::with_executor(exec);
-    let guard = VisionGuard::new(VisionPolicy::default());
+    let guard = VisionGuard::new(VisionPolicy {
+        tier_s_packages: cua_devices_android::DEFAULT_TIER_S_PACKAGES
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
+        ..VisionPolicy::default()
+    });
     let cancel = CancellationToken::new();
 
     let count_uiautomator = || {
@@ -606,8 +612,12 @@ async fn w2_01_live_focus_conflict_null_fallback_and_tier_s_risk_wall() {
         .count();
     assert_eq!(cats_before, cats_after, "failed fallback dump must NEVER cat stale XML");
 
-    // 3. Tier S risk wall enforces 0 retries even when risk_wall_max_retries = 1!
+    // 3. Opted-in Tier S risk wall enforces 0 retries even when risk_wall_max_retries = 1!
     let retry_policy = VisionPolicy {
+        tier_s_packages: cua_devices_android::DEFAULT_TIER_S_PACKAGES
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
         risk_wall_max_retries: 1,
         ..VisionPolicy::default()
     };

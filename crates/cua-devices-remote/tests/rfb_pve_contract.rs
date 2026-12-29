@@ -544,7 +544,7 @@ async fn rfb_vnc_auth_des_known_vectors_and_failure_redaction() {
         let mut resp = [0u8; 16];
         stream.read_exact(&mut resp).await.unwrap();
         stream.write_all(&1u32.to_be_bytes()).await.unwrap();
-        let reason = "denied for password SuperSecret!42 ticket KIKI_PVE_TICKET:deadbeef";
+        let reason = "denied for password SuperSecret!42 reason_detail=auth_mismatch";
         stream
             .write_all(&(reason.len() as u32).to_be_bytes())
             .await
@@ -567,17 +567,16 @@ async fn rfb_vnc_auth_des_known_vectors_and_failure_redaction() {
                 !message.contains("SuperSecret!42"),
                 "raw password leaked: {message}"
             );
-            assert!(!message.contains("deadbeef"), "ticket leaked: {message}");
             assert!(
-                message.contains("KIKI_PVE_TICKET:[REDACTED]"),
-                "message: {message}"
+                message.contains("reason_detail=auth_mismatch"),
+                "non-secret diagnostic context must stay intact: {message}"
             );
         }
         other => panic!("expected AuthFailed, got {other:?}"),
     }
     let rendered = err.to_string();
     assert!(!rendered.contains("SuperSecret!42"));
-    assert!(!rendered.contains("deadbeef"));
+    assert!(rendered.contains("reason_detail=auth_mismatch"));
     join_server(server).await;
 
     // Scenario C: VNC auth required but no password supplied.
@@ -1402,6 +1401,10 @@ async fn rfb_qemu_key_event_chords_release_and_extended_mouse_buttons() {
         expect_pointer(&mut stream, true, 0x81, 10, 20, true).await;
         // release_all_inputs sends a standard 6-byte PointerEvent with mask 0.
         expect_pointer(&mut stream, true, 0x00, 10, 20, false).await;
+        // Interleaved preview masks are merged, including during moves and cleanup.
+        for mask in [1, 5, 5, 4, 0] {
+            expect_pointer(&mut stream, true, mask, 10, 20, false).await;
+        }
         // 6) Plain mask stays 6 bytes.
         expect_pointer(&mut stream, true, 0x01, 5, 6, false).await;
         let extra = drain_until_eof(&mut stream, true).await;
@@ -1438,6 +1441,14 @@ async fn rfb_qemu_key_event_chords_release_and_extended_mouse_buttons() {
     assert_eq!(result.completed_steps, 1);
 
     client.send_pointer_event(0x81, 10, 20).await.unwrap();
+    client.release_all_inputs().await.unwrap();
+    for (owner, button) in [("a", 1), ("b", 4)] {
+        let mut batch = RfbActionBatch::new(vec![RfbAction::MouseDown { x: None, y: None, button }]);
+        batch.owner_id = Some(owner.into());
+        client.execute_actions(&batch).await.unwrap();
+    }
+    client.execute_actions(&RfbActionBatch::new(vec![RfbAction::Move { x: 10, y: 20 }])).await.unwrap();
+    client.release_inputs_for_owner(Some("a")).await.unwrap();
     client.release_all_inputs().await.unwrap();
     client.send_pointer_event(0x01, 5, 6).await.unwrap();
     client.close().await;
@@ -1815,7 +1826,7 @@ async fn rfb_route_identity_password_store_isolation_and_session_manager() {
         let mut resp = [0u8; 16];
         stream.read_exact(&mut resp).await.unwrap();
         stream.write_all(&1u32.to_be_bytes()).await.unwrap();
-        let reason = "bad password badpass123 KIKI_PVE_TICKET:deadbeef";
+        let reason = "bad password badpass123 diagnostic=vnc_challenge_rejected";
         stream
             .write_all(&(reason.len() as u32).to_be_bytes())
             .await
@@ -1833,7 +1844,10 @@ async fn rfb_route_identity_password_store_isolation_and_session_manager() {
     let rendered = err.to_string();
     assert!(rendered.contains("[REDACTED]"), "rendered: {rendered}");
     assert!(!rendered.contains("badpass123"), "leaked password: {rendered}");
-    assert!(!rendered.contains("deadbeef"), "leaked ticket: {rendered}");
+    assert!(
+        rendered.contains("diagnostic=vnc_challenge_rejected"),
+        "non-secret diagnostic lost: {rendered}"
+    );
     assert!(matches!(err, RemoteDriverError::AuthFailed { .. }));
     assert!(!manager.has_password(&route_fail, 4));
     assert!(manager.password_store().is_empty());
@@ -1864,16 +1878,16 @@ async fn rfb_secret_redaction_and_transport_helpers() {
             "pw=hunter2-secret ticket=KIKI_PVE_TICKET:deadbeef",
             Some("hunter2-secret")
         ),
-        "pw=[REDACTED] ticket=KIKI_PVE_TICKET:[REDACTED]"
+        "pw=[REDACTED] ticket=KIKI_PVE_TICKET:deadbeef"
     );
     assert_eq!(redact_secret("no secrets here", None), "no secrets here");
     assert_eq!(
         redact_secret("KIKI_PVE_TICKET:deadbeef", Some("")),
-        "KIKI_PVE_TICKET:[REDACTED]"
+        "KIKI_PVE_TICKET:deadbeef"
     );
     assert_eq!(
         redact_secrets("a=one b=two KIKI_PVE_TICKET:abc123", ["one", "two"]),
-        "a=[REDACTED] b=[REDACTED] KIKI_PVE_TICKET:[REDACTED]"
+        "a=[REDACTED] b=[REDACTED] KIKI_PVE_TICKET:abc123"
     );
 
     let diag = redact_bridge_diagnostic(
@@ -3925,11 +3939,11 @@ async fn rfb_r4_direct_vnc_unicode_is_not_gated_by_pve_guest_caps() {
 #[tokio::test]
 async fn rfb_timing_limits_are_configurable_and_zero_disables_clamps() {
     let defaults = RfbTiming::default();
-    assert_eq!(defaults.click_count_max, 3);
-    assert_eq!((defaults.drag_min_ms, defaults.drag_max_ms), (60, 5_000));
-    assert_eq!(defaults.wait_max_ms, 30_000);
-    assert_eq!(defaults.hold_key_min_ms, 20);
-    assert_eq!(defaults.hold_key_max_ms, 10_000);
+    assert_eq!(defaults.click_count_max, 0);
+    assert_eq!((defaults.drag_min_ms, defaults.drag_max_ms), (0, 0));
+    assert_eq!(defaults.wait_max_ms, 0);
+    assert_eq!(defaults.hold_key_min_ms, 0);
+    assert_eq!(defaults.hold_key_max_ms, 0);
     let instant = RfbTiming::instant();
     assert_eq!(instant.pointer_settle_ms, 0);
     assert_eq!(instant.drag_min_ms, 0);

@@ -91,7 +91,7 @@ pub fn allowed_control_fields(op: &str) -> Option<&'static [&'static str]> {
     match op {
         "screenshot" => Some(&["path"]),
         "move" => Some(&["x", "y"]),
-        "click" => Some(&["x", "y", "button", "count"]),
+        "click" => Some(&["x", "y", "button", "count", "modifiers"]),
         "drag" => Some(&["x1", "y1", "x2", "y2", "button", "steps"]),
         "scroll" => Some(&["x", "y", "dx", "dy"]),
         "key" => Some(&["keys"]),
@@ -351,40 +351,66 @@ impl WireError {
         Self::new("desktop_op_failed", fallback_message)
     }
 
-    /// Detects external human-control locks signalled via `409` / `human_controlling`.
+    /// Detects external human-control locks signalled via explicit structured error codes or
+    /// `details` (`controlledBy="human"` + active / explicit reason), WITHOUT misclassifying
+    /// generic HTTP `409` conflicts (even if the free-form message happens to contain `"human"`)
+    /// as human takeover.
     fn is_external_human_lock(&self) -> bool {
-        let code = self.code.to_ascii_lowercase();
+        let code = self.code.trim().to_ascii_lowercase();
         if code.contains("human_controlling")
             || code.contains("human-controlling")
             || code.contains("human_takeover")
         {
             return true;
         }
-        if self.status == Some(409) {
-            return true;
-        }
         if let Some(details) = self.details.as_ref().and_then(Value::as_object) {
-            for key in ["status", "httpStatus", "http_status"] {
-                if details.get(key).and_then(Value::as_u64) == Some(409) {
-                    return true;
-                }
-            }
             let human_holder = details
                 .get("controlledBy")
+                .or_else(|| details.get("controlled_by"))
                 .and_then(Value::as_str)
                 .is_some_and(|holder| holder.eq_ignore_ascii_case("human"));
             let active = details
                 .get("takeoverActive")
+                .or_else(|| details.get("takeover_active"))
+                .or_else(|| details.get("active"))
                 .and_then(Value::as_bool)
-                .or_else(|| details.get("active").and_then(Value::as_bool))
                 .unwrap_or(false);
             if human_holder && active {
                 return true;
             }
+            if details
+                .get("reason")
+                .or_else(|| details.get("code"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| {
+                    let lc = s.to_ascii_lowercase();
+                    lc.contains("human_controlling")
+                        || lc.contains("human-controlling")
+                        || lc.contains("human_takeover")
+                })
+            {
+                return true;
+            }
         }
-        self.message
-            .to_ascii_lowercase()
-            .contains("human_controlling")
+        let msg_lc = self.message.to_ascii_lowercase();
+        msg_lc.contains("human_controlling")
+            || msg_lc.contains("human-controlling")
+            || msg_lc.contains("human_takeover")
+    }
+
+    fn effective_status(&self) -> Option<u16> {
+        if let Some(s) = self.status {
+            return Some(s);
+        }
+        self.details
+            .as_ref()
+            .and_then(Value::as_object)
+            .and_then(|obj| {
+                obj.get("status")
+                    .and_then(status_u16)
+                    .or_else(|| obj.get("httpStatus").and_then(status_u16))
+                    .or_else(|| obj.get("http_status").and_then(status_u16))
+            })
     }
 }
 
@@ -403,6 +429,14 @@ where
             target_id: target_id.to_owned(),
             external: true,
             reason: message,
+        };
+    }
+    if error.effective_status() == Some(409) {
+        return RemoteDriverError::NotDispatched {
+            reason: format!(
+                "v42_conflict (status=409, code={}): {message}",
+                redact(&error.code)
+            ),
         };
     }
     match error.code.as_str() {
@@ -483,7 +517,7 @@ fn is_explicit_control_rejection_code(code_lower: &str) -> bool {
 /// ended mid-wait) and only then notices the session ended, so such a reply is
 /// NOT proof that the input was never delivered.
 fn is_post_write_uncertain_session_error(wire: &WireError) -> bool {
-    if wire.is_external_human_lock() {
+    if wire.is_external_human_lock() || wire.effective_status() == Some(409) {
         return false;
     }
     let code = wire.code.trim().to_ascii_lowercase();
@@ -1167,11 +1201,26 @@ impl V42ControlSession {
         button: &str,
         count: u8,
     ) -> Result<Value, RemoteDriverError> {
-        self.command(
-            "click",
-            json!({ "x": x, "y": y, "button": button, "count": count }),
-        )
-        .await
+        self.click_with_modifiers(x, y, button, count, &[]).await
+    }
+
+    pub async fn click_with_modifiers(
+        &self,
+        x: f64,
+        y: f64,
+        button: &str,
+        count: u8,
+        modifiers: &[String],
+    ) -> Result<Value, RemoteDriverError> {
+        let mut params = Map::new();
+        params.insert("x".to_owned(), json!(x));
+        params.insert("y".to_owned(), json!(y));
+        params.insert("button".to_owned(), json!(button));
+        params.insert("count".to_owned(), json!(count));
+        if !modifiers.is_empty() {
+            params.insert("modifiers".to_owned(), json!(modifiers));
+        }
+        self.command("click", Value::Object(params)).await
     }
 
     pub async fn drag(
@@ -1464,4 +1513,113 @@ fn trim_tail(text: &mut String, max_bytes: usize) {
     }
     let tail = text.get(cut..).unwrap_or("").to_owned();
     *text = tail;
+}
+
+#[cfg(test)]
+mod r3_10_v42_conflict_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn r3_10_distinguishes_human_controlling_from_generic_409_conflict_and_transport_drop() {
+        let no_redact = |s: &str| s.to_owned();
+
+        // 1. Explicit 409 + human_controlling -> HumanTakeoverActive (external=true).
+        let human_wire = WireError::from_error_value(
+            Some(&json!({
+                "code": "human_controlling",
+                "status": 409,
+                "message": "human operator holds desktop control"
+            })),
+            "fallback",
+        );
+        assert!(human_wire.is_external_human_lock());
+        assert!(!is_post_write_uncertain_session_error(&human_wire));
+        let mapped_human = map_wire_error("v42:lab:desk", "click", &human_wire, &no_redact);
+        assert!(
+            matches!(
+                mapped_human,
+                RemoteDriverError::HumanTakeoverActive {
+                    external: true,
+                    ..
+                }
+            ),
+            "expected HumanTakeoverActive, got {mapped_human:?}"
+        );
+
+        // 2. Generic HTTP 409 conflict (NOT human_controlling) -> NotDispatched("v42_conflict ..."),
+        // MUST NOT be misclassified as HumanTakeoverActive.
+        let generic_409 = WireError::from_error_value(
+            Some(&json!({
+                "code": "resource_conflict",
+                "status": 409,
+                "message": "concurrent workspace snapshot lock"
+            })),
+            "fallback",
+        );
+        assert!(
+            !generic_409.is_external_human_lock(),
+            "generic 409 resource_conflict must NOT be treated as external human lock"
+        );
+        assert!(!is_post_write_uncertain_session_error(&generic_409));
+        let mapped_conflict = map_wire_error("v42:lab:desk", "click", &generic_409, &no_redact);
+        assert!(
+            matches!(
+                mapped_conflict,
+                RemoteDriverError::NotDispatched { ref reason }
+                    if reason.starts_with("v42_conflict") && reason.contains("resource_conflict")
+            ),
+            "generic 409 must map to NotDispatched(v42_conflict), got {mapped_conflict:?}"
+        );
+
+        // 2b. Generic HTTP 409 conflict whose free-form body happens to contain `"human"`
+        // (e.g. `"conflict"`, empty code, or `"desktop_op_failed"`) MUST NOT be guessed as
+        // human takeover!
+        for code in ["conflict", "desktop_op_failed", ""] {
+            let human_word_409 = WireError::from_error_value(
+                Some(&json!({
+                    "code": code,
+                    "status": 409,
+                    "message": "cannot overwrite human-resources document while locked by sync"
+                })),
+                "fallback",
+            );
+            assert!(
+                !human_word_409.is_external_human_lock(),
+                "generic 409 (code={code:?}) containing 'human' in body must NOT be guessed as human takeover"
+            );
+            let mapped = map_wire_error("v42:lab:desk", "click", &human_word_409, &no_redact);
+            assert!(
+                matches!(
+                    mapped,
+                    RemoteDriverError::NotDispatched { ref reason }
+                        if reason.starts_with("v42_conflict")
+                ),
+                "generic 409 with 'human' in body must stay v42_conflict, got {mapped:?}"
+            );
+        }
+
+        // 3. Structured details with controlledBy=human + active=true -> HumanTakeoverActive.
+        let structured_human = WireError::from_error_value(
+            Some(&json!({
+                "code": "conflict",
+                "status": 409,
+                "message": "locked",
+                "details": { "controlledBy": "human", "takeoverActive": true }
+            })),
+            "fallback",
+        );
+        assert!(structured_human.is_external_human_lock());
+
+        // 4. Transport/session termination -> uncertain post-write session error (NOT human lock).
+        let drop_wire = WireError::from_error_value(
+            Some(&json!({
+                "code": "desktop_session_ended",
+                "message": "EOF from peer"
+            })),
+            "fallback",
+        );
+        assert!(!drop_wire.is_external_human_lock());
+        assert!(is_post_write_uncertain_session_error(&drop_wire));
+    }
 }

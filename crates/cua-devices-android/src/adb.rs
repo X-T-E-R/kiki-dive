@@ -591,6 +591,12 @@ impl CanonicalAndroidDevice {
         })
     }
 
+    /// A discovery alias can name a transport without identifying a physical phone.
+    #[must_use]
+    pub fn has_verified_online_identity(&self) -> bool {
+        self.has_verified_online_endpoint() && !is_wireless_tcp_address(&self.canonical_serial)
+    }
+
     /// Selects the preferred active ADB serial:
     /// online USB > online hardware-verified wireless > (only on unverified catalog entries) any online.
     /// Never routes a hardware-verified device onto an unverified wireless endpoint.
@@ -1505,9 +1511,7 @@ pub fn resolve_phone_target<'a>(
     // wireless endpoint proven via `ro.serialno`), NEVER a reusable unverified `IP:port`.
     let online: Vec<&CanonicalAndroidDevice> = devices
         .iter()
-        .filter(|d| {
-            d.has_verified_online_endpoint() && !is_wireless_tcp_address(&d.canonical_serial)
-        })
+        .filter(|d| d.has_verified_online_identity())
         .collect();
     if online.is_empty() {
         return Err(AndroidError::Offline {

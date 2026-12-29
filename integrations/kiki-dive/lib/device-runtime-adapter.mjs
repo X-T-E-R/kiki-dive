@@ -228,7 +228,7 @@ export function decodeDeviceLease(raw) {
   if (!raw || typeof raw !== 'object') return null;
   return {
     ...raw,
-    lease_id: Number.isFinite(Number(raw.lease_id)) ? Number(raw.lease_id) : raw.lease_id,
+    lease_id: raw.lease_id,
     runtime_instance: decodeUuid(raw.runtime_instance),
   };
 }
@@ -269,7 +269,7 @@ export function decodeControlState(raw) {
       epoch: 0,
       cause: null,
       owner_id: null,
-      policy: { auto_yield: false, deadband_px: 48, last_actor_wins: false },
+      policy: null,
     };
   }
   return {
@@ -278,11 +278,12 @@ export function decodeControlState(raw) {
     epoch: typeof raw.epoch === 'bigint' ? raw.epoch : (Number.isFinite(Number(raw.epoch)) ? Number(raw.epoch) : 0),
     cause: typeof raw.cause === 'string' ? raw.cause : null,
     owner_id: typeof raw.owner_id === 'string' ? raw.owner_id : null,
-    policy: {
-      auto_yield: Boolean(raw.policy?.auto_yield),
-      deadband_px: Number.isFinite(Number(raw.policy?.deadband_px)) ? Number(raw.policy.deadband_px) : 48,
-      last_actor_wins: Boolean(raw.policy?.last_actor_wins),
-    },
+    policy: typeof raw.policy?.auto_yield === 'boolean' && Number.isFinite(raw.policy.deadband_px)
+      && typeof raw.policy.last_actor_wins === 'boolean' ? {
+        auto_yield: raw.policy.auto_yield,
+        deadband_px: raw.policy.deadband_px,
+        last_actor_wins: raw.policy.last_actor_wins,
+      } : null,
   };
 }
 
@@ -290,6 +291,12 @@ export function decodeTargetRecord(raw) {
   if (!raw || typeof raw !== 'object' || typeof raw.key !== 'string') {
     throw new DeviceIpcError('invalid_target_record', 'TargetRecord missing key.');
   }
+  const hasExplicitUsable = Boolean(
+    raw.caps
+    && typeof raw.caps === 'object'
+    && Object.hasOwn(raw.caps, 'usable')
+    && Array.isArray(raw.caps.usable),
+  );
   return {
     key: raw.key,
     aliases: Array.isArray(raw.aliases) ? raw.aliases.filter((a) => typeof a === 'string') : [],
@@ -308,7 +315,7 @@ export function decodeTargetRecord(raw) {
     },
     caps: {
       supported: Array.isArray(raw.caps?.supported) ? raw.caps.supported : [],
-      usable: Array.isArray(raw.caps?.usable) ? raw.caps.usable : [],
+      ...(hasExplicitUsable ? { usable: raw.caps.usable } : { usable: undefined }),
       blocked_by: raw.caps?.blocked_by && typeof raw.caps.blocked_by === 'object' ? raw.caps.blocked_by : {},
     },
     last_verified_at_ms: Number.isFinite(Number(raw.last_verified_at_ms)) ? Number(raw.last_verified_at_ms) : null,
@@ -397,6 +404,14 @@ export function decodeActionReceipt(raw) {
   const deliveryStatus = DELIVERY_STATUSES.includes(body.delivery_status)
     ? body.delivery_status
     : 'unknown';
+  const cleanupUnconfirmed = typeof body.cleanup_unconfirmed === 'string' && body.cleanup_unconfirmed.trim()
+    ? body.cleanup_unconfirmed
+    : (Array.isArray(body.cleanup_unconfirmed) && body.cleanup_unconfirmed.length > 0
+        ? body.cleanup_unconfirmed.map((item) => String(item))
+        : null);
+  const observeAfterError = typeof body.observe_after_error === 'string' && body.observe_after_error.trim()
+    ? body.observe_after_error
+    : null;
   return {
     call_id: typeof body.call_id === 'string' ? body.call_id : '',
     delivery_status: deliveryStatus,
@@ -407,6 +422,8 @@ export function decodeActionReceipt(raw) {
     error_code: typeof body.error_code === 'string' ? body.error_code : null,
     error_message: typeof body.error_message === 'string' ? body.error_message : null,
     evidence_ref: body.evidence_ref && typeof body.evidence_ref === 'object' ? decodeFrameRef(body.evidence_ref) : null,
+    cleanup_unconfirmed: cleanupUnconfirmed,
+    observe_after_error: observeAfterError,
   };
 }
 
@@ -475,6 +492,7 @@ export function decodeControlTransition(raw) {
     emergency_latched: Boolean(body.emergency_latched),
     emergency_epoch: Number.isFinite(Number(body.emergency_epoch)) ? Number(body.emergency_epoch) : 0,
     released_adapters: Array.isArray(body.released_adapters) ? body.released_adapters : [],
+    cleanup_unconfirmed: Array.isArray(body.cleanup_unconfirmed) ? body.cleanup_unconfirmed : [],
   };
 }
 
@@ -540,6 +558,8 @@ export function buildBindingFromTargetRecord(record, runtimeInstance = '') {
   };
 }
 
+const UNBOUNDED_OBSERVE_DIM_PX = 2_147_483_647;
+
 export function encodeObserveOptionsToRust({
   passive = false,
   format = 'png',
@@ -564,14 +584,16 @@ export function encodeObserveOptionsToRust({
   if (quality !== null && quality !== undefined && Number.isFinite(Number(quality))) {
     opts.quality = Math.min(100, Math.max(1, Math.round(Number(quality))));
   }
-  const mw = Number(maxWidth);
-  const mh = Number(maxHeight);
-  if (Number.isFinite(mw) && mw > 0 && Number.isFinite(mh) && mh > 0) {
-    opts.max_size = [Math.round(mw), Math.round(mh)];
-  } else if (Number.isFinite(mw) && mw > 0) {
-    opts.max_size = [Math.round(mw), Math.round(mw)];
-  } else if (Number.isFinite(mh) && mh > 0) {
-    opts.max_size = [Math.round(mh), Math.round(mh)];
+  const hasMw = maxWidth !== null && maxWidth !== undefined && maxWidth !== '' && Number.isFinite(Number(maxWidth));
+  const hasMh = maxHeight !== null && maxHeight !== undefined && maxHeight !== '' && Number.isFinite(Number(maxHeight));
+  const mw = hasMw ? Math.round(Number(maxWidth)) : null;
+  const mh = hasMh ? Math.round(Number(maxHeight)) : null;
+  if (mw !== null && mw > 0 && mh !== null && mh > 0) {
+    opts.max_size = [mw, mh];
+  } else if (mw !== null && mw > 0) {
+    opts.max_size = [mw, UNBOUNDED_OBSERVE_DIM_PX];
+  } else if (mh !== null && mh > 0) {
+    opts.max_size = [UNBOUNDED_OBSERVE_DIM_PX, mh];
   }
   if (roi && typeof roi === 'object') {
     const rw = Math.round(Number(roi.width));
@@ -772,24 +794,11 @@ export function encodeActionStepsToRust(actions, coordContext = {}) {
         steps.push({ kind: 'key', keys });
         break;
       }
-      case 'key_down': {
-        const primary = normalizeKeyName(a.key ?? a.code ?? '');
-        const mods = Array.isArray(a.modifiers) ? a.modifiers.map(normalizeKeyName).filter(Boolean) : [];
-        const keys = [];
-        for (const m of mods) {
-          if (!keys.some((k) => k.toLowerCase() === m.toLowerCase())) keys.push(m);
-        }
-        if (primary && !keys.some((k) => k.toLowerCase() === primary.toLowerCase())) {
-          keys.push(primary);
-        }
-        if (keys.length === 0) {
-          return { error: `key_down at index ${i} requires a key.` };
-        }
-        steps.push({ kind: 'key', keys });
-        break;
-      }
+      case 'key_down':
       case 'key_up': {
-        steps.push({ kind: 'release_all' });
+        const key = normalizeKeyName(a.key ?? a.code ?? '');
+        if (!key) return { error: `${kind} at index ${i} requires a key.` };
+        steps.push({ kind, key });
         break;
       }
       case 'hold_key': {
@@ -973,7 +982,7 @@ export function projectSnapshotToLegacyInventory(snapshot) {
         scaleFactor: rec.geometry?.dpi || 1,
       },
       geometry: rec.geometry,
-      capabilities: rec.caps.usable.length > 0 ? rec.caps.usable : rec.caps.supported,
+      capabilities: Array.isArray(rec.caps?.usable) ? rec.caps.usable : rec.caps.supported,
       caps: rec.caps,
       inputDomains: rec.input_domains,
       revision: rec.revision,
@@ -989,102 +998,6 @@ export function projectSnapshotToLegacyInventory(snapshot) {
     emergencyEpoch: snap.emergency_epoch,
     targets,
     providers: [],
-  };
-}
-
-/**
- * Single canonical projection from legacy `dive-service` inventory to Wave 0 `SnapshotResponse`
- * (consumed by `handlePanelRequest('state')` so `preview-shell.mjs` holds zero duplicate mappers).
- */
-export function projectLegacyInventoryToSnapshot(inv, { runtimeInstance = 'legacy-dive-service', rev = 1 } = {}) {
-  const list = Array.isArray(inv?.targets) ? inv.targets : [];
-  const records = list.map((t) => {
-    const key = canonicalizeTargetKey(t.id || '');
-    const isPhone = key.startsWith('phone:') || t.platform === 'android' || t.kind === 'android_phone';
-    const isLocal = t.providerId === 'local' || key.startsWith('local:');
-    const kind = t.kind === 'local-window'
-      ? 'local_window'
-      : (isPhone ? 'android_phone' : (isLocal ? 'local_display' : (t.kind || 'remote_desktop')));
-    const w = Number(t.dimensions?.width || t.bounds?.width || 0);
-    const h = Number(t.dimensions?.height || t.bounds?.height || 0);
-    const dpi = Number(t.dimensions?.scaleFactor || t.scaleFactor || 1);
-    const holder = t.takeoverActive ? 'human' : (t.controlledBy === 'human' ? 'human' : 'free');
-    const controlKind = t.control?.kind || (t.takeoverActive ? (t.acquiredBy === 'agent' ? 'agent_pause' : 'manual_lock') : 'soft');
-    const hasPolicy = t.control?.policy && typeof t.control.policy === 'object';
-    const presence = t.presence || (t.online === false ? 'offline' : (t.online === true ? 'online' : 'unknown'));
-    const phase = t.connection?.phase || (presence === 'online' ? 'ready' : (presence === 'offline' ? 'lost' : 'detached'));
-    const supportedCaps = Array.isArray(t.caps?.supported)
-      ? t.caps.supported
-      : (Array.isArray(t.capabilities) ? t.capabilities : []);
-    const usableCaps = Array.isArray(t.caps?.usable)
-      ? t.caps.usable
-      : (phase === 'ready' ? supportedCaps : []);
-    return {
-      key,
-      aliases: Array.isArray(t.aliases) ? t.aliases : [],
-      kind,
-      label: t.label || key,
-      origin: isLocal ? 'system' : 'discovered',
-      saved: Boolean(t.saved),
-      endpoints: Array.isArray(t.endpoints) ? t.endpoints : [],
-      presence,
-      connection: {
-        phase,
-        generation: Number(t.connection?.generation || 1),
-        live_ref: t.connection?.live_ref ?? t.hwnd ?? null,
-        transport: t.connection?.transport || t.providerId || 'legacy',
-        reason: t.connection?.reason ?? null,
-      },
-      caps: {
-        supported: supportedCaps,
-        usable: usableCaps,
-        blocked_by: t.caps?.blocked_by || {},
-      },
-      last_verified_at_ms: t.lastVerifiedAtMs ?? null,
-      stale_since_ms: t.staleSinceMs ?? null,
-      geometry: w > 0 && h > 0
-        ? {
-            rev: Number(t.geometry?.rev || 1),
-            source_px: [w, h],
-            logical_px: [Math.round(w / dpi), Math.round(h / dpi)],
-            origin_px: [Number(t.bounds?.x || 0), Number(t.bounds?.y || 0)],
-            content_rect: t.geometry?.content_rect || { x: 0, y: 0, width: w, height: h },
-            rotation: Number(t.geometry?.rotation || 0),
-            dpi,
-            display_id: t.deviceName || key,
-          }
-        : null,
-      input_domains: Array.isArray(t.inputDomains) ? t.inputDomains : [],
-      control: {
-        holder,
-        kind: controlKind,
-        epoch: Number(t.control?.epoch || 0),
-        cause: t.takeoverReason || t.control?.cause || null,
-        owner_id: t.control?.owner_id || null,
-        policy: hasPolicy
-          ? {
-              auto_yield: Boolean(t.control.policy.auto_yield),
-              deadband_px: Number.isFinite(Number(t.control.policy.deadband_px)) ? Number(t.control.policy.deadband_px) : 48,
-              last_actor_wins: Boolean(t.control.policy.last_actor_wins),
-            }
-          : {
-              auto_yield: false,
-              deadband_px: 48,
-              last_actor_wins: Boolean(t.supportsSoftTakeover),
-            },
-      },
-      revision: Number(t.revision || rev),
-    };
-  });
-
-  return {
-    runtime_instance: runtimeInstance,
-    rev,
-    selected: inv?.selectedTargetId ? canonicalizeTargetKey(inv.selectedTargetId) : (records[0]?.key ?? null),
-    freshness: inv?.freshness || (records.length > 0 ? 'fresh' : 'cold'),
-    emergency_latched: Boolean(inv?.emergencyLatched),
-    emergency_epoch: Number(inv?.emergencyEpoch || 0),
-    records,
   };
 }
 
@@ -1108,9 +1021,13 @@ export function createDeviceRuntimeAdapter({
   let handshakedRuntimeInstance = null;
   let lastDiscovery = null;
   let lastProbeError = null;
+  const claimedLeases = new Map();
+  const pendingClaims = new Set();
+  let bindingGeneration = 0;
+  let disposePromise = null;
 
   function isMounted() {
-    return Boolean(activeTransport && typeof activeTransport.exchange === 'function');
+    return !disposePromise && typeof activeTransport?.exchange === 'function';
   }
 
   function isNativeTransport() {
@@ -1122,6 +1039,33 @@ export function createDeviceRuntimeAdapter({
     handshakePromise = null;
     handshakedEndpoint = null;
     handshakedRuntimeInstance = null;
+  }
+
+  function leaseTicket({ lease_id, runtime_instance, owner_id }) {
+    const instance = decodeUuid(runtime_instance);
+    if (!(Number.isSafeInteger(lease_id) || typeof lease_id === 'bigint') || lease_id < 0
+      || !instance || typeof owner_id !== 'string' || !owner_id.trim()) {
+      throw new DeviceIpcError('invalid_lease', 'A lease requires its issued lease_id, runtime_instance and owner_id.');
+    }
+    return { lease_id, runtime_instance: instance, owner_id };
+  }
+
+  function releaseTicket(ticket, signal) {
+    const key = `${ticket.runtime_instance}:${ticket.lease_id}`;
+    const held = claimedLeases.get(key);
+    if (held && held.ticket.owner_id !== ticket.owner_id) {
+      throw new DeviceIpcError('invalid_lease', 'Lease owner does not match the issued ticket.');
+    }
+    if (held?.release) return held.release;
+    const envelope = createDeviceIpcEnvelope({ op: 'release_lease', ...ticket });
+    const release = activeTransport.exchange(envelope, { endpoint: held?.endpoint ?? activeEndpoint, signal })
+      .then((raw) => {
+        unwrapDeviceIpcResponse(raw, 'lease_released');
+        claimedLeases.delete(key);
+        return { ok: true };
+      }).finally(() => { if (held) held.release = null; });
+    if (held) held.release = release;
+    return release;
   }
 
   function syncTransportDiscovery() {
@@ -1196,7 +1140,7 @@ export function createDeviceRuntimeAdapter({
 
   function isOnline() {
     if (!isMounted()) return false;
-    if (!isNativeTransport()) return true;
+    if (!isNativeTransport()) return !lastProbeError;
     const disc = syncTransportDiscovery();
     return Boolean(disc?.available && handshakeInfo);
   }
@@ -1211,6 +1155,7 @@ export function createDeviceRuntimeAdapter({
       emergencyStop: Boolean(handshaked && hasHostToken() && caps.has('control.emergency_stop.v1')),
       lifecycle: Boolean(handshaked && caps.has('lifecycle.v1')),
       takeover: Boolean(handshaked && caps.has('control.takeover.v1')),
+      humanPreempt: Boolean(handshaked && hasHostToken() && caps.has('control.human_preempt.v1')),
       screenV2: Boolean(handshaked && caps.has('screen.dive_screen_v2')),
       windowRescue: Boolean(handshaked && caps.has('windows.rescue.v1')),
       transientCredentials: Boolean(
@@ -1231,7 +1176,7 @@ export function createDeviceRuntimeAdapter({
     const disc = isNativeTransport() ? syncTransportDiscovery() : null;
     const mounted = isMounted();
     const native = isNativeTransport();
-    const online = native ? Boolean(disc?.available && handshakeInfo) : mounted;
+    const online = native ? Boolean(disc?.available && handshakeInfo) : Boolean(mounted && !lastProbeError);
     return {
       mounted,
       native,
@@ -1247,7 +1192,7 @@ export function createDeviceRuntimeAdapter({
     };
   }
 
-  async function sendRequest(request, expectedType, { signal, includeHostToken = false, skipAutoHandshake = false, secrets = [] } = {}) {
+  async function sendRequest(request, expectedType, { signal, includeHostToken = false, skipAutoHandshake = false, secrets = [], timeoutMs = undefined, endpoint = activeEndpoint } = {}) {
     if (!isMounted()) {
       throw new DeviceIpcError(
         'device_runtime_not_mounted',
@@ -1270,7 +1215,8 @@ export function createDeviceRuntimeAdapter({
     try {
       const raw = await activeTransport.exchange(envelope, {
         signal,
-        endpoint: activeEndpoint,
+        endpoint,
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
         ...(native ? { includeHostToken, secrets } : {}),
       });
       if (native) {
@@ -1287,12 +1233,28 @@ export function createDeviceRuntimeAdapter({
   }
 
   async function performHandshake({ capabilities = requiredCapabilities, signal } = {}) {
+    const generation = bindingGeneration;
     const discBefore = isNativeTransport() ? syncTransportDiscovery() : null;
+    if (discBefore?.available && claimedLeases.size) {
+      for (const [key, { ticket, endpoint }] of claimedLeases) {
+        if (endpoint !== discBefore.endpoint || (discBefore.runtimeInstance && ticket.runtime_instance !== discBefore.runtimeInstance)) {
+          try {
+            await releaseTicket(ticket);
+          } catch (error) {
+            claimedLeases.delete(key);
+            console.error('Dive previous runtime lease release unconfirmed', error);
+          }
+        }
+      }
+    }
     const payload = await sendRequest({
       op: 'handshake',
       client_name: clientName,
       required_capabilities: Array.isArray(capabilities) ? capabilities : [],
     }, 'handshake_ack', { signal, skipAutoHandshake: true });
+    if (generation !== bindingGeneration || disposePromise) {
+      throw new DeviceIpcError('device_runtime_unavailable', 'Device binding closed during handshake.');
+    }
     const ack = decodeHandshakeAck({ type: 'handshake_ack', payload });
     for (const reqCap of capabilities) {
       if (!ack.capabilities.includes(reqCap)) {
@@ -1318,9 +1280,10 @@ export function createDeviceRuntimeAdapter({
     }
     if (handshakeInfo) return handshakeInfo;
     if (!handshakePromise) {
-      handshakePromise = performHandshake({ signal }).finally(() => {
-        handshakePromise = null;
+      const pending = performHandshake({ signal }).finally(() => {
+        if (handshakePromise === pending) handshakePromise = null;
       });
+      handshakePromise = pending;
     }
     return handshakePromise;
   }
@@ -1330,8 +1293,22 @@ export function createDeviceRuntimeAdapter({
       return { online: false, reason: 'not_mounted', handshake: null, discovery: null };
     }
     if (!isNativeTransport()) {
-      const handshake = await ensureHandshake({ signal }).catch(() => null);
-      return { online: true, reason: 'injected', handshake, discovery: null };
+      try {
+        const handshake = (forceProbe && (!handshakeInfo || lastProbeError))
+          ? await performHandshake({ signal })
+          : await ensureHandshake({ signal });
+        return { online: Boolean(handshake), reason: 'injected', handshake, discovery: null };
+      } catch (err) {
+        clearHandshakeState();
+        lastProbeError = err;
+        return {
+          online: false,
+          reason: err?.code || 'handshake_failed',
+          handshake: null,
+          discovery: null,
+          error: err,
+        };
+      }
     }
     const disc = syncTransportDiscovery();
     if (!disc?.available) {
@@ -1379,7 +1356,7 @@ export function createDeviceRuntimeAdapter({
     }
   }
 
-  function configure({
+  async function configure({
     transport: nextTransport,
     endpoint: nextEndpoint,
     runtimeFile: nextRuntimeFile,
@@ -1388,6 +1365,16 @@ export function createDeviceRuntimeAdapter({
     homeDir: nextHomeDir,
     timeoutMs: nextTimeoutMs,
   } = {}) {
+    const rebind = disposePromise || (nextTransport !== undefined && nextTransport !== activeTransport)
+      || (nextEndpoint !== undefined && nextEndpoint !== activeEndpoint)
+      || (nextHostToken !== undefined && nextHostToken !== activeHostToken)
+      || nextRuntimeFile !== undefined || nextConfigDir !== undefined || nextHomeDir !== undefined;
+    if (rebind) {
+      await dispose();
+      bindingGeneration += 1;
+      disposePromise = null;
+      lastProbeError = null;
+    }
     if (nextTransport !== undefined) activeTransport = nextTransport;
     if (nextEndpoint !== undefined) activeEndpoint = nextEndpoint;
     if (nextHostToken !== undefined) activeHostToken = nextHostToken;
@@ -1400,25 +1387,29 @@ export function createDeviceRuntimeAdapter({
       if (nextHomeDir !== undefined) patch.homeDir = nextHomeDir;
       if (nextTimeoutMs !== undefined) patch.timeoutMs = nextTimeoutMs;
       if (Object.keys(patch).length > 0) {
-        activeTransport.configure(patch);
+        await activeTransport.configure(patch);
       }
     }
-    clearHandshakeState();
-    lastDiscovery = null;
-    lastProbeError = null;
   }
 
   function dispose() {
-    clearHandshakeState();
-    lastDiscovery = null;
-    if (activeTransport && typeof activeTransport.dispose === 'function') {
-      activeTransport.dispose();
-    }
+    if (disposePromise) return disposePromise;
+    disposePromise = (async () => {
+      await Promise.allSettled(pendingClaims);
+      const releases = await Promise.allSettled(Array.from(claimedLeases.values(), ({ ticket }) => releaseTicket(ticket)));
+      clearHandshakeState();
+      lastDiscovery = null;
+      await activeTransport?.dispose?.();
+      const failed = releases.find((r) => r.status === 'rejected');
+      if (failed) throw failed.reason;
+    })();
+    return disposePromise;
   }
 
   return {
     protocolVersion: DEVICE_IPC_PROTOCOL_VERSION,
     get endpoint() { return effectiveEndpoint(); },
+    get bindingGeneration() { return bindingGeneration; },
     isMounted,
     isNativeTransport,
     isOnline,
@@ -1554,31 +1545,42 @@ export function createDeviceRuntimeAdapter({
       return decodeLifecycleReceipt({ type: 'lifecycle', payload });
     },
 
-    async claim({ targetKeys = [], ownerId = clientName, overrideSoftTakeover = false, signal } = {}) {
+    async claim({ targetKeys = [], ownerId = clientName, overrideSoftTakeover = undefined, signal } = {}) {
       const keys = (Array.isArray(targetKeys) ? targetKeys : [targetKeys])
         .map((k) => canonicalizeTargetKey(k))
         .filter(Boolean);
       if (keys.length === 0) {
         throw new DeviceIpcError('invalid_request', 'claim requires at least one target key.');
       }
-      const payload = await sendRequest({
+      const resolvedOwner = typeof ownerId === 'string' && ownerId.trim() ? ownerId.trim() : clientName;
+      const hasExplicitOverride = typeof overrideSoftTakeover === 'boolean';
+      const endpoint = effectiveEndpoint();
+      const pending = sendRequest({
         op: 'claim',
         target_keys: keys,
-        owner_id: typeof ownerId === 'string' && ownerId.trim() ? ownerId.trim() : clientName,
-        override_soft_takeover: Boolean(overrideSoftTakeover),
-      }, 'lease', { signal });
-      return decodeDeviceLease(payload);
+        owner_id: resolvedOwner,
+        override_soft_takeover: hasExplicitOverride ? overrideSoftTakeover : false,
+        use_domain_policy: !hasExplicitOverride,
+      }, 'lease', { signal, endpoint }).then((payload) => {
+        const lease = decodeDeviceLease(payload);
+        const ticket = leaseTicket(lease ?? {});
+        claimedLeases.set(`${ticket.runtime_instance}:${ticket.lease_id}`, { ticket, endpoint });
+        return lease;
+      });
+      pendingClaims.add(pending);
+      try {
+        return await pending;
+      } finally {
+        pendingClaims.delete(pending);
+      }
     },
 
-    async releaseLease({ leaseId, signal } = {}) {
-      if (!Number.isFinite(Number(leaseId))) {
-        throw new DeviceIpcError('invalid_request', 'releaseLease requires a numeric leaseId.');
+    async releaseLease({ leaseId = undefined, runtimeInstance = null, ownerId = null, lease = null, signal } = {}) {
+      const ticket = leaseTicket(lease ?? { lease_id: leaseId, runtime_instance: runtimeInstance, owner_id: ownerId });
+      if (!isMounted() || (handshakeInfo && ticket.runtime_instance !== handshakeInfo.runtime_instance)) {
+        throw new DeviceIpcError('invalid_lease', 'Lease does not belong to the active runtime.');
       }
-      await sendRequest({
-        op: 'release_lease',
-        lease_id: Math.trunc(Number(leaseId)),
-      }, 'lease_released', { signal });
-      return { ok: true };
+      return releaseTicket(ticket, signal);
     },
 
     async observe({ target, options = {}, overlay = null, signal } = {}) {
@@ -1598,10 +1600,33 @@ export function createDeviceRuntimeAdapter({
       return decodeObservedFrame({ type: 'observed', payload });
     },
 
-    async act(envelope, { signal, includeHostToken = false } = {}) {
-      const payload = await sendRequest({ op: 'act', envelope }, 'act_receipt', {
+    async act(envelope, { signal, includeHostToken = false, actorOrigin = undefined, timeoutMs = undefined } = {}) {
+      const normalizedOrigin = typeof actorOrigin === 'string' && actorOrigin.trim()
+        ? actorOrigin.trim()
+        : (typeof envelope?.actor_origin === 'string' && envelope.actor_origin.trim()
+            ? envelope.actor_origin.trim()
+            : undefined);
+      let wireEnvelope = envelope;
+      if (
+        envelope
+        && typeof envelope === 'object'
+        && ('actor_origin' in envelope || ('override_human_takeover' in envelope && 'override_soft_takeover' in envelope))
+      ) {
+        wireEnvelope = { ...envelope };
+        delete wireEnvelope.actor_origin;
+        if ('override_human_takeover' in wireEnvelope) {
+          delete wireEnvelope.override_soft_takeover;
+        }
+      }
+      const req = {
+        op: 'act',
+        envelope: wireEnvelope,
+        ...(normalizedOrigin ? { actor_origin: normalizedOrigin } : {}),
+      };
+      const payload = await sendRequest(req, 'act_receipt', {
         signal,
         includeHostToken: Boolean(includeHostToken),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       });
       return decodeActionReceipt({ type: 'act_receipt', payload });
     },
@@ -1627,6 +1652,52 @@ export function createDeviceRuntimeAdapter({
         ...(cause ? { cause } : {}),
       }, 'control_transition', { signal, includeHostToken: actor !== 'agent' });
       return decodeControlTransition({ type: 'control_transition', payload });
+    },
+
+    async humanPreemptBegin({ target, sessionId = '', ownerId = clientName, cause = 'preview_human_preempt', signal } = {}) {
+      const resolvedOwner = String(ownerId || clientName);
+      const resolvedSession = String(sessionId || resolvedOwner);
+      const payload = await sendRequest({
+        op: 'human_preempt_begin',
+        target: canonicalizeTargetKey(target),
+        session_id: resolvedSession,
+        owner_id: resolvedOwner,
+        ...(cause ? { cause: String(cause) } : {}),
+      }, 'control_transition', { signal, includeHostToken: true });
+      return decodeControlTransition({ type: 'control_transition', payload });
+    },
+
+    async humanGestureEnd({ target, sessionId = '', cause = 'gesture_end', signal } = {}) {
+      const resolvedSession = String(sessionId || clientName);
+      const payload = await sendRequest({
+        op: 'human_gesture_end',
+        target: canonicalizeTargetKey(target),
+        session_id: resolvedSession,
+        ...(cause ? { cause: String(cause) } : {}),
+      }, 'control_transition', { signal, includeHostToken: true });
+      return decodeControlTransition({ type: 'control_transition', payload });
+    },
+
+    closeGestureControl({ target = null, sessionId = null } = {}) {
+      if (!activeTransport || typeof activeTransport.closeGestureControl !== 'function') {
+        return false;
+      }
+      const normalizedTarget = target !== null ? canonicalizeTargetKey(target) : null;
+      return activeTransport.closeGestureControl({
+        target: normalizedTarget,
+        sessionId: sessionId !== null ? String(sessionId) : null,
+      });
+    },
+
+    hasGestureControl({ target = null, sessionId = null } = {}) {
+      if (!activeTransport || typeof activeTransport.hasGestureControl !== 'function') {
+        return false;
+      }
+      const normalizedTarget = target !== null ? canonicalizeTargetKey(target) : null;
+      return activeTransport.hasGestureControl({
+        target: normalizedTarget,
+        sessionId: sessionId !== null ? String(sessionId) : null,
+      });
     },
 
     async setControlPolicy({ target, policy, signal } = {}) {
@@ -1687,16 +1758,26 @@ export function createDeviceRuntimeAdapter({
       }, 'window_action_result', { signal });
     },
 
-    subscribeScreen({ binding, offer = {}, signal = null } = {}) {
+    subscribeScreen({ binding, offer = {}, sessionId = null, includeHostToken = undefined, signal = null } = {}) {
       if (!supportsScreenStream()) {
         throw new DeviceIpcError('unsupported_capability', 'Connected device runtime transport does not support subscribe_screen streams.');
       }
       const rustOffer = offer && typeof offer === 'object' && Array.isArray(offer.offers) && offer.offers.every((c) => c === 'jpeg' || c === 'png' || c === 'h264_annex_b' || c === 'rect_v1' || c === 'rgba_raw')
         ? offer
         : encodeScreenOfferToRust(offer || {});
+      const cleanSessionId = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null;
+      const shouldIncludeHostToken = includeHostToken !== undefined
+        ? Boolean(includeHostToken)
+        : Boolean(cleanSessionId);
+      const token = shouldIncludeHostToken ? effectiveHostToken() : null;
       const rawStream = activeTransport.subscribeScreen(
-        { binding, offer: rustOffer, signal },
-        { signal, endpoint: activeEndpoint },
+        { binding, offer: rustOffer, ...(cleanSessionId ? { sessionId: cleanSessionId } : {}), signal },
+        {
+          signal,
+          endpoint: activeEndpoint,
+          includeHostToken: shouldIncludeHostToken,
+          ...(token ? { hostToken: token } : {}),
+        },
       );
       return {
         close: () => rawStream.close?.(),

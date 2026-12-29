@@ -1,43 +1,25 @@
-//! Atomic `run/device-ipc.runtime.json` discovery file writer & RAII cleanup guard.
+//! Unified `run/device-ipc.runtime.json` discovery path & guard helpers delegating
+//! directly to [`cua_devices::host::DeviceRuntimeDescriptor`].
 //!
 //! Enables local same-user trusted host clients (such as Kiki Dive UI) to discover
 //! the active `cua-devices` sub-endpoint, protocol version, `runtime_instance`, PID,
-//! and process-local `host_token` without ever storing `host_token` in `deskdive.toml`,
+//! and process-local `host_token` without ever storing `host_token` in `config.toml`,
 //! CLI output, or diagnostic logs.
 
-use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const DEVICE_RUNTIME_FILE_SCHEMA_VERSION: u32 = 1;
+pub use cua_devices::host::{
+    DEVICE_HOST_DISCOVERY_FILE_NAME, DEVICE_HOST_LOCK_NAME, DEVICE_RUNTIME_FILE_SCHEMA_VERSION,
+    DeviceRuntimeDescriptor,
+};
+
 pub const DEVICE_RUNTIME_FILE_ENV: &str = "KIKI_DIVE_DEVICE_RUNTIME_FILE";
 
-/// On-disk JSON contract for `run/device-ipc.runtime.json`.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeviceIpcRuntimeDiscovery {
-    pub schema_version: u32,
-    pub endpoint: String,
-    pub protocol_version: u32,
-    pub runtime_instance: String,
-    pub pid: u32,
-    pub host_token: String,
-}
-
-impl fmt::Debug for DeviceIpcRuntimeDiscovery {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DeviceIpcRuntimeDiscovery")
-            .field("schema_version", &self.schema_version)
-            .field("endpoint", &self.endpoint)
-            .field("protocol_version", &self.protocol_version)
-            .field("runtime_instance", &self.runtime_instance)
-            .field("pid", &self.pid)
-            .field("host_token", &"[REDACTED]")
-            .finish()
-    }
-}
+/// Unified on-disk JSON contract for `run/device-ipc.runtime.json` (re-exported from `cua-devices`).
+pub type DeviceIpcRuntimeDiscovery = DeviceRuntimeDescriptor;
 
 /// Pure testable resolver for the runtime discovery file path:
 /// explicit `KIKI_DIVE_DEVICE_RUNTIME_FILE` override -> `<config_dir>/run/device-ipc.runtime.json`
@@ -50,7 +32,8 @@ pub fn resolve_device_runtime_file_path_with_env(
     if let Some(trimmed) = override_env.map(str::trim).filter(|s| !s.is_empty()) {
         return PathBuf::from(trimmed);
     }
-    cua_contract::atomic_file::run_dir_for_config_path(config_path).join("device-ipc.runtime.json")
+    cua_contract::atomic_file::run_dir_for_config_path(config_path)
+        .join(DEVICE_HOST_DISCOVERY_FILE_NAME)
 }
 
 /// Resolve the runtime discovery file path for `config_path` (usually `<config_dir>/run/device-ipc.runtime.json`),
@@ -62,12 +45,33 @@ pub fn resolve_device_runtime_file_path(config_path: &Path) -> PathBuf {
     resolve_device_runtime_file_path_with_env(config_path, env_val.as_deref())
 }
 
-/// RAII guard that atomically writes `run/device-ipc.runtime.json` (with `0o600` on Unix)
-/// and deterministically removes it when dropped (only if the file still belongs to this
-/// `runtime_instance`).
+/// Returns an isolated `DeviceHostConfig::lock_base_path` ONLY when an explicit
+/// test-isolation env override (`KIKI_DIVE_DEVICE_RUNTIME_FILE` or `RUSTCUA_LOCK_DIR`)
+/// is set. Production callers leave both unset so all processes share the single
+/// per-user physical domain lock.
+#[must_use]
+pub fn resolve_device_host_lock_base_override() -> Option<PathBuf> {
+    if let Some(raw) = std::env::var_os(DEVICE_RUNTIME_FILE_ENV) {
+        let trimmed = raw.to_string_lossy().trim().to_owned();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).with_file_name(DEVICE_HOST_LOCK_NAME));
+        }
+    }
+    if let Some(raw) = std::env::var_os("RUSTCUA_LOCK_DIR") {
+        let trimmed = raw.to_string_lossy().trim().to_owned();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join(DEVICE_HOST_LOCK_NAME));
+        }
+    }
+    None
+}
+
+/// RAII guard that atomically writes `run/device-ipc.runtime.json` via
+/// [`DeviceRuntimeDescriptor::write_atomic`] and deterministically removes it via
+/// [`DeviceRuntimeDescriptor::remove_if_instance`] when dropped.
 pub struct DeviceRuntimeFileGuard {
     path: PathBuf,
-    runtime_instance: String,
+    runtime_instance: Uuid,
 }
 
 impl DeviceRuntimeFileGuard {
@@ -87,23 +91,28 @@ impl DeviceRuntimeFileGuard {
         runtime_instance: Uuid,
         host_token: &str,
     ) -> io::Result<Self> {
-        let instance_str = runtime_instance.to_string();
-        let doc = DeviceIpcRuntimeDiscovery {
+        let doc = DeviceRuntimeDescriptor {
             schema_version: DEVICE_RUNTIME_FILE_SCHEMA_VERSION,
+            started_at_ms: cua_devices::now_unix_ms(),
             endpoint: endpoint.to_string_lossy().into_owned(),
-            protocol_version: cua_devices::DEVICE_IPC_PROTOCOL_VERSION,
-            runtime_instance: instance_str.clone(),
+            transport: if cfg!(windows) {
+                "named_pipe"
+            } else {
+                "unix_socket"
+            }
+            .to_owned(),
+            token: None,
+            host_token: (!host_token.trim().is_empty()).then(|| host_token.to_owned()),
+            runtime_instance,
             pid: std::process::id(),
-            host_token: host_token.to_owned(),
+            protocol_version: cua_devices::DEVICE_IPC_PROTOCOL_VERSION,
+            capabilities: Vec::new(),
+            config_path: None,
         };
-        let mut bytes = serde_json::to_vec_pretty(&doc)
-            .map_err(|e| io::Error::other(format!("serialize device-ipc.runtime.json: {e}")))?;
-        bytes.push(b'\n');
-        let _lock = cua_contract::atomic_file::lock_path(&path)?;
-        cua_contract::atomic_file::replace_unlocked(&path, &bytes)?;
+        doc.write_atomic(&path)?;
         Ok(Self {
             path,
-            runtime_instance: instance_str,
+            runtime_instance,
         })
     }
 
@@ -115,21 +124,9 @@ impl DeviceRuntimeFileGuard {
 
 impl Drop for DeviceRuntimeFileGuard {
     fn drop(&mut self) {
-        // F10: Coordinate cleanup with publish via the shared `<path>.lock` and fail
-        // closed on ANY read/parse error (e.g. a newer v2 schema written by another
-        // owner) — delete ONLY when the file is proven to belong to this `runtime_instance`.
-        let Ok(_lock) = cua_contract::atomic_file::lock_path(&self.path) else {
-            return;
-        };
-        let owned_by_self = match std::fs::read_to_string(&self.path) {
-            Ok(raw) => serde_json::from_str::<DeviceIpcRuntimeDiscovery>(&raw)
-                .map(|doc| doc.runtime_instance == self.runtime_instance)
-                .unwrap_or(false),
-            Err(_) => false,
-        };
-        if owned_by_self {
-            let _ = std::fs::remove_file(&self.path);
-        }
+        // Fail closed on ANY read/parse error — delete ONLY when the file is proven
+        // to belong to this `runtime_instance`.
+        let _ = DeviceRuntimeDescriptor::remove_if_instance(&self.path, self.runtime_instance);
     }
 }
 

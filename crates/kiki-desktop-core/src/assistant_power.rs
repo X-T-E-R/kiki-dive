@@ -376,6 +376,8 @@ struct PowerInner {
     /// Whether the active engine actually has a live speech/audio capture sink
     /// (e.g. false when BYOK `routing.speech == "disabled"`).
     mic_capture_available: bool,
+    skydive_raw_mic: bool,
+    skydive_speech_listening: bool,
     /// Real active TTS/voice playback state from the local engine's `AudioDuplexGate`.
     speaking: bool,
     /// Real active TTS playback state from the resident daemon's `AudioDuplexGate`
@@ -411,6 +413,8 @@ impl AssistantPowerController {
                 // Real capability is always reported from the live daemon/engine on start
                 // or external attach — never guessed from config route strings while Off.
                 mic_capture_available: false,
+                skydive_raw_mic: false,
+                skydive_speech_listening: false,
                 speaking: false,
                 daemon_speaking: false,
                 explicit_phase: None,
@@ -667,6 +671,8 @@ impl AssistantPowerController {
             .get_or_insert_with(|| ActiveConversationPointer::new(work_id.to_string(), engine))
             .switch_to(engine);
         guard.mic_capture_available = false;
+        guard.skydive_raw_mic = false;
+        guard.skydive_speech_listening = false;
         guard.speaking = false;
 
         guard.snapshot.revision = guard.snapshot.revision.saturating_add(1);
@@ -721,7 +727,15 @@ impl AssistantPowerController {
         guard.snapshot.power = AssistantPowerState::On;
         guard.snapshot.actual = actual;
         guard.mic_capture_available = mic_capture_available;
-        if !mic_capture_available {
+        if guard.snapshot.engine == AssistantEngineKind::Skydive {
+            guard.skydive_raw_mic = mic_capture_available;
+            guard.mic_capture_available |= guard.skydive_speech_listening;
+            guard.snapshot.actual.capturing_mic = compute_capturing_mic(
+                guard.mic_capture_available,
+                guard.snapshot.mic_mode,
+                guard.snapshot.ptt_pressed,
+            );
+        } else if !mic_capture_available {
             guard.snapshot.actual.capturing_mic = false;
         }
         guard.speaking = false;
@@ -1201,6 +1215,63 @@ impl AssistantPowerController {
         Some(guard.snapshot.clone())
     }
 
+    /// Updates SkyDive audio uplink capture indicators independently per audio source
+    /// (`mic` vs `system_audio`) so neither source can light up the other lamp (R5-03).
+    pub fn mark_audio_uplink_capturing(
+        &self,
+        epoch: u64,
+        capturing_mic: Option<bool>,
+        capturing_system_audio: Option<bool>,
+    ) -> Option<AssistantSnapshot> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.snapshot.session_epoch != epoch || guard.snapshot.power != AssistantPowerState::On {
+            return None;
+        }
+        if let Some(raw) = capturing_mic {
+            guard.skydive_raw_mic = raw;
+        }
+        Self::update_capture(&mut guard, capturing_system_audio)
+    }
+
+    pub(crate) fn sync_skydive_listener(&self, epoch: u64, listening: bool) -> Option<AssistantSnapshot> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.snapshot.session_epoch != epoch || guard.snapshot.engine != AssistantEngineKind::Skydive {
+            return None;
+        }
+        guard.skydive_speech_listening = listening;
+        if guard.snapshot.power != AssistantPowerState::On {
+            return None;
+        }
+        Self::update_capture(&mut guard, None)
+    }
+
+    fn update_capture(guard: &mut PowerInner, capturing_system_audio: Option<bool>) -> Option<AssistantSnapshot> {
+        guard.mic_capture_available = guard.skydive_raw_mic || guard.skydive_speech_listening;
+        let next_mic = compute_capturing_mic(
+            guard.mic_capture_available,
+            guard.snapshot.mic_mode,
+            guard.snapshot.ptt_pressed,
+        );
+        let next_sys = match capturing_system_audio {
+            Some(active) => active,
+            None => guard.snapshot.actual.capturing_system_audio,
+        };
+        if guard.snapshot.actual.capturing_mic == next_mic
+            && guard.snapshot.actual.capturing_system_audio == next_sys
+        {
+            return None;
+        }
+        guard.snapshot.actual.capturing_mic = next_mic;
+        guard.snapshot.actual.capturing_system_audio = next_sys;
+        if !next_mic {
+            guard.snapshot.audio_level = 0.0;
+        }
+        guard.snapshot.revision = guard.snapshot.revision.saturating_add(1);
+        recompute_phase_locked(guard);
+        guard.snapshot.recompute_label();
+        Some(guard.snapshot.clone())
+    }
+
     /// Handles unexpected server disconnect / SkyDive session termination for `epoch`.
     /// Never silently reconnects; returns to `Off` with optional error reason.
     pub fn mark_session_ended(
@@ -1434,5 +1505,30 @@ mod tests {
         let old = r#"{"workSessionId":"w","engine":"chat","logRelPath":"a.jsonl"}"#;
         let pointer: ActiveConversationPointer = serde_json::from_str(old).expect("read");
         assert_eq!((pointer.log_rel_path.as_deref(), pointer.other), (Some("a.jsonl"), None));
+    }
+
+    #[test]
+    fn r5_03_mark_audio_uplink_capturing_is_strictly_per_source() {
+        let ctrl = AssistantPowerController::from_config(&AppConfig::default());
+        let _ = ctrl.set_mic_mode(MicMode::Continuous);
+        let (epoch, _cancel, _initial) = ctrl.begin_start(AssistantEngineKind::Skydive);
+        ctrl.mark_started_with_capability(epoch, AssistantActualActivity::default(), false)
+            .expect("session started");
+        // System audio succeeds while mic fails -> ONLY capturing_system_audio lights up!
+        let snap1 = ctrl
+            .mark_audio_uplink_capturing(epoch, Some(false), Some(true))
+            .expect("epoch matches");
+        assert!(
+            !snap1.actual.capturing_mic,
+            "system audio frame must never light up mic"
+        );
+        assert!(snap1.actual.capturing_system_audio);
+
+        // Mic later succeeds while system stays untouched via None.
+        let snap2 = ctrl
+            .mark_audio_uplink_capturing(epoch, Some(true), None)
+            .expect("epoch matches");
+        assert!(snap2.actual.capturing_mic);
+        assert!(snap2.actual.capturing_system_audio);
     }
 }

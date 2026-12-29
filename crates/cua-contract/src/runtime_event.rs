@@ -560,31 +560,13 @@ impl Default for InputFeedbackConfig {
 impl InputFeedbackConfig {
     pub fn validate(&self) -> Result<(), String> {
         self.refresh_mode.validate()?;
-        if self.hold_ms != 0 && !(100..=60_000).contains(&self.hold_ms) {
-            return Err("hold_ms must be 0 (auto) or between 100 and 60000".into());
+        if !self.scale.is_finite() || self.scale < 0.0 {
+            return Err("scale must be a finite non-negative number (0 for auto)".into());
         }
-        if self.fade_ms != 0 && !(50..=10_000).contains(&self.fade_ms) {
-            return Err("fade_ms must be 0 (auto) or between 50 and 10000".into());
-        }
-        if !(8..=128).contains(&self.cursor_size_px) {
-            return Err("cursor_size_px must be between 8 and 128".into());
-        }
-        if self.trail_lifetime_ms != 0 && !(50..=10_000).contains(&self.trail_lifetime_ms) {
-            return Err("trail_lifetime_ms must be 0 (auto) or between 50 and 10000".into());
-        }
-        if !(1..=32).contains(&self.max_visible_pills) {
-            return Err("max_visible_pills must be between 1 and 32".into());
-        }
-        if !self.scale.is_finite() || !(0.5..=2.5).contains(&self.scale) {
-            return Err("scale must be between 0.5 and 2.5".into());
-        }
-        if !self.ink_speed_multiplier.is_finite()
-            || !(0.25..=8.0).contains(&self.ink_speed_multiplier)
-        {
-            return Err("ink_speed_multiplier must be between 0.25 and 8.0".into());
-        }
-        if !(0..=120).contains(&self.edge_glow_px) {
-            return Err("edge_glow_px must be between 0 and 120".into());
+        if !self.ink_speed_multiplier.is_finite() || self.ink_speed_multiplier < 0.0 {
+            return Err(
+                "ink_speed_multiplier must be a finite non-negative number (0 for auto)".into(),
+            );
         }
         for app in &self.muted_apps {
             if app.contains(['\0', '\r', '\n']) {
@@ -1365,7 +1347,26 @@ mod tests {
         assert!(RefreshMode::Fixed { hz: 0 }.validate().is_ok(), "0 means auto");
         assert!(RefreshMode::Fixed { hz: 1 }.validate().is_ok());
         assert!(RefreshMode::Fixed { hz: 1000 }.validate().is_ok());
-        assert!(RefreshMode::Fixed { hz: 1001 }.validate().is_err());
+        assert!(RefreshMode::Fixed { hz: 1001 }.validate().is_ok());
+
+        let mut wide = InputFeedbackConfig::default();
+        wide.hold_ms = 10;
+        wide.fade_ms = 5;
+        wide.cursor_size_px = 0;
+        wide.trail_lifetime_ms = 1;
+        wide.max_visible_pills = 0;
+        wide.scale = 4.5;
+        wide.ink_speed_multiplier = 16.0;
+        wide.edge_glow_px = 500;
+        assert!(wide.validate().is_ok(), "wide/zero input feedback params must pass");
+
+        let mut nan_scale = InputFeedbackConfig::default();
+        nan_scale.scale = f32::NAN;
+        assert!(nan_scale.validate().is_err(), "NaN scale must still be rejected");
+
+        let mut neg_speed = InputFeedbackConfig::default();
+        neg_speed.ink_speed_multiplier = -0.1;
+        assert!(neg_speed.validate().is_err(), "negative ink_speed must still be rejected");
     }
 
     #[test]

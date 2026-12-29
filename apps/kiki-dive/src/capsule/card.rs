@@ -234,10 +234,14 @@ fn header(on: Capsule) -> impl IntoElement {
 
 fn toolbar(on: Capsule, menu: Signal<bool>) -> impl IntoElement {
     let taken = computed(move || on.status.with(|s| s.takeover));
+    let estop = computed(move || on.status.with(|s| s.estop));
     let on_now = move || on.status.with(|s| s.power == Power::On && !s.estop);
+    let can_control = move || on.status.with(|s| s.power == Power::On || s.takeover || s.estop);
     let taking = move || on.is_busy(Action::Takeover);
     let takeover_name = move || {
-        if taken.get() {
+        if estop.get() {
+            "解除急停"
+        } else if taken.get() {
             "交还控制"
         } else {
             "人工接管"
@@ -252,7 +256,7 @@ fn toolbar(on: Capsule, menu: Signal<bool>) -> impl IntoElement {
         .child(microphone_button(on, true))
         .child(
             icon_button(32.0, Icon::Hand, takeover_name, move || {
-                if on_now() {
+                if can_control() {
                     takeover_name()
                 } else {
                     "助手未开启"
@@ -263,29 +267,31 @@ fn toolbar(on: Capsule, menu: Signal<bool>) -> impl IntoElement {
             .flex_row()
             .gap(px(6.0))
             .bg(move || {
-                if taken.get() && on_now() {
+                if estop.get() || taken.get() {
                     frame::SOFT
                 } else {
                     super::controls::BARE
                 }
             })
             .text_color(move || {
-                if taken.get() && on_now() {
+                if estop.get() || taken.get() {
                     frame::HOT
                 } else {
                     frame::INK
                 }
             })
             .accessibility_state(move || AccessibilityState {
-                pressed: Some(checked(taken.get())),
+                pressed: Some(checked(taken.get() || estop.get())),
                 ..AccessibilityState::default()
             })
-            .disabled(move || !on_now() || taking())
+            .disabled(move || !can_control() || taking())
             .busy(taking)
             .on_press(move || on.toggle_takeover())
             .child(
                 text(move || {
-                    if taken.get() {
+                    if estop.get() {
+                        "解除急停"
+                    } else if taken.get() {
                         "交还控制"
                     } else {
                         "接管"

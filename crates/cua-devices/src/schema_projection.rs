@@ -269,10 +269,11 @@ fn dive_act_action_item_schema() -> Value {
 
 fn dive_act_tool() -> Value {
     let action_item = dive_act_action_item_schema();
+    let max_steps = crate::model::MAX_ACTION_BATCH_STEPS;
     json!({
         "schemaVersion": 1,
         "name": "dive_act",
-        "description": "Execute 1..16 ordered deterministic micro-actions on one bound device target under physical input-domain arbitration, geometry guard, and optional post-action observation.",
+        "description": format!("Execute 1..{max_steps} ordered deterministic micro-actions on one bound device target under physical input-domain arbitration, geometry guard, and optional post-action observation."),
         "parameters": {
             "type": "object",
             "additionalProperties": false,
@@ -301,7 +302,7 @@ fn dive_act_tool() -> Value {
                 "actions": {
                     "type": "array",
                     "minItems": 1,
-                    "maxItems": 16,
+                    "maxItems": max_steps,
                     "items": action_item
                 },
                 "observeAfter": {

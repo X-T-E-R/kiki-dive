@@ -7,7 +7,7 @@ use std::{
 
 use cua_targets::{AndroidPhoneAdapter, DeviceProbe, DeviceReport, Probe, TargetError};
 use deskdive::config::TargetsSettings;
-use rust_cua::{capability_report::device_reports, redact::redact_text};
+use rust_cua::capability_report::device_reports;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -144,7 +144,7 @@ async fn probe_browser() -> Result<Option<String>, String> {
         .await
         .map_err(|_| "检测浏览器工具超时。")?;
     let said = |text: Option<String>| {
-        text.map(|text| redact_text(text.trim()))
+        text.map(|text| text.trim().to_owned())
             .filter(|text| !text.is_empty())
     };
     if status.available {
@@ -183,7 +183,7 @@ const NOT_AN_ADDRESS: &str = "请填手机无线调试里显示的 IP 地址和�
 fn wireless_failure(err: &TargetError) -> String {
     match err {
         TargetError::InvalidArguments(_) => NOT_AN_ADDRESS.to_owned(),
-        TargetError::Offline { reason, .. } => format!("{NO_ANSWER}（{}）。", redact_text(reason)),
+        TargetError::Offline { reason, .. } => format!("{NO_ANSWER}（{reason}）。"),
         TargetError::Timeout { .. } => format!("{NO_ANSWER}。"),
         err => failed("连接手机", err),
     }
@@ -193,7 +193,7 @@ const NO_ANSWER: &str = "手机没有连上，请确认它与电脑在同一网�
 
 /// What a program printed may be in `err`.
 fn failed(what: &str, err: &TargetError) -> String {
-    format!("{what}失败：{}", redact_text(&err.for_people()))
+    format!("{what}失败：{}", err.for_people())
 }
 
 /// The UU client's command line, and `device_id` as it takes it.

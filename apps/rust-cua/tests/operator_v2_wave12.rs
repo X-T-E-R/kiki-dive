@@ -2272,8 +2272,8 @@ async fn wave2c_per_action_5state_delivery_extended_predicates_and_wait_for() {
         accepted_at_ms: 1001,
     };
 
-    // Uncertain delivery MUST block verified=true even though the criterion matched!
-    let receipt_blocked = settle_operator_receipt(SettlementInput {
+    // Historical uncertain delivery warns and keeps verified=false without overriding Completed to Blocked!
+    let receipt_warned = settle_operator_receipt(SettlementInput {
         schema_version: 2,
         task_id: Uuid::new_v4(),
         session_id: None,
@@ -2304,13 +2304,20 @@ async fn wave2c_per_action_5state_delivery_extended_predicates_and_wait_for() {
         cancel_reason: None,
         host_blocker: None,
     });
-    assert!(!receipt_blocked.verified);
-    assert_eq!(receipt_blocked.status, OperatorStatus::Blocked);
-    assert_eq!(
-        receipt_blocked.blocker.as_ref().map(|b| b.code.as_str()),
-        Some("delivery_uncertain")
+    assert!(!receipt_warned.verified);
+    assert_eq!(receipt_warned.status, OperatorStatus::Completed);
+    assert!(receipt_warned.completed);
+    assert!(receipt_warned.blocker.is_none());
+    assert!(receipt_warned.has_unknown_delivery);
+    assert!(
+        receipt_warned
+            .warnings
+            .iter()
+            .any(|w| w.contains("delivery_uncertain")),
+        "expected delivery_uncertain warning: {:?}",
+        receipt_warned.warnings
     );
-    assert_eq!(receipt_blocked.action_deliveries.len(), 5);
+    assert_eq!(receipt_warned.action_deliveries.len(), 5);
 
     // Symmetric positive control: all 5 steps Executed -> verified=true, Completed!
     let tracker_ok = OperatorActionDeliveryTracker::new();

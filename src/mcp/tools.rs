@@ -167,16 +167,19 @@ pub(crate) async fn call_operator_tool(
     match name {
         "operator_run" => {
             if is_v2_operator_run_args(&args) {
-                let req: OperatorRunRequest = params(args)?;
+                let mut req: OperatorRunRequest = params(args)?;
                 if let Err(err) = req.validate() {
                     return Err(error(-32602, err.to_string()));
                 }
                 let req_task_id = req.task_id;
-                let req_sub_id = req.submission_id;
+                let req_sub_id = *req.submission_id.get_or_insert_with(Uuid::new_v4);
                 let reply = ipc.request(IpcRequest::OperatorRunV2(req)).await;
                 return match reply {
                     Ok(IpcResponse::OperatorRunV2(ack)) => {
                         structured_tool_result(ack, None, Some(false))
+                    }
+                    Ok(IpcResponse::OperatorRunError(error)) => {
+                        structured_tool_result(error, None, Some(true))
                     }
                     Ok(IpcResponse::Busy { owner }) => {
                         Err(control_error(ControlError::Busy(owner)))
@@ -193,13 +196,21 @@ pub(crate) async fn call_operator_tool(
                         }
                         let (mapped_code, mapped_message) =
                             reclassify_operator_protocol_error(ipc, &code, &message, true).await;
-                        let mut req_err =
-                            RequestError::new(mapped_code, mapped_message).with_admitted(false);
+                        let uncertain_delivery = matches!(
+                            mapped_code.as_str(),
+                            "steer_timeout"
+                                | "delivery_unknown"
+                                | "admission_unknown"
+                                | "timeout"
+                                | "unknown"
+                        );
+                        let mut req_err = RequestError::new(mapped_code, mapped_message)
+                            .with_submission_id(req_sub_id);
+                        if !uncertain_delivery {
+                            req_err = req_err.with_admitted(false);
+                        }
                         if let Some(tid) = req_task_id {
                             req_err = req_err.with_task_id(tid);
-                        }
-                        if let Some(sid) = req_sub_id {
-                            req_err = req_err.with_submission_id(sid);
                         }
                         structured_tool_result(req_err, None, Some(true))
                     }
@@ -212,12 +223,10 @@ pub(crate) async fn call_operator_tool(
                         } else {
                             classify_operator_io_error(ipc, &io_err, true, true).await
                         };
-                        let mut req_err = RequestError::new(code, detail);
+                        let mut req_err = RequestError::new(code, detail)
+                            .with_submission_id(req_sub_id);
                         if let Some(tid) = req_task_id {
                             req_err = req_err.with_task_id(tid);
-                        }
-                        if let Some(sid) = req_sub_id {
-                            req_err = req_err.with_submission_id(sid);
                         }
                         if admitted_false {
                             req_err = req_err.with_admitted(false);
@@ -665,7 +674,9 @@ pub(crate) async fn call_with_shared_view(
     }
 
     let status = host.status().await.map_err(host_error)?;
-    if control::blocked(status.state) {
+    // H6: Read-only `desktop_observe` is always permitted in Paused/Terminated/Editing/Reviewing
+    // states; mutating `desktop_act` and `overlay_annotate` remain blocked.
+    if name != "desktop_observe" && control::blocked(status.state) {
         return Err(blocked(status.state));
     }
     let implicit = || {
@@ -720,8 +731,7 @@ pub(crate) async fn call_with_shared_view(
                 }
                 ObserveResult::Unchanged { observation_id, .. } => {
                     let after = host.status().await.map_err(host_error)?;
-                    if control::blocked(after.state)
-                        || after.session_id != status.session_id
+                    if after.session_id != status.session_id
                         || after.generation_id != status.generation_id
                     {
                         return Err(blocked(after.state));
@@ -863,11 +873,10 @@ async fn screenshot_encoded_detached(
     .await
     .map_err(|_| error(-32603, "Image encoder unavailable"))?
     .map_err(|err| error(-32603, err.to_string()))?;
-    // Double defense: a stop/cancel that landed while the frame was captured
-    // or encoded must discard the image and leave `last_view` untouched.
+    // Reject only if a genuine session reset occurred mid-capture; read-only
+    // observations remain valid across Paused / Terminated / Editing states (H6).
     let after = host.status().await.map_err(host_error)?;
-    if control::blocked(after.state)
-        || after.session_id != before.session_id
+    if after.session_id != before.session_id
         || after.generation_id != before.generation_id
     {
         return Err(blocked(after.state));
@@ -1101,19 +1110,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn observe_discards_the_image_when_the_session_retires_during_capture() {
+    async fn observe_remains_readable_when_paused_or_terminated_during_capture() {
+        // H6: Passive read-only `desktop_observe` stays allowed when the session is
+        // Paused or Terminated (same session/generation); only writes are blocked.
         let host = RetiredDuringObserve::new(true);
         let mut last = None;
-        let error = call(
+        let ok = call(
             &host,
             json!({"name": "desktop_observe", "arguments": {}}),
             &mut last,
         )
         .await
-        .expect_err("retired session must discard the image");
-        assert_eq!(error["code"], -32001);
-        assert_eq!(error["data"]["state"], "terminated");
-        assert!(last.is_none(), "last_view must not be updated by a discarded frame");
+        .expect("paused/terminated session must still allow read-only desktop_observe");
+        assert_eq!(ok["isError"], false);
+        assert!(last.is_some(), "valid passive observation must be returned");
+
+        // Starting directly in Paused state also succeeds for read-only observe.
+        *host.state.lock().unwrap() = SessionState::Paused;
+        let ok_paused = call(
+            &host,
+            json!({"name": "desktop_observe", "arguments": {}}),
+            &mut last,
+        )
+        .await
+        .expect("paused session must allow read-only desktop_observe");
+        assert_eq!(ok_paused["isError"], false);
     }
 
     #[tokio::test]
@@ -1337,5 +1358,70 @@ mod tests {
         assert!(is_v2_operator_control_args(&json!({"op": "list"})));
         assert!(!is_v2_operator_control_args(&json!({"op": "status"})));
         assert!(!is_v2_operator_control_args(&json!({"op": "steer"})));
+    }
+
+    #[cfg(feature = "byok")]
+    #[tokio::test]
+    async fn r4_03_mcp_operator_run_uncertain_steer_does_not_report_admitted_false() {
+        struct StubDaemonIpc {
+            code: &'static str,
+            message: &'static str,
+        }
+
+        impl DaemonIpc for StubDaemonIpc {
+            fn request(
+                &self,
+                _req: IpcRequest,
+            ) -> futures::future::BoxFuture<'_, Result<IpcResponse, std::io::Error>> {
+                let code = self.code.to_owned();
+                let message = self.message.to_owned();
+                Box::pin(async move { Ok(IpcResponse::Error { code, message }) })
+            }
+        }
+
+        let sid = Uuid::new_v4();
+        let sub_id = Uuid::new_v4();
+        let steer_args = json!({
+            "session_id": sid.to_string(),
+            "submission_id": sub_id.to_string(),
+            "message": "change target",
+            "delivery_mode": "steer",
+        });
+
+        let uncertain_ipc = StubDaemonIpc {
+            code: "steer_timeout",
+            message: "timed out awaiting ack",
+        };
+        let uncertain_res = call_operator_tool(&uncertain_ipc, "operator_run", steer_args.clone())
+            .await
+            .expect("tool returns structured error");
+        let uncertain_payload: Value = serde_json::from_str(
+            uncertain_res["content"][0]["text"].as_str().expect("json text"),
+        )
+        .unwrap();
+        assert_eq!(uncertain_payload["error"], "steer_timeout");
+        assert_eq!(
+            uncertain_payload.get("admitted"),
+            None,
+            "R4-03: uncertain steer_timeout must NOT report admitted=false"
+        );
+        assert_eq!(uncertain_payload["submission_id"], sub_id.to_string());
+
+        let rejected_ipc = StubDaemonIpc {
+            code: "steer_queue_full",
+            message: "mailbox full before delivery",
+        };
+        let rejected_res = call_operator_tool(&rejected_ipc, "operator_run", steer_args)
+            .await
+            .expect("tool returns structured error");
+        let rejected_payload: Value = serde_json::from_str(
+            rejected_res["content"][0]["text"].as_str().expect("json text"),
+        )
+        .unwrap();
+        assert_eq!(rejected_payload["error"], "steer_queue_full");
+        assert_eq!(
+            rejected_payload["admitted"], false,
+            "explicit pre-delivery rejection must report admitted=false"
+        );
     }
 }

@@ -17,8 +17,8 @@ use uuid::Uuid;
 /// Protocol version spoken by the versioned `cua-devices` sub-endpoint IPC.
 pub const DEVICE_IPC_PROTOCOL_VERSION: u32 = 1;
 
-/// Maximum micro-actions permitted in one `act` batch (aligned with `dive_act`).
-pub const MAX_ACTION_BATCH_STEPS: usize = 16;
+/// Maximum micro-actions permitted in one `act` batch.
+pub const MAX_ACTION_BATCH_STEPS: usize = 128;
 
 /// Device target class (strictly physical/virtualized screen devices; browsers,
 /// shells, and external MCP remain software capabilities outside the device tree).
@@ -164,6 +164,21 @@ pub struct FrameTransform {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crop_bounds: Option<Rect>,
     pub rotation: u16,
+}
+
+impl FrameTransform {
+    /// Compare the observed source, not the ROI or scaled delivery raster, with live video.
+    pub fn verify_source_geometry(&self, width: u32, height: u32, rotation: u16) -> Result<(), DeviceError> {
+        if self.source_px != (width, height) || self.rotation != rotation || width == 0 || height == 0 {
+            return Err(DeviceError::StaleObservation {
+                reason: format!(
+                    "frame source {}x{} @ {}°, live source {width}x{height} @ {rotation}°",
+                    self.source_px.0, self.source_px.1, self.rotation
+                ),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Authoritative reference to an observed frame used as an anti-stale geometry guard.
@@ -340,6 +355,14 @@ pub struct RuntimeConfig {
     pub watch_history_capacity: usize,
     /// Default screen producer FPS when an offer omits `fps`.
     pub default_screen_fps: u32,
+    /// Bounded per-adapter timeout in milliseconds when concurrently flushing held inputs
+    /// on emergency stop, takeover, or lease release (`0` disables timeout).
+    #[serde(default = "default_release_inputs_timeout_ms")]
+    pub release_inputs_timeout_ms: u64,
+}
+
+fn default_release_inputs_timeout_ms() -> u64 {
+    750
 }
 
 impl Default for RuntimeConfig {
@@ -348,6 +371,7 @@ impl Default for RuntimeConfig {
             dedup_capacity: 2048,
             watch_history_capacity: 256,
             default_screen_fps: 15,
+            release_inputs_timeout_ms: default_release_inputs_timeout_ms(),
         }
     }
 }
@@ -473,6 +497,15 @@ pub enum CoordinateMode {
     ImagePixels,
 }
 
+/// Identifies a Type step within a phone session using the action dedup key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasteReference {
+    pub owner_id: String,
+    pub call_id: String,
+    #[serde(default)]
+    pub step_index: usize,
+}
+
 /// One deterministic micro-action step inside [`ActionEnvelope`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -530,8 +563,19 @@ pub enum ActionStep {
         #[serde(default)]
         submit: bool,
     },
+    /// Independent receiver readback for a prior Android Type step (zero-based).
+    ConfirmPaste {
+        paste: PasteReference,
+        consumed: bool,
+    },
     Key {
         keys: Vec<String>,
+    },
+    KeyDown {
+        key: String,
+    },
+    KeyUp {
+        key: String,
     },
     HoldKey {
         key: String,
@@ -581,7 +625,7 @@ pub struct DeviceLease {
     pub emergency_epoch: u64,
 }
 
-/// Signed envelope for executing 1..16 micro-actions on a bound target (63A §4.2).
+/// Signed envelope for executing `1..=MAX_ACTION_BATCH_STEPS` micro-actions on a bound target.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ActionEnvelope {
     pub binding: Binding,
@@ -597,8 +641,9 @@ pub struct ActionEnvelope {
     pub steps: Vec<ActionStep>,
     #[serde(default = "default_true")]
     pub observe_after: bool,
-    #[serde(default)]
-    pub override_soft_takeover: bool,
+    /// None follows the target policy. Explicit false yields even with last-actor-wins.
+    #[serde(default, alias = "override_soft_takeover")]
+    pub override_human_takeover: Option<bool>,
 }
 
 fn default_true() -> bool {
@@ -616,10 +661,25 @@ pub enum DeliveryStatus {
     Unknown,
 }
 
+/// Unconfirmed held-input cleanup diagnostic recorded when releasing inputs on a live
+/// adapter fails or times out (H3: never pretend inputs were cleanly released).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanupUnconfirmedInfo {
+    pub target_key: String,
+    pub adapter_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_id: Option<String>,
+    pub reason: String,
+    pub recorded_at_ms: u64,
+}
+
 /// Receipt returned by `DeviceRuntime::act`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ActionReceipt {
     pub call_id: String,
+    /// A clipboard restore actually pending for this action, including on partial delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paste: Option<PasteReference>,
     pub delivery_status: DeliveryStatus,
     pub outcome: String,
     pub completed_steps: usize,
@@ -632,9 +692,15 @@ pub struct ActionReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_ref: Option<FrameRef>,
     pub deduplicated: bool,
+    /// Diagnostic reason when `observe_after = true` failed or returned a stale pre-action frame (F4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observe_after_error: Option<String>,
+    /// Diagnostic reason when ephemeral post-action held-input release failed on a live session (H3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_unconfirmed: Option<String>,
 }
 
-/// Receipt returned by `takeover`, `release`, or `emergency_stop`.
+/// Receipt returned by `takeover`, `release`, `human_preempt_begin`, `human_gesture_end`, or `emergency_stop`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlTransitionReceipt {
     pub target_key: Option<String>,
@@ -644,6 +710,9 @@ pub struct ControlTransitionReceipt {
     pub emergency_epoch: u64,
     pub revoked_epoch: u64,
     pub released_adapters: Vec<String>,
+    /// Adapters whose held-input cleanup failed or timed out during this transition (H3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cleanup_unconfirmed: Vec<String>,
 }
 
 /// Window metadata returned by `LocalDesktopAdapter` window enumeration.

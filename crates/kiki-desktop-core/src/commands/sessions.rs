@@ -20,6 +20,7 @@ pub enum ActiveEngineChannel {
         text_tx: tokio::sync::mpsc::UnboundedSender<cua_brain::skydive::UserTextFollowUp>,
         overlay: Option<Arc<dyn deskdive::overlay::Overlay>>,
         audio_gate: Option<Arc<AudioDuplexGate>>,
+        audio_uplink: Option<rust_cua::skydive_audio::AudioUplinkController>,
     },
 }
 

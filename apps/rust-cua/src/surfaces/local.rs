@@ -180,6 +180,7 @@ async fn run_local_capture_loop(
                             binding: prev.binding.clone(),
                             seq: prev.seq + 1,
                             received_at: Instant::now(),
+                            captured_at_ms: prev.captured_at_ms,
                             image: Arc::clone(&prev.image),
                             geometry: Arc::clone(&prev.geometry),
                             proof: prev.proof.clone(),
@@ -221,6 +222,7 @@ async fn run_local_capture_loop(
                         },
                         seq,
                         received_at: Instant::now(),
+                        captured_at_ms: cua_devices::now_unix_ms(),
                         image: Arc::new(img),
                         geometry: Arc::new(geom),
                         proof: ProviderObservation::LocalE1 {

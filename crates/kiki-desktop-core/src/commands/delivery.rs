@@ -9,7 +9,6 @@ use deskdive::{
     },
     delivery::ArtifactRecord,
 };
-use rust_cua::redact::redact_text;
 use serde::{Deserialize, Serialize};
 
 use super::{CONTROL_IPC_TIMEOUT, DesktopAppState};
@@ -61,7 +60,7 @@ pub async fn read_delivery_window(
             Ok(IpcResponse::Error { code, message }) => {
                 return delivery_window_failure(
                     None,
-                    &format!("读取会话状态失败（{code}）：{}", redact_text(&message)),
+                    &format!("读取会话状态失败（{code}）：{message}"),
                 );
             }
             Ok(_) => {
@@ -85,7 +84,7 @@ pub async fn read_delivery_window(
         Ok(IpcResponse::Error { code, message }) => {
             return delivery_window_failure(
                 Some(session_id),
-                &format!("读取消息窗口失败（{code}）：{}", redact_text(&message)),
+                &format!("读取消息窗口失败（{code}）：{message}"),
             );
         }
         Ok(_) => {
@@ -110,9 +109,9 @@ pub async fn read_delivery_window(
         .await;
     let (history, history_error) = match history {
         Ok(IpcResponse::DeliveryHistory(records)) => (records, None),
-        Ok(IpcResponse::Error { message, .. }) => (Vec::new(), Some(redact_text(&message))),
+        Ok(IpcResponse::Error { message, .. }) => (Vec::new(), Some(message)),
         Ok(_) => (Vec::new(), Some("本地服务返回了意外的响应".to_owned())),
-        Err(err) => (Vec::new(), Some(redact_text(&err.to_string()))),
+        Err(err) => (Vec::new(), Some(err.to_string())),
     };
     let mut by_id: BTreeMap<(u64, String), DeliveryMessageItemDto> = BTreeMap::new();
     for record in history {
@@ -187,7 +186,7 @@ pub async fn read_delivery_artifact(
     match client.request(IpcRequest::DeliveryGetArtifact { session_id, id }).await {
         Ok(IpcResponse::DeliveryArtifact(record)) => Ok(record),
         Ok(IpcResponse::Error { code, .. }) if code == "not_found" => Err("这份附件已经不在了。".to_owned()),
-        Ok(IpcResponse::Error { message, .. }) => Err(format!("没能读出附件：{}", redact_text(&message))),
+        Ok(IpcResponse::Error { message, .. }) => Err(format!("没能读出附件：{message}")),
         Ok(_) => Err("没能读出附件：本地服务返回了意外的响应。".to_owned()),
         Err(_) => Err("未连接到本地守护服务，无法读取附件。".to_owned()),
     }

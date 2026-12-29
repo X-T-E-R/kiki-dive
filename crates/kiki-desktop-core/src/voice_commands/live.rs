@@ -138,7 +138,7 @@ pub(super) fn config_dir_id(state: &DesktopAppState) -> String {
 }
 
 #[cfg(feature = "voice-hub")]
-pub(super) async fn sync_active_skydive_gate_from_voice_state(state: &DesktopAppState) {
+pub(super) async fn sync_active_skydive_gate_from_voice_state(state: &DesktopAppState, app: Option<&DesktopApp>) {
     let speech_text = if let Some(rt) = state.embedded_voice_runtime() {
         rt.is_powered_on() && rt.is_speech_text_routed(VoiceScope::Skydive)
     } else if state.assistant_power.snapshot().power != crate::assistant_power::AssistantPowerState::On {
@@ -170,6 +170,7 @@ pub(super) async fn sync_active_skydive_gate_from_voice_state(state: &DesktopApp
         })
     };
     state.sync_active_skydive_mic_route(speech_text);
+    crate::commands::refresh_skydive_listener(state, app).await;
 }
 
 pub(super) async fn apply_voice_to_live_daemon_only(
