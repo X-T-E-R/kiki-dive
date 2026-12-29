@@ -104,7 +104,14 @@ impl OperatorRunner for ObservedRunner {
         let run = prepared.run;
         prepared.run = Box::pin(async move {
             measured.store(*budget.get().unwrap(), Ordering::Release);
-            run.await
+            let started = std::time::Instant::now();
+            let receipt = run.await;
+            if receipt.verification_evidence.iter().any(|e| e.criterion_id == "settle") {
+                let observed_ms = started.elapsed().as_millis() as u64;
+                assert!(receipt.elapsed_ms >= 250 && receipt.elapsed_ms + 100 >= observed_ms,
+                    "runner missed wait_for: reported {}ms, observed {observed_ms}ms", receipt.elapsed_ms);
+            }
+            receipt
         });
         Ok(prepared)
     }
@@ -230,6 +237,12 @@ timeout_secs = 30
         "schema_version":2, "engine":"auto", "mode":"observe", "goal":"check status", "target":"phone:Z",
         "acceptance_criteria":[{"id":"c1", "description":"read status"}]
     });
+    if scenario == Scenario::Running {
+        contract["acceptance_criteria"][0] = json!({
+            "id":"settle", "description":"wait for text not present on the simulated phone",
+            "wait_for":{"check":{"kind":"text_contains", "text":"not present"}, "timeout_ms":250}
+        });
+    }
     if scenario == Scenario::StuckClose {
         contract["budget"] = json!({"timeout_ms":2000});
     }
@@ -275,6 +288,8 @@ timeout_secs = 30
         Scenario::Running => {
             assert_eq!(timeout.load(Ordering::Acquire), 30_000);
             assert!(crossed_second.load(Ordering::Acquire), "{receipt:?}");
+            assert_eq!(receipt.verification_evidence[0].criterion_id, "settle");
+            assert!(receipt.elapsed_ms >= 1_500, "{receipt:?}");
         }
         Scenario::StuckClose => {
             assert_eq!(receipt.blocker.unwrap().code, "cleanup_unconfirmed");

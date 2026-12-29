@@ -169,6 +169,32 @@ struct RouterState {
     script_rects: HashMap<TileId, (CustomTileRect, i32, Option<u32>)>,
 }
 
+impl RouterState {
+    fn grant_initial_focus(&mut self, slots: &[RegisteredSurface]) {
+        // Revision zero means no grant or explicit clear has ever occurred. Count
+        // registered tiles, not just those visible in a zoomed scene.
+        if self.focus_rev != 0 || self.active_focus.is_some() {
+            return;
+        }
+        let mut direct = slots.iter().filter(|s| s.role == HitRole::Direct);
+        if let Some(slot) = direct.next()
+            && direct.next().is_none()
+            && let Some(tile) = self.published.scene.tile(slot.tile_id.as_str())
+            && tile.role == HitRole::Direct
+            && tile.status == TileStatus::Live
+        {
+            self.focus_rev += 1;
+            self.active_focus = Some(ActiveFocus {
+                tile: tile.tile.clone(),
+                binding: tile.binding.clone(),
+                focus_rev: self.focus_rev,
+                lease_rev: self.lease_rev,
+            });
+            self.native_keyboard_focus_allowed = true;
+        }
+    }
+}
+
 /// Unified host-side router for composable multi-surface SkyDive sessions.
 pub struct SurfaceRouter {
     slots: Vec<RegisteredSurface>,
@@ -250,39 +276,17 @@ impl SurfaceRouter {
         let frozen_slots = capture_frozen_slots(&scene, slots.len());
         let initial_scene = Arc::clone(&scene);
 
-        // If there is only a single Direct tile AND it is already Live, grant it initial
-        // focus without marking it held (no action has been dispatched yet, so first-frame
-        // capture or focus drop never emits a spurious 1280x720 `release_all`, M4).
-        let direct_tiles: Vec<&TileMap> = scene
-            .tiles
-            .iter()
-            .filter(|t| t.role == HitRole::Direct)
-            .collect();
-        let active_focus = if direct_tiles.len() == 1 && direct_tiles[0].status == TileStatus::Live
-        {
-            let t = direct_tiles[0];
-            Some(ActiveFocus {
-                tile: t.tile.clone(),
-                binding: t.binding.clone(),
-                focus_rev: 1,
-                lease_rev: 1,
-            })
-        } else {
-            None
-        };
-        let native_keyboard_focus_allowed = active_focus.is_some();
-
         let published = Arc::new(PublishedScene {
             scene,
             proofs: initial_proofs,
         });
 
-        let state = RouterState {
+        let mut state = RouterState {
             session: ControlSessionId(1),
             scene_rev: 1,
             layout_rev: 1,
             lease_rev: 1,
-            focus_rev: if active_focus.is_some() { 1 } else { 0 },
+            focus_rev: 0,
             layout: effective_layout,
             main_tile: config.main_tile,
             split_ratio: config.split_ratio,
@@ -291,8 +295,8 @@ impl SurfaceRouter {
             canvas: config.canvas,
             zoomed: None,
             saved_before_zoom: None,
-            active_focus,
-            native_keyboard_focus_allowed,
+            active_focus: None,
+            native_keyboard_focus_allowed: false,
             active_pointer_hold: None,
             published,
             initial_scene,
@@ -302,6 +306,7 @@ impl SurfaceRouter {
             tile_action_watermarks: HashMap::new(),
             script_rects,
         };
+        state.grant_initial_focus(&slots);
 
         Ok(Self {
             slots,
@@ -762,6 +767,7 @@ impl SurfaceRouter {
                 scene: Arc::clone(&scene),
                 proofs: frame_proofs,
             });
+            guard.grant_initial_focus(&self.slots);
             let focus_id = guard.active_focus.as_ref().map(|f| f.tile.clone());
             (scene, focus_id, obs_id, zoomed_crops, dropped_focus_tile)
         };
@@ -1053,6 +1059,7 @@ impl FrameSource for SurfaceRouter {
                 guard.active_pointer_hold = None;
                 guard.active_focus = None;
                 guard.native_keyboard_focus_allowed = false;
+                guard.focus_rev += 1;
                 guard.scene_rev += 1;
                 guard.layout_rev += 1;
             }
@@ -3211,6 +3218,68 @@ mod tests {
     impl ControlSurface for MockPhoneSurface {
         fn control(&self) -> Option<&dyn SurfaceControl> {
             Some(self)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn first_live_frame_focus_is_single_direct_only_and_never_regranted() {
+        for (count, switched) in [(1, false), (2, false), (1, true)] {
+            let phones: Vec<_> = (0..count)
+                .map(|i| Arc::new(MockPhoneSurface::new(&format!("sim{i}"), 100, 200)))
+                .collect();
+            let slots = phones.iter().enumerate().map(|(i, phone)| {
+                phone.tx.send(Arc::new(TileState::Starting)).unwrap();
+                RegisteredSurface {
+                    tile_id: TileId::new(format!("P{i}")),
+                    label: phone.default_label(),
+                    role: HitRole::Direct,
+                    rotation: SurfaceRotation::Deg0,
+                    custom_rect: None,
+                    z: 0,
+                    header_px: None,
+                    stale_after: None,
+                    surface: phone.clone(),
+                    rx: phone.latest(),
+                }
+            }).collect();
+            let cfg = SurfaceRouterConfig {
+                canvas: (640, 360),
+                layout: SurfaceLayoutKind::Grid,
+                main_tile: None,
+                split_ratio: None,
+                border_px: DEFAULT_TILE_BORDER_PX,
+                header_px: DEFAULT_TILE_HEADER_PX,
+                layout_script: None,
+            };
+            let router = SurfaceRouter::new(cfg, slots, None, CancellationToken::new()).await.unwrap();
+            assert!(router.active_focus().is_none());
+            if switched {
+                router.switch_display("P0").await.unwrap();
+            }
+            for phone in &phones {
+                phone.set_size(100, 200, 2);
+            }
+            router.capture_baseline(640, 360).await.unwrap();
+            let list = router.manage(serde_json::from_value(json!({"op": "list"})).unwrap()).await.unwrap();
+            let request = serde_json::from_value(json!({
+                "tile": "P0", "token": list["tiles"][0]["token"], "op": "key", "value": "KEYCODE_HOME"
+            })).unwrap();
+            let result = router.input(request).await;
+            if count > 1 || switched {
+                assert_eq!(result.unwrap_err().0, "focus_required");
+                assert!(phones.iter().all(|p| p.actions.lock().unwrap().is_empty()));
+            } else {
+                result.unwrap();
+                assert!(matches!(phones[0].actions.lock().unwrap().as_slice(),
+                    [SurfaceAction::Key { key }] if key == "KEYCODE_HOME"));
+                assert_eq!(router.active_focus().unwrap().focus_rev, 1);
+                assert!(router.state.read().unwrap().native_keyboard_focus_allowed);
+                phones[0].set_offline();
+                router.capture_passive(640, 360).await.unwrap();
+                phones[0].set_size(100, 200, 3);
+                router.capture_baseline(640, 360).await.unwrap();
+                assert!(router.active_focus().is_none());
+            }
         }
     }
 

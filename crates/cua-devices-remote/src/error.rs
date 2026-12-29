@@ -57,7 +57,7 @@ pub struct UnicodeCapabilityDetail {
 ///
 /// Every variant guarantees no raw password, VNC ticket, or pairing code is
 /// embedded in its formatted message.
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum RemoteDriverError {
     #[error("invalid arguments: {0}")]
     InvalidArguments(String),

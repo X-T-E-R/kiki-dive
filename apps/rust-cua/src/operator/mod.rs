@@ -586,7 +586,26 @@ pub(crate) fn save_local_observation_screenshot(
     )
 }
 
-const PHONE_EVIDENCE_SCREENSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+fn phone_evidence_timeout_ms(value: Option<&str>) -> u64 {
+    value.and_then(|s| s.trim().parse().ok()).unwrap_or(12_000)
+}
+
+async fn await_phone_evidence(
+    capture: impl Future<Output = Option<Vec<u8>>>,
+    cancel: &tokio_util::sync::CancellationToken,
+    timeout_ms: u64,
+) -> Result<Vec<u8>, String> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err("native_capture_cancelled".to_owned()),
+        png = capture => png.filter(|bytes| !bytes.is_empty())
+            .ok_or_else(|| "native_capture_unavailable".to_owned()),
+        _ = tokio::time::sleep(Duration::from_millis(timeout_ms)), if timeout_ms != 0 => {
+            cancel.cancel();
+            Err(format!("native_capture_timeout_{timeout_ms}ms"))
+        }
+    }
+}
 
 fn is_phone_target(target: &str) -> bool {
     strip_prefix_ascii_ci(target.trim(), "phone:")
@@ -676,7 +695,7 @@ fn save_rgba_tile_screenshot(
 
 /// Persist a SkyDive tile screenshot for `evidence_mode: "screenshot"`.
 /// For `phone:*` targets, prefers a native full-resolution PNG capture from the backing
-/// phone surface (bounded by `PHONE_EVIDENCE_SCREENSHOT_TIMEOUT`) so small text and prices
+/// phone surface (`KIKIDIVE_PHONE_EVIDENCE_SCREENSHOT_TIMEOUT_MS`, default 12s, 0 unlimited) so small text and prices
 /// remain legible instead of the downscaled H.264 stream frame, and seamlessly falls back
 /// to `fallback_rgba` if native capture is unavailable, times out, or fails.
 async fn save_skydive_tile_screenshot(
@@ -690,37 +709,25 @@ async fn save_skydive_tile_screenshot(
     task_cancel: &tokio_util::sync::CancellationToken,
 ) -> (Option<String>, Option<OperatorArtifact>, Option<String>) {
     let mut degrade_reason: Option<String> = None;
-    if is_phone_target(target) && !task_cancel.is_cancelled() {
+    if is_phone_target(target) {
         let shot_cancel = task_cancel.child_token();
-        let native_png = match tokio::time::timeout(
-            PHONE_EVIDENCE_SCREENSHOT_TIMEOUT,
+        let configured = std::env::var("KIKIDIVE_PHONE_EVIDENCE_SCREENSHOT_TIMEOUT_MS").ok();
+        match await_phone_evidence(
             router.capture_tile_native_png(tile_id, shot_cancel.clone()),
+            &shot_cancel,
+            phone_evidence_timeout_ms(configured.as_deref()),
         )
         .await
         {
-            Ok(Some(png_bytes)) if !png_bytes.is_empty() => Some(png_bytes),
-            Ok(_) => {
-                degrade_reason = Some("native_capture_unavailable".to_owned());
-                None
+            Ok(png_bytes) => {
+                let (aid, art, warn) =
+                    save_png_tile_screenshot(&png_bytes, run_dir, task_uuid, tile_id, target);
+                if aid.is_some() {
+                    return (aid, art, warn);
+                }
+                degrade_reason = Some(warn.unwrap_or_else(|| "native_png_save_failed".to_owned()));
             }
-            Err(_) => {
-                shot_cancel.cancel();
-                degrade_reason = Some(format!(
-                    "native_capture_timeout_{}ms",
-                    PHONE_EVIDENCE_SCREENSHOT_TIMEOUT.as_millis()
-                ));
-                None
-            }
-        };
-        if let Some(png_bytes) = native_png {
-            let (aid, art, warn) =
-                save_png_tile_screenshot(&png_bytes, run_dir, task_uuid, tile_id, target);
-            if aid.is_some() {
-                return (aid, art, warn);
-            }
-            degrade_reason = Some(
-                warn.unwrap_or_else(|| "native_png_save_failed".to_owned()),
-            );
+            Err(reason) => degrade_reason = Some(reason),
         }
     }
     if let Some(rgba) = fallback_rgba {
@@ -2046,11 +2053,6 @@ fn prepare_skydive_future(
 
         let connect_res = run_connect_with_runtime(runtime).await;
         let binding_report = ctx.binding_snapshot.borrow().clone().unwrap_or(binding_report);
-        let elapsed_ms = wall_clock_ms().saturating_sub(started_ms);
-        let cancel_reason = *ctx
-            .cancel_reason
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let current_rev = delivery_state.current_rev();
 
         // Collect final observation samples across all bound targets if none were attached yet.
@@ -2186,6 +2188,8 @@ fn prepare_skydive_future(
             .as_ref()
             .map(|r| r.tile_action_freshness_watermarks())
             .unwrap_or_default();
+        let elapsed_ms = wall_clock_ms().saturating_sub(started_ms);
+        let cancel_reason = *ctx.cancel_reason.lock().unwrap_or_else(|e| e.into_inner());
         match connect_res {
             Ok(summary) => {
                 let actions_executed = delivery_tracker.executed_count();
@@ -3337,6 +3341,33 @@ mod tests {
             tracker_drop.records()[0].delivery,
             ActionDeliveryStatus::DeliveryUncertain
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn phone_evidence_timeout_default_custom_unlimited_and_cancel() {
+        let task = tokio_util::sync::CancellationToken::new();
+        for (setting, expected_ms) in [(None, 12_000), (Some("41"), 41), (Some("invalid"), 12_000)] {
+            let shot = task.child_token();
+            let started = tokio::time::Instant::now();
+            let error = await_phone_evidence(
+                std::future::pending(), &shot, phone_evidence_timeout_ms(setting),
+            ).await.unwrap_err();
+            assert_eq!(error, format!("native_capture_timeout_{expected_ms}ms"));
+            assert_eq!(started.elapsed(), Duration::from_millis(expected_ms));
+            assert!(shot.is_cancelled() && !task.is_cancelled());
+        }
+        let unlimited = phone_evidence_timeout_ms(Some("0"));
+        let delayed = async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Some(vec![1, 2, 3])
+        };
+        assert_eq!(await_phone_evidence(delayed, &task.child_token(), unlimited).await.unwrap(), [1, 2, 3]);
+        let shot = task.child_token();
+        let (result, _) = tokio::join!(
+            await_phone_evidence(std::future::pending(), &shot, unlimited),
+            async { tokio::task::yield_now().await; task.cancel(); },
+        );
+        assert_eq!(result.unwrap_err(), "native_capture_cancelled");
     }
 
     #[tokio::test]

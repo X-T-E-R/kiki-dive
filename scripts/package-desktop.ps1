@@ -2,6 +2,7 @@
 #
 #   dist\kiki-dive-<version>-windows-x64\
 #     kiki-dive.exe            and the speech libraries it loads at start
+#     kikidive.exe             console launcher for kiki-dive.exe --cli
 #     bin\voice-transcribe.exe and the libraries of the transcription worker
 #   dist\kiki-dive-<version>-windows-x64.zip
 #
@@ -31,7 +32,7 @@ function Invoke-Cargo([string[]]$Arguments) {
 if (-not $NoBuild) {
     Push-Location $repo
     try {
-        Invoke-Cargo @('build', '--locked', '--profile', $Profile, '-p', 'kiki-dive')
+        Invoke-Cargo @('build', '--locked', '--profile', $Profile, '-p', 'kiki-dive', '-p', 'kikidive-shim')
         $previous = $env:CARGO_TARGET_DIR
         $env:CARGO_TARGET_DIR = $workerTarget
         # Its C++ sources are UTF-8; on a Chinese or Japanese Windows cl reads them as
@@ -55,6 +56,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $stage 'bin') | Out-Null
 
 $built = Join-Path $target $profileDir
 Copy-Item (Join-Path $built 'kiki-dive.exe') $stage
+Copy-Item (Join-Path $built 'kikidive-shim.exe') (Join-Path $stage 'kikidive.exe')
 # Loaded at process start: without any of them the app does not open.
 foreach ($library in 'onnxruntime.dll', 'onnxruntime_providers_shared.dll', 'sherpa-onnx-c-api.dll',
     'sherpa-onnx-cxx-api.dll', 'piper_phonemize_core.dll', 'piper_phonemize_cxx_api.dll') {

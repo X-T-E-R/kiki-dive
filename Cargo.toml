@@ -20,6 +20,7 @@ members = [
     "apps/kiki-dive",
     "apps/rust-cua",
     "tools/cua-testkit",
+    "tools/kikidive-shim",
 ]
 # The root package is a member on its own. Listing "." here would make every nested
 # path an explicit member and defeat `exclude` for vendor/nsh, a workspace of its own.

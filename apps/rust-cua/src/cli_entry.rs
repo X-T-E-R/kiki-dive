@@ -92,6 +92,9 @@ fn parse_feedback_cause(value: &str) -> Result<FeedbackCause, &'static str> {
     after_help = "EXAMPLES\n  kikidive run --prompt \"Summarize the active window\"\n  kikidive targets list --json\n  kikidive mcp --print-config\n  kikidive history list\n  kikidive doctor"
 )]
 pub struct Cli {
+    #[arg(skip)]
+    desktop_host: bool,
+
     /// Emit one machine-readable JSON result.
     #[arg(long, global = true)]
     pub json: bool,
@@ -721,6 +724,7 @@ fn open_private_log(path: &Path) -> io::Result<std::fs::File> {
 }
 
 struct LocalDaemonProcess {
+    desktop_host: bool,
     config: Option<PathBuf>,
     ipc_endpoint: PathBuf,
     locale: Option<Locale>,
@@ -735,6 +739,7 @@ struct LocalDaemonProcess {
 impl LocalDaemonProcess {
     fn from_cli(cli: &Cli, headless: bool) -> Self {
         Self {
+            desktop_host: cli.desktop_host,
             config: cli.config.clone(),
             ipc_endpoint: ipc_endpoint(cli),
             locale: cli.locale,
@@ -747,15 +752,11 @@ impl LocalDaemonProcess {
         }
     }
 
-    fn start(&self) -> io::Result<u32> {
-        let exe = std::env::current_exe()?;
-        let dir = run_dir()?;
-        crate::resident_daemon::fs_ensure_private_dir(&dir)?;
-        let log_path = dir.join("daemon.log");
-        let log_out = open_private_log(&log_path)?;
-        let log_err = log_out.try_clone()?;
-        let log_start = log_out.metadata()?.len();
+    fn command(&self, exe: &Path) -> std::process::Command {
         let mut command = std::process::Command::new(exe);
+        if self.desktop_host {
+            command.arg("--cli");
+        }
         if let Some(config) = &self.config {
             command.args(["--config"]).arg(config);
         }
@@ -789,37 +790,24 @@ impl LocalDaemonProcess {
             command.arg("--headless");
         }
         command
+    }
+
+    fn start(&self) -> io::Result<u32> {
+        let mut command = self.command(&std::env::current_exe()?);
+        let dir = run_dir()?;
+        crate::resident_daemon::fs_ensure_private_dir(&dir)?;
+        let log_path = dir.join("daemon.log");
+        let log_out = open_private_log(&log_path)?;
+        let log_err = log_out.try_clone()?;
+        let log_start = log_out.metadata()?.len();
+        command
             .stdin(std::process::Stdio::null())
             .stdout(log_out)
             .stderr(log_err);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            #[link(name = "kernel32")]
-            unsafe extern "system" {
-                fn GetStdHandle(n_std_handle: u32) -> *mut core::ffi::c_void;
-                fn SetHandleInformation(
-                    object: *mut core::ffi::c_void,
-                    mask: u32,
-                    flags: u32,
-                ) -> i32;
-            }
-            const HANDLE_FLAG_INHERIT: u32 = 1;
-            const INVALID_HANDLE_VALUE: *mut core::ffi::c_void =
-                -1isize as *mut core::ffi::c_void;
-            // Inheriting the launcher's pipe writers keeps the UI waiting for EOF.
-            for stream in [-10i32, -11, -12] {
-                // SAFETY: GetStdHandle only reads the process standard handle table.
-                let handle = unsafe { GetStdHandle(stream as u32) };
-                if !handle.is_null()
-                    && handle != INVALID_HANDLE_VALUE
-                    // SAFETY: handle came from GetStdHandle. Clearing the inherit
-                    // flag keeps a spawned service from holding the caller's pipes.
-                    && unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
-            }
+            kikidive_shim::prevent_extra_stdio_inheritance()?;
             command.creation_flags(0x0800_0000 | 0x0000_0200);
         }
         let mut child = command.spawn()?;
@@ -1008,7 +996,11 @@ fn render_mcp_config(
     args: &McpArgs,
 ) -> Result<String, Error> {
     let clean_exe = crate::resident_daemon::clean_host_path_string(exe_path);
-    let mut mcp_args: Vec<String> = vec!["mcp".to_owned()];
+    let mut mcp_args = Vec::new();
+    if cli.desktop_host {
+        mcp_args.push("--cli".to_owned());
+    }
+    mcp_args.push("mcp".to_owned());
     if let Some(file) = &cli.config {
         let abs = std::path::absolute(file)?;
         mcp_args.push("--config".to_owned());
@@ -1047,10 +1039,26 @@ fn render_mcp_config(
     }
 }
 
-fn print_mcp_config(cli: &Cli, args: &McpArgs) -> Result<(), Error> {
+fn print_mcp_config(mut cli: Cli, args: &McpArgs) -> Result<(), Error> {
     let exe = std::env::current_exe()?;
     let exe = exe.canonicalize().unwrap_or(exe);
-    let rendered = render_mcp_config(&exe, cli, args)?;
+    let shim = std::env::var_os("KIKIDIVE_SHIM_EXE")
+        .filter(|_| cli.desktop_host)
+        .and_then(|path| PathBuf::from(path).canonicalize().ok())
+        .filter(|path| path.parent() == exe.parent() && *path != exe && path.is_file())
+        .filter(|path| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                path.metadata().is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+            }
+            #[cfg(windows)]
+            {
+                path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            }
+        });
+    cli.desktop_host &= shim.is_none();
+    let rendered = render_mcp_config(shim.as_deref().unwrap_or(&exe), &cli, args)?;
     let mut stdout = io::stdout().lock();
     stdout.write_all(rendered.as_bytes())?;
     stdout.flush()?;
@@ -2460,7 +2468,7 @@ async fn execute(cli: Cli) -> Result<(), Error> {
         } => Box::pin(operator_command(&cli, action, no_auto_launch)).await,
         Command::Mcp(args) => {
             if args.print_config {
-                return print_mcp_config(&cli, &args);
+                return print_mcp_config(cli, &args);
             }
             let _ = management_app_config(&cli)?;
             let endpoint = ipc_endpoint(&cli);
@@ -4071,13 +4079,19 @@ fn classify(error: &Error) -> ExitStatusCode {
 }
 
 pub fn run_main(bin_name: &'static str) -> ExitCode {
-    if let Some(first) = std::env::args().nth(1)
-        && skydive_cli::is_worker_bootstrap_arg(&first)
-    {
-        let args: Vec<String> = std::env::args().skip(1).collect();
+    run_with_args(bin_name, &std::env::args().skip(1).collect::<Vec<_>>(), false)
+}
+
+/// The desktop host already consumed its `--cli` selector.
+pub fn run_desktop_cli(bin_name: &'static str, args: &[String]) -> ExitCode {
+    run_with_args(bin_name, args, true)
+}
+
+fn run_with_args(bin_name: &'static str, args: &[String], desktop_host: bool) -> ExitCode {
+    if args.first().is_some_and(|first| skydive_cli::is_worker_bootstrap_arg(first)) {
         return match tokio::runtime::Runtime::new() {
             Ok(runtime) => {
-                let result = runtime.block_on(skydive_cli::run_worker_main(&args));
+                let result = runtime.block_on(skydive_cli::run_worker_main(args));
                 match result {
                     Ok(()) => ExitCode::SUCCESS,
                     Err(error) => {
@@ -4089,16 +4103,14 @@ pub fn run_main(bin_name: &'static str) -> ExitCode {
             Err(_) => ExitStatusCode::Runtime.into(),
         };
     }
-    let raw_args: Vec<String> = std::env::args().collect();
-    let json_requested = raw_args
+    let json_requested = args
         .iter()
-        .skip(1)
         .take_while(|arg| arg.as_str() != "--")
         .any(|arg| arg == "--json");
     let matches = match Cli::command()
         .name(bin_name)
         .bin_name(bin_name)
-        .try_get_matches_from(&raw_args)
+        .try_get_matches_from(std::iter::once(bin_name).chain(args.iter().map(String::as_str)))
     {
         Ok(matches) => matches,
         Err(err) => {
@@ -4116,7 +4128,7 @@ pub fn run_main(bin_name: &'static str) -> ExitCode {
             return ExitCode::from(err.exit_code() as u8);
         }
     };
-    let cli = match Cli::from_arg_matches(&matches) {
+    let mut cli = match Cli::from_arg_matches(&matches) {
         Ok(cli) => cli,
         Err(err) => {
             if json_requested {
@@ -4130,6 +4142,7 @@ pub fn run_main(bin_name: &'static str) -> ExitCode {
             return ExitCode::from(err.exit_code() as u8);
         }
     };
+    cli.desktop_host = desktop_host;
     let json_output = cli.json;
     match dispatch(cli) {
         Ok(()) => ExitCode::SUCCESS,
@@ -4609,6 +4622,26 @@ brain = "ds_flash"
     }
 
     #[test]
+    fn daemon_start_uses_host_selector_and_product_version() {
+        let mut cli = Cli::try_parse_from(["kikidive", "--config", "sample.toml", "daemon", "start"]).unwrap();
+        for desktop in [false, true] {
+            cli.desktop_host = desktop;
+            let command = LocalDaemonProcess::from_cli(&cli, true).command(Path::new("host"));
+            let mut args = command.get_args();
+            if desktop {
+                assert_eq!(args.next().unwrap(), "--cli");
+            }
+            assert_eq!(args.next().unwrap(), "--config");
+            assert_eq!(args.next().unwrap(), "sample.toml");
+            assert_eq!(args.next().unwrap(), "--ipc-endpoint");
+            assert_eq!(args.next().unwrap(), ipc_endpoint(&cli));
+            assert!(args.eq(["daemon", "run", "--headless"]));
+        }
+        let identity = crate::resident_daemon::default_host_identity("cli_daemon");
+        assert_eq!(identity.build_version.as_deref(), Some("0.6.0"));
+    }
+
+    #[test]
     fn cli_parses_daemon_start_headless_and_operator_no_auto_launch_and_list() {
         let start_headless = Cli::try_parse_from(["kikidive", "--json", "daemon", "start", "--headless"])
             .expect("daemon start --headless must parse without exit 2");
@@ -4811,7 +4844,7 @@ brain = "ds_flash"
             runtime_instance_id: None,
             host_kind: Some("desktop_gui".into()),
             host_exe: Some(r"C:\Users\tester\.kikidive\bin\kiki-dive.exe".into()),
-            build_version: Some("0.1.0".into()),
+            build_version: Some(env!("CARGO_PKG_VERSION").into()),
         };
         // 1. Old v2 IPC daemon with NO Operator
         let (code_v1, detail_v1) =

@@ -1,6 +1,6 @@
 [package]
 name = "rust-cua"
-version = "0.1.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Form B single binary for RustCUA (run/daemon/mcp/history/doctor/bench/skydive/console)"
@@ -49,6 +49,7 @@ yuv = "0.8"
 [target.'cfg(target_os = "windows")'.dependencies]
 deskdive = { path = "../..", default-features = false, features = ["winrt-tts"] }
 fast_image_resize = "6.2"
+kikidive-shim = { path = "../../tools/kikidive-shim" }
 windows-capture = "2.0"
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
 

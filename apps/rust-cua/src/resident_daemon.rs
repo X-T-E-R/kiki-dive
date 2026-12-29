@@ -492,7 +492,7 @@ pub fn clean_host_path_string(path: &Path) -> String {
 }
 
 /// Build [`deskdive::daemon::HostIdentityInfo`] for the current process with an explicit
-/// product/host version (e.g. `0.6.0` for `kiki-dive` desktop host vs `0.1.0` for `rust-cua` CLI).
+/// product version supplied by the embedding host.
 #[must_use]
 pub fn host_identity_with_version(
     host_kind: &str,

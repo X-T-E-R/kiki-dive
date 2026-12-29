@@ -6460,8 +6460,20 @@ mod tests {
             IpcResponse::OperatorRunV2(a) => a,
             other => panic!("{other:?}"),
         };
+        // Hold the terminal commit after the runner returns its 15ms receipt. The
+        // supervisor must include the settlement wait in both hot and durable views.
+        let session = server.operator_session_lock(a2.session_id);
+        let guard = session.lock().await;
+        tokio::task::yield_now().await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(75)).await;
+        tokio::time::resume();
+        drop(guard);
         let v2 = wait_task_finished(&server, a2.task_id).await;
         let r2 = v2.receipt.unwrap();
+        assert!(r2.elapsed_ms >= 75, "settlement missing: {r2:?}");
+        let persisted = server.operator_store().unwrap().load_turn(a2.task_id).unwrap().unwrap();
+        assert_eq!(persisted.receipt.unwrap().elapsed_ms, r2.elapsed_ms);
         assert_eq!(r2.artifacts.len(), 1);
         assert_eq!(r2.artifacts[0].id, "art_shot_1");
         let chunk_resp = server

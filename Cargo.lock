@@ -3457,6 +3457,7 @@ dependencies = [
  "nsh-platform-macos",
  "nsh-platform-windows",
  "nsh-testing",
+ "rust-cua",
  "serde",
  "serde_json",
  "tempfile",
@@ -3465,6 +3466,10 @@ dependencies = [
  "windows-sys 0.101.0",
  "winresource",
 ]
+
+[[package]]
+name = "kikidive-shim"
+version = "0.6.0"
 
 [[package]]
 name = "kurbo"
@@ -5644,7 +5649,7 @@ dependencies = [
 
 [[package]]
 name = "rust-cua"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -5660,6 +5665,7 @@ dependencies = [
  "fast_image_resize",
  "futures",
  "image",
+ "kikidive-shim",
  "openh264",
  "reqwest 0.12.28",
  "rusqlite",

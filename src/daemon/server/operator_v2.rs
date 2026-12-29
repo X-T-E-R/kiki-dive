@@ -577,6 +577,7 @@ impl DaemonServer {
         queued_waited_ms: u64,
         submission: Option<(Uuid, String, DeliveryMode)>,
     ) -> Result<TaskView, LaunchTurnError> {
+        let started = Instant::now();
         let cancelled_err = || {
             let reason = cancel_reason
                 .lock()
@@ -1061,7 +1062,6 @@ impl DaemonServer {
         // Spawn supervisor task AFTER releasing locks and persisting initial state.
         let server = self.clone();
         tokio::spawn(async move {
-            let started = Instant::now();
             let mut run = prepared.run;
             let daemon_cancel = server.0.cancel.clone();
             let deadline = async {
@@ -1336,6 +1336,9 @@ impl DaemonServer {
             }
             final_receipt.task_id = task_id.0;
             final_receipt.rev = committed_rev;
+            // Include target resolution, engine cleanup and artifact registration. The
+            // durable receipt, hot view and completion event all use this same sample.
+            final_receipt.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
             let can_drain_fifo = server.persist_operator_settlement(
                 &store,

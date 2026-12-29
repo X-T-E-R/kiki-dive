@@ -16,6 +16,11 @@ const STOP_WITHIN: Duration = Duration::from_secs(5);
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|arg| arg == "--cli") {
+        #[cfg(windows)]
+        attach_cli_console();
+        return rust_cua::cli_entry::run_desktop_cli("kikidive", &args[2..]);
+    }
     // SkyDive runs its media worker as this executable.
     if let Some(done) = kiki_desktop_core::run_as_worker(&args) {
         return done;
@@ -63,4 +68,35 @@ fn main() -> ExitCode {
     runtime.shutdown_timeout(STOP_WITHIN);
     tracing::info!(?exit_code, "desktop_exit");
     exit_code
+}
+
+#[cfg(windows)]
+fn attach_cli_console() {
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType},
+        System::Console::{
+            ATTACH_PARENT_PROCESS, AttachConsole, GetConsoleMode, GetStdHandle, STD_ERROR_HANDLE,
+            STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+        },
+    };
+
+    // SAFETY: At startup, before threads or stdio are initialized, retain the inherited
+    // non-console handles (including NUL) across AttachConsole's std handle replacement.
+    unsafe {
+        let redirected = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|stream| {
+            let handle = GetStdHandle(stream);
+            let mut mode = 0;
+            (!handle.is_null()
+                && handle != INVALID_HANDLE_VALUE
+                && GetFileType(handle) != FILE_TYPE_UNKNOWN
+                && GetConsoleMode(handle, &mut mode) == 0)
+                .then_some((stream, handle))
+        });
+        if AttachConsole(ATTACH_PARENT_PROCESS) != 0 {
+            for (stream, handle) in redirected.into_iter().flatten() {
+                SetStdHandle(stream, handle);
+            }
+        }
+    }
 }

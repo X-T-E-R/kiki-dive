@@ -2,9 +2,11 @@
 //! context/global options, namespace/computer identity records, JSON list
 //! parsing, and the production `list_computers` entry point.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use cua_contract::InputDomain;
 use serde::{Deserialize, Serialize};
@@ -937,6 +939,7 @@ pub struct V42CliInfo {
 #[derive(Clone, Debug)]
 pub struct V42CliProbe {
     pub explicit_override: Option<PathBuf>,
+    /// Per subprocess; zero waits for completion or caller cancellation.
     pub probe_timeout_ms: u64,
 }
 
@@ -944,7 +947,7 @@ impl Default for V42CliProbe {
     fn default() -> Self {
         Self {
             explicit_override: None,
-            probe_timeout_ms: 3_000,
+            probe_timeout_ms: 8_000,
         }
     }
 }
@@ -967,6 +970,15 @@ impl V42CliProbe {
     /// Vibe42 Companion install paths, and `PATH`.
     pub fn discover_binary(&self) -> Result<PathBuf, RemoteDriverError> {
         discover_v42_binary(self.explicit_override.as_deref())
+    }
+
+    /// Force a fresh probe of this binary, even during failure backoff.
+    pub fn reset_cache(&self) -> Result<(), RemoteDriverError> {
+        let path = self.discover_binary()?;
+        if let Ok(key) = path.canonicalize() {
+            PROBES.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        }
+        Ok(())
     }
 
     /// Discovers and probes the `v42` CLI (`--version`, `--help`, `desktop --help`).
@@ -1217,16 +1229,14 @@ async fn capture_probe_command(
             ))
         }
     })?;
-    let effective_ms = effective_timeout_ms(timeout_ms, DEFAULT_V42_COMMAND_TIMEOUT_MS);
-    let output = tokio::time::timeout(
-        Duration::from_millis(effective_ms),
-        child.wait_with_output(),
-    )
-    .await
-    .map_err(|_| RemoteDriverError::Timeout {
-        operation,
-        timeout_ms: effective_ms,
-    })?
+    let wait = child.wait_with_output();
+    let output = if timeout_ms == 0 {
+        wait.await
+    } else {
+        tokio::time::timeout(Duration::from_millis(timeout_ms), wait)
+            .await
+            .map_err(|_| RemoteDriverError::Timeout { operation, timeout_ms })?
+    }
     .map_err(|err| {
         RemoteDriverError::ExecutionFailed(format!(
             "failed to collect v42 probe output from {}: {err}",
@@ -1240,26 +1250,82 @@ async fn capture_probe_command(
     })
 }
 
+struct CachedProbe {
+    stamp: (u64, SystemTime),
+    result: Result<V42CliInfo, RemoteDriverError>,
+    retry: Option<(Instant, u64)>,
+}
+
+type ProbeSlot = Arc<tokio::sync::Mutex<Option<CachedProbe>>>;
+static PROBES: LazyLock<Mutex<HashMap<PathBuf, ProbeSlot>>> = LazyLock::new(Mutex::default);
+
 /// Probes a `v42` binary's version, binary kind, Node independence, and desktop
 /// / computer-list subcommand support without opening any remote connection.
 pub async fn probe_v42_cli(
     bin_path: &Path,
     timeout_ms: u64,
 ) -> Result<V42CliInfo, RemoteDriverError> {
+    let Ok(key) = bin_path.canonicalize() else {
+        return inspect_binary(bin_path, timeout_ms).await.map(|(info, _)| info);
+    };
+    let slot = PROBES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(key.clone())
+        .or_default()
+        .clone();
+    // Single-flight per binary. Dropping a cancelled probe unlocks its slot for a retry.
+    let mut cached = slot.lock().await;
+    let Ok(stamp) = key.metadata().and_then(|m| Ok((m.len(), m.modified()?))) else {
+        return inspect_binary(bin_path, timeout_ms).await.map(|(info, _)| info);
+    };
+    if let Some(entry) = cached.as_ref()
+        && entry.stamp == stamp
+        && entry.retry.is_none_or(|(at, budget)| {
+            let backoff = std::env::var("KIKIDIVE_V42_PROBE_BACKOFF_MS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(30_000);
+            budget == timeout_ms && at.elapsed() < Duration::from_millis(backoff)
+        })
+    {
+        let mut info = entry.result.clone()?;
+        info.path = bin_path.to_string_lossy().into_owned();
+        return Ok(info);
+    }
+    let inspected = inspect_binary(bin_path, timeout_ms).await;
+    let complete = matches!(inspected, Ok((_, true)));
+    let result = inspected.map(|(info, _)| info);
+    *cached = Some(CachedProbe {
+        stamp,
+        result: result.clone(),
+        retry: (!complete).then(|| (Instant::now(), timeout_ms)),
+    });
+    result
+}
+
+async fn inspect_binary(
+    bin_path: &Path,
+    timeout_ms: u64,
+) -> Result<(V42CliInfo, bool), RemoteDriverError> {
     let kind = V42BinaryKind::from_path(bin_path);
     let version_capture = capture_probe_command(bin_path, kind, &["--version"], timeout_ms).await?;
+    if !version_capture.success {
+        return Err(RemoteDriverError::ExecutionFailed(format!(
+            "v42_probe:--version failed: {}", combine_help(&version_capture)
+        )));
+    }
     let version = parse_version_output(&version_capture.stdout)
         .or_else(|| parse_version_output(&version_capture.stderr));
-    let global_help = capture_probe_command(bin_path, kind, &["--help"], timeout_ms)
-        .await
-        .map(|capture| combine_help(&capture))
-        .unwrap_or_default();
-    let desktop_help = capture_probe_command(bin_path, kind, &["desktop", "--help"], timeout_ms)
-        .await
-        .map(|capture| combine_help(&capture))
-        .unwrap_or_default();
-    let caps = parse_help_outputs(&global_help, &desktop_help);
-    Ok(V42CliInfo {
+    let global = capture_probe_command(bin_path, kind, &["--help"], timeout_ms).await;
+    let desktop = capture_probe_command(bin_path, kind, &["desktop", "--help"], timeout_ms).await;
+    // Keep best-effort capability discovery, but never cache transient failures forever.
+    let complete = global.as_ref().is_ok_and(|c| c.success) && desktop.as_ref().is_ok_and(|c| c.success);
+    let caps = parse_help_outputs(
+        &global.as_ref().map(combine_help).unwrap_or_default(),
+        &desktop.as_ref().map(combine_help).unwrap_or_default(),
+    );
+    let info = V42CliInfo {
         path: bin_path.to_string_lossy().into_owned(),
         version,
         binary_kind: kind,
@@ -1268,7 +1334,8 @@ pub async fn probe_v42_cli(
         has_desktop_stream: caps.has_desktop_stream,
         has_computer_list: caps.has_computer_list,
         has_companion_root_flag: caps.has_companion_root_flag,
-    })
+    };
+    Ok((info, complete))
 }
 
 fn combine_help(capture: &ProbeCapture) -> String {
@@ -1551,4 +1618,60 @@ where
     })?;
     let payload = unwrap_json_envelope(parsed)?;
     parse_computer_payload(payload, ctx, true)
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+    use std::fs;
+
+    #[tokio::test]
+    async fn v42_probe_cache_reuses_only_unchanged_binary_and_backs_off_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join(if cfg!(windows) { "v42.cmd" } else { "v42.sh" });
+        let count = || fs::read_to_string(dir.path().join("calls")).unwrap().lines().count();
+        #[cfg(windows)]
+        let (prefix, success, failure, hang) = (
+            "@echo off\r\necho %*>>\"%~dp0calls\"\r\n",
+            "echo computer\r\necho control\r\necho v42 1\r\n",
+            "echo unavailable 1>&2\r\nexit /b 3\r\n",
+            ":wait\r\ngoto wait\r\n",
+        );
+        #[cfg(unix)]
+        let (prefix, success, failure, hang) = (
+            "#!/bin/sh\necho \"$*\" >> \"${0%/*}/calls\"\n",
+            "echo computer\necho control\necho v42 1\n",
+            "echo unavailable >&2\nexit 3\n",
+            "while :; do :; done\n",
+        );
+        fs::write(&script, format!("{prefix}{success}")).unwrap();
+        let mut probe = V42CliProbe::with_override(&script);
+        assert_eq!(probe.probe_timeout_ms, 8_000);
+        let (first, concurrent) = tokio::join!(probe.probe(), probe.probe());
+        let first = first.unwrap();
+        assert!(first.has_computer_list && first.has_desktop_control);
+        assert_eq!(first.version.as_deref(), Some("v42 1"));
+        assert_eq!(concurrent.unwrap(), first);
+        assert_eq!(count(), 3);
+        assert_eq!(probe.probe().await.unwrap(), first);
+        assert_eq!(count(), 3);
+        fs::write(&script, format!("{prefix}{}", success.replace("v42 1", "v42 22"))).unwrap();
+        probe.probe_timeout_ms = 0;
+        assert_eq!(probe.probe().await.unwrap().version.as_deref(), Some("v42 22"));
+        assert_eq!(count(), 6);
+        fs::write(&script, format!("{prefix}{failure}")).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(probe.probe().await, Err(RemoteDriverError::ExecutionFailed(_))));
+        }
+        assert_eq!(count(), 7);
+        probe.reset_cache().unwrap();
+        assert!(probe.probe().await.is_err());
+        assert_eq!(count(), 8);
+        fs::write(&script, format!("{prefix}{hang}")).unwrap();
+        probe.probe_timeout_ms = 500;
+        for _ in 0..2 {
+            assert!(matches!(probe.probe().await, Err(RemoteDriverError::Timeout { timeout_ms: 500, .. })));
+        }
+        assert_eq!(count(), 9);
+    }
 }
