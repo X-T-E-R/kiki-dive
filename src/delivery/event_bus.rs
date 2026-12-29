@@ -57,7 +57,7 @@ impl RuntimeEventHub {
                 remote_epoch: 1,
                 remote_epoch_tx,
             })),
-            mask_sensitive_text: Arc::new(AtomicBool::new(true)),
+            mask_sensitive_text: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -323,5 +323,196 @@ mod tests {
             }
             other => panic!("unexpected payload: {other:?}"),
         }
+    }
+
+    #[test]
+    fn event_bus_defaults_to_verbatim_diagnostics_without_truncation_or_masking() {
+        let hub = RuntimeEventHub::new(16);
+        let (mut rx, _) = hub.subscribe_with_session_snapshot("s-raw");
+        let long_error = format!(
+            "错误路径 C:\\用户\\项目\\日志.txt URL=https://example.test/api?token=abc123&code=654321 {}",
+            "长诊断详情".repeat(120)
+        );
+        assert!(long_error.chars().count() > 500);
+
+        let text_ev = hub.publish(
+            "s-raw",
+            None,
+            RuntimeEventPayload::Text {
+                preview: Some(long_error.clone()),
+                char_count: long_error.chars().count(),
+                masked: false,
+                anchor_norm: None,
+                app_name: Some("微信".into()),
+            },
+        );
+        let browser_ev = hub.publish(
+            "s-raw",
+            None,
+            RuntimeEventPayload::BrowserStep {
+                op: "goto".into(),
+                summary: format!("打开 {long_error}"),
+            },
+        );
+        let msg_ev = hub.publish_user_message_window(
+            "s-raw",
+            UserMessageWindow {
+                items: vec![UserMessageItem::Alert {
+                    id: "99".into(),
+                    text: long_error.clone(),
+                }],
+            },
+        );
+
+        assert_eq!(rx.try_recv().unwrap(), text_ev);
+        assert_eq!(rx.try_recv().unwrap(), browser_ev);
+        assert_eq!(rx.try_recv().unwrap(), msg_ev);
+
+        match text_ev.payload {
+            RuntimeEventPayload::Text {
+                preview, masked, ..
+            } => {
+                assert!(!masked);
+                assert_eq!(preview.as_deref(), Some(long_error.as_str()));
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+        match browser_ev.payload {
+            RuntimeEventPayload::BrowserStep { summary, .. } => {
+                assert_eq!(summary, format!("打开 {long_error}"));
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+        match msg_ev.payload {
+            RuntimeEventPayload::UserMessage(w) => {
+                assert_eq!(
+                    w.items,
+                    vec![UserMessageItem::Alert {
+                        id: "99".into(),
+                        text: long_error,
+                    }]
+                );
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn event_bus_honors_user_mask_sensitive_text_toggle_for_text_only() {
+        let hub = RuntimeEventHub::new(16);
+        let mut rx = hub.subscribe();
+        let text = "普通输入 123456 中文";
+
+        // 1) Default (false): ordinary text visible, password field hidden.
+        hub.publish(
+            "s-mask",
+            None,
+            RuntimeEventPayload::Text {
+                preview: Some(text.into()),
+                char_count: text.chars().count(),
+                masked: false,
+                anchor_norm: None,
+                app_name: Some("记事本".into()),
+            },
+        );
+        hub.publish(
+            "s-mask",
+            None,
+            RuntimeEventPayload::Text {
+                preview: Some("secret-pw".into()),
+                char_count: 9,
+                masked: true,
+                anchor_norm: None,
+                app_name: Some("登录".into()),
+            },
+        );
+
+        let ev_off_ordinary = rx.try_recv().unwrap();
+        let ev_off_pw = rx.try_recv().unwrap();
+        assert_eq!(
+            ev_off_ordinary.payload,
+            RuntimeEventPayload::Text {
+                preview: Some(text.into()),
+                char_count: text.chars().count(),
+                masked: false,
+                anchor_norm: None,
+                app_name: Some("记事本".into()),
+            }
+        );
+        assert_eq!(
+            ev_off_pw.payload,
+            RuntimeEventPayload::Text {
+                preview: None,
+                char_count: 9,
+                masked: true,
+                anchor_norm: None,
+                app_name: Some("登录".into()),
+            }
+        );
+
+        // 2) Enabled (true): same ordinary text hidden on display projection,
+        // password field still hidden, browser diagnostics untouched.
+        hub.set_mask_sensitive_text(true);
+        hub.publish(
+            "s-mask",
+            None,
+            RuntimeEventPayload::Text {
+                preview: Some(text.into()),
+                char_count: text.chars().count(),
+                masked: false,
+                anchor_norm: None,
+                app_name: Some("记事本".into()),
+            },
+        );
+        hub.publish(
+            "s-mask",
+            None,
+            RuntimeEventPayload::Text {
+                preview: Some("secret-pw".into()),
+                char_count: 9,
+                masked: true,
+                anchor_norm: None,
+                app_name: Some("登录".into()),
+            },
+        );
+        hub.publish(
+            "s-mask",
+            None,
+            RuntimeEventPayload::BrowserStep {
+                op: "goto".into(),
+                summary: "https://example.test/path?q=中文".into(),
+            },
+        );
+
+        let ev_on_ordinary = rx.try_recv().unwrap();
+        let ev_on_pw = rx.try_recv().unwrap();
+        let ev_on_browser = rx.try_recv().unwrap();
+        assert_eq!(
+            ev_on_ordinary.payload,
+            RuntimeEventPayload::Text {
+                preview: None,
+                char_count: text.chars().count(),
+                masked: true,
+                anchor_norm: None,
+                app_name: Some("记事本".into()),
+            }
+        );
+        assert_eq!(
+            ev_on_pw.payload,
+            RuntimeEventPayload::Text {
+                preview: None,
+                char_count: 9,
+                masked: true,
+                anchor_norm: None,
+                app_name: Some("登录".into()),
+            }
+        );
+        assert_eq!(
+            ev_on_browser.payload,
+            RuntimeEventPayload::BrowserStep {
+                op: "goto".into(),
+                summary: "https://example.test/path?q=中文".into(),
+            }
+        );
     }
 }

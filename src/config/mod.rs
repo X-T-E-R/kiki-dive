@@ -41,35 +41,11 @@ pub use memory::{
 };
 
 pub use cua_contract::atomic_file::{
-    HOME_DIR_NAME, LEGACY_CONFIG_FILE_NAME, PRIMARY_CONFIG_FILE_NAME, legacy_fallback_path_for,
-    resolve_readable_config_path, resolve_readable_config_toml, resolve_readable_config_toml_in,
+    HOME_DIR_NAME, KIKIDIVE_HOME_ENV, LEGACY_CONFIG_FILE_NAME, PRIMARY_CONFIG_FILE_NAME,
+    RUSTCUA_CONFIG_DIR_ENV, default_config_dir, default_config_dir_with, legacy_config_dir,
+    legacy_fallback_path_for, normalize_config_identity_path, resolve_readable_config_path,
+    resolve_readable_config_toml, resolve_readable_config_toml_in, run_dir_for_config_path,
 };
-
-pub fn legacy_config_dir() -> Option<PathBuf> {
-    std::env::home_dir().map(|home| home.join(".config").join("deskdive"))
-}
-
-pub fn default_config_dir_with(
-    kikidive_home: Option<&str>,
-    rustcua_config_dir: Option<&str>,
-    home_dir: Option<PathBuf>,
-) -> Option<PathBuf> {
-    if let Some(explicit) = kikidive_home.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(PathBuf::from(explicit));
-    }
-    if let Some(explicit) = rustcua_config_dir.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(PathBuf::from(explicit));
-    }
-    home_dir.map(|home| home.join(HOME_DIR_NAME))
-}
-
-pub fn default_config_dir() -> Option<PathBuf> {
-    default_config_dir_with(
-        std::env::var("KIKIDIVE_HOME").ok().as_deref(),
-        std::env::var("RUSTCUA_CONFIG_DIR").ok().as_deref(),
-        std::env::home_dir(),
-    )
-}
 
 /// Read-only fallback from `~/.kikidive/<filename>` to legacy `~/.config/deskdive/<filename>`.
 /// Only activates when `config_dir` is the default `~/.kikidive` directory (never leaks into

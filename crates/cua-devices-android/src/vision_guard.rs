@@ -27,9 +27,11 @@ pub const DEFAULT_TIER_S_PACKAGES: &[&str] = &[
     "com.taobao.taobao",
     "com.taobao.idlefish",
     "com.taobao.litetao",
-    // WeChat & Alipay
+    // WeChat, Alipay, Xiaohongshu & Meituan
     "com.tencent.mm",
     "com.eg.android.AlipayGphone",
+    "com.xingin.xhs",
+    "com.sankuai.meituan",
     // Major Chinese banking & payment apps
     "com.icbc",
     "com.chinamworld.main",
@@ -358,7 +360,7 @@ impl VisionGuard {
             allow_retry,
             retries_remaining: effective_max_retries.saturating_sub(attempts_so_far),
             require_human_handoff: !allow_retry,
-            cooldown_secs: 1_800,
+            cooldown_secs: 0,
         }
     }
 

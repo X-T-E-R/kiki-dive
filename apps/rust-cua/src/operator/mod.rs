@@ -930,13 +930,16 @@ impl OperatorRunner for FormBOperatorRunner {
         }
         let wireless = crate::capability_report::saved_wireless_phones(&config.targets);
         Box::pin(async move {
-            let Some(adapter) = cua_targets::AndroidPhoneAdapter::discover() else {
+            let runtime = crate::surfaces::phone::PhoneRuntimeHandle::attach_or_local();
+            let Some(adapter) = crate::surfaces::phone::build_unified_phone_adapter_if_available(
+                runtime,
+                wireless,
+            ) else {
                 return Err(OperatorStartError::new(
                     "target_unavailable",
                     "adb is unavailable; cannot resolve phone:auto target",
                 ));
             };
-            let adapter = adapter.with_wireless_addresses(wireless);
             let devices = adapter
                 .discover_devices(tokio_util::sync::CancellationToken::new())
                 .await
@@ -948,11 +951,28 @@ impl OperatorRunner for FormBOperatorRunner {
                         )),
                     )
                 })?;
-            let Some(online) = devices.into_iter().find(|d| d.raw_state == "device") else {
-                return Err(OperatorStartError::new(
-                    "target_unavailable",
-                    "no online Android device found to resolve phone:auto",
-                ));
+            let online_devices: Vec<_> = devices
+                .into_iter()
+                .filter(|d| d.raw_state == "device")
+                .collect();
+            let online = match online_devices.len() {
+                0 => {
+                    return Err(OperatorStartError::new(
+                        "target_unavailable",
+                        "no online Android device found to resolve phone:auto",
+                    ));
+                }
+                1 => online_devices.into_iter().next().expect("single device"),
+                _ => {
+                    let ids: Vec<String> = online_devices.into_iter().map(|d| d.serial).collect();
+                    return Err(OperatorStartError::new(
+                        "ambiguous_target",
+                        format!(
+                            "multiple online Android devices found for phone:auto ({}); specify an exact phone:<serial>",
+                            ids.join(", ")
+                        ),
+                    ));
+                }
             };
             for r in &mut reservations {
                 if matches!(&r.key, OperatorResourceKey::Phone(s) if s.eq_ignore_ascii_case("auto"))
@@ -2426,6 +2446,8 @@ mod tests {
                 phone_adapter: runtime_ok.mounted_phone_adapter.clone(),
                 wireless_phones: runtime_ok.wireless_phones.clone(),
                 remote_enabled: runtime_ok.remote_desktop_enabled,
+                device_runtime: None,
+                config_path: runtime_ok.config_path.clone(),
                 remote_providers: runtime_ok.mounted_remote_providers.clone(),
                 remote_bus_dir_override: runtime_ok.remote_bus_dir_override.clone(),
             },
@@ -2496,6 +2518,8 @@ mod tests {
                 phone_adapter: runtime_dis.mounted_phone_adapter.clone(),
                 wireless_phones: runtime_dis.wireless_phones.clone(),
                 remote_enabled: runtime_dis.remote_desktop_enabled,
+                device_runtime: None,
+                config_path: runtime_dis.config_path.clone(),
                 remote_providers: runtime_dis.mounted_remote_providers.clone(),
                 remote_bus_dir_override: runtime_dis.remote_bus_dir_override.clone(),
             },
@@ -2539,6 +2563,8 @@ mod tests {
                     phone_adapter: runtime_off.mounted_phone_adapter.clone(),
                     wireless_phones: runtime_off.wireless_phones.clone(),
                     remote_enabled: runtime_off.remote_desktop_enabled,
+                    device_runtime: None,
+                    config_path: runtime_off.config_path.clone(),
                     remote_providers: runtime_off.mounted_remote_providers.clone(),
                     remote_bus_dir_override: runtime_off.remote_bus_dir_override.clone(),
                 },
@@ -2885,7 +2911,119 @@ mod tests {
         let receipt_after_reject = make_execute_receipt(&tracker_fail, 0);
         assert_eq!(receipt_after_reject.status, OperatorStatus::Completed);
         assert!(receipt_after_reject.blocker.is_none());
-        assert_eq!(receipt_after_reject.actions_executed, 1);
+        assert_eq!(
+            receipt_after_reject.actions_executed, 1
+        );
+
+        // 4a. Pre-dispatch `unicode_input_requires_scrcpy` (both via `surface_input` and
+        //     `record_target_call(TargetError::UnsupportedUnicodeText)`) MUST classify as
+        //     NotDelivered / Safe and NEVER poison settlement with `delivery_uncertain`.
+        let tracker_unicode = Arc::new(OperatorActionDeliveryTracker::new());
+        let tracked_unicode = TrackedSurfaceToolController::new(
+            Arc::clone(&inner) as Arc<dyn SurfaceToolController>,
+            Some(Arc::clone(&tracker_unicode)),
+            false,
+            Some("phone:demo_phone_01".into()),
+        );
+        inner.set_behavior(MockInputBehavior::ErrCode(
+            "unicode_input_requires_scrcpy",
+            "adb shell input text only supports printable ASCII",
+        ));
+        let unicode_err = tracked_unicode
+            .input(SurfaceInputRequest {
+                tile: "P1".into(),
+                token: "tok-1".into(),
+                op: "text".into(),
+                x: None,
+                y: None,
+                x2: None,
+                y2: None,
+                value: Some("150 手动风量调节阀".into()),
+                scale: None,
+                duration_ms: None,
+            })
+            .await
+            .expect_err("unicode_input_requires_scrcpy should propagate error");
+        assert_eq!(unicode_err.0, "unicode_input_requires_scrcpy");
+        tracker_unicode.record_target_call(
+            "phone_text",
+            "phone:demo_phone_01",
+            false,
+            &Err(cua_targets::TargetError::UnsupportedUnicodeText(
+                "adb shell input text requires scrcpy".into(),
+            )),
+        );
+        assert!(
+            !tracker_unicode.has_unknown_delivery(),
+            "pre-dispatch unicode_input_requires_scrcpy must NOT set has_unknown_delivery"
+        );
+        for rec in tracker_unicode.records() {
+            assert_eq!(rec.delivery, ActionDeliveryStatus::NotDelivered);
+            assert_eq!(rec.retry, ActionRetrySafety::Safe);
+        }
+        // Subsequent successful action settles cleanly as Completed (never Blocked/delivery_uncertain).
+        inner.set_behavior(MockInputBehavior::OkApplied);
+        let _ = tracked_unicode
+            .input(SurfaceInputRequest {
+                tile: "P1".into(),
+                token: "tok-1".into(),
+                op: "text".into(),
+                x: None,
+                y: None,
+                x2: None,
+                y2: None,
+                value: Some("hello 150".into()),
+                scale: None,
+                duration_ms: None,
+            })
+            .await
+            .expect("follow-up ASCII text succeeds");
+        let receipt_after_unicode = make_execute_receipt(&tracker_unicode, 0);
+        assert_eq!(receipt_after_unicode.status, OperatorStatus::Completed);
+        assert!(receipt_after_unicode.blocker.is_none());
+        assert_eq!(receipt_after_unicode.actions_executed, 1);
+
+        // 4a-bis. Unconfirmed post-dispatch codes (`clipboard_ack_unconfirmed`, `release_unconfirmed`)
+        //         MUST classify as DeliveryUncertain / Unsafe (never NotDelivered / Safe!).
+        for unconfirmed_code in ["clipboard_ack_unconfirmed", "release_unconfirmed"] {
+            let tracker_unc = Arc::new(OperatorActionDeliveryTracker::new());
+            let tracked_unc = TrackedSurfaceToolController::new(
+                Arc::clone(&inner) as Arc<dyn SurfaceToolController>,
+                Some(Arc::clone(&tracker_unc)),
+                false,
+                Some("phone:demo_phone_01".into()),
+            );
+            inner.set_behavior(MockInputBehavior::ErrCode(
+                unconfirmed_code,
+                "post-dispatch delivery unconfirmed",
+            ));
+            let err = tracked_unc
+                .input(SurfaceInputRequest {
+                    tile: "P1".into(),
+                    token: "tok-1".into(),
+                    op: "text".into(),
+                    x: None,
+                    y: None,
+                    x2: None,
+                    y2: None,
+                    value: Some("未确认".into()),
+                    scale: None,
+                    duration_ms: None,
+                })
+                .await
+                .expect_err("unconfirmed error should propagate");
+            assert_eq!(err.0, unconfirmed_code);
+            assert!(
+                tracker_unc.has_unknown_delivery(),
+                "{unconfirmed_code} MUST set has_unknown_delivery"
+            );
+            assert_eq!(
+                tracker_unc.records()[0].delivery,
+                ActionDeliveryStatus::DeliveryUncertain
+            );
+            assert_eq!(tracker_unc.records()[0].retry, ActionRetrySafety::Unsafe);
+        }
+        inner.set_behavior(MockInputBehavior::OkApplied);
 
         // 4b. F2 mixed-screen target attribution: per-tile target ID from router map overrides
         //     `scope.target_label` (which is `targets.first()`, e.g. `local:desktop`).
@@ -2987,21 +3125,21 @@ mod tests {
 
     #[tokio::test]
     async fn skydive_phone_evidence_screenshot_prefers_native_high_res_png_and_falls_back_to_tile_frame() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use cua_brain::skydive::{
-            HitRole, SessionFuture, SurfaceLayoutKind, SurfaceRotation, TileId,
+            HitRole, SurfaceLayoutKind, SurfaceRotation, TileId,
         };
-        use cua_targets::{AdbCommandOutput, AdbExecutor, AndroidPhoneAdapter, TargetError};
-        use crate::surfaces::phone::{AndroidPhoneSource, PhoneStreamBackend};
-        use crate::surfaces::phone_stream::{
-            ActiveScrcpyResources, PhoneStreamConfig, StreamSessionEvent, StreamSessionStats,
-        };
+        use cua_devices_android::adb::{AdbCommandOutput, AdbExecutor, AndroidAdbClient};
+        use cua_devices_android::error::AndroidError;
+        use crate::surfaces::phone::AndroidPhoneSource;
         use crate::surfaces::{
             ControlSurface, RegisteredSurface, SurfaceRouterConfig, TileSource as _,
         };
 
         struct MockPhoneAdb {
             fail_screencap: AtomicBool,
+            screencap_calls: AtomicUsize,
+            tile_png: Vec<u8>,
             native_png: Vec<u8>,
         }
 
@@ -3009,13 +3147,13 @@ mod tests {
             fn run_adb<'a>(
                 &'a self,
                 args: &'a [String],
+                _stdin_payload: Option<&'a [u8]>,
                 _timeout: std::time::Duration,
                 _cancel: tokio_util::sync::CancellationToken,
-            ) -> std::pin::Pin<
-                Box<dyn std::future::Future<Output = Result<AdbCommandOutput, TargetError>> + Send + 'a>,
-            > {
+            ) -> futures::future::BoxFuture<'a, Result<AdbCommandOutput, AndroidError>> {
                 let fail = self.fail_screencap.load(Ordering::SeqCst);
-                let png = self.native_png.clone();
+                let tile_png = self.tile_png.clone();
+                let native_png = self.native_png.clone();
                 let args_vec = args.to_vec();
                 Box::pin(async move {
                     if args_vec.iter().any(|a| a == "devices") {
@@ -3043,9 +3181,10 @@ mod tests {
                                 stdout_exceeded_limit: false,
                             });
                         }
+                        let call_idx = self.screencap_calls.fetch_add(1, Ordering::SeqCst);
                         return Ok(AdbCommandOutput {
                             status_code: Some(0),
-                            stdout: png,
+                            stdout: if call_idx == 0 { tile_png } else { native_png },
                             stderr: String::new(),
                             stdout_exceeded_limit: false,
                         });
@@ -3060,41 +3199,7 @@ mod tests {
             }
         }
 
-        struct MockScaledStreamBackend {
-            frame: image::RgbaImage,
-        }
-
-        impl PhoneStreamBackend for MockScaledStreamBackend {
-            fn run_stream<'a>(
-                &'a self,
-                _adapter: &'a AndroidPhoneAdapter,
-                _serial: &'a str,
-                _config: &'a PhoneStreamConfig,
-                _resources: ActiveScrcpyResources,
-                cancel: &'a tokio_util::sync::CancellationToken,
-                events_tx: tokio::sync::mpsc::Sender<StreamSessionEvent>,
-            ) -> SessionFuture<'a, Result<StreamSessionStats, String>> {
-                let frame = self.frame.clone();
-                Box::pin(async move {
-                    let _ = events_tx
-                        .send(StreamSessionEvent::Frame {
-                            image: frame,
-                            reconfig_epoch: 1,
-                        })
-                        .await;
-                    cancel.cancelled().await;
-                    Ok(StreamSessionStats {
-                        frames_decoded: 1,
-                        first_frame_latency: Some(std::time::Duration::from_millis(5)),
-                        elapsed: std::time::Duration::from_millis(10),
-                        last_frame_dims: Some((324, 720)),
-                        end_reason: "cancelled".to_owned(),
-                    })
-                })
-            }
-        }
-
-        // Build crisp 1080x2400 native PNG and downscaled 324x720 scrcpy stream RGBA frame.
+        // Build crisp 1080x2400 native PNG and downscaled 324x720 tile RGBA frame.
         let native_rgba = image::RgbaImage::from_pixel(1080, 2400, image::Rgba([20, 40, 80, 255]));
         let native_png = deskdive::frame::encode_png_rgba(
             &native_rgba,
@@ -3103,28 +3208,30 @@ mod tests {
         )
         .expect("encode 1080x2400 native PNG");
         let stream_rgba = image::RgbaImage::from_pixel(324, 720, image::Rgba([120, 60, 30, 255]));
+        let tile_png = deskdive::frame::encode_png_rgba(
+            &stream_rgba,
+            cua_contract::PngCompression::Fast,
+            cua_contract::PngFilter::Sub,
+        )
+        .expect("encode 324x720 tile PNG");
 
         let mock_adb = Arc::new(MockPhoneAdb {
             fail_screencap: AtomicBool::new(false),
+            screencap_calls: AtomicUsize::new(0),
+            tile_png,
             native_png,
         });
-        let adapter = Arc::new(AndroidPhoneAdapter::with_executor(
-            Arc::clone(&mock_adb) as Arc<dyn AdbExecutor>,
+        let device_adapter = Arc::new(cua_devices::AndroidDeviceAdapter::with_adb_client(
+            AndroidAdbClient::with_executor(Arc::clone(&mock_adb) as Arc<dyn AdbExecutor>),
         ));
         let phone_source = Arc::new(
-            AndroidPhoneSource::spawn_with_stream_backend(
+            AndroidPhoneSource::spawn_with_device_adapter(
                 "phone:demo_phone_01",
                 Some("DemoPhone".to_owned()),
                 SurfaceRotation::Deg0,
-                adapter,
-                std::time::Duration::from_millis(500),
+                device_adapter,
+                std::time::Duration::from_secs(60),
                 false,
-                PhoneStreamConfig {
-                    enabled: true,
-                    max_size: 720,
-                    ..PhoneStreamConfig::default()
-                },
-                Arc::new(MockScaledStreamBackend { frame: stream_rgba }),
             )
             .expect("spawn AndroidPhoneSource"),
         );

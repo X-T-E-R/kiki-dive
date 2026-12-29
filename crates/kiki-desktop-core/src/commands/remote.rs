@@ -224,15 +224,65 @@ pub async fn connect_uu_device(device_id: String) -> Result<UuDeviceActionReceip
 
 pub async fn disconnect_uu_device(device_id: String) -> Result<UuDeviceActionReceipt, String> {
     let (cli, safe_id) = uu_client(&device_id).await?;
-    cua_targets::disconnect_uuyc_device(&cli, &safe_id, UU_ACTION_TIMEOUT, CancellationToken::new())
-        .await
-        .map_err(|err| failed("断开远程电脑", &err))?;
-    Ok(UuDeviceActionReceipt {
-        ok: true,
-        device_id: safe_id,
-        action: "disconnect".to_owned(),
-        detail: "已断开 UU 远程连接。".to_owned(),
+    let status =
+        cua_targets::disconnect_uuyc_device(&cli, &safe_id, UU_ACTION_TIMEOUT, CancellationToken::new())
+            .await
+            .map_err(|err| failed("断开远程电脑", &err))?;
+    uu_disconnect_receipt_from_value(safe_id, status)
+}
+
+/// Reports success only when the post-disconnect status readback explicitly
+/// confirms the device is no longer connected. A still-connected device or an
+/// unavailable status readback stays an error carrying the real state and raw
+/// `error` detail, so callers and the UI take the refusal branch instead of
+/// claiming the connection was closed.
+fn uu_disconnect_receipt_from_value(
+    safe_id: String,
+    status: serde_json::Value,
+) -> Result<UuDeviceActionReceipt, String> {
+    let ok = status.get("ok").and_then(serde_json::Value::as_bool);
+    let connected = status.get("connected").and_then(serde_json::Value::as_bool);
+    let status_unavailable = status
+        .get("statusUnavailable")
+        .and_then(serde_json::Value::as_bool);
+    let raw_error = status
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|detail| !detail.is_empty());
+
+    if ok == Some(true) && connected == Some(false) && status_unavailable == Some(false) {
+        return Ok(UuDeviceActionReceipt {
+            ok: true,
+            device_id: safe_id,
+            action: "disconnect".to_owned(),
+            detail: "已断开 UU 远程连接。".to_owned(),
+        });
+    }
+
+    let state = format!(
+        "ok={}，connected={}，statusUnavailable={}",
+        bool_state_label(ok),
+        bool_state_label(connected),
+        bool_state_label(status_unavailable),
+    );
+    let why = match (connected, status_unavailable) {
+        (Some(true), _) => "设备在断开后仍处于已连接状态",
+        (_, Some(true)) => "断开后状态回读不可用，无法确认设备是否已断开",
+        _ => "未确认设备已断开",
+    };
+    Err(match raw_error {
+        Some(detail) => format!("断开 UU 远程连接失败：{why}（{state}）。错误详情：{detail}"),
+        None => format!("断开 UU 远程连接失败：{why}（{state}）。"),
     })
+}
+
+fn bool_state_label(value: Option<bool>) -> &'static str {
+    match value {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "缺失",
+    }
 }
 
 #[cfg(test)]
@@ -282,6 +332,160 @@ mod tests {
         assert_eq!(
             refused,
             "手机没有连上，请确认它与电脑在同一网络并已打开无线调试（failed to connect to 192.168.1.20:5555）。"
+        );
+    }
+
+    struct DisconnectStatusStub {
+        status_stdout: &'static str,
+        status_exit: i32,
+        status_stderr: &'static str,
+    }
+
+    impl DisconnectStatusStub {
+        fn ok_status(status_stdout: &'static str) -> Self {
+            Self {
+                status_stdout,
+                status_exit: 0,
+                status_stderr: "",
+            }
+        }
+
+        fn failing_status(status_exit: i32, status_stderr: &'static str) -> Self {
+            Self {
+                status_stdout: "",
+                status_exit,
+                status_stderr,
+            }
+        }
+    }
+
+    impl cua_targets::UuycCliExecutor for DisconnectStatusStub {
+        fn run_uuyc<'a>(
+            &'a self,
+            _cli_path: &'a Path,
+            args: &'a [String],
+            _timeout: Duration,
+            _cancel: CancellationToken,
+        ) -> futures::future::BoxFuture<'a, Result<cua_targets::UuycCommandOutput, TargetError>>
+        {
+            let (status_code, stdout, stderr) = match args.get(1).map(String::as_str) {
+                Some("disconnect") => (
+                    0,
+                    serde_json::json!({
+                        "ok": true,
+                        "device_id": args.get(2).cloned().unwrap_or_default(),
+                    })
+                    .to_string(),
+                    String::new(),
+                ),
+                Some("status") => (
+                    self.status_exit,
+                    self.status_stdout.to_owned(),
+                    self.status_stderr.to_owned(),
+                ),
+                other => panic!("unexpected uuyc-cli command: {other:?}"),
+            };
+            Box::pin(async move {
+                Ok(cua_targets::UuycCommandOutput {
+                    status_code: Some(status_code),
+                    stdout,
+                    stderr,
+                })
+            })
+        }
+    }
+
+    async fn disconnect_value(
+        stub: &DisconnectStatusStub,
+    ) -> Result<UuDeviceActionReceipt, String> {
+        let value = cua_targets::disconnect_uuyc_device_with_executor(
+            stub,
+            Path::new("uuyc-cli.exe"),
+            "dev-900",
+            Duration::from_secs(2),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("disconnect status snapshot");
+        uu_disconnect_receipt_from_value("dev-900".to_owned(), value)
+    }
+
+    #[tokio::test]
+    async fn uu_disconnect_receipt_three_state_honesty() {
+        // State 1: explicitly disconnected -> Ok with honest completion detail.
+        let disconnected = DisconnectStatusStub::ok_status(r#"{"connections":[]}"#);
+        let receipt = disconnect_value(&disconnected)
+            .await
+            .expect("confirmed disconnect must be Ok");
+        assert!(receipt.ok);
+        assert_eq!(receipt.device_id, "dev-900");
+        assert_eq!(receipt.action, "disconnect");
+        assert_eq!(receipt.detail, "已断开 UU 远程连接。");
+
+        // State 2: still connected -> Err carrying real state and raw error detail.
+        let still_connected = DisconnectStatusStub::ok_status(
+            r#"{"connections":[{"deviceId":"dev-900","connected":true}]}"#,
+        );
+        let err = disconnect_value(&still_connected)
+            .await
+            .expect_err("still connected must never report success");
+        assert!(err.contains("connected=true"), "missing real state: {err}");
+        assert!(
+            err.contains("statusUnavailable=false"),
+            "missing real state: {err}"
+        );
+        assert!(err.contains("仍处于已连接状态"), "missing reason: {err}");
+        assert!(
+            err.contains("设备 dev-900 在断开后仍处于已连接状态"),
+            "missing raw error detail: {err}"
+        );
+
+        // State 3a: status readback unavailable (ok=false payload) -> Err keeps original error.
+        let status_failed =
+            DisconnectStatusStub::ok_status(r#"{"ok":false,"error":"CLI status offline"}"#);
+        let err = disconnect_value(&status_failed)
+            .await
+            .expect_err("status unavailable must never report success");
+        assert!(
+            err.contains("statusUnavailable=true"),
+            "missing real state: {err}"
+        );
+        assert!(err.contains("connected=false"), "missing real state: {err}");
+        assert!(
+            err.contains("CLI status offline"),
+            "missing raw error detail: {err}"
+        );
+
+        // State 3b: status readback command failed (non-zero exit) -> Err keeps real error.
+        let status_exit = DisconnectStatusStub::failing_status(1, "uuyc-cli crashed");
+        let err = disconnect_value(&status_exit)
+            .await
+            .expect_err("status exit failure must never report success");
+        assert!(
+            err.contains("statusUnavailable=true"),
+            "missing real state: {err}"
+        );
+        assert!(
+            err.contains("uuyc-cli crashed"),
+            "missing raw error detail: {err}"
+        );
+    }
+
+    #[test]
+    fn uu_disconnect_receipt_rejects_unconfirmed_or_malformed_status() {
+        let ok_false = uu_disconnect_receipt_from_value(
+            "dev-900".to_owned(),
+            serde_json::json!({ "ok": false, "connected": false, "statusUnavailable": false }),
+        )
+        .expect_err("ok=false must not claim success");
+        assert!(ok_false.contains("ok=false"), "unexpected: {ok_false}");
+
+        let missing_fields =
+            uu_disconnect_receipt_from_value("dev-900".to_owned(), serde_json::json!({}))
+                .expect_err("missing fields must fail closed");
+        assert!(
+            missing_fields.contains("ok=缺失"),
+            "unexpected: {missing_fields}"
         );
     }
 }

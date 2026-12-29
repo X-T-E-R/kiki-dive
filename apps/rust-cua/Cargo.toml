@@ -26,7 +26,7 @@ cua-brain = { path = "../../crates/cua-brain", features = ["skydive-client", "ze
 cua-browser = { path = "../../crates/cua-browser" }
 cua-contract = { path = "../../crates/cua-contract", features = ["delivery"] }
 cua-devices = { path = "../../crates/cua-devices", features = ["all-devices"] }
-cua-devices-android = { path = "../../crates/cua-devices-android", default-features = false, features = ["adb"] }
+cua-devices-android = { path = "../../crates/cua-devices-android", default-features = false, features = ["adb", "scrcpy-v4"] }
 cua-devices-remote = { path = "../../crates/cua-devices-remote", default-features = false }
 cua-targets = { path = "../../crates/cua-targets" }
 deskdive = { path = "../..", default-features = false, features = ["byok", "audio", "recording", "i18n", "tray", "ego-service", "rmcp"] }
@@ -44,13 +44,13 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
+yuv = "0.8"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 deskdive = { path = "../..", default-features = false, features = ["winrt-tts"] }
 fast_image_resize = "6.2"
 windows-capture = "2.0"
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
-yuvutils-rs = "0.8"
 
 [dev-dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["json"] }

@@ -24,10 +24,10 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use base64::Engine as _;
+use fast_image_resize::images::{Image as FirImage, ImageRef as FirImageRef};
 use fast_image_resize::{
     FilterType as FirFilterType, PixelType as FirPixelType, ResizeAlg as FirResizeAlg,
     ResizeOptions as FirResizeOptions, Resizer as FirResizer,
-    images::{Image as FirImage, ImageRef as FirImageRef},
 };
 use futures::future::BoxFuture;
 use image::RgbaImage;
@@ -107,6 +107,143 @@ pub trait AdbExecutor: Send + Sync {
     /// Optional filesystem path to the underlying `adb` binary when backed by a real CLI.
     fn adb_path(&self) -> Option<&Path> {
         None
+    }
+}
+
+/// Structured delivery receipt returned by [`PhoneRuntimeBridge`] input operations
+/// so unconfirmed/unacked deliveries (e.g. clipboard paste ACK timeout) are NEVER masked
+/// behind a bare `{"ok": true}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhoneActionReceipt {
+    pub ok: bool,
+    pub acked: bool,
+    pub delivery_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+}
+
+impl PhoneActionReceipt {
+    #[must_use]
+    pub fn confirmed() -> Self {
+        Self {
+            ok: true,
+            acked: true,
+            delivery_status: "confirmed".to_owned(),
+            error_code: None,
+            error_message: None,
+        }
+    }
+
+    #[must_use]
+    pub fn uncertain(error_code: impl Into<String>, error_message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            acked: false,
+            delivery_status: "uncertain_after_dispatch".to_owned(),
+            error_code: Some(error_code.into()),
+            error_message: Some(error_message.into()),
+        }
+    }
+}
+
+/// Unified runtime bridge allowing hosts (such as `apps/rust-cua`) to back
+/// [`AndroidPhoneAdapter`] directly with the single shared `cua-devices`
+/// (`DeviceRuntime` + `AndroidDeviceAdapter` + scrcpy v4 + L1–L4 anti-detect)
+/// session instead of running a second direct-ADB transport stack.
+pub trait PhoneRuntimeBridge: Send + Sync {
+    fn discover_devices<'a>(
+        &'a self,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<Vec<AndroidDeviceRecord>, TargetError>>;
+
+    /// Connects a saved wireless endpoint (`host:port`) through the unified runtime
+    /// so cold-start wireless phones remain reachable when a runtime bridge is mounted.
+    fn connect_wireless<'a>(
+        &'a self,
+        address: &'a str,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<AndroidDeviceRecord, TargetError>> {
+        let addr = address.to_owned();
+        Box::pin(async move {
+            Err(TargetError::Offline {
+                target_id: format!("android:{addr}"),
+                reason: "runtime bridge does not implement wireless connect".to_owned(),
+            })
+        })
+    }
+
+    fn screenshot_png<'a>(
+        &'a self,
+        serial: &'a str,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<PhoneScreenshot, TargetError>>;
+
+    /// Optional single-pass encoded screenshot returning a complete `phone_screenshot` JSON
+    /// payload where `width`/`height` reflect physical screen pixels and `image_width`/`image_height`
+    /// reflect the encoded preview image (avoiding PNG decode -> re-encode overhead).
+    fn screenshot_payload<'a>(
+        &'a self,
+        _serial: &'a str,
+        _max_edge: u32,
+        _quality: u8,
+        _format: &'a str,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<Option<Value>, TargetError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn tap<'a>(
+        &'a self,
+        serial: &'a str,
+        x: u32,
+        y: u32,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<PhoneActionReceipt, TargetError>>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn swipe<'a>(
+        &'a self,
+        serial: &'a str,
+        x1: u32,
+        y1: u32,
+        x2: u32,
+        y2: u32,
+        duration_ms: u32,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<PhoneActionReceipt, TargetError>>;
+
+    fn text<'a>(
+        &'a self,
+        serial: &'a str,
+        text: &'a str,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<PhoneActionReceipt, TargetError>>;
+
+    fn keyevent<'a>(
+        &'a self,
+        serial: &'a str,
+        keycode: &'a str,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<PhoneActionReceipt, TargetError>>;
+}
+
+struct BridgeOnlyAdbExecutor;
+
+impl AdbExecutor for BridgeOnlyAdbExecutor {
+    fn run_adb<'a>(
+        &'a self,
+        _args: &'a [String],
+        _timeout: Duration,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<AdbCommandOutput, TargetError>> {
+        Box::pin(async {
+            Err(TargetError::Transport(
+                "direct ADB execution is disabled when AndroidPhoneAdapter runs on a PhoneRuntimeBridge"
+                    .to_owned(),
+            ))
+        })
     }
 }
 
@@ -271,13 +408,10 @@ pub fn discover_adb_path() -> Option<PathBuf> {
                 .join("platform-tools"),
         );
     }
-    for home_var in ["HOME", "USERPROFILE"] {
-        if let Some(home) = std::env::var_os(home_var) {
-            let home_path = PathBuf::from(home);
-            search_dirs.push(home_path.join(".local").join("bin"));
-            #[cfg(not(windows))]
-            search_dirs.push(home_path.join("Android").join("Sdk").join("platform-tools"));
-        }
+    if let Some(home_path) = std::env::home_dir() {
+        search_dirs.push(home_path.join(".local").join("bin"));
+        #[cfg(not(windows))]
+        search_dirs.push(home_path.join("Android").join("Sdk").join("platform-tools"));
     }
     if let Some(path) = std::env::var_os("PATH") {
         search_dirs.extend(std::env::split_paths(&path));
@@ -316,6 +450,12 @@ pub struct AndroidDeviceRecord {
     pub device: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport_id: Option<String>,
+    /// Live screen power state when reported by the unified phone runtime (`None` when unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_on: Option<bool>,
+    /// Live wakefulness state (`Awake`/`Dreaming`) when reported (`None` when unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awake: Option<bool>,
 }
 
 impl AndroidDeviceRecord {
@@ -352,6 +492,9 @@ impl AndroidDeviceRecord {
             }
             if let Some(tid) = &self.transport_id {
                 parts.push(format!("transport_id:{tid}"));
+            }
+            if self.screen_on == Some(false) || self.awake == Some(false) {
+                parts.push("screen_off".to_owned());
             }
             if parts.is_empty() {
                 Some(self.raw_state.clone())
@@ -452,6 +595,8 @@ pub fn parse_adb_devices_l(stdout: &str) -> Vec<AndroidDeviceRecord> {
             model,
             device,
             transport_id,
+            screen_on: None,
+            awake: None,
         });
     }
     records
@@ -543,9 +688,15 @@ pub fn validate_android_keyevent(keycode: &str) -> Result<String, TargetError> {
     )))
 }
 
-/// Encodes plain printable text safely for `adb shell input text`.
+/// Encodes plain printable ASCII text safely for `adb shell input text`.
 ///
-/// Rejects NUL and ASCII control characters, encodes spaces as `%s` (Android
+/// Android's `InputShellCommand.sendText` calls `KeyCharacterMap.getEvents()`, which returns
+/// `null` for non-ASCII / Unicode characters and throws a `NullPointerException` (exit 255).
+/// Reject non-ASCII deterministically before spawning `adb` with
+/// [`TargetError::UnsupportedUnicodeText`] (`unicode_input_requires_scrcpy`) so callers route
+/// Chinese/Unicode text through scrcpy's `SET_CLIPBOARD(paste=true)` control channel instead.
+///
+/// Also rejects NUL and ASCII control characters, encodes spaces as `%s` (Android
 /// `input text` convention), and wraps in POSIX single quotes so Android's
 /// device-side `/system/bin/sh` never evaluates `;`, `|`, `$()`, or backticks.
 pub fn encode_android_input_text(text: &str) -> Result<String, TargetError> {
@@ -553,6 +704,12 @@ pub fn encode_android_input_text(text: &str) -> Result<String, TargetError> {
         return Err(TargetError::InvalidArguments(format!(
             "text must be 1..={MAX_PHONE_TEXT_BYTES} UTF-8 bytes"
         )));
+    }
+    if !text.is_ascii() {
+        return Err(TargetError::UnsupportedUnicodeText(
+            "adb shell input text only supports printable ASCII (0x20..=0x7E); use scrcpy control channel SET_CLIPBOARD for Chinese/Unicode text"
+                .to_owned(),
+        ));
     }
     if text.bytes().any(|b| b < 0x20 || b == 0x7F) {
         return Err(TargetError::InvalidArguments(
@@ -671,12 +828,7 @@ fn resize_rgba_bilinear(source: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImage
         return RgbaImage::new(dst_w, dst_h);
     }
     let fallback = |src: &RgbaImage| {
-        image::imageops::resize(
-            src,
-            dst_w,
-            dst_h,
-            image::imageops::FilterType::Triangle,
-        )
+        image::imageops::resize(src, dst_w, dst_h, image::imageops::FilterType::Triangle)
     };
     let Some(total_bytes) = (dst_w as usize)
         .checked_mul(dst_h as usize)
@@ -685,7 +837,8 @@ fn resize_rgba_bilinear(source: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImage
         return fallback(source);
     };
     let mut dst_buf = vec![0u8; total_bytes];
-    let Ok(mut dst) = FirImage::from_slice_u8(dst_w, dst_h, &mut dst_buf, FirPixelType::U8x4) else {
+    let Ok(mut dst) = FirImage::from_slice_u8(dst_w, dst_h, &mut dst_buf, FirPixelType::U8x4)
+    else {
         return fallback(source);
     };
     let Ok(src_ref) = FirImageRef::new(src_w, src_h, source.as_raw(), FirPixelType::U8x4) else {
@@ -911,6 +1064,7 @@ pub struct AndroidPhoneAdapter {
     verified: Arc<RwLock<VerificationState>>,
     timeout: Duration,
     wireless_addresses: Vec<String>,
+    runtime_bridge: Option<Arc<dyn PhoneRuntimeBridge>>,
 }
 
 impl AndroidPhoneAdapter {
@@ -924,6 +1078,12 @@ impl AndroidPhoneAdapter {
         discover_adb_path().map(Self::from_adb_path)
     }
 
+    /// Creates an adapter backed directly by a unified [`PhoneRuntimeBridge`]
+    /// (zero standalone ADB stack).
+    pub fn from_runtime_bridge(bridge: Arc<dyn PhoneRuntimeBridge>) -> Self {
+        Self::with_executor(Arc::new(BridgeOnlyAdbExecutor)).with_runtime_bridge(bridge)
+    }
+
     /// Creates an adapter backed by a custom [`AdbExecutor`].
     pub fn with_executor(executor: Arc<dyn AdbExecutor>) -> Self {
         Self {
@@ -935,7 +1095,16 @@ impl AndroidPhoneAdapter {
             verified: Arc::new(RwLock::new(VerificationState::default())),
             timeout: Duration::from_millis(DEFAULT_ADB_TIMEOUT_MS),
             wireless_addresses: Vec::new(),
+            runtime_bridge: None,
         }
+    }
+
+    /// Attaches a unified [`PhoneRuntimeBridge`] so all discovery, screenshot, and input
+    /// operations share the single `cua-devices` scrcpy v4 + L1–L4 session.
+    #[must_use]
+    pub fn with_runtime_bridge(mut self, bridge: Arc<dyn PhoneRuntimeBridge>) -> Self {
+        self.runtime_bridge = Some(bridge);
+        self
     }
 
     /// Phones the user saved by network address. `phone_devices` connects the ones that
@@ -1125,11 +1294,15 @@ impl AndroidPhoneAdapter {
         })
     }
 
-    /// Runs `adb devices -l` and returns all discovered Android device records.
+    /// Runs `adb devices -l` (or delegates to the mounted [`PhoneRuntimeBridge`]) and returns
+    /// all discovered Android device records.
     pub async fn discover_devices(
         &self,
         cancel: CancellationToken,
     ) -> Result<Vec<AndroidDeviceRecord>, TargetError> {
+        if let Some(ref bridge) = self.runtime_bridge {
+            return bridge.discover_devices(cancel).await;
+        }
         let args = vec!["devices".to_owned(), "-l".to_owned()];
         let out = self.executor.run_adb(&args, self.timeout, cancel).await?;
         if !out.succeeded() {
@@ -1156,6 +1329,9 @@ impl AndroidPhoneAdapter {
             return Err(TargetError::InvalidArguments(format!(
                 "wireless phone address '{address}' must be host:port"
             )));
+        }
+        if let Some(ref bridge) = self.runtime_bridge {
+            return bridge.connect_wireless(address, cancel).await;
         }
         let args = vec!["connect".to_owned(), address.to_owned()];
         let out = self
@@ -1278,8 +1454,9 @@ impl AndroidPhoneAdapter {
         }
     }
 
-    /// Captures a raw PNG screenshot (`adb -s <serial> exec-out screencap -p`)
-    /// and validates size cap, PNG magic bytes, and decoded dimensions.
+    /// Captures a raw PNG screenshot (delegating to [`PhoneRuntimeBridge`] scrcpy RGBA cache
+    /// when mounted, or `adb -s <serial> exec-out screencap -p` otherwise) and validates size
+    /// cap, PNG magic bytes, and decoded dimensions.
     pub async fn screenshot_png(
         &self,
         serial: &str,
@@ -1287,6 +1464,15 @@ impl AndroidPhoneAdapter {
     ) -> Result<PhoneScreenshot, TargetError> {
         self.require_online_observable_device(serial, cancel.clone())
             .await?;
+        if let Some(ref bridge) = self.runtime_bridge {
+            let shot = bridge.screenshot_png(serial, cancel).await?;
+            self.verified
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .screenshot_verified
+                .insert(serial.to_owned());
+            return Ok(shot);
+        }
         let args = vec![
             "-s".to_owned(),
             serial.to_owned(),
@@ -1316,16 +1502,23 @@ impl AndroidPhoneAdapter {
         Ok(shot)
     }
 
-    /// Dispatches one tap at `(x, y)` via `adb -s <serial> shell input tap <x> <y>`.
-    pub async fn tap(
+    /// Dispatches one tap at `(x, y)` via `PhoneRuntimeBridge` (or `adb shell input tap`).
+    pub async fn tap_with_receipt(
         &self,
         serial: &str,
         x: u32,
         y: u32,
         cancel: CancellationToken,
-    ) -> Result<(), TargetError> {
+    ) -> Result<PhoneActionReceipt, TargetError> {
         self.require_authorized_input_device(serial, cancel.clone())
             .await?;
+        if let Some(ref bridge) = self.runtime_bridge {
+            let receipt = bridge.tap(serial, x, y, cancel).await?;
+            if receipt.ok && receipt.acked {
+                self.record_input_verified_if_still_authorized(serial);
+            }
+            return Ok(receipt);
+        }
         let args = vec![
             "-s".to_owned(),
             serial.to_owned(),
@@ -1344,12 +1537,31 @@ impl AndroidPhoneAdapter {
             )));
         }
         self.record_input_verified_if_still_authorized(serial);
+        Ok(PhoneActionReceipt::confirmed())
+    }
+
+    /// Dispatches one tap at `(x, y)` via `adb -s <serial> shell input tap <x> <y>`.
+    pub async fn tap(
+        &self,
+        serial: &str,
+        x: u32,
+        y: u32,
+        cancel: CancellationToken,
+    ) -> Result<(), TargetError> {
+        let receipt = self.tap_with_receipt(serial, x, y, cancel).await?;
+        if !receipt.ok {
+            return Err(TargetError::ExecutionFailed(
+                receipt
+                    .error_message
+                    .unwrap_or_else(|| receipt.delivery_status),
+            ));
+        }
         Ok(())
     }
 
-    /// Dispatches one swipe gesture via
-    /// `adb -s <serial> shell input swipe <x1> <y1> <x2> <y2> <duration_ms>`.
-    pub async fn swipe(
+    /// Dispatches one swipe gesture and returns its structured [`PhoneActionReceipt`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn swipe_with_receipt(
         &self,
         serial: &str,
         x1: u32,
@@ -1358,7 +1570,7 @@ impl AndroidPhoneAdapter {
         y2: u32,
         duration_ms: u32,
         cancel: CancellationToken,
-    ) -> Result<(), TargetError> {
+    ) -> Result<PhoneActionReceipt, TargetError> {
         if duration_ms == 0 || duration_ms > MAX_SWIPE_DURATION_MS {
             return Err(TargetError::InvalidArguments(format!(
                 "duration_ms ({duration_ms}) must be in 1..={MAX_SWIPE_DURATION_MS}"
@@ -1366,6 +1578,15 @@ impl AndroidPhoneAdapter {
         }
         self.require_authorized_input_device(serial, cancel.clone())
             .await?;
+        if let Some(ref bridge) = self.runtime_bridge {
+            let receipt = bridge
+                .swipe(serial, x1, y1, x2, y2, duration_ms, cancel)
+                .await?;
+            if receipt.ok && receipt.acked {
+                self.record_input_verified_if_still_authorized(serial);
+            }
+            return Ok(receipt);
+        }
         let args = vec![
             "-s".to_owned(),
             serial.to_owned(),
@@ -1387,16 +1608,56 @@ impl AndroidPhoneAdapter {
             )));
         }
         self.record_input_verified_if_still_authorized(serial);
+        Ok(PhoneActionReceipt::confirmed())
+    }
+
+    /// Dispatches one swipe gesture via
+    /// `adb -s <serial> shell input swipe <x1> <y1> <x2> <y2> <duration_ms>`.
+    pub async fn swipe(
+        &self,
+        serial: &str,
+        x1: u32,
+        y1: u32,
+        x2: u32,
+        y2: u32,
+        duration_ms: u32,
+        cancel: CancellationToken,
+    ) -> Result<(), TargetError> {
+        let receipt = self
+            .swipe_with_receipt(serial, x1, y1, x2, y2, duration_ms, cancel)
+            .await?;
+        if !receipt.ok {
+            return Err(TargetError::ExecutionFailed(
+                receipt
+                    .error_message
+                    .unwrap_or_else(|| receipt.delivery_status),
+            ));
+        }
         Ok(())
     }
 
-    /// Types sanitized text via `adb -s <serial> shell input text <quoted>`.
-    pub async fn text(
+    /// Types text and returns its structured [`PhoneActionReceipt`] so callers can inspect
+    /// `acked` / `delivery_status` / `error_code` instead of assuming `ok: true`.
+    pub async fn text_with_receipt(
         &self,
         serial: &str,
         text: &str,
         cancel: CancellationToken,
-    ) -> Result<(), TargetError> {
+    ) -> Result<PhoneActionReceipt, TargetError> {
+        if let Some(ref bridge) = self.runtime_bridge {
+            if text.is_empty() || text.len() > MAX_PHONE_TEXT_BYTES {
+                return Err(TargetError::InvalidArguments(format!(
+                    "text length must be 1..={MAX_PHONE_TEXT_BYTES} bytes"
+                )));
+            }
+            self.require_authorized_input_device(serial, cancel.clone())
+                .await?;
+            let receipt = bridge.text(serial, text, cancel).await?;
+            if receipt.ok && receipt.acked {
+                self.record_input_verified_if_still_authorized(serial);
+            }
+            return Ok(receipt);
+        }
         let encoded = encode_android_input_text(text)?;
         self.require_authorized_input_device(serial, cancel.clone())
             .await?;
@@ -1417,20 +1678,45 @@ impl AndroidPhoneAdapter {
             )));
         }
         self.record_input_verified_if_still_authorized(serial);
+        Ok(PhoneActionReceipt::confirmed())
+    }
+
+    /// Types sanitized text (delegating Unicode-capable scrcpy input to [`PhoneRuntimeBridge`]
+    /// when mounted, or sanitized ASCII `adb shell input text` otherwise).
+    pub async fn text(
+        &self,
+        serial: &str,
+        text: &str,
+        cancel: CancellationToken,
+    ) -> Result<(), TargetError> {
+        let receipt = self.text_with_receipt(serial, text, cancel).await?;
+        if !receipt.ok {
+            return Err(TargetError::ExecutionFailed(
+                receipt
+                    .error_message
+                    .unwrap_or_else(|| receipt.delivery_status),
+            ));
+        }
         Ok(())
     }
 
-    /// Sends one Android keyevent (`0..=999` or `KEYCODE_*`) via
-    /// `adb -s <serial> shell input keyevent <keycode>`.
-    pub async fn keyevent(
+    /// Sends one Android keyevent and returns its structured [`PhoneActionReceipt`].
+    pub async fn keyevent_with_receipt(
         &self,
         serial: &str,
         keycode: &str,
         cancel: CancellationToken,
-    ) -> Result<(), TargetError> {
+    ) -> Result<PhoneActionReceipt, TargetError> {
         let validated_key = validate_android_keyevent(keycode)?;
         self.require_authorized_input_device(serial, cancel.clone())
             .await?;
+        if let Some(ref bridge) = self.runtime_bridge {
+            let receipt = bridge.keyevent(serial, &validated_key, cancel).await?;
+            if receipt.ok && receipt.acked {
+                self.record_input_verified_if_still_authorized(serial);
+            }
+            return Ok(receipt);
+        }
         let args = vec![
             "-s".to_owned(),
             serial.to_owned(),
@@ -1448,6 +1734,25 @@ impl AndroidPhoneAdapter {
             )));
         }
         self.record_input_verified_if_still_authorized(serial);
+        Ok(PhoneActionReceipt::confirmed())
+    }
+
+    /// Sends one Android keyevent (`0..=999` or `KEYCODE_*`) via
+    /// `adb -s <serial> shell input keyevent <keycode>`.
+    pub async fn keyevent(
+        &self,
+        serial: &str,
+        keycode: &str,
+        cancel: CancellationToken,
+    ) -> Result<(), TargetError> {
+        let receipt = self.keyevent_with_receipt(serial, keycode, cancel).await?;
+        if !receipt.ok {
+            return Err(TargetError::ExecutionFailed(
+                receipt
+                    .error_message
+                    .unwrap_or_else(|| receipt.delivery_status),
+            ));
+        }
         Ok(())
     }
 
@@ -1663,7 +1968,28 @@ impl TargetToolRunner for AndroidPhoneAdapter {
                 PHONE_DEVICES_TOOL => {
                     reject_extra_fields(obj, &[])?;
                     self.connect_saved_wireless(&cancel).await;
-                    let devices = self.inspect_devices(cancel).await?;
+                    let records = self.discover_devices(cancel).await?;
+                    let ver = self.verified.read().unwrap_or_else(|e| e.into_inner());
+                    let devices: Vec<Value> = records
+                        .into_iter()
+                        .filter(|r| self.ensure_serial_in_scope(&r.serial).is_ok())
+                        .map(|r| {
+                            let verified_controllable = !self.observe_only
+                                && self.is_serial_permitted(&r.serial)
+                                && ver.is_controllable(&r.serial);
+                            let info = r.to_target_device_info(verified_controllable);
+                            let mut val = serde_json::to_value(&info).unwrap_or_else(|_| json!({}));
+                            if let Some(map) = val.as_object_mut() {
+                                if let Some(screen_on) = r.screen_on {
+                                    map.insert("screen_on".to_owned(), json!(screen_on));
+                                }
+                                if let Some(awake) = r.awake {
+                                    map.insert("awake".to_owned(), json!(awake));
+                                }
+                            }
+                            val
+                        })
+                        .collect();
                     Ok(json!({ "devices": devices }))
                 }
                 PHONE_SCREENSHOT_TOOL => {
@@ -1696,6 +2022,21 @@ impl TargetToolRunner for AndroidPhoneAdapter {
                             ));
                         }
                     };
+                    if let Some(ref bridge) = self.runtime_bridge {
+                        self.require_online_observable_device(serial, cancel.clone())
+                            .await?;
+                        if let Some(payload) = bridge
+                            .screenshot_payload(serial, max_edge, quality, format, cancel.clone())
+                            .await?
+                        {
+                            self.verified
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .screenshot_verified
+                                .insert(serial.to_owned());
+                            return Ok(payload);
+                        }
+                    }
                     let shot = self.screenshot_png(serial, cancel).await?;
                     encode_phone_screenshot_payload(&shot.serial, &shot, max_edge, quality, format)
                 }
@@ -1711,8 +2052,23 @@ impl TargetToolRunner for AndroidPhoneAdapter {
                     self.ensure_serial_in_scope(serial)?;
                     let x = require_u32_field(obj, "x")?;
                     let y = require_u32_field(obj, "y")?;
-                    self.tap(serial, x, y, cancel).await?;
-                    Ok(json!({ "ok": true, "serial": serial, "action": "tap", "x": x, "y": y }))
+                    let receipt = self.tap_with_receipt(serial, x, y, cancel).await?;
+                    let mut out = json!({
+                        "ok": receipt.ok,
+                        "acked": receipt.acked,
+                        "delivery_status": receipt.delivery_status,
+                        "serial": serial,
+                        "action": "tap",
+                        "x": x,
+                        "y": y
+                    });
+                    if let Some(code) = receipt.error_code {
+                        out["error_code"] = json!(code);
+                    }
+                    if let Some(msg) = receipt.error_message {
+                        out["error_message"] = json!(msg);
+                    }
+                    Ok(out)
                 }
                 PHONE_SWIPE_TOOL => {
                     if self.observe_only {
@@ -1732,15 +2088,25 @@ impl TargetToolRunner for AndroidPhoneAdapter {
                         None | Some(Value::Null) => 300,
                         Some(_) => require_u32_field(obj, "duration_ms")?,
                     };
-                    self.swipe(serial, x1, y1, x2, y2, duration_ms, cancel)
+                    let receipt = self
+                        .swipe_with_receipt(serial, x1, y1, x2, y2, duration_ms, cancel)
                         .await?;
-                    Ok(json!({
-                        "ok": true,
+                    let mut out = json!({
+                        "ok": receipt.ok,
+                        "acked": receipt.acked,
+                        "delivery_status": receipt.delivery_status,
                         "serial": serial,
                         "action": "swipe",
                         "x1": x1, "y1": y1, "x2": x2, "y2": y2,
                         "duration_ms": duration_ms
-                    }))
+                    });
+                    if let Some(code) = receipt.error_code {
+                        out["error_code"] = json!(code);
+                    }
+                    if let Some(msg) = receipt.error_message {
+                        out["error_message"] = json!(msg);
+                    }
+                    Ok(out)
                 }
                 PHONE_TEXT_TOOL => {
                     if self.observe_only {
@@ -1753,8 +2119,22 @@ impl TargetToolRunner for AndroidPhoneAdapter {
                     let serial = require_string_field(obj, "serial")?;
                     self.ensure_serial_in_scope(serial)?;
                     let text = require_string_field(obj, "text")?;
-                    self.text(serial, text, cancel).await?;
-                    Ok(json!({ "ok": true, "serial": serial, "action": "text" }))
+                    let receipt = self.text_with_receipt(serial, text, cancel).await?;
+                    let mut out = json!({
+                        "ok": receipt.ok,
+                        "acked": receipt.acked,
+                        "effect_confirmed": receipt.ok,
+                        "delivery_status": receipt.delivery_status,
+                        "serial": serial,
+                        "action": "text"
+                    });
+                    if let Some(code) = receipt.error_code {
+                        out["error_code"] = json!(code);
+                    }
+                    if let Some(msg) = receipt.error_message {
+                        out["error_message"] = json!(msg);
+                    }
+                    Ok(out)
                 }
                 PHONE_KEYEVENT_TOOL => {
                     if self.observe_only {
@@ -1767,13 +2147,22 @@ impl TargetToolRunner for AndroidPhoneAdapter {
                     let serial = require_string_field(obj, "serial")?;
                     self.ensure_serial_in_scope(serial)?;
                     let keycode = require_string_field(obj, "keycode")?;
-                    self.keyevent(serial, keycode, cancel).await?;
-                    Ok(json!({
-                        "ok": true,
+                    let receipt = self.keyevent_with_receipt(serial, keycode, cancel).await?;
+                    let mut out = json!({
+                        "ok": receipt.ok,
+                        "acked": receipt.acked,
+                        "delivery_status": receipt.delivery_status,
                         "serial": serial,
                         "action": "keyevent",
                         "keycode": keycode
-                    }))
+                    });
+                    if let Some(code) = receipt.error_code {
+                        out["error_code"] = json!(code);
+                    }
+                    if let Some(msg) = receipt.error_message {
+                        out["error_message"] = json!(msg);
+                    }
+                    Ok(out)
                 }
                 other => Err(TargetError::NotFound {
                     target_id: format!("tool:{other}"),
@@ -1909,6 +2298,56 @@ udev99                 no permissions (missing udev rules) transport_id:9
         );
         assert!(encode_android_input_text("").is_err());
         assert!(encode_android_input_text("line1\nline2").is_err());
+        let unicode_err = encode_android_input_text("150 手动风量调节阀")
+            .expect_err("non-ASCII text must be rejected pre-dispatch");
+        assert_eq!(unicode_err.code(), "unicode_input_requires_scrcpy");
+        assert!(matches!(unicode_err, TargetError::UnsupportedUnicodeText(_)));
+    }
+
+    #[tokio::test]
+    async fn adb_text_rejects_unicode_pre_dispatch_with_zero_subprocess_and_allows_ascii() {
+        let mock = Arc::new(MockAdb::new(
+            "List of devices attached\ndemo_phone_01 device model:TestPhone\n",
+            make_valid_png(16, 32),
+        ));
+        let adapter =
+            AndroidPhoneAdapter::with_executor(Arc::clone(&mock) as Arc<dyn AdbExecutor>);
+
+        // Non-ASCII Chinese text MUST fail pre-dispatch with `unicode_input_requires_scrcpy`
+        // and ZERO `adb` subprocess invocations (never triggering Android NPE exit 255).
+        let err = adapter
+            .text("demo_phone_01", "150 手动风量调节阀", CancellationToken::new())
+            .await
+            .expect_err("Chinese text must fail pre-dispatch on pure ADB");
+        assert_eq!(err.code(), "unicode_input_requires_scrcpy");
+        assert!(matches!(err, TargetError::UnsupportedUnicodeText(_)));
+        assert!(
+            mock.calls().is_empty(),
+            "pure ADB must spawn ZERO subprocesses when rejecting non-ASCII text"
+        );
+
+        // Symmetric positive control: printable ASCII still executes `adb shell input text`.
+        adapter
+            .text("demo_phone_01", "hello 150", CancellationToken::new())
+            .await
+            .expect("printable ASCII must succeed over ADB");
+        let calls = mock.calls();
+        let input_calls: Vec<&Vec<String>> = calls
+            .iter()
+            .filter(|c| c.get(2).map(String::as_str) == Some("shell"))
+            .collect();
+        assert_eq!(input_calls.len(), 1);
+        assert_eq!(
+            input_calls[0],
+            &vec![
+                "-s".to_owned(),
+                "demo_phone_01".to_owned(),
+                "shell".to_owned(),
+                "input".to_owned(),
+                "text".to_owned(),
+                "'hello%s150'".to_owned(),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -2691,14 +3130,11 @@ offline1 offline
         // Budget ladder steps down on an over-budget high-entropy frame until under soft limit.
         let mut noise = RgbaImage::new(1280, 960);
         let mut state: u64 = 0x243F_6A88_85A3_08D3;
-        for px in noise.as_mut().chunks_exact_mut(4) {
+        for px in noise.pixels_mut() {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
-            px[0] = state as u8;
-            px[1] = (state >> 16) as u8;
-            px[2] = (state >> 32) as u8;
-            px[3] = 255;
+            px.0 = [state as u8, (state >> 16) as u8, (state >> 32) as u8, 255];
         }
         let q100_only = encode_direct_jpeg_444(&noise, 100);
         assert!(
@@ -2788,5 +3224,275 @@ offline1 offline
             .decode(full["png_base64"].as_str().expect("png_base64"))
             .expect("valid base64");
         assert_eq!(full_bytes, shot.png_bytes);
+    }
+
+    #[tokio::test]
+    async fn phone_runtime_bridge_routes_all_tools_including_unicode_and_power_state() {
+        struct MockBridge {
+            calls: Mutex<Vec<String>>,
+            png: Vec<u8>,
+            wireless_online: Mutex<Vec<String>>,
+            unacked_text: bool,
+        }
+
+        impl PhoneRuntimeBridge for MockBridge {
+            fn discover_devices<'a>(
+                &'a self,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'a, Result<Vec<AndroidDeviceRecord>, TargetError>> {
+                Box::pin(async move {
+                    self.calls.lock().unwrap().push("discover".to_owned());
+                    let mut out = vec![AndroidDeviceRecord {
+                        serial: "BRIDGE_01".to_owned(),
+                        raw_state: "device".to_owned(),
+                        state: TargetDeviceState::OnlineObserved,
+                        product: None,
+                        model: Some("Mi14".to_owned()),
+                        device: None,
+                        transport_id: None,
+                        screen_on: Some(false),
+                        awake: Some(false),
+                    }];
+                    for addr in self.wireless_online.lock().unwrap().iter() {
+                        out.push(AndroidDeviceRecord {
+                            serial: addr.clone(),
+                            raw_state: "device".to_owned(),
+                            state: TargetDeviceState::OnlineObserved,
+                            product: None,
+                            model: Some("WirelessMi".to_owned()),
+                            device: None,
+                            transport_id: None,
+                            screen_on: Some(true),
+                            awake: Some(true),
+                        });
+                    }
+                    Ok(out)
+                })
+            }
+
+            fn connect_wireless<'a>(
+                &'a self,
+                address: &'a str,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'a, Result<AndroidDeviceRecord, TargetError>> {
+                let addr = address.to_owned();
+                Box::pin(async move {
+                    self.calls
+                        .lock()
+                        .unwrap()
+                        .push(format!("connect_wireless:{addr}"));
+                    self.wireless_online.lock().unwrap().push(addr.clone());
+                    Ok(AndroidDeviceRecord {
+                        serial: addr,
+                        raw_state: "device".to_owned(),
+                        state: TargetDeviceState::OnlineObserved,
+                        product: None,
+                        model: Some("WirelessMi".to_owned()),
+                        device: None,
+                        transport_id: None,
+                        screen_on: Some(true),
+                        awake: Some(true),
+                    })
+                })
+            }
+
+            fn screenshot_png<'a>(
+                &'a self,
+                serial: &'a str,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'a, Result<PhoneScreenshot, TargetError>> {
+                let s = serial.to_owned();
+                let png = self.png.clone();
+                Box::pin(async move {
+                    self.calls.lock().unwrap().push(format!("screenshot:{s}"));
+                    Ok(PhoneScreenshot {
+                        serial: s,
+                        width: 64,
+                        height: 64,
+                        png_bytes: png,
+                    })
+                })
+            }
+
+            fn tap<'a>(
+                &'a self,
+                serial: &'a str,
+                x: u32,
+                y: u32,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'a, Result<PhoneActionReceipt, TargetError>> {
+                let s = serial.to_owned();
+                Box::pin(async move {
+                    self.calls.lock().unwrap().push(format!("tap:{s}:{x}:{y}"));
+                    Ok(PhoneActionReceipt::confirmed())
+                })
+            }
+
+            fn swipe<'a>(
+                &'a self,
+                serial: &'a str,
+                x1: u32,
+                y1: u32,
+                x2: u32,
+                y2: u32,
+                duration_ms: u32,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'a, Result<PhoneActionReceipt, TargetError>> {
+                let s = serial.to_owned();
+                Box::pin(async move {
+                    self.calls
+                        .lock()
+                        .unwrap()
+                        .push(format!("swipe:{s}:{x1}:{y1}:{x2}:{y2}:{duration_ms}"));
+                    Ok(PhoneActionReceipt::confirmed())
+                })
+            }
+
+            fn text<'a>(
+                &'a self,
+                serial: &'a str,
+                text: &'a str,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'a, Result<PhoneActionReceipt, TargetError>> {
+                let s = serial.to_owned();
+                let t = text.to_owned();
+                let unacked = self.unacked_text;
+                Box::pin(async move {
+                    self.calls.lock().unwrap().push(format!("text:{s}:{t}"));
+                    if unacked {
+                        Ok(PhoneActionReceipt::uncertain(
+                            "clipboard_paste_unacked",
+                            "clipboard ACK timed out",
+                        ))
+                    } else {
+                        Ok(PhoneActionReceipt::confirmed())
+                    }
+                })
+            }
+
+            fn keyevent<'a>(
+                &'a self,
+                serial: &'a str,
+                keycode: &'a str,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'a, Result<PhoneActionReceipt, TargetError>> {
+                let s = serial.to_owned();
+                let k = keycode.to_owned();
+                Box::pin(async move {
+                    self.calls.lock().unwrap().push(format!("key:{s}:{k}"));
+                    Ok(PhoneActionReceipt::confirmed())
+                })
+            }
+        }
+
+        let png = make_phone_screenshot_png(64, 64);
+        let bridge = Arc::new(MockBridge {
+            calls: Mutex::new(Vec::new()),
+            png: png.clone(),
+            wireless_online: Mutex::new(Vec::new()),
+            unacked_text: false,
+        });
+        let adapter = AndroidPhoneAdapter::from_runtime_bridge(
+            Arc::clone(&bridge) as Arc<dyn PhoneRuntimeBridge>,
+        )
+        .with_wireless_addresses(vec!["192.168.1.99:5555".to_owned()]);
+
+        let devs = adapter
+            .invoke(PHONE_DEVICES_TOOL, json!({}), CancellationToken::new())
+            .await
+            .expect("phone_devices");
+        let dev_arr = devs["devices"].as_array().expect("devices array");
+        assert_eq!(
+            dev_arr.len(),
+            2,
+            "bridge must still connect saved wireless endpoints during phone_devices: {devs}"
+        );
+        let dev0 = &dev_arr[0];
+        assert_eq!(dev0["resource_id"], json!("BRIDGE_01"));
+        assert_eq!(dev0["screen_on"], json!(false));
+        assert_eq!(dev0["awake"], json!(false));
+        assert!(
+            dev0["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("screen_off")),
+            "asleep device must carry screen_off detail, got {dev0}"
+        );
+
+        let shot = adapter
+            .invoke(
+                PHONE_SCREENSHOT_TOOL,
+                json!({"serial": "BRIDGE_01", "format": "png"}),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("phone_screenshot");
+        assert_eq!(shot["width"], json!(64));
+        assert_eq!(shot["height"], json!(64));
+
+        adapter
+            .invoke(
+                PHONE_TAP_TOOL,
+                json!({"serial": "BRIDGE_01", "x": 120, "y": 340}),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("phone_tap");
+        adapter
+            .invoke(
+                PHONE_SWIPE_TOOL,
+                json!({"serial": "BRIDGE_01", "x1": 10, "y1": 20, "x2": 30, "y2": 40, "duration_ms": 200}),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("phone_swipe");
+        // Unicode CJK flows cleanly through the runtime bridge instead of failing ASCII-only check.
+        let text_ok = adapter
+            .invoke(
+                PHONE_TEXT_TOOL,
+                json!({"serial": "BRIDGE_01", "text": "你好世界"}),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("phone_text unicode");
+        assert_eq!(text_ok["ok"], json!(true));
+        assert_eq!(text_ok["acked"], json!(true));
+        adapter
+            .invoke(
+                PHONE_KEYEVENT_TOOL,
+                json!({"serial": "BRIDGE_01", "keycode": "KEYCODE_FORWARD_DEL"}),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("phone_keyevent");
+
+        let recorded = bridge.calls.lock().unwrap().clone();
+        assert!(recorded.iter().any(|c| c == "connect_wireless:192.168.1.99:5555"));
+        assert!(recorded.iter().any(|c| c == "screenshot:BRIDGE_01"));
+        assert!(recorded.iter().any(|c| c == "tap:BRIDGE_01:120:340"));
+        assert!(recorded.iter().any(|c| c == "swipe:BRIDGE_01:10:20:30:40:200"));
+        assert!(recorded.iter().any(|c| c == "text:BRIDGE_01:你好世界"));
+        assert!(recorded.iter().any(|c| c == "key:BRIDGE_01:KEYCODE_FORWARD_DEL"));
+
+        // A04 falsifiable check: unacked clipboard paste MUST NOT return ok:true!
+        let unacked_bridge = Arc::new(MockBridge {
+            calls: Mutex::new(Vec::new()),
+            png,
+            wireless_online: Mutex::new(Vec::new()),
+            unacked_text: true,
+        });
+        let unacked_adapter = AndroidPhoneAdapter::from_runtime_bridge(
+            unacked_bridge as Arc<dyn PhoneRuntimeBridge>,
+        );
+        let unacked_resp = unacked_adapter
+            .invoke(
+                PHONE_TEXT_TOOL,
+                json!({"serial": "BRIDGE_01", "text": "未确认文本"}),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("phone_text returns structured receipt");
+        assert_eq!(unacked_resp["ok"], json!(false));
+        assert_eq!(unacked_resp["acked"], json!(false));
+        assert_eq!(unacked_resp["error_code"], json!("clipboard_paste_unacked"));
     }
 }

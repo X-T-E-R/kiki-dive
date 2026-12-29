@@ -5,3 +5,4 @@ pub mod assets;
 pub mod decoder;
 pub mod protocol;
 pub mod session;
+pub mod uhid;

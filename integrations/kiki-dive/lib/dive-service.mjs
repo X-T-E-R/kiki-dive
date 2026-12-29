@@ -829,21 +829,8 @@ export function createDiveService({
     return projected;
   }
 
-  function redactRuntimeMessage(msg, extraSecrets = []) {
-    const text = typeof msg === 'string' ? msg : String(msg ?? '');
-    if (typeof deviceRuntimeAdapter?.redactText === 'function') {
-      return deviceRuntimeAdapter.redactText(text, extraSecrets);
-    }
-    let out = text;
-    if (Array.isArray(extraSecrets)) {
-      const ordered = Array.from(
-        new Set(extraSecrets.filter((s) => typeof s === 'string' && s.length > 0)),
-      ).sort((a, b) => b.length - a.length);
-      for (const s of ordered) {
-        out = out.split(s).join('[REDACTED]');
-      }
-    }
-    return out;
+  function redactRuntimeMessage(msg) {
+    return typeof msg === 'string' ? msg : String(msg ?? '');
   }
 
   async function syncRustControlPolicyForSettings(settings, { rawSettings = null, snap = null, targetKey = 'local:primary', signal = null } = {}) {
@@ -1088,9 +1075,14 @@ export function createDiveService({
       }
     }
 
+    const rustGridOverlaySupported = overlay === 'grid'
+      && typeof deviceRuntimeAdapter?.hasCapability === 'function'
+      && Boolean(deviceRuntimeAdapter.hasCapability('observe.overlay.grid.v1'));
     const rustOptions = encodeObserveOptionsToRust({
       passive: !recordObservation,
-      format: overlay === 'grid' ? 'png' : format,
+      // Server-side grid painting encodes the final raster in the requested format;
+      // legacy JS fallback only supports PNG and keeps forcing PNG.
+      format: overlay === 'grid' && !rustGridOverlaySupported ? 'png' : format,
       quality,
       maxWidth,
       maxHeight,
@@ -1100,6 +1092,7 @@ export function createDiveService({
     const frame = await deviceRuntimeAdapter.observe({
       target: record.key,
       options: rustOptions,
+      ...(rustGridOverlaySupported ? { overlay: 'grid' } : {}),
       signal,
     });
 
@@ -1108,7 +1101,30 @@ export function createDiveService({
     let imgW = frame.width || srcW;
     let imgH = frame.height || srcH;
 
-    if (overlay === 'grid') {
+    if (overlay === 'grid' && frame.applied_overlay === 'grid') {
+      // Server already painted the grid onto the final raster before encoding:
+      // never run JS applyGridOverlayToPng again (prevents double-painting).
+      if (bytesBuf.length === 0) {
+        const gridErr = new Error(`Grid overlay frame is empty (received ${mimeType}, 0 bytes).`);
+        gridErr.code = 'grid_overlay_failed';
+        throw gridErr;
+      }
+      if (mimeType === 'image/png') {
+        try {
+          const dim = parsePngDimensions(bytesBuf);
+          if (dim?.width && dim?.height) {
+            imgW = dim.width;
+            imgH = dim.height;
+          }
+        } catch (err) {
+          const gridErr = new Error(`Failed to validate Rust-rendered grid overlay PNG frame: ${err?.message || String(err)}`);
+          gridErr.code = 'grid_overlay_failed';
+          gridErr.cause = err;
+          throw gridErr;
+        }
+      }
+    } else if (overlay === 'grid') {
+      // Legacy daemon or server that did not mark applied_overlay: fall back to JS PNG grid painting once.
       if (mimeType !== 'image/png' || bytesBuf.length === 0) {
         const gridErr = new Error(`Grid overlay requires a non-empty PNG frame (received ${mimeType}, ${bytesBuf.length} bytes).`);
         gridErr.code = 'grid_overlay_failed';
@@ -1182,6 +1198,7 @@ export function createDiveService({
       control: record.control,
       coordinateMode,
       overlay,
+      applied_overlay: frame.applied_overlay ?? null,
       observationId,
       screenshotId,
       frameRef: frame.frame_ref,
@@ -1557,6 +1574,7 @@ export function createDiveService({
         screenV2: false,
         windowRescue: false,
         transientCredentials: false,
+        observeGridOverlay: false,
       };
     }
     if (typeof deviceRuntimeAdapter.getNegotiatedCapabilities === 'function') {
@@ -1571,6 +1589,7 @@ export function createDiveService({
       screenV2: false,
       windowRescue: false,
       transientCredentials: false,
+      observeGridOverlay: false,
     };
   }
   function buildStreamControlSnapshot(targetObj, ledgerObj) {
@@ -6244,8 +6263,10 @@ export function createDiveService({
       };
     }
 
-    if (ledger.lastSyntheticCursor && settings.effectiveTakeoverThresholdPx > 0) {
-      const thresholdPx = settings.effectiveTakeoverThresholdPx;
+    if (ledger.lastSyntheticCursor && settings.autoYield) {
+      const thresholdPx = Number.isFinite(Number(settings.effectiveTakeoverThresholdPx))
+        ? Math.max(0, Number(settings.effectiveTakeoverThresholdPx))
+        : 48;
       const cur = await drv.getCursorPos({ signal });
       const dist = Math.hypot(cur.x - ledger.lastSyntheticCursor.screenX, cur.y - ledger.lastSyntheticCursor.screenY);
       if (dist > thresholdPx) {
@@ -7127,7 +7148,7 @@ export function createDiveService({
       && target.kind !== 'local-window'
       && (!isRustBridgeDriver(drv) || hasBatchObservationId)
       && settings.operationMode !== 'background_strict'
-      && !(settings.effectiveTakeoverThresholdPx > 0);
+      && !settings.autoYield;
 
     function validateBatchCoordinatePair(rawX, rawY, xLabel, yLabel) {
       if (rawX === undefined || rawX === null || rawY === undefined || rawY === null) {
@@ -9244,6 +9265,7 @@ export function createDiveService({
             transientCredentials: caps.transientCredentials,
             screenV2: caps.screenV2,
             watch: caps.watch,
+            observeGridOverlay: Boolean(caps.observeGridOverlay),
           },
           ...(getDeviceRuntimeDiagnostics() ? { deviceRuntime: getDeviceRuntimeDiagnostics() } : {}),
           emergencyLatched: emergencyState.latched,

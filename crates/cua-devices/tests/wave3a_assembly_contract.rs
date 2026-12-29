@@ -747,11 +747,12 @@ async fn android_adapter_enforces_tier_s_vision_guard_and_zero_argv_pairing() {
     }));
     let adapter = Arc::new(AndroidDeviceAdapter::with_adb_client(adb));
     let runtime = DeviceRuntime::new_in_memory();
-    runtime.register_adapter(adapter);
+    runtime.register_android_adapter(Arc::clone(&adapter));
     let _ = runtime.refresh_all(CancellationToken::new()).await;
 
-    // 1. Tier-S VisionGuard blocks accessibility dump on WeChat, while pure-vision screenshot succeeds.
-    let a11y_err = runtime
+    // 1. Tier-S VisionGuard skips accessibility tree on WeChat while still returning the
+    //    real pure-vision screenshot (`tree_skipped`, 禁树不禁图).
+    let a11y_obs = runtime
         .observe(
             "phone:TESTSER123",
             ObserveOptions {
@@ -764,15 +765,20 @@ async fn android_adapter_enforces_tier_s_vision_guard_and_zero_argv_pairing() {
             },
             CancellationToken::new(),
         )
-        .await;
+        .await
+        .expect("Tier-S foreground app must skip accessibility tree without rejecting screenshot");
+    assert_eq!(a11y_obs.width, 4);
+    assert_eq!(a11y_obs.height, 4);
+    assert!(a11y_obs.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
     assert!(
-        matches!(
-            a11y_err,
-            Err(DeviceError::UnsupportedCapability { ref capability })
-                if capability.contains("accessibility_blocked_tier_s")
-        ),
-        "Tier-S foreground app must block include_accessibility=true, got: {a11y_err:?}"
+        a11y_obs
+            .active_window_title
+            .as_deref()
+            .is_some_and(|t| t.starts_with("tree_skipped:")),
+        "Tier-S foreground app with include_accessibility=true must report tree_skipped, got: {:?}",
+        a11y_obs.active_window_title
     );
+    assert!(adapter.vision_guard().a11y_blocked_count() >= 1);
 
     let pure_vision = runtime
         .observe(
@@ -4083,7 +4089,7 @@ impl AdbExecutor for RecordingSinglePhoneAdbExecutor {
         _cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<AdbCommandOutput, AndroidError>> {
         Box::pin(async move {
-            if args.iter().any(|a| a == "input") {
+            if args.windows(2).any(|w| w[0] == "shell" && w[1] == "input") {
                 self.input_cmds.lock().push(args.to_vec());
                 return Ok(AdbCommandOutput {
                     status_code: Some(0),
@@ -4302,11 +4308,11 @@ async fn r2_delta_s03_b09_phone_auto_second_connect_preserves_canonical_domain_a
             "S03/B09: untrusted act(override={override_soft}) MUST fail with human_takeover_active: {act_res:?}"
         );
     }
+    let blocked_cmds = input_cmds.lock().clone();
     assert_eq!(
-        input_cmds.lock().len(),
+        blocked_cmds.len(),
         0,
-        "S03/B09: blocked untrusted clients MUST produce 0 ADB input commands, got: {:?}",
-        *input_cmds.lock()
+        "S03/B09: blocked untrusted clients MUST produce 0 ADB input commands, got: {blocked_cmds:?}"
     );
 
     // 5. Positive control: trusted panel WITH host_token still executes on the same phone!

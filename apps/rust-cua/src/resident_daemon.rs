@@ -3,7 +3,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use deskdive::{
     audio,
@@ -18,6 +18,81 @@ use deskdive::{
 };
 
 use crate::error::Error;
+
+type SharedDeviceRuntimeEntry = (Arc<cua_devices::DeviceRuntime>, Option<PathBuf>);
+
+static SHARED_DEVICE_RUNTIME: OnceLock<RwLock<Option<SharedDeviceRuntimeEntry>>> =
+    OnceLock::new();
+
+fn shared_device_runtime_slot() -> &'static RwLock<Option<SharedDeviceRuntimeEntry>> {
+    SHARED_DEVICE_RUNTIME.get_or_init(|| RwLock::new(None))
+}
+
+fn normalized_config_path(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Installs the resident daemon's authoritative [`cua_devices::DeviceRuntime`] so all
+/// in-process phone entrypoints (Device IPC, BYOK `AndroidPhoneAdapter`, Mosaic `surfaces::phone`,
+/// Operator, and SkyDive CLI) traverse the single shared runtime, domain arbiter, and scrcpy v4
+/// session without spawning a second owner.
+pub fn install_shared_device_runtime(runtime: Arc<cua_devices::DeviceRuntime>) {
+    install_shared_device_runtime_for_config(runtime, None);
+}
+
+/// Same as [`install_shared_device_runtime`], tagging the shared runtime with the resolved
+/// `config_path` it was initialized from so explicit `--config <other>/config.toml` invocations
+/// never accidentally reuse a runtime bound to a different configuration directory.
+pub fn install_shared_device_runtime_for_config(
+    runtime: Arc<cua_devices::DeviceRuntime>,
+    config_path: Option<PathBuf>,
+) {
+    let norm = config_path.as_deref().map(normalized_config_path);
+    *shared_device_runtime_slot()
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = Some((runtime, norm));
+}
+
+/// Returns the in-process resident [`cua_devices::DeviceRuntime`] if mounted in this process.
+/// Never lazily fabricates a second parallel adapter/runtime behind the daemon's back; cross-process
+/// callers attach via `run/device-ipc.runtime.json` (`DeviceIpcClient`).
+#[must_use]
+pub fn shared_device_runtime() -> Option<Arc<cua_devices::DeviceRuntime>> {
+    shared_device_runtime_for_config(None)
+}
+
+/// Returns the in-process shared [`cua_devices::DeviceRuntime`] if mounted and compatible with
+/// `config_path` (`None` matches any installed runtime; `Some(p)` requires matching config path).
+#[must_use]
+pub fn shared_device_runtime_for_config(
+    config_path: Option<&Path>,
+) -> Option<Arc<cua_devices::DeviceRuntime>> {
+    let guard = shared_device_runtime_slot()
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let (rt, installed_path) = guard.as_ref()?;
+    match config_path {
+        None => Some(Arc::clone(rt)),
+        Some(req) => {
+            let req_norm = normalized_config_path(req);
+            installed_path
+                .as_ref()
+                .is_some_and(|p| p == &req_norm)
+                .then(|| Arc::clone(rt))
+        }
+    }
+}
+
+/// Parses real user-configured Android anti-detect / vision / touch preferences from
+/// `config_path` (`[android]` / `[targets.android]` TOML tables) and any saved Android
+/// device metadata stored in `DeviceStore` — never replays stale in-memory adapter defaults.
+#[must_use]
+pub fn load_android_adapter_config(
+    config_path: &Path,
+    store: &dyn cua_devices::DeviceStore,
+) -> cua_devices::AndroidAdapterConfig {
+    cua_devices::AndroidAdapterConfig::load_from_config_and_store(config_path, store)
+}
 
 pub fn sanitized_id(value: &str) -> String {
     let mut out: String = value
@@ -851,7 +926,16 @@ pub async fn launch_resident_daemon_with_device_runtime(
         cua_devices::RfbPveDeviceAdapter::with_real_pve_bridge(Arc::clone(&device_store_dyn)),
     ));
     device_runtime.register_adapter(Arc::new(cua_devices::V42DeviceAdapter::new()));
-    device_runtime.register_adapter(Arc::new(cua_devices::AndroidDeviceAdapter::new()));
+    let initial_android_cfg =
+        load_android_adapter_config(&device_config_path, device_store_dyn.as_ref());
+    let android_adapter = Arc::new(cua_devices::AndroidDeviceAdapter::with_config(
+        initial_android_cfg,
+    ));
+    device_runtime.register_android_adapter(Arc::clone(&android_adapter));
+    install_shared_device_runtime_for_config(
+        Arc::clone(&device_runtime),
+        Some(device_config_path.clone()),
+    );
     device_runtime.sync_local_policy_from_host(cua_devices::ControlPolicy {
         auto_yield: app.control.coexistence.auto_yield,
         deadband_px: app.control.coexistence.deadband_px,
@@ -902,6 +986,8 @@ pub async fn launch_resident_daemon_with_device_runtime(
     let estop_sync_guard = Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
         let rt_for_cfg = Arc::clone(&device_runtime);
+        let cfg_path_for_reload = device_config_path.clone();
+        let store_for_reload = Arc::clone(&device_store_dyn);
         server.set_on_config_applied(Arc::new(move |cfg| {
             rt_for_cfg.sync_local_policy_from_host(cua_devices::ControlPolicy {
                 auto_yield: cfg.control.coexistence.auto_yield,
@@ -912,6 +998,11 @@ pub async fn launch_resident_daemon_with_device_runtime(
             if let Err(err) = rt_for_cfg.reload_saved_devices_from_store() {
                 tracing::warn!(%err, "failed to reload saved devices on config apply");
             }
+            // A03: Re-parse real user config & saved device preferences from disk/store and
+            // hot-apply onto live VisionGuard + AndroidInputRouter (never replay stale in-memory state).
+            let parsed_android_cfg =
+                load_android_adapter_config(&cfg_path_for_reload, store_for_reload.as_ref());
+            rt_for_cfg.update_android_config(parsed_android_cfg);
         }));
     }
     {
@@ -1497,5 +1588,60 @@ mod host_role_tests {
         configure_host_roles(&mut app, &store, false).expect("roles");
         assert_eq!(app.routing.decide.provider(), "local");
         assert_eq!(app.control.execution_mode, ExecutionMode::Standard);
+    }
+
+    #[test]
+    fn r2_a03_android_config_save_reload_updates_live_runtime_and_persists_across_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("deskdive.toml");
+        std::fs::write(
+            &cfg_path,
+            "version = 1\n[android]\nhumanize_profile = \"balanced\"\ntouch_transport = \"auto\"\nclipboard_restore = \"if_unchanged\"\n",
+        )
+        .expect("write initial toml");
+        let store = cua_devices::TomlConfigDeviceStore::for_config_path(cfg_path.clone());
+        let initial = load_android_adapter_config(&cfg_path, &store);
+        assert_eq!(
+            initial.humanize_profile,
+            cua_devices_android::input::HumanizeProfile::Balanced
+        );
+        assert!(!initial.bottom_edge.enabled);
+        assert_eq!(initial.scroll_duration_ms, None);
+
+        let rt = cua_devices::DeviceRuntime::new_in_memory();
+        let adapter = Arc::new(cua_devices::AndroidDeviceAdapter::with_config(initial));
+        rt.register_android_adapter(Arc::clone(&adapter));
+
+        // User edits config.toml on disk and hot-reloads — MUST parse new values (never replay old!).
+        std::fs::write(
+            &cfg_path,
+            "version = 1\n[android]\nhumanize_profile = \"fast\"\ntouch_transport = \"uhid_touch\"\nclipboard_restore = \"off\"\nbottom_edge_enabled = true\nnew_frame_budget_ms = 120\n",
+        )
+        .expect("write updated toml");
+        let reloaded = load_android_adapter_config(&cfg_path, &store);
+        rt.update_android_config(reloaded);
+
+        let live = adapter.config();
+        assert_eq!(
+            live.humanize_profile,
+            cua_devices_android::input::HumanizeProfile::Fast
+        );
+        assert_eq!(
+            live.touch_transport,
+            cua_devices_android::input::TouchTransport::UhidTouch
+        );
+        assert_eq!(
+            live.clipboard_restore,
+            cua_devices_android::input::ClipboardRestorePolicy::Off
+        );
+        assert!(live.bottom_edge.enabled);
+        assert_eq!(live.new_frame_budget_ms, 120);
+
+        // Cold restart reads back identical values from disk.
+        let cold_restart = load_android_adapter_config(&cfg_path, &store);
+        assert_eq!(cold_restart.humanize_profile, live.humanize_profile);
+        assert_eq!(cold_restart.touch_transport, live.touch_transport);
+        assert_eq!(cold_restart.clipboard_restore, live.clipboard_restore);
+        assert_eq!(cold_restart.bottom_edge.enabled, live.bottom_edge.enabled);
     }
 }

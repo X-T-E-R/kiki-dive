@@ -1033,85 +1033,10 @@ pub fn zoom_rect_to_physical_roi(bounds: Rect, zoom: ZoomRect) -> Result<Rect, E
     })
 }
 
-/// 5x7 bitmap digits matching `cua-kiki-bridge/src/protocol.rs` for crisp ruler & SoM labels.
-const DIGITS: [[u8; 7]; 10] = [
-    [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
-    [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-    [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111],
-    [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
-    [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
-    [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
-    [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
-    [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
-    [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
-    [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
-];
-
-fn blend_rect(image: &mut RgbaImage, x: i32, y: i32, w: i32, h: i32, color: [u8; 4]) {
-    let (iw, ih) = (image.width() as i32, image.height() as i32);
-    let x0 = x.max(0);
-    let y0 = y.max(0);
-    let x1 = (x + w).min(iw);
-    let y1 = (y + h).min(ih);
-    let alpha = f32::from(color[3]) / 255.0;
-    let inv = 1.0 - alpha;
-    for py in y0..y1 {
-        for px in x0..x1 {
-            let dst = image.get_pixel_mut(px as u32, py as u32);
-            dst[0] = (f32::from(color[0]) * alpha + f32::from(dst[0]) * inv).round() as u8;
-            dst[1] = (f32::from(color[1]) * alpha + f32::from(dst[1]) * inv).round() as u8;
-            dst[2] = (f32::from(color[2]) * alpha + f32::from(dst[2]) * inv).round() as u8;
-            dst[3] = 255;
-        }
-    }
-}
-
-fn draw_number_badge(
-    image: &mut RgbaImage,
-    x: i32,
-    y: i32,
-    label: &str,
-    bg: [u8; 4],
-    fg: [u8; 4],
-) {
-    let (iw, ih) = (image.width() as i32, image.height() as i32);
-    let box_w = label.len() as i32 * 12 + 6;
-    let box_h = 18;
-    let tx = x.clamp(0, (iw - box_w - 1).max(0));
-    let ty = y.clamp(0, (ih - box_h - 1).max(0));
-    blend_rect(image, tx, ty, box_w, box_h, bg);
-    for (index, ch) in label.chars().enumerate() {
-        let Some(digit) = ch.to_digit(10) else {
-            continue;
-        };
-        let glyph = DIGITS[digit as usize];
-        let base_x = tx + 3 + index as i32 * 12;
-        for (row, bits) in glyph.iter().enumerate() {
-            for col in 0..5 {
-                if bits & (1 << (4 - col)) != 0 {
-                    blend_rect(image, base_x + col * 2, ty + 2 + row as i32 * 2, 2, 2, fg);
-                }
-            }
-        }
-    }
-}
-
+/// Paint the calibrated `normalized_1000` coordinate grid directly onto `image`
+/// via the shared `deskdive::frame::draw_grid_overlay` pixel primitive.
 pub fn draw_grid_overlay(image: &mut RgbaImage) {
-    let (width, height) = (image.width() as i32, image.height() as i32);
-    let minor = [44u8, 94, 79, 175];
-    let major = [44u8, 94, 79, 230];
-    let label_fg = [246u8, 244, 239, 255];
-    let label_bg = [24u8, 24, 22, 220];
-    for step in (100..=900).step_by(100) {
-        let gx = ((f64::from(step) / 1000.0) * f64::from((width - 1).max(1))).round() as i32;
-        let gy = ((f64::from(step) / 1000.0) * f64::from((height - 1).max(1))).round() as i32;
-        let color = if step == 500 { major } else { minor };
-        blend_rect(image, gx, 0, 1, height, color);
-        blend_rect(image, 0, gy, width, 1, color);
-        let label = step.to_string();
-        draw_number_badge(image, gx + 2, 2, &label, label_bg, label_fg);
-        draw_number_badge(image, 2, gy + 2, &label, label_bg, label_fg);
-    }
+    deskdive::frame::draw_grid_overlay(image);
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1166,11 +1091,18 @@ pub fn draw_som_overlay(
         let ry = by0.round() as i32;
         let rw = (bx1 - bx0).round().max(2.0) as i32;
         let rh = (by1 - by0).round().max(2.0) as i32;
-        blend_rect(image, rx, ry, rw, 2, border);
-        blend_rect(image, rx, ry + rh - 2, rw, 2, border);
-        blend_rect(image, rx, ry, 2, rh, border);
-        blend_rect(image, rx + rw - 2, ry, 2, rh, border);
-        draw_number_badge(image, rx, (ry - 18).max(0), &id.to_string(), badge_bg, badge_fg);
+        deskdive::frame::blend_rgba_rect(image, rx, ry, rw, 2, border);
+        deskdive::frame::blend_rgba_rect(image, rx, ry + rh - 2, rw, 2, border);
+        deskdive::frame::blend_rgba_rect(image, rx, ry, 2, rh, border);
+        deskdive::frame::blend_rgba_rect(image, rx + rw - 2, ry, 2, rh, border);
+        deskdive::frame::draw_number_badge(
+            image,
+            rx,
+            (ry - 18).max(0),
+            &id.to_string(),
+            badge_bg,
+            badge_fg,
+        );
 
         let norm_x = ((img_cx / f64::from(mapper.content_rect.width.max(1))) * 1000.0)
             .clamp(0.0, 1000.0);
@@ -3092,9 +3024,12 @@ async fn observe_phone_target(
             )));
         }
         let canonical = rec.key.clone();
-        // When cropping (`--zoom`) or drawing overlays, request the unscaled frame so
-        // zoom coordinates map to full native pixels before applying `--max-width`.
-        let ipc_max_size = if args.zoom.is_some() || args.overlay != OverlayKind::None {
+        // When cropping (`--zoom`), request the unscaled frame so zoom coordinates map
+        // to full native pixels before applying `--max-width`. When only `--overlay grid`
+        // is requested without zoom, let `DeviceIpcServer` paint the grid server-side
+        // onto the scaled raster before encoding (zero redundant decode/re-encode).
+        let server_grid = args.zoom.is_none() && args.overlay == OverlayKind::Grid;
+        let ipc_max_size = if args.zoom.is_some() {
             None
         } else {
             (args.max_width > 0).then_some((args.max_width, u32::MAX))
@@ -3106,13 +3041,16 @@ async fn observe_phone_target(
             include_accessibility: args.a11y,
             ..cua_devices::ObserveOptions::default()
         };
+        let requested_overlay = server_grid.then_some(cua_devices::model::ObserveOverlay::Grid);
         let frame = client
-            .observe(&canonical, obs_opts)
+            .observe_wire(&canonical, obs_opts, requested_overlay)
             .await
             .map_err(|err| map_device_ipc_error(&canonical, err))?;
         let (src_w, src_h) = frame.frame_ref.transform.source_px;
+        let grid_already_applied =
+            frame.applied_overlay == Some(cua_devices::model::ObserveOverlay::Grid);
         let needs_postprocess = args.zoom.is_some()
-            || args.overlay != OverlayKind::None
+            || (args.overlay != OverlayKind::None && !grid_already_applied)
             || (args.max_width > 0 && frame.width > args.max_width);
         let finalized = if needs_postprocess {
             let mut processed = finalize_phone_png(&frame.bytes, args)?;
@@ -3123,7 +3061,7 @@ async fn observe_phone_target(
             processed
         } else {
             FinalizedPhoneImage {
-                png_bytes: frame.bytes.to_vec(),
+                png_bytes: frame.bytes,
                 image_width: frame.width,
                 image_height: frame.height,
                 screen_width: if src_w > 0 { src_w } else { frame.width },

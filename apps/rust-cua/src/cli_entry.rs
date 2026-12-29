@@ -629,6 +629,22 @@ fn management_app_config(cli: &Cli) -> Result<(PathBuf, AppConfig), Error> {
     management_app_config_in_dir(cli, dir.as_deref())
 }
 
+/// Resolves the optional `config_path` override forwarded to [`SkydiveConnectCliOverrides`].
+///
+/// - When `--config <path>` was explicitly supplied on the CLI, forward the resolved absolute
+///   path so SkyDive's phone runtime binds strictly to that profile directory without touching
+///   the default directory.
+/// - When `--config` was omitted, pass `None` so [`PhoneRuntimeHandle::attach_or_local_for_config`]
+///   reuses [`deskdive::config::resolve_readable_config_toml`] (preferring `config.toml` and
+///   falling back read-only to legacy `deskdive.toml` when `config.toml` does not exist yet),
+///   instead of treating the management write target path as an existing read source.
+fn resolve_skydive_connect_config_override(
+    cli: &Cli,
+    management_config_path: PathBuf,
+) -> Option<PathBuf> {
+    cli.config.as_ref().map(|_| management_config_path)
+}
+
 fn output_locale(cli: &Cli) -> Locale {
     if cli.json {
         return Locale::En;
@@ -1536,11 +1552,12 @@ async fn run_skydive(cli: &Cli, action: SkydiveAction) -> Result<(), Error> {
             surface_plan,
             surfaces,
         } => {
-            let (_, app) = management_app_config(cli)?;
+            let (config_path, app) = management_app_config(cli)?;
             let runtime = skydive_cli::build_production_runtime(
                 &app,
                 ipc_endpoint(cli),
                 SkydiveConnectCliOverrides {
+                    config_path: resolve_skydive_connect_config_override(cli, config_path),
                     endpoint,
                     media_mode,
                     model,
@@ -2537,23 +2554,7 @@ fn emit_operator_request_error(
 }
 
 fn normalize_config_identity_path(path: &Path) -> PathBuf {
-    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let resolved = std::fs::canonicalize(&abs).unwrap_or_else(|_| {
-        match (abs.parent(), abs.file_name()) {
-            (Some(parent), Some(name)) => std::fs::canonicalize(parent)
-                .map(|canon_parent| canon_parent.join(name))
-                .unwrap_or(abs),
-            _ => abs,
-        }
-    });
-    #[cfg(windows)]
-    {
-        PathBuf::from(resolved.to_string_lossy().to_ascii_lowercase())
-    }
-    #[cfg(not(windows))]
-    {
-        resolved
-    }
+    cua_contract::atomic_file::normalize_config_identity_path(path)
 }
 
 fn validate_resident_daemon_for_start(
@@ -2605,17 +2606,8 @@ fn check_operator_config_identity_with_json(
     let Some(ref resident_cfg) = status.config_path else {
         return Ok(());
     };
-    let requested_norm = std::fs::canonicalize(explicit_cfg).unwrap_or_else(|_| {
-        if explicit_cfg.is_absolute() {
-            explicit_cfg.clone()
-        } else {
-            std::env::current_dir()
-                .map(|cwd| cwd.join(explicit_cfg))
-                .unwrap_or_else(|_| explicit_cfg.clone())
-        }
-    });
-    let resident_path = PathBuf::from(resident_cfg);
-    let resident_norm = std::fs::canonicalize(&resident_path).unwrap_or(resident_path);
+    let requested_norm = normalize_config_identity_path(explicit_cfg);
+    let resident_norm = normalize_config_identity_path(Path::new(resident_cfg));
     if requested_norm != resident_norm {
         return Err(emit_operator_request_error_with_json(
             json_stdout,
@@ -4102,6 +4094,241 @@ mod tests {
 
         std::fs::write(&path, "version = [").expect("write");
         assert!(app_config(&cli).is_err() && management_app_config(&cli).is_err());
+    }
+
+    #[tokio::test]
+    async fn r2_a01_skydive_connect_config_override_covers_explicit_and_default_legacy_paths() {
+        use cua_devices_android::input::HumanizeProfile;
+        use std::ffi::OsString;
+
+        struct EnvRestore(Vec<(&'static str, Option<OsString>)>);
+        impl EnvRestore {
+            fn capture(keys: &[&'static str]) -> Self {
+                Self(keys.iter().map(|&k| (k, std::env::var_os(k))).collect())
+            }
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                for (k, v) in &self.0 {
+                    // SAFETY: test-local env restoration at end of single-test scope.
+                    unsafe {
+                        match v {
+                            Some(val) => std::env::set_var(k, val),
+                            None => std::env::remove_var(k),
+                        }
+                    }
+                }
+            }
+        }
+        let _env_guard = EnvRestore::capture(&[
+            "KIKIDIVE_HOME",
+            "RUSTCUA_CONFIG_DIR",
+            "CPR_SKYDIVE_CLIENT_KEY",
+            "SKYDIVE_OAUTH_TOKEN",
+        ]);
+        // SAFETY: isolated dummy key for offline `build_production_runtime` credential presence check.
+        unsafe {
+            std::env::set_var("CPR_SKYDIVE_CLIENT_KEY", "test-dummy-skydive-key");
+            std::env::set_var("SKYDIVE_OAUTH_TOKEN", "test-dummy-skydive-token");
+            std::env::remove_var("RUSTCUA_CONFIG_DIR");
+        }
+
+        let legacy_only_dir = tempfile::tempdir().expect("legacy only dir");
+        let both_dir = tempfile::tempdir().expect("both dir");
+        let other_dir = tempfile::tempdir().expect("other dir");
+
+        // (d) Legacy-only dir: ONLY `deskdive.toml` (Fast), NO `config.toml`.
+        let legacy_only_file = legacy_only_dir.path().join("deskdive.toml");
+        std::fs::write(
+            &legacy_only_file,
+            "version = 1\n[android]\nhumanize_profile = \"fast\"\n",
+        )
+        .expect("write legacy_only deskdive.toml");
+
+        // (c) Primary+legacy dir: `config.toml` = Fast, `deskdive.toml` = Raw.
+        std::fs::write(
+            both_dir.path().join("config.toml"),
+            "version = 1\n[android]\nhumanize_profile = \"fast\"\n",
+        )
+        .expect("write both config.toml");
+        std::fs::write(
+            both_dir.path().join("deskdive.toml"),
+            "version = 1\n[android]\nraw_touch_mode = true\n",
+        )
+        .expect("write both deskdive.toml");
+
+        // (a) Explicit other dir: `config.toml` = Stealth.
+        let other_cfg = other_dir.path().join("config.toml");
+        std::fs::write(
+            &other_cfg,
+            "version = 1\n[android]\nhumanize_profile = \"stealth\"\n",
+        )
+        .expect("write other config.toml");
+
+        async fn build_profile_via_production_chain(
+            cli: &Cli,
+            ipc_dir: &std::path::Path,
+        ) -> (PathBuf, Option<PathBuf>, HumanizeProfile) {
+            let ipc = ipc_dir.join("dummy.ipc");
+            let (mgmt_path, app) = management_app_config(cli).expect("management config");
+            let cfg_override = resolve_skydive_connect_config_override(cli, mgmt_path.clone());
+            let runtime = skydive_cli::build_production_runtime(
+                &app,
+                ipc,
+                SkydiveConnectCliOverrides {
+                    config_path: cfg_override.clone(),
+                    endpoint: Some("http://127.0.0.1:9".to_owned()),
+                    headless: true,
+                    surfaces: Some("phone:auto".to_owned()),
+                    skip_audio_uplink: true,
+                    in_memory_state_store: true,
+                    ..SkydiveConnectCliOverrides::default()
+                },
+            )
+            .await
+            .expect("build_production_runtime");
+            let profile = runtime
+                .mounted_phone_runtime
+                .expect("mounted_phone_runtime")
+                .in_process_runtime()
+                .expect("in-process phone runtime")
+                .android_adapter()
+                .expect("android adapter")
+                .config()
+                .humanize_profile;
+            (mgmt_path, cfg_override, profile)
+        }
+
+        // Case (d): Omitted `--config` in a legacy-only default directory (ONLY `deskdive.toml=Fast`,
+        // NO `config.toml`). Run FIRST before any global shared runtime is installed so the real
+        // `build_production_runtime -> attach_or_local_for_config(None) -> resolve_readable_config_toml`
+        // cold path is exercised end-to-end!
+        // SAFETY: test-local KIKIDIVE_HOME pointing to isolated temp dir.
+        unsafe {
+            std::env::set_var("KIKIDIVE_HOME", legacy_only_dir.path());
+        }
+        let cli_d = Cli::parse_from([
+            "kikidive",
+            "skydive",
+            "connect",
+            "--headless",
+            "--surfaces",
+            "phone:auto",
+        ]);
+        let (mgmt_d, override_d, profile_d) =
+            build_profile_via_production_chain(&cli_d, legacy_only_dir.path()).await;
+        assert_eq!(
+            mgmt_d,
+            legacy_only_dir.path().join("config.toml"),
+            "management_app_config retains its future write target contract"
+        );
+        assert!(
+            override_d.is_none(),
+            "omitted --config must forward None instead of nonexistent management write path"
+        );
+        assert_eq!(
+            profile_d,
+            HumanizeProfile::Fast,
+            "case (d): omitted --config with legacy-only deskdive.toml MUST read Fast (not Balanced!)"
+        );
+        // Falsifiability check: prove that forwarding `Some(&mgmt_d)` (the pre-fix bug) would
+        // silently fall back to `Balanced` because `legacy_only_dir/config.toml` does not exist.
+        let buggy_profile = crate::surfaces::phone::PhoneRuntimeHandle::attach_for_config(&mgmt_d, false)
+            .in_process_runtime()
+            .expect("buggy in-process rt")
+            .android_adapter()
+            .expect("buggy adapter")
+            .config()
+            .humanize_profile;
+        assert_eq!(
+            buggy_profile,
+            HumanizeProfile::Balanced,
+            "falsifier: nonexistent management write path alone falls back to Balanced"
+        );
+
+        // Case (a): Explicit `--config <other>/config.toml` (Stealth) while default dir has
+        // `config.toml=Fast` + `deskdive.toml=Raw` -> MUST read Stealth.
+        // SAFETY: test-local KIKIDIVE_HOME pointing to isolated temp dir.
+        unsafe {
+            std::env::set_var("KIKIDIVE_HOME", both_dir.path());
+        }
+        let cli_a = Cli::parse_from([
+            "kikidive",
+            "--config",
+            other_cfg.to_str().expect("utf8 path"),
+            "skydive",
+            "connect",
+            "--headless",
+            "--surfaces",
+            "phone:auto",
+        ]);
+        let (_, override_a, profile_a) =
+            build_profile_via_production_chain(&cli_a, other_dir.path()).await;
+        assert_eq!(override_a, Some(std::path::absolute(&other_cfg).expect("abs")));
+        assert_eq!(
+            profile_a,
+            HumanizeProfile::Stealth,
+            "case (a): explicit --config <other>/config.toml MUST load Stealth"
+        );
+
+        // Case (b): Explicit `--config <legacy_only_dir>/deskdive.toml` (Fast) -> MUST read Fast.
+        let cli_b = Cli::parse_from([
+            "kikidive",
+            "--config",
+            legacy_only_file.to_str().expect("utf8 path"),
+            "skydive",
+            "connect",
+            "--headless",
+            "--surfaces",
+            "phone:auto",
+        ]);
+        let (_, override_b, profile_b) =
+            build_profile_via_production_chain(&cli_b, legacy_only_dir.path()).await;
+        assert_eq!(
+            override_b,
+            Some(std::path::absolute(&legacy_only_file).expect("abs"))
+        );
+        assert_eq!(
+            profile_b,
+            HumanizeProfile::Fast,
+            "case (b): explicit --config <dir>/deskdive.toml MUST load Fast"
+        );
+
+        // Case (c): Omitted `--config` in `both_dir` (`config.toml=Fast`, `deskdive.toml=Raw`) ->
+        // production handoff yields `None`, `resolve_readable_config_toml` selects `config.toml`
+        // over legacy `deskdive.toml`, and loads Fast (NOT Raw).
+        let cli_c = Cli::parse_from([
+            "kikidive",
+            "skydive",
+            "connect",
+            "--headless",
+            "--surfaces",
+            "phone:auto",
+        ]);
+        let (mgmt_c, app_c) = management_app_config(&cli_c).expect("management config both_dir");
+        let _ = app_c;
+        let override_c = resolve_skydive_connect_config_override(&cli_c, mgmt_c);
+        assert!(
+            override_c.is_none(),
+            "case (c): omitted --config must pass None into default readable resolution"
+        );
+        let (readable_c, is_legacy_c) =
+            deskdive::config::resolve_readable_config_toml(both_dir.path())
+                .expect("resolve both_dir readable config");
+        assert!(!is_legacy_c && readable_c == both_dir.path().join("config.toml"));
+        let profile_c =
+            crate::surfaces::phone::PhoneRuntimeHandle::attach_for_config(&readable_c, false)
+                .in_process_runtime()
+                .expect("both_dir in-process rt")
+                .android_adapter()
+                .expect("both_dir adapter")
+                .config()
+                .humanize_profile;
+        assert_eq!(
+            profile_c,
+            HumanizeProfile::Fast,
+            "case (c): omitted --config with both config.toml=Fast and deskdive.toml=Raw MUST load Fast (not Raw)"
+        );
     }
 
     #[test]

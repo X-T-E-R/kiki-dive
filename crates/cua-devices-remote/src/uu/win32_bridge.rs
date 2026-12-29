@@ -935,9 +935,10 @@ fn map_capture_error(error: deskdive::desktop::win32::capture::CaptureError) -> 
 
 /// Captures one UU Remote window or its inner stage without activating it.
 ///
-/// On Windows this delegates to
-/// `deskdive::desktop::win32::capture::capture_window` and rejects occluded
-/// screen-composite frames via [`validate_captured_frame`].
+/// On Windows this delegates to [`capture_uu_window_with_extensions`] using
+/// `deskdive::desktop::win32::a11y_host::WgcDxgiCaptureHost` (DXGI -> WGC ->
+/// PrintWindow/GDI ladder) and rejects occluded screen-composite frames via
+/// [`validate_captured_frame`].
 pub fn capture_uu_window(
     hwnd: isize,
     stage_rect: Option<Rect>,
@@ -945,41 +946,8 @@ pub fn capture_uu_window(
 ) -> Result<UuCapturedFrame, RemoteDriverError> {
     #[cfg(windows)]
     {
-        if hwnd == 0 {
-            return Err(RemoteDriverError::InvalidArguments(
-                "capture_uu_window requires a non-zero hwnd".to_owned(),
-            ));
-        }
-        let captured = deskdive::desktop::win32::capture::capture_window(hwnd)
-            .map_err(map_capture_error)?;
-        let mut geometry = captured.geometry;
-        let source = captured.source;
-        let backend = captured.backend;
-        let image_width = captured.image.width();
-        let image_height = captured.image.height();
-        let mut rgba = captured.image.into_raw();
-        let mut width = image_width;
-        let mut height = image_height;
-        let mut actual_stage_rect = stage_rect;
-        if let Some(rect) = stage_rect {
-            let (cropped, cropped_w, cropped_h, cropped_geometry) =
-                crop_frame_to_stage(&rgba, width, height, geometry, rect)?;
-            rgba = cropped;
-            width = cropped_w;
-            height = cropped_h;
-            geometry = cropped_geometry;
-            actual_stage_rect = Some(Rect {
-                x: cropped_geometry.left,
-                y: cropped_geometry.top,
-                width: u32::try_from(cropped_geometry.width).unwrap_or(0),
-                height: u32::try_from(cropped_geometry.height).unwrap_or(0),
-            });
-        }
-        let mut frame = validate_captured_frame(source, width, height, &rgba, opts)?;
-        frame.geometry = Some(geometry);
-        frame.backend = backend.to_owned();
-        frame.stage_rect = actual_stage_rect;
-        Ok(frame)
+        let ext = deskdive::desktop::win32::a11y_host::WgcDxgiCaptureHost;
+        capture_uu_window_with_extensions(hwnd, stage_rect, opts, &ext)
     }
     #[cfg(not(windows))]
     {
@@ -988,6 +956,53 @@ pub fn capture_uu_window(
             "Win32 UU window capture is only supported on Windows".to_owned(),
         ))
     }
+}
+
+/// Captures one UU Remote window through `deskdive`'s Win32 capture ladder with
+/// an explicit [`deskdive::desktop::win32::capture::WindowCaptureExtensions`] provider.
+#[cfg(windows)]
+pub fn capture_uu_window_with_extensions(
+    hwnd: isize,
+    stage_rect: Option<Rect>,
+    opts: &BlackBarOptions,
+    extensions: &dyn deskdive::desktop::win32::capture::WindowCaptureExtensions,
+) -> Result<UuCapturedFrame, RemoteDriverError> {
+    if hwnd == 0 {
+        return Err(RemoteDriverError::InvalidArguments(
+            "capture_uu_window requires a non-zero hwnd".to_owned(),
+        ));
+    }
+    let captured =
+        deskdive::desktop::win32::capture::capture_window_with_extensions(hwnd, extensions)
+            .map_err(map_capture_error)?;
+    let mut geometry = captured.geometry;
+    let source = captured.source;
+    let backend = captured.backend;
+    let image_width = captured.image.width();
+    let image_height = captured.image.height();
+    let mut rgba = captured.image.into_raw();
+    let mut width = image_width;
+    let mut height = image_height;
+    let mut actual_stage_rect = stage_rect;
+    if let Some(rect) = stage_rect {
+        let (cropped, cropped_w, cropped_h, cropped_geometry) =
+            crop_frame_to_stage(&rgba, width, height, geometry, rect)?;
+        rgba = cropped;
+        width = cropped_w;
+        height = cropped_h;
+        geometry = cropped_geometry;
+        actual_stage_rect = Some(Rect {
+            x: cropped_geometry.left,
+            y: cropped_geometry.top,
+            width: u32::try_from(cropped_geometry.width).unwrap_or(0),
+            height: u32::try_from(cropped_geometry.height).unwrap_or(0),
+        });
+    }
+    let mut frame = validate_captured_frame(source, width, height, &rgba, opts)?;
+    frame.geometry = Some(geometry);
+    frame.backend = backend.to_owned();
+    frame.stage_rect = actual_stage_rect;
+    Ok(frame)
 }
 
 /// Encodes tightly packed RGBA pixels as PNG bytes.
@@ -1961,4 +1976,58 @@ pub fn check_mid_batch_focus(
     expected_stage_hwnd: isize,
 ) -> Result<(), RemoteDriverError> {
     verify_batch_step_focus(ops, expected, expected_stage_hwnd)
+}
+
+#[cfg(all(test, windows))]
+mod wgc_capture_tests {
+    use super::*;
+    use deskdive::desktop::win32::a11y_host::WgcDxgiCaptureHost;
+    use deskdive::desktop::win32::capture::WindowCaptureExtensions;
+
+    #[test]
+    fn wgc_dxgi_capture_host_is_wired_as_window_capture_extensions_and_rejects_invalid_hwnd() {
+        // Compile-time + runtime check that `WgcDxgiCaptureHost` implements `WindowCaptureExtensions`
+        // across `deskdive` without COM version mismatch.
+        let ext: &dyn WindowCaptureExtensions = &WgcDxgiCaptureHost;
+        let opts = BlackBarOptions::default();
+
+        // Zero hwnd is rejected before touching Win32.
+        let zero_err = capture_uu_window(0, None, &opts).expect_err("hwnd=0 must fail");
+        assert!(matches!(zero_err, RemoteDriverError::InvalidArguments(_)));
+
+        // Non-existent hwnd fails cleanly via `TargetStopped` with WgcDxgiCaptureHost attached.
+        let bogus_err = capture_uu_window_with_extensions(0x7FFF_0123, None, &opts, ext)
+            .expect_err("bogus hwnd must fail");
+        assert!(matches!(bogus_err, RemoteDriverError::TargetStopped { .. }));
+
+        // Occluded screen-composite source is strictly rejected (`OccludedCapture`),
+        // WindowSurfaceOnly rejects even unoccluded screen-composite, while Window source
+        // passes with its pixels and source tag intact.
+        let rgba = vec![80u8; 16 * 16 * 4];
+        let occluded_err = validate_captured_frame(
+            CaptureSource::Screen { occluded: true },
+            16,
+            16,
+            &rgba,
+            &opts,
+        )
+        .expect_err("occluded screen composite source must be rejected");
+        assert!(matches!(occluded_err, RemoteDriverError::OccludedCapture(_)));
+
+        let surface_only_err = validate_captured_frame_with_mode(
+            CaptureSource::Screen { occluded: false },
+            16,
+            16,
+            &rgba,
+            &opts,
+            CaptureMode::WindowSurfaceOnly,
+        )
+        .expect_err("WindowSurfaceOnly must reject screen-composite fallback");
+        assert!(matches!(surface_only_err, RemoteDriverError::Unsupported(_)));
+
+        let win_frame = validate_captured_frame(CaptureSource::Window, 16, 16, &rgba, &opts)
+            .expect("window source must succeed");
+        assert_eq!(win_frame.source, CaptureSource::Window);
+        assert_eq!((win_frame.width, win_frame.height), (16, 16));
+    }
 }

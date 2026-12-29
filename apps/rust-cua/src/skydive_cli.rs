@@ -1403,6 +1403,10 @@ pub struct SkydiveRuntimeOptions {
     pub remote_desktop_enabled: bool,
     /// Shared Android adapter mounted during target wiring (reused by Mosaic `phone:*` tiles).
     pub mounted_phone_adapter: Option<Arc<cua_targets::AndroidPhoneAdapter>>,
+    /// Authoritative phone runtime resolved for `config_path` during target wiring.
+    pub mounted_phone_runtime: Option<crate::surfaces::phone::PhoneRuntimeHandle>,
+    /// Resolved configuration file path (`--config <path>`) forwarded into target & surface wiring.
+    pub config_path: Option<PathBuf>,
     /// Shared healthy remote providers discovered during target wiring (reused by Mosaic `remote:*`).
     pub mounted_remote_providers: Option<Vec<Arc<cua_targets::UuRemoteBusClient>>>,
     /// Optional override for `kiki.cua.provider.v1` bus directory used by Mosaic `remote:*` discovery.
@@ -1472,6 +1476,8 @@ impl From<SkydiveConnectOptions> for SkydiveRuntimeOptions {
             android_device_enabled: true,
             remote_desktop_enabled: true,
             mounted_phone_adapter: None,
+            mounted_phone_runtime: None,
+            config_path: None,
             mounted_remote_providers: None,
             remote_bus_dir_override: None,
             mount_target_scope: None,
@@ -1493,6 +1499,8 @@ impl From<SkydiveConnectOptions> for SkydiveRuntimeOptions {
 #[derive(Clone, Debug, Default)]
 pub struct SkydiveConnectCliOverrides {
     pub endpoint: Option<String>,
+    /// Resolved configuration file path (`--config <path>`) forwarded to device runtime discovery.
+    pub config_path: Option<PathBuf>,
     pub media_mode: Option<String>,
     pub model: Option<String>,
     pub prompt: Option<String>,
@@ -1883,13 +1891,14 @@ pub async fn build_production_runtime_with_gate(
         !overrides.operator_mode && engine_permission(&app.tools, "skydive", "send_artifact"),
     )
     .map_err(|err| coded(ExitStatusCode::Config, "invalid_tool_catalog", err.to_string()))?;
-    let mounted = crate::tool_wiring::mount_configured_targets_scoped(
+    let mounted = crate::tool_wiring::mount_configured_targets_with_config(
         &mut catalog,
         &app.targets,
         &app.tools,
         "skydive",
         &store,
         &ipc_endpoint,
+        overrides.config_path.as_deref(),
         overrides.mount_scope.as_ref(),
     )
     .await
@@ -2058,6 +2067,8 @@ pub async fn build_production_runtime_with_gate(
         android_device_enabled,
         remote_desktop_enabled,
         mounted_phone_adapter: mounted.android_adapter,
+        mounted_phone_runtime: mounted.android_runtime,
+        config_path: overrides.config_path.clone(),
         // S2: Only pass `Some(mounted.remote_providers)` when remote bus discovery actually
         // ran during target wiring. When `MountTargetScope.allow_remote == false` (e.g.
         // SkyDive Operator mode where remote tools stay unmounted while the authorized
@@ -2840,6 +2851,16 @@ pub(crate) async fn run_connect_with_runtime_with_e1_ready(
             phone_adapter: runtime.mounted_phone_adapter.clone(),
             wireless_phones: runtime.wireless_phones.clone(),
             remote_enabled: runtime.remote_desktop_enabled,
+            device_runtime: runtime
+                .mounted_phone_runtime
+                .as_ref()
+                .and_then(|h| h.in_process_runtime().cloned())
+                .or_else(|| {
+                    crate::resident_daemon::shared_device_runtime_for_config(
+                        runtime.config_path.as_deref(),
+                    )
+                }),
+            config_path: runtime.config_path.clone(),
             remote_providers: runtime.mounted_remote_providers.clone(),
             remote_bus_dir_override: runtime.remote_bus_dir_override.clone(),
         };

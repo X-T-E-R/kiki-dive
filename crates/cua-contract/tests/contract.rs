@@ -15,12 +15,12 @@ fn coexist_policy_defaults_to_preferred_without_auto_yield() {
     let policy = CoexistencePolicy::default();
     assert_eq!(policy.operation_mode, OperationMode::Preferred);
     assert!(!policy.auto_yield);
-    assert_eq!(policy.deadband_px, 6);
+    assert_eq!(policy.deadband_px, 48);
     assert_eq!(policy.effective_deadband_px(), 0);
     assert!(!policy.is_background_strict());
     assert_eq!(
         serde_json::to_string(&policy).expect("serialize policy"),
-        r#"{"operation_mode":"preferred","auto_yield":false,"deadband_px":6}"#
+        r#"{"operation_mode":"preferred","auto_yield":false,"deadband_px":48}"#
     );
 }
 
@@ -50,14 +50,21 @@ fn coexist_policy_effective_deadband_tracks_auto_yield_only() {
         auto_yield: true,
         ..CoexistencePolicy::default()
     };
-    assert_eq!(yielding_default_band.effective_deadband_px(), 6);
+    assert_eq!(yielding_default_band.effective_deadband_px(), 48);
+
+    // Explicitly configuring `deadband_px = 0` disables deadband filtering cleanly.
+    let zero_band: CoexistencePolicy =
+        serde_json::from_str(r#"{"auto_yield":true,"deadband_px":0}"#)
+            .expect("parse zero deadband");
+    assert_eq!(zero_band.deadband_px, 0);
+    assert_eq!(zero_band.effective_deadband_px(), 0);
 
     let parsed: CoexistencePolicy = serde_json::from_str(r#"{"operation_mode":"background_strict","auto_yield":true}"#)
         .expect("parse partial policy");
     assert_eq!(parsed.operation_mode, OperationMode::BackgroundStrict);
     assert!(parsed.is_background_strict());
-    assert_eq!(parsed.deadband_px, 6);
-    assert_eq!(parsed.effective_deadband_px(), 6);
+    assert_eq!(parsed.deadband_px, 48);
+    assert_eq!(parsed.effective_deadband_px(), 48);
 }
 
 #[test]

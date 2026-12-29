@@ -201,6 +201,7 @@ async fn spawn_mock_scrcpy_v4_server(
         // Spawn control socket reader / ACK responder
         tokio::spawn(async move {
             let mut clip_seen = 0usize;
+            let mut last_clipboard: Vec<u8> = Vec::new();
             loop {
                 let mut typ = [0u8; 1];
                 let read_res = tokio::select! {
@@ -243,6 +244,18 @@ async fn spawn_mock_scrcpy_v4_server(
                         full.extend_from_slice(&body);
                         r
                     }
+                } else if t == ControlMsgType::GetClipboard as u8 {
+                    let mut copy_key = [0u8; 1];
+                    let r = ctrl_sock.read_exact(&mut copy_key).await.is_ok();
+                    full.extend_from_slice(&copy_key);
+                    if r {
+                        let mut resp = Vec::with_capacity(5 + last_clipboard.len());
+                        resp.push(DeviceMsgType::Clipboard as u8);
+                        resp.extend_from_slice(&(last_clipboard.len() as u32).to_be_bytes());
+                        resp.extend_from_slice(&last_clipboard);
+                        let _ = ctrl_sock.write_all(&resp).await;
+                    }
+                    r
                 } else if t == ControlMsgType::SetClipboard as u8 {
                     let mut hdr_b = [0u8; 13];
                     if ctrl_sock.read_exact(&mut hdr_b).await.is_err() {
@@ -259,6 +272,7 @@ async fn spawn_mock_scrcpy_v4_server(
                         full.extend_from_slice(&hdr_b);
                         full.extend_from_slice(&body);
                         if r {
+                            last_clipboard = body;
                             clip_seen += 1;
                             if clip_seen <= ack_first_n_clipboards {
                                 let mut ack = [0u8; 9];
@@ -269,6 +283,46 @@ async fn spawn_mock_scrcpy_v4_server(
                         }
                         r
                     }
+                } else if t == ControlMsgType::UhidCreate as u8 {
+                    let mut hdr = [0u8; 7];
+                    if ctrl_sock.read_exact(&mut hdr).await.is_err() {
+                        false
+                    } else {
+                        full.extend_from_slice(&hdr);
+                        let name_len = hdr[6] as usize;
+                        let mut name = vec![0u8; name_len];
+                        let mut desc_len_b = [0u8; 2];
+                        if ctrl_sock.read_exact(&mut name).await.is_err()
+                            || ctrl_sock.read_exact(&mut desc_len_b).await.is_err()
+                        {
+                            false
+                        } else {
+                            full.extend_from_slice(&name);
+                            full.extend_from_slice(&desc_len_b);
+                            let desc_len = u16::from_be_bytes(desc_len_b) as usize;
+                            let mut desc = vec![0u8; desc_len];
+                            let r = ctrl_sock.read_exact(&mut desc).await.is_ok();
+                            full.extend_from_slice(&desc);
+                            r
+                        }
+                    }
+                } else if t == ControlMsgType::UhidInput as u8 {
+                    let mut hdr = [0u8; 4];
+                    if ctrl_sock.read_exact(&mut hdr).await.is_err() {
+                        false
+                    } else {
+                        full.extend_from_slice(&hdr);
+                        let data_len = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
+                        let mut data = vec![0u8; data_len];
+                        let r = ctrl_sock.read_exact(&mut data).await.is_ok();
+                        full.extend_from_slice(&data);
+                        r
+                    }
+                } else if t == ControlMsgType::UhidDestroy as u8 {
+                    let mut id_b = [0u8; 2];
+                    let r = ctrl_sock.read_exact(&mut id_b).await.is_ok();
+                    full.extend_from_slice(&id_b);
+                    r
                 } else if t == ControlMsgType::ResetVideo as u8
                     || t == ControlMsgType::RotateDevice as u8
                 {
@@ -633,8 +687,9 @@ async fn w2_02_dual_coordinate_space_device_vs_video_and_landscape_rotation() {
         .scroll(720, 1600, 1440, 3200, 0.0, -2.0, &CancellationToken::new())
         .unwrap();
 
-    // 3. Bottom edge at physical (720, 3150) on 1440x3200 (margin=134px -> y>=3066)
-    //    MUST route to ADB with physical (720, 3150) (NOT scaled 486x1080) without inject_events_blocked!
+    // 3. Default policy keeps bottom bar on ScrcpyV4; explicit `hyperos_compat` routes bottom edge
+    //    at physical (720, 3150) on 1440x3200 (margin=134px -> y>=3066) to ADB with physical coords!
+    router.set_bottom_edge_policy(BottomEdgePolicy::hyperos_compat());
     let bot = router
         .tap(720, 3150, 1440, 3200, Some(true), false, CancellationToken::new())
         .await
@@ -965,7 +1020,14 @@ async fn w2_05_drop_immediately_closes_subscribers_and_post_close_subscribe_retu
 
 #[tokio::test]
 async fn w2_06_bottom_edge_healthy_scrcpy_single_channel_multitouch_and_true_long_press() {
-    let policy = BottomEdgePolicy::default();
+    // Default policy is disabled (normal bottom bar stays on scrcpy); opt-in `hyperos_compat`
+    // enables bottom-edge ADB routing explicitly per device.
+    let default_policy = BottomEdgePolicy::default();
+    assert!(!default_policy.enabled);
+    assert_eq!(default_policy.margin_px(2400), 0);
+    assert!(!default_policy.is_in_bottom_edge(2350, 2400));
+
+    let policy = BottomEdgePolicy::hyperos_compat();
     assert_eq!(policy.margin_px(2400), 101);
     assert!(!policy.is_in_bottom_edge(2298, 2400));
     assert!(policy.is_in_bottom_edge(2299, 2400));
@@ -1005,6 +1067,7 @@ async fn w2_06_bottom_edge_healthy_scrcpy_single_channel_multitouch_and_true_lon
     let ctrl = session.control().unwrap().clone();
     assert!(!ctrl.is_inject_events_blocked());
     let router = AndroidInputRouter::new("DEMO_PHONE_02", AndroidAdbClient::with_executor(adb_exec), Some(ctrl.clone()))
+        .with_bottom_edge_policy(BottomEdgePolicy::hyperos_compat())
         .with_rng(TouchRng::seeded(7));
 
     // Case 1: Primary finger starts in HyperOS bottom edge (y=2350) on HEALTHY scrcpy -> AdbBuffered!
@@ -1933,6 +1996,7 @@ async fn w2_02_r2_rotation_up_uses_live_video_dims_and_adb_buffered_discards_on_
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let rev4 = session.video_geometry().geometry_rev;
+    router.set_bottom_edge_policy(BottomEdgePolicy::hyperos_compat());
     assert_eq!(
         router.pointer_down(0, 560, 1060, 2400, 1080, false).unwrap(),
         InputChannel::AdbInputFallback
@@ -2015,7 +2079,8 @@ async fn w2_06_r2_slot0_reentry_at_bottom_edge_while_slot1_active_stays_on_scrcp
         "DEMO_PHONE_02",
         AndroidAdbClient::with_executor(adb_exec),
         session.control().cloned(),
-    );
+    )
+    .with_bottom_edge_policy(BottomEdgePolicy::hyperos_compat());
 
     // Press slot 0 and slot 1 on scrcpy, lift slot 0 while slot 1 stays held.
     assert_eq!(
@@ -2295,4 +2360,257 @@ async fn w2_08_r2_missing_keyguard_fields_fail_closed_ime_disable_error_and_push
             activity: Some("com.android.settings.MainSettings".to_owned()),
         }
     );
+}
+
+#[tokio::test]
+async fn adb_input_text_rejects_unicode_pre_dispatch_and_standalone_control_channel_pastes_chinese() {
+    use cua_devices_android::scrcpy::session::ScrcpyControlChannel;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let cancel = CancellationToken::new();
+    let (exec, calls) = MockAdbExecutor::new(|_, _| ok_out(""));
+    let adb = AndroidAdbClient::with_executor(exec);
+
+    // 1. Non-ASCII / Chinese text MUST fail pre-dispatch before spawning any `adb` subprocess.
+    let err = adb
+        .input_text("DEMO_PHONE_01", "150 手动风量调节阀", cancel.clone())
+        .await
+        .expect_err("non-ASCII text must be rejected before adb shell input text");
+    assert!(
+        matches!(err, AndroidError::UnsupportedUnicodeText(_)),
+        "expected UnsupportedUnicodeText, got {err:?}"
+    );
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "must spawn ZERO adb subprocesses for non-ASCII text"
+    );
+
+    // 2. Symmetric positive control: printable ASCII still goes through `adb shell input text`.
+    adb.input_text("DEMO_PHONE_01", "hello 150", cancel.clone())
+        .await
+        .expect("printable ASCII must succeed via adb input text");
+    let recorded = calls.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(
+        recorded[0].args,
+        vec![
+            "-s",
+            "DEMO_PHONE_01",
+            "shell",
+            "input",
+            "text",
+            "'hello%s150'",
+        ],
+        "expected adb shell input text call, got {:?}",
+        recorded[0].args
+    );
+
+    // 3. Standalone `ScrcpyControlChannel::attach_standalone_tcp` round-trips Chinese
+    //    `SET_CLIPBOARD(seq, paste=true)` and `AckClipboard(seq)` cleanly over loopback TCP,
+    //    and marks its handle closed on drop.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.expect("accept");
+        let mut hdr = [0u8; 14]; // 1 type + 8 seq + 1 paste + 4 len
+        sock.read_exact(&mut hdr).await.expect("read header");
+        assert_eq!(hdr[0], ControlMsgType::SetClipboard as u8);
+        let seq = u64::from_be_bytes(hdr[1..9].try_into().unwrap());
+        let paste = hdr[9];
+        let len = u32::from_be_bytes(hdr[10..14].try_into().unwrap()) as usize;
+        let mut body = vec![0u8; len];
+        sock.read_exact(&mut body).await.expect("read body");
+        let text = String::from_utf8(body).expect("utf8");
+        assert_eq!(paste, 1);
+        assert_eq!(text, "150 手动风量调节阀");
+
+        // Send DeviceMessage::AckClipboard (type=1, u64 seq).
+        let mut ack = [0u8; 9];
+        ack[0] = 1;
+        ack[1..9].copy_from_slice(&seq.to_be_bytes());
+        sock.write_all(&ack).await.expect("write ack");
+        sock.flush().await.expect("flush ack");
+        (seq, text)
+    });
+
+    let client_stream = TcpStream::connect(addr).await.expect("connect");
+    let channel =
+        ScrcpyControlChannel::attach_standalone_tcp(client_stream, false, cancel.child_token())
+            .expect("attach standalone control channel");
+    let handle = channel.handle();
+    let receipt = handle
+        .set_clipboard("150 手动风量调节阀", true, Duration::from_millis(500))
+        .await
+        .expect("set_clipboard must succeed");
+    assert!(receipt.ok);
+    assert!(receipt.acked);
+
+    let (srv_seq, srv_text) = server.await.expect("server join");
+    assert_eq!(srv_seq, receipt.sequence);
+    assert_eq!(srv_text, "150 手动风量调节阀");
+
+    drop(channel);
+    assert!(handle.is_closed(), "dropping ScrcpyControlChannel must close its handle");
+}
+
+#[tokio::test]
+async fn ce1_ce2_inject_text_partial_disconnect_and_clipboard_cancel_late_ack_cleanup() {
+    use cua_devices_android::scrcpy::session::ScrcpyControlChannel;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    // --- CE1: Multi-packet INJECT_TEXT disconnects right after packet 1 (290 B) ---
+    let listener1 = TcpListener::bind("127.0.0.1:0").await.expect("bind1");
+    let addr1 = listener1.local_addr().expect("addr1");
+    let srv1 = tokio::spawn(async move {
+        let (mut sock, _) = listener1.accept().await.expect("accept1");
+        let mut hdr = [0u8; 5]; // 1 type + 4 len
+        sock.read_exact(&mut hdr).await.expect("read pkt1 hdr");
+        assert_eq!(hdr[0], ControlMsgType::InjectText as u8);
+        let len = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+        assert_eq!(len, 290);
+        let mut body = vec![0u8; len];
+        sock.read_exact(&mut body).await.expect("read pkt1 body");
+        // Immediately drop control socket after receiving packet 1!
+        drop(sock);
+        len
+    });
+
+    let cancel = CancellationToken::new();
+    let stream1 = TcpStream::connect(addr1).await.expect("connect1");
+    let ch1 = ScrcpyControlChannel::attach_standalone_tcp(stream1, false, cancel.child_token())
+        .expect("attach1");
+    let h1 = ch1.handle();
+
+    let long_ascii = "A".repeat(290 * 400);
+    let err = h1
+        .inject_text_flushed(&long_ascii, Duration::from_secs(2))
+        .await
+        .expect_err("mid-stream disconnect after packet 1 must error");
+    assert!(
+        err.any_dispatched && err.packets_sent >= 1 && err.packets_sent < err.packets_total,
+        "must report partial dispatch after packet 1, got {err:?}"
+    );
+    assert!(matches!(err.error, AndroidError::Transport(_)));
+    assert_eq!(srv1.await.expect("srv1 join"), 290);
+
+    // Pre-send zero-dispatch case: handle already closed before chunk 0.
+    for _ in 0..50 {
+        if h1.is_closed() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let zero_err = h1
+        .inject_text_flushed("short", Duration::from_secs(1))
+        .await
+        .expect_err("closed handle must error");
+    assert!(
+        !zero_err.any_dispatched && zero_err.packets_sent == 0,
+        "already-closed handle must report zero-dispatch, got {zero_err:?}"
+    );
+    drop(ch1);
+
+    // --- CE2: Cancel mid-await cleans pending_acks + late ACK never matches next seq ---
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.expect("bind2");
+    let addr2 = listener2.local_addr().expect("addr2");
+    let (seq1_seen_tx, seq1_seen_rx) = tokio::sync::oneshot::channel::<u64>();
+    let (send_late_ack_tx, send_late_ack_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv2 = tokio::spawn(async move {
+        let (mut sock, _) = listener2.accept().await.expect("accept2");
+        let mut received_seqs = Vec::new();
+
+        // Read seq=1 (withhold ACK until caller cancels and signals us to send late ACK).
+        let mut hdr = [0u8; 14];
+        sock.read_exact(&mut hdr).await.expect("hdr1");
+        assert_eq!(hdr[0], ControlMsgType::SetClipboard as u8);
+        let seq1 = u64::from_be_bytes(hdr[1..9].try_into().unwrap());
+        let len1 = u32::from_be_bytes(hdr[10..14].try_into().unwrap()) as usize;
+        let mut b1 = vec![0u8; len1];
+        sock.read_exact(&mut b1).await.expect("body1");
+        received_seqs.push(seq1);
+        let _ = seq1_seen_tx.send(seq1);
+
+        // Wait until caller cancels future #1, then emit a LATE AckClipboard(seq1).
+        let _ = send_late_ack_rx.await;
+        let mut late_ack = [0u8; 9];
+        late_ack[0] = 1;
+        late_ack[1..9].copy_from_slice(&seq1.to_be_bytes());
+        sock.write_all(&late_ack).await.expect("late ack");
+        sock.flush().await.expect("flush late ack");
+
+        // Read seq=2 (withhold ACK so we prove late ACK(seq1) does NOT satisfy seq2!).
+        sock.read_exact(&mut hdr).await.expect("hdr2");
+        let seq2 = u64::from_be_bytes(hdr[1..9].try_into().unwrap());
+        let len2 = u32::from_be_bytes(hdr[10..14].try_into().unwrap()) as usize;
+        let mut b2 = vec![0u8; len2];
+        sock.read_exact(&mut b2).await.expect("body2");
+        received_seqs.push(seq2);
+
+        // Read seq=3 (send real AckClipboard(seq3)).
+        sock.read_exact(&mut hdr).await.expect("hdr3");
+        let seq3 = u64::from_be_bytes(hdr[1..9].try_into().unwrap());
+        let len3 = u32::from_be_bytes(hdr[10..14].try_into().unwrap()) as usize;
+        let mut b3 = vec![0u8; len3];
+        sock.read_exact(&mut b3).await.expect("body3");
+        received_seqs.push(seq3);
+        let mut ack3 = [0u8; 9];
+        ack3[0] = 1;
+        ack3[1..9].copy_from_slice(&seq3.to_be_bytes());
+        sock.write_all(&ack3).await.expect("ack3");
+        sock.flush().await.expect("flush ack3");
+
+        received_seqs
+    });
+
+    let stream2 = TcpStream::connect(addr2).await.expect("connect2");
+    let ch2 = ScrcpyControlChannel::attach_standalone_tcp(stream2, false, cancel.child_token())
+        .expect("attach2");
+    let h2 = ch2.handle();
+
+    // Start seq=1 wait and cancel/drop the future as soon as server receives packet 1.
+    let mut seen_rx = seq1_seen_rx;
+    {
+        let clip_fut = h2.set_clipboard("取消不留死槽", true, Duration::from_secs(5));
+        tokio::pin!(clip_fut);
+        let cancelled_after_send = tokio::select! {
+            _ = &mut clip_fut => false,
+            res = &mut seen_rx => {
+                assert_eq!(res.expect("seq1 seen"), 1);
+                assert_eq!(h2.pending_ack_count(), 1, "pending slot must be registered while awaiting");
+                true
+            }
+        };
+        assert!(cancelled_after_send);
+    } // `clip_fut` drops right here -> PendingAckGuard::drop MUST remove seq=1!
+    assert_eq!(
+        h2.pending_ack_count(),
+        0,
+        "dropping/cancelling set_clipboard future MUST deterministically clear pending_acks slot"
+    );
+
+    // Trigger late AckClipboard(1), then issue seq=2 without server ACK.
+    let _ = send_late_ack_tx.send(());
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let r2 = h2
+        .set_clipboard("迟到ACK不串号", true, Duration::from_millis(80))
+        .await
+        .expect("seq2 send ok");
+    assert_eq!(r2.sequence, 2);
+    assert!(r2.ok && !r2.acked, "late AckClipboard(1) must NEVER satisfy seq=2");
+    assert_eq!(h2.pending_ack_count(), 0);
+
+    // Positive control: seq=3 gets its real ACK.
+    let r3 = h2
+        .set_clipboard("正常ACK确认", true, Duration::from_millis(500))
+        .await
+        .expect("seq3 send ok");
+    assert_eq!(r3.sequence, 3);
+    assert!(r3.ok && r3.acked);
+    assert_eq!(h2.pending_ack_count(), 0);
+
+    let seqs = srv2.await.expect("srv2 join");
+    assert_eq!(seqs, vec![1, 2, 3], "must emit exactly 3 SET_CLIPBOARD packets with zero blind re-paste");
+    drop(ch2);
 }

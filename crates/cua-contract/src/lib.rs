@@ -67,7 +67,9 @@ pub use ipc::{
 pub use observation::{
     AxNodeSummary, AxStatus, AxSummary, ImageFormat, ObservationMeta, ObserveViewRequest, ViewGeometry,
 };
-pub use policy::{ActionPacing, CoexistencePolicy, ExecutionMode, OperationMode};
+pub use policy::{
+    ActionPacing, CoexistencePolicy, DEFAULT_DEADBAND_PX, ExecutionMode, OperationMode,
+};
 pub use runtime_event::{
     CursorSemantic, CursorStyle, DragPhase, FeedbackAnchor, InputFeedbackConfig, InputFeedbackOverrides,
     KeystrokeAnimation, KeystrokeMode, LayeredConfigResolver, MAX_FEEDBACK_FADE_MS, MAX_FEEDBACK_HOLD_MS,
@@ -78,14 +80,27 @@ pub use runtime_event::{
     sanitize_browser_summary, sanitize_text_event,
 };
 pub use settings::{
-    A11Y_MAX_DEPTH_CAP, A11Y_MAX_NODES_CAP, A11yPatch, ChannelOverride, ConfigLayer, ConfigResolveError,
-    ConfigResolver, DEFAULT_A11Y_MAX_DEPTH, DEFAULT_A11Y_MAX_NODES, DEFAULT_A11Y_TEXT_CAP_CHARS,
-    DEFAULT_A11Y_TIMEOUT_MS, DEFAULT_BYOK_JPEG_QUALITY, DEFAULT_BYOK_JPEG_SUBSAMPLING,
-    DEFAULT_BYOK_VISION_MAX_EDGE, DEFAULT_JPEG_QUALITY, DEFAULT_VISION_A11Y_MAX_DEPTH,
-    DEFAULT_VISION_A11Y_MAX_NODES, DEFAULT_VISION_A11Y_TEXT_CAP_CHARS, DEFAULT_VISION_A11Y_TIMEOUT_MS,
+    A11Y_MAX_DEPTH_CAP, A11Y_MAX_NODES_CAP, A11Y_MAX_TIMEOUT_MS, A11yPatch, ChannelOverride,
+    ConfigLayer, ConfigResolveError, ConfigResolver, DEFAULT_A11Y_MAX_DEPTH,
+    DEFAULT_A11Y_MAX_NODES, DEFAULT_A11Y_TEXT_CAP_CHARS, DEFAULT_A11Y_TIMEOUT_MS,
+    DEFAULT_BYOK_JPEG_QUALITY, DEFAULT_BYOK_JPEG_SUBSAMPLING, DEFAULT_BYOK_VISION_MAX_EDGE,
+    DEFAULT_JPEG_QUALITY, DEFAULT_VISION_A11Y_MAX_DEPTH, DEFAULT_VISION_A11Y_MAX_NODES,
+    DEFAULT_VISION_A11Y_TEXT_CAP_CHARS, DEFAULT_VISION_A11Y_TIMEOUT_MS,
     DEFAULT_VISION_HISTORY_HIGH_WATER, DEFAULT_VISION_HISTORY_LOW_WATER, EffectiveA11yConfig,
     EffectiveMediaConfig, JPEG_QUALITY_MAX, JPEG_QUALITY_MIN, JpegSubsampling,
-    MAX_FIXED_REFRESH_HZ, MIN_FIXED_REFRESH_HZ, MediaPatch, MediaTransformConfig, MediaTransformOverrides,
-    MergePatch, PngCompression, PngFilter, RefreshMode, ResizeFilter, ResolvedConfig,
-    ThinkingPolicyMode, VisionA11ySettings, VisionHistoryHysteresisConfig,
+    MAX_FIXED_REFRESH_HZ, MIN_FIXED_REFRESH_HZ, MediaPatch, MediaTransformConfig,
+    MediaTransformOverrides, MergePatch, PngCompression, PngFilter, RefreshMode, ResizeFilter,
+    ResolvedConfig, ThinkingPolicyMode, VisionA11ySettings, VisionHistoryHysteresisConfig,
 };
+
+/// Returns the current UNIX epoch timestamp in milliseconds (`SystemTime`).
+///
+/// Use this for persisted/wire timestamps and cross-process leases; use
+/// `std::time::Instant` for monotonic elapsed-time and timeout checks.
+#[must_use]
+pub fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}

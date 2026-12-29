@@ -509,7 +509,7 @@ fn core_ipc_request_json_shapes() {
     assert_eq!(
         serde_json::to_string(&CoreIpcRequest::UpdateCoexistence(CoexistencePolicy::default()))
             .expect("serialize policy update"),
-        r#"{"update_coexistence":{"operation_mode":"preferred","auto_yield":false,"deadband_px":6}}"#
+        r#"{"update_coexistence":{"operation_mode":"preferred","auto_yield":false,"deadband_px":48}}"#
     );
     assert_eq!(
         serde_json::to_string(&CoreIpcRequest::Shutdown).expect("serialize shutdown"),

@@ -40,6 +40,8 @@ pub const A11Y_MAX_NODES_CAP: u32 = 256;
 pub const DEFAULT_A11Y_TEXT_CAP_CHARS: usize = 160;
 /// Default UIA snapshot timeout in milliseconds.
 pub const DEFAULT_A11Y_TIMEOUT_MS: u64 = 1_500;
+/// Hard ceiling on UIA snapshot timeout in milliseconds.
+pub const A11Y_MAX_TIMEOUT_MS: u64 = 15_000;
 /// Default compact UIA traversal depth budget in BYOK vision mode.
 pub const DEFAULT_VISION_A11Y_MAX_DEPTH: u32 = 4;
 /// Default compact UIA returned node budget in BYOK vision mode.
@@ -676,7 +678,7 @@ impl VisionA11ySettings {
             } else {
                 self.text_cap_chars
             },
-            timeout_ms: self.timeout_ms.clamp(20, 15_000),
+            timeout_ms: self.timeout_ms,
         })
     }
 }
@@ -1030,7 +1032,6 @@ impl ConfigResolver {
         if timeout_ms == 0 {
             timeout_ms = defaults.timeout_ms;
         }
-        timeout_ms = timeout_ms.clamp(100, 15_000);
 
         Ok(ResolvedConfig {
             effective: EffectiveA11yConfig {

@@ -487,6 +487,8 @@ pub struct DeviceRuntime {
     store: Arc<dyn DeviceStore>,
     screen_hub: Arc<ScreenHub>,
     adapters: Arc<RwLock<Vec<Arc<dyn DeviceAdapter>>>>,
+    #[cfg(feature = "android")]
+    android_adapter: RwLock<Option<Arc<crate::adapters::AndroidDeviceAdapter>>>,
     catalog: Mutex<CatalogState>,
     watch_tx: broadcast::Sender<WatchEvent>,
     in_flight_connects: Mutex<HashMap<String, InFlightConnect>>,
@@ -552,6 +554,8 @@ impl DeviceRuntime {
             store,
             screen_hub: Arc::new(ScreenHub::new()),
             adapters: Arc::new(RwLock::new(Vec::new())),
+            #[cfg(feature = "android")]
+            android_adapter: RwLock::new(None),
             catalog: Mutex::new(CatalogState::new(hist_cap)),
             watch_tx,
             in_flight_connects: Mutex::new(HashMap::new()),
@@ -1032,6 +1036,36 @@ impl DeviceRuntime {
     }
 
     /// Register a pluggable [`DeviceAdapter`] (e.g. `LocalDesktopAdapter`).
+    /// Registers an [`AndroidDeviceAdapter`] and retains a typed handle so all in-process
+    /// phone entrypoints and hot-config reload share the single authoritative Android session.
+    #[cfg(feature = "android")]
+    pub fn register_android_adapter(&self, adapter: Arc<crate::adapters::AndroidDeviceAdapter>) {
+        *self.android_adapter.write() = Some(Arc::clone(&adapter));
+        self.register_adapter(adapter);
+    }
+
+    /// Returns the registered [`AndroidDeviceAdapter`], if mounted on this runtime.
+    #[cfg(feature = "android")]
+    #[must_use]
+    pub fn android_adapter(&self) -> Option<Arc<crate::adapters::AndroidDeviceAdapter>> {
+        self.android_adapter.read().clone()
+    }
+
+    /// Hot-updates [`AndroidAdapterConfig`] on the mounted [`AndroidDeviceAdapter`], returning
+    /// `true` if an Android adapter is registered.
+    #[cfg(feature = "android")]
+    pub fn update_android_config(
+        &self,
+        config: crate::adapters::android::AndroidAdapterConfig,
+    ) -> bool {
+        if let Some(adapter) = self.android_adapter() {
+            adapter.update_config(config);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn register_adapter(&self, adapter: Arc<dyn DeviceAdapter>) {
         self.adapters.write().push(Arc::clone(&adapter));
         // Reconcile input_domains for any pre-loaded saved targets owned by this adapter
@@ -1393,6 +1427,22 @@ impl DeviceRuntime {
                     // Preserve the target's existing generation across idempotent Refresh
                     // so unrelated peer connects never break active streams or bindings.
                     rec.connection.generation = prev_gen;
+                    // A02: Preserve negotiated `blocked_by` capabilities on the same live session
+                    // (e.g. `stream` blocked when scrcpy fell back to ADB) when a static discovery
+                    // refresh omits `blocked_by` without negotiating a new stream-capable transport.
+                    if !old.caps.blocked_by.is_empty() && rec.caps.blocked_by.is_empty() {
+                        let same_transport = old.connection.transport == rec.connection.transport;
+                        for (cap, reason) in &old.caps.blocked_by {
+                            if cap == "stream"
+                                && !same_transport
+                                && rec.caps.usable.iter().any(|u| u == "stream")
+                            {
+                                continue;
+                            }
+                            rec.caps.blocked_by.insert(cap.clone(), reason.clone());
+                            rec.caps.usable.retain(|u| u != cap);
+                        }
+                    }
                 } else if live_ref_changed {
                     rec.connection.generation = rec
                         .connection
@@ -2942,6 +2992,8 @@ impl DeviceRuntime {
         let sub_change = self.screen_hub.subscriber_change_notify(&key);
 
         tokio::spawn(async move {
+            let mut last_published: HashMap<(MediaKind, Option<u32>), (u64, u32, u64)> =
+                HashMap::new();
             loop {
                 if prod_cancel.is_cancelled() || rt.screen_hub.subscriber_count(&key) == 0 {
                     break;
@@ -3000,12 +3052,21 @@ impl DeviceRuntime {
                     };
                     let capture_seq = rt.screen_hub.begin_capture(&key);
                     if let Ok(output) = adapter.observe(&key, &opts, prod_cancel.clone()).await {
+                        let spec_key = (spec.codec, spec.max_edge);
+                        let content_hash = xxhash_rust::xxh3::xxh3_64(&output.bytes);
+                        let sig = (output.source_seq, output.geometry.rev, content_hash);
+                        if output.source_seq > 0
+                            && last_published.get(&spec_key).copied() == Some(sig)
+                        {
+                            continue;
+                        }
+                        last_published.insert(spec_key, sig);
                         let geom_rev = {
                             let cat = rt.catalog.lock();
                             cat.records
                                 .get(&key)
                                 .and_then(|r| r.geometry.as_ref())
-                                .map_or(1, |g| g.rev)
+                                .map_or(output.geometry.rev.max(1), |g| g.rev.max(output.geometry.rev))
                         };
                         let media_kind = match output.encoding {
                             FrameEncoding::Png => MediaKind::Png,
@@ -3041,8 +3102,12 @@ impl DeviceRuntime {
                 tokio::select! {
                     biased;
                     _ = prod_cancel.cancelled() => break,
-                    _ = sub_change.notified() => {},
-                    _ = resync.notified() => {},
+                    _ = sub_change.notified() => {
+                        last_published.clear();
+                    },
+                    _ = resync.notified() => {
+                        last_published.clear();
+                    },
                     _ = tokio::time::sleep_until(next_tick) => {},
                 }
             }

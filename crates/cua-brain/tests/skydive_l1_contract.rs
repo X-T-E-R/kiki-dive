@@ -2234,31 +2234,41 @@ fn audio_sample_count_and_transport_helpers() {
 }
 
 // ---------------------------------------------------------------------------
-// R1 regressions: B22-02 credential redaction, B22-04 stop/hold/cleanup,
-// elapsed credit, interruptible waits, B22-03/06 wiring.
+// R1 regressions: verbatim upstream diagnostics (while SecretString itself
+// stays masked), B22-04 stop/hold/cleanup, elapsed credit, interruptible waits,
+// B22-03/06 wiring.
 // ---------------------------------------------------------------------------
 
-fn assert_no_secret_leak(err: &CprError, sentinel: &str) -> Result<(), Box<dyn std::error::Error>> {
+fn assert_preserves_diagnostic(
+    err: &CprError,
+    expected_fragment: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
     let display = err.to_string();
-    let debug = format!("{err:?}");
-    assert!(!display.contains(sentinel), "Display leaked sentinel: {display}");
-    assert!(!debug.contains(sentinel), "Debug leaked sentinel: {debug}");
+    assert!(
+        display.contains(expected_fragment),
+        "Display dropped diagnostic fragment `{expected_fragment}`: {display}"
+    );
+    assert!(
+        !display.contains("[REDACTED]"),
+        "Display mechanically redacted diagnostic: {display}"
+    );
     Ok(())
 }
 
 #[tokio::test]
-async fn cpr_error_paths_never_echo_bearer_or_synthetic_key()
+async fn cpr_error_paths_preserve_upstream_diagnostics_verbatim()
 -> Result<(), Box<dyn std::error::Error>> {
     let (base, state, handle) = start_mock().await?;
     let sentinel = "cpr-synthetic-sentinel-9f3a2b7c4d5e6f70";
     let config = CprClientConfig::new(sentinel).with_base_url(&base);
+    assert!(!format!("{config:?}").contains(sentinel));
     let mut client = CprHttpClient::new(config)?;
     client.set_p1_timeout(Duration::from_secs(5));
     let bearer_echo = format!(
         "Incorrect API key provided: {sentinel} (Authorization: Bearer {sentinel})"
     );
 
-    // P1 401 JSON error.message echo.
+    // P1 401 JSON error.message preserved verbatim.
     set_realtime(
         &state,
         MockResponse::json(401, json!({"error":{"code":"invalid_api_key","message": bearer_echo}})),
@@ -2270,9 +2280,9 @@ async fn cpr_error_paths_never_echo_bearer_or_synthetic_key()
         .ok_or("expected P1 401")?;
     assert_eq!(err.status(), Some(401));
     assert_eq!(err.code(), Some("invalid_api_key"));
-    assert_no_secret_leak(&err, sentinel)?;
+    assert_preserves_diagnostic(&err, &bearer_echo)?;
 
-    // P1 401 JSON error.code echo -> trusted default code, no sentinel.
+    // P1 401 JSON custom error.code preserved verbatim without whitelist rewriting.
     set_realtime(
         &state,
         MockResponse::json(
@@ -2286,14 +2296,12 @@ async fn cpr_error_paths_never_echo_bearer_or_synthetic_key()
         .err()
         .ok_or("expected P1 code 401")?;
     assert_eq!(err.status(), Some(401));
-    assert_eq!(err.code(), Some("unauthorized"));
-    assert_no_secret_leak(&err, sentinel)?;
+    assert_eq!(err.code(), Some(sentinel));
+    assert_preserves_diagnostic(&err, &format!("Bearer {sentinel}"))?;
 
-    // P1 502 non-JSON body echo.
-    set_realtime(
-        &state,
-        MockResponse::raw(502, format!("upstream died Bearer {sentinel} token={sentinel}")),
-    );
+    // P1 502 non-JSON body preserved verbatim.
+    let p1_raw = format!("upstream died Bearer {sentinel} token={sentinel}");
+    set_realtime(&state, MockResponse::raw(502, p1_raw.clone()));
     let err = client
         .post_realtime_sd(&valid_offer_body())
         .await
@@ -2301,9 +2309,9 @@ async fn cpr_error_paths_never_echo_bearer_or_synthetic_key()
         .ok_or("expected P1 502")?;
     assert_eq!(err.status(), Some(502));
     assert_eq!(err.code(), Some("invalid_upstream_response"));
-    assert_no_secret_leak(&err, sentinel)?;
+    assert_preserves_diagnostic(&err, &p1_raw)?;
 
-    // P2 401 JSON + 502 non-JSON echo.
+    // P2 401 JSON + 502 non-JSON preserved verbatim.
     set_primary(
         &state,
         MockResponse::json(401, json!({"error":{"code":"invalid_api_key","message": bearer_echo}})),
@@ -2311,14 +2319,15 @@ async fn cpr_error_paths_never_echo_bearer_or_synthetic_key()
     let err = client.fetch_primary_dot().await.err().ok_or("expected P2 401")?;
     assert_eq!(err.status(), Some(401));
     assert_eq!(err.code(), Some("invalid_api_key"));
-    assert_no_secret_leak(&err, sentinel)?;
-    set_primary(&state, MockResponse::raw(502, format!("gateway echo {sentinel}")));
+    assert_preserves_diagnostic(&err, &bearer_echo)?;
+    let p2_raw = format!("gateway echo {sentinel}");
+    set_primary(&state, MockResponse::raw(502, p2_raw.clone()));
     let err = client.fetch_primary_dot().await.err().ok_or("expected P2 502")?;
     assert_eq!(err.status(), Some(502));
     assert_eq!(err.code(), Some("unavailable"));
-    assert_no_secret_leak(&err, sentinel)?;
+    assert_preserves_diagnostic(&err, &p2_raw)?;
 
-    // P3 401 JSON + 502 non-JSON echo.
+    // P3 401 JSON + 502 non-JSON preserved verbatim.
     set_wham(
         &state,
         MockResponse::json(401, json!({"error":{"code":"invalid_api_key","message": bearer_echo}})),
@@ -2326,14 +2335,15 @@ async fn cpr_error_paths_never_echo_bearer_or_synthetic_key()
     let err = client.fetch_wham_usage().await.err().ok_or("expected P3 401")?;
     assert_eq!(err.status(), Some(401));
     assert_eq!(err.code(), Some("invalid_api_key"));
-    assert_no_secret_leak(&err, sentinel)?;
-    set_wham(&state, MockResponse::raw(502, format!("bad gateway Bearer {sentinel}")));
+    assert_preserves_diagnostic(&err, &bearer_echo)?;
+    let p3_raw = format!("bad gateway Bearer {sentinel}");
+    set_wham(&state, MockResponse::raw(502, p3_raw.clone()));
     let err = client.fetch_wham_usage().await.err().ok_or("expected P3 502")?;
     assert_eq!(err.status(), Some(502));
     assert_eq!(err.code(), Some("unavailable"));
-    assert_no_secret_leak(&err, sentinel)?;
+    assert_preserves_diagnostic(&err, &p3_raw)?;
 
-    // P4 401 JSON + 502 non-JSON echo.
+    // P4 401 JSON + 502 non-JSON preserved verbatim.
     let feedback = FeedbackRequest::new(FeedbackCause::ThumbsUp, "ok", false, json!({"id":"rtc_1"}))?;
     set_feedback(
         &state,
@@ -2342,15 +2352,13 @@ async fn cpr_error_paths_never_echo_bearer_or_synthetic_key()
     let err = client.submit_feedback(&feedback).await.err().ok_or("expected P4 401")?;
     assert_eq!(err.status(), Some(401));
     assert_eq!(err.code(), Some("invalid_api_key"));
-    assert_no_secret_leak(&err, sentinel)?;
-    set_feedback(
-        &state,
-        MockResponse::raw(502, format!("upstream non json Authorization: Bearer {sentinel}")),
-    );
+    assert_preserves_diagnostic(&err, &bearer_echo)?;
+    let p4_raw = format!("upstream non json Authorization: Bearer {sentinel}");
+    set_feedback(&state, MockResponse::raw(502, p4_raw.clone()));
     let err = client.submit_feedback(&feedback).await.err().ok_or("expected P4 502")?;
     assert_eq!(err.status(), Some(502));
     assert_eq!(err.code(), Some("unavailable"));
-    assert_no_secret_leak(&err, sentinel)?;
+    assert_preserves_diagnostic(&err, &p4_raw)?;
     handle.abort();
     Ok(())
 }
@@ -2945,15 +2953,15 @@ async fn skydive_client_wires_media_echo_safety_memory_and_limits()
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn b22_02_success_envelopes_strip_secrets_and_unknown_fields()
+async fn b22_02_success_envelopes_drop_unknown_fields_and_preserve_projected_diagnostics()
 -> Result<(), Box<dyn std::error::Error>> {
     let (base, state, handle) = start_mock().await?;
     let sentinel = "cpr-synthetic-success-sentinel-7a6b5c4d";
     let bearer = format!("Bearer {sentinel}");
     let http = CprHttpClient::new(CprClientConfig::new(sentinel).with_base_url(&base))?;
 
-    // P3 HTTP 200: every projected string and warning message/kind is sanitized,
-    // unknown nested/extra fields are stripped by the whitelist struct.
+    // P3 HTTP 200: unknown nested/extra fields are still dropped by the typed
+    // projection struct, while projected diagnostic strings stay verbatim.
     set_wham(
         &state,
         MockResponse::json(
@@ -2984,8 +2992,8 @@ async fn b22_02_success_envelopes_strip_secrets_and_unknown_fields()
     let usage = http.fetch_wham_usage().await?;
     let usage_json = serde_json::to_string(&usage)?;
     assert!(
-        !usage_json.contains(sentinel),
-        "P3 serialized usage leaked sentinel: {usage_json}"
+        !usage_json.contains("[REDACTED]"),
+        "P3 serialized usage must not mechanically redact: {usage_json}"
     );
     for stripped in ["rate_limit_upsell", "details", "unknown_field", "\"debug\""] {
         assert!(
@@ -2993,24 +3001,23 @@ async fn b22_02_success_envelopes_strip_secrets_and_unknown_fields()
             "P3 serialized usage must drop unknown field {stripped}: {usage_json}"
         );
     }
+    assert_eq!(usage.account_id.as_deref(), Some(format!("acct_{sentinel}").as_str()));
     assert_eq!(usage.rate_limit_reached, Some(true));
     assert_eq!(usage.limit_window_seconds, Some(18000));
     assert_eq!(usage.reset_at, Some(1730009999));
     assert_eq!(usage.blocked_model_slug.as_deref(), Some("gpt-6.1-terra"));
     assert_eq!(usage.plan_type.as_deref(), Some("plus"));
     let warning = usage.sidebar_usage_warnings.first().ok_or("missing warning")?;
-    let message = warning.message.as_deref().ok_or("missing warning message")?;
-    assert!(
-        message.contains("Low credits") && message.contains("[REDACTED]"),
-        "unexpected sanitized warning message: {message}"
+    assert_eq!(
+        warning.message.as_deref(),
+        Some(format!("Low credits {bearer}").as_str())
     );
-    let kind = warning.kind.as_deref().ok_or("missing warning kind")?;
-    assert!(
-        kind.contains("credit") && kind.contains("[REDACTED]"),
-        "unexpected sanitized warning kind: {kind}"
+    assert_eq!(
+        warning.kind.as_deref(),
+        Some(format!("credit {bearer}").as_str())
     );
 
-    // P4 HTTP 200 rejected status carrying a synthetic Bearer, submitted=false.
+    // P4 HTTP 200 rejected status stays verbatim while unknown fields are dropped.
     let feedback = FeedbackRequest::new(
         FeedbackCause::ThumbsUp,
         "Helpful session",
@@ -3032,18 +3039,15 @@ async fn b22_02_success_envelopes_strip_secrets_and_unknown_fields()
     assert!(!receipt.submitted);
     let receipt_json = serde_json::to_string(&receipt)?;
     assert!(
-        !receipt_json.contains(sentinel),
-        "P4 serialized receipt leaked sentinel: {receipt_json}"
-    );
-    assert!(
         !receipt_json.contains("debug"),
         "P4 serialized receipt must drop unknown fields: {receipt_json}"
     );
-    let status = receipt.status.as_deref().ok_or("missing receipt status")?;
-    assert!(status.starts_with("rejected:"), "unexpected status: {status}");
-    assert!(status.contains("[REDACTED]"), "status not redacted: {status}");
+    assert_eq!(
+        receipt.status.as_deref(),
+        Some(format!("rejected: Bearer {sentinel}").as_str())
+    );
 
-    // P2 HTTP 200 identifiers are sanitized and unknown selection fields dropped.
+    // P2 HTTP 200 identifiers stay verbatim while unknown selection fields are dropped.
     set_primary(
         &state,
         MockResponse::json(
@@ -3059,14 +3063,10 @@ async fn b22_02_success_envelopes_strip_secrets_and_unknown_fields()
     );
     let dot = http.fetch_primary_dot().await?;
     let dot_json = serde_json::to_string(&dot)?;
-    assert!(
-        !dot_json.contains(sentinel),
-        "P2 serialized response leaked sentinel: {dot_json}"
-    );
     assert!(!dot_json.contains("debug"));
     assert_eq!(dot.generation, Some(4));
-    assert!(dot.aeon_id.as_deref().is_some_and(|id| id.contains("[REDACTED]")));
-    assert!(dot.thread_id.as_deref().is_some_and(|id| id.contains("[REDACTED]")));
+    assert_eq!(dot.aeon_id.as_deref(), Some(format!("aeon_{sentinel}").as_str()));
+    assert_eq!(dot.thread_id.as_deref(), Some(format!("thread_{bearer}").as_str()));
 
     // Legitimate submitted status stays intact.
     set_feedback(&state, MockResponse::json(200, json!({"status": "submitted"})));

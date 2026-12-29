@@ -25,6 +25,7 @@ import {
 } from '../lib/device-ipc-transport.mjs';
 import {
   DEVICE_IPC_PROTOCOL_VERSION,
+  DeviceIpcError,
   createDeviceRuntimeAdapter,
   decodeUuid,
   encodeActionStepsToRust,
@@ -32,6 +33,12 @@ import {
   toRustMediaKind,
 } from '../lib/device-runtime-adapter.mjs';
 import { createDiveService } from '../lib/dive-service.mjs';
+import {
+  applyGridOverlayToPng,
+  createSyntheticSurfacePng,
+  decodePngToRgba,
+  parsePngDimensions,
+} from '../lib/png-utils.mjs';
 import { resolveCuaProviderBusDir, writeProviderLeaseAtomically } from '../lib/provider-bus.mjs';
 import { createDiveSlotHandlers } from '../lib/slots.mjs';
 import { createInputRouter } from '../preview/input-router.mjs';
@@ -88,6 +95,44 @@ async fn main() {
                 None,
                 "跨端".to_string()
             )
+        );
+        io::stdout().write_all(&rmp_serde::to_vec_named(&v).unwrap()).unwrap();
+        return;
+    }
+
+    if mode == "bounds" {
+        let mut buf = Vec::new();
+        io::stdin().read_to_end(&mut buf).unwrap();
+        let v = rmp_serde::from_slice::<(Vec<u64>, Vec<i64>)>(&buf).unwrap();
+        assert_eq!(
+            v.0,
+            vec![
+                4_294_967_296u64,
+                9_007_199_254_740_991u64,
+                9_007_199_254_740_992u64,
+                u64::MAX,
+            ]
+        );
+        assert_eq!(
+            v.1,
+            vec![
+                -2_147_483_649i64,
+                -9_007_199_254_740_991i64,
+                -9_007_199_254_740_992i64,
+                i64::MIN,
+            ]
+        );
+        io::stdout().write_all(&rmp_serde::to_vec_named(&v).unwrap()).unwrap();
+        return;
+    }
+
+    if mode == "scalar_f64" {
+        let mut buf = Vec::new();
+        io::stdin().read_to_end(&mut buf).unwrap();
+        let v = rmp_serde::from_slice::<f64>(&buf).unwrap();
+        assert!(
+            v == 0.0 && v.is_sign_negative(),
+            "expected -0.0, got {v}"
         );
         io::stdout().write_all(&rmp_serde::to_vec_named(&v).unwrap()).unwrap();
         return;
@@ -275,7 +320,9 @@ function ensureRealRustHarness() {
     'crates/cua-devices/src/runtime.rs',
     'crates/cua-devices/src/model.rs',
     'crates/cua-devices/src/adapter.rs',
+    'crates/cua-devices/src/adapters/mod.rs',
     'crates/cua-devices/src/stream.rs',
+    'src/frame.rs',
   ]) {
     const abs = path.join(REPO_ROOT, rel);
     if (existsSync(abs)) {
@@ -1837,7 +1884,7 @@ test('W3B-03: B02 transient disconnect never falls back to legacy driver while R
   assert.ok(legacyDriverCalls >= 1, 'Symmetric positive: truly offline ENOENT daemon degrades cleanly to local driver');
 });
 
-test('W3B-04: byte-level fault injection (B05 truncated post-send -> unknown & issue_credential_ref no-replay, B06 401/500 secret+token redaction, B08 pre-Ready EOF & post-Ready lost, B11 corrupt grid PNG)', async (t) => {
+test('W3B-04: byte-level fault injection (B05 truncated post-send -> unknown & issue_credential_ref no-replay, C01 verbatim local diagnostics + zero plaintext config write, B08 pre-Ready EOF & post-Ready lost, B11 corrupt grid PNG)', async (t) => {
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'kiki-dive-w3b-faults-'));
   t.after(async () => { await rm(tmpDir, { recursive: true, force: true }).catch(() => {}); });
 
@@ -2214,40 +2261,35 @@ test('W3B-04: byte-level fault injection (B05 truncated post-send -> unknown & i
   assert.equal(lastPanelActHostToken, tok1, 'Trusted human panel act MUST carry host_token');
   mode = 'normal';
 
-  // 2. B06a: After issue_credential_ref succeeds, lifecycle 401 echoes password + host_token in error_message,
-  // receipt.record.connection.reason, AND subsequent snapshot.records[0].connection.reason -> MUST scrub ALL!
+  // 2. C01: Local diagnostics from lifecycle 401 & snapshot preserve verbatim details (no post-decode regex rewriting),
+  // while transient credential input is still cleared in memory after issue_credential_ref and never written to disk!
   snapshotEchoSecret = secretPw;
   const credBody = { op: 'connect', target: 'vnc:10.0.0.5:5900', transientCredential: { vncPassword: secretPw } };
   const lc401 = await service.handlePanelRequest('lifecycle', credBody, {}, { fromHumanPanel: true });
   assert.equal(lc401.ok, false);
   assert.equal(lc401.code, 'auth_401');
-  const lcJson = JSON.stringify(lc401);
-  assert.equal(lcJson.includes(secretPw), false, `Password leaked in lifecycle 401 receipt/snapshot: ${lcJson}`);
-  assert.equal(lcJson.includes(tok1), false, `host_token leaked in lifecycle 401 receipt/snapshot: ${lcJson}`);
-  assert.ok(lc401.message.includes('[REDACTED]'));
-  assert.ok(lc401.receipt.record.connection.reason.includes('[REDACTED]'));
-  assert.ok(lc401.snapshot.records[0].connection.reason.includes('[REDACTED]'));
-  assert.equal(credBody.transientCredential.vncPassword, undefined);
+  assert.equal(lc401.message.includes('[REDACTED]'), false, `Local diagnostic must not be regex-rewritten: ${lc401.message}`);
+  assert.equal(lc401.receipt.record.connection.reason.includes('[REDACTED]'), false);
+  assert.equal(lc401.snapshot.records[0].connection.reason.includes('[REDACTED]'), false);
+  assert.equal(credBody.transientCredential.vncPassword, undefined, 'Transient credential input must still be cleared in memory');
   snapshotEchoSecret = null;
 
-  // 2b. B06-R2: Short 2-character password echoed WITHOUT key name MUST still be scrubbed without corrupting code/status!
+  // 2b. Short 2-character password error preserves error code and verbatim message without corruption.
   mode = 'short_secret_401';
   const shortCredBody = { op: 'connect', target: 'vnc:10.0.0.5:5900', transientCredential: { vncPassword: shortPw } };
   const shortLc = await service.handlePanelRequest('lifecycle', shortCredBody, {}, { fromHumanPanel: true });
   assert.equal(shortLc.ok, false);
-  assert.equal(shortLc.code, 'auth_401', 'Short secret redaction must preserve error code');
-  assert.equal(shortLc.message.includes(shortPw), false, `2-char secret leaked in message: ${shortLc.message}`);
-  assert.equal(shortLc.receipt.error_message.includes(shortPw), false, `2-char secret leaked in receipt.error_message: ${shortLc.receipt.error_message}`);
+  assert.equal(shortLc.code, 'auth_401', 'Error code must be preserved');
+  assert.equal(shortLc.message.includes(shortPw), true, `Local diagnostic must remain verbatim: ${shortLc.message}`);
+  assert.equal(shortLc.receipt.error_message.includes(shortPw), true);
   mode = 'normal';
 
-  // 2c. B06-R3: Password "primary" colliding with business target key "local:primary" MUST be scrubbed from diagnostic error_message
-  // while leaving snapshot record key "local:primary" intact so subsequent dive_observe("local:primary") succeeds!
+  // 2c. Password "primary" colliding with business target key "local:primary" leaves business target key intact so dive_observe("local:primary") succeeds!
   mode = 'colliding_primary_401';
   const collidingBody = { op: 'connect', target: 'vnc:10.0.0.5:5900', transientCredential: { vncPassword: collidingPw } };
   const collidingLc = await service.handlePanelRequest('lifecycle', collidingBody, {}, { fromHumanPanel: true });
   assert.equal(collidingLc.ok, false);
   assert.equal(collidingLc.code, 'auth_401');
-  assert.equal(collidingLc.message.includes(collidingPw), false, `Diagnostic message must redact password "${collidingPw}": ${collidingLc.message}`);
   mode = 'normal';
 
   const postCollidingState = await service.handlePanelRequest('state', {}, {}, { fromHumanPanel: true });
@@ -2256,18 +2298,18 @@ test('W3B-04: byte-level fault injection (B05 truncated post-send -> unknown & i
   assert.equal(
     postCollidingState.snapshot.records.some((r) => r.key === 'local:primary'),
     true,
-    `Business target key "local:primary" MUST NOT be corrupted by password redaction: ${JSON.stringify(postCollidingState.snapshot.records.map((r) => r.key))}`,
+    `Business target key "local:primary" MUST NOT be corrupted: ${JSON.stringify(postCollidingState.snapshot.records.map((r) => r.key))}`,
   );
   observeValidPng = true;
   const postCollidingObs = await service.executeTool('dive_observe', { targetId: 'local:primary' }, {});
   observeValidPng = false;
   assert.notEqual(postCollidingObs.isError, true, `dive_observe("local:primary") MUST succeed after "${collidingPw}" password error: ${postCollidingObs.output}`);
 
-  // 3. B06b: emergency_stop 500 echoes host_token -> MUST scrub host_token!
+  // 3. emergency_stop 500 preserves verbatim local diagnostic message and error code.
   const estop500 = await service.handlePanelRequest('emergency_stop', { latched: true }, {}, { fromHumanPanel: true });
   assert.equal(estop500.ok, false);
   assert.equal(estop500.code, 'internal_500');
-  assert.equal(JSON.stringify(estop500).includes(tok1), false, `host_token leaked in estop 500: ${JSON.stringify(estop500)}`);
+  assert.equal(estop500.message.includes('[REDACTED]'), false);
 
   // 4. B08a: Pre-Ready EOF MUST reject with stream_closed_before_ready (NEVER fabricate Ready / jpeg / epoch 0)
   mode = 'stream_eof_before_ready';
@@ -2372,7 +2414,11 @@ test('W3B-04: byte-level fault injection (B05 truncated post-send -> unknown & i
     const content = await readFile(path.join(tmpDir, f), 'utf8').catch(() => '');
     assert.equal(content.includes(secretPw), false, `Plaintext secret leaked into ${f}`);
   }
-  assert.equal(redactIpcDiagnostic(`secret=${secretPw} host_token=${tok1}`, [tok1]).includes(tok1), false);
+  assert.equal(
+    redactIpcDiagnostic('查询 https://host/test?ticket=123456&query=x'),
+    '查询 https://host/test?ticket=123456&query=x',
+    'redactIpcDiagnostic must pass local diagnostics through verbatim',
+  );
   if (activeScreenSocket && !activeScreenSocket.destroyed) activeScreenSocket.destroy();
 });
 
@@ -2501,4 +2547,776 @@ test('W3B-05: B12 E5/E12 latency budgets under 350ms slow real Rust pipe + F07 A
   assert.equal(disc.found, true);
   assert.equal(disc.endpoint, realEp);
   assert.equal(disc.hostToken, tok);
+});
+
+test('W3C-01: @msgpack/msgpack 3.1.3 wire-format parity (BigInt/integer boundaries, undefined/-0, __proto__, binary views, ext, strict errors, depth 128/129, real Rust rmp_serde round-trip, PNG + 32B media frame)', async () => {
+  const binPath = ensureRealRustHarness();
+
+  // 1. Integer / BigInt wire tags and real Rust rmp_serde round-trip.
+  const encTag = (v) => encodeMsgPack(v)[0];
+  assert.equal(encTag(0xffffffff), 0xce, 'u32 max must encode as uint32');
+  assert.equal(encTag(2 ** 32), 0xcf, '2^32 number must project to uint64');
+  assert.equal(encTag(Number.MAX_SAFE_INTEGER), 0xcf, 'MAX_SAFE_INTEGER must project to uint64');
+  assert.equal(encTag(-0x80000000), 0xd2, '-2^31 must encode as int32');
+  assert.equal(encTag(-2147483649), 0xd3, '-2^31-1 number must project to int64');
+  assert.equal(encTag(Number.MIN_SAFE_INTEGER), 0xd3, 'MIN_SAFE_INTEGER must project to int64');
+  assert.equal(encTag(0xffffffffffffffffn), 0xcf);
+  assert.equal(encTag(-0x8000000000000000n), 0xd3);
+  assert.equal(encTag(2 ** 53), 0xcb, 'unsafe JS integer 2^53 encodes float64');
+  assert.equal(encTag(-0), 0xcb, '-0 must encode float64');
+  assert.throws(
+    () => encodeMsgPack(0x10000000000000000n),
+    (err) => err instanceof RangeError && /uint64 overflow/i.test(err.message),
+  );
+  assert.throws(
+    () => encodeMsgPack(-0x8000000000000001n),
+    (err) => err instanceof RangeError && /int64 underflow/i.test(err.message),
+  );
+
+  const boundsInput = [
+    [4294967296, 9007199254740991, 9007199254740992n, 0xffffffffffffffffn],
+    [-2147483649, -9007199254740991, -9007199254740992n, -0x8000000000000000n],
+  ];
+  const rustEcho = execFileSync(binPath, ['bounds'], {
+    input: Buffer.from(encodeMsgPack(boundsInput)),
+    cwd: REPO_ROOT,
+    windowsHide: true,
+  });
+  const boundsDecoded = decodeMsgPack(new Uint8Array(rustEcho));
+  assert.deepEqual(boundsDecoded, [
+    [4294967296, 9007199254740991, 9007199254740992n, 18446744073709551615n],
+    [-2147483649, -9007199254740991, -9007199254740992n, -9223372036854775808n],
+  ]);
+  assert.equal(typeof boundsDecoded[0][0], 'number');
+  assert.equal(typeof boundsDecoded[0][2], 'bigint', '2^53 beyond MAX_SAFE_INTEGER must stay bigint');
+  assert.equal(boundsDecoded[0][3], 18446744073709551615n);
+  assert.equal(boundsDecoded[1][3], -9223372036854775808n);
+  assert.equal(decodeMsgPack(encodeMsgPack(-2147483649)), -2147483649);
+  assert.equal(decodeMsgPack(encodeMsgPack(-2147483648)), -2147483648);
+  assert.equal(decodeMsgPack(encodeMsgPack(4294967296)), 4294967296);
+  assert.equal(decodeMsgPack(new Uint8Array([0xcf, 0, 0x20, 0, 0, 0, 0, 0, 0])), 9007199254740992n);
+  assert.equal(decodeMsgPack(new Uint8Array([0xcf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])), 0xffffffffffffffffn);
+  assert.equal(decodeMsgPack(new Uint8Array([0xd3, 0x80, 0, 0, 0, 0, 0, 0, 0])), -0x8000000000000000n);
+
+  // 2. undefined semantics: object omit, array nil, Map omit
+  const undefEncoded = encodeMsgPack({
+    keep: 1,
+    drop: undefined,
+    arr: [1, undefined, 3],
+    map: new Map([['m1', 1], ['gone', undefined], ['m2', 2]]),
+  });
+  const undefDecoded = decodeMsgPack(undefEncoded);
+  assert.deepEqual(undefDecoded, { keep: 1, arr: [1, null, 3], map: { m1: 1, m2: 2 } });
+  assert.equal('drop' in undefDecoded, false, 'undefined object property must be omitted');
+  assert.equal('gone' in undefDecoded.map, false, 'undefined Map entry must be omitted');
+  assert.deepEqual(Array.from(encodeMsgPack([undefined])), [0x91, 0xc0]);
+
+  // 3. -0 float64 round-trip (JS and REAL Rust f64 echo)
+  const negZeroEncoded = encodeMsgPack(-0);
+  assert.equal(negZeroEncoded[0], 0xcb);
+  assert.equal(Object.is(decodeMsgPack(negZeroEncoded), -0), true);
+  const negZeroRustEcho = execFileSync(binPath, ['scalar_f64'], {
+    input: Buffer.from(negZeroEncoded),
+    cwd: REPO_ROOT,
+    windowsHide: true,
+  });
+  assert.equal(Object.is(decodeMsgPack(new Uint8Array(negZeroRustEcho)), -0), true);
+
+  // 4. __proto__: decode raw map + encode own __proto__ property, no prototype pollution
+  const protoWire = new Uint8Array([
+    0x82,
+    0xa9, ...Buffer.from('__proto__', 'latin1'),
+    0x81, 0xa8, ...Buffer.from('polluted', 'latin1'), 0xc3,
+    0xa1, 0x61, 0x01,
+  ]);
+  const protoDecoded = decodeMsgPack(protoWire);
+  assert.equal(Object.getPrototypeOf(protoDecoded), Object.prototype, 'decoded __proto__ map must not change prototype');
+  assert.equal(Object.prototype.polluted, undefined);
+  assert.equal(({}).polluted, undefined);
+  assert.deepEqual(Object.keys(protoDecoded).sort(), ['__proto__', 'a']);
+  assert.equal(Object.getOwnPropertyDescriptor(protoDecoded, '__proto__').enumerable, true);
+  assert.deepEqual(protoDecoded['__proto__'], { polluted: true });
+  assert.equal(protoDecoded.a, 1);
+
+  const ownProtoObj = { a: 1 };
+  Object.defineProperty(ownProtoObj, '__proto__', {
+    value: { nested: 2 },
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+  const ownProtoRoundTrip = decodeMsgPack(encodeMsgPack(ownProtoObj));
+  assert.equal(Object.getPrototypeOf(ownProtoRoundTrip), Object.prototype);
+  assert.deepEqual(Object.keys(ownProtoRoundTrip).sort(), ['__proto__', 'a']);
+  assert.deepEqual(ownProtoRoundTrip['__proto__'], { nested: 2 });
+  assert.equal(ownProtoRoundTrip.a, 1);
+  const jsonProto = JSON.parse('{"__proto__":123,"b":2}');
+  const jsonProtoBack = decodeMsgPack(encodeMsgPack(jsonProto));
+  assert.equal(Object.getPrototypeOf(jsonProtoBack), Object.prototype);
+  assert.equal(Object.getOwnPropertyDescriptor(jsonProtoBack, '__proto__').value, 123);
+  assert.equal(jsonProtoBack.b, 2);
+
+  // 5. Binary views with non-zero byteOffset, ArrayBuffer, decoded copy isolation
+  const backing = new Uint8Array(64 * 1024);
+  backing.set([0, 0, 10, 20, 30, 40, 0, 0], 8);
+  const subView = backing.subarray(10, 14);
+  assert.equal(subView.byteOffset, 10);
+  assert.deepEqual(decodeMsgPack(encodeMsgPack(subView)), new Uint8Array([10, 20, 30, 40]));
+  const i16Backing = new ArrayBuffer(16);
+  new Uint8Array(i16Backing).set([9, 9, 1, 2, 3, 4, 0, 0]);
+  const i16Slice = new Int16Array(i16Backing, 2, 2);
+  assert.equal(i16Slice.byteOffset, 2);
+  assert.deepEqual(decodeMsgPack(encodeMsgPack(i16Slice)), new Uint8Array([1, 2, 3, 4]));
+  const arrayBuffer = new Uint8Array([5, 6, 7, 8]).buffer;
+  assert.deepEqual(decodeMsgPack(encodeMsgPack(arrayBuffer)), new Uint8Array([5, 6, 7, 8]));
+
+  const largeBacking = new Uint8Array(256 * 1024);
+  largeBacking.set([0xc4, 0x04, 1, 2, 3, 4], 4096);
+  const decodedBin = decodeMsgPack(largeBacking.subarray(4096, 4102));
+  assert.equal(decodedBin instanceof Uint8Array, true);
+  assert.equal(Buffer.isBuffer(decodedBin), false);
+  assert.deepEqual(decodedBin, new Uint8Array([1, 2, 3, 4]));
+  assert.notEqual(decodedBin.buffer, largeBacking.buffer);
+  assert.equal(decodedBin.buffer.byteLength, 4);
+  assert.equal(decodedBin.byteOffset, 0);
+  largeBacking[4098] = 99;
+  assert.deepEqual(decodedBin, new Uint8Array([1, 2, 3, 4]));
+
+  // 6. Ext types -> { extType, data } with independent copied Uint8Array, plus encode round-trip
+  const rawExtBacking = new Uint8Array(64);
+  rawExtBacking.set([0xd4, 0x05, 0x41], 10);
+  const extDecoded = decodeMsgPack(rawExtBacking.subarray(10, 13));
+  assert.deepEqual(extDecoded, { extType: 5, data: new Uint8Array([0x41]) });
+  assert.equal(extDecoded.data.buffer.byteLength, 1);
+  rawExtBacking[12] = 0x7f;
+  assert.equal(extDecoded.data[0], 0x41);
+  assert.deepEqual(decodeMsgPack(new Uint8Array([0xd4, 0xfb, 0x41])), { extType: -5, data: new Uint8Array([0x41]) });
+  assert.deepEqual(decodeMsgPack(new Uint8Array([0xc7, 0x03, 0x07, 1, 2, 3])), { extType: 7, data: new Uint8Array([1, 2, 3]) });
+  assert.deepEqual(decodeMsgPack(new Uint8Array([0xd6, 0xff, 1, 2, 3, 4])), { extType: -1, data: new Uint8Array([1, 2, 3, 4]) });
+  const extEncoded = encodeMsgPack({ extType: 5, data: new Uint8Array([1, 2, 3]) });
+  assert.deepEqual(Array.from(extEncoded.subarray(0, 3)), [0xc7, 0x03, 0x05]);
+  assert.deepEqual(decodeMsgPack(extEncoded), { extType: 5, data: new Uint8Array([1, 2, 3]) });
+
+  // 7. Strict error mapping: DeviceIpcError('invalid_msgpack_frame' / 'invalid_msgpack_encode')
+  const assertDecodeErr = (bytes, pattern) => {
+    assert.throws(
+      () => decodeMsgPack(bytes),
+      (err) => err instanceof DeviceIpcError && err.code === 'invalid_msgpack_frame' && pattern.test(err.message),
+    );
+  };
+  assertDecodeErr(new Uint8Array(0), /empty/i);
+  assertDecodeErr(new Uint8Array([0xda, 0x00, 0x10, 0x41]), /truncat|insufficient/i);
+  assertDecodeErr(new Uint8Array([0xc6, 0x00, 0x00, 0x00, 0x10, 1, 2]), /truncat|insufficient/i);
+  assertDecodeErr(new Uint8Array([0x01, 0x02]), /trailing/i);
+  assertDecodeErr(new Uint8Array([0xc1]), /reserved/i);
+  assertDecodeErr(new Uint8Array([0xa2, 0xff, 0xfe]), /UTF-8/i);
+  assertDecodeErr(new Uint8Array([0x81, 0xa1, 0xff, 0x01]), /UTF-8/i);
+  assert.throws(
+    () => decodeMsgPack('not-bytes'),
+    (err) => err instanceof DeviceIpcError && err.code === 'invalid_msgpack_frame',
+  );
+
+  // 8. Depth boundary: 128 containers pass / 129 containers error for BOTH encode and decode,
+  // including extension scalars (`{ extType, data }`) and empty containers (`[]`, `{}`, `Map`).
+  const wrap = (levels, leaf) => {
+    let v = leaf;
+    for (let i = 0; i < levels; i += 1) v = [v];
+    return v;
+  };
+  const unwrap = (v) => {
+    let cur = v;
+    let levels = 0;
+    while (Array.isArray(cur) && cur.length === 1) {
+      levels += 1;
+      cur = cur[0];
+    }
+    return { levels, leaf: cur };
+  };
+  const depth128Bytes = encodeMsgPack(wrap(128, 42));
+  const depth128Unwrapped = unwrap(decodeMsgPack(depth128Bytes));
+  assert.equal(depth128Unwrapped.levels, 128);
+  assert.equal(depth128Unwrapped.leaf, 42);
+
+  // C02: 128 containers + extension scalar (`0x91 × 128 + 0xd4 0x01 0x01`) MUST round-trip losslessly!
+  const raw128Ext = new Uint8Array([...Array(128).fill(0x91), 0xd4, 0x01, 0x01]);
+  const decoded128Ext = unwrap(decodeMsgPack(raw128Ext));
+  assert.equal(decoded128Ext.levels, 128);
+  assert.deepEqual(decoded128Ext.leaf, { extType: 1, data: new Uint8Array([1]) });
+  const encoded128Ext = encodeMsgPack(wrap(128, { extType: 1, data: new Uint8Array([1]) }));
+  assert.deepEqual(encoded128Ext, raw128Ext, '128-level ext scalar must encode to exact wire bytes');
+  assert.deepEqual(unwrap(decodeMsgPack(encoded128Ext)).leaf, { extType: 1, data: new Uint8Array([1]) });
+
+  // C02: 127 containers + empty container (`[]`, `{}`, `Map`) = 128 containers total -> BOTH encode and decode PASS!
+  assert.equal(unwrap(decodeMsgPack(encodeMsgPack(wrap(127, [])))).levels, 127);
+  assert.deepEqual(unwrap(decodeMsgPack(encodeMsgPack(wrap(127, [])))).leaf, []);
+  assert.deepEqual(unwrap(decodeMsgPack(encodeMsgPack(wrap(127, {})))).leaf, {});
+  assert.deepEqual(unwrap(decodeMsgPack(encodeMsgPack(wrap(127, new Map())))).leaf, {});
+
+  // C02: 129 containers (scalar, ext scalar, or empty `[]`/`{}`/`Map`) MUST reject consistently on BOTH encode and decode!
+  for (const tooDeepVal of [
+    wrap(129, 42),
+    wrap(129, { extType: 1, data: new Uint8Array([1]) }),
+    wrap(128, []),
+    wrap(128, {}),
+    wrap(128, new Map()),
+  ]) {
+    assert.throws(
+      () => encodeMsgPack(tooDeepVal),
+      (err) => err instanceof DeviceIpcError && err.code === 'invalid_msgpack_encode' && /depth/i.test(err.message),
+    );
+  }
+  for (const tooDeepWire of [
+    new Uint8Array([...Array(129).fill(0x91), 0x2a]),
+    new Uint8Array([...Array(129).fill(0x91), 0xd4, 0x01, 0x01]),
+    new Uint8Array([...Array(128).fill(0x91), 0x90]),
+    new Uint8Array([...Array(128).fill(0x91), 0x80]),
+    new Uint8Array([...Array(128).fill(0x91), 0xdc, 0x00, 0x00]),
+    new Uint8Array([...Array(128).fill(0x91), 0xde, 0x00, 0x00]),
+  ]) {
+    assert.throws(
+      () => decodeMsgPack(tooDeepWire),
+      (err) => err instanceof DeviceIpcError && err.code === 'invalid_msgpack_frame' && /depth/i.test(err.message),
+    );
+  }
+
+  // 9. Real PNG screenshot + 32B header media frame round-trip
+  const realPng = createSyntheticSurfacePng(320, 180);
+  const pngRound = decodeMsgPack(encodeMsgPack(new Uint8Array(realPng)));
+  assert.equal(pngRound instanceof Uint8Array, true);
+  assert.equal(Buffer.from(pngRound).equals(realPng), true);
+  const dim = parsePngDimensions(pngRound);
+  assert.equal(dim.width, 320);
+  assert.equal(dim.height, 180);
+  const header32 = new Uint8Array(32);
+  header32.set([0x4b, 0x44, 0x02]); // KD\x02
+  for (let i = 3; i < 32; i += 1) header32[i] = i;
+  const mediaPayload = new Uint8Array(2048);
+  for (let i = 0; i < mediaPayload.length; i += 1) mediaPayload[i] = (i * 37) & 0xff;
+  const mediaWire = new Uint8Array(32 + mediaPayload.length);
+  mediaWire.set(header32, 0);
+  mediaWire.set(mediaPayload, 32);
+  const mediaDecoded = decodeMsgPack(encodeMsgPack({
+    type: 'screen_frame',
+    payload: { frame: 'media', payload: { wire_bytes: mediaWire } },
+  }));
+  assert.equal(mediaDecoded.payload.payload.wire_bytes instanceof Uint8Array, true);
+  assert.equal(mediaDecoded.payload.payload.wire_bytes.byteLength, 32 + mediaPayload.length);
+  assert.equal(Buffer.from(mediaDecoded.payload.payload.wire_bytes).equals(Buffer.from(mediaWire)), true);
+  assert.deepEqual(Array.from(mediaDecoded.payload.payload.wire_bytes.subarray(0, 3)), [0x4b, 0x44, 0x02]);
+});
+
+test('W3C-02: REAL Rust DeviceIpcServer server-side grid overlay negotiation (observe.overlay.grid.v1 / applied_overlay, no double paint, format preserved) + legacy daemon JS fallback & corrupt PNG error', async (t) => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'kiki-dive-w3c-grid-'));
+  t.after(async () => { await rm(tmpDir, { recursive: true, force: true }).catch(() => {}); });
+
+  const runtimeFile = path.join(tmpDir, 'device-ipc.runtime.json');
+  const directEp = makeUniqueEndpoint(tmpDir, 'grid-direct');
+  const tapEp = makeUniqueEndpoint(tmpDir, 'grid-tap');
+  const hostToken = 'w3c-grid-tok';
+
+  const rust = await startRealRustDeviceServer({ endpoint: directEp, hostToken, twoMonitors: false });
+  t.after(async () => { await rust.close(); });
+
+  const wireRequests = [];
+  const tap = await startTransparentPipeProxy(tapEp, directEp, {
+    onClientFrame(wireReq) { wireRequests.push(wireReq); },
+  });
+  t.after(async () => { await tap.close(); });
+
+  await writeRuntimeDiscoveryFile(runtimeFile, {
+    endpoint: tapEp,
+    runtimeInstance: rust.runtimeInstance,
+    hostToken,
+    pid: rust.pid,
+  });
+
+  const transport = createNativeDeviceIpcTransport({ runtimeFile, env: {} });
+  const adapter = createDeviceRuntimeAdapter({ transport, clientName: 'kiki-dive' });
+  const service = createDiveService({ deviceRuntimeAdapter: adapter, dataDir: tmpDir });
+  t.after(async () => { await service.dispose().catch(() => {}); });
+
+  // 1. Handshake advertises observe.overlay.grid.v1 -> negotiated capability true
+  const ack = await adapter.ensureHandshake();
+  assert.equal(
+    ack.capabilities.includes('observe.overlay.grid.v1'),
+    true,
+    `handshake must advertise observe.overlay.grid.v1, got: ${JSON.stringify(ack.capabilities)}`,
+  );
+  assert.equal(adapter.hasCapability('observe.overlay.grid.v1'), true);
+  const negCaps = adapter.getNegotiatedCapabilities();
+  assert.equal(negCaps.handshaked, true);
+  assert.equal(negCaps.observeGridOverlay, true);
+  const stateRes = await service.handlePanelRequest('state', {}, {}, { fromHumanPanel: true });
+  assert.equal(stateRes.ok, true);
+  assert.equal(stateRes.capabilities.observeGridOverlay, true);
+
+  const parseObserveTool = (toolRes) => {
+    assert.notEqual(toolRes.isError, true, `dive_observe failed: ${JSON.stringify(toolRes.output)}`);
+    const parts = Array.isArray(toolRes.output) ? toolRes.output : [];
+    const textPart = parts.find((p) => p?.type === 'text');
+    const imagePart = parts.find((p) => p?.type === 'image_url');
+    const meta = JSON.parse(textPart.text);
+    const url = imagePart?.imageUrl?.url || '';
+    const b64 = url.includes(',') ? url.slice(url.indexOf(',') + 1) : '';
+    return { meta, bytes: Buffer.from(b64, 'base64') };
+  };
+
+  // 2. Plain observe (no overlay) has applied_overlay null and omits wire overlay field
+  const wireBeforePlain = wireRequests.length;
+  const plainObs = parseObserveTool(await service.executeTool('dive_observe', { targetId: 'local:primary' }, {}));
+  assert.equal(plainObs.meta.applied_overlay, null);
+  assert.equal(plainObs.meta.mimeType, 'image/png');
+  const plainWire = wireRequests.slice(wireBeforePlain).map((r) => r.request).filter((r) => r.op === 'observe');
+  assert.ok(plainWire.length >= 1, 'plain observe must hit Rust server');
+  assert.equal(Object.prototype.hasOwnProperty.call(plainWire[0], 'overlay'), false, 'plain observe must omit overlay field');
+  const plainRgba = decodePngToRgba(plainObs.bytes);
+  assert.equal(plainRgba.width, 1280);
+  assert.equal(plainRgba.height, 720);
+  assert.equal(plainObs.meta.imageSize.width, 1280);
+  assert.equal(plainObs.meta.imageSize.height, 720);
+
+  // 3. dive_observe({ overlay: 'grid' }) sends overlay:'grid' and returns applied_overlay:'grid' painted by Rust
+  const wireBeforeGrid = wireRequests.length;
+  const gridObs = parseObserveTool(await service.executeTool('dive_observe', { targetId: 'local:primary', overlay: 'grid' }, {}));
+  assert.equal(gridObs.meta.overlay, 'grid');
+  assert.equal(gridObs.meta.applied_overlay, 'grid');
+  assert.equal(gridObs.meta.mimeType, 'image/png');
+  const gridWire = wireRequests.slice(wireBeforeGrid).map((r) => r.request).filter((r) => r.op === 'observe');
+  assert.ok(gridWire.length >= 1);
+  assert.equal(gridWire[0].overlay, 'grid');
+  assert.equal(gridWire[0].options?.encoding, 'png');
+
+  const gridRgba = decodePngToRgba(gridObs.bytes);
+  assert.equal(gridRgba.width, 1280);
+  assert.equal(gridRgba.height, 720);
+  const gx = Math.round((500 / 1000) * (1280 - 1));
+  const gy = Math.round((500 / 1000) * (720 - 1));
+  const pxOff = (gy * 1280 + gx) * 4;
+  assert.notDeepEqual(
+    Array.from(gridRgba.rgba.subarray(pxOff, pxOff + 4)),
+    Array.from(plainRgba.rgba.subarray(pxOff, pxOff + 4)),
+    'grid major line pixel must differ from ungridded frame',
+  );
+  let diffPixels = 0;
+  for (let i = 0; i < gridRgba.rgba.length; i += 4) {
+    if (
+      gridRgba.rgba[i] !== plainRgba.rgba[i]
+      || gridRgba.rgba[i + 1] !== plainRgba.rgba[i + 1]
+      || gridRgba.rgba[i + 2] !== plainRgba.rgba[i + 2]
+      || gridRgba.rgba[i + 3] !== plainRgba.rgba[i + 3]
+    ) {
+      diffPixels += 1;
+    }
+  }
+  assert.ok(diffPixels > 1000, `expected substantial grid pixel diff, got ${diffPixels}`);
+
+  // Direct adapter observe with overlay:'grid' yields same single-painted raster
+  const directGridFrame = await adapter.observe({
+    target: 'local:primary',
+    options: { passive: true, encoding: 'png', include_accessibility: false },
+    overlay: 'grid',
+  });
+  assert.equal(directGridFrame.applied_overlay, 'grid');
+  const directGridRgba = decodePngToRgba(Buffer.from(directGridFrame.bytes));
+  assert.deepEqual(
+    Buffer.from(gridRgba.rgba),
+    Buffer.from(directGridRgba.rgba),
+    'dive_observe grid frame must equal single Rust-painted raster',
+  );
+  assert.equal(
+    Buffer.from(gridObs.bytes).equals(Buffer.from(directGridFrame.bytes)),
+    true,
+    'service must pass Rust-encoded PNG through untouched',
+  );
+
+  // Double-paint counterexample: JS applyGridOverlayToPng on already-gridded PNG differs at line pixels
+  const doubleRgba = decodePngToRgba(applyGridOverlayToPng(gridObs.bytes));
+  assert.equal(
+    Buffer.from(doubleRgba.rgba).equals(Buffer.from(gridRgba.rgba)),
+    false,
+    'double-painted frame must differ from single-painted frame',
+  );
+  assert.notDeepEqual(
+    Array.from(doubleRgba.rgba.subarray(pxOff, pxOff + 4)),
+    Array.from(gridRgba.rgba.subarray(pxOff, pxOff + 4)),
+    'service must not double-paint Rust-gridded PNG',
+  );
+
+  // 4. format:'jpeg' + overlay:'grid' preserves requested format and applies Rust grid
+  const jpegGridObs = parseObserveTool(await service.executeTool(
+    'dive_observe',
+    { targetId: 'local:primary', overlay: 'grid', format: 'jpeg', quality: 85 },
+    {},
+  ));
+  assert.equal(jpegGridObs.meta.mimeType, 'image/jpeg');
+  assert.equal(jpegGridObs.meta.applied_overlay, 'grid');
+  assert.deepEqual(Array.from(jpegGridObs.bytes.subarray(0, 2)), [0xff, 0xd8], 'must be real JPEG bytes');
+
+  // 5. Legacy daemon (handshake lacks observe.overlay.grid.v1) smooth JS fallback paints once + corrupt PNG error
+  const currentHandshake = await loadRustFixture('handshake_ack.json');
+  assert.equal(currentHandshake.capabilities.includes('observe.overlay.grid.v1'), true, 'current golden fixture must advertise observe.overlay.grid.v1');
+  const legacyHandshake = {
+    ...currentHandshake,
+    capabilities: currentHandshake.capabilities.filter((c) => c !== 'observe.overlay.grid.v1'),
+  };
+  assert.equal(legacyHandshake.capabilities.includes('observe.overlay.grid.v1'), false, 'legacy handshake must omit observe.overlay.grid.v1');
+  const snapshotFixture = await loadRustFixture('snapshot_l0.json');
+  const legacyEp = makeUniqueEndpoint(tmpDir, 'legacy-grid');
+  const legacyInst = randomUUID();
+  const legacyRuntimeFile = path.join(tmpDir, 'legacy-grid.runtime.json');
+  const legacyPng = createSyntheticSurfacePng(240, 140);
+  let legacyServeBadPng = false;
+  const legacyObserveRequests = [];
+  const legacyServer = await startFaultInjectionServer(legacyEp, async (env) => {
+    const req = env.request;
+    if (req.op === 'handshake') {
+      return { type: 'handshake_ack', payload: { ...legacyHandshake, runtime_instance: legacyInst, pid: 4004 } };
+    }
+    if (req.op === 'snapshot') {
+      const cloned = structuredClone(snapshotFixture);
+      cloned.runtime_instance = legacyInst;
+      return { type: 'snapshot', payload: cloned };
+    }
+    if (req.op === 'observe') {
+      legacyObserveRequests.push(req);
+      return {
+        type: 'observed',
+        payload: {
+          frame_ref: {
+            binding: { runtime_instance: legacyInst, key: 'local:primary', connection_generation: 1, geometry_rev: 1 },
+            observation_id: 1,
+            source_seq: 1,
+            captured_at_ms: Date.now(),
+            passive: false,
+            transform: {
+              source_px: [240, 140],
+              delivered_px: [240, 140],
+              content_rect: { x: 0, y: 0, width: 240, height: 140 },
+              crop_bounds: null,
+              rotation: 0,
+            },
+          },
+          encoding: 'png',
+          width: 240,
+          height: 140,
+          bytes: legacyServeBadPng ? new Uint8Array([0xde, 0xad, 0xbe, 0xef]) : new Uint8Array(legacyPng),
+          pointer: null,
+          active_window_title: null,
+        },
+      };
+    }
+    return { type: 'error', payload: { code: 'unsupported', message: req.op } };
+  });
+  t.after(async () => { await legacyServer.close(); });
+  await writeRuntimeDiscoveryFile(legacyRuntimeFile, {
+    endpoint: legacyEp,
+    runtimeInstance: legacyInst,
+    hostToken: 'legacy-tok',
+    pid: 4004,
+  });
+  const legacyTransport = createNativeDeviceIpcTransport({ runtimeFile: legacyRuntimeFile, env: {} });
+  const legacyAdapter = createDeviceRuntimeAdapter({ transport: legacyTransport, clientName: 'kiki-dive' });
+  const legacyService = createDiveService({ deviceRuntimeAdapter: legacyAdapter, dataDir: tmpDir });
+  t.after(async () => { await legacyService.dispose().catch(() => {}); });
+
+  const legacyAck = await legacyAdapter.ensureHandshake();
+  assert.equal(legacyAck.capabilities.includes('observe.overlay.grid.v1'), false);
+  assert.equal(legacyAdapter.getNegotiatedCapabilities().observeGridOverlay, false);
+  const legacyState = await legacyService.handlePanelRequest('state', {}, {}, { fromHumanPanel: true });
+  assert.equal(legacyState.capabilities.observeGridOverlay, false);
+
+  const legacyGridObs = parseObserveTool(await legacyService.executeTool(
+    'dive_observe',
+    { targetId: 'local:primary', overlay: 'grid', format: 'jpeg' },
+    {},
+  ));
+  assert.equal(legacyGridObs.meta.applied_overlay, null);
+  assert.equal(legacyObserveRequests.length, 1);
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(legacyObserveRequests[0], 'overlay'),
+    false,
+    'legacy daemon request must omit overlay',
+  );
+  assert.equal(legacyObserveRequests[0].options?.encoding, 'png', 'legacy fallback must request PNG');
+  const expectedJsGrid = applyGridOverlayToPng(legacyPng);
+  const expectedRgba = decodePngToRgba(expectedJsGrid);
+  const actualLegacyRgba = decodePngToRgba(legacyGridObs.bytes);
+  assert.deepEqual(
+    Buffer.from(actualLegacyRgba.rgba),
+    Buffer.from(expectedRgba.rgba),
+    'legacy JS fallback must paint grid exactly once',
+  );
+  const doubleJsRgba = decodePngToRgba(applyGridOverlayToPng(legacyGridObs.bytes));
+  assert.equal(
+    Buffer.from(doubleJsRgba.rgba).equals(Buffer.from(actualLegacyRgba.rgba)),
+    false,
+    'single JS fallback paint must differ from double JS paint',
+  );
+
+  legacyServeBadPng = true;
+  const legacyBadPngRes = await legacyService.executeTool('dive_observe', { targetId: 'local:primary', overlay: 'grid' }, {});
+  assert.equal(legacyBadPngRes.isError, true);
+  const legacyBadPngErr = JSON.parse(legacyBadPngRes.output);
+  assert.equal(legacyBadPngErr.code, 'grid_overlay_failed');
+});
+
+test('W3C-03: C01 verbatim IPC diagnostics (URL ticket/Chinese/numbers + own __proto__ on request & watch stream), X01 explicit deadbandPx:0 -> Rust DeviceRuntime 4-state parity & local fallback, and RUSTCUA_CONFIG_DIR runtime discovery', async (t) => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'kiki-dive-w3c-r1-'));
+  t.after(async () => { await rm(tmpDir, { recursive: true, force: true }).catch(() => {}); });
+
+  // 1. RUSTCUA_CONFIG_DIR discovery priority: KIKIDIVE_HOME > RUSTCUA_CONFIG_DIR > ~/.kikidive
+  const customCfgDir = path.join(tmpDir, 'custom-rustcua-cfg');
+  const kikiHomeDir = path.join(tmpDir, 'custom-kikidive-home');
+  assert.equal(
+    resolveDeviceRuntimeFilePath({ env: { RUSTCUA_CONFIG_DIR: customCfgDir }, homeDir: tmpDir }),
+    path.join(path.resolve(customCfgDir), 'run', 'device-ipc.runtime.json'),
+    'RUSTCUA_CONFIG_DIR alone must resolve to <dir>/run/device-ipc.runtime.json',
+  );
+  assert.equal(
+    resolveDeviceRuntimeFilePath({
+      env: { KIKIDIVE_HOME: kikiHomeDir, RUSTCUA_CONFIG_DIR: customCfgDir },
+      homeDir: tmpDir,
+    }),
+    path.join(path.resolve(kikiHomeDir), 'run', 'device-ipc.runtime.json'),
+    'KIKIDIVE_HOME must take precedence over RUSTCUA_CONFIG_DIR',
+  );
+  assert.equal(
+    resolveDeviceRuntimeFilePath({ env: {}, homeDir: tmpDir }),
+    path.join(path.resolve(tmpDir), '.kikidive', 'run', 'device-ipc.runtime.json'),
+    'Neither env var set must fall back to ~/.kikidive/run/device-ipc.runtime.json',
+  );
+
+  // 2. C01: Real Named Pipe exchange & watch stream preserve verbatim ticket URL, Chinese, numbers, and own __proto__ without prototype mutation
+  const diagEp = makeUniqueEndpoint(tmpDir, 'c01-diag');
+  const diagInst = randomUUID();
+  const diagRuntimeFile = path.join(tmpDir, 'c01-diag.runtime.json');
+  const diagText = '查询 https://host/test?ticket=123456&query=x 状态码=502';
+  const handshakeFixture = await loadRustFixture('handshake_ack.json');
+
+  const diagServer = await startFaultInjectionServer(diagEp, async (env, { sendFrame, end }) => {
+    const req = env.request;
+    if (req.op === 'handshake') {
+      return { type: 'handshake_ack', payload: { ...handshakeFixture, runtime_instance: diagInst, pid: 5005 } };
+    }
+    if (req.op === 'error_probe') {
+      return { type: 'error', payload: { code: 'adapter_failure', message: diagText, count: 42 } };
+    }
+    if (req.op === 'proto_probe') {
+      const payload = Object.assign(
+        Object.defineProperty({}, '__proto__', {
+          value: { tag: 'own-key', code: 7 },
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        }),
+        { message: diagText, count: 99 },
+      );
+      return { type: 'proto_ack', payload };
+    }
+    if (req.op === 'watch') {
+      const evPayload = Object.assign(
+        Object.defineProperty({}, '__proto__', {
+          value: { stream: true },
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        }),
+        { type: 'diagnostic_event', message: diagText, seq: 1 },
+      );
+      sendFrame({ type: 'watch_event', payload: evPayload });
+      end();
+      return undefined;
+    }
+    return { type: 'error', payload: { code: 'unsupported', message: req.op } };
+  });
+  t.after(async () => { await diagServer.close(); });
+
+  await writeRuntimeDiscoveryFile(diagRuntimeFile, {
+    endpoint: diagEp,
+    runtimeInstance: diagInst,
+    hostToken: 'c01-tok',
+    pid: 5005,
+  });
+
+  const diagTransport = createNativeDeviceIpcTransport({ runtimeFile: diagRuntimeFile, env: {} });
+  t.after(() => diagTransport.dispose());
+
+  const errRes = await diagTransport.exchange({
+    protocol_version: DEVICE_IPC_PROTOCOL_VERSION,
+    request: { op: 'error_probe' },
+  });
+  assert.equal(errRes.type, 'error');
+  assert.equal(errRes.payload.message, diagText, 'Request error diagnostic URL/Chinese/numbers must remain verbatim');
+  assert.equal(errRes.payload.count, 42);
+
+  const protoRes = await diagTransport.exchange({
+    protocol_version: DEVICE_IPC_PROTOCOL_VERSION,
+    request: { op: 'proto_probe' },
+  });
+  assert.equal(Object.getPrototypeOf(protoRes.payload), Object.prototype, 'Response payload prototype must stay Object.prototype');
+  assert.equal(Object.prototype.hasOwnProperty.call(protoRes.payload, '__proto__'), true, 'Own __proto__ key must survive exchange');
+  assert.deepEqual(protoRes.payload['__proto__'], { tag: 'own-key', code: 7 });
+  assert.equal(protoRes.payload.message, diagText);
+  assert.equal(protoRes.payload.count, 99);
+
+  const watchEvents = [];
+  for await (const ev of diagTransport.watch({ afterRev: 0, scope: 'default' })) {
+    watchEvents.push(ev);
+  }
+  assert.equal(watchEvents.length, 1);
+  assert.equal(Object.getPrototypeOf(watchEvents[0]), Object.prototype, 'Stream event prototype must stay Object.prototype');
+  assert.equal(Object.prototype.hasOwnProperty.call(watchEvents[0], '__proto__'), true, 'Own __proto__ key must survive watch stream');
+  assert.deepEqual(watchEvents[0]['__proto__'], { stream: true });
+  assert.equal(watchEvents[0].message, diagText);
+
+  // 3. X01: Real entry.mjs -> handlePanelRequest('state') -> Named Pipe -> REAL Rust DeviceRuntime
+  // Verify all 4 policy states: explicit 0 (deadbandPx & takeoverThresholdPx), explicit 1, omitted (default 48), and autoYield=false.
+  const rustEp = makeUniqueEndpoint(tmpDir, 'x01-rust');
+  const rustTok = 'x01-host-tok';
+  const rust = await startRealRustDeviceServer({ endpoint: rustEp, hostToken: rustTok, twoMonitors: false });
+  t.after(async () => { await rust.close(); });
+
+  const x01ConfigDir = path.join(tmpDir, 'x01-cfg');
+  const x01RuntimeFile = path.join(x01ConfigDir, 'run', 'device-ipc.runtime.json');
+  mkdirSync(path.dirname(x01RuntimeFile), { recursive: true });
+  await writeRuntimeDiscoveryFile(x01RuntimeFile, {
+    endpoint: rustEp,
+    runtimeInstance: rust.runtimeInstance,
+    hostToken: rustTok,
+    pid: rust.pid,
+  });
+
+  const entry = await import(`../entry.mjs?x01=${Date.now()}`);
+  const prevRustcuaConfigDir = process.env.RUSTCUA_CONFIG_DIR;
+  const prevKikidiveHome = process.env.KIKIDIVE_HOME;
+  delete process.env.KIKIDIVE_HOME;
+  process.env.RUSTCUA_CONFIG_DIR = x01ConfigDir;
+  t.after(async () => {
+    await entry.deactivate?.().catch(() => {});
+    if (prevRustcuaConfigDir === undefined) delete process.env.RUSTCUA_CONFIG_DIR;
+    else process.env.RUSTCUA_CONFIG_DIR = prevRustcuaConfigDir;
+    if (prevKikidiveHome === undefined) delete process.env.KIKIDIVE_HOME;
+    else process.env.KIKIDIVE_HOME = prevKikidiveHome;
+  });
+
+  await entry.activate({
+    dataDir: path.join(tmpDir, 'x01-data'),
+    settings: { deviceIpcEndpoint: '' },
+  });
+
+  // State 1a: explicit deadbandPx: 0 + autoYield: true -> Rust MUST receive & store auto_yield=true, deadband_px=0 (NOT 48!)
+  const stZeroDeadband = await entry.handlePanelRequest('state', {}, {
+    settings: { autoYield: true, deadbandPx: 0 },
+  });
+  assert.equal(stZeroDeadband.ok, true);
+  assert.equal(stZeroDeadband.driverBackend, 'cua-devices', 'entry.mjs must discover Rust runtime via RUSTCUA_CONFIG_DIR');
+  assert.equal(stZeroDeadband.snapshot.records.find((r) => r.key === 'local:primary').control.policy.auto_yield, true);
+  assert.equal(stZeroDeadband.snapshot.records.find((r) => r.key === 'local:primary').control.policy.deadband_px, 0);
+  let rustPolicy = (await rust.state()).control_primary.policy;
+  assert.equal(rustPolicy.auto_yield, true);
+  assert.equal(rustPolicy.deadband_px, 0, 'Explicit deadbandPx:0 MUST arrive at Rust DeviceRuntime as 0');
+
+  // State 1b: explicit takeoverThresholdPx: 0 + autoYield: true -> Rust MUST store auto_yield=true, deadband_px=0
+  const stZeroThreshold = await entry.handlePanelRequest('state', {}, {
+    settings: { autoYield: true, takeoverThresholdPx: 0 },
+  });
+  assert.equal(stZeroThreshold.ok, true);
+  rustPolicy = (await rust.state()).control_primary.policy;
+  assert.equal(rustPolicy.auto_yield, true);
+  assert.equal(rustPolicy.deadband_px, 0, 'Explicit takeoverThresholdPx:0 MUST arrive at Rust DeviceRuntime as 0');
+
+  // State 2: explicit deadbandPx: 1 + autoYield: true -> Rust stores true / 1
+  const stOne = await entry.handlePanelRequest('state', {}, {
+    settings: { autoYield: true, deadbandPx: 1 },
+  });
+  assert.equal(stOne.ok, true);
+  rustPolicy = (await rust.state()).control_primary.policy;
+  assert.equal(rustPolicy.auto_yield, true);
+  assert.equal(rustPolicy.deadband_px, 1);
+
+  // State 3: autoYield: true with threshold omitted -> Rust stores true / 48 (default)
+  const stOmitted = await entry.handlePanelRequest('state', {}, {
+    settings: { autoYield: true },
+  });
+  assert.equal(stOmitted.ok, true);
+  rustPolicy = (await rust.state()).control_primary.policy;
+  assert.equal(rustPolicy.auto_yield, true);
+  assert.equal(rustPolicy.deadband_px, 48, 'Omitted threshold with autoYield:true must default to 48px');
+
+  // State 4: autoYield: false -> Rust stores false / 0
+  const stDisabled = await entry.handlePanelRequest('state', {}, {
+    settings: { autoYield: false, deadbandPx: 0 },
+  });
+  assert.equal(stDisabled.ok, true);
+  rustPolicy = (await rust.state()).control_primary.policy;
+  assert.equal(rustPolicy.auto_yield, false);
+  assert.equal(rustPolicy.deadband_px, 0);
+
+  // 4. X01 local legacy branch: autoYield:true + deadbandPx:0 MUST trip on 1px cursor move (not treat 0 as disabled!)
+  const localCursor = { x: 100, y: 100 };
+  const fakeLocalDriver = {
+    backend: 'legacy',
+    async listMonitors() {
+      return {
+        monitors: [{
+          index: 0,
+          id: 'local:monitor-0',
+          deviceName: 'DISPLAY1',
+          primary: true,
+          bounds: { x: 0, y: 0, width: 1280, height: 720 },
+          workArea: { x: 0, y: 0, width: 1280, height: 720 },
+          dpiX: 96,
+          dpiY: 96,
+          scaleFactor: 1,
+        }],
+        virtualScreen: { x: 0, y: 0, width: 1280, height: 720 },
+        cursor: { ...localCursor },
+        selfElevated: false,
+      };
+    },
+    async captureMonitor() {
+      return { pngBytes: createSyntheticSurfacePng(1280, 720), width: 1280, height: 720 };
+    },
+    async getCursorPos() { return { ...localCursor }; },
+    async mouseMove(screenX, screenY) { localCursor.x = screenX; localCursor.y = screenY; return { ...localCursor }; },
+    async mouseClick({ screenX, screenY }) {
+      localCursor.x = screenX;
+      localCursor.y = screenY;
+      return { blocked: false, cursor: { ...localCursor } };
+    },
+    async stop() { return { ok: true, stopped: true }; },
+    async resume() { return { ok: true }; },
+    async releaseAllInputs() { return { ok: true }; },
+    async dispose() {},
+  };
+  const localService = createDiveService({
+    localDriver: fakeLocalDriver,
+    env: { KIKI_CUA_BUS_DIR: path.join(tmpDir, 'x01-local-bus') },
+    dataDir: path.join(tmpDir, 'x01-local-data'),
+  });
+  t.after(async () => { await localService.dispose().catch(() => {}); });
+
+  const firstLocal = await localService.executeTool('dive_act', {
+    actions: [{ kind: 'click', x: 500, y: 500 }],
+    observeAfter: false,
+  }, { settings: { driverBackend: 'legacy', autoYield: true, deadbandPx: 0 } });
+  assert.notEqual(firstLocal.isError, true, `First local act failed: ${firstLocal.output}`);
+
+  // Stationary cursor (0px displacement) must NOT falsely trip even with deadbandPx:0
+  const stationaryLocal = await localService.executeTool('dive_act', {
+    actions: [{ kind: 'click', x: 500, y: 500 }],
+    observeAfter: false,
+  }, { settings: { driverBackend: 'legacy', autoYield: true, deadbandPx: 0 } });
+  assert.notEqual(stationaryLocal.isError, true, `Stationary cursor must not trip at deadbandPx:0: ${stationaryLocal.output}`);
+
+  // 1px physical cursor displacement MUST trip auto-yield when autoYield:true & deadbandPx:0
+  localCursor.x += 1;
+  const moved1pxLocal = await localService.executeTool('dive_act', {
+    actions: [{ kind: 'click', x: 500, y: 500 }],
+    observeAfter: false,
+  }, { settings: { driverBackend: 'legacy', autoYield: true, deadbandPx: 0 } });
+  assert.equal(moved1pxLocal.isError, true, '1px cursor move must trip auto-yield when autoYield:true and deadbandPx:0');
+  const moved1pxParsed = JSON.parse(moved1pxLocal.output);
+  assert.equal(moved1pxParsed.code, 'human_takeover_active');
+  assert.equal(moved1pxParsed.thresholdPx, 0);
 });

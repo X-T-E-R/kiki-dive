@@ -39,21 +39,27 @@ impl fmt::Debug for DeviceIpcRuntimeDiscovery {
     }
 }
 
+/// Pure testable resolver for the runtime discovery file path:
+/// explicit `KIKI_DIVE_DEVICE_RUNTIME_FILE` override -> `<config_dir>/run/device-ipc.runtime.json`
+/// via [`cua_contract::atomic_file::run_dir_for_config_path`].
+#[must_use]
+pub fn resolve_device_runtime_file_path_with_env(
+    config_path: &Path,
+    override_env: Option<&str>,
+) -> PathBuf {
+    if let Some(trimmed) = override_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(trimmed);
+    }
+    cua_contract::atomic_file::run_dir_for_config_path(config_path).join("device-ipc.runtime.json")
+}
+
 /// Resolve the runtime discovery file path for `config_path` (usually `<config_dir>/run/device-ipc.runtime.json`),
 /// honoring [`DEVICE_RUNTIME_FILE_ENV`] when set to a non-empty value.
 #[must_use]
 pub fn resolve_device_runtime_file_path(config_path: &Path) -> PathBuf {
-    if let Some(raw) = std::env::var_os(DEVICE_RUNTIME_FILE_ENV) {
-        let trimmed = raw.to_string_lossy().trim().to_owned();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
-    let base_dir = config_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    base_dir.join("run").join("device-ipc.runtime.json")
+    let env_val = std::env::var_os(DEVICE_RUNTIME_FILE_ENV)
+        .map(|raw| raw.to_string_lossy().into_owned());
+    resolve_device_runtime_file_path_with_env(config_path, env_val.as_deref())
 }
 
 /// RAII guard that atomically writes `run/device-ipc.runtime.json` (with `0o600` on Unix)
@@ -124,5 +130,57 @@ impl Drop for DeviceRuntimeFileGuard {
         if owned_by_self {
             let _ = std::fs::remove_file(&self.path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_under_config_run_dir_and_honors_override() {
+        let cfg = PathBuf::from("/tmp/profile/config.toml");
+        assert_eq!(
+            resolve_device_runtime_file_path_with_env(&cfg, None),
+            PathBuf::from("/tmp/profile/run/device-ipc.runtime.json")
+        );
+        assert_eq!(
+            resolve_device_runtime_file_path_with_env(&cfg, Some(" /custom/runtime.json ")),
+            PathBuf::from("/custom/runtime.json")
+        );
+    }
+
+    #[test]
+    fn guard_writes_atomically_and_only_removes_owned_instance() {
+        let dir = std::env::temp_dir().join(format!("cua-dev-rt-file-{}", Uuid::new_v4()));
+        let cfg = dir.join("config.toml");
+        let rt_path = resolve_device_runtime_file_path_with_env(&cfg, None);
+        let id1 = Uuid::new_v4();
+        let id2 = Uuid::new_v4();
+
+        let guard1 = DeviceRuntimeFileGuard::write_at(
+            rt_path.clone(),
+            Path::new("/tmp/ep1"),
+            id1,
+            "secret-tok-1",
+        )
+        .expect("write guard1");
+        assert!(rt_path.exists());
+
+        // Second owner takes over the discovery file; dropping guard1 must NOT delete guard2's file.
+        let guard2 = DeviceRuntimeFileGuard::write_at(
+            rt_path.clone(),
+            Path::new("/tmp/ep2"),
+            id2,
+            "secret-tok-2",
+        )
+        .expect("write guard2");
+        drop(guard1);
+        assert!(rt_path.exists(), "stale guard drop must not erase newer owner's file");
+
+        drop(guard2);
+        assert!(!rt_path.exists(), "active owner drop must clean up its file");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

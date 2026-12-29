@@ -15,6 +15,7 @@ cua-brain = { path = "../cua-brain", default-features = false }
 cua-browser = { path = "../cua-browser" }
 cua-contract = { path = "../cua-contract" }
 cua-devices = { path = "../cua-devices", default-features = false }
+cua-devices-remote = { path = "../cua-devices-remote", default-features = false, features = ["uu-window"] }
 fast_image_resize = { version = "6.2", features = ["only_u8x4", "rayon"] }
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 http = "1"

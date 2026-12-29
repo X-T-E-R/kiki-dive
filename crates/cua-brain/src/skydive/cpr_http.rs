@@ -49,8 +49,6 @@ pub const MAX_CONTEXT_BYTES: usize = 32_768;
 pub const MAX_SNAPSHOT_BYTES: usize = 7 * 1024 * 1024;
 /// P1 201 response body limit (2 MiB).
 pub const MAX_SIGNALING_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
-/// Error response body decode limit (64 KiB).
-pub const MAX_ERROR_BODY_BYTES: usize = 65_536;
 /// P1 client timeout (20 s, compatible with the CPR 18 s gateway budget).
 pub const P1_TIMEOUT: Duration = Duration::from_secs(20);
 /// P2 timeout.
@@ -435,8 +433,7 @@ pub struct WhamWindow {
     pub reset_after_seconds: Option<u64>,
 }
 
-/// One sidebar usage warning entry (strictly projected whitelist; unknown
-/// remote fields are dropped and both strings are sanitized).
+/// One sidebar usage warning entry returned by P3 (`wham/usage`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SidebarUsageWarning {
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
@@ -473,11 +470,10 @@ pub struct WhamUsageResponse {
 }
 
 impl WhamUsageResponse {
-    /// Parses a raw JSON body tolerantly (numeric fields accept strings too),
-    /// projects only whitelisted fields, and sanitizes every remote string
-    /// with `secret` so response diagnostics can never forward credentials.
+    /// Parses a raw JSON body tolerantly (numeric fields accept strings too)
+    /// and preserves all parsed string fields verbatim for local diagnostics.
     #[must_use]
-    pub fn from_json(value: &Value, secret: &str) -> Self {
+    pub fn from_json(value: &Value, _secret: &str) -> Self {
         let sidebar_usage_warnings = value
             .get("sidebar_usage_warnings")
             .and_then(Value::as_array)
@@ -486,15 +482,15 @@ impl WhamUsageResponse {
                     .iter()
                     .map(|item| match item {
                         Value::Object(map) => SidebarUsageWarning {
-                            kind: sanitize_opt_remote_str(map.get("type"), secret),
-                            message: sanitize_opt_remote_str(map.get("message"), secret),
+                            kind: as_opt_str(map.get("type")),
+                            message: as_opt_str(map.get("message")),
                         },
                         Value::String(text) => SidebarUsageWarning {
-                            kind: Some(sanitize_remote_text(text, secret)),
+                            kind: Some(text.clone()),
                             message: None,
                         },
                         other => SidebarUsageWarning {
-                            kind: Some(sanitize_remote_text(&other.to_string(), secret)),
+                            kind: Some(other.to_string()),
                             message: None,
                         },
                     })
@@ -511,20 +507,17 @@ impl WhamUsageResponse {
                 reset_after_seconds: as_opt_u64(window.get("reset_after_seconds")),
             });
         Self {
-            account_id: sanitize_opt_remote_str(value.get("account_id"), secret),
-            user_id: sanitize_opt_remote_str(value.get("user_id"), secret),
+            account_id: as_opt_str(value.get("account_id")),
+            user_id: as_opt_str(value.get("user_id")),
             rate_limit_reached: as_opt_bool(value.get("rate_limit_reached")),
-            rate_limit_reached_type: sanitize_opt_remote_str(
-                value.get("rate_limit_reached_type"),
-                secret,
-            ),
-            blocked_model_slug: sanitize_opt_remote_str(value.get("blocked_model_slug"), secret),
+            rate_limit_reached_type: as_opt_str(value.get("rate_limit_reached_type")),
+            blocked_model_slug: as_opt_str(value.get("blocked_model_slug")),
             limit_window_seconds: as_opt_u64(value.get("limit_window_seconds")),
             secondary_window,
             reset_at: as_opt_i64(value.get("reset_at")),
             sidebar_usage_warnings,
-            plan_type: sanitize_opt_remote_str(value.get("plan_type"), secret),
-            rate_limit_warning: sanitize_opt_remote_str(value.get("rate_limit_warning"), secret),
+            plan_type: as_opt_str(value.get("plan_type")),
+            rate_limit_warning: as_opt_str(value.get("rate_limit_warning")),
         }
     }
 }
@@ -535,10 +528,6 @@ fn as_opt_str(value: Option<&Value>) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-}
-
-fn sanitize_opt_remote_str(value: Option<&Value>, secret: &str) -> Option<String> {
-    as_opt_str(value).map(|text| sanitize_remote_text(&text, secret))
 }
 
 fn as_opt_bool(value: Option<&Value>) -> Option<bool> {
@@ -869,6 +858,34 @@ async fn read_bounded_body(
     Ok(body)
 }
 
+async fn read_error_body(mut response: reqwest::Response) -> Result<Vec<u8>, (Vec<u8>, String)> {
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+            Ok(None) => return Ok(body),
+            Err(err) => return Err((body, err.to_string())),
+        }
+    }
+}
+
+fn decode_error_body(
+    result: Result<Vec<u8>, (Vec<u8>, String)>,
+    secret: &str,
+) -> (Option<String>, Option<String>) {
+    match result {
+        Ok(body) => parse_error_envelope(&body, secret),
+        Err((partial, read_err)) => {
+            let (code, partial_msg) = parse_error_envelope(&partial, secret);
+            let message = match partial_msg {
+                Some(prefix) => format!("{prefix} (failed reading error body: {read_err})"),
+                None => format!("failed reading error body: {read_err}"),
+            };
+            (code, Some(message))
+        }
+    }
+}
+
 fn header_string(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String> {
     headers
         .get(name)
@@ -878,9 +895,9 @@ fn header_string(headers: &reqwest::header::HeaderMap, name: &str) -> Option<Str
         .map(str::to_owned)
 }
 
-/// Extracts `(code, message)` from an OpenAI-style error envelope and redacts
-/// any credential-like material before it can enter a [`CprError`].
-fn parse_error_envelope(body: &[u8], secret: &str) -> (Option<String>, Option<String>) {
+/// Extracts `(code, message)` from an OpenAI-style error envelope verbatim
+/// without mechanical redaction or length truncation.
+fn parse_error_envelope(body: &[u8], _secret: &str) -> (Option<String>, Option<String>) {
     let Ok(value) = serde_json::from_slice::<Value>(body) else {
         let snippet = String::from_utf8_lossy(body);
         let trimmed = snippet.trim();
@@ -889,8 +906,7 @@ fn parse_error_envelope(body: &[u8], secret: &str) -> (Option<String>, Option<St
             if trimmed.is_empty() {
                 None
             } else {
-                let bounded: String = trimmed.chars().take(400).collect();
-                Some(sanitize_remote_text(&bounded, secret))
+                Some(trimmed.to_owned())
             },
         );
     };
@@ -909,318 +925,30 @@ fn parse_error_envelope(body: &[u8], secret: &str) -> (Option<String>, Option<St
         .or_else(|| error.and_then(Value::as_str).map(str::to_owned))
         .or_else(|| as_opt_str(value.get("message")))
         .or_else(|| as_opt_str(value.get("error_description")))
-        .or_else(|| as_opt_str(value.get("detail")));
-    (
-        raw_code.and_then(|code| sanitize_remote_code(&code, secret)),
-        raw_message.map(|message| sanitize_remote_text(&message, secret)),
-    )
+        .or_else(|| as_opt_str(value.get("detail")))
+        .or_else(|| {
+            let rendered = value.to_string();
+            (rendered != "{}").then_some(rendered)
+        });
+    (raw_code, raw_message)
 }
 
-const KNOWN_SAFE_ERROR_CODES: &[&str] = &[
-    "invalid_request",
-    "invalid_api_key",
-    "unauthorized",
-    "forbidden",
-    "not_found",
-    "timeout",
-    "payload_too_large",
-    "rate_limited",
-    "invalid_upstream_response",
-    "service_unavailable",
-    "request_timeout",
-    "http_error",
-    "unavailable",
-    "invalid_media_mode",
-    "media_mode_override_disabled",
-    "main_dot_unavailable",
-    "main_dot_recap_unavailable",
-    "model_not_allowed",
-    "no_eligible_oauth_account",
-    "skydive_media_relay_unavailable",
-    "invalid_signaling_response",
-    "unexpected_success_status",
-    "invalid_primary_dot_response",
-    "invalid_wham_usage_response",
-    "invalid_feedback_response",
-];
-
-fn is_safe_identifier_code(token: &str) -> bool {
-    if KNOWN_SAFE_ERROR_CODES
-        .iter()
-        .any(|code| code.eq_ignore_ascii_case(token))
-    {
-        return true;
-    }
-    if token.is_empty() || token.len() > 64 {
-        return false;
-    }
-    let bytes = token.as_bytes();
-    if !bytes[0].is_ascii_lowercase() {
-        return false;
-    }
-    if !bytes
-        .iter()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
-    {
-        return false;
-    }
-    if token.ends_with('_') || token.contains("__") {
-        return false;
-    }
-    const SUSPICIOUS_PREFIXES: &[&str] = &[
-        "sk_", "cpr_", "sess_", "tok_", "token_", "secret_", "key_", "ghp_",
-    ];
-    !SUSPICIOUS_PREFIXES
-        .iter()
-        .any(|prefix| token.starts_with(prefix))
-}
-
-fn looks_like_secret_token(token: &str) -> bool {
-    if token.len() < 4 {
-        return false;
-    }
-    let lower = token.to_ascii_lowercase();
-    const SUSPICIOUS_PREFIXES: &[&str] = &[
-        "sk-",
-        "sk_",
-        "cpr_",
-        "sess_",
-        "token",
-        "bearer",
-        "authorization",
-        "ghp_",
-        "github_pat_",
-        "xoxb-",
-        "aiza",
-        "eyj",
-    ];
-    if SUSPICIOUS_PREFIXES
-        .iter()
-        .any(|prefix| lower.starts_with(prefix))
-    {
-        return true;
-    }
-    if lower.contains("token=")
-        || lower.contains("api_key=")
-        || lower.contains("secret=")
-        || lower.contains("bearer")
-    {
-        return true;
-    }
-    if token.len() < 24 || is_safe_identifier_code(token) {
-        return false;
-    }
-    token.bytes().all(|b| {
-        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'+' | b'/' | b'=')
-    })
-}
-
-fn is_token_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '~' | '+' | '/' | '=')
-}
-
-fn find_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> Option<usize> {
-    let hay = haystack.as_bytes();
-    let needle = needle_lower.as_bytes();
-    if needle.is_empty() || hay.len() < needle.len() {
-        return None;
-    }
-    hay.windows(needle.len())
-        .position(|window| window.eq_ignore_ascii_case(needle))
-}
-
-fn redact_bearer_tokens(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut cursor = 0usize;
-    while cursor < text.len() {
-        let Some(rel) = find_ascii_case_insensitive(&text[cursor..], "bearer") else {
-            out.push_str(&text[cursor..]);
-            break;
-        };
-        let pos = cursor + rel;
-        let prev_ok = pos == 0
-            || !text[..pos]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_ascii_alphanumeric());
-        let after = pos + "bearer".len();
-        if !prev_ok {
-            out.push_str(&text[cursor..after]);
-            cursor = after;
-            continue;
-        }
-        let rest = &text[after..];
-        let ws_len = rest.len() - rest.trim_start().len();
-        if ws_len == 0 {
-            out.push_str(&text[cursor..after]);
-            cursor = after;
-            continue;
-        }
-        let token_start = after + ws_len;
-        let token_len: usize = text[token_start..]
-            .chars()
-            .take_while(|c| is_token_char(*c))
-            .map(char::len_utf8)
-            .sum();
-        if token_len == 0 {
-            out.push_str(&text[cursor..token_start]);
-            cursor = token_start;
-            continue;
-        }
-        out.push_str(&text[cursor..after]);
-        out.push_str(" [REDACTED]");
-        cursor = token_start + token_len;
-    }
-    out
-}
-
-fn redact_authorization_headers(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut cursor = 0usize;
-    let consume_word = |start: usize| -> usize {
-        let mut idx = start;
-        for ch in text[start..].chars() {
-            if ch.is_whitespace() || matches!(ch, ',' | ';' | '"' | '\'' | '}' | ']' | ')') {
-                break;
-            }
-            idx += ch.len_utf8();
-        }
-        idx
-    };
-    while cursor < text.len() {
-        let Some(rel) = find_ascii_case_insensitive(&text[cursor..], "authorization") else {
-            out.push_str(&text[cursor..]);
-            break;
-        };
-        let pos = cursor + rel;
-        let after = pos + "authorization".len();
-        let rest = &text[after..];
-        let ws_len = rest.len() - rest.trim_start().len();
-        let mut probe = after + ws_len;
-        let bytes = text.as_bytes();
-        let has_separator = probe < text.len() && (bytes[probe] == b':' || bytes[probe] == b'=');
-        if !has_separator {
-            out.push_str(&text[cursor..after]);
-            cursor = after;
-            continue;
-        }
-        probe += 1;
-        let value_rest = &text[probe..];
-        probe += value_rest.len() - value_rest.trim_start().len();
-        let mut end = consume_word(probe);
-        if text[probe..end].eq_ignore_ascii_case("bearer") {
-            let ws_rest = &text[end..];
-            let ws = ws_rest.len() - ws_rest.trim_start().len();
-            let token_start = end + ws;
-            let token_end = consume_word(token_start);
-            if token_end > token_start {
-                end = token_end;
-            }
-        }
-        out.push_str(&text[cursor..pos]);
-        out.push_str("Authorization: [REDACTED]");
-        cursor = end.max(after);
-    }
-    out
-}
-
-fn redact_token_runs(text: &str) -> String {
-    fn flush(run: &mut String, out: &mut String) {
-        if run.is_empty() {
-            return;
-        }
-        let leading_len = run.len()
-            - run
-                .trim_start_matches(['.', '-', '_', '=', '/', '+', '~'])
-                .len();
-        let leading = &run[..leading_len];
-        let rest = &run[leading_len..];
-        let core_len = rest
-            .trim_end_matches(['.', '-', '_', '=', '/', '+', '~'])
-            .len();
-        let (core, trailing) = rest.split_at(core_len);
-        if !core.is_empty() && looks_like_secret_token(core) {
-            out.push_str(leading);
-            out.push_str("[REDACTED]");
-            out.push_str(trailing);
-        } else {
-            out.push_str(run);
-        }
-        run.clear();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut run = String::new();
-    for ch in text.chars() {
-        if is_token_char(ch) {
-            run.push(ch);
-        } else {
-            flush(&mut run, &mut out);
-            out.push(ch);
-        }
-    }
-    flush(&mut run, &mut out);
-    out
-}
-
-/// Sanitizes untrusted remote diagnostic text before it may enter a [`CprError`].
+/// Lossless passthrough for local diagnostic text.
 ///
-/// Redacts the configured `secret` (and its trimmed form), `Authorization:` /
-/// `Bearer <token>` fragments, and any token-like run (`sk-`, `cpr_`, `sess_`,
-/// `token=`, `api_key=`, or >=24-char base64url/hex-like tokens that are not
-/// known safe error codes). Control characters are folded to spaces.
+/// Per `AGENTS.md`, upstream error messages, URLs, account IDs, and diagnostic
+/// payloads are preserved verbatim without mechanical token guessing, control
+/// character mangling, or length truncation.
 #[must_use]
-pub fn sanitize_remote_text(raw: &str, secret: &str) -> String {
-    let mut text = raw.to_owned();
-    let trimmed_secret = secret.trim();
-    if !secret.is_empty() {
-        text = text.replace(secret, "[REDACTED]");
-    }
-    if !trimmed_secret.is_empty() && trimmed_secret != secret {
-        text = text.replace(trimmed_secret, "[REDACTED]");
-    }
-    text = redact_authorization_headers(&text);
-    text = redact_bearer_tokens(&text);
-    text = redact_token_runs(&text);
-    let mut folded = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if ch.is_control() {
-            folded.push(' ');
-        } else {
-            folded.push(ch);
-        }
-    }
-    const MAX_CHARS: usize = 300;
-    if folded.chars().count() > MAX_CHARS {
-        let mut cut: String = folded.chars().take(MAX_CHARS).collect();
-        cut.push('…');
-        return cut;
-    }
-    folded
+pub fn sanitize_remote_text(raw: &str, _secret: &str) -> String {
+    raw.to_owned()
 }
 
-/// Validates a remote error `code`, dropping anything secret-like or malformed.
+/// Returns a trimmed non-empty remote error code verbatim without character-set
+/// whitelist filtering or token-shape rejection.
 #[must_use]
-pub fn sanitize_remote_code(raw: &str, secret: &str) -> Option<String> {
+pub fn sanitize_remote_code(raw: &str, _secret: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 64 {
-        return None;
-    }
-    let trimmed_secret = secret.trim();
-    if (!secret.is_empty() && trimmed.contains(secret))
-        || (!trimmed_secret.is_empty() && trimmed.contains(trimmed_secret))
-    {
-        return None;
-    }
-    if !trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-    {
-        return None;
-    }
-    if looks_like_secret_token(trimmed) {
-        return None;
-    }
-    Some(trimmed.to_owned())
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 /// Maps a non-2xx P1 status to the exact documented error with retry policy.
@@ -1424,7 +1152,6 @@ impl CprHttpClient {
         F: Fn(&reqwest::Client) -> reqwest::RequestBuilder,
     {
         let routes = build_route_plan(self.config.proxy_override.as_deref());
-        let secret = self.config.api_key.expose_secret();
         let mut last_connect_error: Option<CprError> = None;
         for route in routes {
             let client = match self.build_http_client(&route, total_timeout) {
@@ -1440,11 +1167,11 @@ impl CprHttpClient {
                 Err(err) => {
                     let pre_connect = err.is_connect();
                     let is_timeout = err.is_timeout();
-                    let safe_error = sanitize_remote_text(&err.without_url().to_string(), secret);
+                    let error_detail = err.to_string();
                     let mapped = if pre_connect {
                         CprError::Network {
                             endpoint,
-                            message: format!("{safe_error} ({})", route.label),
+                            message: format!("{error_detail} ({})", route.label),
                             connect_failure: true,
                         }
                     } else if is_timeout {
@@ -1452,7 +1179,7 @@ impl CprHttpClient {
                     } else {
                         CprError::Network {
                             endpoint,
-                            message: format!("{safe_error} ({})", route.label),
+                            message: format!("{error_detail} ({})", route.label),
                             connect_failure: false,
                         }
                     };
@@ -1561,10 +1288,7 @@ impl CprHttpClient {
             return parse_signaling_answer(status, &body, echoed_media_mode, cache_expires_at);
         }
 
-        let error_body = read_bounded_body(response, MAX_ERROR_BODY_BYTES)
-            .await
-            .unwrap_or_default();
-        let (code, message) = parse_error_envelope(&error_body, secret);
+        let (code, message) = decode_error_body(read_error_body(response).await, secret);
         Err(map_signaling_status_with_meta(
             status,
             code,
@@ -1624,10 +1348,7 @@ impl CprHttpClient {
             })?;
             return Ok(parse_primary_dot(&value, secret));
         }
-        let error_body = read_bounded_body(response, MAX_ERROR_BODY_BYTES)
-            .await
-            .unwrap_or_default();
-        let (code, message) = parse_error_envelope(&error_body, secret);
+        let (code, message) = decode_error_body(read_error_body(response).await, secret);
         Err(map_control_status(
             ENDPOINT_P2,
             status,
@@ -1744,10 +1465,7 @@ impl CprHttpClient {
             })?;
             return Ok(WhamUsageResponse::from_json(&value, secret));
         }
-        let error_body = read_bounded_body(response, MAX_ERROR_BODY_BYTES)
-            .await
-            .unwrap_or_default();
-        let (code, message) = parse_error_envelope(&error_body, secret);
+        let (code, message) = decode_error_body(read_error_body(response).await, secret);
         Err(map_control_status(
             ENDPOINT_P3,
             status,
@@ -1820,10 +1538,7 @@ impl CprHttpClient {
             };
             return parse_feedback_receipt(status, &body, secret);
         }
-        let error_body = read_bounded_body(response, MAX_ERROR_BODY_BYTES)
-            .await
-            .unwrap_or_default();
-        let (code, message) = parse_error_envelope(&error_body, secret);
+        let (code, message) = decode_error_body(read_error_body(response).await, secret);
         Err(map_control_status(
             ENDPOINT_P4,
             status,
@@ -2067,7 +1782,7 @@ fn parse_signaling_answer(
     })
 }
 
-fn parse_primary_dot(value: &Value, secret: &str) -> PrimaryDotResponse {
+fn parse_primary_dot(value: &Value, _secret: &str) -> PrimaryDotResponse {
     let selection = value.get("selection").unwrap_or(&Value::Null);
     let aeon_id = selection
         .get("aeon_id")
@@ -2075,24 +1790,24 @@ fn parse_primary_dot(value: &Value, secret: &str) -> PrimaryDotResponse {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| sanitize_remote_text(s, secret));
+        .map(str::to_owned);
     PrimaryDotResponse {
         available: selection
             .get("available")
             .and_then(Value::as_bool)
             .unwrap_or(false),
         aeon_id,
-        thread_id: sanitize_opt_remote_str(selection.get("thread_id"), secret),
+        thread_id: as_opt_str(selection.get("thread_id")),
         generation: as_opt_i64(selection.get("generation")),
         selected_at: as_opt_i64(selection.get("selected_at")),
-        messaging_room_id: sanitize_opt_remote_str(selection.get("messaging_room_id"), secret),
+        messaging_room_id: as_opt_str(selection.get("messaging_room_id")),
     }
 }
 
 fn parse_feedback_receipt(
     status: u16,
     body: &[u8],
-    secret: &str,
+    _secret: &str,
 ) -> Result<FeedbackReceipt, CprError> {
     let value: Value = serde_json::from_slice(body).map_err(|err| CprError::InvalidResponse {
         endpoint: ENDPOINT_P4,
@@ -2113,7 +1828,7 @@ fn parse_feedback_receipt(
         None => status_submitted,
     };
     let status = match response_status {
-        Some(status) => Some(sanitize_remote_text(&status, secret)),
+        Some(status) => Some(status),
         None if submitted => Some("submitted".to_owned()),
         None => None,
     };
@@ -2218,14 +1933,15 @@ mod tests {
 
         let rejected = parse_feedback_receipt(
             200,
-            br#"{"status":"rejected: Bearer cpr-sentinel-value-123456"}"#,
-            "cpr-sentinel-value-123456",
+            br#"{"status":"rejected: upstream quota exceeded for acct_9f2c8b1e4a7d6c5b3a2f1e0d"}"#,
+            "",
         )
         .expect("rejected status");
         assert!(!rejected.submitted);
-        let status = rejected.status.as_deref().unwrap_or("");
-        assert!(!status.contains("cpr-sentinel-value-123456"), "{status}");
-        assert!(status.contains("[REDACTED]"), "{status}");
+        assert_eq!(
+            rejected.status.as_deref(),
+            Some("rejected: upstream quota exceeded for acct_9f2c8b1e4a7d6c5b3a2f1e0d")
+        );
 
         assert!(parse_feedback_receipt(200, b"not json", "").is_err());
     }
@@ -2254,33 +1970,52 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_remote_text_redacts_secrets_tokens_and_headers() {
-        let secret = "cpr-synthetic-sentinel-5f3a9d";
-        let raw = format!(
-            "bad key {secret} and {} ; Authorization: Bearer {} ; token=abc123 ; sk-live-1234567890 ; cpr_abcdef ; sess_99 ; long {} ; code skydive_media_relay_unavailable",
-            secret.trim(),
-            "ghp_abcdefghijklmnop",
-            "A1b2C3d4E5f6G7h8I9j0K1l2M3n4",
+    fn sanitize_remote_text_and_envelope_preserve_long_non_ascii_and_json_errors_verbatim() {
+        let uuid_account = "550e8400-e29b-41d4-a716-446655440000";
+        let long_tail = format!(
+            "上游 500 报错 路径=C:\\用户\\诊断\\日志.txt URL=https://gateway.example.test/v1/skydive?account_id={uuid_account}&lang=zh-CN {}",
+            "z".repeat(560)
         );
-        let clean = sanitize_remote_text(&raw, secret);
-        for forbidden in [
-            secret,
-            "ghp_abcdefghijklmnop",
-            "token=abc123",
-            "sk-live-1234567890",
-            "cpr_abcdef",
-            "sess_99",
-            "A1b2C3d4E5f6G7h8I9j0K1l2M3n4",
-        ] {
-            assert!(!clean.contains(forbidden), "leaked {forbidden}: {clean}");
-        }
-        assert!(clean.contains("[REDACTED]"));
-        // Known safe error codes and ordinary diagnostics survive.
-        assert!(clean.contains("skydive_media_relay_unavailable"));
-        assert!(sanitize_remote_code("invalid_api_key", secret).as_deref() == Some("invalid_api_key"));
-        assert!(sanitize_remote_code("skydive_media_relay_unavailable", secret).is_some());
-        assert!(sanitize_remote_code(secret, secret).is_none());
-        assert!(sanitize_remote_code("Bearer abc", secret).is_none());
+        assert_eq!(sanitize_remote_text(&long_tail, "ignored"), long_tail);
+        assert_eq!(
+            sanitize_remote_code("上游_错误码_500", "ignored").as_deref(),
+            Some("上游_错误码_500")
+        );
+        assert_eq!(
+            sanitize_remote_code(uuid_account, "ignored").as_deref(),
+            Some(uuid_account)
+        );
+        assert_eq!(sanitize_remote_code("   ", "ignored"), None);
+
+        // Plain-text upstream error body >500 chars must not be truncated at 300/400 chars.
+        let (code, msg) = parse_error_envelope(long_tail.as_bytes(), "ignored");
+        assert_eq!(code, None);
+        assert_eq!(msg.as_deref(), Some(long_tail.as_str()));
+
+        // Structured upstream JSON error preserves full non-ASCII message & code.
+        let json_body = serde_json::json!({
+            "error": {
+                "code": "sess_upstream_500_detail",
+                "message": long_tail,
+            }
+        })
+        .to_string();
+        let (json_code, json_msg) = parse_error_envelope(json_body.as_bytes(), "ignored");
+        assert_eq!(json_code.as_deref(), Some("sess_upstream_500_detail"));
+        assert_eq!(json_msg.as_deref(), Some(long_tail.as_str()));
+
+        // Wham usage keeps long UUID account_id intact instead of turning it into [REDACTED].
+        let usage = WhamUsageResponse::from_json(
+            &serde_json::json!({
+                "account_id": uuid_account,
+                "user_id": "user_9f2c8b1e4a7d6c5b3a2f1e0d",
+                "rate_limit_warning": long_tail,
+            }),
+            "",
+        );
+        assert_eq!(usage.account_id.as_deref(), Some(uuid_account));
+        assert_eq!(usage.user_id.as_deref(), Some("user_9f2c8b1e4a7d6c5b3a2f1e0d"));
+        assert_eq!(usage.rate_limit_warning.as_deref(), Some(long_tail.as_str()));
     }
 
     #[test]
@@ -2440,5 +2175,106 @@ mod tests {
             }
             other => panic!("expected NetworkError on oversized non-HTML 200 body, got: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn non_2xx_error_body_over_64kib_content_length_and_chunked_preserves_full_diagnostics() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let head = "HEAD_SENTINEL_上游诊断路径=C:\\用户\\排障\\报错.log URL=https://gateway.example.test/backend-api/wham/usage?source=skydive&trace=中文查询 ";
+        let tail = " TAIL_SENTINEL_END_完整保留";
+        let pad_len = 131_072usize.saturating_sub(head.len() + tail.len());
+        let full_body = format!("{head}{}{tail}", "A".repeat(pad_len));
+        assert!(full_body.len() >= 131_072);
+
+        // 1) Content-Length > 64 KiB on P3 (`fetch_wham_usage`)
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let payload = full_body.clone();
+            let serve = async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await.unwrap();
+                let headers = format!(
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                sock.write_all(headers.as_bytes()).await.unwrap();
+                sock.write_all(payload.as_bytes()).await.unwrap();
+                let _ = sock.shutdown().await;
+            };
+            let cfg = CprClientConfig::new("cpr_test_key_b01").with_base_url(format!("http://{addr}"));
+            let client = CprHttpClient::new(cfg).unwrap();
+            let (res, ()) = tokio::join!(client.fetch_wham_usage(), serve);
+            let err = res.expect_err("500 must fail");
+            let rendered = err.to_string();
+            assert!(rendered.contains(head), "missing head sentinel: {}", &rendered[..rendered.len().min(300)]);
+            assert!(rendered.contains(tail), "missing tail sentinel");
+            assert!(rendered.contains("https://gateway.example.test/backend-api/wham/usage?source=skydive&trace=中文查询"));
+            assert!(rendered.len() >= full_body.len());
+        }
+
+        // 2) Transfer-Encoding: chunked > 64 KiB on P1 (`post_realtime_sd`)
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let payload = full_body.clone();
+            let serve = async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await.unwrap();
+                let headers = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                sock.write_all(headers.as_bytes()).await.unwrap();
+                for chunk in payload.as_bytes().chunks(16_384) {
+                    let size_line = format!("{:x}\r\n", chunk.len());
+                    sock.write_all(size_line.as_bytes()).await.unwrap();
+                    sock.write_all(chunk).await.unwrap();
+                    sock.write_all(b"\r\n").await.unwrap();
+                }
+                sock.write_all(b"0\r\n\r\n").await.unwrap();
+                let _ = sock.shutdown().await;
+            };
+            let cfg = CprClientConfig::new("cpr_test_key_b01").with_base_url(format!("http://{addr}"));
+            let client = CprHttpClient::new(cfg).unwrap();
+            let (res, ()) = tokio::join!(client.post_realtime_sd(br#"{"session":{"id":"s1"}}"#), serve);
+            let err = res.expect_err("chunked 500 must fail");
+            let rendered = err.to_string();
+            assert!(rendered.contains(head), "chunked missing head sentinel");
+            assert!(rendered.contains(tail), "chunked missing tail sentinel");
+            assert!(rendered.len() >= full_body.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn non_2xx_error_body_transport_error_is_surfaced_not_swallowed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serve = async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await.unwrap();
+            // Declare 4096 bytes but close immediately after a short partial prefix.
+            let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: 4096\r\nConnection: close\r\n\r\nPARTIAL_UPSTREAM_PREFIX";
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            let _ = sock.shutdown().await;
+        };
+        let cfg = CprClientConfig::new("cpr_test_key_b01").with_base_url(format!("http://{addr}"));
+        let client = CprHttpClient::new(cfg).unwrap();
+        let (res, ()) = tokio::join!(client.fetch_wham_usage(), serve);
+        let err = res.expect_err("truncated 500 must fail");
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains("PARTIAL_UPSTREAM_PREFIX"),
+            "partial error prefix was lost: {rendered}"
+        );
+        assert!(
+            rendered.contains("failed reading error body:"),
+            "stream read error was swallowed: {rendered}"
+        );
     }
 }

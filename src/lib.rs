@@ -7,8 +7,6 @@ pub mod bench;
 pub mod cli;
 #[cfg(feature = "byok")]
 pub mod config;
-#[cfg(feature = "byok")]
-pub mod connect;
 pub mod control;
 pub mod daemon;
 #[cfg(feature = "byok")]

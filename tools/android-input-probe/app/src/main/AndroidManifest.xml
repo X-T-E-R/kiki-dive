@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Kiki Android input probe fixture (test-only, not shipped with the product).
+
+  A plain foreground Activity that observes MotionEvents in dispatchTouchEvent.
+  No AccessibilityService, no permissions, no background components.
+  fullSensor lets the fixture be driven through 0/90/180/270 degree rotations.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.kikidive.inputprobe">
+
+    <uses-sdk
+        android:minSdkVersion="29"
+        android:targetSdkVersion="33" />
+
+    <application
+        android:allowBackup="false"
+        android:debuggable="true"
+        android:label="Kiki Input Probe"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+        <activity
+            android:name=".InputProbeActivity"
+            android:configChanges="orientation|screenSize|screenLayout"
+            android:exported="true"
+            android:screenOrientation="fullSensor"
+            android:windowSoftInputMode="stateAlwaysHidden|adjustResize">
+
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

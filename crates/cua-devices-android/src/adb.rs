@@ -686,6 +686,10 @@ pub struct ShellReceipt {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AndroidScreenState {
     pub awake: bool,
+    /// Independent display panel power state parsed from `Display Power: state=ON/OFF`
+    /// or `mScreenState=ON/OFF` (`None` when not present in `dumpsys power`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_on: Option<bool>,
     pub wakefulness: String,
     pub locked: bool,
     pub showing: Option<bool>,
@@ -944,11 +948,22 @@ pub fn build_shell_command(argv: &[String], root: bool) -> Result<String, Androi
     }
 }
 
-/// Encodes printable UTF-8 text safely for `adb shell input text`.
+/// Encodes printable ASCII text safely for `adb shell input text`.
+///
+/// Android's `InputShellCommand.sendText` calls `KeyCharacterMap.getEvents()` which returns
+/// `null` for non-ASCII / Unicode characters and throws a `NullPointerException` (exit 255).
+/// Reject non-ASCII deterministically before spawning `adb` so callers route through scrcpy's
+/// `SET_CLIPBOARD(paste=true)` control channel instead.
 pub fn encode_android_input_text(text: &str) -> Result<String, AndroidError> {
     if text.is_empty() {
         return Err(AndroidError::InvalidArguments(
             "text must not be empty".to_owned(),
+        ));
+    }
+    if !text.is_ascii() {
+        return Err(AndroidError::UnsupportedUnicodeText(
+            "adb shell input text only supports printable ASCII (0x20..=0x7E); enable scrcpy control channel for Chinese/Unicode text"
+                .to_owned(),
         ));
     }
     if text.bytes().any(|b| b < 0x20 || b == 0x7F) {
@@ -1093,6 +1108,29 @@ pub fn parse_wm_size(stdout: &str) -> Option<(u32, u32)> {
     override_size.or(physical)
 }
 
+/// Parses `SurfaceOrientation: <0|1|2|3>` (or `mCurrentOrientation=<0|1|2|3>`) into degrees
+/// (`0`, `90`, `180`, `270`).
+#[must_use]
+pub fn parse_surface_orientation_deg(text: &str) -> Option<u16> {
+    for needle in ["SurfaceOrientation:", "mCurrentOrientation=", "orientation="] {
+        if let Some(idx) = text.find(needle) {
+            let rest = text[idx + needle.len()..].trim_start();
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(code) = digits.parse::<u16>() {
+                return match code {
+                    0 => Some(0),
+                    1 => Some(90),
+                    2 => Some(180),
+                    3 => Some(270),
+                    90 | 180 | 270 => Some(code),
+                    _ => None,
+                };
+            }
+        }
+    }
+    None
+}
+
 /// Parses `dumpsys power`, `dumpsys window policy`, and `wm size` into [`AndroidScreenState`]
 /// (aligned with `kiki-phone/lib/phone-run.mjs:189-207`).
 #[must_use]
@@ -1102,13 +1140,27 @@ pub fn parse_android_screen_state(
     wm_size: &str,
     fallback_size: Option<(u32, u32)>,
 ) -> AndroidScreenState {
+    let screen_on = if let Some(dp) = extract_kv_alpha(power, "Display Power: state=") {
+        match dp.to_ascii_uppercase().as_str() {
+            "ON" => Some(true),
+            "OFF" | "DOZE" | "DOZING" => Some(false),
+            _ => None,
+        }
+    } else if let Some(ms) = extract_kv_alpha(power, "mScreenState=") {
+        match ms.to_ascii_uppercase().as_str() {
+            "ON" => Some(true),
+            "OFF" | "DOZE" | "DOZING" => Some(false),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
     let wakefulness = extract_kv_alpha(power, "mWakefulness=").unwrap_or_else(|| {
-        if power.contains("Display Power: state=ON") {
-            "Awake".to_owned()
-        } else if power.contains("Display Power: state=OFF") {
-            "Asleep".to_owned()
-        } else {
-            "Unknown".to_owned()
+        match screen_on {
+            Some(true) => "Awake".to_owned(),
+            Some(false) => "Asleep".to_owned(),
+            None => "Unknown".to_owned(),
         }
     });
     let awake = matches!(wakefulness.as_str(), "Awake" | "Dreaming");
@@ -1148,6 +1200,7 @@ pub fn parse_android_screen_state(
 
     AndroidScreenState {
         awake,
+        screen_on,
         wakefulness,
         locked,
         showing,
@@ -1486,6 +1539,16 @@ struct CachedSerial {
     at: Instant,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TemporaryImeChange {
+    pub original_ime: String,
+    pub temporary_ime: String,
+    /// `true` ONLY when this tool itself ran `ime enable <temporary_ime>` on an IME that
+    /// was previously disabled; when `false`, restoration switches back to `original_ime`
+    /// without disabling `temporary_ime`.
+    pub was_enabled_by_tool: bool,
+}
+
 /// Pure Rust Android ADB driver client covering lifecycle, hardware identity
 /// canonicalization, lockscreen/IME/shell, and Tier-S-gated accessibility tree.
 #[derive(Clone)]
@@ -1495,6 +1558,7 @@ pub struct AndroidAdbClient {
     custom_timeout: bool,
     serial_cache: Arc<RwLock<HashMap<(String, String), CachedSerial>>>,
     attached_usb_sessions: Arc<RwLock<BTreeSet<String>>>,
+    temporary_ime_changes: Arc<RwLock<HashMap<String, TemporaryImeChange>>>,
 }
 
 impl AndroidAdbClient {
@@ -1521,6 +1585,7 @@ impl AndroidAdbClient {
             custom_timeout: false,
             serial_cache: Arc::new(RwLock::new(HashMap::new())),
             attached_usb_sessions: Arc::new(RwLock::new(BTreeSet::new())),
+            temporary_ime_changes: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -2011,6 +2076,44 @@ impl AndroidAdbClient {
         })
     }
 
+    /// Queries the live Android build fingerprint/ID (`ro.build.fingerprint` falling back to `ro.build.id`).
+    pub async fn query_android_build(
+        &self,
+        serial: &str,
+        cancel: CancellationToken,
+    ) -> Result<String, AndroidError> {
+        let out = self
+            .run_raw_shell(serial, &["getprop", "ro.build.fingerprint"], cancel.clone())
+            .await?;
+        if out.succeeded() {
+            let fp = out.stdout_string().trim().to_owned();
+            if !fp.is_empty() {
+                return Ok(fp);
+            }
+        }
+        let id_out = self
+            .run_raw_shell(serial, &["getprop", "ro.build.id"], cancel)
+            .await?;
+        check_adb_exit(serial, "getprop ro.build.id", &id_out)?;
+        Ok(id_out.stdout_string().trim().to_owned())
+    }
+
+    /// Queries live logical display rotation in degrees (`0` / `90` / `180` / `270`) from
+    /// `dumpsys input` (`SurfaceOrientation:`). Returns `None` if unavailable.
+    pub async fn query_display_rotation(
+        &self,
+        serial: &str,
+        cancel: CancellationToken,
+    ) -> Result<Option<u16>, AndroidError> {
+        let out = self
+            .run_raw_shell(serial, &["dumpsys", "input"], cancel)
+            .await?;
+        if !out.succeeded() {
+            return Ok(None);
+        }
+        Ok(parse_surface_orientation_deg(&out.stdout_string()))
+    }
+
     /// Reads live power, awake, lockscreen, and secure-keyguard state.
     pub async fn screen_state(
         &self,
@@ -2308,6 +2411,163 @@ impl AndroidAdbClient {
         let out = self.run_raw_shell(serial, &[&cmd], cancel.clone()).await?;
         check_adb_exit(serial, "ime set", &out)?;
         self.query_ime(serial, cancel).await
+    }
+
+    /// Records that this tool temporarily switched `serial` from `original_ime` to
+    /// `temporary_ime` without having enabled `temporary_ime` itself (so restoration
+    /// switches back via `ime set` without disabling an already-enabled IME).
+    pub fn record_temporary_ime_change(
+        &self,
+        serial: &str,
+        original_ime: impl Into<String>,
+        temporary_ime: impl Into<String>,
+    ) {
+        self.record_temporary_ime_change_with_enabled(serial, original_ime, temporary_ime, false);
+    }
+
+    /// Records a temporary IME switch with explicit `was_enabled_by_tool` tracking.
+    pub fn record_temporary_ime_change_with_enabled(
+        &self,
+        serial: &str,
+        original_ime: impl Into<String>,
+        temporary_ime: impl Into<String>,
+        was_enabled_by_tool: bool,
+    ) {
+        self.temporary_ime_changes
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                serial.to_owned(),
+                TemporaryImeChange {
+                    original_ime: original_ime.into(),
+                    temporary_ime: temporary_ime.into(),
+                    was_enabled_by_tool,
+                },
+            );
+    }
+
+    /// Returns `true` if `serial` has an unrestored temporary IME change recorded by this tool.
+    #[must_use]
+    pub fn has_pending_temporary_ime_change(&self, serial: &str) -> bool {
+        self.temporary_ime_changes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(serial)
+    }
+
+    /// Restores ONLY a temporary IME change previously recorded by this tool on `serial`.
+    ///
+    /// - Zero ADB calls when this tool never changed the IME on `serial`.
+    /// - If the user already switched away from `temporary_ime`, clears the pending record
+    ///   and leaves the user's current IME untouched (`reason: "user_switched_ime"`).
+    /// - Prefers restoring the exact recorded `original_ime` (when installed) and disables
+    ///   ONLY `temporary_ime` after readback confirms the switch applied.
+    pub async fn ensure_clean_ime_if_tool_changed(
+        &self,
+        serial: &str,
+        cancel: CancellationToken,
+    ) -> Result<EnsureCleanImeOutcome, AndroidError> {
+        let pending = self
+            .temporary_ime_changes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(serial)
+            .cloned();
+        let Some(change) = pending else {
+            return Ok(EnsureCleanImeOutcome {
+                changed: false,
+                previous: String::new(),
+                current: String::new(),
+                restored: None,
+                reason: Some("no_tool_ime_change".to_owned()),
+            });
+        };
+
+        let ime = self.query_ime(serial, cancel.clone()).await?;
+        if ime.current != change.temporary_ime {
+            self.temporary_ime_changes
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(serial);
+            return Ok(EnsureCleanImeOutcome {
+                changed: false,
+                previous: ime.current.clone(),
+                current: ime.current,
+                restored: None,
+                reason: Some("user_switched_ime".to_owned()),
+            });
+        }
+
+        let target = if !change.original_ime.is_empty()
+            && ime.installed.iter().any(|id| id == &change.original_ime)
+        {
+            change.original_ime.clone()
+        } else if let Some(fallback) = ime
+            .installed
+            .iter()
+            .find(|id| *id != &change.temporary_ime && !is_adb_ime(id))
+            .cloned()
+        {
+            fallback
+        } else {
+            return Ok(EnsureCleanImeOutcome {
+                changed: false,
+                previous: ime.current.clone(),
+                current: ime.current,
+                restored: None,
+                reason: Some("no_alternative_ime".to_owned()),
+            });
+        };
+
+        let set_cmd = build_shell_command(
+            &["ime".to_owned(), "set".to_owned(), target.clone()],
+            false,
+        )?;
+        let set_out = self
+            .run_raw_shell(serial, &[&set_cmd], cancel.clone())
+            .await?;
+        check_adb_exit(serial, &format!("ime set {target}"), &set_out)?;
+
+        let readback = self.query_ime(serial, cancel.clone()).await?;
+        if readback.current != target {
+            return Ok(EnsureCleanImeOutcome {
+                changed: false,
+                previous: ime.current,
+                current: readback.current,
+                restored: None,
+                reason: Some("ime_switch_not_applied".to_owned()),
+            });
+        }
+
+        if change.was_enabled_by_tool {
+            let disable_cmd = build_shell_command(
+                &[
+                    "ime".to_owned(),
+                    "disable".to_owned(),
+                    change.temporary_ime.clone(),
+                ],
+                false,
+            )?;
+            let disable_out = self
+                .run_raw_shell(serial, &[&disable_cmd], cancel)
+                .await?;
+            check_adb_exit(
+                serial,
+                &format!("ime disable {}", change.temporary_ime),
+                &disable_out,
+            )?;
+        }
+        self.temporary_ime_changes
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(serial);
+        Ok(EnsureCleanImeOutcome {
+            changed: true,
+            previous: change.temporary_ime,
+            current: readback.current,
+            restored: Some(target),
+            reason: None,
+        })
     }
 
     /// Restores a native system IME if `AdbKeyboard`/`AdbIME` is currently active.

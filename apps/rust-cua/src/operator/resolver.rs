@@ -633,8 +633,7 @@ pub(crate) async fn discover_with_runtime(
     let adb_present = cua_devices_android::adb::AndroidAdbClient::discover(
         &cua_devices_android::adb::AdbDiscoveryOptions::default(),
     )
-    .is_some()
-        || cua_targets::AndroidPhoneAdapter::discover().is_some();
+    .is_some();
 
     let mut target_index: BTreeMap<String, usize> = BTreeMap::new();
     target_index.insert("local:desktop".to_owned(), 0);

@@ -2769,14 +2769,16 @@ address = "100.64.0.10:5900"
     };
     store.upsert_device(good_fqdn).expect("FQDN must be accepted");
 
-    // F08: Corrupted TOML error message MUST NOT echo secret line contents!
+    // F08: Corrupted TOML error message preserves the original `toml_edit` parse
+    // diagnostics (file path + offending line context) for local troubleshooting.
     let bad_toml_path = dir.path().join("broken.toml");
     std::fs::write(&bad_toml_path, "token = \"SUPER_SECRET_RAW_LINE\" ??? invalid\n").unwrap();
     let bad_store = TomlConfigDeviceStore::for_config_path(bad_toml_path);
     let parse_err = bad_store.load_devices().expect_err("broken toml errors");
+    let parse_err_text = parse_err.to_string();
     assert!(
-        !parse_err.to_string().contains("SUPER_SECRET_RAW_LINE"),
-        "sanitized TOML error MUST NOT echo raw file line: {parse_err}"
+        parse_err_text.contains("broken.toml") && parse_err_text.contains("SUPER_SECRET_RAW_LINE"),
+        "TOML parse error must preserve path and original syntax context: {parse_err_text}"
     );
 
     // F09: Runtime loads `[targets.devices.workstation]` with BOTH endpoints intact;

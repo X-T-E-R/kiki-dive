@@ -1,15 +1,19 @@
 //! Shared HTTP and image handling for the two visual model roles.
 use base64::{Engine, engine::general_purpose::STANDARD};
-use image::{ImageEncoder, RgbaImage, codecs::png::PngEncoder, imageops};
+use cua_contract::{PngCompression, PngFilter, ResizeFilter};
+use image::RgbaImage;
 use serde_json::{Value, json};
 
-use crate::models::{
-    ModelError, ProfileConfig,
-    brain::{
-        deepseek, openai_compat,
-        transport::{self, Transport},
+use crate::{
+    frame::{encode_png_rgba, fit_rgba_inside},
+    models::{
+        ModelError, ProfileConfig,
+        brain::{
+            deepseek, openai_compat,
+            transport::{self, Transport},
+        },
+        exchange::{bounded::request_timeout, usage::Billing},
     },
-    exchange::{bounded::request_timeout, usage::Billing},
 };
 
 #[derive(Clone)]
@@ -195,32 +199,15 @@ fn transport_error(err: reqwest::Error) -> ModelError {
 }
 
 pub fn png_url(frame: &RgbaImage, limit: u32) -> Result<(String, (u32, u32)), ModelError> {
-    let edge = frame.width().max(frame.height());
-    let resized;
-    let frame = if limit > 0 && edge > limit {
-        let scale = |n| (f64::from(n) * f64::from(limit) / f64::from(edge)).round() as u32;
-        resized = imageops::resize(
-            frame,
-            scale(frame.width()).max(1),
-            scale(frame.height()).max(1),
-            imageops::FilterType::Triangle,
-        );
-        &resized
-    } else {
-        frame
-    };
-    let mut encoded = Vec::new();
-    PngEncoder::new(&mut encoded)
-        .write_image(
-            frame,
-            frame.width(),
-            frame.height(),
-            image::ExtendedColorType::Rgba8,
-        )
+    let max_size = (limit > 0).then_some((limit, limit));
+    let resized = fit_rgba_inside(frame, max_size, ResizeFilter::FastBilinear)
+        .map_err(|_| ModelError::Config("Cannot resize observation for PNG".into()))?;
+    let target = resized.as_ref().unwrap_or(frame);
+    let encoded = encode_png_rgba(target, PngCompression::Fast, PngFilter::Sub)
         .map_err(|_| ModelError::Config("Cannot encode observation as PNG".into()))?;
     let mut data = String::from("data:image/png;base64,");
     STANDARD.encode_string(encoded, &mut data);
-    Ok((data, frame.dimensions()))
+    Ok((data, target.dimensions()))
 }
 
 #[cfg(test)]
@@ -311,5 +298,31 @@ mod tests {
             "meter must still settle post-response usage"
         );
         srv.abort();
+    }
+
+    #[test]
+    fn png_url_uses_fir_downscale_and_fast_sub_lossless_png() {
+        let mut src = RgbaImage::new(200, 100);
+        for (x, y, px) in src.enumerate_pixels_mut() {
+            *px = image::Rgba([(x % 256) as u8, (y % 256) as u8, 128, 255]);
+        }
+        let (url, dims) = png_url(&src, 100).expect("downscaled png_url");
+        assert_eq!(dims, (100, 50));
+        let b64 = url
+            .strip_prefix("data:image/png;base64,")
+            .expect("png data URL prefix");
+        let raw_png = STANDARD.decode(b64).expect("base64 decode");
+        assert!(raw_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let decoded = image::load_from_memory(&raw_png).expect("decode PNG");
+        assert_eq!((decoded.width(), decoded.height()), (100, 50));
+
+        // No-downscale path preserves exact lossless RGBA pixels.
+        let (full_url, full_dims) = png_url(&src, 400).expect("full png_url");
+        assert_eq!(full_dims, (200, 100));
+        let full_raw = STANDARD
+            .decode(full_url.strip_prefix("data:image/png;base64,").unwrap())
+            .unwrap();
+        let full_dec = image::load_from_memory(&full_raw).unwrap().to_rgba8();
+        assert_eq!(full_dec.as_raw(), src.as_raw());
     }
 }

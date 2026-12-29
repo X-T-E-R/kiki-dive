@@ -5,16 +5,88 @@
 //! On any error, ONLY the temporary file is removed; the existing target file
 //! is NEVER deleted before rename succeeds.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+/// Environment variable overriding the Kiki Dive home directory (highest priority).
+pub const KIKIDIVE_HOME_ENV: &str = "KIKIDIVE_HOME";
+/// Legacy environment variable overriding the Kiki Dive config directory.
+pub const RUSTCUA_CONFIG_DIR_ENV: &str = "RUSTCUA_CONFIG_DIR";
 /// Default user home directory name for Kiki Dive state and configuration.
 pub const HOME_DIR_NAME: &str = ".kikidive";
 /// Primary configuration TOML file name.
 pub const PRIMARY_CONFIG_FILE_NAME: &str = "config.toml";
 /// Legacy configuration TOML file name (read-only fallback and migration seed).
 pub const LEGACY_CONFIG_FILE_NAME: &str = "deskdive.toml";
+
+/// Legacy DeskDive configuration directory (`~/.config/deskdive`).
+#[must_use]
+pub fn legacy_config_dir() -> Option<PathBuf> {
+    std::env::home_dir().map(|home| home.join(".config").join("deskdive"))
+}
+
+/// Pure testable resolver for the Kiki Dive config directory:
+/// `KIKIDIVE_HOME` -> `RUSTCUA_CONFIG_DIR` -> `<home_dir>/.kikidive`.
+#[must_use]
+pub fn default_config_dir_with(
+    kikidive_home: Option<&str>,
+    rustcua_config_dir: Option<&str>,
+    home_dir: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(explicit) = kikidive_home.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(explicit));
+    }
+    if let Some(explicit) = rustcua_config_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(explicit));
+    }
+    home_dir.map(|home| home.join(HOME_DIR_NAME))
+}
+
+/// Resolves the default Kiki Dive configuration directory from process environment
+/// and standard-library `std::env::home_dir()`.
+#[must_use]
+pub fn default_config_dir() -> Option<PathBuf> {
+    default_config_dir_with(
+        std::env::var(KIKIDIVE_HOME_ENV).ok().as_deref(),
+        std::env::var(RUSTCUA_CONFIG_DIR_ENV).ok().as_deref(),
+        std::env::home_dir(),
+    )
+}
+
+/// Normalizes a configuration file path for cross-process identity comparison:
+/// resolves relative segments via `std::path::absolute`, canonicalizes the target
+/// (or its existing parent directory when the config file does not exist yet),
+/// and folds ASCII case on Windows.
+#[must_use]
+pub fn normalize_config_identity_path(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let resolved = fs::canonicalize(&abs).unwrap_or_else(|_| match (abs.parent(), abs.file_name()) {
+        (Some(parent), Some(name)) => fs::canonicalize(parent)
+            .map(|canon_parent| canon_parent.join(name))
+            .unwrap_or(abs),
+        _ => abs,
+    });
+    #[cfg(windows)]
+    {
+        PathBuf::from(resolved.to_string_lossy().to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        resolved
+    }
+}
+
+/// Returns the `<config_dir>/run` directory derived from a resolved configuration
+/// file path (falling back to `./run` if `config_path` has no parent).
+#[must_use]
+pub fn run_dir_for_config_path(config_path: &Path) -> PathBuf {
+    let base_dir = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    base_dir.join("run")
+}
 
 /// Pure helper returning `legacy_dir.join(filename)` when `config_dir.join(filename)`
 /// does not exist yet and `legacy_dir != config_dir`.
@@ -123,6 +195,29 @@ pub fn lock_path(path: &Path) -> io::Result<File> {
     Ok(lock)
 }
 
+/// Non-blocking variant of [`lock_path`] using standard-library `File::try_lock`.
+///
+/// Returns `Ok(Some(file))` when the exclusive lock was acquired, or `Ok(None)`
+/// if another handle currently holds `<path>.lock`.
+pub fn try_lock_path(path: &Path) -> io::Result<Option<File>> {
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        fs::create_dir_all(dir)?;
+    }
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(sibling(path, "lock"))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(lock)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(err)) => Err(err),
+    }
+}
+
 /// Write `bytes` to a brand-new sibling temporary file (`create_new(true)`),
 /// `sync_all()`, and atomically rename over `path`.
 ///
@@ -173,4 +268,81 @@ where
         replace_unlocked(path, updated.as_bytes())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_dir_precedence_and_trim() {
+        let home = PathBuf::from("/tmp/fake-home");
+        assert_eq!(
+            default_config_dir_with(Some(" /custom/kiki "), Some("/legacy/dir"), Some(home.clone())),
+            Some(PathBuf::from("/custom/kiki"))
+        );
+        assert_eq!(
+            default_config_dir_with(Some("   "), Some(" /legacy/dir "), Some(home.clone())),
+            Some(PathBuf::from("/legacy/dir"))
+        );
+        assert_eq!(
+            default_config_dir_with(None, Some(""), Some(home.clone())),
+            Some(home.join(HOME_DIR_NAME))
+        );
+        assert_eq!(default_config_dir_with(None, None, None), None);
+    }
+
+    #[test]
+    fn normalize_config_identity_handles_missing_file_parent_and_windows_case() {
+        let dir = std::env::temp_dir().join(format!("cua-atomic-id-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let direct = dir.join(PRIMARY_CONFIG_FILE_NAME);
+        let dotted = dir.join(".").join(PRIMARY_CONFIG_FILE_NAME);
+        let norm_a = normalize_config_identity_path(&direct);
+        let norm_b = normalize_config_identity_path(&dotted);
+        assert_eq!(
+            norm_a, norm_b,
+            "non-existent file in existing parent must normalize identically"
+        );
+
+        #[cfg(windows)]
+        {
+            let upper = PathBuf::from(direct.to_string_lossy().to_ascii_uppercase());
+            assert_eq!(
+                normalize_config_identity_path(&upper),
+                norm_a,
+                "Windows config identity must fold ASCII case"
+            );
+        }
+
+        assert_eq!(run_dir_for_config_path(&direct), dir.join("run"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_lock_path_blocks_second_owner_until_dropped() {
+        let dir = std::env::temp_dir().join(format!("cua-atomic-lock-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let target = dir.join("state.json");
+
+        let guard = try_lock_path(&target)
+            .expect("first try_lock succeeds")
+            .expect("lock must be free");
+        assert!(
+            try_lock_path(&target)
+                .expect("contended try_lock returns Ok(None)")
+                .is_none(),
+            "second lock attempt must report contended while first guard is held"
+        );
+        drop(guard);
+        assert!(
+            try_lock_path(&target)
+                .expect("reacquire after drop")
+                .is_some(),
+            "lock must be acquirable after guard drop"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

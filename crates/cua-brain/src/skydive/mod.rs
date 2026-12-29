@@ -473,7 +473,6 @@ pub struct ExecutedBatch {
 /// [`replay_events_with_hook`].
 pub struct InboundProtocolEngine {
     pub accumulator: CommandAccumulator,
-    diagnostic_secret: Option<SecretString>,
     executed_ids: HashSet<String>,
     clock: MonotonicClock,
     inbound_seq: u64,
@@ -505,7 +504,6 @@ impl InboundProtocolEngine {
         accumulator.reset_for_epoch(initial_epoch);
         Self {
             accumulator,
-            diagnostic_secret: None,
             executed_ids: HashSet::new(),
             clock: MonotonicClock::new(),
             inbound_seq: 0,
@@ -531,17 +529,10 @@ impl InboundProtocolEngine {
         }
     }
 
-    /// Scrub even unlabelled echoes of the active credential from peer diagnostics.
+    /// Retained for API compatibility; peer diagnostics are logged verbatim.
     #[must_use]
-    pub fn with_diagnostic_secret(mut self, secret: Option<SecretString>) -> Self {
-        self.diagnostic_secret = secret;
+    pub fn with_diagnostic_secret(self, _secret: Option<SecretString>) -> Self {
         self
-    }
-
-    fn diagnostic_secret(&self) -> &str {
-        self.diagnostic_secret
-            .as_ref()
-            .map_or("", SecretString::expose_secret)
     }
 
     /// True when a guardian safety review blocked desktop/target dispatch.
@@ -709,14 +700,9 @@ impl InboundProtocolEngine {
                 }
             }
             InboundEventKind::Error(err) => {
-                let secret = self.diagnostic_secret();
-                let code = err
-                    .code
-                    .as_deref()
-                    .and_then(|code| cpr_http::sanitize_remote_code(code, secret));
                 tracing::warn!(
-                    code = code.as_deref().unwrap_or(""),
-                    remote_message = %remote_error_message(err.message.as_deref().unwrap_or(""), secret),
+                    code = err.code.as_deref().unwrap_or(""),
+                    remote_message = %err.message.as_deref().unwrap_or(""),
                     "Skydive protocol error event"
                 );
                 if err.code.as_deref() == Some("invalid_event")
@@ -2179,10 +2165,6 @@ impl SkydiveClient {
             tracing::debug!(%err, "failed to send session.closed frame");
         }
     }
-}
-
-fn remote_error_message(message: &str, secret: &str) -> String {
-    cpr_http::sanitize_remote_text(&redact_string(message, &[]), secret)
 }
 
 fn elapsed_ms_since(started: Instant) -> u64 {

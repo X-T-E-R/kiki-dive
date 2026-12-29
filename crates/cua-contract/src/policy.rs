@@ -13,6 +13,10 @@ pub enum OperationMode {
     Isolated,
 }
 
+/// Default mouse-motion deadband (px) when `auto_yield` is enabled.
+/// Configurable freely, including `0` to disable deadband filtering.
+pub const DEFAULT_DEADBAND_PX: u32 = 48;
+
 /// User-first coexistence knobs. The user's hard preference is `preferred`
 /// operation mode with `auto_yield` disabled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,7 +32,7 @@ impl Default for CoexistencePolicy {
         Self {
             operation_mode: OperationMode::Preferred,
             auto_yield: false,
-            deadband_px: 6,
+            deadband_px: DEFAULT_DEADBAND_PX,
         }
     }
 }

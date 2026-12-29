@@ -31,6 +31,8 @@ pub use adapter::{
 };
 #[cfg(feature = "android")]
 pub use adapters::AndroidDeviceAdapter;
+#[cfg(feature = "android")]
+pub use adapters::android::{AndroidAdapterConfig, PhoneSessionHandle};
 #[cfg(feature = "rfb")]
 pub use adapters::RfbPveDeviceAdapter;
 #[cfg(feature = "uu-window")]

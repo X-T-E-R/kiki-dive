@@ -39,6 +39,9 @@ pub enum AndroidError {
     #[error("invalid arguments: {0}")]
     InvalidArguments(String),
 
+    #[error("unicode text input requires scrcpy control channel: {0}")]
+    UnsupportedUnicodeText(String),
+
     #[error("device '{target_id}' requires authorization: {reason}")]
     Unauthorized { target_id: String, reason: String },
 
@@ -71,6 +74,9 @@ pub enum AndroidError {
 
     #[error("transport error: {0}")]
     Transport(String),
+
+    #[error("device '{target_id}' is busy (owned by another configuration/session): {reason}")]
+    DeviceBusy { target_id: String, reason: String },
 
     #[error("scrcpy server asset not found: {0}")]
     AssetNotFound(String),
@@ -111,6 +117,9 @@ impl AndroidError {
                 timeout_ms,
             },
             Self::InvalidArguments(msg) => Self::InvalidArguments(redact_secret(&msg, secret)),
+            Self::UnsupportedUnicodeText(msg) => {
+                Self::UnsupportedUnicodeText(redact_secret(&msg, secret))
+            }
             Self::Unauthorized { target_id, reason } => Self::Unauthorized {
                 target_id: redact_secret(&target_id, secret),
                 reason: redact_secret(&reason, secret),
@@ -146,6 +155,10 @@ impl AndroidError {
             Self::Protocol(msg) => Self::Protocol(redact_secret(&msg, secret)),
             Self::ExecutionFailed(msg) => Self::ExecutionFailed(redact_secret(&msg, secret)),
             Self::Transport(msg) => Self::Transport(redact_secret(&msg, secret)),
+            Self::DeviceBusy { target_id, reason } => Self::DeviceBusy {
+                target_id: redact_secret(&target_id, secret),
+                reason: redact_secret(&reason, secret),
+            },
             Self::AssetNotFound(msg) => Self::AssetNotFound(redact_secret(&msg, secret)),
             Self::Io(err) => Self::Transport(redact_secret(&err.to_string(), secret)),
         }

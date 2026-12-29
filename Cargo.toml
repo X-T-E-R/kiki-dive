@@ -9,7 +9,6 @@ members = [
     "crates/cua-a11y/xa11y-macos",
     "crates/cua-a11y/xa11y-linux",
     "crates/cua-kiki-bridge",
-    "crates/cua-vision",
     "crates/cua-browser",
     "crates/cua-brain",
     "crates/cua-targets",
@@ -94,7 +93,6 @@ voice-hub = [
     "windows-sys/Win32_System_JobObjects",
 ]
 ego-service = ["dep:cua-browser"]
-vision = ["dep:cua-vision"]
 byok = [
     "cua-contract/delivery",
     "dep:clap",
@@ -145,7 +143,6 @@ cua-brain = { path = "crates/cua-brain", default-features = false, optional = tr
 cua-browser = { path = "crates/cua-browser", optional = true }
 cua-contract = { path = "crates/cua-contract" }
 cua-hud-overlay = { path = "crates/cua-hud-overlay", optional = true }
-cua-vision = { path = "crates/cua-vision", optional = true }
 fast_image_resize = { version = "6.2", features = ["only_u8x4", "rayon"] }
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 hound = { version = "3.5", optional = true }
@@ -253,6 +250,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.tiny-skia]
+opt-level = 3
+
+[profile.release.package.yuv]
 opt-level = 3
 
 [patch.crates-io]

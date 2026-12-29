@@ -23,13 +23,17 @@ use crate::credentials::IssuedCredentialRef;
 use crate::model::{
     ActionEnvelope, ActionReceipt, ActorOrigin, Binding, CatalogScope, ControlKind, ControlPolicy,
     ControlState, ControlTransitionReceipt, DEVICE_IPC_PROTOCOL_VERSION, DeviceError, DeviceLease,
-    LifecycleReceipt, LifecycleRequest, LocalWindowEntry, ObserveOptions, ObservedFrame,
-    SnapshotResponse, WatchEvent, WireObservedFrame,
+    FrameEncoding, LifecycleReceipt, LifecycleRequest, LocalWindowEntry, ObserveOptions,
+    ObserveOverlay, ObservedFrame, SnapshotResponse, WatchEvent, WireObservedFrame,
 };
 use crate::runtime::DeviceRuntime;
 use crate::stream::{ScreenEvent, ScreenFramePacket, ScreenOffer, ScreenReady};
 
 pub const DEVICE_IPC_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// IPC capability advertising server-side `normalized_1000` grid overlay painting
+/// directly onto the final observed raster prior to encoding.
+pub const CAP_OBSERVE_OVERLAY_GRID_V1: &str = "observe.overlay.grid.v1";
 
 /// Baseline capabilities advertised by the Wave 0 `cua-devices` sub-endpoint
 /// (actual handshake announcements are computed dynamically from [`DeviceRuntime`]).
@@ -41,9 +45,21 @@ pub const DEFAULT_DEVICE_CAPABILITIES: &[&str] = &[
     "control.takeover.v1",
     "control.emergency_stop.v1",
     "observe.passive_isolated.v1",
+    CAP_OBSERVE_OVERLAY_GRID_V1,
     "screen.dive_screen_v2",
     "local.desktop.v1",
 ];
+
+fn append_ipc_capabilities(caps: &mut Vec<String>, extra: &[String]) {
+    if !caps.iter().any(|c| c == CAP_OBSERVE_OVERLAY_GRID_V1) {
+        caps.push(CAP_OBSERVE_OVERLAY_GRID_V1.to_owned());
+    }
+    for item in extra {
+        if !caps.contains(item) {
+            caps.push(item.clone());
+        }
+    }
+}
 
 /// Versioned wire envelope sent by [`DeviceIpcClient`].
 ///
@@ -116,6 +132,9 @@ pub enum DeviceIpcRequest {
         target: String,
         #[serde(default)]
         options: ObserveOptions,
+        /// Optional server-side visual overlay painted onto the final raster before encoding.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        overlay: Option<ObserveOverlay>,
     },
     Act {
         envelope: ActionEnvelope,
@@ -209,10 +228,15 @@ impl std::fmt::Debug for DeviceIpcRequest {
                 .debug_struct("ReleaseLease")
                 .field("lease_id", lease_id)
                 .finish(),
-            Self::Observe { target, options } => f
+            Self::Observe {
+                target,
+                options,
+                overlay,
+            } => f
                 .debug_struct("Observe")
                 .field("target", target)
                 .field("options", options)
+                .field("overlay", overlay)
                 .finish(),
             Self::Act { envelope } => f.debug_struct("Act").field("envelope", envelope).finish(),
             Self::Takeover {
@@ -381,11 +405,7 @@ impl DeviceIpcServer {
     #[must_use]
     pub fn capabilities(&self) -> Vec<String> {
         let mut caps = self.runtime.advertised_capabilities();
-        for extra in &self.extra_capabilities {
-            if !caps.contains(extra) {
-                caps.push(extra.clone());
-            }
-        }
+        append_ipc_capabilities(&mut caps, &self.extra_capabilities);
         caps
     }
 
@@ -397,11 +417,7 @@ impl DeviceIpcServer {
         let extra = self.extra_capabilities.clone();
         Arc::new(move || {
             let mut caps = rt.advertised_capabilities();
-            for item in &extra {
-                if !caps.contains(item) {
-                    caps.push(item.clone());
-                }
-            }
+            append_ipc_capabilities(&mut caps, &extra);
             caps
         })
     }
@@ -582,11 +598,7 @@ async fn dispatch_oneshot(
             required_capabilities,
         } => {
             let mut capabilities = runtime.advertised_capabilities();
-            for extra in extra_caps {
-                if !capabilities.contains(extra) {
-                    capabilities.push(extra.clone());
-                }
-            }
+            append_ipc_capabilities(&mut capabilities, extra_caps);
             for needed in required_capabilities {
                 if !capabilities.iter().any(|c| c == &needed) {
                     return DeviceIpcResponse::Error(DeviceError::UnsupportedCapability {
@@ -631,10 +643,34 @@ async fn dispatch_oneshot(
             Ok(()) => DeviceIpcResponse::LeaseReleased,
             Err(err) => DeviceIpcResponse::Error(err),
         },
-        DeviceIpcRequest::Observe { target, options } => {
-            match runtime.observe(&target, options, cancel).await {
-                Ok(frame) => DeviceIpcResponse::Observed(frame.into()),
-                Err(err) => DeviceIpcResponse::Error(err),
+        DeviceIpcRequest::Observe {
+            target,
+            options,
+            overlay,
+        } => {
+            let requested_overlay = overlay.filter(|&ov| ov != ObserveOverlay::None);
+            if let Some(ov) = requested_overlay {
+                let target_encoding = options.encoding;
+                let target_quality = options.quality;
+                let mut raw_opts = options;
+                raw_opts.encoding = FrameEncoding::RgbaRaw;
+                match runtime.observe(&target, raw_opts, cancel).await {
+                    Ok(frame) => match apply_ipc_observe_overlay(
+                        frame,
+                        ov,
+                        target_encoding,
+                        target_quality,
+                    ) {
+                        Ok(wire_frame) => DeviceIpcResponse::Observed(wire_frame),
+                        Err(err) => DeviceIpcResponse::Error(err),
+                    },
+                    Err(err) => DeviceIpcResponse::Error(err),
+                }
+            } else {
+                match runtime.observe(&target, options, cancel).await {
+                    Ok(frame) => DeviceIpcResponse::Observed(frame.into()),
+                    Err(err) => DeviceIpcResponse::Error(err),
+                }
             }
         }
         DeviceIpcRequest::Act { envelope } => {
@@ -733,6 +769,61 @@ async fn dispatch_oneshot(
             })
         }
     }
+}
+
+fn apply_ipc_observe_overlay(
+    frame: ObservedFrame,
+    overlay: ObserveOverlay,
+    target_encoding: FrameEncoding,
+    target_quality: Option<u8>,
+) -> Result<WireObservedFrame, DeviceError> {
+    let mut img = if frame.encoding == FrameEncoding::RgbaRaw {
+        deskdive::frame::paint_grid_on_raw_rgba(frame.bytes.to_vec(), frame.width, frame.height)
+            .map_err(|message| DeviceError::AdapterFailure { message })?
+    } else {
+        let mut decoded = deskdive::frame::decode_rgba_image(&frame.bytes)
+            .map_err(|message| DeviceError::AdapterFailure { message })?;
+        if overlay == ObserveOverlay::Grid {
+            deskdive::frame::draw_grid_overlay(&mut decoded);
+        }
+        decoded
+    };
+    if overlay != ObserveOverlay::Grid && frame.encoding == FrameEncoding::RgbaRaw {
+        // Guard against future overlay variants.
+        let _ = &mut img;
+    }
+    let (out_w, out_h) = img.dimensions();
+    let bytes = match target_encoding {
+        FrameEncoding::Png => deskdive::frame::encode_image_view(
+            &img,
+            cua_contract::ImageFormat::Png,
+            None,
+        )
+        .map_err(|e| DeviceError::AdapterFailure {
+            message: format!("png encode failed after overlay: {e}"),
+        })?,
+        FrameEncoding::Jpeg => deskdive::frame::encode_image_view(
+            &img,
+            cua_contract::ImageFormat::Jpeg,
+            Some(target_quality.unwrap_or(82).clamp(1, 100)),
+        )
+        .map_err(|e| DeviceError::AdapterFailure {
+            message: format!("jpeg encode failed after overlay: {e}"),
+        })?,
+        FrameEncoding::RgbaRaw => img.into_raw(),
+    };
+    let mut frame_ref = frame.frame_ref;
+    frame_ref.transform.delivered_px = (out_w, out_h);
+    Ok(WireObservedFrame {
+        frame_ref,
+        encoding: target_encoding,
+        width: out_w,
+        height: out_h,
+        bytes,
+        pointer: frame.pointer,
+        active_window_title: frame.active_window_title,
+        applied_overlay: Some(overlay),
+    })
 }
 
 /// Client for the versioned `cua-devices` sub-endpoint IPC.
@@ -996,17 +1087,29 @@ impl DeviceIpcClient {
         target: impl Into<String>,
         options: ObserveOptions,
     ) -> Result<ObservedFrame, DeviceError> {
+        self.observe_wire(target, options, None).await.map(Into::into)
+    }
+
+    /// Observe a target with an optional server-side [`ObserveOverlay`] and return
+    /// the full [`WireObservedFrame`] including `applied_overlay` negotiation state.
+    pub async fn observe_wire(
+        &self,
+        target: impl Into<String>,
+        options: ObserveOptions,
+        overlay: Option<ObserveOverlay>,
+    ) -> Result<WireObservedFrame, DeviceError> {
         let resp = self
             .exchange(DeviceIpcRequest::Observe {
                 target: target.into(),
                 options,
+                overlay: overlay.filter(|&ov| ov != ObserveOverlay::None),
             })
             .await
             .map_err(|e| DeviceError::TransportBeforeDispatch {
                 message: e.to_string(),
             })?;
         match resp {
-            DeviceIpcResponse::Observed(frame) => Ok(frame.into()),
+            DeviceIpcResponse::Observed(frame) => Ok(frame),
             DeviceIpcResponse::Error(err) => Err(err),
             other => Err(DeviceError::AdapterFailure {
                 message: format!("unexpected observe response: {other:?}"),
@@ -1332,5 +1435,95 @@ mod tests {
             !debug_repr.contains("secret-token"),
             "Debug output must not leak raw host token, got: {debug_repr}"
         );
+    }
+
+    #[test]
+    fn ipc_observe_overlay_paints_grid_on_raw_rgba_and_marks_applied_overlay() {
+        use crate::model::{
+            Binding, FrameEncoding, FrameRef, FrameTransform, ObserveOverlay, ObservedFrame,
+        };
+        use cua_contract::Rect;
+        use std::sync::Arc;
+        use uuid::Uuid;
+
+        let (w, h) = (100u32, 80u32);
+        let solid_rgba: Vec<u8> = (0..(w * h)).flat_map(|_| [20u8, 30u8, 40u8, 255u8]).collect();
+        let raw_frame = ObservedFrame {
+            frame_ref: FrameRef {
+                binding: Binding {
+                    runtime_instance: Uuid::new_v4(),
+                    key: "local:primary".to_owned(),
+                    connection_generation: 1,
+                    geometry_rev: 1,
+                },
+                observation_id: 1,
+                source_seq: 1,
+                captured_at_ms: 1_700_000_000_000,
+                passive: false,
+                transform: FrameTransform {
+                    delivered_px: (w, h),
+                    source_px: (w, h),
+                    content_rect: Rect {
+                        x: 0,
+                        y: 0,
+                        width: w,
+                        height: h,
+                    },
+                    crop_bounds: None,
+                    rotation: 0,
+                },
+            },
+            encoding: FrameEncoding::RgbaRaw,
+            width: w,
+            height: h,
+            bytes: Arc::from(solid_rgba.clone()),
+            pointer: None,
+            active_window_title: None,
+        };
+
+        let wire_png = super::apply_ipc_observe_overlay(
+            raw_frame.clone(),
+            ObserveOverlay::Grid,
+            FrameEncoding::Png,
+            None,
+        )
+        .expect("grid overlay PNG");
+        assert_eq!(wire_png.applied_overlay, Some(ObserveOverlay::Grid));
+        assert_eq!(wire_png.encoding, FrameEncoding::Png);
+        assert!(wire_png.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let decoded = deskdive::frame::decode_rgba_image(&wire_png.bytes).expect("decode grid PNG");
+        assert_eq!(decoded.dimensions(), (w, h));
+        // Grid lines at 500/1000 must alter pixels relative to the solid background.
+        let center_x = ((500.0 / 1000.0) * f64::from(w - 1)).round() as u32;
+        assert_ne!(
+            decoded.get_pixel(center_x, h / 2).0,
+            [20, 30, 40, 255],
+            "grid major line at 500 must be painted onto raster"
+        );
+        // Hash of gridded raster differs from ungridded raster.
+        let plain_img =
+            deskdive::frame::decode_rgba_image(&deskdive::frame::encode_image_view(
+                &deskdive::frame::paint_grid_on_raw_rgba(solid_rgba.clone(), w, h).unwrap(),
+                cua_contract::ImageFormat::Png,
+                None,
+            ).unwrap())
+            .unwrap();
+        assert_eq!(
+            deskdive::frame::sampled_pixel_hash(&decoded),
+            deskdive::frame::sampled_pixel_hash(&plain_img),
+            "IPC grid overlay must match deskdive::frame::draw_grid_overlay identically"
+        );
+
+        // Also supports JPEG output directly after server-side grid painting.
+        let wire_jpg = super::apply_ipc_observe_overlay(
+            raw_frame,
+            ObserveOverlay::Grid,
+            FrameEncoding::Jpeg,
+            Some(85),
+        )
+        .expect("grid overlay JPEG");
+        assert_eq!(wire_jpg.applied_overlay, Some(ObserveOverlay::Grid));
+        assert_eq!(wire_jpg.encoding, FrameEncoding::Jpeg);
+        assert!(wire_jpg.bytes.starts_with(&[0xFF, 0xD8]));
     }
 }

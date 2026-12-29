@@ -47,7 +47,8 @@ pub use mcp_pool::{
 pub use phone::{
     AdbCommandOutput, AdbExecutor, AndroidDeviceRecord, AndroidPhoneAdapter, PHONE_DEVICES_TOOL,
     PHONE_KEYEVENT_TOOL, PHONE_SCREENSHOT_TOOL, PHONE_SWIPE_TOOL, PHONE_TAP_TOOL, PHONE_TEXT_TOOL,
-    PhoneScreenshot, SystemAdbExecutor, discover_adb_path, parse_adb_devices_l,
+    PhoneActionReceipt, PhoneRuntimeBridge, PhoneScreenshot, SystemAdbExecutor, discover_adb_path,
+    parse_adb_devices_l,
     validate_android_serial,
 };
 pub use remote::{
@@ -266,6 +267,9 @@ pub enum TargetError {
     #[error("invalid arguments: {0}")]
     InvalidArguments(String),
 
+    #[error("unicode text input requires scrcpy control channel: {0}")]
+    UnsupportedUnicodeText(String),
+
     #[error("target not found: {target_id}")]
     NotFound { target_id: String },
 
@@ -322,6 +326,7 @@ impl TargetError {
     pub const fn code(&self) -> &'static str {
         match self {
             Self::InvalidArguments(_) => "invalid_arguments",
+            Self::UnsupportedUnicodeText(_) => "unicode_input_requires_scrcpy",
             Self::NotFound { .. } => "target_not_found",
             Self::HumanTakeover { .. } => "human_takeover_active",
             Self::Unauthorized { .. } => "target_unauthorized",
@@ -354,6 +359,9 @@ impl TargetError {
     pub fn for_people(&self) -> String {
         let (told, said) = match self {
             Self::InvalidArguments(said) => ("填写的内容不对", said),
+            Self::UnsupportedUnicodeText(said) => {
+                ("当前连接不支持输入中文或特殊字符，需要启用 scrcpy 控制通道", said)
+            }
             Self::NotFound { target_id } => ("没有找到", target_id),
             Self::HumanTakeover { .. } => return "有人正在操作它，结束后才能继续。".to_owned(),
             Self::Unauthorized { reason, .. } => ("那边还没有允许控制", reason),

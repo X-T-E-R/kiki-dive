@@ -1508,8 +1508,10 @@ dependencies = [
  "cua-devices-remote",
  "cua-screen-wire",
  "deskdive",
+ "fast_image_resize",
  "futures",
  "image",
+ "jpeg-encoder",
  "parking_lot",
  "rmp-serde",
  "serde",
@@ -1544,7 +1546,7 @@ dependencies = [
  "tracing",
  "uuid",
  "windows-sys 0.101.0",
- "yuvutils-rs",
+ "yuv",
 ]
 
 [[package]]
@@ -1627,6 +1629,7 @@ dependencies = [
  "cua-browser",
  "cua-contract",
  "cua-devices",
+ "cua-devices-remote",
  "fast_image_resize",
  "futures",
  "http",
@@ -1663,24 +1666,6 @@ dependencies = [
  "tokio-util",
  "windows 0.101.0",
  "windows-core 0.101.0",
-]
-
-[[package]]
-name = "cua-vision"
-version = "0.1.0"
-dependencies = [
- "base64 0.23.1",
- "image",
- "libc",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "uuid",
- "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -1872,7 +1857,6 @@ dependencies = [
  "cua-browser",
  "cua-contract",
  "cua-hud-overlay",
- "cua-vision",
  "fast_image_resize",
  "foreign-types",
  "futures",
@@ -5695,7 +5679,7 @@ dependencies = [
  "windows-capture",
  "windows-sys 0.101.0",
  "xxhash-rust",
- "yuvutils-rs",
+ "yuv",
 ]
 
 [[package]]
@@ -8653,10 +8637,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "yuvutils-rs"
-version = "0.8.3"
+name = "yuv"
+version = "0.8.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b699b6503cd14c70b258eaffedd7ada5a781ea23206eeb9066736b99ba37af1"
+checksum = "617aa725cf8a3c24f6d1664de9f8f778335e82c07f3e6ecf5630cb7bf2df8810"
 dependencies = [
  "num-traits",
 ]

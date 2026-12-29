@@ -511,6 +511,31 @@ impl DeviceStore for TomlConfigDeviceStore {
                     }
                 }
             }
+            let mut metadata = BTreeMap::new();
+            if let Some(meta_tbl) = tbl.get("metadata").and_then(Item::as_table_like) {
+                for (mk, mitem) in meta_tbl.iter() {
+                    let Some(val) = mitem.as_value() else {
+                        continue;
+                    };
+                    let rendered = if let Some(s) = val.as_str() {
+                        s.to_owned()
+                    } else if let Some(b) = val.as_bool() {
+                        b.to_string()
+                    } else if let Some(n) = val.as_integer() {
+                        n.to_string()
+                    } else if let Some(f) = val.as_float() {
+                        f.to_string()
+                    } else if let Some(arr) = val.as_array() {
+                        arr.iter()
+                            .filter_map(|x| x.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    } else {
+                        continue;
+                    };
+                    metadata.insert(mk.to_owned(), rendered);
+                }
+            }
             out.push(SavedDeviceRecord {
                 key,
                 table_key: Some(id.to_owned()),
@@ -520,7 +545,7 @@ impl DeviceStore for TomlConfigDeviceStore {
                 provider,
                 resource_id,
                 endpoints,
-                metadata: BTreeMap::new(),
+                metadata,
             });
         }
         Ok(out)
@@ -635,6 +660,15 @@ impl DeviceStore for TomlConfigDeviceStore {
             entry.insert("extra_endpoints", Item::Value(Value::Array(arr)));
         } else {
             entry.remove("extra_endpoints");
+        }
+        if !record.metadata.is_empty() {
+            let mut meta_tbl = Table::new();
+            for (mk, mv) in &record.metadata {
+                meta_tbl.insert(mk, Item::Value(Value::from(mv.as_str())));
+            }
+            entry.insert("metadata", Item::Table(meta_tbl));
+        } else {
+            entry.remove("metadata");
         }
 
         atomic_file::replace_unlocked(&self.config_path, doc.to_string().as_bytes()).map_err(|e| {

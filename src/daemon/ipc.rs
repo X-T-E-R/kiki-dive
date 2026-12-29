@@ -1456,6 +1456,12 @@ impl CoreDaemonServer {
                 Ok(()) => CoreIpcResponse::Accepted,
                 Err(error) => core_error_response(error),
             },
+            #[cfg(not(feature = "byok"))]
+            #[allow(unreachable_patterns)]
+            _ => CoreIpcResponse::Error {
+                code: IpcErrorCode::ControlUnavailable,
+                message: "DesktopDirect is served by the Form B daemon".into(),
+            },
         }
     }
 

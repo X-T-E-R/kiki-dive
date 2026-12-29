@@ -7,7 +7,7 @@
  *   - Framing: `u32 BE` byte-length prefix + `rmp_serde::to_vec_named` MessagePack Named Map
  *   - Bounds: `MAX_REQUEST_BYTES = 1 MiB`, `MAX_RESPONSE_BYTES = 64 MiB`
  *   - Discovery: `KIKI_DIVE_DEVICE_IPC_ENDPOINT` -> `KIKI_DIVE_DEVICE_RUNTIME_FILE`
- *     -> `<configDir>/run/device-ipc.runtime.json` (default `~/.kikidive/run/device-ipc.runtime.json`)
+ *     -> `<configDir>/run/device-ipc.runtime.json` (`KIKIDIVE_HOME` -> `RUSTCUA_CONFIG_DIR` -> `~/.kikidive`)
  *   - Cancellation (F07): `AbortSignal` immediately destroys the underlying socket -> peer EOF
  *   - Delivery safety (F05): pre-send errors (`transport_before_dispatch`) may reload runtime.json
  *     and retry once on a restarted daemon; post-send mutating errors (`delivery_unknown_after_send`)
@@ -24,20 +24,18 @@ import {
   DeviceIpcError,
   parseDeviceIpcError,
 } from './device-runtime-adapter.mjs';
+import {
+  DecodeError,
+  Decoder,
+  Encoder,
+  ExtData,
+  ExtensionCodec,
+} from './vendor/msgpack-3.1.3.mjs';
 
 export const MAX_REQUEST_BYTES = 1024 * 1024; // 1 MiB (`src/daemon/ipc.rs:1030`)
 export const MAX_RESPONSE_BYTES = 64 * 1024 * 1024; // 64 MiB (`src/daemon/ipc.rs:1031`)
 export const DEFAULT_DEVICE_IPC_TIMEOUT_MS = 15_000; // 15s (`crates/cua-devices/src/ipc.rs:31`)
 export const DEFAULT_CREDENTIAL_TTL_MS = 120_000;
-
-const MAX_MSGPACK_DEPTH = 128;
-const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
-const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
-const MAX_UINT64 = 0xffffffffffffffffn;
-const MIN_INT64 = -0x8000000000000000n;
-
-const TEXT_ENCODER = new TextEncoder();
-const TEXT_DECODER = new TextDecoder('utf-8', { fatal: true });
 
 const RECONNECTABLE_ERR_CODES = new Set([
   'ENOENT',
@@ -63,613 +61,401 @@ const MUTATING_IPC_OPS = new Set([
   'window_action',
 ]);
 
-const SECRET_KV_RE = /(["']?(?:secret|host_token|hostToken|password|vncPassword|pairingCode|pairCode|ticket|rfbTicket|apiKey|busToken)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;\}\]]+)/gi;
-
-const DIAGNOSTIC_TEXT_KEYS = new Set([
-  'message',
-  'error_message',
-  'errorMessage',
-  'reason',
-  'cause',
-  'detail',
-  'details',
-  'stderr',
-  'stdout',
-  'description',
-  'diagnostic',
-  'diagnostics',
-]);
-
 /**
- * Redact known secret values (any non-empty string, including short 1-2 char secrets)
- * and secret-looking key/value pairs from diagnostics.
+ * Local diagnostic text pass-through (no regex rewriting or truncation).
  */
-export function redactIpcDiagnostic(rawMessage, sensitiveValues = []) {
-  let out = typeof rawMessage === 'string' ? rawMessage : String(rawMessage ?? '');
-  if (!out) return '';
-  if (Array.isArray(sensitiveValues) && sensitiveValues.length > 0) {
-    const ordered = Array.from(
-      new Set(sensitiveValues.filter((v) => typeof v === 'string' && v.length > 0)),
-    ).sort((a, b) => b.length - a.length);
-    for (const val of ordered) {
-      out = out.split(val).join('[REDACTED]');
-    }
-  }
-  out = out.replace(SECRET_KV_RE, '$1[REDACTED]');
-  return out;
+export function redactIpcDiagnostic(rawMessage) {
+  return typeof rawMessage === 'string' ? rawMessage : String(rawMessage ?? '');
 }
 
 /**
- * Recursively redact diagnostic string fields in structured IPC payloads/receipts
- * based on DTO field semantics (`ConnectionState.reason`, `CapabilityState.blocked_by`,
- * `LifecycleReceipt.error_message`, `ActionReceipt.error_message`, `DeviceError.*`, etc.)
- * without mutating execution identifiers (`key`/`target_key`/`id`/`name`/`codec`),
- * structured codes, or binary buffers (`Uint8Array` / `ArrayBuffer`).
+ * Local diagnostic payload pass-through (preserves exact decoded keys, prototype, and values).
  */
-export function redactDiagnosticPayload(value, sensitiveValues = [], depth = 0, inDiagnosticField = false) {
-  if (depth > 16 || value === null || value === undefined) return value;
-  if (typeof value === 'string') {
-    return inDiagnosticField ? redactIpcDiagnostic(value, sensitiveValues) : value;
-  }
-  if (typeof value !== 'object') return value;
-  if (value instanceof Uint8Array || ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return value;
-  if (Array.isArray(value)) {
-    return value.map((item) => redactDiagnosticPayload(item, sensitiveValues, depth + 1, inDiagnosticField));
-  }
-  const out = {};
-  for (const [k, v] of Object.entries(value)) {
-    if (k === 'code' || k === 'error_code' || k === 'status' || k === 'op' || k === 'delivery_status' || k === 'outcome') {
-      out[k] = v;
-      continue;
-    }
-    const isDiagField = inDiagnosticField || DIAGNOSTIC_TEXT_KEYS.has(k) || k === 'blocked_by';
-    out[k] = redactDiagnosticPayload(v, sensitiveValues, depth + 1, isDiagField);
-  }
-  return out;
+export function redactDiagnosticPayload(value) {
+  return value;
 }
 
-// ── Pure ESM MessagePack Codec (rmp_serde::to_vec_named compatible) ──────────
+// ── MessagePack Codec (`@msgpack/msgpack@3.1.3` vendored, rmp_serde::to_vec_named compatible) ──
 
-class MsgPackWriter {
-  constructor(initialCapacity = 512) {
-    this.buf = new Uint8Array(initialCapacity);
-    this.view = new DataView(this.buf.buffer);
-    this.offset = 0;
+const MAX_MSGPACK_DEPTH = 128;
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
+const MAX_UINT64 = 0xffffffffffffffffn;
+const MIN_INT64 = -0x8000000000000000n;
+const MAX_UINT32 = 0xffffffff;
+const MIN_INT32 = -0x80000000;
+const STRICT_TEXT_DECODER = new TextDecoder('utf-8', { fatal: true });
+const PROTO_KEY = Symbol('msgpack.__proto__');
+
+function isArrayBufferLike(value) {
+  return value instanceof ArrayBuffer
+    || (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer);
+}
+
+function isBinaryLike(value) {
+  return isArrayBufferLike(value) || ArrayBuffer.isView(value);
+}
+
+function toUint8ArrayView(input) {
+  if (input instanceof ArrayBuffer) return new Uint8Array(input);
+  if (ArrayBuffer.isView(input)) {
+    return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
   }
-
-  ensure(extra) {
-    const needed = this.offset + extra;
-    if (needed <= this.buf.byteLength) return;
-    let nextCap = this.buf.byteLength;
-    while (nextCap < needed) {
-      nextCap = Math.min(nextCap * 2, Math.max(needed, nextCap + 4 * 1024 * 1024));
-    }
-    const next = new Uint8Array(nextCap);
-    next.set(this.buf.subarray(0, this.offset), 0);
-    this.buf = next;
-    this.view = new DataView(this.buf.buffer);
+  if (typeof SharedArrayBuffer !== 'undefined' && input instanceof SharedArrayBuffer) {
+    return new Uint8Array(input);
   }
+  return null;
+}
 
-  writeU8(v) {
-    this.ensure(1);
-    this.buf[this.offset++] = v & 0xff;
-  }
-
-  writeU16(v) {
-    this.ensure(2);
-    this.view.setUint16(this.offset, v, false);
-    this.offset += 2;
-  }
-
-  writeU32(v) {
-    this.ensure(4);
-    this.view.setUint32(this.offset, v, false);
-    this.offset += 4;
-  }
-
-  writeU64(v) {
-    this.ensure(8);
-    this.view.setBigUint64(this.offset, v, false);
-    this.offset += 8;
-  }
-
-  writeI8(v) {
-    this.ensure(1);
-    this.view.setInt8(this.offset, v);
-    this.offset += 1;
-  }
-
-  writeI16(v) {
-    this.ensure(2);
-    this.view.setInt16(this.offset, v, false);
-    this.offset += 2;
-  }
-
-  writeI32(v) {
-    this.ensure(4);
-    this.view.setInt32(this.offset, v, false);
-    this.offset += 4;
-  }
-
-  writeI64(v) {
-    this.ensure(8);
-    this.view.setBigInt64(this.offset, v, false);
-    this.offset += 8;
-  }
-
-  writeF64(v) {
-    this.ensure(8);
-    this.view.setFloat64(this.offset, v, false);
-    this.offset += 8;
-  }
-
-  writeBytes(bytes) {
-    this.ensure(bytes.byteLength);
-    this.buf.set(bytes, this.offset);
-    this.offset += bytes.byteLength;
-  }
-
-  writeString(str) {
-    const encoded = TEXT_ENCODER.encode(str);
-    const len = encoded.byteLength;
-    if (len <= 0x1f) {
-      this.writeU8(0xa0 | len);
-    } else if (len <= 0xff) {
-      this.writeU8(0xd9);
-      this.writeU8(len);
-    } else if (len <= 0xffff) {
-      this.writeU8(0xda);
-      this.writeU16(len);
-    } else if (len <= 0xffffffff) {
-      this.writeU8(0xdb);
-      this.writeU32(len);
-    } else {
-      throw new DeviceIpcError('invalid_msgpack_encode', `String exceeds u32 length: ${len}`);
-    }
-    this.writeBytes(encoded);
-  }
-
-  writeBinary(bytes) {
-    const len = bytes.byteLength;
-    if (len <= 0xff) {
-      this.writeU8(0xc4);
-      this.writeU8(len);
-    } else if (len <= 0xffff) {
-      this.writeU8(0xc5);
-      this.writeU16(len);
-    } else if (len <= 0xffffffff) {
-      this.writeU8(0xc6);
-      this.writeU32(len);
-    } else {
-      throw new DeviceIpcError('invalid_msgpack_encode', `Binary exceeds u32 length: ${len}`);
-    }
-    this.writeBytes(bytes);
-  }
-
-  writeIntNumber(v) {
-    if (v >= 0) {
-      if (v <= 0x7f) {
-        this.writeU8(v);
-      } else if (v <= 0xff) {
-        this.writeU8(0xcc);
-        this.writeU8(v);
-      } else if (v <= 0xffff) {
-        this.writeU8(0xcd);
-        this.writeU16(v);
-      } else if (v <= 0xffffffff) {
-        this.writeU8(0xce);
-        this.writeU32(v);
-      } else {
-        this.writeU8(0xcf);
-        this.writeU64(BigInt(v));
+class CompatExtensionCodec extends ExtensionCodec {
+  tryToEncode(object) {
+    if (object instanceof ExtData) return object;
+    if (
+      object
+      && typeof object === 'object'
+      && !Array.isArray(object)
+      && !ArrayBuffer.isView(object)
+      && !isArrayBufferLike(object)
+    ) {
+      const keys = Object.keys(object);
+      if (
+        keys.length === 2
+        && keys.includes('extType')
+        && keys.includes('data')
+        && Number.isInteger(object.extType)
+        && object.extType >= -128
+        && object.extType <= 127
+        && isBinaryLike(object.data)
+      ) {
+        const bytes = ArrayBuffer.isView(object.data)
+          ? new Uint8Array(object.data.buffer, object.data.byteOffset, object.data.byteLength)
+          : new Uint8Array(object.data);
+        return new ExtData(object.extType, bytes);
       }
-      return;
     }
-    if (v >= -32) {
-      this.writeU8(v & 0xff);
-    } else if (v >= -128) {
-      this.writeU8(0xd0);
-      this.writeI8(v);
-    } else if (v >= -32768) {
-      this.writeU8(0xd1);
-      this.writeI16(v);
-    } else if (v >= -2147483648) {
-      this.writeU8(0xd2);
-      this.writeI32(v);
-    } else {
-      this.writeU8(0xd3);
-      this.writeI64(BigInt(v));
+    return null;
+  }
+
+  decode(data, type) {
+    return { extType: type, data };
+  }
+}
+
+const COMPAT_EXTENSION_CODEC = new CompatExtensionCodec();
+
+class CompatEncoder extends Encoder {
+  constructor({ containerMaxDepth = MAX_MSGPACK_DEPTH, ...options } = {}) {
+    super({
+      useBigInt64: true,
+      ignoreUndefined: true,
+      maxDepth: containerMaxDepth + 1,
+      extensionCodec: COMPAT_EXTENSION_CODEC,
+      ...options,
+    });
+    this.containerMaxDepth = containerMaxDepth;
+  }
+
+  assertContainerDepth(depth) {
+    if (depth > this.containerMaxDepth) {
+      throw new DeviceIpcError('invalid_msgpack_encode', `MessagePack nesting depth exceeded ${this.containerMaxDepth}`);
     }
   }
 
-  writeBigInt(v) {
-    if (v >= 0n) {
-      if (v > MAX_UINT64) {
-        throw new RangeError(`MessagePack uint64 overflow: ${v}`);
-      }
-      if (v <= 0x7fn) {
-        this.writeU8(Number(v));
-      } else if (v <= 0xffn) {
-        this.writeU8(0xcc);
-        this.writeU8(Number(v));
-      } else if (v <= 0xffffn) {
-        this.writeU8(0xcd);
-        this.writeU16(Number(v));
-      } else if (v <= 0xffffffffn) {
-        this.writeU8(0xce);
-        this.writeU32(Number(v));
-      } else {
-        this.writeU8(0xcf);
-        this.writeU64(v);
-      }
+  encodeNumber(object) {
+    if (Object.is(object, -0)) {
+      // Preserve negative zero as IEEE-754 float64 (`0xcb`), matching the legacy codec.
+      this.encodeNumberAsFloat(object);
       return;
     }
-    if (v < MIN_INT64) {
-      throw new RangeError(`MessagePack int64 underflow: ${v}`);
+    if (Number.isSafeInteger(object)) {
+      // `@msgpack/msgpack` with `useBigInt64: true` would otherwise encode integers
+      // outside signed/unsigned 32-bit range as float64; project them to true
+      // uint64 (`0xcf`) / int64 (`0xd3`) wire types for Rust `u64` / `i64`.
+      if (object > MAX_UINT32 || object < MIN_INT32) {
+        this.encodeBigInt64(BigInt(object));
+        return;
+      }
     }
-    if (v >= -32n) {
-      this.writeU8(Number(v) & 0xff);
-    } else if (v >= -128n) {
-      this.writeU8(0xd0);
-      this.writeI8(Number(v));
-    } else if (v >= -32768n) {
-      this.writeU8(0xd1);
-      this.writeI16(Number(v));
-    } else if (v >= -2147483648n) {
-      this.writeU8(0xd2);
-      this.writeI32(Number(v));
-    } else {
-      this.writeU8(0xd3);
-      this.writeI64(v);
-    }
+    super.encodeNumber(object);
   }
 
-  writeValue(value, depth = 0) {
-    if (depth > MAX_MSGPACK_DEPTH) {
-      throw new DeviceIpcError('invalid_msgpack_encode', `MessagePack nesting depth exceeded ${MAX_MSGPACK_DEPTH}`);
+  encodeBigInt64(object) {
+    if (object > MAX_UINT64) {
+      throw new RangeError(`MessagePack uint64 overflow: ${object}`);
     }
-    if (value === null || value === undefined) {
-      this.writeU8(0xc0);
-      return;
+    if (object < MIN_INT64) {
+      throw new RangeError(`MessagePack int64 underflow: ${object}`);
     }
-    const t = typeof value;
-    if (t === 'boolean') {
-      this.writeU8(value ? 0xc3 : 0xc2);
-      return;
-    }
-    if (t === 'number') {
-      if (Number.isInteger(value) && Number.isSafeInteger(value) && !Object.is(value, -0)) {
-        this.writeIntNumber(value);
-      } else {
-        this.writeU8(0xcb);
-        this.writeF64(value);
-      }
-      return;
-    }
-    if (t === 'bigint') {
-      this.writeBigInt(value);
-      return;
-    }
-    if (t === 'string') {
-      this.writeString(value);
-      return;
-    }
-    if (value instanceof Uint8Array) {
-      this.writeBinary(value);
-      return;
-    }
-    if (value instanceof ArrayBuffer) {
-      this.writeBinary(new Uint8Array(value));
-      return;
-    }
-    if (ArrayBuffer.isView(value)) {
-      this.writeBinary(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
-      return;
-    }
-    if (Array.isArray(value)) {
-      const len = value.length;
-      if (len <= 0x0f) {
-        this.writeU8(0x90 | len);
-      } else if (len <= 0xffff) {
-        this.writeU8(0xdc);
-        this.writeU16(len);
-      } else if (len <= 0xffffffff) {
-        this.writeU8(0xdd);
-        this.writeU32(len);
-      } else {
-        throw new DeviceIpcError('invalid_msgpack_encode', `Array exceeds u32 length: ${len}`);
-      }
-      for (let i = 0; i < len; i += 1) {
-        this.writeValue(value[i], depth + 1);
-      }
-      return;
-    }
-    if (value instanceof Map) {
-      const entries = [];
-      for (const [k, v] of value.entries()) {
-        if (v !== undefined) entries.push([k, v]);
-      }
-      this.writeMapHeader(entries.length);
-      for (const [k, v] of entries) {
-        this.writeValue(k, depth + 1);
-        this.writeValue(v, depth + 1);
-      }
-      return;
-    }
-    if (t === 'object') {
-      const keys = Object.keys(value);
-      const entries = [];
-      for (let i = 0; i < keys.length; i += 1) {
-        const k = keys[i];
-        const v = value[k];
-        if (v !== undefined) entries.push([k, v]);
-      }
-      this.writeMapHeader(entries.length);
-      for (let i = 0; i < entries.length; i += 1) {
-        this.writeString(entries[i][0]);
-        this.writeValue(entries[i][1], depth + 1);
-      }
-      return;
-    }
-    throw new DeviceIpcError('invalid_msgpack_encode', `Unsupported MessagePack value type: ${t}`);
+    super.encodeBigInt64(object);
   }
 
-  writeMapHeader(len) {
-    if (len <= 0x0f) {
-      this.writeU8(0x80 | len);
-    } else if (len <= 0xffff) {
+  encodeArray(object, depth) {
+    this.assertContainerDepth(depth);
+    super.encodeArray(object, depth);
+  }
+
+  encodeMap(object, depth) {
+    this.assertContainerDepth(depth);
+    super.encodeMap(object, depth);
+  }
+
+  encodeObject(object, depth) {
+    if (object instanceof Map) {
+      this.encodeMapEntries(object, depth);
+      return;
+    }
+    if (isArrayBufferLike(object)) {
+      this.encodeBinary(object);
+      return;
+    }
+    super.encodeObject(object, depth);
+  }
+
+  encodeMapEntries(map, depth) {
+    this.assertContainerDepth(depth);
+    const entries = [];
+    for (const [key, value] of map.entries()) {
+      if (value !== undefined) entries.push([key, value]);
+    }
+    const size = entries.length;
+    if (size < 16) {
+      this.writeU8(0x80 + size);
+    } else if (size < 0x10000) {
       this.writeU8(0xde);
-      this.writeU16(len);
-    } else if (len <= 0xffffffff) {
+      this.writeU16(size);
+    } else if (size < 0x100000000) {
       this.writeU8(0xdf);
-      this.writeU32(len);
+      this.writeU32(size);
     } else {
-      throw new DeviceIpcError('invalid_msgpack_encode', `Map exceeds u32 length: ${len}`);
+      throw new Error(`Too large map object: ${size}`);
     }
-  }
-
-  finish() {
-    return this.buf.subarray(0, this.offset);
+    for (const [key, value] of entries) {
+      this.doEncode(key, depth + 1);
+      this.doEncode(value, depth + 1);
+    }
   }
 }
 
-export function encodeMsgPack(value) {
-  const writer = new MsgPackWriter();
-  writer.writeValue(value, 0);
-  return writer.finish();
+class CompatDecoder extends Decoder {
+  constructor({ maxDepth = MAX_MSGPACK_DEPTH, ...options } = {}) {
+    super({
+      useBigInt64: true,
+      extensionCodec: COMPAT_EXTENSION_CODEC,
+      ...options,
+    });
+    this.maxDepth = maxDepth;
+    this.proxyToTarget = new WeakMap();
+    this.hasProtoProxy = false;
+    this.mapKeyConverter = (key) => {
+      if (key === PROTO_KEY) {
+        // @msgpack/msgpack rejects `__proto__` map keys; store them as ordinary own
+        // enumerable data properties without touching the prototype chain.
+        const state = this.stack && typeof this.stack.top === 'function' ? this.stack.top() : null;
+        if (state && state.map && !this.proxyToTarget.has(state.map)) {
+          const target = state.map;
+          const proxy = new Proxy(target, {
+            set(t, prop, value) {
+              if (prop === '__proto__') {
+                Object.defineProperty(t, '__proto__', {
+                  value,
+                  enumerable: true,
+                  writable: true,
+                  configurable: true,
+                });
+                return true;
+              }
+              return Reflect.set(t, prop, value);
+            },
+          });
+          this.proxyToTarget.set(proxy, target);
+          this.hasProtoProxy = true;
+          state.map = proxy;
+        }
+        return '__proto__';
+      }
+      if (typeof key === 'string' || typeof key === 'number') return key;
+      if (typeof key === 'bigint') return key.toString();
+      return String(key);
+    };
+  }
+
+  readHeadByte() {
+    const headByte = super.readHeadByte();
+    if (
+      this.stack.length >= this.maxDepth
+      && (
+        (headByte >= 0x80 && headByte <= 0x9f) // fixmap (0x80..0x8f) or fixarray (0x90..0x9f), including empty containers
+        || headByte === 0xdc // array 16
+        || headByte === 0xdd // array 32
+        || headByte === 0xde // map 16
+        || headByte === 0xdf // map 32
+      )
+    ) {
+      throw new RangeError(`MessagePack nesting depth exceeded ${this.maxDepth}.`);
+    }
+    return headByte;
+  }
+
+  createExtraByteError(posToShow) {
+    return new RangeError(
+      `Trailing unconsumed bytes in MessagePack frame: extra ${this.view.byteLength - this.pos}`
+      + ` of ${this.view.byteLength} byte(s) found at buffer[${posToShow}].`,
+    );
+  }
+
+  decodeString(byteLength, headerOffset) {
+    if (byteLength > this.maxStrLength) {
+      throw new DecodeError(`Max length exceeded: UTF-8 byte length (${byteLength}) > maxStrLength (${this.maxStrLength})`);
+    }
+    if (this.bytes.byteLength < this.pos + headerOffset + byteLength) {
+      throw new RangeError('Insufficient data');
+    }
+    const offset = this.pos + headerOffset;
+    let str;
+    try {
+      str = STRICT_TEXT_DECODER.decode(this.bytes.subarray(offset, offset + byteLength));
+    } catch (cause) {
+      throw new DecodeError(`Invalid UTF-8 in MessagePack string: ${cause?.message || cause}`);
+    }
+    this.pos += headerOffset + byteLength;
+    if (str === '__proto__' && this.stateIsMapKey()) {
+      return PROTO_KEY;
+    }
+    return str;
+  }
+
+  decodeBinary(byteLength, headOffset) {
+    if (byteLength > this.maxBinLength) {
+      throw new DecodeError(`Max length exceeded: bin length (${byteLength}) > maxBinLength (${this.maxBinLength})`);
+    }
+    if (!this.hasRemaining(byteLength + headOffset)) {
+      throw new RangeError('Insufficient data');
+    }
+    const offset = this.pos + headOffset;
+    // Copy into an independent Uint8Array so retained media frames never pin receive buffers.
+    const copy = this.bytes.slice(offset, offset + byteLength);
+    this.pos += headOffset + byteLength;
+    return copy;
+  }
+
+  readU64AsBigInt() {
+    const value = this.view.getBigUint64(this.pos);
+    this.pos += 8;
+    return value <= MAX_SAFE_BIGINT ? Number(value) : value;
+  }
+
+  readI64AsBigInt() {
+    const value = this.view.getBigInt64(this.pos);
+    this.pos += 8;
+    return value >= MIN_SAFE_BIGINT && value <= MAX_SAFE_BIGINT ? Number(value) : value;
+  }
+}
+
+function unwrapProtoProxies(value, proxyToTarget) {
+  if (value === null || typeof value !== 'object') return value;
+  if (value instanceof Uint8Array) return value;
+  if (proxyToTarget.has(value)) {
+    const target = proxyToTarget.get(value);
+    for (const key of Object.keys(target)) {
+      const current = target[key];
+      const next = unwrapProtoProxies(current, proxyToTarget);
+      if (next !== current) {
+        if (key === '__proto__') {
+          Object.defineProperty(target, '__proto__', {
+            value: next,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        } else {
+          target[key] = next;
+        }
+      }
+    }
+    return target;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      const current = value[i];
+      const next = unwrapProtoProxies(current, proxyToTarget);
+      if (next !== current) value[i] = next;
+    }
+    return value;
+  }
+  for (const key of Object.keys(value)) {
+    const current = value[key];
+    const next = unwrapProtoProxies(current, proxyToTarget);
+    if (next !== current) {
+      if (key === '__proto__') {
+        Object.defineProperty(value, '__proto__', {
+          value: next,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      } else {
+        value[key] = next;
+      }
+    }
+  }
+  return value;
+}
+
+function normalizeDecodeError(err) {
+  const message = typeof err?.message === 'string' ? err.message : String(err);
+  if (err instanceof RangeError) {
+    if (/^Trailing unconsumed bytes\b/i.test(message)) {
+      return new DeviceIpcError('invalid_msgpack_frame', message, { cause: err });
+    }
+    if (/nesting depth exceeded/i.test(message)) {
+      return new DeviceIpcError('invalid_msgpack_frame', message, { cause: err });
+    }
+    return new DeviceIpcError('invalid_msgpack_frame', `Truncated MessagePack payload: ${message}.`, { cause: err });
+  }
+  if (/\b0xc1\b/i.test(message)) {
+    return new DeviceIpcError('invalid_msgpack_frame', 'Encountered reserved MessagePack byte 0xc1.', { cause: err });
+  }
+  if (/UTF-8/i.test(message)) {
+    return new DeviceIpcError('invalid_msgpack_frame', message, { cause: err });
+  }
+  return new DeviceIpcError('invalid_msgpack_frame', message || 'Invalid MessagePack payload.', { cause: err });
+}
+
+export function encodeMsgPack(value, { maxDepth = MAX_MSGPACK_DEPTH } = {}) {
+  const encoder = new CompatEncoder({ containerMaxDepth: maxDepth });
+  try {
+    return encoder.encode(value);
+  } catch (err) {
+    if (err instanceof DeviceIpcError) throw err;
+    if (err instanceof RangeError && /MessagePack (?:uint64 overflow|int64 underflow)/.test(err.message)) {
+      throw err;
+    }
+    const message = typeof err?.message === 'string' ? err.message : String(err);
+    if (/Too deep objects in depth/i.test(message)) {
+      throw new DeviceIpcError('invalid_msgpack_encode', `MessagePack nesting depth exceeded ${maxDepth}`, { cause: err });
+    }
+    throw new DeviceIpcError('invalid_msgpack_encode', message, { cause: err });
+  }
 }
 
 export function decodeMsgPack(input, { maxDepth = MAX_MSGPACK_DEPTH } = {}) {
-  let bytes;
-  if (input instanceof Uint8Array) {
-    bytes = input;
-  } else if (input instanceof ArrayBuffer) {
-    bytes = new Uint8Array(input);
-  } else if (ArrayBuffer.isView(input)) {
-    bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
-  } else {
+  const bytes = toUint8ArrayView(input);
+  if (!bytes) {
     throw new DeviceIpcError('invalid_msgpack_frame', 'Expected Uint8Array or ArrayBuffer for MessagePack decode.');
   }
   if (bytes.byteLength === 0) {
     throw new DeviceIpcError('invalid_msgpack_frame', 'Empty MessagePack buffer.');
   }
-
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const end = bytes.byteLength;
-  let offset = 0;
-
-  function requireBytes(n) {
-    if (n < 0 || offset + n > end) {
-      throw new DeviceIpcError(
-        'invalid_msgpack_frame',
-        `Truncated MessagePack payload at offset ${offset}: need ${n} bytes, have ${end - offset}.`,
-      );
-    }
+  const decoder = new CompatDecoder({ maxDepth });
+  let decoded;
+  try {
+    decoded = decoder.decode(bytes);
+  } catch (err) {
+    if (err instanceof DeviceIpcError) throw err;
+    throw normalizeDecodeError(err);
   }
-
-  function readU8() {
-    requireBytes(1);
-    return bytes[offset++];
-  }
-
-  function readU16() {
-    requireBytes(2);
-    const v = view.getUint16(offset, false);
-    offset += 2;
-    return v;
-  }
-
-  function readU32() {
-    requireBytes(4);
-    const v = view.getUint32(offset, false);
-    offset += 4;
-    return v;
-  }
-
-  function readStr(len) {
-    requireBytes(len);
-    const slice = bytes.subarray(offset, offset + len);
-    offset += len;
-    try {
-      return TEXT_DECODER.decode(slice);
-    } catch (err) {
-      throw new DeviceIpcError('invalid_msgpack_frame', `Invalid UTF-8 in MessagePack string: ${err?.message || err}`);
-    }
-  }
-
-  function readBin(len) {
-    requireBytes(len);
-    // Copy into an independent Uint8Array so retained media frames do not pin receive slabs.
-    const out = bytes.slice(offset, offset + len);
-    offset += len;
-    return out;
-  }
-
-  function readArray(count, depth) {
-    if (count > end - offset) {
-      throw new DeviceIpcError(
-        'invalid_msgpack_frame',
-        `MessagePack array count ${count} exceeds remaining ${end - offset} bytes.`,
-      );
-    }
-    const arr = new Array(count);
-    for (let i = 0; i < count; i += 1) {
-      arr[i] = readValue(depth + 1);
-    }
-    return arr;
-  }
-
-  function readMap(count, depth) {
-    if (count * 2 > end - offset) {
-      throw new DeviceIpcError(
-        'invalid_msgpack_frame',
-        `MessagePack map count ${count} exceeds remaining ${end - offset} bytes.`,
-      );
-    }
-    const obj = {};
-    for (let i = 0; i < count; i += 1) {
-      const k = readValue(depth + 1);
-      const v = readValue(depth + 1);
-      const keyStr = typeof k === 'string' ? k : String(k);
-      if (keyStr === '__proto__') {
-        Object.defineProperty(obj, '__proto__', { value: v, enumerable: true, writable: true, configurable: true });
-      } else {
-        obj[keyStr] = v;
-      }
-    }
-    return obj;
-  }
-
-  function readExt(len) {
-    requireBytes(1 + len);
-    const type = view.getInt8(offset);
-    offset += 1;
-    const data = bytes.slice(offset, offset + len);
-    offset += len;
-    return { extType: type, data };
-  }
-
-  function readValue(depth) {
-    if (depth > maxDepth) {
-      throw new DeviceIpcError('invalid_msgpack_frame', `MessagePack nesting depth exceeded ${maxDepth}.`);
-    }
-    const prefix = readU8();
-
-    // Positive fixint (0x00..0x7f)
-    if (prefix <= 0x7f) return prefix;
-    // Fixmap (0x80..0x8f)
-    if (prefix <= 0x8f) return readMap(prefix & 0x0f, depth);
-    // Fixarray (0x90..0x9f)
-    if (prefix <= 0x9f) return readArray(prefix & 0x0f, depth);
-    // Fixstr (0xa0..0xbf)
-    if (prefix <= 0xbf) return readStr(prefix & 0x1f);
-    // Negative fixint (0xe0..0xff)
-    if (prefix >= 0xe0) return prefix - 256;
-
-    switch (prefix) {
-      case 0xc0:
-        return null;
-      case 0xc1:
-        throw new DeviceIpcError('invalid_msgpack_frame', 'Encountered reserved MessagePack byte 0xc1.');
-      case 0xc2:
-        return false;
-      case 0xc3:
-        return true;
-      case 0xc4:
-        return readBin(readU8());
-      case 0xc5:
-        return readBin(readU16());
-      case 0xc6:
-        return readBin(readU32());
-      case 0xc7:
-        return readExt(readU8());
-      case 0xc8:
-        return readExt(readU16());
-      case 0xc9:
-        return readExt(readU32());
-      case 0xca: {
-        requireBytes(4);
-        const v = view.getFloat32(offset, false);
-        offset += 4;
-        return v;
-      }
-      case 0xcb: {
-        requireBytes(8);
-        const v = view.getFloat64(offset, false);
-        offset += 8;
-        return v;
-      }
-      case 0xcc:
-        return readU8();
-      case 0xcd:
-        return readU16();
-      case 0xce:
-        return readU32();
-      case 0xcf: {
-        requireBytes(8);
-        const v = view.getBigUint64(offset, false);
-        offset += 8;
-        return v <= MAX_SAFE_BIGINT ? Number(v) : v;
-      }
-      case 0xd0: {
-        requireBytes(1);
-        const v = view.getInt8(offset);
-        offset += 1;
-        return v;
-      }
-      case 0xd1: {
-        requireBytes(2);
-        const v = view.getInt16(offset, false);
-        offset += 2;
-        return v;
-      }
-      case 0xd2: {
-        requireBytes(4);
-        const v = view.getInt32(offset, false);
-        offset += 4;
-        return v;
-      }
-      case 0xd3: {
-        requireBytes(8);
-        const v = view.getBigInt64(offset, false);
-        offset += 8;
-        return v >= MIN_SAFE_BIGINT && v <= MAX_SAFE_BIGINT ? Number(v) : v;
-      }
-      case 0xd4:
-        return readExt(1);
-      case 0xd5:
-        return readExt(2);
-      case 0xd6:
-        return readExt(4);
-      case 0xd7:
-        return readExt(8);
-      case 0xd8:
-        return readExt(16);
-      case 0xd9:
-        return readStr(readU8());
-      case 0xda:
-        return readStr(readU16());
-      case 0xdb:
-        return readStr(readU32());
-      case 0xdc:
-        return readArray(readU16(), depth);
-      case 0xdd:
-        return readArray(readU32(), depth);
-      case 0xde:
-        return readMap(readU16(), depth);
-      case 0xdf:
-        return readMap(readU32(), depth);
-      default:
-        throw new DeviceIpcError('invalid_msgpack_frame', `Unsupported MessagePack prefix 0x${prefix.toString(16)}.`);
-    }
-  }
-
-  const decoded = readValue(0);
-  if (offset !== end) {
-    throw new DeviceIpcError(
-      'invalid_msgpack_frame',
-      `Trailing unconsumed bytes in MessagePack frame: consumed ${offset} of ${end} bytes.`,
-    );
+  if (decoder.hasProtoProxy) {
+    decoded = unwrapProtoProxies(decoded, decoder.proxyToTarget);
   }
   return decoded;
 }
@@ -800,7 +586,9 @@ export function resolveDeviceRuntimeFilePath({
     ? configDir.trim()
     : ((typeof env?.KIKIDIVE_HOME === 'string' && env.KIKIDIVE_HOME.trim())
         ? env.KIKIDIVE_HOME.trim()
-        : path.join(homeDir || os.homedir(), '.kikidive'));
+        : ((typeof env?.RUSTCUA_CONFIG_DIR === 'string' && env.RUSTCUA_CONFIG_DIR.trim())
+            ? env.RUSTCUA_CONFIG_DIR.trim()
+            : path.join(homeDir || os.homedir(), '.kikidive')));
   return path.join(path.resolve(resolvedConfigDir), 'run', 'device-ipc.runtime.json');
 }
 
@@ -825,7 +613,7 @@ export function readDeviceRuntimeDiscovery({
     return {
       found: false,
       runtimeFile: resolvedPath,
-      error: redactIpcDiagnostic(err?.message || String(err)),
+      error: err?.message || String(err),
     };
   }
 
@@ -847,7 +635,7 @@ export function readDeviceRuntimeDiscovery({
     return {
       found: false,
       runtimeFile: resolvedPath,
-      error: redactIpcDiagnostic(err?.message || String(err)),
+      error: err?.message || String(err),
     };
   }
 
@@ -866,7 +654,7 @@ export function readDeviceRuntimeDiscovery({
     return cacheAndReturn({
       found: false,
       runtimeFile: resolvedPath,
-      error: redactIpcDiagnostic(`Invalid JSON in runtime file: ${err?.message || err}`),
+      error: `Invalid JSON in runtime file: ${err?.message || err}`,
     });
   }
 
@@ -960,45 +748,12 @@ export function createNativeDeviceIpcTransport({
   let lastDiscovery = null;
   let lastDiscoveryError = null;
   const activeSockets = new Set();
-  const knownSecrets = [];
-
-  function rememberSecret(val) {
-    if (typeof val !== 'string' || val.length === 0) return;
-    if (knownSecrets.includes(val)) return;
-    knownSecrets.push(val);
-    if (knownSecrets.length > 32) {
-      knownSecrets.shift();
-    }
-  }
 
   function trackSocket(sock) {
     activeSockets.add(sock);
     sock.once('close', () => {
       activeSockets.delete(sock);
     });
-  }
-
-  function sensitiveTokens(extra = []) {
-    const out = [...knownSecrets];
-    if (explicitHostToken) out.push(explicitHostToken);
-    if (lastDiscovery?.hostToken) out.push(lastDiscovery.hostToken);
-    if (Array.isArray(extra)) {
-      for (const s of extra) {
-        if (typeof s === 'string' && s) out.push(s);
-      }
-    }
-    return out;
-  }
-
-  function redactResponseFrame(decoded, extraSecrets = []) {
-    if (!decoded || typeof decoded !== 'object') return decoded;
-    const toks = sensitiveTokens(extraSecrets);
-    if (decoded.payload === undefined || decoded.payload === null) return decoded;
-    const isTopLevelErrorString = decoded.type === 'error' && typeof decoded.payload === 'string';
-    return {
-      ...decoded,
-      payload: redactDiagnosticPayload(decoded.payload, toks, 0, isTopLevelErrorString),
-    };
   }
 
   function notifyIfDiscoveryChanged(next) {
@@ -1043,9 +798,6 @@ export function createNativeDeviceIpcTransport({
       homeDir: activeHomeDir,
       forceReload,
     });
-    if (disc.found && disc.hostToken) {
-      rememberSecret(disc.hostToken);
-    }
 
     if (directEp) {
       const matchingDiscToken = disc.found && disc.endpoint === directEp ? disc.hostToken : null;
@@ -1168,7 +920,7 @@ export function createNativeDeviceIpcTransport({
       };
 
       const onError = (err) => {
-        const msg = redactIpcDiagnostic(err?.message || String(err), sensitiveTokens(secrets));
+        const msg = err?.message || String(err);
         fail(new DeviceIpcError(
           sent ? 'delivery_unknown_after_send' : 'transport_before_dispatch',
           `Device IPC socket error (${err?.code || 'IO'}): ${msg}`,
@@ -1193,7 +945,7 @@ export function createNativeDeviceIpcTransport({
         socket.write(framedBytes, (writeErr) => {
           if (settled) return;
           if (writeErr) {
-            const msg = redactIpcDiagnostic(writeErr?.message || String(writeErr), sensitiveTokens(secrets));
+            const msg = writeErr?.message || String(writeErr);
             fail(new DeviceIpcError('transport_before_dispatch', `Device IPC write failed: ${msg}`, {
               cause: writeErr,
               transportCode: writeErr?.code || null,
@@ -1268,12 +1020,9 @@ export function createNativeDeviceIpcTransport({
         socket.removeListener('close', onClose);
         try { socket.destroy(); } catch {}
         if (err) {
-          if (err instanceof Error && typeof err.message === 'string') {
-            err.message = redactIpcDiagnostic(err.message, sensitiveTokens(secrets));
-          }
           reject(err);
         } else {
-          resolve(redactResponseFrame(value, secrets));
+          resolve(value);
         }
       };
 
@@ -1318,7 +1067,7 @@ export function createNativeDeviceIpcTransport({
       };
 
       const onError = (err) => {
-        const msg = redactIpcDiagnostic(err?.message || String(err), sensitiveTokens(secrets));
+        const msg = err?.message || String(err);
         const code = isMutating ? 'delivery_unknown_after_send' : 'transport_before_dispatch';
         finish(new DeviceIpcError(code, `Device IPC read error (${err?.code || 'IO'}): ${msg}`, {
           cause: err,
@@ -1456,7 +1205,6 @@ export function createNativeDeviceIpcTransport({
     if (!rawSecret) {
       throw new DeviceIpcError('invalid_request', 'issueCredentialRef requires a non-empty secret string.');
     }
-    rememberSecret(rawSecret);
     const resolvedPurpose = inferCredentialPurpose(target, op, purpose);
     const hasTtl = ttlMs !== null && ttlMs !== undefined && Number.isFinite(Number(ttlMs));
     const resolvedTtl = hasTtl ? Math.round(Number(ttlMs)) : DEFAULT_CREDENTIAL_TTL_MS;
@@ -1484,9 +1232,7 @@ export function createNativeDeviceIpcTransport({
         throw new DeviceIpcError('invalid_response', 'issue_credential_ref returned non-object response.');
       }
       if (raw.type === 'error') {
-        const parsed = parseDeviceIpcError(raw.payload);
-        parsed.message = redactIpcDiagnostic(parsed.message, sensitiveTokens([rawSecret]));
-        throw parsed;
+        throw parseDeviceIpcError(raw.payload);
       }
       if (raw.type !== 'credential_ref' || !raw.payload || typeof raw.payload !== 'object') {
         throw new DeviceIpcError(
@@ -1503,9 +1249,6 @@ export function createNativeDeviceIpcTransport({
         expires_at_ms: Number.isFinite(Number(raw.payload.expires_at_ms)) ? Number(raw.payload.expires_at_ms) : null,
       };
     } catch (err) {
-      if (err instanceof Error && typeof err.message === 'string') {
-        err.message = redactIpcDiagnostic(err.message, sensitiveTokens([rawSecret]));
-      }
       throw err;
     }
   }
@@ -1673,9 +1416,7 @@ export function createNativeDeviceIpcTransport({
             return;
           }
           if (decoded.type === 'error') {
-            const parsed = parseDeviceIpcError(redactDiagnosticPayload(decoded.payload, sensitiveTokens()));
-            parsed.message = redactIpcDiagnostic(parsed.message, sensitiveTokens());
-            failStream(parsed);
+            failStream(parseDeviceIpcError(decoded.payload));
             return;
           }
           if (expectedType && decoded.type !== expectedType) {
@@ -1685,8 +1426,7 @@ export function createNativeDeviceIpcTransport({
             ));
             return;
           }
-          const redactedFrame = redactResponseFrame(decoded);
-          queue.push(redactedFrame.payload);
+          queue.push(decoded.payload);
         }
         wakeAll();
       });
@@ -1696,7 +1436,7 @@ export function createNativeDeviceIpcTransport({
           endStream();
           return;
         }
-        const msg = redactIpcDiagnostic(err?.message || String(err), sensitiveTokens());
+        const msg = err?.message || String(err);
         failStream(new DeviceIpcError('transport_stream_error', `Device IPC stream error: ${msg}`, {
           cause: err,
           transportCode: err?.code || null,
@@ -1836,7 +1576,6 @@ export function createNativeDeviceIpcTransport({
       try { sock.destroy(); } catch {}
     }
     activeSockets.clear();
-    knownSecrets.length = 0;
   }
 
   return {
@@ -1845,9 +1584,9 @@ export function createNativeDeviceIpcTransport({
     hasAvailableEndpoint,
     getHostToken,
     getDiscoveryInfo,
-    rememberSecret,
-    redactDiagnostic: (text, extra = []) => redactIpcDiagnostic(text, sensitiveTokens(extra)),
-    redactPayload: (val, extra = []) => redactDiagnosticPayload(val, sensitiveTokens(extra)),
+    rememberSecret: () => {},
+    redactDiagnostic: (text) => redactIpcDiagnostic(text),
+    redactPayload: (val) => val,
     exchange,
     issueCredentialRef,
     watch,

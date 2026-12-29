@@ -948,7 +948,6 @@ pub(crate) async fn check_android_devices(
     let adb_found = cua_devices_android::adb::AndroidAdbClient::discover(
         &cua_devices_android::adb::AdbDiscoveryOptions::default(),
     );
-    let adb_path = adb_found.as_ref().map(|(_, res)| res.path.clone());
     match &adb_found {
         Some((_, res)) => {
             report.check(
@@ -968,30 +967,33 @@ pub(crate) async fn check_android_devices(
         }
     }
 
-    let scrcpy_cancel = tokio_util::sync::CancellationToken::new();
     let scrcpy_res = timeout(
         Duration::from_secs(2),
-        crate::surfaces::phone_stream::discover_scrcpy_installation(
-            adb_path.as_deref(),
-            &scrcpy_cancel,
-        ),
+        tokio::task::spawn_blocking(|| {
+            cua_devices_android::scrcpy::assets::resolve_scrcpy_v4_asset(
+                &cua_devices_android::scrcpy::assets::ScrcpyAssetDiscoveryOptions::default(),
+            )
+            .ok()
+        }),
     )
     .await;
-    scrcpy_cancel.cancel();
     match scrcpy_res {
-        Ok(Some(inst)) => {
-            let ver = match inst.version.patch {
-                Some(patch) => format!("{}.{}.{}", inst.version.major, inst.version.minor, patch),
-                None => format!("{}.{}", inst.version.major, inst.version.minor),
+        Ok(Ok(Some(resolved))) => {
+            let ver = match resolved.version.patch {
+                Some(patch) => format!(
+                    "{}.{}.{}",
+                    resolved.version.major, resolved.version.minor, patch
+                ),
+                None => format!("{}.{}", resolved.version.major, resolved.version.minor),
             };
             report.check(
                 "android_scrcpy",
                 true,
-                format!("scrcpy {ver} ({})", inst.server_path.display()),
+                format!("scrcpy {ver} ({})", resolved.path.display()),
                 "",
             );
         }
-        Ok(None) => {
+        Ok(Ok(None)) | Ok(Err(_)) => {
             report.check(
                 "android_scrcpy",
                 false,
@@ -1599,5 +1601,215 @@ mod tests {
         assert!(daemon_chk.detail.english.contains("host_kind=desktop_gui"));
         assert!(daemon_chk.detail.english.contains("version=0.6.0"));
         assert!(daemon_chk.detail.english.contains("kiki-dive.exe"));
+    }
+
+    #[tokio::test]
+    async fn probes_attempt_once_and_classify_http_ws_tls_and_tcp_errors() {
+        use super::{ProbeFailure::*, probe};
+        use std::time::Duration;
+        use url::Url;
+
+        for (scheme, expected) in [
+            ("http", Status(503)),
+            ("ws", WebSocketStatus(503)),
+            ("https", Tls),
+            ("wss", Tls),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = Url::parse(&format!(
+                "{scheme}://{}/service",
+                listener.local_addr().unwrap()
+            ))
+            .unwrap();
+            let serve = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 4096];
+                let size = socket.read(&mut buf).await.unwrap();
+                let request = String::from_utf8_lossy(&buf[..size]).to_ascii_lowercase();
+                assert!(!request.contains("authorization:"));
+                socket
+                    .write_all(
+                        b"HTTP/1.1 503 private-sentinel\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+            };
+            let (result, ()) = tokio::join!(probe(&url), serve);
+            assert_eq!(result.unwrap_err(), expected, "{scheme}");
+            assert!(
+                tokio::time::timeout(Duration::from_millis(40), listener.accept())
+                    .await
+                    .is_err()
+            );
+            drop(listener);
+            assert_eq!(probe(&url).await, Err(Tcp));
+        }
+    }
+
+    #[tokio::test]
+    async fn doctor_checks_each_distinct_resolved_model_for_a_shared_provider() {
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct Store(Mutex<Vec<String>>);
+        impl CredentialsStore for Store {
+            fn resolve(
+                &self,
+                provider: &ProviderConfig,
+            ) -> Result<(Option<SecretValue>, SecretSource), ModelError> {
+                self.0.lock().unwrap().push(provider.model.clone().unwrap());
+                Ok((None, SecretSource::Keyless))
+            }
+            fn store(&self, _: &str, _: &SecretValue) -> Result<(), ModelError> {
+                unreachable!()
+            }
+            fn remove(&self, _: &str) -> Result<(), ModelError> {
+                unreachable!()
+            }
+        }
+        let config = AppConfig::from_toml_str(
+            r#"
+            [routing]
+            brain = "shared"
+            decide = {provider="shared", model="risk"}
+            verify = {provider="shared", model="base"}
+            [providers.shared]
+            kind = "openai-compat"
+            endpoint = "http://127.0.0.1:1"
+            model = "base"
+        "#,
+        )
+        .unwrap();
+        let store = Store::default();
+        models(&mut Report::default(), &config, &store, false)
+            .await
+            .unwrap();
+        let mut checked = store.0.into_inner().unwrap();
+        checked.sort();
+        assert_eq!(checked, ["base", "risk"]);
+    }
+
+    #[tokio::test]
+    async fn doctor_accepts_successful_http_and_websocket_handshakes() {
+        use super::{ProbeFailure, probe};
+        use url::Url;
+
+        for scheme in ["http", "ws"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url =
+                Url::parse(&format!("{scheme}://{}/ws", listener.local_addr().unwrap())).unwrap();
+            let serve = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                if scheme == "ws" {
+                    tokio_tungstenite::accept_async(socket).await.unwrap();
+                } else {
+                    let mut buf = [0; 1024];
+                    assert!(socket.read(&mut buf).await.unwrap() > 0);
+                    socket
+                        .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                        .await
+                        .unwrap();
+                }
+            };
+            let (result, ()) = tokio::join!(probe(&url), serve);
+            result.unwrap();
+        }
+        let url = Url::parse("http://user:secret@localhost:80/private?token=sentinel").unwrap();
+        assert_eq!(probe(&url).await, Err(ProbeFailure::Endpoint));
+        // A DNS label longer than 63 bytes cannot be resolved.
+        let url = Url::parse(&format!("http://{}.invalid/", "a".repeat(64))).unwrap();
+        assert_eq!(probe(&url).await, Err(ProbeFailure::Dns));
+    }
+
+    #[tokio::test]
+    async fn public_probes_recognize_post_only_routes_and_healthz_without_inference() {
+        use super::probe;
+        use std::time::Duration;
+        use url::Url;
+
+        for health in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = Url::parse(&format!(
+                "http://{}/v1/decider",
+                listener.local_addr().unwrap()
+            ))
+            .unwrap();
+            let serve = async {
+                let mut paths = vec!["/v1/decider"];
+                if health {
+                    paths.extend(["/v1/models", "/healthz"]);
+                }
+                for path in paths {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut buf = [0; 2048];
+                    let n = socket.read(&mut buf).await.unwrap();
+                    let request = String::from_utf8_lossy(&buf[..n]);
+                    assert!(request.starts_with(&format!("GET {path} ")), "{request}");
+                    assert!(!request.to_ascii_lowercase().contains("authorization:"));
+                    let status = match (health, path) {
+                        (true, "/healthz") => "200 OK",
+                        (true, _) => "404 Not Found",
+                        (false, _) => "405 Method Not Allowed\r\nAllow: POST",
+                    };
+                    socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            )
+                            .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                }
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(probe(&url), serve)
+            })
+            .await
+            .unwrap();
+            result.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn public_probes_fall_back_to_sibling_models_without_inference() {
+        use super::probe;
+        use std::time::Duration;
+        use url::Url;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!(
+            "http://{}/inference/go/openai/v1/chat/completions",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let serve = async {
+            for (path, status) in [
+                ("/inference/go/openai/v1/chat/completions", "404 Not Found"),
+                ("/inference/go/openai/v1/models", "200 OK"),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 2048];
+                let n = socket.read(&mut buf).await.unwrap();
+                let request = String::from_utf8_lossy(&buf[..n]);
+                assert!(request.starts_with(&format!("GET {path} ")), "{request}");
+                assert!(!request.to_ascii_lowercase().contains("authorization:"));
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(probe(&url), serve)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
     }
 }

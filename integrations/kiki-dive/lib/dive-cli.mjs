@@ -11,7 +11,7 @@ import {
   validateOperatorControlArgs,
   validateOperatorTaskContract,
 } from './definitions.mjs';
-import { createOperatorMcpPool } from './operator-mcp-client.mjs';
+import { createOperatorMcpPool, createStderrCollector, createUtf8StreamCollector } from './operator-mcp-client.mjs';
 
 export { createOperatorMcpPool };
 
@@ -20,12 +20,9 @@ const REPO_ROOT = path.resolve(LIB_DIR, '..', '..', '..');
 const DEFAULT_CLI_TIMEOUT_MS = 180_000;
 const MIN_CLI_TIMEOUT_MS = 1_000;
 const MAX_CLI_TIMEOUT_MS = 600_000;
-const MAX_STDOUT_BYTES = 2 * 1024 * 1024;
-const MAX_STDERR_BYTES = 64 * 1024;
 const DEFAULT_OPERATOR_RPC_TIMEOUT_MS = 30_000;
 const DEFAULT_OPERATOR_CANCEL_WAIT_MS = 10_000;
 const MAX_OPERATOR_STDOUT_BYTES = 16 * 1024 * 1024;
-const MAX_OPERATOR_STDERR_TAIL_BYTES = 4 * 1024;
 const OPERATOR_RECEIPT_STATUSES = new Set(['completed', 'needs_human', 'blocked', 'cancelled', 'failed']);
 const OPERATOR_TASK_STATES = new Set(['running', 'cancelling', 'finished']);
 const OPERATOR_SESSION_STATES = new Set(['idle', 'running', 'paused_human', 'awaiting_input']);
@@ -394,8 +391,8 @@ export async function ensureDiveDaemonStarted({
       }
 
       let settled = false;
-      let stdoutText = '';
-      let stderrText = '';
+      const stdoutStream = createUtf8StreamCollector();
+      const stderrStream = createStderrCollector();
 
       const finish = (payload) => {
         if (settled) return;
@@ -419,10 +416,10 @@ export async function ensureDiveDaemonStarted({
       timer?.unref?.();
 
       child.stdout?.on('data', (chunk) => {
-        stdoutText += chunk.toString('utf8');
+        stdoutStream.append(chunk);
       });
       child.stderr?.on('data', (chunk) => {
-        stderrText += chunk.toString('utf8');
+        stderrStream.append(chunk);
       });
 
       child.once('error', (err) => {
@@ -436,6 +433,8 @@ export async function ensureDiveDaemonStarted({
       });
 
       child.once('close', (exitCode) => {
+        const stdoutText = stdoutStream.toString();
+        const stderrText = stderrStream.toString();
         const parsed = parseDiveCliJsonOutput(stdoutText);
         if (exitCode === 0 && parsed && typeof parsed === 'object' && parsed.ok !== false) {
           const pid = Number.isInteger(parsed.pid) ? parsed.pid : null;
@@ -449,7 +448,7 @@ export async function ensureDiveDaemonStarted({
         }
         const extracted = extractCliStructuredError(parsed);
         const rawReason = extracted.message
-          || stderrText.trim()
+          || stderrText
           || `exit code ${exitCode ?? 'unknown'}`;
         finish({
           ok: false,
@@ -457,7 +456,7 @@ export async function ensureDiveDaemonStarted({
           exitCode,
           binaryPath: probe.path,
           ipcEndpoint: effectiveEndpoint,
-          ...(stderrText.trim() ? { stderr: stderrText.trim() } : {}),
+          ...(stderrText ? { stderr: stderrText } : {}),
           message: `Failed to auto-start resident Kiki Dive daemon (${rawReason}). Run \`kikidive daemon start --json\` to start or diagnose the service.`,
         });
       });
@@ -549,8 +548,8 @@ export async function queryDiveCliTargets({
     }
 
     let settled = false;
-    let stdoutText = '';
-    let stderrText = '';
+    const stdoutStream = createUtf8StreamCollector();
+    const stderrStream = createStderrCollector();
     const finish = (payload) => {
       if (settled) return;
       settled = true;
@@ -585,10 +584,10 @@ export async function queryDiveCliTargets({
     }
 
     child.stdout?.on('data', (chunk) => {
-      stdoutText += chunk.toString('utf8');
+      stdoutStream.append(chunk);
     });
     child.stderr?.on('data', (chunk) => {
-      stderrText += chunk.toString('utf8');
+      stderrStream.append(chunk);
     });
     child.once('error', (err) => finish({
       ok: false,
@@ -598,18 +597,20 @@ export async function queryDiveCliTargets({
       targets: [],
     }));
     child.once('close', (exitCode) => {
+      const stdoutText = stdoutStream.toString();
+      const stderrText = stderrStream.toString();
       const parsed = parseDiveCliJsonOutput(stdoutText);
       if (exitCode !== 0 || !parsed || parsed.ok !== true || !Array.isArray(parsed.targets)) {
         const extracted = extractCliStructuredError(parsed);
         const detail = extracted.message
-          || stderrText.trim()
+          || stderrText
           || (parsed === null && stdoutText.trim() ? `invalid JSON from targets list: ${stdoutText.trim()}` : `targets list failed (exit code ${exitCode ?? 'unknown'})`);
         finish({
           ok: false,
           code: extracted.code || 'cli_targets_unavailable',
           stage: 'cli_targets_list',
           exitCode,
-          ...(stderrText.trim() ? { stderr: stderrText.trim() } : {}),
+          ...(stderrText ? { stderr: stderrText } : {}),
           message: detail,
           targets: [],
         });
@@ -710,8 +711,8 @@ export async function queryDiveDaemonStatus({
     }
 
     let settled = false;
-    let stdoutText = '';
-    let stderrText = '';
+    const stdoutStream = createUtf8StreamCollector();
+    const stderrStream = createStderrCollector();
 
     const finish = (payload) => {
       if (settled) return;
@@ -741,10 +742,10 @@ export async function queryDiveDaemonStatus({
     }
 
     child.stdout?.on('data', (chunk) => {
-      if (stdoutText.length < 256 * 1024) stdoutText += chunk.toString('utf8');
+      stdoutStream.append(chunk);
     });
     child.stderr?.on('data', (chunk) => {
-      if (stderrText.length < MAX_STDERR_BYTES) stderrText += chunk.toString('utf8');
+      stderrStream.append(chunk);
     });
 
     child.once('error', (err) => {
@@ -759,6 +760,8 @@ export async function queryDiveDaemonStatus({
     });
 
     child.once('close', (exitCode) => {
+      const stdoutText = stdoutStream.toString();
+      const stderrText = stderrStream.toString();
       const parsed = parseDiveCliJsonOutput(stdoutText);
       if (exitCode !== 0 || !parsed || typeof parsed !== 'object') {
         finish({
@@ -768,7 +771,7 @@ export async function queryDiveDaemonStatus({
           executionMode: null,
           pid: null,
           status: parsed || null,
-          ...(stderrText.trim() ? { stderr: stderrText.trim() } : {}),
+          ...(stderrText ? { stderr: stderrText } : {}),
         });
         return;
       }
@@ -1007,9 +1010,8 @@ export async function runDiveCli({
     let settled = false;
     let timedOut = false;
     let aborted = false;
-    let stdoutText = '';
-    let stderrText = '';
-    let stdoutTruncated = false;
+    const stdoutStream = createUtf8StreamCollector();
+    const stderrStream = createStderrCollector();
 
     const cleanupListeners = () => {
       clearTimeout(timer);
@@ -1050,30 +1052,26 @@ export async function runDiveCli({
     }
 
     child.stdout?.on('data', (chunk) => {
-      const piece = chunk.toString('utf8');
-      if (stdoutText.length + piece.length <= MAX_STDOUT_BYTES) {
-        stdoutText += piece;
-      } else {
-        stdoutTruncated = true;
-        stdoutText = (stdoutText + piece).slice(-MAX_STDOUT_BYTES);
-      }
+      stdoutStream.append(chunk);
     });
 
     child.stderr?.on('data', (chunk) => {
-      stderrText = (stderrText + chunk.toString('utf8')).slice(-MAX_STDERR_BYTES);
+      stderrStream.append(chunk);
     });
 
     child.once('error', (err) => {
+      const stderrText = stderrStream.toString();
       finish({
         ok: false,
         code: 'cli_spawn_failed',
         message: `Failed to run ${probe.path}: ${err?.message || String(err)}`,
-        ...(stderrText.trim() ? { stderr: stderrText.trim() } : {}),
+        ...(stderrText ? { stderr: stderrText } : {}),
       });
     });
 
     child.once('close', (exitCode, exitSignal) => {
-      const stderrTrimmed = stderrText.trim();
+      const stdoutText = stdoutStream.toString();
+      const stderrTrimmed = stderrStream.toString();
       const parsedOut = parseDiveCliJsonOutput(stdoutText);
       const parsedErr = !parsedOut ? parseDiveCliJsonOutput(stderrTrimmed) : null;
       const parsed = parsedOut || parsedErr;
@@ -1125,9 +1123,8 @@ export async function runDiveCli({
           code: 'invalid_cli_output',
           exitCode: 0,
           message: 'Kiki Dive CLI exited 0 without structured JSON output.',
-          ...(stdoutText.trim() ? { stdout: stdoutText.trim().slice(0, 2000) } : {}),
+          ...(stdoutText.trim() ? { stdout: stdoutText.trim() } : {}),
           ...(stderrTrimmed ? { stderr: stderrTrimmed } : {}),
-          ...(stdoutTruncated ? { stdoutTruncated: true } : {}),
         });
         return;
       }
@@ -1184,7 +1181,6 @@ export async function runDiveCli({
           message: msg,
           error: msg,
           result: parsed,
-          ...(stdoutTruncated ? { stdoutTruncated: true } : {}),
         });
         return;
       }
@@ -1202,7 +1198,6 @@ export async function runDiveCli({
         ...(plannedOnly ? { plannedOnly: true } : {}),
         summary: parsed.summary ?? null,
         result: parsed,
-        ...(stdoutTruncated ? { stdoutTruncated: true } : {}),
       });
     });
   });
@@ -1419,34 +1414,6 @@ export function isValidOperatorRequestError(obj) {
 export function redactOperatorDiagnosticText(rawText) {
   if (typeof rawText !== 'string' || !rawText) return '';
   return rawText.trim();
-}
-
-function createBoundedStderrTail(maxBytes = MAX_OPERATOR_STDERR_TAIL_BYTES) {
-  let tailBuf = Buffer.alloc(0);
-  return {
-    append(chunk) {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      if (buf.length === 0) return;
-      if (buf.length >= maxBytes) {
-        tailBuf = Buffer.from(buf.subarray(buf.length - maxBytes));
-        return;
-      }
-      const combined = tailBuf.length > 0 ? Buffer.concat([tailBuf, buf]) : buf;
-      tailBuf = combined.length > maxBytes
-        ? Buffer.from(combined.subarray(combined.length - maxBytes))
-        : combined;
-    },
-    toRedactedString() {
-      if (tailBuf.length === 0) return '';
-      // Skip any leading UTF-8 continuation bytes (10xxxxxx) if the head was sliced mid-codepoint.
-      let start = 0;
-      while (start < tailBuf.length && (tailBuf[start] & 0xc0) === 0x80) {
-        start += 1;
-      }
-      const decoded = tailBuf.subarray(start).toString('utf8').replace(/\s+/g, ' ').trim();
-      return redactOperatorDiagnosticText(decoded);
-    },
-  };
 }
 
 export function normalizeOperatorRequestError(obj, { fallbackTaskId = '', fallbackSubmissionId = '' } = {}) {
@@ -2226,7 +2193,7 @@ function execOperatorSingleJson({
     let stdoutOverflow = false;
     let stdoutTotalBytes = 0;
     const stdoutChunks = [];
-    const stderrTail = createBoundedStderrTail();
+    const stderrTail = createStderrCollector();
 
     const finish = (res) => {
       if (settled) return;
@@ -2403,7 +2370,7 @@ function execOperatorSingleJson({
       }
 
       if (exitCode !== 0) {
-        const redactedStderr = stderrTail.toRedactedString();
+        const redactedStderr = redactOperatorDiagnosticText(stderrTail.toString());
         if (
           isV2
           && (OLD_CLI_V2_UNSUPPORTED_RE.test(redactedStderr) || DAEMON_V2_UNSUPPORTED_DETAIL_RE.test(redactedStderr))
@@ -2505,7 +2472,7 @@ function followOperatorTask({
 
     let settled = false;
     let pendingBuf = Buffer.alloc(0);
-    const stderrTail = createBoundedStderrTail();
+    const stderrTail = createStderrCollector();
     let parseFailed = false;
     let lineOverflow = false;
     let timedOut = false;
@@ -2768,7 +2735,7 @@ function followOperatorTask({
         return;
       }
 
-      const redactedStderr = exitCode !== 0 ? stderrTail.toRedactedString() : '';
+      const redactedStderr = exitCode !== 0 ? redactOperatorDiagnosticText(stderrTail.toString()) : '';
       finish({
         ok: false,
         exitCode,

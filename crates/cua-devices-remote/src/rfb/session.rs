@@ -522,7 +522,7 @@ impl RfbSessionManager {
                     });
                 }
                 Err(RemoteDriverError::Timeout { .. })
-                    if client.is_connected() && client.framebuffer().await.frame_seq > 0 =>
+                    if client.is_connected() && client.frame_seq().await > 0 =>
                 {
                     // Some real pixels landed but the full framebuffer is not
                     // covered yet: keep the session in Verifying (not Ready);
@@ -1181,6 +1181,13 @@ impl RfbSessionManager {
         Some(self.client(route)?.framebuffer().await)
     }
 
+    pub async fn shared_framebuffer(
+        &self,
+        route: &CanonicalRouteIdentity,
+    ) -> Option<crate::rfb::SharedFramebuffer> {
+        Some(self.client(route)?.shared_framebuffer().await)
+    }
+
     pub async fn supports(&self, route: &CanonicalRouteIdentity) -> Option<RfbSupports> {
         Some(self.client(route)?.supports().await)
     }
@@ -1223,7 +1230,7 @@ async fn snapshot_info(
     generation: u64,
     client: &RfbClient<RfbStream>,
 ) -> RfbSessionInfo {
-    let framebuffer = client.framebuffer().await;
+    let meta = client.framebuffer_meta().await;
     let supports = client.supports().await;
     let desktop_name = client.desktop_name().await;
     let ready = client.is_ready().await;
@@ -1239,12 +1246,12 @@ async fn snapshot_info(
         route: route.clone(),
         target_id: route.target_id(),
         generation,
-        width: framebuffer.width,
-        height: framebuffer.height,
+        width: meta.width,
+        height: meta.height,
         desktop_name,
         supports,
-        geometry_rev: framebuffer.geometry_rev,
-        frame_seq: framebuffer.frame_seq,
+        geometry_rev: meta.geometry_rev,
+        frame_seq: meta.frame_seq,
         phase,
         ready,
     }

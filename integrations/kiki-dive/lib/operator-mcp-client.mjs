@@ -5,7 +5,6 @@ const DEFAULT_IDLE_TIMEOUT_MS = 180_000;
 const DEFAULT_BOOT_TIMEOUT_MS = 15_000;
 const DEFAULT_SHUTDOWN_GRACE_MS = 500;
 const DEFAULT_RPC_TIMEOUT_MS = 30_000;
-const MAX_STDERR_TAIL_BYTES = 4 * 1024;
 const MCP_PROTOCOL_VERSION = '2025-11-25';
 const OLD_MCP_SUBCOMMAND_RE = /\b(unrecognized subcommand|unexpected argument|unknown (?:option|flag|subcommand)|invalid subcommand|wasn't expected)\b/i;
 
@@ -58,28 +57,29 @@ export function buildOperatorMcpArgs({
   return args;
 }
 
-function createBoundedStderrTail(maxBytes = MAX_STDERR_TAIL_BYTES) {
-  let tailBuf = Buffer.alloc(0);
+export function createUtf8StreamCollector() {
+  const chunks = [];
   return {
     append(chunk) {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       if (buf.length === 0) return;
-      if (buf.length >= maxBytes) {
-        tailBuf = Buffer.from(buf.subarray(buf.length - maxBytes));
-        return;
-      }
-      const combined = tailBuf.length > 0 ? Buffer.concat([tailBuf, buf]) : buf;
-      tailBuf = combined.length > maxBytes
-        ? Buffer.from(combined.subarray(combined.length - maxBytes))
-        : combined;
+      chunks.push(buf);
     },
     toString() {
-      if (tailBuf.length === 0) return '';
-      let start = 0;
-      while (start < tailBuf.length && (tailBuf[start] & 0xc0) === 0x80) {
-        start += 1;
-      }
-      return tailBuf.subarray(start).toString('utf8').replace(/\s+/g, ' ').trim();
+      if (chunks.length === 0) return '';
+      return Buffer.concat(chunks).toString('utf8');
+    },
+  };
+}
+
+export function createStderrCollector() {
+  const stream = createUtf8StreamCollector();
+  return {
+    append(chunk) {
+      stream.append(chunk);
+    },
+    toString() {
+      return stream.toString().trim();
     },
   };
 }
@@ -120,7 +120,7 @@ function createOperatorMcpConnection({
   let daemonAttached = false;
   let nextId = 0;
   let idleTimer = null;
-  let stderrTail = createBoundedStderrTail();
+  let stderrTail = createStderrCollector();
   const pending = new Map();
 
   function effectiveIdleTimeoutMs() {
@@ -324,7 +324,7 @@ function createOperatorMcpConnection({
     }
 
     readyPromise = (async () => {
-      stderrTail = createBoundedStderrTail();
+      stderrTail = createStderrCollector();
       const argv = buildOperatorMcpArgs({ ipcEndpoint, configPath, headless, autoLaunch });
       let proc;
       try {

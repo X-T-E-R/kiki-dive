@@ -541,13 +541,16 @@ export function createRustBridge({
       ? modeInput
       : 'preferred';
     const autoYieldInput = src.autoYield ?? src.auto_yield;
-    const rawThreshold = Number(src.takeoverThresholdPx ?? src.takeover_threshold_px ?? src.deadband_px ?? src.deadbandPx);
-    const configuredThreshold = Number.isFinite(rawThreshold) ? Math.max(0, Math.round(rawThreshold)) : 0;
+    const rawThresholdInput = src.takeoverThresholdPx ?? src.takeover_threshold_px ?? src.deadband_px ?? src.deadbandPx;
+    const hasExplicitThreshold = rawThresholdInput !== undefined && rawThresholdInput !== null && rawThresholdInput !== '';
+    const rawThreshold = hasExplicitThreshold ? Number(rawThresholdInput) : NaN;
+    const hasValidExplicitThreshold = hasExplicitThreshold && Number.isFinite(rawThreshold);
+    const configuredThreshold = hasValidExplicitThreshold ? Math.max(0, Math.round(rawThreshold)) : 0;
     const explicitAutoYield = typeof autoYieldInput === 'boolean' ? autoYieldInput : undefined;
     const autoYield = explicitAutoYield === undefined
       ? (configuredThreshold > 0 && configuredThreshold !== 48)
       : explicitAutoYield;
-    const deadbandPx = autoYield ? (configuredThreshold > 0 ? configuredThreshold : 48) : 0;
+    const deadbandPx = autoYield ? (hasValidExplicitThreshold ? configuredThreshold : 48) : 0;
     return {
       operation_mode: mode,
       auto_yield: autoYield,

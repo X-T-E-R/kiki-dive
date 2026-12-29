@@ -341,175 +341,79 @@ impl RuntimeEvent {
         self.payload.topic()
     }
 
-    /// Enforce mandatory pre-broadcast sanitization so raw secrets, passwords,
-    /// and sensitive URL query tokens never leave the daemon.
+    /// Applies display-side masking for `Text` previews while keeping all other
+    /// runtime events (browser URLs, wait/session reasons, user messages) verbatim.
+    ///
+    /// Explicit password fields (`masked == true`) always omit `preview`.
+    /// When the user opts in (`mask_sensitive_text == true`), ordinary text
+    /// previews are also hidden on HUD/display projection without heuristic
+    /// secret guessing or truncation.
     #[must_use]
     pub fn sanitized(mut self, mask_sensitive_text: bool) -> Self {
-        match &mut self.payload {
-            RuntimeEventPayload::Text {
-                preview,
-                char_count,
-                masked,
-                ..
-            } => {
-                if *masked {
-                    *preview = None;
-                } else if let Some(text) = preview.as_deref() {
-                    if mask_sensitive_text && looks_like_secret_text(text) {
-                        *masked = true;
-                        *preview = None;
-                    } else {
-                        *char_count = (*char_count).max(text.chars().count());
-                        *preview = Some(truncate_preview(text, MAX_TEXT_PREVIEW_CHARS));
-                    }
-                }
+        if let RuntimeEventPayload::Text {
+            preview,
+            char_count,
+            masked,
+            ..
+        } = &mut self.payload
+        {
+            if let Some(text) = preview.as_deref() {
+                *char_count = (*char_count).max(text.chars().count());
             }
-            RuntimeEventPayload::BrowserStep { summary, .. } => {
-                *summary = sanitize_browser_summary(summary);
+            if *masked || mask_sensitive_text {
+                *preview = None;
+                *masked = true;
             }
-            RuntimeEventPayload::SessionState { reason, .. } => {
-                if let Some(text) = reason.as_mut() {
-                    *text = redact_inline_tokens(text);
-                }
-            }
-            RuntimeEventPayload::Wait { reason, .. } => {
-                if let Some(text) = reason.as_mut() {
-                    *text = redact_inline_tokens(text);
-                }
-            }
-            #[cfg(feature = "delivery")]
-            RuntimeEventPayload::UserMessage(window) => {
-                let taken = std::mem::take(window);
-                *window =
-                    crate::delivery::sanitize_user_message_window(taken, mask_sensitive_text);
-            }
-            #[cfg(feature = "delivery")]
-            RuntimeEventPayload::DeliveryAudio { .. } => {}
-            RuntimeEventPayload::PointerMove { .. }
-            | RuntimeEventPayload::PointerButton { .. }
-            | RuntimeEventPayload::PointerDrag { .. }
-            | RuntimeEventPayload::Scroll { .. }
-            | RuntimeEventPayload::KeyDown { .. }
-            | RuntimeEventPayload::KeyUp { .. }
-            | RuntimeEventPayload::Hotkey { .. }
-            | RuntimeEventPayload::Observe { .. }
-            | RuntimeEventPayload::AnnotationDraw { .. } => {}
         }
         self
     }
 }
 
-/// Build a sanitized `RuntimeEventPayload::Text` frame before broadcast.
+/// Build a `RuntimeEventPayload::Text` frame.
+///
+/// Only explicit password fields (`is_password_field == true`) omit the text
+/// preview; ordinary text passes through verbatim without heuristic masking or
+/// truncation.
 #[must_use]
 pub fn sanitize_text_event(
     raw_text: &str,
     is_password_field: bool,
-    mask_sensitive_text: bool,
+    _mask_sensitive_text: bool,
     anchor_norm: Option<NormPoint>,
     app_name: Option<String>,
 ) -> RuntimeEventPayload {
     let char_count = raw_text.chars().count();
-    let should_mask = is_password_field || (mask_sensitive_text && looks_like_secret_text(raw_text));
     RuntimeEventPayload::Text {
-        preview: if should_mask {
+        preview: if is_password_field {
             None
         } else {
-            Some(truncate_preview(raw_text, MAX_TEXT_PREVIEW_CHARS))
+            Some(raw_text.to_owned())
         },
         char_count,
-        masked: should_mask,
+        masked: is_password_field,
         anchor_norm,
         app_name,
     }
 }
 
-/// Heuristic detector for credentials, API keys, Bearer tokens, and 6-digit OTPs.
+/// Legacy predicate retained for API compatibility; always returns `false`
+/// because mechanical secret-text guessing is disabled per `AGENTS.md`.
 #[must_use]
-pub fn looks_like_secret_text(input: &str) -> bool {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("bearer ")
-        || lower.starts_with("sk-")
-        || lower.starts_with("sk_")
-        || lower.starts_with("pk_")
-        || lower.starts_with("ghp_")
-        || lower.starts_with("gho_")
-        || lower.starts_with("xoxb-")
-        || lower.starts_with("aiza")
-        || lower.contains("api_key=")
-        || lower.contains("token=")
-        || lower.contains("password=")
-        || lower.contains("secret=")
-    {
-        return true;
-    }
-    // 6-digit OTP / verification code standing alone
-    if (6..=8).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        return true;
-    }
-    // Long opaque token-like strings without whitespace (e.g. JWT / client keys)
-    if trimmed.len() >= 24
-        && !trimmed.bytes().any(|b| b.is_ascii_whitespace())
-        && trimmed.contains('.')
-        && trimmed.split('.').count() == 3
-    {
-        return true;
-    }
+pub fn looks_like_secret_text(_input: &str) -> bool {
     false
 }
 
-/// Strip URL query strings and inline Bearer tokens from browser step summaries.
+/// Lossless passthrough for browser step summaries (preserves full URLs,
+/// query strings, and non-ASCII text without truncation).
 #[must_use]
 pub fn sanitize_browser_summary(input: &str) -> String {
-    let mut parts = Vec::new();
-    for token in input.split_whitespace() {
-        if token.contains("://") {
-            let cleaned = token.split(['?', '#']).next().unwrap_or(token);
-            // Strip embedded userinfo (https://user:pass@host/path -> https://host/path)
-            let cleaned = if let Some((scheme, rest)) = cleaned.split_once("://") {
-                if let Some((_auth, host_path)) = rest.split_once('@') {
-                    format!("{scheme}://{host_path}")
-                } else {
-                    cleaned.to_owned()
-                }
-            } else {
-                cleaned.to_owned()
-            };
-            parts.push(cleaned);
-        } else {
-            parts.push(token.to_owned());
-        }
-    }
-    let redacted = redact_inline_tokens(&parts.join(" "));
-    truncate_preview(&redacted, 72)
+    input.to_owned()
 }
 
-/// Mask inline `Bearer <token>` or `sk-...` tokens inside status/reason strings.
+/// Lossless passthrough retained for API compatibility.
 #[must_use]
 pub fn redact_inline_tokens(input: &str) -> String {
-    let mut out = Vec::new();
-    let mut redact_next = false;
-    for word in input.split_whitespace() {
-        if redact_next {
-            out.push("[REDACTED]".to_owned());
-            redact_next = false;
-            continue;
-        }
-        if word.eq_ignore_ascii_case("bearer") {
-            out.push(word.to_owned());
-            redact_next = true;
-            continue;
-        }
-        if looks_like_secret_text(word) {
-            out.push("[REDACTED]".to_owned());
-        } else {
-            out.push(word.to_owned());
-        }
-    }
-    out.join(" ")
+    input.to_owned()
 }
 
 /// Format a secret for UI display showing only the last 4 characters (`...7B2q`).
@@ -522,16 +426,6 @@ pub fn mask_secret_last4(secret: &str) -> String {
     }
     let tail: String = chars[chars.len() - 4..].iter().collect();
     format!("...{tail}")
-}
-
-fn truncate_preview(input: &str, max_chars: usize) -> String {
-    let mut chars = input.chars();
-    let head: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{head}…")
-    } else {
-        head
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -632,7 +526,7 @@ impl Default for InputFeedbackConfig {
             pointer_scroll: true,
             keystrokes: true,
             text_input: true,
-            mask_sensitive_text: true,
+            mask_sensitive_text: false,
             wait_and_observe: true,
             browser_steps: true,
             annotations: true,
@@ -693,8 +587,8 @@ impl InputFeedbackConfig {
             return Err("edge_glow_px must be between 0 and 120".into());
         }
         for app in &self.muted_apps {
-            if app.contains(['\0', '\r', '\n']) || looks_like_secret_text(app) {
-                return Err("muted_apps contains invalid or secret-like entry".into());
+            if app.contains(['\0', '\r', '\n']) {
+                return Err("muted_apps contains invalid control characters".into());
             }
         }
         for (scene, patch) in &self.scene_overrides {
@@ -1289,51 +1183,111 @@ mod tests {
     }
 
     #[test]
-    fn runtime_event_sanitizes_passwords_tokens_and_browser_queries() {
-        let ev = RuntimeEvent {
+    fn runtime_event_honors_user_text_mask_toggle_and_keeps_password_and_diagnostics_clear() {
+        let long_text = format!(
+            "订单号 123456 路径 C:\\用户\\测试\\诊断.log {}",
+            "长文本事件详情".repeat(80)
+        );
+        assert!(long_text.chars().count() > 500);
+
+        let ordinary = RuntimeEvent {
             seq: 1,
             ts_ms: 100,
             session_id: "sess_1".into(),
             monitor_id: Some("local:monitor-0".into()),
             payload: RuntimeEventPayload::Text {
-                preview: Some("sk-secret-key-1234567890".into()),
-                char_count: 24,
+                preview: Some(long_text.clone()),
+                char_count: long_text.chars().count(),
                 masked: false,
                 anchor_norm: None,
-                app_name: None,
+                app_name: Some("微信".into()),
             },
-        }
-        .sanitized(true);
+        };
+
+        // Default (mask_sensitive_text = false): ordinary text shows verbatim without truncation.
         assert_eq!(
-            ev.payload,
+            ordinary.clone().sanitized(false).payload,
+            RuntimeEventPayload::Text {
+                preview: Some(long_text.clone()),
+                char_count: long_text.chars().count(),
+                masked: false,
+                anchor_norm: None,
+                app_name: Some("微信".into()),
+            }
+        );
+
+        // Opt-in (mask_sensitive_text = true): same ordinary text hides preview on HUD projection.
+        assert_eq!(
+            ordinary.sanitized(true).payload,
             RuntimeEventPayload::Text {
                 preview: None,
-                char_count: 24,
+                char_count: long_text.chars().count(),
                 masked: true,
+                anchor_norm: None,
+                app_name: Some("微信".into()),
+            }
+        );
+
+        // Explicit password fields omit preview in BOTH switch states.
+        let pw_event = RuntimeEvent {
+            seq: 2,
+            ts_ms: 101,
+            session_id: "sess_1".into(),
+            monitor_id: None,
+            payload: sanitize_text_event("hunter2", true, false, None, None),
+        };
+        for mask in [false, true] {
+            assert_eq!(
+                pw_event.clone().sanitized(mask).payload,
+                RuntimeEventPayload::Text {
+                    preview: None,
+                    char_count: 7,
+                    masked: true,
+                    anchor_norm: None,
+                    app_name: None,
+                }
+            );
+        }
+
+        // Producer-side `sanitize_text_event` keeps non-password 6-digit numbers intact
+        // so display projection decides based on `InputFeedbackConfig.mask_sensitive_text`.
+        let order = sanitize_text_event("123456", false, true, None, None);
+        assert_eq!(
+            order,
+            RuntimeEventPayload::Text {
+                preview: Some("123456".into()),
+                char_count: 6,
+                masked: false,
                 anchor_norm: None,
                 app_name: None,
             }
         );
 
-        let browser_ev = RuntimeEvent {
-            seq: 2,
-            ts_ms: 101,
-            session_id: "sess_1".into(),
-            monitor_id: None,
-            payload: RuntimeEventPayload::BrowserStep {
-                op: "goto".into(),
-                summary: "Navigate https://example.com/auth?token=abc123&code=999".into(),
-            },
-        }
-        .sanitized(true);
-        match browser_ev.payload {
-            RuntimeEventPayload::BrowserStep { summary, .. } => {
-                assert!(!summary.contains("abc123"));
-                assert!(!summary.contains("token="));
-                assert!(summary.contains("https://example.com/auth"));
+        // Non-text diagnostics (browser URLs, query strings, CJK) stay verbatim in both modes.
+        let full_summary = format!(
+            "Navigate https://example.com/auth?token=abc123&code=999&lang=中文 {}",
+            "x".repeat(520)
+        );
+        for mask in [false, true] {
+            let browser_ev = RuntimeEvent {
+                seq: 3,
+                ts_ms: 102,
+                session_id: "sess_1".into(),
+                monitor_id: None,
+                payload: RuntimeEventPayload::BrowserStep {
+                    op: "goto".into(),
+                    summary: full_summary.clone(),
+                },
             }
-            other => panic!("unexpected payload: {other:?}"),
+            .sanitized(mask);
+            match browser_ev.payload {
+                RuntimeEventPayload::BrowserStep { summary, .. } => {
+                    assert_eq!(summary, full_summary);
+                }
+                other => panic!("unexpected payload: {other:?}"),
+            }
         }
+        assert!(!InputFeedbackConfig::default().mask_sensitive_text);
     }
 
     #[test]

@@ -663,15 +663,19 @@ async fn session_tools_e2e_negotiation_dedup_truncation_ack_and_no_auto_hangup()
     assert_eq!(outcome.tool_results_acked, 2);
     assert_eq!(outcome.close_reason, "server_closed");
 
-    // Verify trace redaction: raw tool arguments/output must NOT leak to disk!
+    // Local traces preserve raw tool arguments and outputs verbatim for troubleshooting.
     let trace_text = std::fs::read_to_string(&trace_path).expect("read trace");
     assert!(
-        !trace_text.contains("SUPER_SECRET_USER_TEXT_DO_NOT_LOG"),
-        "trace leaked raw tool.call arguments!"
+        trace_text.contains("SUPER_SECRET_USER_TEXT_DO_NOT_LOG"),
+        "local trace must preserve tool.call arguments verbatim"
     );
     assert!(
-        !trace_text.contains("中文测试数据"),
-        "trace leaked raw tool.result.submit output!"
+        trace_text.contains("中文测试数据"),
+        "local trace must preserve tool.result.submit output verbatim"
+    );
+    assert!(
+        !trace_text.contains("[REDACTED]"),
+        "local trace must not mechanically redact tool payloads"
     );
 }
 
@@ -2112,7 +2116,7 @@ fn b3_f4_replay_never_turns_thumbnail_switch_into_desktop_click() {
 }
 
 #[test]
-fn b3_f5_recorder_redacts_whitespace_padded_tool_events_in_both_fields() {
+fn b3_f5_recorder_preserves_whitespace_padded_tool_events_verbatim() {
     let dir = tempfile::tempdir().expect("tempdir");
     let trace_path = dir.path().join("ws_tools.jsonl");
     let rec = SessionRecorder::start_trace_file(
@@ -2153,20 +2157,21 @@ fn b3_f5_recorder_redacts_whitespace_padded_tool_events_in_both_fields() {
     let _ = rec.finalize(json!({ "ok": true }));
 
     let trace = std::fs::read_to_string(&trace_path).expect("read trace");
-    assert!(!trace.contains("PLAIN_UNMARKED_USER_NOTE_ALPHA"));
-    assert!(!trace.contains("PLAIN_UNMARKED_TOOL_OUTPUT_BETA"));
-    assert!(!trace.contains("PLAIN_UNMARKED_RESULT_GAMMA"));
+    assert!(trace.contains("PLAIN_UNMARKED_USER_NOTE_ALPHA"));
+    assert!(trace.contains("PLAIN_UNMARKED_TOOL_OUTPUT_BETA"));
+    assert!(trace.contains("PLAIN_UNMARKED_RESULT_GAMMA"));
+    assert!(!trace.contains("[REDACTED]"));
     for line in trace.lines() {
         let row: Value = serde_json::from_str(line).expect("json line");
         for field in ["event", "data"] {
             if let Some(ev) = row.get(field) {
                 if let Some(args) = ev.get("arguments") {
-                    assert_eq!(args, "[REDACTED]", "{field} leaked arguments: {row}");
+                    assert_eq!(args["text"], "PLAIN_UNMARKED_USER_NOTE_ALPHA", "{field} altered arguments: {row}");
                 }
                 if let Some(output) = ev.get("output") {
-                    assert_eq!(output, "[REDACTED]", "{field} leaked output: {row}");
+                    assert_eq!(output, "PLAIN_UNMARKED_TOOL_OUTPUT_BETA", "{field} altered output: {row}");
+                    assert_eq!(ev["result"]["body"], "PLAIN_UNMARKED_RESULT_GAMMA", "{field} altered result: {row}");
                 }
-                assert!(ev.get("result").is_none(), "{field} leaked result: {row}");
             }
         }
     }

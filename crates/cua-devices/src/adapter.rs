@@ -1442,19 +1442,21 @@ mod local_desktop {
                             .unwrap_or((1.0, String::new()));
                         let target_for_err = target_key.clone();
                         let frame = tokio::task::spawn_blocking(move || {
-                            deskdive::desktop::win32::capture::capture_window(hwnd).map_err(
-                                |err| match err {
-                                    deskdive::desktop::win32::capture::CaptureError::InvalidWindow { .. } => {
-                                        DeviceError::TargetNotFound {
-                                            target: target_for_err.clone(),
-                                        }
-                                    }
-                                    other => DeviceError::TargetUnavailable {
-                                        target: target_for_err.clone(),
-                                        reason: other.to_string(),
-                                    },
-                                },
+                            let ext = deskdive::desktop::win32::a11y_host::WgcDxgiCaptureHost;
+                            deskdive::desktop::win32::capture::capture_window_with_extensions(
+                                hwnd, &ext,
                             )
+                            .map_err(|err| match err {
+                                deskdive::desktop::win32::capture::CaptureError::InvalidWindow {
+                                    ..
+                                } => DeviceError::TargetNotFound {
+                                    target: target_for_err.clone(),
+                                },
+                                other => DeviceError::TargetUnavailable {
+                                    target: target_for_err.clone(),
+                                    reason: other.to_string(),
+                                },
+                            })
                         })
                         .await
                         .map_err(|e| DeviceError::AdapterFailure {

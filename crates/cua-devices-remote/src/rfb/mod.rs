@@ -14,9 +14,11 @@ pub mod vnc_core;
 
 pub use passwords::RoutePasswordStore;
 pub use client::{
-    CLIENT_ENCODINGS, DirtyRect, DirtyRectFrameOptions, DirtyRectPacket, Framebuffer,
-    MAX_CLIPBOARD_BYTES, PixelFormat, RfbAction, RfbActionBatch, RfbBatchResult, RfbClient,
-    RfbClientOptions, RfbScreen, RfbStepResult, RfbSupports, RfbTiming, pack_dirty_rect_frame,
+    CLIENT_ENCODINGS, DirtyRect, DirtyRectFrameOptions, DirtyRectPacket, DirtyRectRef, DirtyRegion,
+    Framebuffer, FramebufferDeltaView, FramebufferMeta, MAX_CLIPBOARD_BYTES, PixelFormat, RfbAction, RfbActionBatch,
+    RfbBatchResult, RfbClient, RfbClientOptions, RfbScreen, RfbStepResult, RfbSupports, RfbTiming,
+    SharedFramebuffer, apply_dirty_rect_packet, copy_rect_overlaps, extract_rgba_subrect,
+    merge_dirty_regions, pack_dirty_rect_frame, pack_dirty_rect_frame_borrowed,
     unpack_dirty_rect_frame, vnc_auth_response, vnc_des_key,
 };
 pub use scancode::{

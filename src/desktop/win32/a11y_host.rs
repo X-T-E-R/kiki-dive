@@ -11,7 +11,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use cua_a11y::ElementData;
-use cua_a11y::win32_host::{WgcDxgiCaptureHost, Win32AutomationHost};
+pub use cua_a11y::win32_host::WgcDxgiCaptureHost;
+use cua_a11y::win32_host::Win32AutomationHost;
 use cua_a11y::win32_uia_bridge::{BridgeError, BridgeTarget};
 #[cfg(feature = "byok")]
 use cua_a11y::win32_uia_bridge::{hwnd_belongs_to_target, root_window_of};

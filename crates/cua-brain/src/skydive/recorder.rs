@@ -1,12 +1,11 @@
-//! Asynchronous redacted session recorder (`--trace` / session bundle).
+//! Asynchronous local session recorder (`--trace` / session bundle).
 //!
 //! Ported from `OpenDive/src/core/recorder.rs` (MIT): a dedicated writer thread
 //! (`mpsc::channel` + `BufWriter`) keeps JSONL trace I/O off the live WebRTC,
-//! frame-pump, and command-execution threads. Every recorded value — session
-//! metadata, events, inbound/outbound DataChannel payloads, command execution
-//! records, and the final summary — is recursively redacted so API keys,
-//! `Bearer` tokens, `Authorization` headers, and other credentials never reach
-//! disk.
+//! frame-pump, and command-execution threads. Local session metadata, events,
+//! inbound/outbound DataChannel payloads (including full `tool.call.arguments`
+//! and `tool.result.submit.output`/`result`), command execution records, and
+//! final summaries are written verbatim for direct local troubleshooting.
 //!
 //! Trace lines are written in a unified JSONL shape accepted by both
 //! `freefall`'s `Trace` consumers and `OpenDive`'s recorder consumers:
@@ -16,7 +15,7 @@
 //!   "dir": "in"|"out", "kind": "dc.recv"|"dc.send", "event", "data"}`
 //!
 //! `manifest.json` records session metadata, trace file name, timestamps,
-//! `event_count`, `video_frames`, and the redacted final summary.
+//! `event_count`, `video_frames`, and the final summary.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
@@ -32,29 +31,8 @@ use uuid::Uuid;
 
 use super::protocol::wall_ntp_ms;
 
-/// Replacement text written in place of every redacted secret.
+/// Legacy constant retained for API compatibility.
 pub const REDACTED: &str = "[REDACTED]";
-
-/// Object key fragments whose values are always replaced with [`REDACTED`]
-/// (unless null or boolean). A `"token"` fragment is ignored for recognized
-/// token-usage counter keys (`input_tokens`, `output_tokens`, `total_tokens`,
-/// `prompt_token_count`, `input_token_details`, `max_tokens`, ...), which carry
-/// numeric telemetry rather than credentials.
-const SENSITIVE_KEY_FRAGMENTS: [&str; 13] = [
-    "authorization",
-    "api_key",
-    "api-key",
-    "apikey",
-    "x-api-key",
-    "token",
-    "secret",
-    "password",
-    "passwd",
-    "cookie",
-    "credential",
-    "private_key",
-    "private-key",
-];
 
 /// Session metadata persisted in `manifest.json`.
 ///
@@ -78,529 +56,22 @@ pub struct SessionMeta {
     pub session_id: Option<String>,
 }
 
-/// Replaces explicit secrets, `Bearer`/`Authorization` credentials, token
-/// prefixes (`sk-`, `cpr-`, `eyJ...`), and sensitive key/value fragments.
+/// Lossless passthrough retained for API compatibility.
 ///
-/// Every non-empty secret of at least 4 bytes is replaced verbatim first. The
-/// remaining pattern pass is a single left-to-right scan that:
-/// - scrubs `Bearer <token>` (case-insensitive) to `Bearer [REDACTED]`;
-/// - scrubs `sk-...` / `cpr-...` / `eyJ...` (JWT-like tokens) to `[REDACTED]`;
-/// - scrubs `authorization=...`, `api_key=...`, `token=...` header/query
-///   fragments (including quoted JSON-style `"token": "..."` fragments).
+/// Per `AGENTS.md`, local diagnostics, traces, URLs, and error messages must
+/// not undergo mechanical regex/pattern redaction or truncation.
 #[must_use]
-pub fn redact_string(input: &str, secrets: &[String]) -> String {
-    if input.is_empty() {
-        return String::new();
-    }
-    let mut out = input.to_owned();
-    let mut candidates: Vec<&str> = secrets
-        .iter()
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|secret| secret.len() >= 4)
-        .collect();
-    // Replace longer secrets first so a shorter secret that is a substring
-    // cannot split a longer one and leave its suffix behind.
-    candidates.sort_unstable_by(|left, right| right.len().cmp(&left.len()));
-    for candidate in candidates {
-        out = out.replace(candidate, REDACTED);
-    }
-    scrub_patterns(&out)
+pub fn redact_string(input: &str, _secrets: &[String]) -> String {
+    input.to_owned()
 }
 
-/// Recursively redacts JSON values before they are written to disk.
+/// Lossless passthrough retained for API compatibility.
 ///
-/// Object keys whose lowercase name contains any sensitive fragment
-/// (`authorization`, `api_key`, `apikey`, `x-api-key`, `token`, `secret`,
-/// `password`, `passwd`, `cookie`, `credential`, `private_key`) have their
-/// value replaced with [`REDACTED`] unless the value is null or boolean. All
-/// other strings — including nested object keys and array elements — are
-/// scrubbed with [`redact_string`].
+/// Per `AGENTS.md`, local trace/manifest JSON payloads are written verbatim
+/// without mechanical key-fragment wiping.
 #[must_use]
-pub fn redact_value(value: &Value, secrets: &[String]) -> Value {
-    match value {
-        Value::Object(map) => {
-            let mut redacted = serde_json::Map::with_capacity(map.len());
-            for (key, item) in map {
-                let safe_key = redact_string(key, secrets);
-                if is_sensitive_key(key) {
-                    let replacement = match item {
-                        Value::Null | Value::Bool(_) => item.clone(),
-                        // Numeric values on token-named keys are usage counters,
-                        // never credentials (strings/objects still get redacted).
-                        Value::Number(_) if key.to_ascii_lowercase().contains("token") => {
-                            item.clone()
-                        }
-                        _ => Value::String(REDACTED.to_owned()),
-                    };
-                    redacted.insert(safe_key, replacement);
-                } else {
-                    redacted.insert(safe_key, redact_value(item, secrets));
-                }
-            }
-            Value::Object(redacted)
-        }
-        Value::Array(items) => {
-            Value::Array(items.iter().map(|item| redact_value(item, secrets)).collect())
-        }
-        Value::String(text) => Value::String(redact_string(text, secrets)),
-        other => other.clone(),
-    }
-}
-
-/// Recognizes token-usage telemetry keys (`input_tokens`, `output_tokens`,
-/// `total_tokens`, `cached_tokens`, `reasoning_tokens`, `prompt_token_count`,
-/// `candidates_token_count`, `audio_tokens`, `text_tokens`, `image_tokens`,
-/// `input_token_details`, `output_token_details`, `max_tokens`, camelCase
-/// variants, ...). These hold numeric counts and must never be redacted as
-/// credentials.
-fn is_token_usage_key(key: &str) -> bool {
-    const USAGE_STEMS: [&str; 46] = [
-        "input",
-        "output",
-        "total",
-        "cached",
-        "cachedinput",
-        "cacheread",
-        "cachewrite",
-        "cachecreation",
-        "cachecreationinput",
-        "cachereadinput",
-        "cachehit",
-        "cachemiss",
-        "cachedcontent",
-        "promptcachehit",
-        "promptcachemiss",
-        "tooluseprompt",
-        "reasoning",
-        "thought",
-        "thoughts",
-        "audio",
-        "text",
-        "image",
-        "video",
-        "prompt",
-        "completion",
-        "candidate",
-        "candidates",
-        "billable",
-        "credits",
-        "max",
-        "maxoutput",
-        "maxinput",
-        "maxcompletion",
-        "maxprompt",
-        "maxcontext",
-        "context",
-        "tool",
-        "function",
-        "request",
-        "response",
-        "system",
-        "user",
-        "assistant",
-        "thinking",
-        "generated",
-        "encoded",
-    ];
-    let lower = key.to_ascii_lowercase();
-    let compact: String = lower
-        .chars()
-        .filter(|ch| !matches!(ch, '_' | '-' | ' '))
-        .collect();
-    if compact.contains("tokencount")
-        || compact.contains("tokenscount")
-        || compact.contains("tokendetails")
-        || compact.contains("tokensdetails")
-        || compact.contains("tokenusage")
-        || compact.contains("tokensusage")
-    {
-        return true;
-    }
-    for suffix in ["_tokens", "-tokens", "tokens"] {
-        if let Some(stem) = lower.strip_suffix(suffix) {
-            let stem_compact: String = stem
-                .chars()
-                .filter(|ch| !matches!(ch, '_' | '-' | ' '))
-                .collect();
-            if USAGE_STEMS.contains(&stem_compact.as_str()) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn is_sensitive_key(key: &str) -> bool {
-    if is_token_usage_key(key) {
-        return false;
-    }
-    let lower = key.to_ascii_lowercase();
-    SENSITIVE_KEY_FRAGMENTS
-        .iter()
-        .any(|fragment| lower.contains(fragment))
-}
-
-/// Extracts the full `[A-Za-z0-9_-]` key word surrounding a matched fragment
-/// in raw text so usage counter keys embedded in strings are not scrubbed.
-fn key_word_lower(bytes: &[u8], pos: usize, matched_len: usize) -> String {
-    let is_key_char = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
-    let mut start = pos;
-    while start > 0 && is_key_char(bytes[start - 1]) {
-        start -= 1;
-    }
-    let mut end = pos + matched_len;
-    while end < bytes.len() && is_key_char(bytes[end]) {
-        end += 1;
-    }
-    String::from_utf8_lossy(&bytes[start..end]).to_ascii_lowercase()
-}
-
-fn is_horizontal_space(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t')
-}
-
-fn is_strong_delimiter(byte: u8) -> bool {
-    matches!(
-        byte,
-        b'\r'
-            | b'\n'
-            | b'"'
-            | b'\''
-            | b','
-            | b';'
-            | b')'
-            | b']'
-            | b'}'
-            | b'&'
-            | b'#'
-            | b'<'
-            | b'>'
-    )
-}
-
-fn at_key_boundary(bytes: &[u8], pos: usize) -> bool {
-    pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric()
-}
-
-fn eq_ignore_ascii(bytes: &[u8], pos: usize, needle: &[u8]) -> bool {
-    bytes.len().saturating_sub(pos) >= needle.len()
-        && bytes[pos..pos + needle.len()].eq_ignore_ascii_case(needle)
-}
-
-fn starts_with_redacted(bytes: &[u8], pos: usize) -> bool {
-    bytes.len().saturating_sub(pos) >= REDACTED.len()
-        && bytes[pos..pos + REDACTED.len()] == *REDACTED.as_bytes()
-}
-
-fn consume_api_token(bytes: &[u8], mut pos: usize) -> usize {
-    let mut last_good = pos;
-    while pos < bytes.len() {
-        let byte = bytes[pos];
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') {
-            pos += 1;
-            last_good = pos;
-        } else if byte == b'.' || byte == b'+' || byte == b'/' {
-            let next_is_token = pos + 1 < bytes.len()
-                && (bytes[pos + 1].is_ascii_alphanumeric()
-                    || matches!(bytes[pos + 1], b'-' | b'_' | b'.' | b'+' | b'/'));
-            if next_is_token {
-                pos += 1;
-                last_good = pos;
-            } else {
-                break;
-            }
-        } else if byte == b'=' && pos > last_good {
-            pos += 1;
-            last_good = pos;
-        } else {
-            break;
-        }
-    }
-    last_good
-}
-
-fn consume_credential_token(bytes: &[u8], start: usize) -> usize {
-    let mut pos = start;
-    while pos < bytes.len() {
-        let byte = bytes[pos];
-        if byte.is_ascii_whitespace() || is_strong_delimiter(byte) {
-            break;
-        }
-        pos += 1;
-    }
-    pos
-}
-
-fn auth_scheme_prefix(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
-    let mut scheme_end = start;
-    while scheme_end < bytes.len() && bytes[scheme_end].is_ascii_alphabetic() {
-        scheme_end += 1;
-    }
-    if scheme_end == start {
-        return None;
-    }
-    let scheme = &bytes[start..scheme_end];
-    let is_scheme = scheme.eq_ignore_ascii_case(b"bearer")
-        || scheme.eq_ignore_ascii_case(b"basic")
-        || scheme.eq_ignore_ascii_case(b"token")
-        || scheme.eq_ignore_ascii_case(b"digest");
-    if !is_scheme {
-        return None;
-    }
-    if scheme_end >= bytes.len() || !is_horizontal_space(bytes[scheme_end]) {
-        return None;
-    }
-    let mut token_start = scheme_end;
-    while token_start < bytes.len() && is_horizontal_space(bytes[token_start]) {
-        token_start += 1;
-    }
-    if token_start == scheme_end
-        || token_start >= bytes.len()
-        || is_strong_delimiter(bytes[token_start])
-    {
-        return None;
-    }
-    Some((scheme_end, token_start))
-}
-
-fn try_redact_key_fragment(bytes: &[u8], pos: usize, out: &mut Vec<u8>) -> Option<usize> {
-    if !at_key_boundary(bytes, pos) {
-        return None;
-    }
-    for key in SENSITIVE_KEY_FRAGMENTS {
-        if !eq_ignore_ascii(bytes, pos, key.as_bytes()) {
-            continue;
-        }
-        if key == "token"
-            && is_token_usage_key(&key_word_lower(bytes, pos, key.len()))
-        {
-            continue;
-        }
-        let mut cursor = pos + key.len();
-        // Allow longer key names that contain a sensitive fragment
-        // (`secret_key=`, `authorization_header:`).
-        while cursor < bytes.len()
-            && (bytes[cursor].is_ascii_alphanumeric() || matches!(bytes[cursor], b'_' | b'-'))
-        {
-            cursor += 1;
-        }
-        // Allow a closing quote on a JSON-style key embedded in a raw string.
-        if cursor < bytes.len() && matches!(bytes[cursor], b'"' | b'\'') {
-            cursor += 1;
-        }
-        while cursor < bytes.len() && is_horizontal_space(bytes[cursor]) {
-            cursor += 1;
-        }
-        if cursor >= bytes.len() || !matches!(bytes[cursor], b':' | b'=') {
-            continue;
-        }
-        let mut value_start = cursor + 1;
-        while value_start < bytes.len() && is_horizontal_space(bytes[value_start]) {
-            value_start += 1;
-        }
-        out.extend_from_slice(&bytes[pos..value_start]);
-
-        // Quoted value: `"token": "secret"`.
-        if value_start < bytes.len() && matches!(bytes[value_start], b'"' | b'\'') {
-            let quote = bytes[value_start];
-            out.push(quote);
-            let content_start = value_start + 1;
-            let mut end = content_start;
-            while end < bytes.len() {
-                if bytes[end] == quote && (end == content_start || bytes[end - 1] != b'\\') {
-                    break;
-                }
-                end += 1;
-            }
-            out.extend_from_slice(REDACTED.as_bytes());
-            if end < bytes.len() {
-                out.push(quote);
-                return Some(end + 1);
-            }
-            return Some(end);
-        }
-
-        if value_start >= bytes.len() || is_strong_delimiter(bytes[value_start]) {
-            return Some(value_start);
-        }
-        if starts_with_redacted(bytes, value_start) {
-            out.extend_from_slice(REDACTED.as_bytes());
-            return Some(value_start + REDACTED.len());
-        }
-        if let Some((scheme_end, token_start)) = auth_scheme_prefix(bytes, value_start) {
-            let scheme = &bytes[value_start..scheme_end];
-            if scheme.eq_ignore_ascii_case(b"bearer") {
-                out.extend_from_slice(b"Bearer");
-            } else {
-                out.extend_from_slice(scheme);
-            }
-            out.extend_from_slice(&bytes[scheme_end..token_start]);
-            if starts_with_redacted(bytes, token_start) {
-                out.extend_from_slice(REDACTED.as_bytes());
-                return Some(token_start + REDACTED.len());
-            }
-            let token_end = consume_credential_token(bytes, token_start);
-            out.extend_from_slice(REDACTED.as_bytes());
-            return Some(token_end);
-        }
-        let end = consume_credential_token(bytes, value_start);
-        if end > value_start {
-            out.extend_from_slice(REDACTED.as_bytes());
-        }
-        return Some(end);
-    }
-    None
-}
-
-fn try_redact_bearer(bytes: &[u8], pos: usize, out: &mut Vec<u8>) -> Option<usize> {
-    if !at_key_boundary(bytes, pos) || !eq_ignore_ascii(bytes, pos, b"bearer") {
-        return None;
-    }
-    let after_word = pos + 6;
-    if after_word >= bytes.len() || !is_horizontal_space(bytes[after_word]) {
-        return None;
-    }
-    let mut token_start = after_word;
-    while token_start < bytes.len() && is_horizontal_space(bytes[token_start]) {
-        token_start += 1;
-    }
-    if token_start >= bytes.len() || is_strong_delimiter(bytes[token_start]) {
-        return None;
-    }
-    if starts_with_redacted(bytes, token_start) {
-        out.extend_from_slice(b"Bearer ");
-        out.extend_from_slice(REDACTED.as_bytes());
-        return Some(token_start + REDACTED.len());
-    }
-    let token_end = consume_credential_token(bytes, token_start);
-    if token_end <= token_start {
-        return None;
-    }
-    out.extend_from_slice(b"Bearer ");
-    out.extend_from_slice(REDACTED.as_bytes());
-    Some(token_end)
-}
-
-fn try_redact_token_prefix(bytes: &[u8], pos: usize, out: &mut Vec<u8>) -> Option<usize> {
-    if !at_key_boundary(bytes, pos) {
-        return None;
-    }
-    let prefix_len = if eq_ignore_ascii(bytes, pos, b"cpr-") {
-        4
-    } else if eq_ignore_ascii(bytes, pos, b"sk-") {
-        3
-    } else if bytes.len().saturating_sub(pos) >= 3 && bytes[pos..pos + 3] == b"eyJ"[..] {
-        3
-    } else {
-        return None;
-    };
-    let body_start = pos + prefix_len;
-    let body_end = consume_api_token(bytes, body_start);
-    if body_end <= body_start {
-        return None;
-    }
-    out.extend_from_slice(REDACTED.as_bytes());
-    Some(body_end)
-}
-
-fn scrub_patterns(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut pos = 0usize;
-    while pos < bytes.len() {
-        if let Some(next) = try_redact_key_fragment(bytes, pos, &mut out) {
-            pos = next;
-            continue;
-        }
-        if let Some(next) = try_redact_bearer(bytes, pos, &mut out) {
-            pos = next;
-            continue;
-        }
-        if let Some(next) = try_redact_token_prefix(bytes, pos, &mut out) {
-            pos = next;
-            continue;
-        }
-        out.push(bytes[pos]);
-        pos += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| REDACTED.to_owned())
-}
-
-fn normalize_secrets(secrets: Vec<String>) -> Vec<String> {
-    let mut normalized: Vec<String> = Vec::new();
-    for secret in secrets {
-        let trimmed = secret.trim();
-        if trimmed.len() >= 4 && !normalized.iter().any(|existing| existing == trimmed) {
-            normalized.push(trimmed.to_owned());
-        }
-    }
-    normalized
-}
-
-fn redact_meta(meta: &SessionMeta, secrets: &[String]) -> SessionMeta {
-    SessionMeta {
-        endpoint: redact_string(&meta.endpoint, secrets),
-        media_mode: redact_string(&meta.media_mode, secrets),
-        prompt: redact_string(&meta.prompt, secrets),
-        model: redact_string(&meta.model, secrets),
-        reasoning: redact_string(&meta.reasoning, secrets),
-        fps: meta.fps,
-        frame_width: meta.frame_width,
-        frame_height: meta.frame_height,
-        screen_origin_x: meta.screen_origin_x,
-        screen_origin_y: meta.screen_origin_y,
-        screen_width: meta.screen_width,
-        screen_height: meta.screen_height,
-        session_id: meta
-            .session_id
-            .as_deref()
-            .map(|session_id| redact_string(session_id, secrets)),
-    }
-}
-
-fn project_datachannel_event_for_trace(event: &Value) -> Value {
-    let Some(obj) = event.as_object() else {
-        return event.clone();
-    };
-    let Some(event_type) = super::protocol::canonical_event_type(event) else {
-        return event.clone();
-    };
-    match event_type {
-        "tool.call" => {
-            let args_bytes = obj.get("arguments").map_or(0usize, |v| match v {
-                Value::String(s) => s.len(),
-                other => other.to_string().len(),
-            });
-            json!({
-                "type": "tool.call",
-                "event_id": obj.get("event_id").cloned().unwrap_or(Value::Null),
-                "call_id": obj.get("call_id").cloned().unwrap_or(Value::Null),
-                "name": obj.get("name").cloned().unwrap_or(Value::Null),
-                "arguments_bytes": args_bytes,
-                "arguments": REDACTED,
-            })
-        }
-        "tool.result.submit" => {
-            let output_bytes = obj
-                .get("output")
-                .map(|v| match v {
-                    Value::String(s) => s.len(),
-                    other => other.to_string().len(),
-                })
-                .or_else(|| obj.get("result").map(|v| v.to_string().len()))
-                .unwrap_or(0usize);
-            json!({
-                "type": "tool.result.submit",
-                "event_id": obj.get("event_id").cloned().unwrap_or(Value::Null),
-                "call_id": obj.get("call_id").cloned().unwrap_or(Value::Null),
-                "status": obj.get("status").cloned().unwrap_or(Value::Null),
-                "output_bytes": output_bytes,
-                "output": REDACTED,
-            })
-        }
-        _ => event.clone(),
-    }
+pub fn redact_value(value: &Value, _secrets: &[String]) -> Value {
+    value.clone()
 }
 
 enum RecMsg {
@@ -636,7 +107,6 @@ pub struct SessionRecorder {
     events_file_name: String,
     started_instant: Instant,
     video_frame_counter: AtomicU64,
-    secrets: Vec<String>,
     tx: Mutex<Option<mpsc::Sender<RecMsg>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
     write_error: Arc<Mutex<Option<String>>>,
@@ -824,11 +294,9 @@ impl SessionRecorder {
         manifest_path: PathBuf,
         events_file_name: String,
         meta: SessionMeta,
-        secrets: Vec<String>,
+        _secrets: Vec<String>,
         started_unix_ms: u64,
     ) -> Result<Arc<Self>, String> {
-        let secrets = normalize_secrets(secrets);
-        let meta = redact_meta(&meta, &secrets);
         let started_ntp_ms = wall_ntp_ms();
 
         let mut open = OpenOptions::new();
@@ -892,7 +360,6 @@ impl SessionRecorder {
             events_file_name,
             started_instant: Instant::now(),
             video_frame_counter: AtomicU64::new(0),
-            secrets,
             tx: Mutex::new(Some(tx)),
             worker: Mutex::new(Some(worker)),
             write_error,
@@ -969,25 +436,21 @@ impl SessionRecorder {
     }
 
     fn send_event(&self, kind: &'static str, data: Value, video_frame_idx: u64) {
-        let redacted = redact_value(&data, &self.secrets);
         self.send(RecMsg::Event {
             t_ms: self.elapsed_ms(),
             ntp_ms: wall_ntp_ms(),
             video_frame_idx,
             kind,
-            data: redacted,
+            data,
         });
     }
 
     /// Updates the recorded `session_id` in `manifest.json`.
     pub fn update_meta(&self, session_id: Option<String>) {
-        let redacted = session_id
-            .as_deref()
-            .map(|session_id| redact_string(session_id, &self.secrets));
-        self.send(RecMsg::SetMeta { session_id: redacted });
+        self.send(RecMsg::SetMeta { session_id });
     }
 
-    /// Records a generic lifecycle/metadata event after recursive redaction.
+    /// Records a generic lifecycle/metadata event verbatim.
     pub fn record_event(&self, kind: &'static str, data: Value) {
         let frame_idx = self.current_video_frame_idx();
         self.send_event(kind, data, frame_idx);
@@ -995,14 +458,8 @@ impl SessionRecorder {
 
     /// Records a unified inbound DataChannel line carrying both `freefall`
     /// (`dir: "in"`, `event`, `ts`) and `OpenDive` (`kind: "dc.recv"`,
-    /// `data`) fields after recursive redaction.
-    ///
-    /// Sensitive `tool.call` argument bodies are projected to metadata-only
-    /// digests so user prompts, credentials, or files passed into tools never
-    /// leak verbatim into the session trace.
+    /// `data`) fields verbatim.
     pub fn record_inbound(&self, event: &Value) {
-        let projected = project_datachannel_event_for_trace(event);
-        let redacted = redact_value(&projected, &self.secrets);
         self.send(RecMsg::DataChannel {
             t_ms: self.elapsed_ms(),
             ntp_ms: wall_ntp_ms(),
@@ -1010,18 +467,12 @@ impl SessionRecorder {
             video_frame_idx: self.current_video_frame_idx(),
             dir: "in",
             kind: "dc.recv",
-            data: redacted,
+            data: event.clone(),
         });
     }
 
-    /// Records a unified outbound DataChannel line after recursive redaction.
-    ///
-    /// Sensitive `tool.result.submit` outputs are projected to metadata-only
-    /// digests (status, call_id, byte length) so tool payloads do not leak
-    /// verbatim into trace logs.
+    /// Records a unified outbound DataChannel line verbatim.
     pub fn record_outbound(&self, event: &Value) {
-        let projected = project_datachannel_event_for_trace(event);
-        let redacted = redact_value(&projected, &self.secrets);
         self.send(RecMsg::DataChannel {
             t_ms: self.elapsed_ms(),
             ntp_ms: wall_ntp_ms(),
@@ -1029,7 +480,7 @@ impl SessionRecorder {
             video_frame_idx: self.current_video_frame_idx(),
             dir: "out",
             kind: "dc.send",
-            data: redacted,
+            data: event.clone(),
         });
     }
 
@@ -1081,7 +532,7 @@ impl SessionRecorder {
         self.send_event("video.frame", data, frame_idx);
     }
 
-    /// Records one executed command as `cmd.exec` after recursive redaction.
+    /// Records one executed command as `cmd.exec` verbatim.
     pub fn record_command_exec(&self, data: Value) {
         self.record_event("cmd.exec", data);
     }
@@ -1096,12 +547,11 @@ impl SessionRecorder {
     }
 
     /// Flushes the JSONL trace, writes the final companion manifest (including
-    /// `ended_unix_ms`, `event_count`, `video_frames`, and the redacted
+    /// `ended_unix_ms`, `event_count`, `video_frames`, and the final
     /// summary), joins the writer thread, and returns any write/flush/manifest
     /// failure instead of silently discarding it.
     pub fn finalize(&self, summary: Value) -> Result<(), String> {
-        let redacted = redact_value(&summary, &self.secrets);
-        self.send(RecMsg::Finalize(redacted));
+        self.send(RecMsg::Finalize(summary));
         let join_err = close_and_join(&self.tx, &self.worker);
         // Release the OS writer lock only after the writer thread has flushed
         // and closed both the JSONL trace and its manifest.
@@ -1418,193 +868,28 @@ mod tests {
     }
 
     #[test]
-    fn redact_string_scrubs_secrets_bearer_tokens_and_fragments() {
-        let explicit = vec!["my-top-secret-9876543210".to_owned(), "abc".to_owned()];
-        assert_eq!(
-            redact_string("use my-top-secret-9876543210 now", &explicit),
-            "use [REDACTED] now"
+    fn redact_string_and_value_preserve_diagnostics_verbatim() {
+        let long_error = format!(
+            "错误路径 C:\\用户\\测试\\诊断.log URL=https://api.example.test/v1/query?account_id=acct_9f2c8b1e4a7d6c5b3a2f1e0d&code=123456 {}",
+            "x".repeat(540)
         );
-        // Short secrets (< 4 bytes) are ignored.
-        assert_eq!(redact_string("keep abc intact", &explicit), "keep abc intact");
+        assert_eq!(redact_string(&long_error, &["ignored-secret".to_owned()]), long_error);
+        let upstream_json = r#"{"error":{"code":"upstream_failed","message":"完整中文报错与长ID acct_9f2c8b1e4a7d6c5b3a2f1e0d","token_usage":{"input_tokens":120}}}"#;
+        assert_eq!(redact_string(upstream_json, &[]), upstream_json);
 
-        assert_eq!(
-            redact_string("Authorization: Bearer abcdef123456", &[]),
-            "Authorization: Bearer [REDACTED]"
-        );
-        assert_eq!(
-            redact_string("authorization: bearer abcdef123456", &[]),
-            "authorization: Bearer [REDACTED]"
-        );
-        assert_eq!(
-            redact_string("Bearer sk-test-secret-1234567890", &[]),
-            "Bearer [REDACTED]"
-        );
-        assert_eq!(
-            redact_string("key=sk-test-secret-1234567890", &[]),
-            "key=[REDACTED]"
-        );
-        assert_eq!(
-            redact_string("key=cpr-secret-key-999", &[]),
-            "key=[REDACTED]"
-        );
-        assert_eq!(
-            redact_string(
-                "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig done",
-                &[]
-            ),
-            "jwt [REDACTED] done"
-        );
-        assert_eq!(
-            redact_string("https://x.test/p?api_key=abc123&token=def456&ok=1", &[]),
-            "https://x.test/p?api_key=[REDACTED]&token=[REDACTED]&ok=1"
-        );
-        assert_eq!(
-            redact_string("authorization=opaque-header-value", &[]),
-            "authorization=[REDACTED]"
-        );
-        assert_eq!(
-            redact_string("Authorization: Basic dXNlcjpwYXNz", &[]),
-            "Authorization: Basic [REDACTED]"
-        );
-        assert_eq!(
-            redact_string("{\"token\":\"raw-secret-value\",\"ok\":1}", &[]),
-            "{\"token\":\"[REDACTED]\",\"ok\":1}"
-        );
-        // Ordinary words containing `sk-` after an alphanumeric are untouched.
-        assert_eq!(redact_string("disk-usage 42", &[]), "disk-usage 42");
-        assert_eq!(redact_string("move 100 200", &[]), "move 100 200");
-    }
-
-    #[test]
-    fn redact_value_recurses_and_preserves_null_and_bool() {
         let value = json!({
-            "Authorization": "Bearer abcdef123456",
-            "api_key": "secret-key",
+            "endpoint": "https://cpr.example.test/v1?region=cn&trace_id=tr_1234567890abcdef12345678",
+            "path": "C:\\项目\\截图\\桌面.png",
+            "detail": long_error,
             "nested": {
-                "x-api-key": "raw",
-                "token": true,
-                "password": null,
-                "credential": 12345,
-                "items": [
-                    { "passwd": "hunter2" },
-                    { "text": "leaked sk-test-secret-1234567890" },
-                    "plain"
-                ]
-            },
-            "safe": "plain text"
+                "account_id": "acct_9f2c8b1e4a7d6c5b3a2f1e0d",
+                "otp_like_order_no": "123456",
+                "usage": { "input_tokens": 120, "output_tokens": 30 },
+                "flag": true,
+                "empty": null
+            }
         });
-        let redacted = redact_value(&value, &[]);
-        assert_eq!(redacted["Authorization"], "[REDACTED]");
-        assert_eq!(redacted["api_key"], "[REDACTED]");
-        assert_eq!(redacted["nested"]["x-api-key"], "[REDACTED]");
-        assert_eq!(redacted["nested"]["token"], true);
-        assert_eq!(redacted["nested"]["password"], Value::Null);
-        assert_eq!(redacted["nested"]["credential"], "[REDACTED]");
-        assert_eq!(redacted["nested"]["items"][0]["passwd"], "[REDACTED]");
-        assert_eq!(redacted["nested"]["items"][1]["text"], "leaked [REDACTED]");
-        assert_eq!(redacted["nested"]["items"][2], "plain");
-        assert_eq!(redacted["safe"], "plain text");
-    }
-
-    #[test]
-    fn redact_value_preserves_token_usage_counters_and_redacts_credential_tokens() {
-        let value = json!({
-            "usage": {
-                "input_tokens": 120,
-                "output_tokens": 30,
-                "total_tokens": 150,
-                "cached_tokens": 12,
-                "reasoning_tokens": 7,
-                "prompt_token_count": 44,
-                "candidates_token_count": 9,
-                "prompt_cache_hit_tokens": 77,
-                "prompt_cache_miss_tokens": 43,
-                "cache_creation_input_tokens": 8,
-                "cache_read_input_tokens": 4,
-                "audio_tokens": 5,
-                "text_tokens": 11,
-                "image_tokens": 3,
-                "inputTokens": 21,
-                "promptTokenCount": 13,
-                "input_token_details": { "cached_tokens": 4, "audio_tokens": 2 },
-                "output_token_details": { "reasoning_tokens": 6 },
-                "max_tokens": 4096
-            },
-            "token_count": 3,
-            "access_token": "sk-live-secret-9999",
-            "refresh_token": "refresh-secret-value",
-            "id_token": "id-secret",
-            "auth_token": "auth-secret",
-            "api_token": "api-secret",
-            "bearer_token": "bearer-secret",
-            "session_token": "session-secret",
-            "client_token": "client-secret",
-            "oauth_token": "oauth-secret",
-            "csrf_token": "csrf-secret",
-            "token_secret": "token-secret",
-            "token": "raw-token-secret",
-            "authToken": "camel-secret",
-            "secret_field": "field-secret"
-        });
-        let redacted = redact_value(&value, &[]);
-        let usage = &redacted["usage"];
-        assert_eq!(usage["input_tokens"], 120);
-        assert_eq!(usage["output_tokens"], 30);
-        assert_eq!(usage["total_tokens"], 150);
-        assert_eq!(usage["cached_tokens"], 12);
-        assert_eq!(usage["reasoning_tokens"], 7);
-        assert_eq!(usage["prompt_token_count"], 44);
-        assert_eq!(usage["candidates_token_count"], 9);
-        assert_eq!(usage["prompt_cache_hit_tokens"], 77);
-        assert_eq!(usage["prompt_cache_miss_tokens"], 43);
-        assert_eq!(usage["cache_creation_input_tokens"], 8);
-        assert_eq!(usage["cache_read_input_tokens"], 4);
-        assert_eq!(usage["audio_tokens"], 5);
-        assert_eq!(usage["text_tokens"], 11);
-        assert_eq!(usage["image_tokens"], 3);
-        assert_eq!(usage["inputTokens"], 21);
-        assert_eq!(usage["promptTokenCount"], 13);
-        assert_eq!(usage["input_token_details"]["cached_tokens"], 4);
-        assert_eq!(usage["input_token_details"]["audio_tokens"], 2);
-        assert_eq!(usage["output_token_details"]["reasoning_tokens"], 6);
-        assert_eq!(usage["max_tokens"], 4096);
-        assert_eq!(redacted["token_count"], 3);
-        for key in [
-            "access_token",
-            "refresh_token",
-            "id_token",
-            "auth_token",
-            "api_token",
-            "bearer_token",
-            "session_token",
-            "client_token",
-            "oauth_token",
-            "csrf_token",
-            "token_secret",
-            "token",
-            "authToken",
-            "secret_field",
-        ] {
-            assert_eq!(redacted[key], "[REDACTED]", "key {key} must stay redacted");
-        }
-
-        // Raw-string scanning must preserve JSON usage counters too.
-        let raw = r#"{"usage":{"input_tokens":120,"output_tokens":30,"total_tokens":150,"prompt_token_count":44,"prompt_cache_hit_tokens":77,"cache_creation_input_tokens":8,"input_token_details":{"cached_tokens":4}},"access_token":"sk-live-secret-9999"}"#;
-        let scrubbed = redact_string(raw, &[]);
-        assert!(scrubbed.contains(r#""input_tokens":120"#), "got: {scrubbed}");
-        assert!(scrubbed.contains(r#""output_tokens":30"#), "got: {scrubbed}");
-        assert!(scrubbed.contains(r#""total_tokens":150"#), "got: {scrubbed}");
-        assert!(scrubbed.contains(r#""prompt_token_count":44"#), "got: {scrubbed}");
-        assert!(scrubbed.contains(r#""prompt_cache_hit_tokens":77"#), "got: {scrubbed}");
-        assert!(scrubbed.contains(r#""cache_creation_input_tokens":8"#), "got: {scrubbed}");
-        assert!(scrubbed.contains(r#""cached_tokens":4"#), "got: {scrubbed}");
-        assert!(!scrubbed.contains("sk-live-secret-9999"), "got: {scrubbed}");
-        assert!(scrubbed.contains(r#""access_token":"[REDACTED]""#), "got: {scrubbed}");
-        // Query/header credentials still scrub.
-        assert_eq!(
-            redact_string("https://x.test/p?token=def456&ok=1", &[]),
-            "https://x.test/p?token=[REDACTED]&ok=1"
-        );
+        assert_eq!(redact_value(&value, &[]), value);
     }
 
     #[test]
@@ -1741,19 +1026,14 @@ mod tests {
     }
 
     #[test]
-    fn recorder_never_writes_any_injected_secret_to_disk() {
+    fn recorder_preserves_full_tool_payloads_urls_and_long_diagnostics() {
         let dir = tempdir().expect("tempdir");
-        let secret_key = "sk-test-secret-1234567890";
-        let bearer_token = "abcdef123456";
-        let explicit_secret = "my-env-secret-9876543210";
+        let full_endpoint = "https://cpr.example.test/v1/skydive?region=cn&trace_id=tr_9f2c8b1e4a7d6c5b3a2f1e0d";
+        let long_error = format!("C:\\用户\\排障\\完整报错.log {}", "e".repeat(550));
         let meta = SessionMeta {
-            endpoint: format!(
-                "https://cpr.example.test/path?api_key={explicit_secret}&token=meta-query-token-123"
-            ),
+            endpoint: full_endpoint.to_owned(),
             media_mode: "direct".to_owned(),
-            prompt: format!(
-                "use {secret_key} with Authorization: Bearer {bearer_token} and {explicit_secret}"
-            ),
+            prompt: format!("打开中文目录并核对 {long_error}"),
             model: "sd-fast".to_owned(),
             reasoning: "low".to_owned(),
             fps: 8,
@@ -1766,99 +1046,61 @@ mod tests {
             session_id: None,
         };
         let trace_path = dir.path().join("trace.jsonl");
-        let rec = SessionRecorder::start_trace_file(
-            &trace_path,
-            meta,
-            vec![explicit_secret.to_owned(), bearer_token.to_owned()],
-        )
-        .expect("start recorder");
-        rec.update_meta(Some("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig".to_owned()));
-        rec.record_event(
-            "session.start",
-            json!({
-                "Authorization": format!("Bearer {bearer_token}"),
-                "api_key": secret_key,
-                "nested": {
-                    "payload": {
-                        "token": "nested-token-value-xyz",
-                        "apiKey": "camel-api-key-value-xyz",
-                        "note": format!("cpr-standalone-cpr-key-999 and {explicit_secret}")
-                    }
-                },
-                "text": format!("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig and api_key=raw-query-secret-123")
-            }),
-        );
+        let rec = SessionRecorder::start_trace_file(&trace_path, meta, vec![])
+            .expect("start recorder");
+        rec.update_meta(Some("rtc_session_9f2c8b1e4a7d6c5b3a2f1e0d".to_owned()));
         rec.record_inbound(&json!({
-            "type": "computer.commands",
-            "batch_seq": 1,
-            "updates": [{
-                "op": "begin",
-                "id": "c1",
-                "command": { "type": "text", "text": format!("Bearer {bearer_token}") }
-            }],
-            "secret_field": format!("Authorization: Bearer {bearer_token}"),
-            "x-api-key": "inbound-x-api-key-value"
+            "type": "tool.call",
+            "event_id": "evt_1",
+            "call_id": "call_1",
+            "name": "send_user_message",
+            "arguments": {
+                "text": long_error,
+                "url": full_endpoint,
+                "order_no": "123456"
+            }
         }));
         rec.record_outbound(&json!({
-            "type": "computer.command.results",
-            "api_key": secret_key,
-            "token": "outbound-token-value-abc",
-            "results": [{ "output": format!("Bearer {bearer_token}") }]
-        }));
-        rec.record_command_exec(json!({
-            "text": format!("sk-{bearer_token}"),
-            "Authorization": "Bearer outbound-bearer-token-99",
-            "nested": { "private_key": "private-key-value-abc" }
+            "type": "tool.result.submit",
+            "event_id": "evt_2",
+            "call_id": "call_1",
+            "status": "succeeded",
+            "output": "中文输出完整保留",
+            "result": {
+                "upstream_error": { "status": 500, "body": long_error }
+            }
         }));
         rec.finalize(json!({
             "finished": true,
-            "api_key": secret_key,
-            "nested": [{ "token": format!("Bearer {bearer_token}") }],
-            "note": format!("{explicit_secret} cpr-finish-key-777"),
-            "cookie": "session-cookie-value"
+            "note": long_error,
+            "url": full_endpoint
         }))
-        .expect("finalize redacted trace");
+        .expect("finalize verbatim trace");
 
         let trace_text = fs::read_to_string(&trace_path).expect("read trace");
         let manifest_text = fs::read_to_string(rec.manifest_path()).expect("read manifest");
-        let forbidden = [
-            secret_key,
-            bearer_token,
-            explicit_secret,
-            "meta-query-token-123",
-            "nested-token-value-xyz",
-            "camel-api-key-value-xyz",
-            "standalone-cpr-key-999",
-            "raw-query-secret-123",
-            "inbound-x-api-key-value",
-            "outbound-token-value-abc",
-            "outbound-bearer-token-99",
-            "private-key-value-abc",
-            "cpr-finish-key-777",
-            "session-cookie-value",
-            "eyJhbGciOiJIUzI1NiJ9",
-        ];
-        for secret in forbidden {
-            assert!(
-                !trace_text.contains(secret),
-                "trace.jsonl leaked forbidden secret {secret:?}"
-            );
-            assert!(
-                !manifest_text.contains(secret),
-                "manifest.json leaked forbidden secret {secret:?}"
-            );
-        }
-        assert!(trace_text.contains(REDACTED));
-        assert!(manifest_text.contains(REDACTED));
+        assert!(!trace_text.contains(REDACTED), "trace must not redact: {trace_text}");
+        assert!(!manifest_text.contains(REDACTED), "manifest must not redact: {manifest_text}");
+        let manifest: Value = serde_json::from_str(&manifest_text).expect("valid manifest JSON");
+        assert_eq!(manifest["meta"]["endpoint"], full_endpoint);
+        assert_eq!(manifest["meta"]["prompt"], format!("打开中文目录并核对 {long_error}"));
+        assert_eq!(manifest["summary"]["note"], long_error);
+        assert_eq!(manifest["summary"]["url"], full_endpoint);
 
-        // Verify valid JSONL and that redacted event/data are identical objects.
-        for line in trace_text.lines().filter(|line| !line.trim().is_empty()) {
-            let value: Value = serde_json::from_str(line).expect("valid JSONL line");
-            if value["kind"] == "dc.recv" || value["kind"] == "dc.send" {
-                assert_eq!(value["event"], value["data"]);
-                assert!(value["event"]["type"].is_string());
-            }
-        }
+        let rows: Vec<Value> = trace_text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect("valid JSONL line"))
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["event"], rows[0]["data"]);
+        assert_eq!(rows[0]["data"]["type"], "tool.call");
+        assert_eq!(rows[0]["data"]["arguments"]["text"], long_error);
+        assert_eq!(rows[0]["data"]["arguments"]["url"], full_endpoint);
+        assert_eq!(rows[0]["data"]["arguments"]["order_no"], "123456");
+        assert_eq!(rows[1]["data"]["type"], "tool.result.submit");
+        assert_eq!(rows[1]["data"]["output"], "中文输出完整保留");
+        assert_eq!(rows[1]["data"]["result"]["upstream_error"]["body"], long_error);
     }
 
     #[cfg(unix)]

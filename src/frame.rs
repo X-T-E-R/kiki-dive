@@ -530,8 +530,7 @@ impl ZoomTransform {
         })
     }
 
-    /// Affine coefficients `[m11, m12, m21, m22, tx, ty]` compatible with
-    /// `cua-vision`'s screenshot-to-action transform, mapping crop pixels to
+    /// Affine coefficients `[m11, m12, m21, m22, tx, ty]` mapping crop pixels to
     /// source virtual-desktop pixels.
     pub fn to_affine_coefficients(&self) -> [f64; 6] {
         match self.mapper() {
@@ -1683,6 +1682,143 @@ pub fn encode_image_view(image: &RgbaImage, format: ImageFormat, quality: Option
         PngCompression::Fast,
         PngFilter::Sub,
     )
+}
+
+/// 5x7 crisp bitmap digits shared by grid ruler and Set-of-Mark overlays.
+const OVERLAY_DIGITS_5X7: [[u8; 7]; 10] = [
+    [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+    [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+    [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111],
+    [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
+    [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+    [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+    [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
+    [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+    [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+    [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+];
+
+/// Alpha-blend a solid RGBA rectangle onto `image`, clipping to image bounds.
+pub fn blend_rgba_rect(image: &mut RgbaImage, x: i32, y: i32, w: i32, h: i32, color: [u8; 4]) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let (iw, ih) = (image.width() as i32, image.height() as i32);
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = (x.saturating_add(w)).min(iw);
+    let y1 = (y.saturating_add(h)).min(ih);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let alpha = f32::from(color[3]) / 255.0;
+    let inv = 1.0 - alpha;
+    let stride = image.width() as usize * 4;
+    let raw: &mut [u8] = image.as_mut();
+    for py in y0..y1 {
+        let row_off = (py as usize) * stride;
+        for px in x0..x1 {
+            let off = row_off + (px as usize) * 4;
+            raw[off] = (f32::from(color[0]) * alpha + f32::from(raw[off]) * inv).round() as u8;
+            raw[off + 1] =
+                (f32::from(color[1]) * alpha + f32::from(raw[off + 1]) * inv).round() as u8;
+            raw[off + 2] =
+                (f32::from(color[2]) * alpha + f32::from(raw[off + 2]) * inv).round() as u8;
+            raw[off + 3] = 255;
+        }
+    }
+}
+
+/// Paint a crisp 2x-scaled 5x7 numeric badge onto `image`, clamped inside bounds.
+pub fn draw_number_badge(
+    image: &mut RgbaImage,
+    x: i32,
+    y: i32,
+    label: &str,
+    bg: [u8; 4],
+    fg: [u8; 4],
+) {
+    let (iw, ih) = (image.width() as i32, image.height() as i32);
+    if iw <= 0 || ih <= 0 {
+        return;
+    }
+    let box_w = label.len() as i32 * 12 + 6;
+    let box_h = 18;
+    let tx = x.clamp(0, (iw - box_w - 1).max(0));
+    let ty = y.clamp(0, (ih - box_h - 1).max(0));
+    blend_rgba_rect(image, tx, ty, box_w, box_h, bg);
+    for (index, ch) in label.chars().enumerate() {
+        let Some(digit) = ch.to_digit(10) else {
+            continue;
+        };
+        let glyph = OVERLAY_DIGITS_5X7[digit as usize];
+        let base_x = tx + 3 + index as i32 * 12;
+        for (row, bits) in glyph.iter().enumerate() {
+            for col in 0..5 {
+                if bits & (1 << (4 - col)) != 0 {
+                    blend_rgba_rect(image, base_x + col * 2, ty + 2 + row as i32 * 2, 2, 2, fg);
+                }
+            }
+        }
+    }
+}
+
+/// Paint the calibrated `normalized_1000` coordinate grid (lines at 100..=900,
+/// emphasized major lines at 500, and top/left numeric ruler labels) directly onto
+/// the final RGBA raster before encoding.
+pub fn draw_grid_overlay(image: &mut RgbaImage) {
+    let (width, height) = (image.width() as i32, image.height() as i32);
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    let minor = [44u8, 94, 79, 175];
+    let major = [44u8, 94, 79, 230];
+    let label_fg = [246u8, 244, 239, 255];
+    let label_bg = [24u8, 24, 22, 220];
+    for step in (100..=900).step_by(100) {
+        let gx = ((f64::from(step) / 1000.0) * f64::from((width - 1).max(1))).round() as i32;
+        let gy = ((f64::from(step) / 1000.0) * f64::from((height - 1).max(1))).round() as i32;
+        let color = if step == 500 { major } else { minor };
+        blend_rgba_rect(image, gx, 0, 1, height, color);
+        blend_rgba_rect(image, 0, gy, width, 1, color);
+        let label = step.to_string();
+        draw_number_badge(image, gx + 2, 2, &label, label_bg, label_fg);
+        draw_number_badge(image, 2, gy + 2, &label, label_bg, label_fg);
+    }
+}
+
+/// Decode encoded PNG/JPEG bytes into an [`RgbaImage`].
+pub fn decode_rgba_image(bytes: &[u8]) -> Result<RgbaImage, String> {
+    image::load_from_memory(bytes)
+        .map(|img| img.to_rgba8())
+        .map_err(|e| format!("failed to decode image bytes: {e}"))
+}
+
+/// Construct an [`RgbaImage`] from raw RGBA8 bytes (truncating any trailing slack),
+/// paint [`draw_grid_overlay`] in place, and return the mutated raster.
+pub fn paint_grid_on_raw_rgba(
+    mut rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+) -> Result<RgbaImage, String> {
+    if width == 0 || height == 0 {
+        return Err(format!("invalid RGBA dimensions {width}x{height}"));
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| format!("RGBA dimensions overflow {width}x{height}"))?;
+    if rgba.len() < expected {
+        return Err(format!(
+            "RGBA buffer too short: got {} bytes for {width}x{height}",
+            rgba.len()
+        ));
+    }
+    rgba.truncate(expected);
+    let mut img = RgbaImage::from_raw(width, height, rgba)
+        .ok_or_else(|| format!("failed to build RgbaImage for {width}x{height}"))?;
+    draw_grid_overlay(&mut img);
+    Ok(img)
 }
 
 /// Shared constructor for serializable wire [`cua_contract::ObservationMeta`].
@@ -2891,5 +3027,26 @@ mod tests {
             s444.len(),
             s420.len()
         );
+    }
+
+    #[test]
+    fn draw_grid_overlay_paints_calibrated_ruler_and_changes_pixel_hash() {
+        let base = RgbaImage::from_pixel(200, 120, Rgba([240, 240, 240, 255]));
+        let base_hash = sampled_pixel_hash(&base);
+        let mut gridded = base.clone();
+        draw_grid_overlay(&mut gridded);
+        assert_ne!(sampled_pixel_hash(&gridded), base_hash);
+
+        // 500/1000 major line at x=round(0.5*199)=100 and y=round(0.5*119)=60 must be painted.
+        let gx500 = ((500.0 / 1000.0) * 199.0_f64).round() as u32;
+        let gy500 = ((500.0 / 1000.0) * 119.0_f64).round() as u32;
+        assert_ne!(gridded.get_pixel(gx500, 90).0, [240, 240, 240, 255]);
+        assert_ne!(gridded.get_pixel(150, gy500).0, [240, 240, 240, 255]);
+        // Interior off-grid pixel stays untouched.
+        assert_eq!(gridded.get_pixel(150, 90).0, [240, 240, 240, 255]);
+
+        // Raw RGBA helper produces identical pixels to in-place draw_grid_overlay.
+        let via_raw = paint_grid_on_raw_rgba(base.into_raw(), 200, 120).expect("raw grid");
+        assert_eq!(via_raw.as_raw(), gridded.as_raw());
     }
 }

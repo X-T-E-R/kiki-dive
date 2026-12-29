@@ -13,20 +13,16 @@
 //!   `human_takeover_active` directly to [`TargetError::HumanTakeover`] with zero
 //!   silent fallback to the local primary desktop.
 
-use std::collections::BTreeSet;
 use std::fmt;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use cua_brain::key_ref::SecretValue;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tokio::io::AsyncReadExt;
-use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 use url::{Host, Url};
 
@@ -46,29 +42,26 @@ pub const DEFAULT_LEASE_TTL_MS: u64 = 35_000;
 pub const DEFAULT_BUS_HEALTH_TIMEOUT_MS: u64 = 1_500;
 /// Default timeout for bus target/observe/act requests.
 pub const DEFAULT_BUS_REQUEST_TIMEOUT_MS: u64 = 15_000;
-/// Default timeout for `uuyc-cli` list/status queries.
-pub const DEFAULT_UUYC_QUERY_TIMEOUT_MS: u64 = 6_000;
-/// Default timeout for `uuyc-cli` connect/disconnect operations.
-pub const DEFAULT_UUYC_ACTION_TIMEOUT_MS: u64 = 20_000;
+/// Default timeout for `uuyc-cli` list/status queries (sourced from `cua-devices-remote`).
+pub const DEFAULT_UUYC_QUERY_TIMEOUT_MS: u64 =
+    cua_devices_remote::uu::cli::DEFAULT_QUERY_TIMEOUT.as_millis() as u64;
+/// Default timeout for `uuyc-cli` connect operations (sourced from `cua-devices-remote`).
+pub const DEFAULT_UUYC_ACTION_TIMEOUT_MS: u64 =
+    cua_devices_remote::uu::cli::DEFAULT_CONNECT_TIMEOUT.as_millis() as u64;
+/// Default timeout for `uuyc-cli` disconnect operations (sourced from `cua-devices-remote`).
+pub const DEFAULT_UUYC_DISCONNECT_TIMEOUT_MS: u64 =
+    cua_devices_remote::uu::cli::DEFAULT_DISCONNECT_TIMEOUT.as_millis() as u64;
 
 /// Additional canonical tool names exported by [`UuRemoteFleetRunner`].
 pub const REMOTE_TARGETS_TOOL: &str = "remote_targets";
 pub const REMOTE_TAKEOVER_TOOL: &str = "remote_takeover";
 
 const MIN_AUTH_TOKEN_LEN: usize = 16;
-const MAX_CLI_STDOUT_BYTES: usize = 8 * 1024 * 1024;
-const MAX_CLI_STDERR_BYTES: usize = 64 * 1024;
-const CLI_KILL_WAIT: Duration = Duration::from_millis(500);
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Returns the current UNIX epoch timestamp in milliseconds.
+/// Returns the current UNIX epoch timestamp in milliseconds via [`cua_contract::now_unix_ms`].
 #[must_use]
 pub fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    cua_contract::now_unix_ms()
 }
 
 /// Resolves the `kiki.cua.provider.v1` lease directory using the exact priority
@@ -84,7 +77,7 @@ pub fn resolve_cua_provider_bus_dir() -> Option<PathBuf> {
             .ok()
             .or_else(|| std::env::var("KIMI_CODE_HOME").ok())
             .as_deref(),
-        user_home_dir().as_deref(),
+        std::env::home_dir().as_deref(),
     )
 }
 
@@ -114,13 +107,6 @@ pub fn resolve_cua_provider_bus_dir_with_env(
             .join("kiki-cua")
             .join("providers")
     })
-}
-
-fn user_home_dir() -> Option<PathBuf> {
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
 }
 
 /// Validates that a provider endpoint is strictly loopback `http://127.0.0.1:<port>`
@@ -1544,95 +1530,94 @@ impl TargetToolRunner for UuRemoteFleetRunner {
 }
 
 // ---------------------------------------------------------------------------
-// Native `uuyc-cli` thin probe & device connect/disconnect wrapper
+// Native `uuyc-cli` thin delegation to `cua_devices_remote::uu::cli`
 // ---------------------------------------------------------------------------
 
-/// Strips a leading UTF-8 BOM (`\u{FEFF}`) if present.
-#[must_use]
-pub fn strip_utf8_bom(text: &str) -> &str {
-    text.strip_prefix('\u{feff}').unwrap_or(text)
+pub use cua_devices_remote::uu::cli::{
+    UuycCliDiscovery, UuycCommandOutput, UuycDeviceRecord, discover_uuyc_cli, strip_utf8_bom,
+};
+
+fn map_remote_driver_error(err: cua_devices_remote::RemoteDriverError) -> TargetError {
+    use cua_devices_remote::RemoteDriverError as R;
+    match err {
+        R::InvalidArguments(msg) => TargetError::InvalidArguments(msg),
+        R::NotFound(program) => TargetError::NotStarted {
+            reason: format!("binary or tool not found: {program}"),
+            program,
+            missing: true,
+        },
+        R::HumanTakeoverActive { target_id, .. } => TargetError::HumanTakeover { target_id },
+        R::AuthRequired { target_id, message } | R::AuthFailed { target_id, message } => {
+            TargetError::Unauthorized {
+                target_id,
+                reason: message,
+            }
+        }
+        R::TargetStopped { target_id, reason } => TargetError::Offline { target_id, reason },
+        R::Cancelled { operation } => TargetError::Cancelled { operation },
+        R::Timeout {
+            operation,
+            timeout_ms,
+        } => TargetError::Timeout {
+            operation,
+            timeout_ms,
+        },
+        R::Protocol(msg) => TargetError::Protocol(msg),
+        R::Transport(msg) => TargetError::Transport(msg),
+        R::ExecutionFailed(msg) => TargetError::ExecutionFailed(msg),
+        other => TargetError::ExecutionFailed(other.to_string()),
+    }
 }
 
-/// Validates a `uuyc-cli` device ID: non-empty, must not start with `-`, and must
-/// not contain control characters (`\r`, `\n`, `\0`, etc.).
+fn map_target_error_to_remote(err: TargetError) -> cua_devices_remote::RemoteDriverError {
+    use cua_devices_remote::RemoteDriverError as R;
+    match err {
+        TargetError::InvalidArguments(msg) => R::InvalidArguments(msg),
+        TargetError::NotStarted {
+            program,
+            missing,
+            reason,
+        } => {
+            if missing {
+                R::NotFound(program)
+            } else {
+                R::Transport(format!("failed to spawn {program}: {reason}"))
+            }
+        }
+        TargetError::HumanTakeover { target_id } => R::HumanTakeoverActive {
+            target_id,
+            external: false,
+            reason: "human takeover active".to_owned(),
+        },
+        TargetError::Unauthorized { target_id, reason } => R::AuthRequired {
+            target_id,
+            message: reason,
+        },
+        TargetError::Offline { target_id, reason } => R::TargetStopped { target_id, reason },
+        TargetError::Cancelled { operation } => R::Cancelled { operation },
+        TargetError::Timeout {
+            operation,
+            timeout_ms,
+        } => R::Timeout {
+            operation,
+            timeout_ms,
+        },
+        TargetError::Protocol(msg) => R::Protocol(msg),
+        TargetError::Transport(msg) => R::Transport(msg),
+        TargetError::ExecutionFailed(msg) => R::ExecutionFailed(msg),
+        other => R::ExecutionFailed(other.to_string()),
+    }
+}
+
+/// Validates a `uuyc-cli` device ID via `cua_devices_remote::uu::cli::validate_uuyc_device_id`.
 pub fn validate_uuyc_device_id(device_id: &str) -> Result<String, TargetError> {
-    let trimmed = device_id.trim();
-    if trimmed.is_empty() {
-        return Err(TargetError::InvalidArguments(
-            "uuyc-cli requires a non-empty device_id".to_owned(),
-        ));
-    }
-    if trimmed.starts_with('-') {
-        return Err(TargetError::InvalidArguments(format!(
-            "invalid uuyc device_id '{trimmed}': cannot start with '-'"
-        )));
-    }
-    if trimmed.chars().any(|ch| ch.is_control()) {
-        return Err(TargetError::InvalidArguments(
-            "invalid uuyc device_id: control characters are not permitted".to_owned(),
-        ));
-    }
-    Ok(trimmed.to_owned())
+    cua_devices_remote::uu::cli::validate_uuyc_device_id(device_id)
+        .map_err(map_remote_driver_error)
 }
 
-/// Parses JSON output from `uuyc-cli`, stripping any leading UTF-8 BOM or
-/// diagnostic banner lines before the first `[` or `{`.
+/// Parses JSON output from `uuyc-cli` via `cua_devices_remote::uu::cli::parse_uuyc_json_output`.
 pub fn parse_uuyc_json_output(stdout: &str) -> Result<Value, TargetError> {
-    let cleaned = strip_utf8_bom(stdout).trim();
-    if cleaned.is_empty() {
-        return Err(TargetError::Protocol(
-            "uuyc-cli returned empty stdout when JSON was expected".to_owned(),
-        ));
-    }
-    if let Ok(val) = serde_json::from_str::<Value>(cleaned) {
-        return Ok(val);
-    }
-    if let Some(idx) = cleaned.find(['[', '{'])
-        && idx > 0
-        && let Ok(val) = serde_json::from_str::<Value>(&cleaned[idx..])
-    {
-        return Ok(val);
-    }
-    Err(TargetError::Protocol(
-        "uuyc-cli output did not contain valid JSON".to_owned(),
-    ))
-}
-
-/// Result of locating the native `uuyc-cli` binary.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UuycCliDiscovery {
-    pub available: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub path: Option<PathBuf>,
-    pub source: String,
-}
-
-/// One paired device returned by `uuyc-cli device list --json` / `device status --json`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UuycDeviceRecord {
-    pub device_id: String,
-    pub name: String,
-    pub online: bool,
-    pub connected: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub os: Option<String>,
-}
-
-/// Raw CLI output returned by [`UuycCliExecutor`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UuycCommandOutput {
-    pub status_code: Option<i32>,
-    pub stdout: String,
-    pub stderr: String,
-}
-
-impl UuycCommandOutput {
-    #[must_use]
-    pub fn succeeded(&self) -> bool {
-        self.status_code == Some(0)
-    }
+    cua_devices_remote::uu::cli::parse_uuyc_json_output(stdout).map_err(map_remote_driver_error)
 }
 
 /// Testable command execution boundary for `uuyc-cli` using argument arrays.
@@ -1646,7 +1631,8 @@ pub trait UuycCliExecutor: Send + Sync {
     ) -> BoxFuture<'a, Result<UuycCommandOutput, TargetError>>;
 }
 
-/// Real `uuyc-cli` process executor using `tokio::process::Command::arg` arrays.
+/// Real `uuyc-cli` process executor thin-delegating to
+/// [`cua_devices_remote::uu::cli::SystemUuycCliExecutor`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemUuycCliExecutor;
 
@@ -1659,472 +1645,100 @@ impl UuycCliExecutor for SystemUuycCliExecutor {
         cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<UuycCommandOutput, TargetError>> {
         Box::pin(async move {
-            if cancel.is_cancelled() {
-                return Err(TargetError::Cancelled {
-                    operation: "uuyc-cli".to_owned(),
-                });
-            }
-            let mut cmd = Command::new(cli_path);
-            for arg in args {
-                cmd.arg(arg);
-            }
-            // Only the CLI itself is ended: the UU client it may have opened belongs to
-            // the user.
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            #[cfg(windows)]
-            cmd.creation_flags(CREATE_NO_WINDOW);
-
-            let mut child = cmd
-                .spawn()
-                .map_err(|err| TargetError::not_started(cli_path.display().to_string(), &err))?;
-
-            let mut stdout_pipe = child.stdout.take();
-            let mut stderr_pipe = child.stderr.take();
-
-            let read_stdout = async move {
-                let mut buf = Vec::new();
-                if let Some(mut pipe) = stdout_pipe.take() {
-                    let mut limited = (&mut pipe).take((MAX_CLI_STDOUT_BYTES + 1) as u64);
-                    let _ = limited.read_to_end(&mut buf).await;
-                }
-                buf
-            };
-            let read_stderr = async move {
-                let mut buf = Vec::new();
-                if let Some(mut pipe) = stderr_pipe.take() {
-                    let mut limited = (&mut pipe).take(MAX_CLI_STDERR_BYTES as u64);
-                    let _ = limited.read_to_end(&mut buf).await;
-                }
-                buf
-            };
-
-            let run_fut = async {
-                let (status, stdout_bytes, stderr_bytes) =
-                    tokio::join!(child.wait(), read_stdout, read_stderr);
-                let status = status.map_err(|err| {
-                    TargetError::Transport(format!("failed waiting on uuyc-cli: {err}"))
-                })?;
-                if stdout_bytes.len() > MAX_CLI_STDOUT_BYTES {
-                    return Err(TargetError::Protocol(
-                        "uuyc-cli stdout exceeded 8 MiB limit".to_owned(),
-                    ));
-                }
-                Ok(UuycCommandOutput {
-                    status_code: status.code(),
-                    stdout: strip_utf8_bom(&String::from_utf8_lossy(&stdout_bytes)).to_owned(),
-                    stderr: strip_utf8_bom(&String::from_utf8_lossy(&stderr_bytes)).to_owned(),
-                })
-            };
-
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    let _ = tokio::time::timeout(CLI_KILL_WAIT, child.kill()).await;
-                    Err(TargetError::Cancelled { operation: "uuyc-cli".to_owned() })
-                }
-                res = tokio::time::timeout(timeout, run_fut) => {
-                    match res {
-                        Ok(inner) => inner,
-                        Err(_) => {
-                            let _ = tokio::time::timeout(CLI_KILL_WAIT, child.kill()).await;
-                            Err(TargetError::Timeout {
-                                operation: "uuyc-cli".to_owned(),
-                                timeout_ms: timeout.as_millis() as u64,
-                            })
-                        }
-                    }
-                }
-            }
+            cua_devices_remote::uu::cli::UuycCliExecutor::run_uuyc(
+                &cua_devices_remote::uu::cli::SystemUuycCliExecutor,
+                cli_path,
+                args,
+                timeout,
+                cancel,
+            )
+            .await
+            .map_err(map_remote_driver_error)
         })
     }
 }
 
-#[cfg(windows)]
-fn query_windows_uuyc_registry_dirs() -> Vec<PathBuf> {
-    const KEYS: &[(&str, &str)] = &[
-        (r"HKCU\Software\Netease\GameViewer", "instDir"),
-        (r"HKLM\SOFTWARE\Netease\GameViewerSetup", "instDir"),
-        (r"HKLM\SOFTWARE\Netease\GameViewerSetup", "Path"),
-        (r"HKLM\SOFTWARE\WOW6432Node\Netease\GameViewerSetup", "instDir"),
-        (r"HKLM\SOFTWARE\WOW6432Node\Netease\GameViewerSetup", "Path"),
-    ];
-    let mut dirs = Vec::new();
-    for &(reg_key, value_name) in KEYS {
-        let mut cmd = std::process::Command::new("reg.exe");
-        cmd.args(["query", reg_key, "/v", value_name])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        let Ok(output) = cmd.output() else {
-            continue;
-        };
-        if !output.status.success() {
-            continue;
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        for line in stdout.lines() {
-            let trimmed = line.trim();
-            let mut parts = trimmed.splitn(3, char::is_whitespace);
-            let Some(name) = parts.next() else {
-                continue;
-            };
-            if !name.eq_ignore_ascii_case(value_name) {
-                continue;
-            }
-            let rest = trimmed[name.len()..].trim_start();
-            let Some(reg_type) = rest.split_whitespace().next() else {
-                continue;
-            };
-            if !reg_type.to_ascii_uppercase().starts_with("REG_") {
-                continue;
-            }
-            let val = rest[reg_type.len()..].trim().trim_matches('"');
-            if !val.is_empty() {
-                dirs.push(PathBuf::from(val));
-            }
-        }
-    }
-    dirs
-}
+struct RemoteExecutorBridge<'a, E: UuycCliExecutor>(&'a E);
 
-#[cfg(not(windows))]
-fn query_windows_uuyc_registry_dirs() -> Vec<PathBuf> {
-    Vec::new()
-}
-
-fn find_on_path(bin_names: &[&str]) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        for name in bin_names {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
-/// Discovers the native NetEase UU Remote CLI (`uuyc-cli.exe` / `uuyc-cli`) using
-/// the same lookup sequence as `uuyc-cli.mjs`:
-/// 1. Explicit `cli_path`
-/// 2. Sibling of explicit `executable_path`
-/// 3. Windows Registry (`GameViewer` / `GameViewerSetup`)
-/// 4. Standard installation paths (`Program Files/NetEase/GameViewer/bin` or macOS `/Applications`)
-/// 5. `PATH`
-#[must_use]
-pub fn discover_uuyc_cli(
-    explicit_cli_path: Option<&Path>,
-    explicit_exe_path: Option<&Path>,
-) -> UuycCliDiscovery {
-    let bin_name = if cfg!(windows) {
-        "uuyc-cli.exe"
-    } else {
-        "uuyc-cli"
-    };
-
-    if let Some(cli) = explicit_cli_path.filter(|p| !p.as_os_str().is_empty()) {
-        return if cli.is_file() {
-            UuycCliDiscovery {
-                available: true,
-                path: Some(cli.to_path_buf()),
-                source: "settings.cliPath".to_owned(),
-            }
-        } else {
-            UuycCliDiscovery {
-                available: false,
-                path: None,
-                source: "settings.cliPath_missing".to_owned(),
-            }
-        };
-    }
-
-    let mut candidates: Vec<(PathBuf, &'static str)> = Vec::new();
-    if let Some(exe) = explicit_exe_path.filter(|p| !p.as_os_str().is_empty())
-        && let Some(exe_dir) = exe.parent()
-    {
-        candidates.push((exe_dir.join(bin_name), "executablePath_dir"));
-        candidates.push((exe_dir.join("bin").join(bin_name), "executablePath_bin"));
-    }
-
-    if cfg!(windows) {
-        for dir in query_windows_uuyc_registry_dirs() {
-            candidates.push((dir.join("bin").join("uuyc-cli.exe"), "registry"));
-            candidates.push((dir.join("uuyc-cli.exe"), "registry"));
-        }
-        let program_files = std::env::var("ProgramFiles")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| r"C:\Program Files".to_owned());
-        let program_files_x86 = std::env::var("ProgramFiles(x86)")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| r"C:\Program Files (x86)".to_owned());
-        candidates.push((
-            PathBuf::from(program_files)
-                .join("NetEase")
-                .join("GameViewer")
-                .join("bin")
-                .join("uuyc-cli.exe"),
-            "standard_path",
-        ));
-        candidates.push((
-            PathBuf::from(program_files_x86)
-                .join("NetEase")
-                .join("GameViewer")
-                .join("bin")
-                .join("uuyc-cli.exe"),
-            "standard_path",
-        ));
-    } else if cfg!(target_os = "macos") {
-        candidates.push((
-            PathBuf::from("/Applications/UURemote.app/Contents/MacOS/uuyc-cli"),
-            "standard_path",
-        ));
-        candidates.push((
-            PathBuf::from("/Applications/UU远程.app/Contents/MacOS/uuyc-cli"),
-            "standard_path",
-        ));
-        candidates.push((
-            PathBuf::from("/Applications/GameViewer.app/Contents/MacOS/uuyc-cli"),
-            "standard_path",
-        ));
-    }
-
-    for (path, source) in candidates {
-        if path.is_file() {
-            return UuycCliDiscovery {
-                available: true,
-                path: Some(path),
-                source: source.to_owned(),
-            };
-        }
-    }
-
-    let path_names: &[&str] = if cfg!(windows) {
-        &["uuyc-cli.exe", "uuyc-cli"]
-    } else {
-        &["uuyc-cli"]
-    };
-    if let Some(found) = find_on_path(path_names) {
-        return UuycCliDiscovery {
-            available: true,
-            path: Some(found),
-            source: "PATH".to_owned(),
-        };
-    }
-
-    UuycCliDiscovery {
-        available: false,
-        path: None,
-        source: "not_found".to_owned(),
-    }
-}
-
-fn extract_array_payload<'a>(parsed: &'a Value, keys: &[&str]) -> &'a [Value] {
-    if let Some(arr) = parsed.as_array() {
-        return arr;
-    }
-    let Some(obj) = parsed.as_object() else {
-        return &[];
-    };
-    for &key in keys {
-        if let Some(arr) = obj.get(key).and_then(Value::as_array) {
-            return arr;
-        }
-        if let Some(arr) = obj
-            .get("data")
-            .and_then(Value::as_object)
-            .and_then(|d| d.get(key))
-            .and_then(Value::as_array)
-        {
-            return arr;
-        }
-    }
-    if let Some(arr) = obj.get("data").and_then(Value::as_array) {
-        return arr;
-    }
-    &[]
-}
-
-fn normalize_uuyc_device(raw: &Value) -> Option<UuycDeviceRecord> {
-    let obj = raw.as_object()?;
-    let id = obj
-        .get("device_id")
-        .or_else(|| obj.get("deviceId"))
-        .or_else(|| obj.get("id"))
-        .and_then(|v| match v {
-            Value::String(s) => Some(s.trim().to_owned()),
-            Value::Number(n) => Some(n.to_string()),
-            _ => None,
+impl<E: UuycCliExecutor> cua_devices_remote::uu::cli::UuycCliExecutor
+    for RemoteExecutorBridge<'_, E>
+{
+    fn run_uuyc<'a>(
+        &'a self,
+        cli_path: &'a Path,
+        args: &'a [String],
+        timeout: Duration,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<UuycCommandOutput, cua_devices_remote::RemoteDriverError>> {
+        Box::pin(async move {
+            self.0
+                .run_uuyc(cli_path, args, timeout, cancel)
+                .await
+                .map_err(map_target_error_to_remote)
         })
-        .filter(|s| !s.is_empty())?;
-    let name = obj
-        .get("name")
-        .or_else(|| obj.get("device_name"))
-        .or_else(|| obj.get("alias"))
-        .or_else(|| obj.get("hostname"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&id)
-        .to_owned();
-    let online = obj
-        .get("online")
-        .and_then(Value::as_bool)
-        .or_else(|| obj.get("is_online").and_then(Value::as_bool))
-        .unwrap_or_else(|| {
-            let status = obj
-                .get("status")
-                .or_else(|| obj.get("state"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            matches!(
-                status.to_ascii_lowercase().as_str(),
-                "online" | "connected" | "ready" | "1" | "true"
-            )
-        });
-    let connected = obj
-        .get("connected")
-        .and_then(Value::as_bool)
-        .or_else(|| obj.get("is_connected").and_then(Value::as_bool))
-        .unwrap_or_else(|| {
-            let status = obj
-                .get("connection_status")
-                .or_else(|| obj.get("status"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            matches!(
-                status.to_ascii_lowercase().as_str(),
-                "connected" | "streaming" | "in_session"
-            )
-        });
-    let os = obj
-        .get("os")
-        .or_else(|| obj.get("platform"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    Some(UuycDeviceRecord {
-        device_id: id,
-        name,
-        online,
-        connected,
-        os,
-    })
+    }
 }
 
-async fn exec_uuyc_json<E: UuycCliExecutor>(
-    executor: &E,
-    cli_path: &Path,
-    args: &[String],
-    timeout: Duration,
-    cancel: CancellationToken,
+fn uuyc_disconnect_snapshot_to_value(
+    snapshot: cua_devices_remote::uu::cli::UuycDeviceStatusSnapshot,
 ) -> Result<Value, TargetError> {
-    let out = executor.run_uuyc(cli_path, args, timeout, cancel).await?;
-    if !out.succeeded() {
-        let detail = if !out.stderr.trim().is_empty() {
-            out.stderr.trim().to_owned()
-        } else if !out.stdout.trim().is_empty() {
-            out.stdout.trim().to_owned()
-        } else {
-            format!("exit code {:?}", out.status_code)
-        };
-        return Err(TargetError::ExecutionFailed(format!(
-            "uuyc-cli failed: {detail}"
-        )));
+    let disconnected = !snapshot.status_unavailable && !snapshot.connected;
+    let failure_reason = if snapshot.status_unavailable {
+        Some(snapshot.error.clone().unwrap_or_else(|| {
+            "断开后状态回读不可用，无法确认该设备是否已断开".to_owned()
+        }))
+    } else if snapshot.connected {
+        Some(snapshot.error.clone().unwrap_or_else(|| {
+            format!("设备 {} 在断开后仍处于已连接状态", snapshot.device_id)
+        }))
+    } else {
+        None
+    };
+    let mut val = serde_json::to_value(&snapshot)
+        .map_err(|err| TargetError::Protocol(format!("serialize uuyc disconnect status: {err}")))?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("ok".to_owned(), Value::Bool(disconnected));
+        obj.insert(
+            "device_id".to_owned(),
+            Value::String(snapshot.device_id.clone()),
+        );
+        if let Some(reason) = failure_reason {
+            obj.insert("error".to_owned(), Value::String(reason));
+        }
     }
-    parse_uuyc_json_output(&out.stdout)
+    Ok(val)
 }
 
-/// Lists paired UU Remote devices using `uuyc-cli device list --json` and merges
-/// active connection status from `uuyc-cli device status --json`.
+/// Lists paired UU Remote devices via [`cua_devices_remote::uu::cli::list_uuyc_devices_with_executor`].
 pub async fn list_uuyc_devices_with_executor<E: UuycCliExecutor>(
     executor: &E,
     cli_path: &Path,
     timeout: Duration,
     cancel: CancellationToken,
 ) -> Result<Vec<UuycDeviceRecord>, TargetError> {
-    let list_args = vec![
-        "device".to_owned(),
-        "list".to_owned(),
-        "--json".to_owned(),
-    ];
-    let status_args = vec![
-        "device".to_owned(),
-        "status".to_owned(),
-        "--json".to_owned(),
-    ];
-    let (list_res, status_res) = tokio::join!(
-        exec_uuyc_json(executor, cli_path, &list_args, timeout, cancel.clone()),
-        exec_uuyc_json(executor, cli_path, &status_args, timeout, cancel),
-    );
-    let list_val = list_res?;
-
-    let mut connected_ids = BTreeSet::new();
-    if let Ok(status_val) = &status_res {
-        for item in extract_array_payload(status_val, &["connections", "sessions", "devices", "items"]) {
-            let Some(obj) = item.as_object() else {
-                continue;
-            };
-            let id = obj
-                .get("device_id")
-                .or_else(|| obj.get("deviceId"))
-                .or_else(|| obj.get("id"))
-                .and_then(|v| match v {
-                    Value::String(s) => Some(s.trim().to_owned()),
-                    Value::Number(n) => Some(n.to_string()),
-                    _ => None,
-                })
-                .unwrap_or_default();
-            let disconnected = obj.get("connected") == Some(&Value::Bool(false))
-                || obj
-                    .get("status")
-                    .or_else(|| obj.get("state"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| {
-                        matches!(
-                            s.to_ascii_lowercase().as_str(),
-                            "disconnected" | "closed" | "idle" | "false"
-                        )
-                    });
-            if !id.is_empty() && !disconnected {
-                connected_ids.insert(id);
-            }
-        }
-    }
-
-    let mut devices = Vec::new();
-    for raw in extract_array_payload(&list_val, &["devices", "items", "list"]) {
-        if let Some(mut dev) = normalize_uuyc_device(raw) {
-            if connected_ids.contains(&dev.device_id) {
-                dev.connected = true;
-            }
-            devices.push(dev);
-        }
-    }
-    Ok(devices)
+    cua_devices_remote::uu::cli::list_uuyc_devices_with_executor(
+        &RemoteExecutorBridge(executor),
+        cli_path,
+        timeout,
+        cancel,
+    )
+    .await
+    .map_err(map_remote_driver_error)
 }
 
-/// Lists paired UU Remote devices via the system `uuyc-cli` executable.
+/// Lists paired UU Remote devices via [`cua_devices_remote::uu::cli::list_uuyc_devices`].
 pub async fn list_uuyc_devices(
     cli_path: &Path,
     timeout: Duration,
     cancel: CancellationToken,
 ) -> Result<Vec<UuycDeviceRecord>, TargetError> {
-    list_uuyc_devices_with_executor(&SystemUuycCliExecutor, cli_path, timeout, cancel).await
+    cua_devices_remote::uu::cli::list_uuyc_devices(cli_path, timeout, cancel)
+        .await
+        .map_err(map_remote_driver_error)
 }
 
-/// Connects to one specific paired UU Remote device (`uuyc-cli device connect <id> --json`).
+/// Connects to one specific paired UU Remote device via
+/// [`cua_devices_remote::uu::cli::connect_uuyc_device_with_executor`].
 pub async fn connect_uuyc_device_with_executor<E: UuycCliExecutor>(
     executor: &E,
     cli_path: &Path,
@@ -2132,28 +1746,32 @@ pub async fn connect_uuyc_device_with_executor<E: UuycCliExecutor>(
     timeout: Duration,
     cancel: CancellationToken,
 ) -> Result<Value, TargetError> {
-    let safe_id = validate_uuyc_device_id(device_id)?;
-    let args = vec![
-        "device".to_owned(),
-        "connect".to_owned(),
-        safe_id,
-        "--json".to_owned(),
-    ];
-    exec_uuyc_json(executor, cli_path, &args, timeout, cancel).await
+    cua_devices_remote::uu::cli::connect_uuyc_device_with_executor(
+        &RemoteExecutorBridge(executor),
+        cli_path,
+        device_id,
+        timeout,
+        cancel,
+    )
+    .await
+    .map_err(map_remote_driver_error)
 }
 
-/// Connects to one specific paired UU Remote device via system `uuyc-cli`.
+/// Connects to one specific paired UU Remote device via
+/// [`cua_devices_remote::uu::cli::connect_uuyc_device`].
 pub async fn connect_uuyc_device(
     cli_path: &Path,
     device_id: &str,
     timeout: Duration,
     cancel: CancellationToken,
 ) -> Result<Value, TargetError> {
-    connect_uuyc_device_with_executor(&SystemUuycCliExecutor, cli_path, device_id, timeout, cancel)
+    cua_devices_remote::uu::cli::connect_uuyc_device(cli_path, device_id, timeout, cancel)
         .await
+        .map_err(map_remote_driver_error)
 }
 
-/// Disconnects one specific paired UU Remote device (`uuyc-cli device disconnect <id> --json`).
+/// Disconnects one specific paired UU Remote device via
+/// [`cua_devices_remote::uu::cli::disconnect_uuyc_device_with_executor`].
 ///
 /// Hard safety invariant: NEVER runs `device disconnect` without a validated
 /// positional `device_id`, because omitting it disconnects all active sessions.
@@ -2164,29 +1782,380 @@ pub async fn disconnect_uuyc_device_with_executor<E: UuycCliExecutor>(
     timeout: Duration,
     cancel: CancellationToken,
 ) -> Result<Value, TargetError> {
-    let safe_id = validate_uuyc_device_id(device_id)?;
-    let args = vec![
-        "device".to_owned(),
-        "disconnect".to_owned(),
-        safe_id,
-        "--json".to_owned(),
-    ];
-    exec_uuyc_json(executor, cli_path, &args, timeout, cancel).await
-}
-
-/// Disconnects one specific paired UU Remote device via system `uuyc-cli`.
-pub async fn disconnect_uuyc_device(
-    cli_path: &Path,
-    device_id: &str,
-    timeout: Duration,
-    cancel: CancellationToken,
-) -> Result<Value, TargetError> {
-    disconnect_uuyc_device_with_executor(
-        &SystemUuycCliExecutor,
+    let snapshot = cua_devices_remote::uu::cli::disconnect_uuyc_device_with_executor(
+        &RemoteExecutorBridge(executor),
         cli_path,
         device_id,
         timeout,
         cancel,
     )
     .await
+    .map_err(map_remote_driver_error)?;
+    uuyc_disconnect_snapshot_to_value(snapshot)
+}
+
+/// Disconnects one specific paired UU Remote device via
+/// [`cua_devices_remote::uu::cli::disconnect_uuyc_device`].
+pub async fn disconnect_uuyc_device(
+    cli_path: &Path,
+    device_id: &str,
+    timeout: Duration,
+    cancel: CancellationToken,
+) -> Result<Value, TargetError> {
+    let snapshot =
+        cua_devices_remote::uu::cli::disconnect_uuyc_device(cli_path, device_id, timeout, cancel)
+            .await
+            .map_err(map_remote_driver_error)?;
+    uuyc_disconnect_snapshot_to_value(snapshot)
+}
+
+#[cfg(test)]
+mod convergence_tests {
+    use std::any::TypeId;
+    use std::sync::Mutex;
+
+    use super::*;
+
+    struct RecordingUuycExecutor {
+        calls: Mutex<Vec<Vec<String>>>,
+        connect_ok_false: bool,
+    }
+
+    impl UuycCliExecutor for RecordingUuycExecutor {
+        fn run_uuyc<'a>(
+            &'a self,
+            _cli_path: &'a Path,
+            args: &'a [String],
+            _timeout: Duration,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'a, Result<UuycCommandOutput, TargetError>> {
+            let owned = args.to_vec();
+            self.calls.lock().unwrap().push(owned.clone());
+            let connect_ok_false = self.connect_ok_false;
+            Box::pin(async move {
+                let stdout = match owned.get(1).map(String::as_str) {
+                    Some("list") => json!({
+                        "devices": [{
+                            "deviceId": "dev-900",
+                            "deviceName": "LabRig",
+                            "isOnline": true,
+                            "isControlling": true,
+                            "os": "Windows"
+                        }]
+                    })
+                    .to_string(),
+                    Some("status") => json!({ "connections": [] }).to_string(),
+                    Some("connect") if connect_ok_false => {
+                        json!({ "ok": false, "error": "target busy" }).to_string()
+                    }
+                    Some("connect") => {
+                        json!({ "ok": true, "device_id": owned[2] }).to_string()
+                    }
+                    Some("disconnect") => {
+                        json!({ "ok": true, "device_id": owned[2] }).to_string()
+                    }
+                    _ => "{}".to_owned(),
+                };
+                Ok(UuycCommandOutput {
+                    status_code: Some(0),
+                    stdout,
+                    stderr: String::new(),
+                })
+            })
+        }
+    }
+
+    struct DisconnectStatusExecutor {
+        status_stdout: &'static str,
+        status_exit: i32,
+        status_stderr: &'static str,
+        calls: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl DisconnectStatusExecutor {
+        fn ok_status(status_stdout: &'static str) -> Self {
+            Self {
+                status_stdout,
+                status_exit: 0,
+                status_stderr: "",
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn failing_status(status_exit: i32, status_stderr: &'static str) -> Self {
+            Self {
+                status_stdout: "",
+                status_exit,
+                status_stderr,
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl UuycCliExecutor for DisconnectStatusExecutor {
+        fn run_uuyc<'a>(
+            &'a self,
+            _cli_path: &'a Path,
+            args: &'a [String],
+            _timeout: Duration,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'a, Result<UuycCommandOutput, TargetError>> {
+            let owned = args.to_vec();
+            self.calls.lock().unwrap().push(owned.clone());
+            let (status_code, stdout, stderr) = match owned.get(1).map(String::as_str) {
+                Some("disconnect") => (
+                    0,
+                    json!({
+                        "ok": true,
+                        "device_id": owned.get(2).cloned().unwrap_or_default(),
+                    })
+                    .to_string(),
+                    String::new(),
+                ),
+                Some("status") => (
+                    self.status_exit,
+                    self.status_stdout.to_owned(),
+                    self.status_stderr.to_owned(),
+                ),
+                other => panic!("unexpected uuyc-cli command: {other:?}"),
+            };
+            Box::pin(async move {
+                Ok(UuycCommandOutput {
+                    status_code: Some(status_code),
+                    stdout,
+                    stderr,
+                })
+            })
+        }
+    }
+
+    #[test]
+    fn validate_uuyc_device_id_rejects_control_chars_before_trim() {
+        assert_eq!(validate_uuyc_device_id("  1516862  ").unwrap(), "1516862");
+        assert!(validate_uuyc_device_id("1516862\n").is_err());
+        assert!(validate_uuyc_device_id("\r1516862").is_err());
+        assert!(validate_uuyc_device_id("151\06862").is_err());
+        assert!(validate_uuyc_device_id("-flag").is_err());
+        assert_eq!(DEFAULT_UUYC_DISCONNECT_TIMEOUT_MS, 15_000);
+        assert!(now_unix_ms() > 0);
+    }
+
+    #[tokio::test]
+    async fn d02_discovery_list_connect_disconnect_delegate_to_cua_devices_remote_cli() {
+        // Compile-time / TypeId proof that DTOs are re-exported directly from cua_devices_remote::uu::cli.
+        assert_eq!(
+            TypeId::of::<UuycCliDiscovery>(),
+            TypeId::of::<cua_devices_remote::uu::cli::UuycCliDiscovery>()
+        );
+        assert_eq!(
+            TypeId::of::<UuycDeviceRecord>(),
+            TypeId::of::<cua_devices_remote::uu::cli::UuycDeviceRecord>()
+        );
+        assert_eq!(
+            TypeId::of::<UuycCommandOutput>(),
+            TypeId::of::<cua_devices_remote::uu::cli::UuycCommandOutput>()
+        );
+
+        // Discovery delegates directly to cua_devices_remote::uu::cli::discover_uuyc_cli.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake_cli = dir.path().join("uuyc-cli.exe");
+        std::fs::write(&fake_cli, b"stub").expect("write stub cli");
+        assert_eq!(
+            discover_uuyc_cli(Some(&fake_cli), None),
+            cua_devices_remote::uu::cli::discover_uuyc_cli(Some(&fake_cli), None)
+        );
+        let missing = discover_uuyc_cli(Some(&dir.path().join("nope.exe")), None);
+        assert!(!missing.available);
+        assert_eq!(missing.source, "settings.cliPath_missing");
+
+        // List: `deviceName` + `isOnline` + `isControlling` are canonical cua_devices_remote::uu::cli fields.
+        let exec = RecordingUuycExecutor {
+            calls: Mutex::new(Vec::new()),
+            connect_ok_false: false,
+        };
+        let devices = list_uuyc_devices_with_executor(
+            &exec,
+            &fake_cli,
+            Duration::from_secs(2),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("list via delegated cli");
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].device_id, "dev-900");
+        assert_eq!(devices[0].name, "LabRig");
+        assert!(devices[0].online);
+        assert!(devices[0].connected);
+
+        // Connect: ok=true succeeds, and ok=false with exit 0 is rejected by cua_devices_remote::uu::cli.
+        let conn = connect_uuyc_device_with_executor(
+            &exec,
+            &fake_cli,
+            "dev-900",
+            Duration::from_secs(2),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("connect ok");
+        assert_eq!(conn["device_id"], "dev-900");
+
+        let failing_exec = RecordingUuycExecutor {
+            calls: Mutex::new(Vec::new()),
+            connect_ok_false: true,
+        };
+        let err = connect_uuyc_device_with_executor(
+            &failing_exec,
+            &fake_cli,
+            "dev-900",
+            Duration::from_secs(2),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("ok=false exit-0 payload must be rejected by cua_devices_remote::uu::cli");
+        assert!(
+            matches!(err, TargetError::ExecutionFailed(ref msg) if msg.contains("target busy")),
+            "unexpected error: {err:?}"
+        );
+
+        // Disconnect: delegates to cua_devices_remote::uu::cli which executes `device disconnect`
+        // followed by authoritative post-disconnect `device status --json` readback.
+        exec.calls.lock().unwrap().clear();
+        let disc = disconnect_uuyc_device_with_executor(
+            &exec,
+            &fake_cli,
+            "dev-900",
+            Duration::from_secs(2),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("disconnect via delegated cli");
+        assert_eq!(disc["device_id"], "dev-900");
+        assert_eq!(disc["ok"], true);
+        assert_eq!(disc["connected"], false);
+        let recorded = exec.calls.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                vec![
+                    "device".to_owned(),
+                    "disconnect".to_owned(),
+                    "dev-900".to_owned(),
+                    "--json".to_owned()
+                ],
+                vec![
+                    "device".to_owned(),
+                    "status".to_owned(),
+                    "--json".to_owned()
+                ],
+            ],
+            "disconnect must route through cua_devices_remote::uu::cli disconnect + status readback"
+        );
+    }
+
+    #[tokio::test]
+    async fn d02_disconnect_three_state_receipt_is_honest_with_single_status_readback() {
+        let fake_cli = Path::new("uuyc-cli.exe");
+        let expected_calls = vec![
+            vec![
+                "device".to_owned(),
+                "disconnect".to_owned(),
+                "dev-900".to_owned(),
+                "--json".to_owned(),
+            ],
+            vec![
+                "device".to_owned(),
+                "status".to_owned(),
+                "--json".to_owned(),
+            ],
+        ];
+
+        // State 1: status readback explicitly confirms dev-900 is disconnected.
+        let disconnected = DisconnectStatusExecutor::ok_status(r#"{"connections":[]}"#);
+        let receipt = disconnect_uuyc_device_with_executor(
+            &disconnected,
+            fake_cli,
+            "dev-900",
+            Duration::from_secs(2),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("disconnect snapshot");
+        assert_eq!(receipt["device_id"], "dev-900");
+        assert_eq!(receipt["deviceId"], "dev-900");
+        assert_eq!(receipt["ok"], true);
+        assert_eq!(receipt["connected"], false);
+        assert_eq!(receipt["statusUnavailable"], false);
+        assert!(receipt["error"].is_null());
+        assert_eq!(disconnected.calls.lock().unwrap().clone(), expected_calls);
+
+        // State 2: status readback still lists dev-900 as connected; never report ok=true.
+        let still_connected = DisconnectStatusExecutor::ok_status(
+            r#"{"connections":[{"deviceId":"dev-900","connected":true}]}"#,
+        );
+        let receipt = disconnect_uuyc_device_with_executor(
+            &still_connected,
+            fake_cli,
+            "dev-900",
+            Duration::from_secs(2),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("disconnect snapshot");
+        assert_eq!(receipt["device_id"], "dev-900");
+        assert_eq!(receipt["ok"], false);
+        assert_eq!(receipt["connected"], true);
+        assert_eq!(receipt["statusUnavailable"], false);
+        assert_eq!(receipt["listedExplicitly"], true);
+        assert_eq!(receipt["connectedDeviceIds"], json!(["dev-900"]));
+        let reason = receipt["error"]
+            .as_str()
+            .expect("still-connected failure must carry a clear error");
+        assert!(
+            reason.contains("仍处于已连接状态"),
+            "unexpected still-connected reason: {reason}"
+        );
+        assert_eq!(still_connected.calls.lock().unwrap().clone(), expected_calls);
+
+        // State 3a: status command returned an ok=false error payload.
+        let status_error =
+            DisconnectStatusExecutor::ok_status(r#"{"ok":false,"error":"CLI status offline"}"#);
+        let receipt = disconnect_uuyc_device_with_executor(
+            &status_error,
+            fake_cli,
+            "dev-900",
+            Duration::from_secs(2),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("disconnect snapshot");
+        assert_eq!(receipt["device_id"], "dev-900");
+        assert_eq!(receipt["ok"], false);
+        assert_eq!(receipt["connected"], false);
+        assert_eq!(receipt["statusUnavailable"], true);
+        assert_eq!(
+            receipt["error"],
+            "response reported ok=false; uuyc-cli error: CLI status offline"
+        );
+        assert_eq!(status_error.calls.lock().unwrap().clone(), expected_calls);
+
+        // State 3b: status command exited non-zero; keep the real failure and single readback.
+        let status_exit = DisconnectStatusExecutor::failing_status(1, "uuyc-cli crashed");
+        let receipt = disconnect_uuyc_device_with_executor(
+            &status_exit,
+            fake_cli,
+            "dev-900",
+            Duration::from_secs(2),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("disconnect snapshot");
+        assert_eq!(receipt["ok"], false);
+        assert_eq!(receipt["connected"], false);
+        assert_eq!(receipt["statusUnavailable"], true);
+        assert_eq!(
+            receipt["error"],
+            "uuyc-cli status failed: uuyc-cli crashed"
+        );
+        assert_eq!(status_exit.calls.lock().unwrap().clone(), expected_calls);
+    }
 }

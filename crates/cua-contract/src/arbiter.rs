@@ -185,7 +185,7 @@ impl Default for ControlPolicy {
     fn default() -> Self {
         Self {
             auto_yield: false,
-            deadband_px: 48,
+            deadband_px: crate::policy::DEFAULT_DEADBAND_PX,
             last_actor_wins: false,
         }
     }

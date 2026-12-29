@@ -433,6 +433,7 @@ export function decodeObservedFrame(raw) {
     bytes,
     pointer,
     active_window_title: typeof body.active_window_title === 'string' ? body.active_window_title : null,
+    applied_overlay: typeof body.applied_overlay === 'string' ? body.applied_overlay : null,
   };
 }
 
@@ -1220,6 +1221,7 @@ export function createDeviceRuntimeAdapter({
       ),
       watch: Boolean(handshaked && supportsWatch()),
       observe: Boolean(handshaked && (caps.has('observe.passive_isolated.v1') || caps.has('catalog.snapshot.l0'))),
+      observeGridOverlay: Boolean(handshaked && caps.has('observe.overlay.grid.v1')),
       act: Boolean(handshaked && (caps.has('arbiter.physical_domains.v1') || caps.has('local.desktop.v1'))),
       windows: Boolean(handshaked && (caps.has('local.desktop.v1') || caps.has('windows.rescue.v1'))),
     };
@@ -1243,22 +1245,6 @@ export function createDeviceRuntimeAdapter({
       capabilities: Array.isArray(handshakeInfo?.capabilities) ? [...handshakeInfo.capabilities] : [],
       lastError: lastProbeError ? { code: lastProbeError.code || 'device_ipc_error', message: lastProbeError.message } : null,
     };
-  }
-
-  function redactError(err, extraSecrets = []) {
-    if (!err || typeof err !== 'object' || typeof err.message !== 'string') return err;
-    if (typeof activeTransport?.redactDiagnostic === 'function') {
-      err.message = activeTransport.redactDiagnostic(err.message, extraSecrets);
-    } else {
-      const tok = effectiveHostToken();
-      const secrets = [...(Array.isArray(extraSecrets) ? extraSecrets : []), ...(tok ? [tok] : [])];
-      for (const s of secrets) {
-        if (typeof s === 'string' && s.length > 0) {
-          err.message = err.message.split(s).join('[REDACTED]');
-        }
-      }
-    }
-    return err;
   }
 
   async function sendRequest(request, expectedType, { signal, includeHostToken = false, skipAutoHandshake = false, secrets = [] } = {}) {
@@ -1292,7 +1278,6 @@ export function createDeviceRuntimeAdapter({
       }
       return unwrapDeviceIpcResponse(raw, expectedType);
     } catch (err) {
-      redactError(err, secrets);
       if (native && (err?.code === 'transport_before_dispatch' || err?.code === 'delivery_unknown_after_send')) {
         clearHandshakeState();
         lastProbeError = err;
@@ -1446,10 +1431,8 @@ export function createDeviceRuntimeAdapter({
     hasCapability(cap) {
       return Boolean(handshakeInfo?.capabilities?.includes(cap));
     },
-    redactText(text, extraSecrets = []) {
-      const dummy = { message: typeof text === 'string' ? text : String(text ?? '') };
-      redactError(dummy, extraSecrets);
-      return dummy.message;
+    redactText(text) {
+      return typeof text === 'string' ? text : String(text ?? '');
     },
     configure,
     dispose,
@@ -1529,9 +1512,6 @@ export function createDeviceRuntimeAdapter({
         }
         return refStr;
       } catch (err) {
-        if (err instanceof Error && typeof err.message === 'string' && typeof secret === 'string' && secret.length > 0) {
-          err.message = err.message.split(secret).join('[REDACTED]');
-        }
         throw err;
       }
     },
@@ -1571,11 +1551,7 @@ export function createDeviceRuntimeAdapter({
         ...(Number.isFinite(Number(waitMs)) ? { wait_ms: Number(waitMs) } : {}),
       };
       const payload = await sendRequest({ op: 'lifecycle', request }, 'lifecycle', { signal, secrets });
-      const decoded = decodeLifecycleReceipt({ type: 'lifecycle', payload });
-      if (decoded.error_message && typeof activeTransport?.redactDiagnostic === 'function') {
-        decoded.error_message = activeTransport.redactDiagnostic(decoded.error_message, secrets);
-      }
-      return decoded;
+      return decodeLifecycleReceipt({ type: 'lifecycle', payload });
     },
 
     async claim({ targetKeys = [], ownerId = clientName, overrideSoftTakeover = false, signal } = {}) {
@@ -1605,7 +1581,7 @@ export function createDeviceRuntimeAdapter({
       return { ok: true };
     },
 
-    async observe({ target, options = {}, signal } = {}) {
+    async observe({ target, options = {}, overlay = null, signal } = {}) {
       const targetKey = canonicalizeTargetKey(target);
       if (!targetKey) {
         throw new DeviceIpcError('invalid_request', 'observe requires a target key.');
@@ -1617,6 +1593,7 @@ export function createDeviceRuntimeAdapter({
         op: 'observe',
         target: targetKey,
         options: rustOptions,
+        ...(overlay === 'grid' ? { overlay: 'grid' } : {}),
       }, 'observed', { signal });
       return decodeObservedFrame({ type: 'observed', payload });
     },
@@ -1657,12 +1634,19 @@ export function createDeviceRuntimeAdapter({
       if (!targetKey || !policy || typeof policy !== 'object') {
         throw new DeviceIpcError('invalid_request', 'setControlPolicy requires target and policy.');
       }
+      const rawDeadband = policy.deadband_px ?? policy.deadbandPx;
+      const parsedDeadband = rawDeadband === undefined || rawDeadband === null || rawDeadband === ''
+        ? NaN
+        : Number(rawDeadband);
+      const deadbandPx = Number.isFinite(parsedDeadband)
+        ? Math.max(0, Math.round(parsedDeadband))
+        : 48;
       const payload = await sendRequest({
         op: 'set_control_policy',
         target: targetKey,
         policy: {
           auto_yield: Boolean(policy.auto_yield ?? policy.autoYield),
-          deadband_px: Math.max(0, Math.round(Number(policy.deadband_px ?? policy.deadbandPx ?? 48))),
+          deadband_px: deadbandPx,
           last_actor_wins: Boolean(policy.last_actor_wins ?? policy.lastActorWins),
         },
       }, 'control_policy', { signal, includeHostToken: true });

@@ -382,6 +382,9 @@ fn map_target_error(error: TargetError) -> CatalogToolError {
     let code = error.code();
     match error {
         TargetError::InvalidArguments(message) => CatalogToolError::InvalidArguments(message),
+        TargetError::UnsupportedUnicodeText(_) => {
+            CatalogToolError::InvalidArguments(format!("{code}: {error}"))
+        }
         TargetError::NotFound { .. } => CatalogToolError::InvalidArguments(error.to_string()),
         TargetError::Cancelled { .. } => CatalogToolError::Closed(format!("{code}: {error}")),
         TargetError::Offline { .. } => CatalogToolError::Closed(format!("{code}: {error}")),
@@ -6180,6 +6183,10 @@ pub struct MountedTargets {
     /// Shared Android ADB adapter already mounted into the catalog (reused by
     /// SkyDive Mosaic `phone:*` surfaces so config/allowlists stay single-source).
     pub android_adapter: Option<Arc<cua_targets::AndroidPhoneAdapter>>,
+    /// Authoritative phone runtime attached for the resolved `config_path` during this mount
+    /// pass (shared by SkyDive Mosaic `phone:*` tiles so `--config <other>/config.toml` stays
+    /// single-source across tools and surfaces).
+    pub android_runtime: Option<crate::surfaces::phone::PhoneRuntimeHandle>,
     /// Healthy `kiki.cua.provider.v1` remote bus clients already discovered while
     /// mounting remote targets (reused by SkyDive Mosaic `remote:*` surfaces).
     pub remote_providers: Vec<Arc<cua_targets::UuRemoteBusClient>>,
@@ -6665,6 +6672,7 @@ impl OperatorActionDeliveryTracker {
             }
             Err(err) => match err {
                 cua_targets::TargetError::InvalidArguments(_)
+                | cua_targets::TargetError::UnsupportedUnicodeText(_)
                 | cua_targets::TargetError::NotFound { .. }
                 | cua_targets::TargetError::ServerDisabled { .. }
                 | cua_targets::TargetError::Disconnected { .. }
@@ -6768,6 +6776,10 @@ impl OperatorActionDeliveryTracker {
                 };
                 match code.as_str() {
                     "invalid_arguments"
+                    | "invalid_layout"
+                    | "spawn_failed"
+                    | "unicode_input_requires_scrcpy"
+                    | "unsupported_unicode_text"
                     | "not_found"
                     | "target_not_found"
                     | "refresh_required"
@@ -6815,6 +6827,20 @@ impl OperatorActionDeliveryTracker {
                     | "cancelled"
                     | "protocol_error"
                     | "transport_error"
+                    | "stdin_failed"
+                    | "io_failed"
+                    | "script_stdin_failed"
+                    | "script_io_failed"
+                    | "script_cancelled"
+                    | "script_timeout"
+                    | "layout_script_failed"
+                    | "layout_script_invalid_layout"
+                    | "script_action_failed"
+                    | "script_invalid_json"
+                    | "release_failed"
+                    | "clipboard_ack_unconfirmed"
+                    | "clipboard_paste_unacked"
+                    | "release_unconfirmed"
                     | "execution_failed"
                     | _ => (
                         ActionDeliveryStatus::DeliveryUncertain,
@@ -7047,6 +7073,26 @@ pub async fn mount_configured_targets_scoped(
     service: &Path,
     scope: Option<&MountTargetScope>,
 ) -> Result<MountedTargets, CatalogToolError> {
+    mount_configured_targets_with_config(
+        catalog, targets, tools, engine, key_store, service, None, scope,
+    )
+    .await
+}
+
+/// Same as [`mount_configured_targets_scoped`], forwarding an explicit `config_path`
+/// (e.g. from `--config <path>`) so Android `PhoneRuntimeHandle` resolves the matching
+/// configuration directory and `run/device-ipc.runtime.json` rather than guessing the default dir.
+#[allow(clippy::too_many_arguments)]
+pub async fn mount_configured_targets_with_config(
+    catalog: &mut DiveToolCatalog,
+    targets: &TargetsSettings,
+    tools: &ToolsSettings,
+    engine: &str,
+    key_store: &EnvAndFileKeyStore,
+    service: &Path,
+    config_path: Option<&Path>,
+    scope: Option<&MountTargetScope>,
+) -> Result<MountedTargets, CatalogToolError> {
     let channels = host_target_channels();
     let mut mounted = MountedTargets::default();
     let allow_ego = scope.map_or(true, |s| s.allow_ego);
@@ -7082,13 +7128,18 @@ pub async fn mount_configured_targets_scoped(
         }
     }
     // Respect explicit user disable of `android_device` while staying enabled by default
-    // without requiring a manual serial allowlist.
+    // without requiring a manual serial allowlist. Mount via the unified `DeviceRuntime` /
+    // `AndroidDeviceAdapter` bridge so BYOK phone tools share the single scrcpy v4 + L1–L4 session.
     if allow_android && engine_permission(tools, engine, "android_device") {
-        match cua_targets::AndroidPhoneAdapter::discover() {
-            Some(adapter) => {
-                let mut adapter = adapter.with_wireless_addresses(
-                    crate::capability_report::saved_wireless_phones(targets),
-                );
+        let runtime =
+            crate::surfaces::phone::PhoneRuntimeHandle::attach_or_local_for_config(config_path);
+        mounted.android_runtime = Some(runtime.clone());
+        let wireless = crate::capability_report::saved_wireless_phones(targets);
+        match crate::surfaces::phone::build_unified_phone_adapter_if_available(
+            runtime,
+            wireless,
+        ) {
+            Some(mut adapter) => {
                 if let Some(s) = scope {
                     if let Some(ref serials) = s.pinned_android_serials {
                         adapter = adapter
@@ -9784,5 +9835,301 @@ mod byok_harness_policy_tests {
         assert!(verified_ms >= action_ms);
 
         ipc_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn wave_a_r2_a08_real_script_and_layout_entrypoints_classify_side_effects_honestly() {
+        use cua_brain::skydive::{
+            HitRole, SurfaceLayoutKind, SurfaceManageRequest, SurfaceRotation,
+            SurfaceToolController as _, TileId,
+        };
+        use deskdive::daemon::{ActionDeliveryStatus, ActionRetrySafety};
+        use crate::surfaces::plan::{LayoutScriptConfig, ScriptSourceConfig};
+        use crate::surfaces::router::{RegisteredSurface, SurfaceRouter, SurfaceRouterConfig};
+        use crate::surfaces::script::ScriptSource;
+        use crate::surfaces::{ControlSurface as _, SurfaceAction, TileSource as _};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let tracker = OperatorActionDeliveryTracker::new();
+
+        // 1. Non-existent `action_cmd` binary -> real `ScriptSource` returns
+        //    `script_spawn_failed`, marker counter == 0, classified NotDelivered + Safe!
+        let missing_bin = tmp.path().join("definitely_nonexistent_kiki_script_bin_9999");
+        let marker_spawn = tmp.path().join("spawn_side_effect.txt");
+        let src_spawn = ScriptSource::spawn(
+            "S1",
+            "script:spawn_test",
+            Some("SpawnTest".to_owned()),
+            SurfaceRotation::Deg0,
+            ScriptSourceConfig {
+                capture_cmd: missing_bin.to_string_lossy().to_string(),
+                capture_args: Vec::new(),
+                action_cmd: Some(missing_bin.to_string_lossy().to_string()),
+                action_args: Vec::new(),
+                interval_ms: Some(60_000),
+                timeout_ms: Some(1_000),
+            },
+            Some(60_000),
+            false,
+        )
+        .expect("spawn script source");
+        let spawn_err = src_spawn
+            .control()
+            .expect("writable script control")
+            .execute(
+                SurfaceAction::Tap {
+                    x: 10,
+                    y: 10,
+                    button: "left".to_owned(),
+                    count: 1,
+                },
+                None,
+                (100, 100),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .expect_err("nonexistent binary must fail with script_spawn_failed");
+        assert_eq!(spawn_err.code, "script_spawn_failed");
+        assert!(
+            !marker_spawn.exists(),
+            "nonexistent binary must produce 0 side effects"
+        );
+        tracker.record_surface_input_result(
+            "call-real-spawn",
+            "script:spawn_test",
+            &Err((spawn_err.code.clone(), spawn_err.message.clone())),
+        );
+        src_spawn.shutdown().await;
+
+        // 2. Real `action_cmd` writes side-effect marker file THEN outputs invalid JSON ->
+        //    `script_invalid_json`, marker count == 1, classified DeliveryUncertain + Unsafe!
+        let marker_bad_json = tmp.path().join("bad_json_side_effect.txt");
+        let py_bad_json = format!(
+            "import pathlib; p=pathlib.Path(r'{}'); p.write_text('ran'); print('NOT_JSON{{')",
+            marker_bad_json.display()
+        );
+        let src_bad_json = ScriptSource::spawn(
+            "S2",
+            "script:bad_json",
+            Some("BadJson".to_owned()),
+            SurfaceRotation::Deg0,
+            ScriptSourceConfig {
+                capture_cmd: "python".to_owned(),
+                capture_args: vec!["-c".to_owned(), "pass".to_owned()],
+                action_cmd: Some("python".to_owned()),
+                action_args: vec!["-c".to_owned(), py_bad_json],
+                interval_ms: Some(60_000),
+                timeout_ms: Some(5_000),
+            },
+            Some(60_000),
+            false,
+        )
+        .expect("spawn bad_json source");
+        let bad_json_err = src_bad_json
+            .control()
+            .expect("writable control")
+            .execute(
+                SurfaceAction::Tap {
+                    x: 10,
+                    y: 10,
+                    button: "left".to_owned(),
+                    count: 1,
+                },
+                None,
+                (100, 100),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .expect_err("bad JSON stdout after side effect must fail with script_invalid_json");
+        assert_eq!(bad_json_err.code, "script_invalid_json");
+        assert_eq!(
+            std::fs::read_to_string(&marker_bad_json).expect("read bad_json marker"),
+            "ran",
+            "side effect genuinely happened before invalid JSON failure"
+        );
+        tracker.record_surface_input_result(
+            "call-real-bad-json",
+            "script:bad_json",
+            &Err((bad_json_err.code.clone(), bad_json_err.message.clone())),
+        );
+        src_bad_json.shutdown().await;
+
+        // 3. Real `layout_script` writes side-effect marker file THEN outputs invalid custom rect ->
+        //    `SurfaceRouter::manage("layout")` returns `layout_script_invalid_layout` (NOT
+        //    pre-dispatch `invalid_layout`), marker count == 1, classified DeliveryUncertain + Unsafe!
+        let marker_layout = tmp.path().join("layout_side_effect.txt");
+        let init_flag = tmp.path().join("layout_init_done.txt");
+        let py_bad_layout = format!(
+            "import json, pathlib; f=pathlib.Path(r'{}'); m=pathlib.Path(r'{}'); \
+             (f.write_text('1'), print(json.dumps({{'tiles':[{{'id':'T1','rect_px':{{'x':0,'y':0,'w':640,'h':720}}}}]}}))) if not f.exists() \
+             else (m.write_text('ran'), print(json.dumps({{'tiles':[{{'id':'T1','rect_px':{{'x':0,'y':0,'w':1281,'h':721}}}}]}})))",
+            init_flag.display(),
+            marker_layout.display()
+        );
+        let tile_src = Arc::new(
+            ScriptSource::spawn(
+                "T1",
+                "script:layout_tile",
+                Some("T1".to_owned()),
+                SurfaceRotation::Deg0,
+                ScriptSourceConfig {
+                    capture_cmd: missing_bin.to_string_lossy().to_string(),
+                    capture_args: Vec::new(),
+                    action_cmd: None,
+                    action_args: Vec::new(),
+                    interval_ms: Some(60_000),
+                    timeout_ms: Some(1_000),
+                },
+                Some(60_000),
+                true,
+            )
+            .expect("spawn tile source"),
+        );
+        let rx = tile_src.latest();
+        let router = SurfaceRouter::new(
+            SurfaceRouterConfig {
+                canvas: (1281, 721),
+                layout: SurfaceLayoutKind::Single,
+                main_tile: Some(TileId::new("T1")),
+                split_ratio: None,
+                border_px: 2,
+                header_px: 24,
+                layout_script: Some(LayoutScriptConfig {
+                    command: "python".to_owned(),
+                    args: vec!["-c".to_owned(), py_bad_layout],
+                    timeout_ms: Some(5_000),
+                }),
+            },
+            vec![RegisteredSurface {
+                tile_id: TileId::new("T1"),
+                label: "T1".to_owned(),
+                role: HitRole::ReadOnly,
+                rotation: SurfaceRotation::Deg0,
+                stale_after: Some(std::time::Duration::from_secs(10)),
+                custom_rect: None,
+                z: 0,
+                header_px: None,
+                surface: Arc::clone(&tile_src) as Arc<dyn crate::surfaces::ControlSurface>,
+                rx,
+            }],
+            None,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .expect("build SurfaceRouter");
+        let status = router
+            .manage(SurfaceManageRequest {
+                op: "status".to_owned(),
+                tile: None,
+                layout: None,
+                region: None,
+                rev: None,
+                page: None,
+            })
+            .await
+            .expect("status");
+        let rev = status["rev"].as_u64().expect("rev");
+        let layout_err = router
+            .manage(SurfaceManageRequest {
+                op: "layout".to_owned(),
+                tile: None,
+                layout: Some("custom".to_owned()),
+                region: None,
+                rev: Some(rev),
+                page: None,
+            })
+            .await
+            .expect_err("post-script invalid rect must fail with layout_script_invalid_layout");
+        assert_eq!(layout_err.0, "layout_script_invalid_layout");
+        assert_eq!(
+            std::fs::read_to_string(&marker_layout).expect("read layout marker"),
+            "ran",
+            "layout_script side effect genuinely ran before layout validation failed"
+        );
+        tracker.record_surface_input_result(
+            "call-real-layout-script-invalid",
+            "mosaic",
+            &Err(layout_err),
+        );
+        tile_src.shutdown().await;
+
+        let records = tracker.records();
+        assert_eq!(records.len(), 3);
+        // 1: spawn failed -> NotDelivered + Safe
+        assert_eq!(records[0].delivery, ActionDeliveryStatus::NotDelivered);
+        assert_eq!(records[0].retry, ActionRetrySafety::Safe);
+        // 2: bad JSON after side effect -> DeliveryUncertain + Unsafe
+        assert_eq!(records[1].delivery, ActionDeliveryStatus::DeliveryUncertain);
+        assert_eq!(records[1].retry, ActionRetrySafety::Unsafe);
+        // 3: invalid layout after layout_script ran -> DeliveryUncertain + Unsafe
+        assert_eq!(records[2].delivery, ActionDeliveryStatus::DeliveryUncertain);
+        assert_eq!(records[2].retry, ActionRetrySafety::Unsafe);
+    }
+
+    #[test]
+    fn wave_a_surface_input_error_codes_classify_pre_vs_post_dispatch_honestly() {
+        use deskdive::daemon::{ActionDeliveryStatus, ActionRetrySafety};
+
+        let tracker = OperatorActionDeliveryTracker::new();
+        for code in ["invalid_layout", "spawn_failed", "script_spawn_failed"] {
+            tracker.record_surface_input_result(
+                &format!("call-{code}"),
+                "phone:demo",
+                &Err((code.to_owned(), "pre-dispatch error".to_owned())),
+            );
+        }
+        for code in [
+            "stdin_failed",
+            "io_failed",
+            "script_stdin_failed",
+            "script_io_failed",
+            "script_cancelled",
+            "script_timeout",
+            "layout_script_failed",
+            "layout_script_invalid_layout",
+            "script_action_failed",
+            "script_invalid_json",
+            "release_failed",
+            "clipboard_paste_unacked",
+        ] {
+            tracker.record_surface_input_result(
+                &format!("call-{code}"),
+                "phone:demo",
+                &Err((code.to_owned(), "post-dispatch error".to_owned())),
+            );
+        }
+
+        let records = tracker.records();
+        assert_eq!(records.len(), 15);
+        for rec in &records[0..3] {
+            assert_eq!(
+                rec.delivery,
+                ActionDeliveryStatus::NotDelivered,
+                "pre-dispatch error {} must be NotDelivered",
+                rec.call_id
+            );
+            assert_eq!(
+                rec.retry,
+                ActionRetrySafety::Safe,
+                "pre-dispatch error {} must be Safe to retry",
+                rec.call_id
+            );
+            assert_eq!(rec.next, None);
+        }
+        for rec in &records[3..15] {
+            assert_eq!(
+                rec.delivery,
+                ActionDeliveryStatus::DeliveryUncertain,
+                "post-dispatch error {} must be DeliveryUncertain",
+                rec.call_id
+            );
+            assert_eq!(
+                rec.retry,
+                ActionRetrySafety::Unsafe,
+                "post-dispatch error {} must be Unsafe",
+                rec.call_id
+            );
+            assert_eq!(rec.next.as_deref(), Some("read_only_verify_before_retry"));
+        }
     }
 }

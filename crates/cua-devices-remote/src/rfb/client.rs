@@ -135,7 +135,25 @@ pub const RECT_RAW_RGBA: u8 = 0;
 pub const RECT_DEFLATE_RGBA: u8 = 1;
 pub const RECT_COPYRECT: u8 = 2;
 
-/// Live RGBA8888 remote framebuffer snapshot.
+/// Lightweight metadata for the current RFB framebuffer without copying pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FramebufferMeta {
+    pub width: u16,
+    pub height: u16,
+    pub geometry_rev: u64,
+    pub frame_seq: u64,
+}
+
+/// Axis-aligned dirty region in framebuffer pixel coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirtyRegion {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
+/// Live RGBA8888 remote framebuffer snapshot (owned copy for legacy callers).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Framebuffer {
     pub width: u16,
@@ -146,6 +164,67 @@ pub struct Framebuffer {
 }
 
 impl Framebuffer {
+    /// Returns the RGBA pixel at `(x, y)` if in bounds.
+    #[must_use]
+    pub fn pixel_rgba(&self, x: u16, y: u16) -> Option<[u8; 4]> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let offset = (usize::from(y) * usize::from(self.width) + usize::from(x)) * 4;
+        let slice = self.rgba.get(offset..offset + 4)?;
+        Some([slice[0], slice[1], slice[2], slice[3]])
+    }
+}
+
+/// Borrowed read-only view of the live framebuffer and latest delta metadata,
+/// held only for the duration of a [`RfbClient::wait_for_frame_after_with`] callback.
+///
+/// Enables unscaled incremental consumers to extract only small dirty sub-rectangles
+/// directly under the state lock without allocating or cloning a full RGBA frame on
+/// every update.
+#[derive(Clone, Copy, Debug)]
+pub struct FramebufferDeltaView<'a> {
+    pub width: u16,
+    pub height: u16,
+    /// Live RGBA8888 framebuffer pixels (`width * height * 4` bytes).
+    pub rgba: &'a [u8],
+    pub geometry_rev: u64,
+    pub frame_seq: u64,
+    /// The `frame_seq` immediately preceding this update (`0` on initial frame or resize).
+    pub prev_frame_seq: u64,
+    /// True once server pixel rectangles have covered the current framebuffer geometry.
+    pub pixel_ready: bool,
+    /// True when downstream incremental subscribers must emit a `FULL_FRAME`.
+    pub requires_full_frame: bool,
+    /// True when the RFB update included an overlapping `CopyRect`.
+    pub has_overlapping_copy_rect: bool,
+    /// Merged dirty regions modified by the update that produced `frame_seq`.
+    pub dirty_rects: &'a [DirtyRegion],
+}
+
+/// Zero-copy shared RGBA8888 framebuffer snapshot plus dirty-rect delta metadata
+/// from the RFB `FramebufferUpdate` that produced `frame_seq`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedFramebuffer {
+    pub width: u16,
+    pub height: u16,
+    /// Shared immutable RGBA8888 pixels (`width * height * 4` bytes).
+    /// Cloned in O(1) across subscribers and specs while the framebuffer is unchanged.
+    pub rgba: Arc<[u8]>,
+    pub geometry_rev: u64,
+    pub frame_seq: u64,
+    /// The `frame_seq` immediately preceding this update (`0` on initial frame or resize).
+    pub prev_frame_seq: u64,
+    /// True when downstream incremental subscribers must emit a `FULL_FRAME`
+    /// (initial frame, geometry resize, overlapping CopyRect, or dirty-area overflow).
+    pub requires_full_frame: bool,
+    /// True when the RFB update included a `CopyRect` whose source and destination overlapped.
+    pub has_overlapping_copy_rect: bool,
+    /// Merged dirty regions modified by the update that produced `frame_seq`.
+    pub dirty_rects: Arc<[DirtyRegion]>,
+}
+
+impl SharedFramebuffer {
     /// Returns the RGBA pixel at `(x, y)` if in bounds.
     #[must_use]
     pub fn pixel_rgba(&self, x: u16, y: u16) -> Option<[u8; 4]> {
@@ -519,10 +598,304 @@ fn inflate_bounded(input: &[u8], max_out: usize) -> Result<Option<Vec<u8>>, Remo
     }
 }
 
-/// Packs a dirty-rect frame wire packet (magic `0x02`, Raw/Deflate/CopyRect).
-pub fn pack_dirty_rect_frame(
+/// Borrowed variant of [`DirtyRect`] avoiding intermediate full-frame copies when packing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirtyRectRef<'a> {
+    pub encoding: u8,
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+    pub src_x: u16,
+    pub src_y: u16,
+    pub rgba: &'a [u8],
+}
+
+impl<'a> DirtyRectRef<'a> {
+    #[must_use]
+    pub const fn rgba(x: u16, y: u16, width: u16, height: u16, rgba: &'a [u8]) -> Self {
+        Self {
+            encoding: RECT_RAW_RGBA,
+            x,
+            y,
+            width,
+            height,
+            src_x: 0,
+            src_y: 0,
+            rgba,
+        }
+    }
+
+    #[must_use]
+    pub const fn copy_rect(
+        x: u16,
+        y: u16,
+        width: u16,
+        height: u16,
+        src_x: u16,
+        src_y: u16,
+    ) -> Self {
+        Self {
+            encoding: RECT_COPYRECT,
+            x,
+            y,
+            width,
+            height,
+            src_x,
+            src_y,
+            rgba: &[],
+        }
+    }
+}
+
+/// Returns `true` when a `CopyRect` source and destination overlap in framebuffer coordinates.
+#[must_use]
+pub fn copy_rect_overlaps(
+    dst_x: u16,
+    dst_y: u16,
+    width: u16,
+    height: u16,
+    src_x: u16,
+    src_y: u16,
+) -> bool {
+    if width == 0 || height == 0 {
+        return false;
+    }
+    let dx0 = u32::from(dst_x);
+    let dy0 = u32::from(dst_y);
+    let dx1 = dx0 + u32::from(width);
+    let dy1 = dy0 + u32::from(height);
+    let sx0 = u32::from(src_x);
+    let sy0 = u32::from(src_y);
+    let sx1 = sx0 + u32::from(width);
+    let sy1 = sy0 + u32::from(height);
+    dx0 < sx1 && sx0 < dx1 && dy0 < sy1 && sy0 < dy1
+}
+
+/// Maximum number of raw dirty rects tracked before coalescing to a full frame.
+const MAX_RAW_DIRTY_RECTS: usize = 256;
+/// Maximum number of merged dirty rects emitted incrementally before falling back to full frame.
+const MAX_MERGED_DIRTY_RECTS: usize = 64;
+
+/// Clamps and coalesces overlapping or edge-adjacent dirty regions within `fb_w x fb_h`.
+///
+/// Returns `(merged_regions, fallback_to_full_frame)`. When `fallback_to_full_frame` is `true`,
+/// callers should send a single `FULL_FRAME` instead of incremental rects.
+#[must_use]
+pub fn merge_dirty_regions(
+    rects: &[DirtyRegion],
+    fb_w: u16,
+    fb_h: u16,
+) -> (Vec<DirtyRegion>, bool) {
+    if fb_w == 0 || fb_h == 0 || rects.is_empty() {
+        return (Vec::new(), false);
+    }
+    if rects.len() > MAX_RAW_DIRTY_RECTS {
+        return (Vec::new(), true);
+    }
+
+    let fb_w32 = u32::from(fb_w);
+    let fb_h32 = u32::from(fb_h);
+    let mut merged: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(rects.len());
+    for r in rects {
+        if r.width == 0 || r.height == 0 {
+            continue;
+        }
+        let x0 = u32::from(r.x).min(fb_w32);
+        let y0 = u32::from(r.y).min(fb_h32);
+        let x1 = u32::from(r.x).saturating_add(u32::from(r.width)).min(fb_w32);
+        let y1 = u32::from(r.y).saturating_add(u32::from(r.height)).min(fb_h32);
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        merged.push((x0, y0, x1, y1));
+    }
+    if merged.is_empty() {
+        return (Vec::new(), false);
+    }
+
+    let can_merge = |a: (u32, u32, u32, u32), b: (u32, u32, u32, u32)| -> bool {
+        let overlaps = a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3;
+        let horiz_touch = a.1 == b.1 && a.3 == b.3 && (a.2 == b.0 || b.2 == a.0);
+        let vert_touch = a.0 == b.0 && a.2 == b.2 && (a.3 == b.1 || b.3 == a.1);
+        overlaps || horiz_touch || vert_touch
+    };
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut i = 0;
+        while i < merged.len() {
+            let mut j = i + 1;
+            while j < merged.len() {
+                if can_merge(merged[i], merged[j]) {
+                    let a = merged[i];
+                    let b = merged.swap_remove(j);
+                    merged[i] = (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3));
+                    changed = true;
+                } else {
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    merged.sort_unstable_by_key(|&(x0, y0, x1, y1)| (y0, x0, y1, x1));
+
+    let total_fb_area = u64::from(fb_w) * u64::from(fb_h);
+    let mut dirty_area = 0u64;
+    let out: Vec<DirtyRegion> = merged
+        .into_iter()
+        .map(|(x0, y0, x1, y1)| {
+            let w = (x1 - x0) as u16;
+            let h = (y1 - y0) as u16;
+            dirty_area = dirty_area.saturating_add(u64::from(w) * u64::from(h));
+            DirtyRegion {
+                x: x0 as u16,
+                y: y0 as u16,
+                width: w,
+                height: h,
+            }
+        })
+        .collect();
+
+    let covers_whole = out.len() == 1
+        && out[0].x == 0
+        && out[0].y == 0
+        && out[0].width == fb_w
+        && out[0].height == fb_h;
+    let too_many_or_too_large =
+        out.len() > MAX_MERGED_DIRTY_RECTS || dirty_area.saturating_mul(100) >= total_fb_area.saturating_mul(65);
+    (out, covers_whole || too_many_or_too_large)
+}
+
+/// Extracts a tightly-packed RGBA8888 sub-rectangle from a row-major framebuffer slice.
+#[must_use]
+pub fn extract_rgba_subrect(
+    fb_rgba: &[u8],
+    fb_width: u16,
+    region: DirtyRegion,
+) -> Option<Vec<u8>> {
+    if region.width == 0 || region.height == 0 || fb_width == 0 {
+        return None;
+    }
+    let fb_w = usize::from(fb_width);
+    let rx = usize::from(region.x);
+    let ry = usize::from(region.y);
+    let rw = usize::from(region.width);
+    let rh = usize::from(region.height);
+    if rx.checked_add(rw)? > fb_w {
+        return None;
+    }
+    let row_bytes = rw.checked_mul(4)?;
+    let fb_stride = fb_w.checked_mul(4)?;
+    let last_end = (ry.checked_add(rh)?.checked_sub(1)?)
+        .checked_mul(fb_stride)?
+        .checked_add(rx.checked_mul(4)?)?
+        .checked_add(row_bytes)?;
+    if last_end > fb_rgba.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(row_bytes.checked_mul(rh)?);
+    for row in 0..rh {
+        let start = (ry + row) * fb_stride + rx * 4;
+        out.extend_from_slice(&fb_rgba[start..start + row_bytes]);
+    }
+    Some(out)
+}
+
+/// Applies an unpacked [`DirtyRectPacket`] onto a caller-owned RGBA8888 canvas.
+///
+/// Mirrors the wire receiver semantics (full-frame resize on `key_frame` or matching
+/// geometry, overlap-safe CopyRect, and exact RGBA blit) for receiver verification.
+pub fn apply_dirty_rect_packet(
+    canvas: &mut Vec<u8>,
+    canvas_w: &mut u16,
+    canvas_h: &mut u16,
+    pkt: &DirtyRectPacket,
+) -> Result<(), RemoteDriverError> {
+    let fw = usize::from(pkt.fb_width);
+    let fh = usize::from(pkt.fb_height);
+    let expected_len = fw
+        .checked_mul(fh)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| RemoteDriverError::Protocol("dirty-rect canvas dimensions overflow".to_owned()))?;
+    if *canvas_w != pkt.fb_width || *canvas_h != pkt.fb_height || canvas.len() != expected_len {
+        if !pkt.key_frame {
+            return Err(RemoteDriverError::Protocol(format!(
+                "dirty-rect delta dimension mismatch: canvas {}x{} vs packet {}x{}",
+                *canvas_w, *canvas_h, pkt.fb_width, pkt.fb_height
+            )));
+        }
+        *canvas_w = pkt.fb_width;
+        *canvas_h = pkt.fb_height;
+        canvas.clear();
+        canvas.resize(expected_len, 0);
+    }
+    for rect in &pkt.rects {
+        let rx = usize::from(rect.x);
+        let ry = usize::from(rect.y);
+        let rw = usize::from(rect.width);
+        let rh = usize::from(rect.height);
+        if rx.saturating_add(rw) > fw || ry.saturating_add(rh) > fh {
+            return Err(RemoteDriverError::Protocol(format!(
+                "dirty rect {}x{} at {},{} out of {}x{} bounds",
+                rect.width, rect.height, rect.x, rect.y, pkt.fb_width, pkt.fb_height
+            )));
+        }
+        if rw == 0 || rh == 0 {
+            continue;
+        }
+        if rect.encoding == RECT_COPYRECT {
+            let sx = usize::from(rect.src_x);
+            let sy = usize::from(rect.src_y);
+            if sx.saturating_add(rw) > fw || sy.saturating_add(rh) > fh {
+                return Err(RemoteDriverError::Protocol(format!(
+                    "CopyRect source {},{} ({}x{}) out of {}x{} bounds",
+                    rect.src_x, rect.src_y, rect.width, rect.height, pkt.fb_width, pkt.fb_height
+                )));
+            }
+            let row_bytes = rw * 4;
+            let mut copy_row = |row: usize| {
+                let src = ((sy + row) * fw + sx) * 4;
+                let dst = ((ry + row) * fw + rx) * 4;
+                canvas.copy_within(src..src + row_bytes, dst);
+            };
+            if ry > sy {
+                for row in (0..rh).rev() {
+                    copy_row(row);
+                }
+            } else {
+                for row in 0..rh {
+                    copy_row(row);
+                }
+            }
+        } else {
+            let row_bytes = rw * 4;
+            let needed = row_bytes * rh;
+            if rect.rgba.len() < needed {
+                return Err(RemoteDriverError::Protocol(format!(
+                    "dirty rect RGBA payload too short: {} < {}",
+                    rect.rgba.len(),
+                    needed
+                )));
+            }
+            for row in 0..rh {
+                let src = row * row_bytes;
+                let dst = ((ry + row) * fw + rx) * 4;
+                canvas[dst..dst + row_bytes].copy_from_slice(&rect.rgba[src..src + row_bytes]);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Packs a dirty-rect frame wire packet (magic `0x02`, Raw/Deflate/CopyRect) from borrowed
+/// slices without cloning raw RGBA buffers.
+pub fn pack_dirty_rect_frame_borrowed(
     options: &DirtyRectFrameOptions,
-    rects: &[DirtyRect],
+    rects: &[DirtyRectRef<'_>],
 ) -> Result<Vec<u8>, RemoteDriverError> {
     let mut parts: Vec<u8> = Vec::new();
     let flags = u8::from(options.key_frame)
@@ -536,7 +909,7 @@ pub fn pack_dirty_rect_frame(
     let rect_count = rects.len().min(u16::MAX as usize) as u16;
     parts.extend_from_slice(&rect_count.to_be_bytes());
 
-    for rect in rects {
+    for rect in rects.iter().take(usize::from(rect_count)) {
         if rect.encoding == RECT_COPYRECT {
             parts.push(RECT_COPYRECT);
             parts.extend_from_slice(&rect.x.to_be_bytes());
@@ -547,17 +920,21 @@ pub fn pack_dirty_rect_frame(
             parts.extend_from_slice(&rect.src_y.to_be_bytes());
             continue;
         }
-        let (enc, final_bytes): (u8, Vec<u8>) = if rect.rgba.len() <= 512 {
-            (RECT_RAW_RGBA, rect.rgba.clone())
+        let compressed: Option<Vec<u8>> = if rect.rgba.len() <= 512 {
+            None
         } else {
-            let compressed = deflate_zlib(&rect.rgba)?;
-            if compressed.len() >= rect.rgba.len() {
-                (RECT_RAW_RGBA, rect.rgba.clone())
+            let deflated = deflate_zlib(rect.rgba)?;
+            if deflated.len() < rect.rgba.len() {
+                Some(deflated)
             } else {
-                (RECT_DEFLATE_RGBA, compressed)
+                None
             }
         };
-        let len_u32 = u32::try_from(final_bytes.len()).map_err(|_| {
+        let (enc, final_slice): (u8, &[u8]) = match compressed.as_deref() {
+            Some(buf) => (RECT_DEFLATE_RGBA, buf),
+            None => (RECT_RAW_RGBA, rect.rgba),
+        };
+        let len_u32 = u32::try_from(final_slice.len()).map_err(|_| {
             RemoteDriverError::InvalidArguments("dirty rect payload exceeds u32".to_owned())
         })?;
         parts.push(enc);
@@ -566,9 +943,30 @@ pub fn pack_dirty_rect_frame(
         parts.extend_from_slice(&rect.width.to_be_bytes());
         parts.extend_from_slice(&rect.height.to_be_bytes());
         parts.extend_from_slice(&len_u32.to_be_bytes());
-        parts.extend_from_slice(&final_bytes);
+        parts.extend_from_slice(final_slice);
     }
     Ok(parts)
+}
+
+/// Packs a dirty-rect frame wire packet (magic `0x02`, Raw/Deflate/CopyRect).
+pub fn pack_dirty_rect_frame(
+    options: &DirtyRectFrameOptions,
+    rects: &[DirtyRect],
+) -> Result<Vec<u8>, RemoteDriverError> {
+    let borrowed: Vec<DirtyRectRef<'_>> = rects
+        .iter()
+        .map(|r| DirtyRectRef {
+            encoding: r.encoding,
+            x: r.x,
+            y: r.y,
+            width: r.width,
+            height: r.height,
+            src_x: r.src_x,
+            src_y: r.src_y,
+            rgba: &r.rgba,
+        })
+        .collect();
+    pack_dirty_rect_frame_borrowed(options, &borrowed)
 }
 
 /// Unpacks a dirty-rect frame wire packet.
@@ -847,8 +1245,15 @@ impl PreparedAction {
 
 struct ClientState {
     fb: crate::rfb::vnc_core::pixel::Framebuffer,
+    /// Lazily materialized immutable RGBA snapshot reused across zero-copy readers
+    /// while `fb` is unchanged (`None` whenever `fb` is mutated or resized).
+    cached_rgba: Option<Arc<[u8]>>,
     geometry_rev: u64,
     frame_seq: u64,
+    last_update_prev_seq: u64,
+    last_update_requires_full_frame: bool,
+    last_update_has_overlapping_copy: bool,
+    last_update_dirty_rects: Arc<[DirtyRegion]>,
     pixel_format: PixelFormat,
     server_pixel_format: PixelFormat,
     desktop_name: String,
@@ -892,8 +1297,13 @@ impl ClientState {
         let len = usize::from(width) * usize::from(height);
         Self {
             fb: crate::rfb::vnc_core::pixel::Framebuffer::new(width, height),
+            cached_rgba: None,
             geometry_rev: 1,
             frame_seq: 0,
+            last_update_prev_seq: 0,
+            last_update_requires_full_frame: true,
+            last_update_has_overlapping_copy: false,
+            last_update_dirty_rects: Arc::from(Vec::new()),
             pixel_format,
             server_pixel_format,
             desktop_name,
@@ -922,11 +1332,48 @@ impl ClientState {
         }
     }
 
+    fn meta(&self) -> FramebufferMeta {
+        FramebufferMeta {
+            width: self.fb.width(),
+            height: self.fb.height(),
+            geometry_rev: self.geometry_rev,
+            frame_seq: self.frame_seq,
+        }
+    }
+
+    fn shared_rgba(&mut self) -> Arc<[u8]> {
+        if let Some(cached) = self.cached_rgba.as_ref() {
+            return Arc::clone(cached);
+        }
+        let arc: Arc<[u8]> = Arc::from(self.fb.as_rgba());
+        self.cached_rgba = Some(Arc::clone(&arc));
+        arc
+    }
+
+    fn shared_snapshot(&mut self) -> SharedFramebuffer {
+        let rgba = self.shared_rgba();
+        SharedFramebuffer {
+            width: self.fb.width(),
+            height: self.fb.height(),
+            rgba,
+            geometry_rev: self.geometry_rev,
+            frame_seq: self.frame_seq,
+            prev_frame_seq: self.last_update_prev_seq,
+            requires_full_frame: self.last_update_requires_full_frame,
+            has_overlapping_copy_rect: self.last_update_has_overlapping_copy,
+            dirty_rects: Arc::clone(&self.last_update_dirty_rects),
+        }
+    }
+
     fn snapshot(&self) -> Framebuffer {
+        let rgba = match self.cached_rgba.as_deref() {
+            Some(cached) => cached.to_vec(),
+            None => self.fb.as_rgba().to_vec(),
+        };
         Framebuffer {
             width: self.fb.width(),
             height: self.fb.height(),
-            rgba: self.fb.as_rgba().to_vec(),
+            rgba,
             geometry_rev: self.geometry_rev,
             frame_seq: self.frame_seq,
         }
@@ -1058,7 +1505,11 @@ impl ClientState {
             return Ok(false);
         }
         self.fb.resize(width, height);
+        self.cached_rgba = None;
         self.geometry_rev = self.geometry_rev.saturating_add(1);
+        self.last_update_requires_full_frame = true;
+        self.last_update_has_overlapping_copy = false;
+        self.last_update_dirty_rects = Arc::from(Vec::new());
         self.pixel_ready = false;
         self.initial_complete = false;
         let len = usize::from(width) * usize::from(height);
@@ -1413,6 +1864,10 @@ where
                     .await
                     .map_err(|err| map_core_err_shared(err, shared))?;
                 let mut has_pixel_change = false;
+                let mut update_resized = false;
+                let mut update_had_overlapping_copy = false;
+                let mut update_dirty_overflow = false;
+                let mut update_dirty: Vec<DirtyRegion> = Vec::new();
                 let mut decoded_bytes: usize = 0usize;
                 let max_decoded = {
                     let st = shared.state.lock().await;
@@ -1440,6 +1895,7 @@ where
                                     shared.max_framebuffer_pixels,
                                 )? {
                                     has_pixel_change = true;
+                                    update_resized = true;
                                 }
                             }
                             PseudoRect::ExtendedDesktopSize {
@@ -1468,6 +1924,7 @@ where
                                         shared.max_framebuffer_pixels,
                                     )? {
                                         has_pixel_change = true;
+                                        update_resized = true;
                                     }
                                 }
                             }
@@ -1524,6 +1981,16 @@ where
                                         redact_shared(shared, &msg),
                                     ));
                                 }
+                                if copy_rect_overlaps(
+                                    rect.x,
+                                    rect.y,
+                                    rect.width,
+                                    rect.height,
+                                    src_x,
+                                    src_y,
+                                ) {
+                                    update_had_overlapping_copy = true;
+                                }
                             }
                             if let RectPayload::Rgba(px) = &decoded.payload {
                                 decoded_bytes = decoded_bytes.saturating_add(px.len());
@@ -1542,6 +2009,7 @@ where
                                 )));
                             }
                             st.fb.apply(&decoded);
+                            st.cached_rgba = None;
                             match &decoded.payload {
                                 RectPayload::Rgba(_) => {
                                     st.mark_covered_rect(
@@ -1564,6 +2032,16 @@ where
                             }
                             if rect.width > 0 && rect.height > 0 {
                                 has_pixel_change = true;
+                                if update_dirty.len() < MAX_RAW_DIRTY_RECTS {
+                                    update_dirty.push(DirtyRegion {
+                                        x: rect.x,
+                                        y: rect.y,
+                                        width: rect.width,
+                                        height: rect.height,
+                                    });
+                                } else {
+                                    update_dirty_overflow = true;
+                                }
                             }
                         }
                         other => {
@@ -1577,7 +2055,23 @@ where
                 {
                     let mut st = shared.state.lock().await;
                     if has_pixel_change {
+                        let prev_seq = st.frame_seq;
                         st.frame_seq = st.frame_seq.saturating_add(1);
+                        st.last_update_prev_seq = prev_seq;
+                        st.last_update_has_overlapping_copy = update_had_overlapping_copy;
+                        let force_full = update_resized
+                            || update_had_overlapping_copy
+                            || update_dirty_overflow
+                            || prev_seq == 0;
+                        if force_full {
+                            st.last_update_requires_full_frame = true;
+                            st.last_update_dirty_rects = Arc::from(Vec::new());
+                        } else {
+                            let (merged, area_full) =
+                                merge_dirty_regions(&update_dirty, st.fb.width(), st.fb.height());
+                            st.last_update_requires_full_frame = area_full || merged.is_empty();
+                            st.last_update_dirty_rects = Arc::from(merged);
+                        }
                     }
                     st.update_serial = st.update_serial.saturating_add(1);
                 }
@@ -2084,6 +2578,29 @@ where
         .await;
     }
 
+    /// Returns the current monotonic frame sequence without copying framebuffer pixels.
+    pub async fn frame_seq(&self) -> u64 {
+        self.shared.state.lock().await.frame_seq
+    }
+
+    /// Returns lightweight framebuffer dimensions and sequence counters without copying pixels.
+    pub async fn framebuffer_meta(&self) -> FramebufferMeta {
+        self.shared.state.lock().await.meta()
+    }
+
+    /// Borrows the live framebuffer RGBA bytes directly under the state lock without copying.
+    pub async fn with_framebuffer<R>(&self, f: impl FnOnce(&[u8], FramebufferMeta) -> R) -> R {
+        let st = self.shared.state.lock().await;
+        f(st.fb.as_rgba(), st.meta())
+    }
+
+    /// Returns a zero-copy shared framebuffer snapshot (`Arc<[u8]>`) plus dirty-rect
+    /// metadata from the most recent RFB update. Repeated reads while unchanged reuse the
+    /// same `Arc<[u8]>` in O(1) without cloning the full pixel buffer.
+    pub async fn shared_framebuffer(&self) -> SharedFramebuffer {
+        self.shared.state.lock().await.shared_snapshot()
+    }
+
     pub async fn framebuffer(&self) -> Framebuffer {
         self.shared.state.lock().await.snapshot()
     }
@@ -2201,15 +2718,21 @@ where
         }
     }
 
-    /// Waits until a newer framebuffer update (`frame_seq > last_seq`) arrives or `timeout` elapses.
-    ///
-    /// Returns `None` if disconnected or if no newer frame arrived within `timeout`.
-    pub async fn wait_for_frame_after(
+    /// Waits until a newer framebuffer update (`frame_seq > last_seq`) arrives or
+    /// `timeout` elapses, invoking `f` with a borrowed [`FramebufferDeltaView`]
+    /// directly under the state lock so callers can extract only small dirty-rect
+    /// pixels without allocating or cloning the full framebuffer.
+    pub async fn wait_for_frame_after_with<F, R>(
         &self,
         last_seq: u64,
         timeout: Duration,
-    ) -> Option<Framebuffer> {
+        f: F,
+    ) -> Option<R>
+    where
+        F: FnOnce(FramebufferDeltaView<'_>) -> R,
+    {
         let deadline = tokio::time::Instant::now() + timeout;
+        let mut f = Some(f);
         loop {
             let notified = self.shared.notify.notified();
             tokio::pin!(notified);
@@ -2218,7 +2741,20 @@ where
             {
                 let st = self.shared.state.lock().await;
                 if st.frame_seq > last_seq && st.fb.width() > 0 && st.fb.height() > 0 {
-                    return Some(st.snapshot());
+                    let view = FramebufferDeltaView {
+                        width: st.fb.width(),
+                        height: st.fb.height(),
+                        rgba: st.fb.as_rgba(),
+                        geometry_rev: st.geometry_rev,
+                        frame_seq: st.frame_seq,
+                        prev_frame_seq: st.last_update_prev_seq,
+                        pixel_ready: st.pixel_ready,
+                        requires_full_frame: st.last_update_requires_full_frame,
+                        has_overlapping_copy_rect: st.last_update_has_overlapping_copy,
+                        dirty_rects: &st.last_update_dirty_rects,
+                    };
+                    let cb = f.take()?;
+                    return Some(cb(view));
                 }
             }
             if !self.is_connected() {
@@ -2230,6 +2766,54 @@ where
             }
             let _ = tokio::time::timeout(remaining, notified).await;
         }
+    }
+
+    /// Waits until a newer framebuffer update (`frame_seq > last_seq`) arrives or `timeout` elapses,
+    /// returning a zero-copy [`SharedFramebuffer`] with dirty-rect delta metadata.
+    pub async fn wait_for_shared_frame_after(
+        &self,
+        last_seq: u64,
+        timeout: Duration,
+    ) -> Option<SharedFramebuffer> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.shared.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            {
+                let mut st = self.shared.state.lock().await;
+                if st.frame_seq > last_seq && st.fb.width() > 0 && st.fb.height() > 0 {
+                    return Some(st.shared_snapshot());
+                }
+            }
+            if !self.is_connected() {
+                return None;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let _ = tokio::time::timeout(remaining, notified).await;
+        }
+    }
+
+    /// Waits until a newer framebuffer update (`frame_seq > last_seq`) arrives or `timeout` elapses.
+    ///
+    /// Returns `None` if disconnected or if no newer frame arrived within `timeout`.
+    pub async fn wait_for_frame_after(
+        &self,
+        last_seq: u64,
+        timeout: Duration,
+    ) -> Option<Framebuffer> {
+        let shared = self.wait_for_shared_frame_after(last_seq, timeout).await?;
+        Some(Framebuffer {
+            width: shared.width,
+            height: shared.height,
+            rgba: shared.rgba.to_vec(),
+            geometry_rev: shared.geometry_rev,
+            frame_seq: shared.frame_seq,
+        })
     }
 
     /// Waits until `clipboard_generation` advances past `since_generation`.
@@ -3491,5 +4075,210 @@ impl<S> Drop for RfbClient<S> {
         if let Some(task) = task {
             task.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod incremental_rect_tests {
+    use super::*;
+
+    fn make_rfb_rect_raw(x: u16, y: u16, w: u16, h: u16, rgba: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + rgba.len());
+        out.extend_from_slice(&x.to_be_bytes());
+        out.extend_from_slice(&y.to_be_bytes());
+        out.extend_from_slice(&w.to_be_bytes());
+        out.extend_from_slice(&h.to_be_bytes());
+        out.extend_from_slice(&ENCODING_RAW.to_be_bytes());
+        // Client requests little-endian RGBX (r_shift=0, g_shift=8, b_shift=16)
+        out.extend_from_slice(rgba);
+        out
+    }
+
+    fn make_rfb_copy_rect(dst_x: u16, dst_y: u16, w: u16, h: u16, src_x: u16, src_y: u16) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16);
+        out.extend_from_slice(&dst_x.to_be_bytes());
+        out.extend_from_slice(&dst_y.to_be_bytes());
+        out.extend_from_slice(&w.to_be_bytes());
+        out.extend_from_slice(&h.to_be_bytes());
+        out.extend_from_slice(&ENCODING_COPY_RECT.to_be_bytes());
+        out.extend_from_slice(&src_x.to_be_bytes());
+        out.extend_from_slice(&src_y.to_be_bytes());
+        out
+    }
+
+    fn make_fbu(rects: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.push(SERVER_MSG_FRAMEBUFFER_UPDATE);
+        out.push(0); // padding
+        out.extend_from_slice(&(rects.len() as u16).to_be_bytes());
+        for r in rects {
+            out.extend_from_slice(r);
+        }
+        out
+    }
+
+    fn fill_rgba(w: u16, h: u16, color: [u8; 4]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(usize::from(w) * usize::from(h) * 4);
+        for _ in 0..(usize::from(w) * usize::from(h)) {
+            buf.extend_from_slice(&color);
+        }
+        buf
+    }
+
+    async fn rfb_server_handshake(server: &mut tokio::io::DuplexStream, w: u16, h: u16) {
+        server.write_all(b"RFB 003.008\n").await.unwrap();
+        let mut ver = [0u8; 12];
+        server.read_exact(&mut ver).await.unwrap();
+        server.write_all(&[1, SECURITY_NONE]).await.unwrap();
+        let mut sec = [0u8; 1];
+        server.read_exact(&mut sec).await.unwrap();
+        server.write_all(&0u32.to_be_bytes()).await.unwrap();
+        let mut shared = [0u8; 1];
+        server.read_exact(&mut shared).await.unwrap();
+        // ServerInit: w, h, 16-byte PixelFormat (RGBA LE), name_len=4, "test"
+        let mut init = Vec::new();
+        init.extend_from_slice(&w.to_be_bytes());
+        init.extend_from_slice(&h.to_be_bytes());
+        init.extend_from_slice(&[
+            32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 0, 8, 16, 0, 0, 0,
+        ]);
+        init.extend_from_slice(&4u32.to_be_bytes());
+        init.extend_from_slice(b"test");
+        server.write_all(&init).await.unwrap();
+        // Drain SetPixelFormat (20B) + SetEncodings (4 + 4*N)
+        let mut spf = [0u8; 20];
+        server.read_exact(&mut spf).await.unwrap();
+        let mut se_hdr = [0u8; 4];
+        server.read_exact(&mut se_hdr).await.unwrap();
+        let enc_count = usize::from(u16::from_be_bytes([se_hdr[2], se_hdr[3]]));
+        let mut encs = vec![0u8; enc_count * 4];
+        server.read_exact(&mut encs).await.unwrap();
+    }
+
+    #[test]
+    fn copy_rect_overlap_and_dirty_merge_invariants() {
+        // Overlapping vertical scroll (src_y=4 -> dst_y=0, h=12) MUST flag overlap.
+        assert!(copy_rect_overlaps(0, 0, 32, 12, 0, 4));
+        // Disjoint side-by-side copy MUST NOT flag overlap.
+        assert!(!copy_rect_overlaps(16, 0, 16, 16, 0, 0));
+
+        // Adjacent + overlapping rects coalesce cleanly without full-frame fallback when small.
+        let rects = [
+            DirtyRegion { x: 4, y: 4, width: 4, height: 4 },
+            DirtyRegion { x: 8, y: 4, width: 4, height: 4 }, // touches right edge
+            DirtyRegion { x: 6, y: 6, width: 4, height: 4 }, // overlaps merged
+        ];
+        let (merged, full) = merge_dirty_regions(&rects, 64, 64);
+        assert!(!full, "small dirty region should remain incremental");
+        assert_eq!(merged, vec![DirtyRegion { x: 4, y: 4, width: 8, height: 6 }]);
+
+        // Dirty region covering >=65% of framebuffer coalesces to full-frame fallback.
+        let large = [DirtyRegion { x: 0, y: 0, width: 64, height: 50 }];
+        let (_merged, full) = merge_dirty_regions(&large, 64, 64);
+        assert!(full, "dirty area >= 65% must trigger full-frame fallback");
+    }
+
+    #[tokio::test]
+    async fn shared_framebuffer_reuses_arc_and_flags_dirty_vs_overlapping_copy_rect() {
+        let (client_stream, mut server) = tokio::io::duplex(256 * 1024);
+        let w = 32u16;
+        let h = 24u16;
+        let server_task = tokio::spawn(async move {
+            rfb_server_handshake(&mut server, w, h).await;
+            // Consume initial FBU request (10 bytes).
+            let mut req = [0u8; 10];
+            server.read_exact(&mut req).await.unwrap();
+
+            // Frame 1: Full screen gradient so CopyRect scroll produces distinct rows.
+            let mut full = Vec::with_capacity(usize::from(w) * usize::from(h) * 4);
+            for y in 0..h {
+                for x in 0..w {
+                    full.extend_from_slice(&[x as u8, y as u8, 40, 255]);
+                }
+            }
+            let fbu1 = make_fbu(&[make_rfb_rect_raw(0, 0, w, h, &full)]);
+            server.write_all(&fbu1).await.unwrap();
+
+            // Wait for incremental request 2.
+            server.read_exact(&mut req).await.unwrap();
+            // Frame 2: Two small adjacent dirty rects (4x4 at 2,2 and 4x4 at 6,2).
+            let r1 = fill_rgba(4, 4, [200, 10, 20, 255]);
+            let r2 = fill_rgba(4, 4, [20, 210, 30, 255]);
+            let fbu2 = make_fbu(&[
+                make_rfb_rect_raw(2, 2, 4, 4, &r1),
+                make_rfb_rect_raw(6, 2, 4, 4, &r2),
+            ]);
+            server.write_all(&fbu2).await.unwrap();
+
+            // Wait for incremental request 3.
+            server.read_exact(&mut req).await.unwrap();
+            // Frame 3: Overlapping vertical scroll CopyRect (src_y=4 -> dst_y=0, h=20) + new bottom strip.
+            let strip = fill_rgba(w, 4, [99, 155, 222, 255]);
+            let fbu3 = make_fbu(&[
+                make_rfb_copy_rect(0, 0, w, 20, 0, 4),
+                make_rfb_rect_raw(0, 20, w, 4, &strip),
+            ]);
+            server.write_all(&fbu3).await.unwrap();
+
+            // Keep socket open briefly until client closes.
+            let mut sink = [0u8; 64];
+            let _ = server.read(&mut sink).await;
+        });
+
+        let client = RfbClient::connect(
+            client_stream,
+            RfbClientOptions {
+                target_id: "vnc:test:5900".to_owned(),
+                ..RfbClientOptions::default()
+            },
+        )
+        .await
+        .expect("connect rfb client");
+        client
+            .wait_for_initial_frame(Duration::from_secs(2))
+            .await
+            .expect("initial frame");
+
+        // Zero-copy proof: repeated shared_framebuffer() on unchanged frame_seq returns same Arc ptr.
+        let s1a = client.shared_framebuffer().await;
+        let s1b = client.shared_framebuffer().await;
+        assert_eq!(s1a.frame_seq, 1);
+        assert!(s1a.requires_full_frame, "initial frame must require full frame");
+        assert!(
+            Arc::ptr_eq(&s1a.rgba, &s1b.rgba),
+            "unchanged framebuffer must reuse the same Arc<[u8]> without cloning pixels"
+        );
+
+        // Request incremental frame 2 -> merged dirty rect without full-frame fallback.
+        client.request_update(true).await.unwrap();
+        let s2 = client
+            .wait_for_shared_frame_after(1, Duration::from_secs(2))
+            .await
+            .expect("frame 2");
+        assert_eq!(s2.frame_seq, 2);
+        assert_eq!(s2.prev_frame_seq, 1);
+        assert!(!s2.requires_full_frame, "small dirty rect update must be incremental-eligible");
+        assert!(!s2.has_overlapping_copy_rect);
+        assert!(!Arc::ptr_eq(&s1a.rgba, &s2.rgba), "mutated framebuffer must allocate fresh Arc");
+        assert_eq!(s2.dirty_rects.as_ref(), &[DirtyRegion { x: 2, y: 2, width: 8, height: 4 }]);
+        assert_eq!(s2.pixel_rgba(3, 3), Some([200, 10, 20, 255]));
+        assert_eq!(s2.pixel_rgba(7, 3), Some([20, 210, 30, 255]));
+
+        // Request incremental frame 3 -> overlapping scroll CopyRect MUST trigger full-frame fallback.
+        client.request_update(true).await.unwrap();
+        let s3 = client
+            .wait_for_shared_frame_after(2, Duration::from_secs(2))
+            .await
+            .expect("frame 3");
+        assert_eq!(s3.frame_seq, 3);
+        assert_eq!(s3.prev_frame_seq, 2);
+        assert!(s3.has_overlapping_copy_rect, "overlapping CopyRect must be flagged");
+        assert!(s3.requires_full_frame, "overlapping CopyRect must force full-frame fallback");
+        // Verify scrolled row 0 now has original row 4 pixels, and bottom strip has [99,155,222,255].
+        assert_eq!(s3.pixel_rgba(0, 0), Some([0, 4, 40, 255]));
+        assert_eq!(s3.pixel_rgba(5, 22), Some([99, 155, 222, 255]));
+
+        client.close().await;
+        let _ = server_task.await;
     }
 }

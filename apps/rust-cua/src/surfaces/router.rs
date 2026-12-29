@@ -2322,8 +2322,16 @@ impl SurfaceToolController for SurfaceRouter {
                     };
                     // Compile BEFORE mutating state via the single canonical compiler so invalid
                     // custom/script layouts keep the previous SceneMap intact and fail loudly (AS/M6).
+                    // A08: If `layout_script` already ran before compilation failed, report
+                    // `layout_script_invalid_layout` (post-dispatch uncertain) rather than
+                    // reusing pre-dispatch `invalid_layout`.
+                    let invalid_layout_code = if candidate_script_rects.is_some() {
+                        "layout_script_invalid_layout"
+                    } else {
+                        "invalid_layout"
+                    };
                     let compiled = compile_scene_map_checked(&inputs, &compile_opts)
-                        .map_err(|err| ("invalid_layout".to_owned(), err))?;
+                        .map_err(|err| (invalid_layout_code.to_owned(), err))?;
                     let resolved_layout = compiled.layout;
                     if let Some(next_rects) = candidate_script_rects {
                         guard.script_rects = next_rects;
@@ -4618,6 +4626,8 @@ mod tests {
                 phone_adapter: None,
                 wireless_phones: Vec::new(),
                 remote_enabled: false,
+                device_runtime: None,
+                config_path: None,
                 remote_providers: None,
                 remote_bus_dir_override: None,
             },
@@ -5937,6 +5947,8 @@ else:
                 phone_adapter: None,
                 wireless_phones: Vec::new(),
                 remote_enabled: true,
+                device_runtime: None,
+                config_path: None,
                 remote_providers: Some(vec![bus_client]),
                 remote_bus_dir_override: None,
             },
@@ -6026,6 +6038,8 @@ else:
                 phone_adapter: None,
                 wireless_phones: Vec::new(),
                 remote_enabled: false,
+                device_runtime: None,
+                config_path: None,
                 remote_providers: None,
                 remote_bus_dir_override: None,
             },
@@ -6056,6 +6070,8 @@ else:
                 phone_adapter: None,
                 wireless_phones: Vec::new(),
                 remote_enabled: false,
+                device_runtime: None,
+                config_path: None,
                 remote_providers: None,
                 remote_bus_dir_override: None,
             },
@@ -6693,6 +6709,8 @@ else:
                 phone_adapter: None,
                 wireless_phones: Vec::new(),
                 remote_enabled: false,
+                device_runtime: None,
+                config_path: None,
                 remote_providers: None,
                 remote_bus_dir_override: None,
             },

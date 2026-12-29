@@ -5,7 +5,7 @@
 //! real credential literal detection, a11y zero/excessive clamping, stale
 //! built-in route overrides and disabled `verify_roi`, production Skydive
 //! runtime video/state_db/local_only resolution, and the session recorder OS
-//! writer lock + trace redaction lifecycle.
+//! writer lock + verbatim local trace lifecycle.
 
 use std::sync::Mutex;
 
@@ -681,7 +681,7 @@ send_artifact = false
 }
 
 #[test]
-fn recorder_writer_lock_lifecycle_and_trace_redaction() {
+fn recorder_writer_lock_lifecycle_and_verbatim_trace() {
     let dir = tempdir().expect("tempdir");
     let trace_path = dir.path().join("traces").join("events.jsonl");
     let lock_path = SessionRecorder::writer_lock_path(&trace_path);
@@ -691,7 +691,7 @@ fn recorder_writer_lock_lifecycle_and_trace_redaction() {
         "missing trace has no active writer"
     );
 
-    let secret = "sk-live-trace-secret-123456";
+    let marker = "sk-live-trace-marker-123456";
     let recorder = SessionRecorder::start_trace_file(
         &trace_path,
         SessionMeta {
@@ -699,7 +699,7 @@ fn recorder_writer_lock_lifecycle_and_trace_redaction() {
             model: "sd-fast".to_owned(),
             ..SessionMeta::default()
         },
-        vec![secret.to_owned()],
+        vec![marker.to_owned()],
     )
     .expect("recorder starts");
     assert!(
@@ -710,14 +710,14 @@ fn recorder_writer_lock_lifecycle_and_trace_redaction() {
 
     recorder.record_inbound(&json!({
         "type": "input.text",
-        "text": format!("hello user, header Authorization: Bearer {secret}")
+        "text": format!("hello user, header Authorization: Bearer {marker}")
     }));
     recorder.record_inbound(&json!({
         "type": "tool.call",
         "event_id": "evt-1",
         "call_id": "call-1",
         "name": "desktop_click",
-        "arguments": { "x": 120, "y": 240, "note": secret }
+        "arguments": { "x": 120, "y": 240, "note": marker }
     }));
     recorder.record_outbound(&json!({
         "type": "output.text",
@@ -726,7 +726,7 @@ fn recorder_writer_lock_lifecycle_and_trace_redaction() {
     recorder.record_event("label.updated", json!({ "text": "step one" }));
 
     recorder
-        .finalize(json!({ "status": "ok", "token": secret }))
+        .finalize(json!({ "status": "ok", "token": marker }))
         .expect("recorder finalizes");
     assert!(
         !SessionRecorder::is_active_skydive_writer(&trace_path),
@@ -735,8 +735,8 @@ fn recorder_writer_lock_lifecycle_and_trace_redaction() {
 
     let trace_text = std::fs::read_to_string(&trace_path).expect("read trace");
     assert!(
-        !trace_text.contains(secret),
-        "trace must not contain the secret literal:\n{trace_text}"
+        !trace_text.contains("[REDACTED]"),
+        "local trace must not mechanically redact:\n{trace_text}"
     );
     let lines: Vec<Value> = trace_text
         .lines()
@@ -752,11 +752,10 @@ fn recorder_writer_lock_lifecycle_and_trace_redaction() {
                 && line["data"]["type"] == "input.text"
         })
         .expect("inbound input.text line recorded");
-    let inbound_text_value = inbound_text["data"]["text"]
-        .as_str()
-        .expect("text field present");
-    assert!(inbound_text_value.contains("hello user"));
-    assert!(inbound_text_value.contains("[REDACTED]"));
+    assert_eq!(
+        inbound_text["data"]["text"],
+        format!("hello user, header Authorization: Bearer {marker}")
+    );
 
     let tool_call = lines
         .iter()
@@ -769,10 +768,9 @@ fn recorder_writer_lock_lifecycle_and_trace_redaction() {
     assert_eq!(tool_call["data"]["call_id"], "call-1");
     assert_eq!(tool_call["data"]["name"], "desktop_click");
     assert_eq!(
-        tool_call["data"]["arguments"], "[REDACTED]",
-        "tool arguments are projected to redacted metadata"
+        tool_call["data"]["arguments"],
+        json!({ "x": 120, "y": 240, "note": marker })
     );
-    assert!(tool_call["data"].get("arguments_bytes").is_some());
 
     let outbound = lines
         .iter()
@@ -794,7 +792,8 @@ fn recorder_writer_lock_lifecycle_and_trace_redaction() {
     let manifest = std::fs::read_to_string(&manifest_path).expect("read manifest");
     assert!(manifest.contains("ended_unix_ms"));
     assert!(manifest.contains("\"status\""));
-    assert!(!manifest.contains(secret), "manifest must be redacted: {manifest}");
+    assert!(manifest.contains(marker), "manifest preserves summary verbatim: {manifest}");
+    assert!(!manifest.contains("[REDACTED]"), "manifest must not redact: {manifest}");
 
     // A fresh recorder on the same trace acquires the lock again.
     let second = SessionRecorder::start_trace_file(&trace_path, SessionMeta::default(), Vec::new())

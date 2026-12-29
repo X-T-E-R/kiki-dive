@@ -10,7 +10,8 @@
     "screen.dive_screen_v2",
     "credentials.transient_ref.v1",
     "local.desktop.v1",
-    "local.desktop.input.v1"
+    "local.desktop.input.v1",
+    "observe.overlay.grid.v1"
   ],
   "pid": 4242,
   "protocol_version": 1,

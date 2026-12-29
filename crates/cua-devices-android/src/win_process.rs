@@ -97,6 +97,11 @@ mod job {
             Ok(())
         }
 
+        pub fn assign_child(&self, child: &std::process::Child) -> io::Result<()> {
+            use std::os::windows::io::AsRawHandle as _;
+            self.assign_raw_handle(child.as_raw_handle())
+        }
+
         pub fn terminate(&self, exit_code: u32) {
             // SAFETY: `self.handle` is a valid Job Object; errors are ignored on already-exited processes.
             unsafe {
@@ -120,3 +125,18 @@ mod job {
 
 #[cfg(windows)]
 pub use job::WinJobObject;
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn win_job_object_creates_and_rejects_null_handle() {
+        assert_eq!(CREATE_NO_WINDOW, 0x0800_0000);
+        let job = WinJobObject::new().expect("create WinJobObject");
+        let err = job
+            .assign_raw_handle(std::ptr::null_mut())
+            .expect_err("null handle must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+}

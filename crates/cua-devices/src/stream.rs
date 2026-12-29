@@ -107,6 +107,7 @@ struct ConsumerQueue {
     events: VecDeque<ScreenEvent>,
     notify: Arc<Notify>,
     resync_notify: Arc<Notify>,
+    resync_epoch: Arc<AtomicU64>,
     awaiting_h264_keyframe: bool,
     pending_h264_config: Option<ScreenFramePacket>,
     awaiting_rect_full: bool,
@@ -129,6 +130,7 @@ impl ConsumerQueue {
         max_frames: usize,
         max_bytes: usize,
         resync_notify: Arc<Notify>,
+        resync_epoch: Arc<AtomicU64>,
     ) -> Self {
         Self {
             codec,
@@ -144,6 +146,7 @@ impl ConsumerQueue {
             events: VecDeque::new(),
             notify: Arc::new(Notify::new()),
             resync_notify,
+            resync_epoch,
             awaiting_h264_keyframe: false,
             pending_h264_config: None,
             awaiting_rect_full: false,
@@ -158,6 +161,11 @@ impl ConsumerQueue {
         // Control events (`Meta`, `Lost`, `Takeover`, `Closed`) are reliable and never dropped.
         self.events.push_back(event);
         self.notify.notify_one();
+    }
+
+    fn signal_resync(&self) {
+        self.resync_epoch.fetch_add(1, Ordering::Release);
+        self.resync_notify.notify_waiters();
     }
 
     fn evict_oldest_frame(&mut self) -> bool {
@@ -236,7 +244,7 @@ impl ConsumerQueue {
                         if packet.header.is_keyframe() {
                             self.stats.keyframe_requests =
                                 self.stats.keyframe_requests.saturating_add(1);
-                            self.resync_notify.notify_waiters();
+                            self.signal_resync();
                         }
                         return;
                     }
@@ -261,7 +269,7 @@ impl ConsumerQueue {
                         self.awaiting_h264_keyframe = true;
                         self.stats.keyframe_requests =
                             self.stats.keyframe_requests.saturating_add(1);
-                        self.resync_notify.notify_waiters();
+                        self.signal_resync();
                         return;
                     }
                 }
@@ -288,7 +296,7 @@ impl ConsumerQueue {
                         self.stats.dropped_frames = self.stats.dropped_frames.saturating_add(1);
                         self.stats.full_frame_requests =
                             self.stats.full_frame_requests.saturating_add(1);
-                        self.resync_notify.notify_waiters();
+                        self.signal_resync();
                         return;
                     }
                     let buffered_now = self.buffered_frame_count();
@@ -306,7 +314,7 @@ impl ConsumerQueue {
                         self.stats.dropped_frames = self.stats.dropped_frames.saturating_add(1);
                         self.stats.full_frame_requests =
                             self.stats.full_frame_requests.saturating_add(1);
-                        self.resync_notify.notify_waiters();
+                        self.signal_resync();
                         return;
                     }
                     self.last_rect_seq = Some(packet.header.seq);
@@ -353,6 +361,7 @@ struct TargetStreamState {
     last_frame: Option<ScreenFramePacket>,
     consumers: HashMap<Uuid, Arc<Mutex<ConsumerQueue>>>,
     resync_notify: Arc<Notify>,
+    resync_epoch: Arc<AtomicU64>,
     subscriber_change_notify: Arc<Notify>,
 }
 
@@ -366,6 +375,7 @@ impl Default for TargetStreamState {
             last_frame: None,
             consumers: HashMap::new(),
             resync_notify: Arc::new(Notify::new()),
+            resync_epoch: Arc::new(AtomicU64::new(0)),
             subscriber_change_notify: Arc::new(Notify::new()),
         }
     }
@@ -444,6 +454,101 @@ impl ScreenHub {
         let mut guard = self.targets.lock();
         let entry = guard.entry(target_key.to_owned()).or_default();
         Arc::clone(&entry.resync_notify)
+    }
+
+    /// Monotonic counter incremented every time any consumer on `target_key`
+    /// requests a keyframe or full-frame resync. Pairing this persistent epoch
+    /// with [`Self::resync_notify`] prevents lost wakeups when overflow occurs
+    /// while the producer is synchronously publishing frames outside `select!`.
+    #[must_use]
+    pub fn resync_epoch(&self, target_key: &str) -> u64 {
+        self.targets
+            .lock()
+            .get(target_key)
+            .map_or(0, |st| st.resync_epoch.load(Ordering::Acquire))
+    }
+
+    /// True when at least one active consumer in the `(target_key, codec, max_edge)`
+    /// bucket is currently gated awaiting a full frame (`RectV1`) or keyframe (`H264AnnexB`).
+    #[must_use]
+    pub fn has_consumer_awaiting_full_frame(
+        &self,
+        target_key: &str,
+        codec: MediaKind,
+        max_edge: Option<u32>,
+    ) -> bool {
+        let guard = self.targets.lock();
+        let Some(entry) = guard.get(target_key) else {
+            return false;
+        };
+        entry.consumers.values().any(|q| {
+            let locked = q.lock();
+            !locked.lost
+                && !locked.closed
+                && locked.codec == codec
+                && locked.max_edge == max_edge
+                && match codec {
+                    MediaKind::RectV1 => locked.awaiting_rect_full,
+                    MediaKind::H264AnnexB => locked.awaiting_h264_keyframe,
+                    _ => false,
+                }
+        })
+    }
+
+    /// Atomically rebind active consumers pinned to `generation` onto a newer
+    /// `geometry.rev` (e.g. after RFB `DesktopSize` resize), purging any buffered
+    /// old-geometry frames, resetting incremental/keyframe gates so the very first
+    /// delivered frame under the new geometry is guaranteed to be a `FULL_FRAME` /
+    /// `CONFIG|KEYFRAME`, and enqueuing a reliable [`ScreenEvent::Meta`] ahead of it.
+    ///
+    /// Same-rev geometry drift (where `geometry.rev <= q.binding_geometry_rev` and
+    /// `q.binding_geometry_rev > 0`) is intentionally ignored so stale/diverged
+    /// frames at the same revision remain strictly rejected.
+    pub fn rebind_geometry_for_generation(
+        &self,
+        target_key: &str,
+        generation: u64,
+        geometry: &TargetGeometry,
+    ) -> usize {
+        let new_sig = GeometrySignature::from_geometry(geometry);
+        let consumers: Vec<Arc<Mutex<ConsumerQueue>>> = {
+            let guard = self.targets.lock();
+            guard
+                .get(target_key)
+                .map(|st| st.consumers.values().cloned().collect())
+                .unwrap_or_default()
+        };
+        let mut rebound = 0usize;
+        for consumer in consumers {
+            let mut q = consumer.lock();
+            if q.lost || q.closed || q.binding_generation != generation {
+                continue;
+            }
+            let advances_rev = geometry.rev > q.binding_geometry_rev;
+            let binds_initial_sig =
+                q.binding_geometry_rev == 0 && q.binding_geometry_sig != Some(new_sig);
+            if !advances_rev && !binds_initial_sig {
+                continue;
+            }
+            q.clear_buffered_frames();
+            q.awaiting_rect_full = true;
+            q.last_rect_seq = None;
+            q.awaiting_h264_keyframe = true;
+            q.pending_h264_config = None;
+            q.binding_geometry_rev = geometry.rev;
+            q.binding_geometry_sig = Some(new_sig);
+            let codec = q.codec;
+            q.push_control_event(ScreenEvent::Meta(ScreenMeta {
+                epoch: generation_to_wire_epoch(generation),
+                geometry_rev: geometry.rev,
+                source_px: geometry.source_px,
+                content_rect: geometry.content_rect,
+                rotation: geometry.rotation,
+                codec,
+            }));
+            rebound += 1;
+        }
+        rebound
     }
 
     /// Return a notifier woken whenever consumers subscribe or unsubscribe on `target_key`
@@ -586,6 +691,7 @@ impl ScreenHub {
                 offer.max_buffered_frames,
                 offer.max_buffered_bytes,
                 Arc::clone(&entry.resync_notify),
+                Arc::clone(&entry.resync_epoch),
             )));
             entry.consumers.insert(sub_id, Arc::clone(&queue));
             entry.subscriber_change_notify.notify_waiters();
@@ -822,6 +928,50 @@ impl ScreenHub {
             }
         }
         lost_event
+    }
+
+    /// Gracefully close active consumers subscribed to `codec` on `target_key` without
+    /// marking the target itself as `lost`. Used when a device downgrades video streaming
+    /// (e.g. scrcpy -> ADB fallback) while remaining connected and writable.
+    pub fn close_codec_consumers(
+        &self,
+        target_key: &str,
+        codec: MediaKind,
+        reason: impl Into<String>,
+    ) {
+        let reason = reason.into();
+        let (matching, notify): (Vec<Arc<Mutex<ConsumerQueue>>>, Option<Arc<Notify>>) = {
+            let mut guard = self.targets.lock();
+            let Some(entry) = guard.get_mut(target_key) else {
+                return;
+            };
+            let mut matched_ids = Vec::new();
+            let mut matched = Vec::new();
+            for (&sub_id, consumer) in &entry.consumers {
+                if consumer.lock().codec == codec {
+                    matched_ids.push(sub_id);
+                    matched.push(Arc::clone(consumer));
+                }
+            }
+            for sub_id in matched_ids {
+                entry.consumers.remove(&sub_id);
+            }
+            (matched, Some(Arc::clone(&entry.subscriber_change_notify)))
+        };
+        for consumer in matching {
+            let mut q = consumer.lock();
+            q.clear_buffered_frames();
+            q.pending_h264_config = None;
+            if !q.closed {
+                q.closed = true;
+                q.push_control_event(ScreenEvent::Closed {
+                    reason: reason.clone(),
+                });
+            }
+        }
+        if let Some(n) = notify {
+            n.notify_waiters();
+        }
     }
 
     /// Total upstream keyframe requests triggered by H.264 consumer backpressure.

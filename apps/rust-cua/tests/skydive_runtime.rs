@@ -145,13 +145,13 @@ fn expect_unavailable(decision: ConfirmationDecision) -> String {
 }
 
 #[test]
-fn skydive_error_mapping_is_coded_and_redacted() {
+fn skydive_error_mapping_is_coded_and_verbatim() {
     use cua_brain::skydive::SkydiveError;
     use rust_cua::error::CodedError;
     use rust_cua::redact::redact_text;
     use rust_cua::skydive_cli::map_skydive_error;
 
-    let cases: Vec<(SkydiveError, &str, u8)> = vec![
+    let cases: Vec<(SkydiveError, &str, u8, Option<&str>)> = vec![
         (
             SkydiveError::MediaModeMismatch {
                 expected: "direct".into(),
@@ -159,6 +159,7 @@ fn skydive_error_mapping_is_coded_and_redacted() {
             },
             "skydive_media_mode_mismatch",
             3,
+            None,
         ),
         (
             SkydiveError::SessionIdMismatch {
@@ -167,11 +168,13 @@ fn skydive_error_mapping_is_coded_and_redacted() {
             },
             "skydive_session_mismatch",
             4,
+            None,
         ),
         (
             SkydiveError::Timeout("session.created"),
             "skydive_connect_timeout",
             4,
+            None,
         ),
         (
             SkydiveError::TransportClosed(
@@ -179,22 +182,26 @@ fn skydive_error_mapping_is_coded_and_redacted() {
             ),
             "skydive_connect_failed",
             4,
+            Some("upstream rejected Bearer cpr-secret-leak-123"),
         ),
     ];
-    for (error, expected_code, expected_exit) in cases {
+    for (error, expected_code, expected_exit, expected_fragment) in cases {
         let mapped = map_skydive_error(error, None);
         let coded = mapped.downcast_ref::<CodedError>().expect("coded error");
         assert_eq!(coded.code, expected_code);
         assert_eq!(coded.exit as u8, expected_exit);
-        assert!(
-            !coded.detail.contains("cpr-secret-leak-123"),
-            "detail leaked the token: {}",
-            coded.detail
-        );
+        assert!(!coded.detail.contains("[REDACTED]"));
+        if let Some(fragment) = expected_fragment {
+            assert!(
+                coded.detail.contains(fragment),
+                "detail dropped upstream diagnostic `{fragment}`: {}",
+                coded.detail
+            );
+        }
     }
     assert_eq!(
         redact_text("Bearer cpr-secret-leak-123 rejected"),
-        "Bearer [REDACTED] rejected"
+        "Bearer cpr-secret-leak-123 rejected"
     );
     assert_eq!(redact_text("plain diagnostic text"), "plain diagnostic text");
 }
@@ -1221,7 +1228,7 @@ fn hud_confirm_hub_aligns_command_id_and_inbound_order() {
 }
 
 #[test]
-fn skydive_error_diagnostic_keeps_reason_but_redacts_remote_credentials() {
+fn skydive_error_diagnostic_preserves_remote_message_verbatim() {
     use std::io::{Read, Seek};
     use cua_brain::skydive::protocol::parse_inbound_event;
     use cua_brain::skydive::{InboundAction, InboundProtocolEngine, SecretString};
@@ -1254,10 +1261,9 @@ fn skydive_error_diagnostic_keeps_reason_but_redacts_remote_credentials() {
     log.read_to_string(&mut text).unwrap();
     assert!(text.contains("invalid_event"));
     assert!(text.contains("Expected a valid computer-profile event."));
-    assert!(text.contains("[REDACTED]"));
-    assert_eq!(text.lines().count(), 1);
-    for leaked in ["probe42", "sampleValue", "otherValue"] {
-        assert!(!text.contains(leaked), "diagnostic leaked {leaked}");
+    assert!(!text.contains("[REDACTED]"));
+    for preserved in ["probe42", "sampleValue", "otherValue"] {
+        assert!(text.contains(preserved), "diagnostic dropped {preserved}: {text}");
     }
 }
 

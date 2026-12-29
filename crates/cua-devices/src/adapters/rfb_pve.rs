@@ -17,8 +17,10 @@ use cua_devices_remote::error::RemoteDriverError;
 use cua_devices_remote::pve_qmp::PveQmpBridge;
 use cua_devices_remote::rfb::scancode::normalize_rfb_key_chord;
 use cua_devices_remote::rfb::{
-    DirtyRect, DirtyRectFrameOptions, PveGuestCapabilities, RfbAction, RfbActionBatch, RfbClient,
-    RfbSessionInfo, RfbSessionManager, RfbStream, pack_dirty_rect_frame,
+    DirtyRect, DirtyRectFrameOptions, DirtyRectRef, DirtyRegion, FramebufferDeltaView,
+    PveGuestCapabilities, RfbAction, RfbActionBatch, RfbClient, RfbSessionInfo,
+    RfbSessionManager, RfbStream, SharedFramebuffer, extract_rgba_subrect, pack_dirty_rect_frame,
+    pack_dirty_rect_frame_borrowed,
 };
 use cua_devices_remote::types::{
     CanonicalRouteIdentity, ConnectionPhase as RemoteConnectionPhase, SecretString,
@@ -119,6 +121,372 @@ impl RfbCaptureQueue {
         self.sync_observed(frame_seq);
         self.last_observed_capture_seq
     }
+}
+
+/// Verified per-spec receiver baseline for incremental `RectV1` emission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SpecRectBaseline {
+    last_frame_seq: u64,
+    geometry_rev: u32,
+    fb_width: u16,
+    fb_height: u16,
+    rotation: u16,
+    generation: u64,
+}
+
+/// Packed `RectV1` frame ready for `ScreenHub` publication.
+struct BuiltRectV1Packet {
+    packet: ScreenFramePacket,
+    dst_width: u32,
+    dst_height: u32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    emitted_full_frame: bool,
+}
+
+#[inline]
+fn spec_needs_scale(width: u16, height: u16, max_edge: Option<u32>) -> bool {
+    max_edge.is_some_and(|edge| edge > 0 && (u32::from(width) > edge || u32::from(height) > edge))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn baseline_matches_delta(
+    base: SpecRectBaseline,
+    frame_seq: u64,
+    prev_frame_seq: u64,
+    effective_geom_rev: u32,
+    width: u16,
+    height: u16,
+    rotation: u16,
+    generation: u64,
+) -> bool {
+    base.last_frame_seq > 0
+        && frame_seq == base.last_frame_seq.saturating_add(1)
+        && prev_frame_seq == base.last_frame_seq
+        && base.geometry_rev == effective_geom_rev
+        && base.fb_width == width
+        && base.fb_height == height
+        && base.rotation == rotation
+        && base.generation == generation
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_incremental_dirty_rects_packet(
+    width: u16,
+    height: u16,
+    frame_seq: u64,
+    base_frame_seq: u64,
+    generation: u64,
+    effective_geom_rev: u32,
+    dirty_rects: &[DirtyRect],
+    timestamp_us: u64,
+) -> Option<BuiltRectV1Packet> {
+    if dirty_rects.is_empty() {
+        return None;
+    }
+    let opts = DirtyRectFrameOptions {
+        frame_seq: frame_seq as u32,
+        fb_width: width,
+        fb_height: height,
+        key_frame: false,
+        takeover_active: false,
+        stream_epoch: (generation & 0x3f) as u8,
+    };
+    let payload = pack_dirty_rect_frame(&opts, dirty_rects).ok()?;
+    let hdr = ScreenFrameHeader::new(
+        MediaKind::RectV1,
+        media_flags::NONE,
+        generation_to_wire_epoch(generation),
+        effective_geom_rev,
+        frame_seq as u32,
+        base_frame_seq as u32,
+        timestamp_us,
+    );
+    Some(BuiltRectV1Packet {
+        packet: ScreenFramePacket {
+            header: hdr,
+            payload: Arc::from(payload),
+        },
+        dst_width: u32::from(width),
+        dst_height: u32::from(height),
+        emitted_full_frame: false,
+    })
+}
+
+/// Phase-1 lock extraction result from [`RfbClient::wait_for_frame_after_with`].
+enum ExtractedFramePayload {
+    /// Unscaled incremental dirty sub-rectangles extracted directly under lock
+    /// (zero full-frame RGBA allocation/copy).
+    IncrementalOnly { dirty_rects: Vec<DirtyRect> },
+    /// Full RGBA snapshot cloned once ONLY when at least one active spec requires
+    /// `FULL_FRAME` or scaling.
+    FullRgba {
+        rgba: Arc<[u8]>,
+        dirty_rects: Arc<[DirtyRegion]>,
+    },
+}
+
+struct ExtractedRfbFrame {
+    width: u16,
+    height: u16,
+    geometry_rev: u64,
+    frame_seq: u64,
+    prev_frame_seq: u64,
+    pixel_ready: bool,
+    requires_full_frame: bool,
+    has_overlapping_copy_rect: bool,
+    payload: ExtractedFramePayload,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_rfb_frame_for_stream(
+    view: FramebufferDeltaView<'_>,
+    screen_hub: &ScreenHub,
+    target_key: &str,
+    generation: u64,
+    initial_geometry_rev: u32,
+    need_keyframe: bool,
+    spec_baselines: &BTreeMap<Option<u32>, SpecRectBaseline>,
+) -> ExtractedRfbFrame {
+    if !view.pixel_ready || view.width == 0 || view.height == 0 || view.rgba.is_empty() {
+        return ExtractedRfbFrame {
+            width: view.width,
+            height: view.height,
+            geometry_rev: view.geometry_rev,
+            frame_seq: view.frame_seq,
+            prev_frame_seq: view.prev_frame_seq,
+            pixel_ready: view.pixel_ready,
+            requires_full_frame: view.requires_full_frame,
+            has_overlapping_copy_rect: view.has_overlapping_copy_rect,
+            payload: ExtractedFramePayload::IncrementalOnly {
+                dirty_rects: Vec::new(),
+            },
+        };
+    }
+
+    let effective_geom_rev = (view.geometry_rev as u32).max(initial_geometry_rev);
+    let specs = screen_hub.active_specs_for_codec(target_key, MediaKind::RectV1);
+    let can_extract_incremental_only = !need_keyframe
+        && !view.requires_full_frame
+        && !view.has_overlapping_copy_rect
+        && !view.dirty_rects.is_empty()
+        && !specs.is_empty()
+        && specs.iter().all(|spec| {
+            !spec_needs_scale(view.width, view.height, spec.max_edge)
+                && !screen_hub.has_consumer_awaiting_full_frame(
+                    target_key,
+                    MediaKind::RectV1,
+                    spec.max_edge,
+                )
+                && spec_baselines.get(&spec.max_edge).copied().is_some_and(|base| {
+                    baseline_matches_delta(
+                        base,
+                        view.frame_seq,
+                        view.prev_frame_seq,
+                        effective_geom_rev,
+                        view.width,
+                        view.height,
+                        0,
+                        generation,
+                    )
+                })
+        });
+
+    if can_extract_incremental_only {
+        let mut dirty_rects = Vec::with_capacity(view.dirty_rects.len());
+        let mut all_ok = true;
+        for &region in view.dirty_rects {
+            match extract_rgba_subrect(view.rgba, view.width, region) {
+                Some(rgba) => dirty_rects.push(DirtyRect::rgba(
+                    region.x,
+                    region.y,
+                    region.width,
+                    region.height,
+                    rgba,
+                )),
+                None => {
+                    all_ok = false;
+                    break;
+                }
+            }
+        }
+        if all_ok && !dirty_rects.is_empty() {
+            return ExtractedRfbFrame {
+                width: view.width,
+                height: view.height,
+                geometry_rev: view.geometry_rev,
+                frame_seq: view.frame_seq,
+                prev_frame_seq: view.prev_frame_seq,
+                pixel_ready: view.pixel_ready,
+                requires_full_frame: view.requires_full_frame,
+                has_overlapping_copy_rect: view.has_overlapping_copy_rect,
+                payload: ExtractedFramePayload::IncrementalOnly { dirty_rects },
+            };
+        }
+    }
+
+    ExtractedRfbFrame {
+        width: view.width,
+        height: view.height,
+        geometry_rev: view.geometry_rev,
+        frame_seq: view.frame_seq,
+        prev_frame_seq: view.prev_frame_seq,
+        pixel_ready: view.pixel_ready,
+        requires_full_frame: view.requires_full_frame,
+        has_overlapping_copy_rect: view.has_overlapping_copy_rect,
+        payload: ExtractedFramePayload::FullRgba {
+            rgba: Arc::from(view.rgba),
+            dirty_rects: Arc::from(view.dirty_rects),
+        },
+    }
+}
+
+/// Builds either an incremental `RectV1` dirty-rect packet (when unscaled, contiguous,
+/// same-geometry, and safe against overlapping CopyRect) or a deterministic `FULL_FRAME`.
+#[allow(clippy::too_many_arguments)]
+fn build_rect_v1_packet_for_spec(
+    fb: &SharedFramebuffer,
+    max_edge: Option<u32>,
+    generation: u64,
+    effective_geom_rev: u32,
+    rotation: u16,
+    force_keyframe: bool,
+    baseline: Option<SpecRectBaseline>,
+    timestamp_us: u64,
+) -> Option<BuiltRectV1Packet> {
+    if fb.width == 0 || fb.height == 0 || fb.rgba.is_empty() {
+        return None;
+    }
+    let needs_scale = spec_needs_scale(fb.width, fb.height, max_edge);
+
+    let incremental_base = if !force_keyframe
+        && !needs_scale
+        && !fb.requires_full_frame
+        && !fb.has_overlapping_copy_rect
+        && !fb.dirty_rects.is_empty()
+    {
+        baseline.filter(|&base| {
+            baseline_matches_delta(
+                base,
+                fb.frame_seq,
+                fb.prev_frame_seq,
+                effective_geom_rev,
+                fb.width,
+                fb.height,
+                rotation,
+                generation,
+            )
+        })
+    } else {
+        None
+    };
+
+    if let Some(base) = incremental_base {
+        let mut dirty_rects: Vec<DirtyRect> = Vec::with_capacity(fb.dirty_rects.len());
+        let mut all_extracted = true;
+        for &region in fb.dirty_rects.iter() {
+            match extract_rgba_subrect(&fb.rgba, fb.width, region) {
+                Some(rgba) => {
+                    dirty_rects.push(DirtyRect::rgba(
+                        region.x,
+                        region.y,
+                        region.width,
+                        region.height,
+                        rgba,
+                    ));
+                }
+                None => {
+                    all_extracted = false;
+                    break;
+                }
+            }
+        }
+        if all_extracted {
+            if let Some(built) = pack_incremental_dirty_rects_packet(
+                fb.width,
+                fb.height,
+                fb.frame_seq,
+                base.last_frame_seq,
+                generation,
+                effective_geom_rev,
+                &dirty_rects,
+                timestamp_us,
+            ) {
+                return Some(built);
+            }
+        }
+    }
+
+    // Deterministic FULL_FRAME fallback (zero-copy borrow when unscaled).
+    let flags = media_flags::FULL_FRAME | if force_keyframe { media_flags::KEYFRAME } else { 0 };
+    if !needs_scale {
+        let rect = DirtyRectRef::rgba(0, 0, fb.width, fb.height, &fb.rgba);
+        let opts = DirtyRectFrameOptions {
+            frame_seq: fb.frame_seq as u32,
+            fb_width: fb.width,
+            fb_height: fb.height,
+            key_frame: true,
+            takeover_active: false,
+            stream_epoch: (generation & 0x3f) as u8,
+        };
+        let payload = pack_dirty_rect_frame_borrowed(&opts, &[rect]).ok()?;
+        let hdr = ScreenFrameHeader::new(
+            MediaKind::RectV1,
+            flags,
+            generation_to_wire_epoch(generation),
+            effective_geom_rev,
+            fb.frame_seq as u32,
+            0,
+            timestamp_us,
+        );
+        return Some(BuiltRectV1Packet {
+            packet: ScreenFramePacket {
+                header: hdr,
+                payload: Arc::from(payload),
+            },
+            dst_width: u32::from(fb.width),
+            dst_height: u32::from(fb.height),
+            emitted_full_frame: true,
+        });
+    }
+
+    let (scaled_rgba, dst_w, dst_h) = downscale_rgba_for_max_edge(
+        &fb.rgba,
+        u32::from(fb.width),
+        u32::from(fb.height),
+        max_edge,
+    )?;
+    let (Ok(w16), Ok(h16)) = (u16::try_from(dst_w), u16::try_from(dst_h)) else {
+        return None;
+    };
+    let rect = DirtyRectRef::rgba(0, 0, w16, h16, &scaled_rgba);
+    let opts = DirtyRectFrameOptions {
+        frame_seq: fb.frame_seq as u32,
+        fb_width: w16,
+        fb_height: h16,
+        key_frame: true,
+        takeover_active: false,
+        stream_epoch: (generation & 0x3f) as u8,
+    };
+    let payload = pack_dirty_rect_frame_borrowed(&opts, &[rect]).ok()?;
+    let hdr = ScreenFrameHeader::new(
+        MediaKind::RectV1,
+        flags,
+        generation_to_wire_epoch(generation),
+        effective_geom_rev,
+        fb.frame_seq as u32,
+        0,
+        timestamp_us,
+    );
+    Some(BuiltRectV1Packet {
+        packet: ScreenFramePacket {
+            header: hdr,
+            payload: Arc::from(payload),
+        },
+        dst_width: dst_w,
+        dst_height: dst_h,
+        emitted_full_frame: true,
+    })
 }
 
 /// Thin PVE/VNC RFB adapter backed directly by `cua-devices-remote::rfb::RfbSessionManager`
@@ -1062,7 +1430,7 @@ impl DeviceAdapter for RfbPveDeviceAdapter {
             // F04: Actively request an incremental RFB framebuffer update so JPEG/PNG-only
             // polling subscribers (or after closing RectV1 while JPEG remains active) keep
             // receiving fresh frames instead of freezing on the initial cached framebuffer.
-            let prev_seq = client.framebuffer().await.frame_seq;
+            let prev_seq = client.frame_seq().await;
             let pushed_sentinel = {
                 let mut queues = self.capture_queues.lock();
                 let q = queues.entry(route.clone()).or_default();
@@ -1090,7 +1458,7 @@ impl DeviceAdapter for RfbPveDeviceAdapter {
                 // correspondence between wire requests and `RfbCaptureQueue::pending`.
                 client.is_connected()
             };
-            let fb = if update_sent {
+            let (fb_width, fb_height, fb_geom_rev, fb_frame_seq, fb_rgba) = if update_sent {
                 let wait_timeout = self
                     .config
                     .frame_wait_timeout
@@ -1102,41 +1470,69 @@ impl DeviceAdapter for RfbPveDeviceAdapter {
                             reason: "rfb observe cancelled".to_owned(),
                         });
                     }
-                    frame = client.wait_for_frame_after(prev_seq, wait_timeout) => frame,
+                    frame = client.wait_for_frame_after_with(prev_seq, wait_timeout, |view| {
+                        (
+                            view.width,
+                            view.height,
+                            view.geometry_rev,
+                            view.frame_seq,
+                            view.rgba.to_vec(),
+                        )
+                    }) => frame,
                 };
                 match refreshed {
                     Some(new_fb) => {
                         let mut queues = self.capture_queues.lock();
-                        queues.entry(route).or_default().sync_observed(new_fb.frame_seq);
+                        queues.entry(route).or_default().sync_observed(new_fb.3);
                         new_fb
                     }
                     None => {
-                        let cur = client.framebuffer().await;
+                        let cur = client
+                            .with_framebuffer(|rgba, meta| {
+                                (
+                                    meta.width,
+                                    meta.height,
+                                    meta.geometry_rev,
+                                    meta.frame_seq,
+                                    rgba.to_vec(),
+                                )
+                            })
+                            .await;
                         let mut queues = self.capture_queues.lock();
-                        queues.entry(route).or_default().sync_observed(cur.frame_seq);
+                        queues.entry(route).or_default().sync_observed(cur.3);
                         cur
                     }
                 }
             } else {
-                client.framebuffer().await
+                client
+                    .with_framebuffer(|rgba, meta| {
+                        (
+                            meta.width,
+                            meta.height,
+                            meta.geometry_rev,
+                            meta.frame_seq,
+                            rgba.to_vec(),
+                        )
+                    })
+                    .await
             };
-            if !client.is_ready().await || fb.width == 0 || fb.height == 0 || fb.rgba.is_empty() {
+            if !client.is_ready().await || fb_width == 0 || fb_height == 0 || fb_rgba.is_empty() {
                 return Err(DeviceError::AdapterFailure {
                     message: format!("RFB session '{key}' has no ready framebuffer yet"),
                 });
             }
             let encoded = encode_rgba_for_observe(
-                fb.rgba,
-                u32::from(fb.width),
-                u32::from(fb.height),
+                fb_rgba,
+                u32::from(fb_width),
+                u32::from(fb_height),
                 &opts,
             )?;
             let geometry = build_target_geometry(
-                u32::from(fb.width),
-                u32::from(fb.height),
+                u32::from(fb_width),
+                u32::from(fb_height),
                 (0, 0),
                 None,
-                (fb.geometry_rev as u32).max(1),
+                (fb_geom_rev as u32).max(1),
             );
             let obs_id = if opts.passive {
                 self.obs_seq.load(Ordering::Relaxed)
@@ -1145,7 +1541,7 @@ impl DeviceAdapter for RfbPveDeviceAdapter {
             };
             Ok(AdapterObserveOutput {
                 observation_id: obs_id,
-                source_seq: fb.frame_seq,
+                source_seq: fb_frame_seq,
                 captured_at_ms: now_unix_ms(),
                 encoding: encoded.encoding,
                 width: encoded.width,
@@ -1190,13 +1586,16 @@ impl DeviceAdapter for RfbPveDeviceAdapter {
                 return;
             };
 
-            let mut last_seq = client.framebuffer().await.frame_seq;
+            let mut last_seq = client.frame_seq().await;
             {
                 let mut queues = capture_queues.lock();
                 queues.entry(route.clone()).or_default().sync_observed(last_seq);
             }
             let mut need_keyframe = true;
+            let mut spec_baselines: BTreeMap<Option<u32>, SpecRectBaseline> = BTreeMap::new();
+            let mut last_published_geom: Option<(u16, u16, u32)> = None;
             let resync = screen_hub.resync_notify(&key);
+            let mut last_resync_epoch = screen_hub.resync_epoch(&key);
             let sub_change = screen_hub.subscriber_change_notify(&key);
 
             // Helper: enqueue a new RFB update request tagged with a fresh post-subscribe
@@ -1222,6 +1621,14 @@ impl DeviceAdapter for RfbPveDeviceAdapter {
             while !cancel.is_cancelled()
                 && screen_hub.subscriber_count_for_codec(&key, MediaKind::RectV1) > 0
             {
+                let cur_resync_epoch = screen_hub.resync_epoch(&key);
+                if cur_resync_epoch != last_resync_epoch {
+                    last_resync_epoch = cur_resync_epoch;
+                    need_keyframe = true;
+                    spec_baselines.clear();
+                    let _ = send_tagged_request(false).await;
+                }
+
                 let has_pending = {
                     let queues = capture_queues.lock();
                     queues
@@ -1232,28 +1639,43 @@ impl DeviceAdapter for RfbPveDeviceAdapter {
                     let _ = send_tagged_request(!need_keyframe).await;
                 }
 
-                let fb = tokio::select! {
+                let extracted = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => break,
                     _ = sub_change.notified() => {
                         if screen_hub.subscriber_count_for_codec(&key, MediaKind::RectV1) == 0 {
                             break;
                         }
-                        // A new RectV1 subscriber joined: request a fresh post-subscribe full
-                        // frame WITHOUT overwriting earlier in-flight request watermarks.
+                        // A new RectV1 subscriber joined: invalidate all incremental baselines
+                        // and request a fresh post-subscribe full frame WITHOUT overwriting
+                        // earlier in-flight request watermarks.
                         need_keyframe = true;
+                        spec_baselines.clear();
+                        last_published_geom = None;
                         keyframe_target_cap = send_tagged_request(false).await;
                         continue;
                     }
                     _ = resync.notified() => {
+                        last_resync_epoch = screen_hub.resync_epoch(&key);
                         need_keyframe = true;
-                        keyframe_target_cap = send_tagged_request(false).await;
+                        spec_baselines.clear();
+                        let _ = send_tagged_request(false).await;
                         continue;
                     }
-                    frame = client.wait_for_frame_after(last_seq, frame_wait_timeout) => frame,
+                    frame = client.wait_for_frame_after_with(last_seq, frame_wait_timeout, |view| {
+                        extract_rfb_frame_for_stream(
+                            view,
+                            &screen_hub,
+                            &key,
+                            generation,
+                            geometry_rev,
+                            need_keyframe,
+                            &spec_baselines,
+                        )
+                    }) => frame,
                 };
 
-                let Some(fb) = fb else {
+                let Some(extracted) = extracted else {
                     if !client.is_connected() {
                         let _ = screen_hub.emit_lost(&key, "rfb_disconnected");
                         break;
@@ -1267,84 +1689,198 @@ impl DeviceAdapter for RfbPveDeviceAdapter {
                     }
                     continue;
                 };
-                if fb.width == 0 || fb.height == 0 || fb.rgba.is_empty() {
-                    last_seq = fb.frame_seq;
+                if extracted.width == 0 || extracted.height == 0 {
+                    last_seq = extracted.frame_seq;
                     continue;
                 }
-                last_seq = fb.frame_seq;
+                last_seq = extracted.frame_seq;
                 let (capture_seq, remaining_pending) = {
                     let mut queues = capture_queues.lock();
                     let q = queues.entry(route.clone()).or_default();
-                    let cap = q.pop_for_frame(fb.frame_seq, 0);
+                    let cap = q.pop_for_frame(extracted.frame_seq, 0);
                     (cap, q.pending.len())
                 };
+
+                // Standalone `DesktopSize` / `ExtendedDesktopSize` resize without pixel
+                // rectangles yet: never publish an uninitialized black canvas; request a
+                // fresh non-incremental full frame at the new dimensions immediately.
+                if !extracted.pixel_ready {
+                    need_keyframe = true;
+                    spec_baselines.clear();
+                    let _ = send_tagged_request(false).await;
+                    continue;
+                }
 
                 let specs = screen_hub.active_specs_for_codec(&key, MediaKind::RectV1);
                 if specs.is_empty() {
                     break;
                 }
+                let active_edges: HashSet<Option<u32>> =
+                    specs.iter().map(|s| s.max_edge).collect();
+                spec_baselines.retain(|edge, _| active_edges.contains(edge));
+
+                let effective_geom_rev = (extracted.geometry_rev as u32).max(geometry_rev);
                 let geom = build_target_geometry(
-                    u32::from(fb.width),
-                    u32::from(fb.height),
+                    u32::from(extracted.width),
+                    u32::from(extracted.height),
                     (0, 0),
                     None,
-                    (fb.geometry_rev as u32).max(geometry_rev),
+                    effective_geom_rev,
                 );
+
+                // D03: On source geometry/rev change, atomically rebind active consumers
+                // on this generation (purging stale old-geometry buffered frames, gating
+                // on FULL_FRAME, and enqueuing reliable ScreenEvent::Meta ahead of it).
+                if last_published_geom != Some((extracted.width, extracted.height, effective_geom_rev))
+                {
+                    let rebound =
+                        screen_hub.rebind_geometry_for_generation(&key, generation, &geom);
+                    if rebound > 0 || last_published_geom.is_some() {
+                        spec_baselines.clear();
+                    }
+                    last_published_geom =
+                        Some((extracted.width, extracted.height, effective_geom_rev));
+                }
+
                 let is_key = need_keyframe;
-                let flags =
-                    media_flags::FULL_FRAME | if is_key { media_flags::KEYFRAME } else { 0 };
+                let frame_satisfies_keyframe = !need_keyframe || capture_seq >= keyframe_target_cap;
+                let timestamp_us = now_unix_ms().saturating_mul(1000);
+                let (mut full_fb_cache, incremental_only_rects): (
+                    Option<SharedFramebuffer>,
+                    Option<Vec<DirtyRect>>,
+                ) = match extracted.payload {
+                    ExtractedFramePayload::FullRgba { rgba, dirty_rects } => (
+                        Some(SharedFramebuffer {
+                            width: extracted.width,
+                            height: extracted.height,
+                            rgba,
+                            geometry_rev: extracted.geometry_rev,
+                            frame_seq: extracted.frame_seq,
+                            prev_frame_seq: extracted.prev_frame_seq,
+                            requires_full_frame: extracted.requires_full_frame,
+                            has_overlapping_copy_rect: extracted.has_overlapping_copy_rect,
+                            dirty_rects,
+                        }),
+                        None,
+                    ),
+                    ExtractedFramePayload::IncrementalOnly { dirty_rects } => {
+                        (None, Some(dirty_rects))
+                    }
+                };
+
                 for spec in specs {
-                    let Some((rgba, dst_w, dst_h)) = downscale_rgba_for_max_edge(
-                        &fb.rgba,
-                        u32::from(fb.width),
-                        u32::from(fb.height),
-                        spec.max_edge,
-                    ) else {
-                        continue;
-                    };
-                    let (Ok(w16), Ok(h16)) = (u16::try_from(dst_w), u16::try_from(dst_h)) else {
-                        continue;
-                    };
-                    let rect = DirtyRect::rgba(0, 0, w16, h16, rgba);
-                    let opts = DirtyRectFrameOptions {
-                        frame_seq: fb.frame_seq as u32,
-                        fb_width: w16,
-                        fb_height: h16,
-                        key_frame: is_key,
-                        takeover_active: false,
-                        stream_epoch: (generation & 0x3f) as u8,
-                    };
-                    if let Ok(payload) = pack_dirty_rect_frame(&opts, &[rect]) {
-                        let hdr = ScreenFrameHeader::new(
-                            MediaKind::RectV1,
-                            flags,
-                            generation_to_wire_epoch(generation),
-                            (fb.geometry_rev as u32).max(geometry_rev),
-                            fb.frame_seq as u32,
-                            0,
-                            now_unix_ms().saturating_mul(1000),
-                        );
-                        screen_hub.publish_frame_for_generation_with_capture_and_size(
+                    let spec_needs_full = is_key
+                        || screen_hub.has_consumer_awaiting_full_frame(
                             &key,
+                            MediaKind::RectV1,
+                            spec.max_edge,
+                        );
+                    let baseline = if frame_satisfies_keyframe && !spec_needs_full {
+                        spec_baselines.get(&spec.max_edge).copied()
+                    } else {
+                        None
+                    };
+
+                    let built = if let (Some(dirty_rects), Some(base)) =
+                        (incremental_only_rects.as_deref(), baseline)
+                        && !spec_needs_full
+                        && !spec_needs_scale(extracted.width, extracted.height, spec.max_edge)
+                        && baseline_matches_delta(
+                            base,
+                            extracted.frame_seq,
+                            extracted.prev_frame_seq,
+                            effective_geom_rev,
+                            extracted.width,
+                            extracted.height,
+                            geom.rotation,
                             generation,
-                            capture_seq,
-                            Some(&geom),
-                            Some((dst_w, dst_h)),
-                            Some(spec.max_edge),
-                            ScreenFramePacket {
-                                header: hdr,
-                                payload: Arc::from(payload),
+                        )
+                    {
+                        pack_incremental_dirty_rects_packet(
+                            extracted.width,
+                            extracted.height,
+                            extracted.frame_seq,
+                            base.last_frame_seq,
+                            generation,
+                            effective_geom_rev,
+                            dirty_rects,
+                            timestamp_us,
+                        )
+                    } else {
+                        let fb_ref = match full_fb_cache.as_ref() {
+                            Some(fb) => fb,
+                            None => {
+                                let snap = client.shared_framebuffer().await;
+                                full_fb_cache.insert(snap)
+                            }
+                        };
+                        build_rect_v1_packet_for_spec(
+                            fb_ref,
+                            spec.max_edge,
+                            generation,
+                            effective_geom_rev,
+                            geom.rotation,
+                            spec_needs_full,
+                            baseline,
+                            timestamp_us,
+                        )
+                    };
+
+                    let Some(built) = built else {
+                        continue;
+                    };
+                    screen_hub.publish_frame_for_generation_with_capture_and_size(
+                        &key,
+                        generation,
+                        capture_seq,
+                        Some(&geom),
+                        Some((built.dst_width, built.dst_height)),
+                        Some(spec.max_edge),
+                        built.packet,
+                    );
+                    if frame_satisfies_keyframe {
+                        spec_baselines.insert(
+                            spec.max_edge,
+                            SpecRectBaseline {
+                                last_frame_seq: extracted.frame_seq,
+                                geometry_rev: effective_geom_rev,
+                                fb_width: extracted.width,
+                                fb_height: extracted.height,
+                                rotation: geom.rotation,
+                                generation,
                             },
                         );
                     }
                 }
-                if need_keyframe && capture_seq < keyframe_target_cap {
+
+                // D04: Check persistent resync epoch immediately after synchronous
+                // fan-out so slow-consumer overflows that occurred outside `select!`
+                // deterministically trigger a fresh full frame without waiting for
+                // another subscriber to join.
+                let post_resync_epoch = screen_hub.resync_epoch(&key);
+                if post_resync_epoch != last_resync_epoch {
+                    last_resync_epoch = post_resync_epoch;
+                    need_keyframe = true;
+                    spec_baselines.clear();
+                    let _ = send_tagged_request(false).await;
+                } else if need_keyframe && capture_seq < keyframe_target_cap {
                     // Consumed an older pre-keyframe watermark (e.g., a coalesced static
                     // `observe()` sentinel `0` or a delayed pre-subscribe request).
                     // Immediately send a fresh non-incremental request so coalescing
                     // servers deliver the subscriber's first frame right away instead of
                     // waiting `frame_wait_timeout` (500ms).
                     let _ = send_tagged_request(false).await;
+                } else if frame_satisfies_keyframe {
+                    if need_keyframe {
+                        need_keyframe = false;
+                        // Clear any redundant coalescing-retry watermarks (`>= keyframe_target_cap`)
+                        // now that a post-keyframe FULL_FRAME has been delivered, so the loop
+                        // immediately transitions to incremental updates without stalling.
+                        let mut queues = capture_queues.lock();
+                        if let Some(q) = queues.get_mut(&route) {
+                            q.pending.retain(|&c| c < keyframe_target_cap);
+                        }
+                    }
                 } else if remaining_pending == 0 {
                     need_keyframe = false;
                 }
@@ -1574,5 +2110,221 @@ impl DeviceAdapter for RfbPveDeviceAdapter {
                 .await
                 .map_err(Self::map_remote_error)
         })
+    }
+}
+
+#[cfg(test)]
+mod incremental_rect_v1_tests {
+    use super::*;
+    use cua_devices_remote::rfb::{
+        apply_dirty_rect_packet, merge_dirty_regions, unpack_dirty_rect_frame,
+    };
+
+    fn paint_rect(fb: &mut [u8], fb_w: u16, x: u16, y: u16, w: u16, h: u16, color: [u8; 4]) {
+        for row in y..(y + h) {
+            for col in x..(x + w) {
+                let idx = (usize::from(row) * usize::from(fb_w) + usize::from(col)) * 4;
+                fb[idx..idx + 4].copy_from_slice(&color);
+            }
+        }
+    }
+
+    fn scroll_up_in_place(fb: &mut [u8], fb_w: u16, fb_h: u16, lines: u16, fill: [u8; 4]) {
+        let stride = usize::from(fb_w) * 4;
+        let shift = usize::from(lines);
+        let kept_rows = usize::from(fb_h).saturating_sub(shift);
+        fb.copy_within((shift * stride)..(usize::from(fb_h) * stride), 0);
+        for row in kept_rows..usize::from(fb_h) {
+            for col in 0..usize::from(fb_w) {
+                let idx = row * stride + col * 4;
+                fb[idx..idx + 4].copy_from_slice(&fill);
+            }
+        }
+    }
+
+    fn make_shared(
+        rgba: &[u8],
+        w: u16,
+        h: u16,
+        geometry_rev: u64,
+        frame_seq: u64,
+        prev_frame_seq: u64,
+        dirty: &[DirtyRegion],
+        requires_full_frame: bool,
+        has_overlapping_copy_rect: bool,
+    ) -> SharedFramebuffer {
+        let (merged, area_full) = if requires_full_frame || has_overlapping_copy_rect {
+            (Vec::new(), true)
+        } else {
+            merge_dirty_regions(dirty, w, h)
+        };
+        SharedFramebuffer {
+            width: w,
+            height: h,
+            rgba: Arc::from(rgba),
+            geometry_rev,
+            frame_seq,
+            prev_frame_seq,
+            requires_full_frame: requires_full_frame || has_overlapping_copy_rect || area_full,
+            has_overlapping_copy_rect,
+            dirty_rects: Arc::from(merged),
+        }
+    }
+
+    #[test]
+    fn incremental_scroll_and_dirty_readback_matches_full_framebuffer_pixel_for_pixel() {
+        let (w, h) = (64u16, 48u16);
+        let mut ground_truth = vec![0u8; usize::from(w) * usize::from(h) * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (usize::from(y) * usize::from(w) + usize::from(x)) * 4;
+                ground_truth[idx..idx + 4].copy_from_slice(&[
+                    (x * 3) as u8,
+                    (y * 5) as u8,
+                    ((x ^ y) * 7) as u8,
+                    255,
+                ]);
+            }
+        }
+
+        let mut receiver_canvas = Vec::new();
+        let mut recv_w = 0u16;
+        let mut recv_h = 0u16;
+        let mut baseline: Option<SpecRectBaseline> = None;
+
+        // Frame 1: initial keyframe (FULL_FRAME | KEYFRAME).
+        let fb1 = make_shared(&ground_truth, w, h, 1, 1, 0, &[], true, false);
+        let b1 = build_rect_v1_packet_for_spec(&fb1, None, 1, 1, 0, true, baseline, 1000)
+            .expect("frame 1");
+        assert!(b1.emitted_full_frame);
+        assert!(b1.packet.header.is_full_frame());
+        assert_eq!(b1.packet.header.base_seq, 0);
+        let p1 = unpack_dirty_rect_frame(&b1.packet.payload).expect("unpack 1");
+        apply_dirty_rect_packet(&mut receiver_canvas, &mut recv_w, &mut recv_h, &p1).unwrap();
+        assert_eq!(receiver_canvas, ground_truth, "initial full frame must match pixel-for-pixel");
+        baseline = Some(SpecRectBaseline {
+            last_frame_seq: 1,
+            geometry_rev: 1,
+            fb_width: w,
+            fb_height: h,
+            rotation: 0,
+            generation: 1,
+        });
+
+        // Frames 2..=6: incremental dirty-rect updates (simulated UI edits & partial scroll strips).
+        for step in 2u64..=6 {
+            let x = ((step as u16) * 5) % (w - 10);
+            let y = ((step as u16) * 4) % (h - 8);
+            let color = [(step * 37) as u8, (step * 71) as u8, (step * 19) as u8, 255];
+            paint_rect(&mut ground_truth, w, x, y, 8, 6, color);
+            let dirty = [DirtyRegion { x, y, width: 8, height: 6 }];
+            let fb = make_shared(&ground_truth, w, h, 1, step, step - 1, &dirty, false, false);
+            let built = build_rect_v1_packet_for_spec(&fb, None, 1, 1, 0, false, baseline, step * 1000)
+                .expect("incremental frame");
+            assert!(
+                !built.emitted_full_frame && !built.packet.header.is_full_frame(),
+                "unscaled contiguous dirty update #{step} must emit incremental RectV1"
+            );
+            assert_eq!(built.packet.header.seq, step as u32);
+            assert_eq!(built.packet.header.base_seq, (step - 1) as u32);
+            assert!(
+                built.packet.payload.len() < b1.packet.payload.len(),
+                "incremental payload ({}) should be smaller than full frame ({})",
+                built.packet.payload.len(),
+                b1.packet.payload.len()
+            );
+            let unpacked = unpack_dirty_rect_frame(&built.packet.payload).expect("unpack delta");
+            assert!(!unpacked.key_frame);
+            apply_dirty_rect_packet(&mut receiver_canvas, &mut recv_w, &mut recv_h, &unpacked)
+                .unwrap();
+            assert_eq!(
+                receiver_canvas, ground_truth,
+                "receiver canvas after incremental frame #{step} must match ground truth pixel-for-pixel"
+            );
+            baseline.as_mut().unwrap().last_frame_seq = step;
+        }
+
+        // Frame 7: overlapping scroll CopyRect -> MUST fall back to FULL_FRAME and keep exact pixels!
+        scroll_up_in_place(&mut ground_truth, w, h, 8, [12, 34, 56, 255]);
+        let fb7 = make_shared(&ground_truth, w, h, 1, 7, 6, &[], false, true);
+        let b7 = build_rect_v1_packet_for_spec(&fb7, None, 1, 1, 0, false, baseline, 7000)
+            .expect("overlapping copy fallback");
+        assert!(b7.emitted_full_frame && b7.packet.header.is_full_frame());
+        assert_eq!(b7.packet.header.base_seq, 0);
+        let p7 = unpack_dirty_rect_frame(&b7.packet.payload).expect("unpack 7");
+        apply_dirty_rect_packet(&mut receiver_canvas, &mut recv_w, &mut recv_h, &p7).unwrap();
+        assert_eq!(
+            receiver_canvas, ground_truth,
+            "receiver canvas after overlapping scroll CopyRect fallback must match pixel-for-pixel"
+        );
+    }
+
+    #[test]
+    fn incremental_rect_v1_deterministically_falls_back_on_all_safety_invariants() {
+        let (w, h) = (64u16, 48u16);
+        let rgba = vec![42u8; usize::from(w) * usize::from(h) * 4];
+        let dirty = [DirtyRegion { x: 4, y: 4, width: 8, height: 8 }];
+        let fb = make_shared(&rgba, w, h, 1, 5, 4, &dirty, false, false);
+        let valid_base = SpecRectBaseline {
+            last_frame_seq: 4,
+            geometry_rev: 1,
+            fb_width: w,
+            fb_height: h,
+            rotation: 0,
+            generation: 10,
+        };
+
+        // Control: exact valid conditions emit incremental (proves test isn't vacuously full-frame).
+        let ok = build_rect_v1_packet_for_spec(&fb, None, 10, 1, 0, false, Some(valid_base), 5000)
+            .unwrap();
+        assert!(!ok.emitted_full_frame && !ok.packet.header.is_full_frame());
+        assert_eq!(ok.packet.header.base_seq, 4);
+
+        // 1. Scaling active (max_edge=32 < 64) -> FULL_FRAME.
+        let scaled = build_rect_v1_packet_for_spec(
+            &fb,
+            Some(32),
+            10,
+            1,
+            0,
+            false,
+            Some(valid_base),
+            5000,
+        )
+        .unwrap();
+        assert!(scaled.emitted_full_frame && scaled.packet.header.is_full_frame());
+        assert_eq!((scaled.dst_width, scaled.dst_height), (32, 24));
+
+        // 2. Late subscriber / missing baseline -> FULL_FRAME.
+        let late = build_rect_v1_packet_for_spec(&fb, None, 10, 1, 0, false, None, 5000).unwrap();
+        assert!(late.emitted_full_frame && late.packet.header.is_full_frame());
+
+        // 3. Dropped frame / sequence gap (baseline at 3, frame at 5) -> FULL_FRAME.
+        let mut gapped_base = valid_base;
+        gapped_base.last_frame_seq = 3;
+        let gapped =
+            build_rect_v1_packet_for_spec(&fb, None, 10, 1, 0, false, Some(gapped_base), 5000)
+                .unwrap();
+        assert!(gapped.emitted_full_frame && gapped.packet.header.is_full_frame());
+
+        // 4. Resolution / geometry change -> FULL_FRAME.
+        let mut resized_base = valid_base;
+        resized_base.geometry_rev = 2;
+        let resized =
+            build_rect_v1_packet_for_spec(&fb, None, 10, 1, 0, false, Some(resized_base), 5000)
+                .unwrap();
+        assert!(resized.emitted_full_frame && resized.packet.header.is_full_frame());
+
+        // 5. Rotation change -> FULL_FRAME.
+        let rotated =
+            build_rect_v1_packet_for_spec(&fb, None, 10, 1, 90, false, Some(valid_base), 5000)
+                .unwrap();
+        assert!(rotated.emitted_full_frame && rotated.packet.header.is_full_frame());
+
+        // 6. Reconnect / generation change -> FULL_FRAME.
+        let reconnected =
+            build_rect_v1_packet_for_spec(&fb, None, 11, 1, 0, false, Some(valid_base), 5000)
+                .unwrap();
+        assert!(reconnected.emitted_full_frame && reconnected.packet.header.is_full_frame());
     }
 }

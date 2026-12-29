@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::runtime_event::{ConfigLayer, ResolvedConfig, looks_like_secret_text};
+use crate::runtime_event::{ConfigLayer, ResolvedConfig};
 
 /// Minimum metadata overhead reserved in `visible_bytes` alongside one max-sized message.
 pub const MIN_WINDOW_METADATA_BYTES: usize = 64;
@@ -105,11 +105,13 @@ pub enum DuplexMode {
     AecDuplex,
 }
 
-/// Outbound redaction level for sinks.
+/// Outbound redaction level for sinks (`Off` by default for personal local use;
+/// `Strict` and `Standard` remain accepted for backward-compatible configs).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RedactPolicy {
     #[default]
+    Off,
     Strict,
     Standard,
 }
@@ -274,7 +276,7 @@ pub struct EffectiveSinks {
 impl Default for EffectiveSinks {
     fn default() -> Self {
         Self {
-            redact: RedactPolicy::Strict,
+            redact: RedactPolicy::Off,
             toast: false,
             chime: false,
             webhook: false,
@@ -1101,111 +1103,22 @@ pub fn resolve_audio_input_with_sources(
     })
 }
 
-/// Sanitize user-facing message text while strictly preserving indentation,
-/// line endings, and internal whitespace (never collapsing whitespace like
-/// `redact_inline_tokens`).
+/// Lossless passthrough for local user-facing messages and diagnostics.
 ///
-/// Strips URL query strings / fragments / embedded userinfo and redacts
-/// credentials, API keys, Bearer tokens, and standalone 6–8 digit OTPs.
+/// Per `AGENTS.md`, local text, URLs, query parameters, error payloads, and
+/// whitespace are preserved verbatim without mechanical regex redaction or
+/// truncation.
 #[must_use]
-pub fn sanitize_preserving_whitespace(input: &str, mask_sensitive_text: bool) -> String {
-    if !mask_sensitive_text {
-        return input.to_owned();
-    }
-    let mut out = String::with_capacity(input.len());
-    let mut idx = 0;
-    let bytes = input.as_bytes();
-    let mut redact_next_word = false;
-
-    while idx < bytes.len() {
-        let rest = &input[idx..];
-        let mut ch_iter = rest.char_indices();
-        let Some((_, first_ch)) = ch_iter.next() else {
-            break;
-        };
-        if first_ch.is_whitespace() {
-            // Preserve exact whitespace characters (spaces, tabs, \r, \n).
-            let mut end = first_ch.len_utf8();
-            for (offset, ch) in ch_iter {
-                if ch.is_whitespace() {
-                    end = offset + ch.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            let ws = &rest[..end];
-            out.push_str(ws);
-            if ws.contains('\n') {
-                redact_next_word = false;
-            }
-            idx += end;
-        } else {
-            let mut end = rest.len();
-            for (offset, ch) in rest.char_indices() {
-                if ch.is_whitespace() {
-                    end = offset;
-                    break;
-                }
-            }
-            let token = &rest[..end];
-            if redact_next_word {
-                out.push_str("[REDACTED]");
-                redact_next_word = false;
-            } else if token.eq_ignore_ascii_case("bearer") {
-                out.push_str(token);
-                redact_next_word = true;
-            } else if token.contains("://") {
-                out.push_str(&sanitize_url_token(token));
-            } else if looks_like_secret_text(token) || looks_like_inline_kv_secret(token) {
-                out.push_str("[REDACTED]");
-            } else {
-                out.push_str(token);
-            }
-            idx += end;
-        }
-    }
-    out
+pub fn sanitize_preserving_whitespace(input: &str, _mask_sensitive_text: bool) -> String {
+    input.to_owned()
 }
 
-fn looks_like_inline_kv_secret(token: &str) -> bool {
-    let trimmed = token.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | ']' | '['));
-    looks_like_secret_text(trimmed)
-}
-
-fn sanitize_url_token(token: &str) -> String {
-    let trimmed = token.trim_end_matches(|c: char| matches!(c, ';' | ',' | ')' | ']' | '"' | '\''));
-    let trailing = &token[trimmed.len()..];
-    let stripped_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
-    let cleaned = if let Some((scheme, rest)) = stripped_query.split_once("://") {
-        if let Some((_auth, host_path)) = rest.split_once('@') {
-            format!("{scheme}://{host_path}")
-        } else {
-            stripped_query.to_owned()
-        }
-    } else {
-        stripped_query.to_owned()
-    };
-    format!("{cleaned}{trailing}")
-}
-
-/// Sanitize every item in a [`UserMessageWindow`] while preserving code/text whitespace.
+/// Lossless passthrough for a [`UserMessageWindow`].
 #[must_use]
 pub fn sanitize_user_message_window(
-    mut window: UserMessageWindow,
-    mask_sensitive_text: bool,
+    window: UserMessageWindow,
+    _mask_sensitive_text: bool,
 ) -> UserMessageWindow {
-    for item in &mut window.items {
-        match item {
-            UserMessageItem::Progress { text, .. }
-            | UserMessageItem::Final { text, .. }
-            | UserMessageItem::Alert { text, .. } => {
-                *text = sanitize_preserving_whitespace(text, mask_sensitive_text);
-            }
-            UserMessageItem::Artifact { title, .. } => {
-                *title = sanitize_preserving_whitespace(title, mask_sensitive_text);
-            }
-        }
-    }
     window
 }
 
@@ -1243,7 +1156,7 @@ mod tests {
         assert_eq!(d.tts.max_response_bytes, 2_097_152);
         assert_eq!(d.tts.prebuffer_ms, 40);
         assert_eq!(d.tts.buffered_ms_per_job, 240);
-        assert_eq!(d.sinks.redact, RedactPolicy::Strict);
+        assert_eq!(d.sinks.redact, RedactPolicy::Off);
         assert!(!d.sinks.toast);
         assert!(!d.sinks.chime);
         assert!(!d.sinks.webhook);
@@ -1516,16 +1429,13 @@ mod tests {
     }
 
     #[test]
-    fn whitespace_preserving_sanitization_keeps_code_indentation_and_redacts_secrets() {
-        let raw = "line1:\n    fn main() {\n        let url = https://user:pass@example.com/a?token=xyz;\n        // Bearer secret-abc-123\n        let key = sk-live-999999999;\n    }";
-        let sanitized = sanitize_preserving_whitespace(raw, true);
-        assert!(sanitized.contains("line1:\n    fn main() {\n        let url = https://example.com/a;"));
-        assert!(sanitized.contains("// Bearer [REDACTED]\n"));
-        assert!(sanitized.contains("let key = [REDACTED]"));
-        assert!(!sanitized.contains("pass"));
-        assert!(!sanitized.contains("token=xyz"));
-        assert!(!sanitized.contains("secret-abc-123"));
-        assert!(!sanitized.contains("sk-live-999999999"));
+    fn whitespace_preserving_sanitization_passes_through_verbatim_without_redaction() {
+        let raw = format!(
+            "line1:\n    fn main() {{\n        let url = https://example.com/a?token=xyz&code=123456;\n        // 中文路径 C:\\用户\\排障\\日志.txt\n        let body = {{\"error\":\"上游500\",\"tail\":\"{}\"}};\n    }}",
+            "m".repeat(520)
+        );
+        assert_eq!(sanitize_preserving_whitespace(&raw, true), raw);
+        assert_eq!(sanitize_preserving_whitespace(&raw, false), raw);
     }
 
     #[test]

@@ -12,8 +12,8 @@ workspace = true
 [features]
 default = ["adb", "scrcpy-v4"]
 adb = []
-scrcpy-v4 = ["adb", "dep:sha2", "dep:uuid"]
-openh264-decode = ["scrcpy-v4", "dep:openh264", "dep:image", "dep:yuvutils-rs"]
+scrcpy-v4 = ["adb", "dep:sha2", "dep:uuid", "openh264-decode"]
+openh264-decode = ["dep:openh264", "dep:image", "dep:yuv"]
 
 [dependencies]
 fastrand = "2"
@@ -28,10 +28,10 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"
 tokio-util = { version = "0.7", features = ["rt"] }
 tracing = "0.1"
 uuid = { version = "1", features = ["v4"], optional = true }
+yuv = { version = "0.8", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
-yuvutils-rs = { version = "0.8", optional = true }
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }

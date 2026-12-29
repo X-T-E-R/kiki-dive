@@ -16,7 +16,7 @@
 //!   3. **Persistent GDI Fallback** (reusable compatible DC + DIB section + cursor
 //!      via `DrawIconEx`, never reallocating DC/DIB per frame).
 //! - Resizing uses `fast_image_resize` SIMD (`PixelType::U8x4`) and color conversion
-//!   uses `yuvutils-rs` SIMD (`bgra_to_yuv420`) writing tightly packed I420 directly
+//!   uses `yuv` SIMD (`bgra_to_yuv420`) writing tightly packed I420 directly
 //!   into the flat payload buffer consumed by `native_worker.rs`'s `VideoPixelFormat::I420`.
 //! - Static unchanged frames return `CapturedVideoFrame::repeat(...)` so the RTC
 //!   worker reuses its cached I420 frame with a 1-byte repeat packet.
@@ -35,8 +35,12 @@ use cua_brain::skydive::{
     match_app_score, matches_app_identity, resolve_active_display, resolve_authorized_displays,
     sanitize_prompt_label,
 };
-use cua_contract::{CaptureRequest, MonitorInfo, PointerState, Rect};
-use image::{RgbaImage, imageops::FilterType as ImageFilterType};
+use cua_contract::{CaptureRequest, MonitorInfo, PointerState, Rect, ResizeFilter};
+use image::RgbaImage;
+use yuv::{
+    BufferStoreMut, YuvConversionMode, YuvPlanarImage, YuvPlanarImageMut, YuvRange,
+    YuvStandardMatrix, bgra_to_yuv420, rgba_to_yuv420, yuv420_to_rgba,
+};
 
 use crate::e1_client::{E1Client, E1Observation};
 
@@ -358,12 +362,8 @@ fn decode_e1_observation_rgba(
     let resize_started = Instant::now();
     let (width, height) = scaled_even_dimensions(source_width, source_height, max_width, max_height);
     let image = if width != source_width || height != source_height {
-        image::imageops::resize(
-            &decoded,
-            width,
-            height,
-            image::imageops::FilterType::Triangle,
-        )
+        deskdive::frame::resize_rgba(&decoded, width, height, ResizeFilter::FastBilinear)
+            .map_err(|error| format!("Could not resize the E1 observation image: {error}"))?
     } else {
         decoded
     };
@@ -421,22 +421,183 @@ pub fn decode_e1_observation(
     decode_e1_observation_with_cursor(obs, max_width, max_height, true, None)
 }
 
-#[cfg(windows)]
+/// Cross-platform SIMD BGRA -> tightly packed I420 (BT.601 Limited, even dimensions).
+pub(crate) fn bgra_to_i420_bytes(bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+    let w = (width & !1).max(2);
+    let h = (height & !1).max(2);
+    if w != width || h != height {
+        return Err(format!(
+            "I420 conversion requires even dimensions, got {width}x{height}"
+        ));
+    }
+    let expected = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| format!("BGRA dimensions overflow {w}x{h}"))?;
+    if bgra.len() < expected {
+        return Err(format!(
+            "BGRA buffer truncated: expected {expected} bytes, got {}",
+            bgra.len()
+        ));
+    }
+    let y_len = (w as usize) * (h as usize);
+    let uv_len = y_len / 4;
+    let mut out = vec![0u8; y_len + uv_len * 2];
+    let (y_slice, uv_rest) = out.split_at_mut(y_len);
+    let (u_slice, v_slice) = uv_rest.split_at_mut(uv_len);
+    let mut planar = YuvPlanarImageMut {
+        y_plane: BufferStoreMut::Borrowed(y_slice),
+        y_stride: w,
+        u_plane: BufferStoreMut::Borrowed(u_slice),
+        u_stride: w / 2,
+        v_plane: BufferStoreMut::Borrowed(v_slice),
+        v_stride: w / 2,
+        width: w,
+        height: h,
+    };
+    bgra_to_yuv420(
+        &mut planar,
+        &bgra[..expected],
+        w * 4,
+        YuvRange::Limited,
+        YuvStandardMatrix::Bt601,
+        YuvConversionMode::Balanced,
+    )
+    .map_err(|err| format!("yuv bgra_to_yuv420 failed: {err:?}"))?;
+    Ok(out)
+}
+
+/// Cross-platform SIMD RGBA -> tightly packed I420 (BT.601 Limited, even dimensions).
 pub(crate) fn rgba_to_i420_bytes_pub(
     rgba: &[u8],
     width: u32,
     height: u32,
 ) -> Result<Vec<u8>, String> {
-    win_impl::rgba_to_i420_bytes(rgba, width, height)
+    rgba_to_i420_bytes_with_spec(
+        rgba,
+        width,
+        height,
+        width.saturating_mul(4),
+        YuvRange::Limited,
+        YuvStandardMatrix::Bt601,
+    )
 }
 
-#[cfg(windows)]
+/// Cross-platform SIMD RGBA -> tightly packed I420 supporting explicit row stride,
+/// color range (`Limited` / `Full`), and color matrix (`Bt601` / `Bt709`).
+pub(crate) fn rgba_to_i420_bytes_with_spec(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    rgba_stride: u32,
+    range: YuvRange,
+    matrix: YuvStandardMatrix,
+) -> Result<Vec<u8>, String> {
+    let w = (width & !1).max(2);
+    let h = (height & !1).max(2);
+    if w != width || h != height {
+        return Err(format!(
+            "I420 conversion requires even dimensions, got {width}x{height}"
+        ));
+    }
+    let min_stride = w
+        .checked_mul(4)
+        .ok_or_else(|| format!("RGBA stride overflow for width {w}"))?;
+    if rgba_stride < min_stride {
+        return Err(format!(
+            "RGBA stride {rgba_stride} smaller than row width {min_stride}"
+        ));
+    }
+    let min_bytes = (rgba_stride as usize)
+        .checked_mul((h - 1) as usize)
+        .and_then(|v| v.checked_add(min_stride as usize))
+        .ok_or_else(|| format!("RGBA buffer size overflow for {w}x{h} stride {rgba_stride}"))?;
+    if rgba.len() < min_bytes {
+        return Err(format!(
+            "RGBA buffer truncated: expected at least {min_bytes} bytes, got {}",
+            rgba.len()
+        ));
+    }
+    let y_len = (w as usize) * (h as usize);
+    let uv_len = y_len / 4;
+    let mut out = vec![0u8; y_len + uv_len * 2];
+    let (y_slice, uv_rest) = out.split_at_mut(y_len);
+    let (u_slice, v_slice) = uv_rest.split_at_mut(uv_len);
+    let mut planar = YuvPlanarImageMut {
+        y_plane: BufferStoreMut::Borrowed(y_slice),
+        y_stride: w,
+        u_plane: BufferStoreMut::Borrowed(u_slice),
+        u_stride: w / 2,
+        v_plane: BufferStoreMut::Borrowed(v_slice),
+        v_stride: w / 2,
+        width: w,
+        height: h,
+    };
+    rgba_to_yuv420(
+        &mut planar,
+        rgba,
+        rgba_stride,
+        range,
+        matrix,
+        YuvConversionMode::Balanced,
+    )
+    .map_err(|err| format!("yuv rgba_to_yuv420 failed: {err:?}"))?;
+    Ok(out)
+}
+
+/// Cross-platform SIMD tightly packed I420 -> RGBA (BT.601 Limited, even dimensions).
 pub(crate) fn i420_to_rgba_bytes_pub(
     i420: &[u8],
     width: u32,
     height: u32,
 ) -> Result<Vec<u8>, String> {
-    win_impl::i420_to_rgba_bytes(i420, width, height)
+    i420_to_rgba_bytes_with_spec(
+        i420,
+        width,
+        height,
+        YuvRange::Limited,
+        YuvStandardMatrix::Bt601,
+    )
+}
+
+/// Cross-platform SIMD tightly packed I420 -> RGBA with explicit range and matrix.
+pub(crate) fn i420_to_rgba_bytes_with_spec(
+    i420: &[u8],
+    width: u32,
+    height: u32,
+    range: YuvRange,
+    matrix: YuvStandardMatrix,
+) -> Result<Vec<u8>, String> {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || (w & 1) != 0 || (h & 1) != 0 {
+        return Err(format!(
+            "I420 decode requires non-zero even dimensions, got {width}x{height}"
+        ));
+    }
+    let y_len = w * h;
+    let uv_len = (w / 2) * (h / 2);
+    if i420.len() < y_len + uv_len * 2 {
+        return Err(format!(
+            "I420 buffer truncated: expected {} bytes, got {}",
+            y_len + uv_len * 2,
+            i420.len()
+        ));
+    }
+    let planar = YuvPlanarImage {
+        y_plane: &i420[..y_len],
+        y_stride: width,
+        u_plane: &i420[y_len..y_len + uv_len],
+        u_stride: width / 2,
+        v_plane: &i420[y_len + uv_len..y_len + uv_len * 2],
+        v_stride: width / 2,
+        width,
+        height,
+    };
+    let mut rgba = vec![255u8; y_len * 4];
+    yuv420_to_rgba(&planar, &mut rgba, width * 4, range, matrix)
+        .map_err(|err| format!("yuv yuv420_to_rgba failed: {err:?}"))?;
+    Ok(rgba)
 }
 
 #[cfg(windows)]
@@ -478,10 +639,6 @@ mod win_impl {
     };
     use windows_sys::core::w;
     use xxhash_rust::xxh3::xxh3_64;
-    use yuvutils_rs::{
-        BufferStoreMut, YuvConversionMode, YuvPlanarImage, YuvPlanarImageMut, YuvRange,
-        YuvStandardMatrix, bgra_to_yuv420, rgba_to_yuv420, yuv420_to_rgba,
-    };
 
     const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
     const DWMWA_CLOAKED: u32 = 14;
@@ -1490,7 +1647,7 @@ mod win_impl {
         }
 
         /// Captures one passive frame, resizes with `fast_image_resize` SIMD, and converts
-        /// BGRA -> tight I420 with `yuvutils-rs` SIMD. Returns `CapturedVideoFrame::repeat`
+        /// BGRA -> tight I420 with `yuv` SIMD. Returns `CapturedVideoFrame::repeat`
         /// when neither screen pixels nor cursor changed.
         pub(super) fn capture_i420(
             &mut self,
@@ -1714,7 +1871,7 @@ mod win_impl {
             }
             self.last_hash = Some(hash);
 
-            // Zero-copy SIMD BGRA -> tightly packed I420 via `yuvutils-rs`.
+            // Zero-copy SIMD BGRA -> tightly packed I420 via `yuv`.
             let convert_started = Instant::now();
             let y_len = (dst_w as usize) * (dst_h as usize);
             let uv_len = y_len / 4;
@@ -1740,7 +1897,7 @@ mod win_impl {
                 YuvStandardMatrix::Bt601,
                 YuvConversionMode::Balanced,
             )
-            .map_err(|err| format!("yuvutils bgra_to_yuv420 failed: {err:?}"))?;
+            .map_err(|err| format!("yuv bgra_to_yuv420 failed: {err:?}"))?;
             let convert_ms =
                 u64::try_from(convert_started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
@@ -1768,110 +1925,7 @@ mod win_impl {
     }
 
     pub(super) fn bgra_to_i420_bytes(bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
-        let w = (width & !1).max(2);
-        let h = (height & !1).max(2);
-        if w != width || h != height {
-            return Err(format!("I420 conversion requires even dimensions, got {width}x{height}"));
-        }
-        let y_len = (w as usize) * (h as usize);
-        let uv_len = y_len / 4;
-        let mut out = vec![0u8; y_len + uv_len * 2];
-        let (y_slice, uv_rest) = out.split_at_mut(y_len);
-        let (u_slice, v_slice) = uv_rest.split_at_mut(uv_len);
-        let mut planar = YuvPlanarImageMut {
-            y_plane: BufferStoreMut::Borrowed(y_slice),
-            y_stride: w,
-            u_plane: BufferStoreMut::Borrowed(u_slice),
-            u_stride: w / 2,
-            v_plane: BufferStoreMut::Borrowed(v_slice),
-            v_stride: w / 2,
-            width: w,
-            height: h,
-        };
-        bgra_to_yuv420(
-            &mut planar,
-            bgra,
-            w * 4,
-            YuvRange::Limited,
-            YuvStandardMatrix::Bt601,
-            YuvConversionMode::Balanced,
-        )
-        .map_err(|err| format!("yuvutils bgra_to_yuv420 failed: {err:?}"))?;
-        Ok(out)
-    }
-
-    pub(super) fn rgba_to_i420_bytes(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
-        let w = (width & !1).max(2);
-        let h = (height & !1).max(2);
-        if w != width || h != height {
-            return Err(format!(
-                "I420 conversion requires even dimensions, got {width}x{height}"
-            ));
-        }
-        let y_len = (w as usize) * (h as usize);
-        let uv_len = y_len / 4;
-        let mut out = vec![0u8; y_len + uv_len * 2];
-        let (y_slice, uv_rest) = out.split_at_mut(y_len);
-        let (u_slice, v_slice) = uv_rest.split_at_mut(uv_len);
-        let mut planar = YuvPlanarImageMut {
-            y_plane: BufferStoreMut::Borrowed(y_slice),
-            y_stride: w,
-            u_plane: BufferStoreMut::Borrowed(u_slice),
-            u_stride: w / 2,
-            v_plane: BufferStoreMut::Borrowed(v_slice),
-            v_stride: w / 2,
-            width: w,
-            height: h,
-        };
-        rgba_to_yuv420(
-            &mut planar,
-            rgba,
-            w * 4,
-            YuvRange::Limited,
-            YuvStandardMatrix::Bt601,
-            YuvConversionMode::Balanced,
-        )
-        .map_err(|err| format!("yuvutils rgba_to_yuv420 failed: {err:?}"))?;
-        Ok(out)
-    }
-
-    pub(super) fn i420_to_rgba_bytes(i420: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
-        let w = width as usize;
-        let h = height as usize;
-        if w == 0 || h == 0 || (w & 1) != 0 || (h & 1) != 0 {
-            return Err(format!(
-                "I420 decode requires non-zero even dimensions, got {width}x{height}"
-            ));
-        }
-        let y_len = w * h;
-        let uv_len = (w / 2) * (h / 2);
-        if i420.len() < y_len + uv_len * 2 {
-            return Err(format!(
-                "I420 buffer truncated: expected {} bytes, got {}",
-                y_len + uv_len * 2,
-                i420.len()
-            ));
-        }
-        let planar = YuvPlanarImage {
-            y_plane: &i420[..y_len],
-            y_stride: width,
-            u_plane: &i420[y_len..y_len + uv_len],
-            u_stride: width / 2,
-            v_plane: &i420[y_len + uv_len..y_len + uv_len * 2],
-            v_stride: width / 2,
-            width,
-            height,
-        };
-        let mut rgba = vec![255u8; y_len * 4];
-        yuv420_to_rgba(
-            &planar,
-            &mut rgba,
-            width * 4,
-            YuvRange::Limited,
-            YuvStandardMatrix::Bt601,
-        )
-        .map_err(|err| format!("yuvutils yuv420_to_rgba failed: {err:?}"))?;
-        Ok(rgba)
+        super::bgra_to_i420_bytes(bgra, width, height)
     }
 
     // -----------------------------------------------------------------------
@@ -3396,7 +3450,8 @@ impl HybridSkydiveFrameSource {
         let (sw, sh) = decoded.dimensions();
         let (dw, dh) = scaled_even_dimensions(sw, sh, max_width, max_height);
         let image = if (dw, dh) != (sw, sh) {
-            image::imageops::resize(&decoded, dw, dh, ImageFilterType::Triangle)
+            deskdive::frame::resize_rgba(&decoded, dw, dh, ResizeFilter::FastBilinear)
+                .map_err(|err| format!("Failed resizing E1 observation: {err}"))?
         } else {
             decoded
         };
@@ -3681,9 +3736,8 @@ impl HybridSkydiveFrameSource {
 
         let (cw, ch) = composed_rgba.dimensions();
         let content_rect = layout.primary_content_rect();
-        #[cfg(windows)]
         if !authoritative {
-            let i420 = win_impl::rgba_to_i420_bytes(composed_rgba.as_raw(), cw, ch)?;
+            let i420 = rgba_to_i420_bytes_pub(composed_rgba.as_raw(), cw, ch)?;
             let mut frame = CapturedVideoFrame::i420(0, primary_bounds, cw, ch, i420)
                 .with_source_bounds(primary_bounds)
                 .with_content_rect(content_rect)
@@ -4764,23 +4818,23 @@ mod tests {
             let uv_len = y_len / 4;
             let (y_s, uv_rest) = i420.split_at_mut(y_len);
             let (u_s, v_s) = uv_rest.split_at_mut(uv_len);
-            let mut planar = yuvutils_rs::YuvPlanarImageMut {
-                y_plane: yuvutils_rs::BufferStoreMut::Borrowed(y_s),
+            let mut planar = yuv::YuvPlanarImageMut {
+                y_plane: yuv::BufferStoreMut::Borrowed(y_s),
                 y_stride: 1280,
-                u_plane: yuvutils_rs::BufferStoreMut::Borrowed(u_s),
+                u_plane: yuv::BufferStoreMut::Borrowed(u_s),
                 u_stride: 640,
-                v_plane: yuvutils_rs::BufferStoreMut::Borrowed(v_s),
+                v_plane: yuv::BufferStoreMut::Borrowed(v_s),
                 v_stride: 640,
                 width: 1280,
                 height: 720,
             };
-            yuvutils_rs::bgra_to_yuv420(
+            yuv::bgra_to_yuv420(
                 &mut planar,
                 &dst_bgra,
                 1280 * 4,
-                yuvutils_rs::YuvRange::Limited,
-                yuvutils_rs::YuvStandardMatrix::Bt601,
-                yuvutils_rs::YuvConversionMode::Balanced,
+                yuv::YuvRange::Limited,
+                yuv::YuvStandardMatrix::Bt601,
+                yuv::YuvConversionMode::Balanced,
             )
             .expect("yuv");
             full_convert_us.push(tc.elapsed().as_micros() as u64);
@@ -4949,5 +5003,170 @@ mod tests {
                 "Duration::ZERO TTL must disable ListMonitors caching"
             );
         }
+    }
+
+    #[test]
+    fn yuv08_roundtrip_even_odd_padded_stride_bt601_bt709_limited_full() {
+        // 1. Even dimensions with padded RGBA stride across BT.601/709 and Limited/Full range.
+        let (w, h) = (64u32, 48u32);
+        let pad_bytes = 24usize;
+        let stride = (w as usize) * 4 + pad_bytes;
+        let mut padded_rgba = vec![0xA5u8; stride * (h as usize)];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let off = y * stride + x * 4;
+                // Two saturated color quadrants (red & green) so BT.601 vs BT.709 and Limited vs Full diverge clearly.
+                let (r, g, b) = if x < (w as usize / 2) {
+                    (220u8, 40u8, 30u8)
+                } else {
+                    (30u8, 210u8, 60u8)
+                };
+                padded_rgba[off] = r;
+                padded_rgba[off + 1] = g;
+                padded_rgba[off + 2] = b;
+                padded_rgba[off + 3] = 255;
+            }
+        }
+
+        let specs = [
+            (YuvRange::Limited, YuvStandardMatrix::Bt601),
+            (YuvRange::Full, YuvStandardMatrix::Bt601),
+            (YuvRange::Limited, YuvStandardMatrix::Bt709),
+            (YuvRange::Full, YuvStandardMatrix::Bt709),
+        ];
+        let mut encoded_planes = Vec::new();
+        for (range, matrix) in specs {
+            let i420 = rgba_to_i420_bytes_with_spec(
+                &padded_rgba,
+                w,
+                h,
+                stride as u32,
+                range,
+                matrix,
+            )
+            .expect("rgba_to_i420 with padded stride");
+            let decoded = i420_to_rgba_bytes_with_spec(&i420, w, h, range, matrix)
+                .expect("i420_to_rgba roundtrip");
+            // Check interior pixels away from the vertical color seam.
+            let left_off = ((h as usize / 2) * (w as usize) + 8) * 4;
+            let right_off = ((h as usize / 2) * (w as usize) + (w as usize - 8)) * 4;
+            assert!(
+                decoded[left_off].abs_diff(220) <= 6
+                    && decoded[left_off + 1].abs_diff(40) <= 6
+                    && decoded[left_off + 2].abs_diff(30) <= 6
+                    && decoded[left_off + 3] == 255,
+                "left quadrant mismatch for {range:?}/{matrix:?}: {:?}",
+                &decoded[left_off..left_off + 4]
+            );
+            assert!(
+                decoded[right_off].abs_diff(30) <= 6
+                    && decoded[right_off + 1].abs_diff(210) <= 6
+                    && decoded[right_off + 2].abs_diff(60) <= 6
+                    && decoded[right_off + 3] == 255,
+                "right quadrant mismatch for {range:?}/{matrix:?}: {:?}",
+                &decoded[right_off..right_off + 4]
+            );
+            encoded_planes.push(i420);
+        }
+        // BT.601 Limited vs Full and BT.601 vs BT.709 must produce distinct YUV planes.
+        assert_ne!(encoded_planes[0], encoded_planes[1], "Limited vs Full must differ");
+        assert_ne!(encoded_planes[0], encoded_planes[2], "BT.601 vs BT.709 must differ");
+
+        // 2. Odd dimensions (63x47) with padded Y/U/V planar strides via yuv 0.8 directly.
+        let (ow, oh) = (63u32, 47u32);
+        let odd_rgba: Vec<u8> = (0..(ow * oh)).flat_map(|_| [40u8, 120u8, 200u8, 255u8]).collect();
+        let y_stride = ow + 17;
+        let uv_w = ow.div_ceil(2);
+        let uv_h = oh.div_ceil(2);
+        let uv_stride = uv_w + 9;
+        let mut y_plane = vec![0u8; (y_stride as usize) * (oh as usize)];
+        let mut u_plane = vec![0u8; (uv_stride as usize) * (uv_h as usize)];
+        let mut v_plane = vec![0u8; (uv_stride as usize) * (uv_h as usize)];
+        let mut odd_planar_mut = YuvPlanarImageMut {
+            y_plane: BufferStoreMut::Borrowed(&mut y_plane),
+            y_stride,
+            u_plane: BufferStoreMut::Borrowed(&mut u_plane),
+            u_stride: uv_stride,
+            v_plane: BufferStoreMut::Borrowed(&mut v_plane),
+            v_stride: uv_stride,
+            width: ow,
+            height: oh,
+        };
+        rgba_to_yuv420(
+            &mut odd_planar_mut,
+            &odd_rgba,
+            ow * 4,
+            YuvRange::Limited,
+            YuvStandardMatrix::Bt709,
+            YuvConversionMode::Balanced,
+        )
+        .expect("odd-dimension padded-stride rgba_to_yuv420");
+        let odd_planar = YuvPlanarImage {
+            y_plane: &y_plane,
+            y_stride,
+            u_plane: &u_plane,
+            u_stride: uv_stride,
+            v_plane: &v_plane,
+            v_stride: uv_stride,
+            width: ow,
+            height: oh,
+        };
+        let mut odd_back = vec![0u8; (ow as usize) * (oh as usize) * 4];
+        yuv420_to_rgba(
+            &odd_planar,
+            &mut odd_back,
+            ow * 4,
+            YuvRange::Limited,
+            YuvStandardMatrix::Bt709,
+        )
+        .expect("odd-dimension padded-stride yuv420_to_rgba");
+        // Verify last odd pixel (62, 46) roundtrips accurately.
+        let last = (((oh - 1) * ow + (ow - 1)) * 4) as usize;
+        assert!(
+            odd_back[last].abs_diff(40) <= 6
+                && odd_back[last + 1].abs_diff(120) <= 6
+                && odd_back[last + 2].abs_diff(200) <= 6
+                && odd_back[last + 3] == 255,
+            "odd corner pixel mismatch: {:?}",
+            &odd_back[last..last + 4]
+        );
+        // Tight I420 helper rejects odd dimensions cleanly instead of silently miscomputing chroma planes.
+        assert!(rgba_to_i420_bytes_pub(&odd_rgba, ow, oh).is_err());
+    }
+
+    #[test]
+    fn e1_decode_uses_fir_bilinear_and_scales_to_even_dimensions() {
+        let mut src = RgbaImage::new(300, 200);
+        for (x, y, px) in src.enumerate_pixels_mut() {
+            *px = image::Rgba([
+                if x < 150 { 240 } else { 20 },
+                if y < 100 { 220 } else { 30 },
+                100,
+                255,
+            ]);
+        }
+        let png = deskdive::frame::encode_png_rgba(
+            &src,
+            cua_contract::PngCompression::Fast,
+            cua_contract::PngFilter::Sub,
+        )
+        .expect("encode fast+sub PNG");
+        let obs = E1Observation {
+            observation_id: 7,
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                width: 300,
+                height: 200,
+            },
+            image: png,
+            monitors: Vec::new(),
+            active_window: None,
+            pointer: None,
+        };
+        let decoded = decode_e1_observation_rgba(&obs, 150, 100).expect("FIR E1 decode");
+        assert_eq!(decoded.image.dimensions(), (150, 100));
+        assert_eq!(decoded.image.get_pixel(10, 10).0, [240, 220, 100, 255]);
+        assert_eq!(decoded.image.get_pixel(140, 90).0, [20, 30, 100, 255]);
     }
 }

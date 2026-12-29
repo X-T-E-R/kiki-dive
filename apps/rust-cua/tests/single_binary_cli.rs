@@ -1182,8 +1182,9 @@ fn console_command_is_explicitly_opt_in_only() {
 }
 
 #[test]
-fn skydive_p3_p4_http_200_success_envelopes_never_echo_the_credential() {
+fn skydive_p3_p4_http_200_success_envelopes_preserve_projected_diagnostics_and_drop_unknown_fields() {
     let home = tempfile::tempdir().expect("temp home");
+    write_relay_skydive_config(home.path());
     let key = "cpr-sentinel-success-7f2a9c";
     let sentinel = "success-sentinel-91b0d4e7";
     let usage_fixture = HttpFixture::start(move |request| {
@@ -1229,8 +1230,8 @@ fn skydive_p3_p4_http_200_success_envelopes_never_echo_the_credential() {
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         assert!(output.status.success(), "usage failed: {stdout}{stderr}");
         for haystack in [&stdout, &stderr] {
-            assert!(!haystack.contains(sentinel), "usage output leaked sentinel: {haystack}");
             assert!(!haystack.contains(key), "usage output leaked key: {haystack}");
+            assert!(!haystack.contains("[REDACTED]"), "usage output mechanically redacted: {haystack}");
         }
         if json_mode {
             let value: serde_json::Value =
@@ -1243,11 +1244,9 @@ fn skydive_p3_p4_http_200_success_envelopes_never_echo_the_credential() {
             );
             let warning = &value["usage"]["sidebar_usage_warnings"][0];
             assert_eq!(warning["type"], "rate_limit_warning");
-            assert!(
-                warning["message"]
-                    .as_str()
-                    .is_some_and(|text| text.contains("[REDACTED]")),
-                "warning message must retain sanitized diagnostics: {warning}"
+            assert_eq!(
+                warning["message"],
+                "quota warning Bearer success-sentinel-91b0d4e7"
             );
             assert!(warning.get("digest").is_none(), "unknown nested field dropped: {warning}");
         } else {
@@ -1295,19 +1294,21 @@ fn skydive_p3_p4_http_200_success_envelopes_never_echo_the_credential() {
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         assert!(output.status.success(), "feedback failed: {stdout}{stderr}");
         for haystack in [&stdout, &stderr] {
-            assert!(!haystack.contains(sentinel), "feedback output leaked sentinel: {haystack}");
             assert!(!haystack.contains(key), "feedback output leaked key: {haystack}");
+            assert!(!haystack.contains("[REDACTED]"), "feedback output mechanically redacted: {haystack}");
         }
+        let expected_status = format!("rejected: Bearer {sentinel}");
         if json_mode {
             let value: serde_json::Value =
                 serde_json::from_str(stdout.trim()).expect("feedback emits JSON");
             assert_eq!(value["submitted"], false);
-            let status = value["status"].as_str().expect("status retained");
-            assert!(status.contains("rejected"), "status kept: {status}");
-            assert!(status.contains("[REDACTED]"), "status sanitized: {status}");
+            assert_eq!(value["status"], expected_status);
         } else {
             assert!(stdout.contains("submitted"), "plain status retained: {stdout}");
-            assert!(stdout.contains("[REDACTED]"), "plain output sanitized: {stdout}");
+            assert!(
+                stdout.contains(&expected_status),
+                "plain output preserves status verbatim: {stdout}"
+            );
         }
     }
 }

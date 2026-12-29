@@ -189,6 +189,16 @@ pub enum FrameEncoding {
     RgbaRaw,
 }
 
+/// Optional server-side visual overlay painted onto the final observed raster
+/// before encoding. Omitted / `None` preserves zero-decode PNG passthrough.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObserveOverlay {
+    #[default]
+    None,
+    Grid,
+}
+
 /// Options controlling `observe(binding, options)`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ObserveOptions {
@@ -247,6 +257,9 @@ pub struct WireObservedFrame {
     pub pointer: Option<(i32, i32)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_window_title: Option<String>,
+    /// Visual overlay already painted server-side onto `bytes` before encoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_overlay: Option<ObserveOverlay>,
 }
 
 impl From<ObservedFrame> for WireObservedFrame {
@@ -259,6 +272,7 @@ impl From<ObservedFrame> for WireObservedFrame {
             bytes: frame.bytes.to_vec(),
             pointer: frame.pointer,
             active_window_title: frame.active_window_title,
+            applied_overlay: None,
         }
     }
 }
@@ -748,10 +762,7 @@ impl From<cua_screen_wire::StreamFrameError> for DeviceError {
 /// Monotonic wall-clock timestamp helper in Unix milliseconds.
 #[must_use]
 pub fn now_unix_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
+    cua_contract::now_unix_ms()
 }
 
 /// True when `display_name` is empty or one of the auto-generated Android phone

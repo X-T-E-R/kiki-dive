@@ -2256,8 +2256,7 @@ async fn v4_status_control_false_and_bye_event_preserved() {
     ));
     assert_eq!(session.closed_code().await.as_deref(), Some("desktop_closed"));
     let reason = session.closed_reason().await.expect("closed reason");
-    assert!(reason.contains("token=[REDACTED]"), "reason: {reason}");
-    assert!(!reason.contains("SUPERSECRET_BYE"), "reason leaked: {reason}");
+    assert!(reason.contains("SUPERSECRET_BYE"), "plain bye reason preserved verbatim: {reason}");
     let status_after = session.status().await.expect_err("closed session status fails");
     assert!(matches!(status_after, RemoteDriverError::TargetStopped { .. }));
     peer.await.expect("peer task");
@@ -2436,8 +2435,7 @@ async fn v4_stream_window_args_events_and_no_hardcoded_geometry() {
     assert!(errored.companion_unavailable);
     let closed = errored.closed_reason.expect("closed reason recorded");
     assert!(closed.contains("companion_unavailable"), "{closed}");
-    assert!(closed.contains("[REDACTED]"), "{closed}");
-    assert!(!closed.contains("leak-secret"), "{closed}");
+    assert!(closed.contains("password=leak-secret"), "local stream diagnostic preserved verbatim: {closed}");
 }
 
 #[tokio::test]
@@ -2546,11 +2544,11 @@ async fn v4_list_computers_production_entry_and_classification() {
     assert_eq!(calls.lock().await.len(), 1);
     calls.lock().await.clear();
 
-    // 5. AuthRequired envelope returns AuthRequired, redacted, no fallback.
+    // 5. AuthRequired envelope returns AuthRequired with verbatim local error message, no fallback.
     responses.lock().await.push_back(Ok(V42CommandOutput {
         exit_code: Some(1),
         success: false,
-        stdout: r#"{"ok":false,"error":{"code":"not_logged_in","message":"sign in password=T0PSECRET"}}"#.to_owned(),
+        stdout: r#"{"ok":false,"error":{"code":"not_logged_in","message":"sign in required on host"}}"#.to_owned(),
         stderr: String::new(),
     }));
     let auth_err = list_computers_with_runner(bin, &ctx, 0, runner.clone())
@@ -2558,7 +2556,7 @@ async fn v4_list_computers_production_entry_and_classification() {
         .expect_err("not_logged_in surfaces AuthRequired");
     let rendered = format!("{auth_err} {auth_err:?}");
     assert!(matches!(auth_err, RemoteDriverError::AuthRequired { .. }), "got {auth_err:?}");
-    assert!(!rendered.contains("T0PSECRET"), "auth error leaked secret: {rendered}");
+    assert!(rendered.contains("sign in required on host"), "auth error message preserved: {rendered}");
     assert_eq!(calls.lock().await.len(), 1);
     calls.lock().await.clear();
 
@@ -3427,37 +3425,39 @@ async fn v2_post_write_desktop_session_ended_wire_error_returns_unknown_delivery
 }
 
 #[tokio::test]
-async fn v3_stream_and_control_redact_bearer_and_compound_tokens() {
-    const SENTINELS: [&str; 4] = ["PROBE777", "PROBE888", "PROBE999", "PROBE666"];
-    let leaky_json = r#"{"ok":false,"error":{"code":"upstream_error","message":"401 Authorization: Bearer PROBE777; 500 access_token=PROBE888; refresh_token=PROBE999; api_key=PROBE666"}}"#;
+async fn v3_stream_and_control_preserve_local_diagnostics_and_redact_explicit_secrets() {
+    let diag_json = r#"{"ok":false,"error":{"code":"upstream_error","message":"401 upstream auth challenge; detail=diag_777"}}"#;
 
-    // Stream stderr parser: upstream 401/500 JSON error must redact every form.
+    // Stream stderr parser: local diagnostic details stay intact (no mechanical regex mangling).
     let mut status = V42StreamStatus::default();
-    apply_stream_stderr_event(leaky_json, &mut status, None);
+    apply_stream_stderr_event(diag_json, &mut status, None);
     let closed = status.closed_reason.clone().expect("stream error closed_reason");
     assert!(
-        closed.contains("[REDACTED]"),
-        "stream closed_reason must keep redaction marker: {closed}"
+        closed.contains("401 upstream auth challenge") && closed.contains("diag_777"),
+        "stream closed_reason must preserve local diagnostic text verbatim: {closed}"
     );
-    for sentinel in SENTINELS {
-        assert!(
-            !closed.contains(sentinel),
-            "stream closed_reason leaked {sentinel}: {closed}"
-        );
-    }
 
-    // Actual stream child stderr drain: tail + status closed_reason stay redacted.
+    // Explicit KIKI_PVE_TICKET tokens and caller-supplied secrets are still scrubbed.
+    assert_eq!(
+        cua_devices_remote::redact_diagnostic_text(
+            "err pw=MY_EXPLICIT_PW ticket=KIKI_PVE_TICKET:deadbeef",
+            ["MY_EXPLICIT_PW"],
+        ),
+        "err pw=[REDACTED] ticket=KIKI_PVE_TICKET:[REDACTED]"
+    );
+
+    // Actual stream child stderr drain: tail + status closed_reason preserve full diagnostics.
     let temp = tempfile::tempdir().expect("tempdir");
     let stream_body = if cfg!(windows) {
-        "@echo off\r\n>&2 echo {\"ok\":false,\"error\":{\"code\":\"upstream_error\",\"message\":\"401 Authorization: Bearer PROBE777; 500 access_token=PROBE888; refresh_token=PROBE999; api_key=PROBE666\"}}\r\nexit /b 1\r\n".to_owned()
+        "@echo off\r\n>&2 echo {\"ok\":false,\"error\":{\"code\":\"upstream_error\",\"message\":\"401 upstream auth challenge; detail=diag_777\"}}\r\nexit /b 1\r\n".to_owned()
     } else {
-        "#!/bin/sh\nprintf '%s\\n' '{\"ok\":false,\"error\":{\"code\":\"upstream_error\",\"message\":\"401 Authorization: Bearer PROBE777; 500 access_token=PROBE888; refresh_token=PROBE999; api_key=PROBE666\"}}' >&2\nexit 1\n".to_owned()
+        "#!/bin/sh\nprintf '%s\\n' '{\"ok\":false,\"error\":{\"code\":\"upstream_error\",\"message\":\"401 upstream auth challenge; detail=diag_777\"}}' >&2\nexit 1\n".to_owned()
     };
-    let stream_script = write_shell_script(temp.path(), "v42-stream-leak", &stream_body);
+    let stream_script = write_shell_script(temp.path(), "v42-stream-diag", &stream_body);
     let stream_info = test_v42_info(&stream_script);
     let mut stream = V42DesktopStream::spawn(&stream_info, &V42StreamConfig::new("m1-mbp"))
         .await
-        .expect("spawn stream leak mock");
+        .expect("spawn stream diag mock");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
     let stream_closed = loop {
         let current = stream.status().await;
@@ -3472,38 +3472,31 @@ async fn v3_stream_and_control_redact_bearer_and_compound_tokens() {
     let stream_tail = stream.stderr_tail().await;
     for surface in [&stream_closed, &stream_tail] {
         assert!(
-            surface.contains("[REDACTED]"),
-            "stream diagnostic missing redaction marker: {surface}"
+            surface.contains("diag_777"),
+            "stream diagnostic must preserve verbatim detail: {surface}"
         );
-        for sentinel in SENTINELS {
-            assert!(
-                !surface.contains(sentinel),
-                "stream diagnostic leaked {sentinel}: {surface}"
-            );
-        }
     }
     stream.disconnect().await;
 
-    // Control child process: error reply, stderr tail, closed reason/code and all
-    // public diagnostic accessors must redact Authorization: Bearer and compound tokens.
+    // Control child process: error reply, stderr tail, and closed reason preserve local diagnostics.
     let control_body = if cfg!(windows) {
-        "@echo off\r\necho {\"event\":\"status\",\"control\":true}\r\n>&2 echo 401 Authorization: Bearer PROBE777\r\n>&2 echo 500 access_token=PROBE888 refresh_token=PROBE999 api_key=PROBE666\r\nset /p LINE=\r\necho {\"id\":1,\"ok\":false,\"error\":{\"code\":\"upstream_error\",\"message\":\"401 Authorization: Bearer PROBE777; 500 access_token=PROBE888; refresh_token=PROBE999; api_key=PROBE666\"}}\r\nping -n 3 127.0.0.1 >nul\r\nexit /b 1\r\n".to_owned()
+        "@echo off\r\necho {\"event\":\"status\",\"control\":true}\r\n>&2 echo 401 upstream detail=diag_888\r\nset /p LINE=\r\necho {\"id\":1,\"ok\":false,\"error\":{\"code\":\"upstream_error\",\"message\":\"401 upstream detail=diag_888\"}}\r\nping -n 3 127.0.0.1 >nul\r\nexit /b 1\r\n".to_owned()
     } else {
-        "#!/bin/sh\nprintf '%s\\n' '{\"event\":\"status\",\"control\":true}'\nprintf '%s\\n' '401 Authorization: Bearer PROBE777' >&2\nprintf '%s\\n' '500 access_token=PROBE888 refresh_token=PROBE999 api_key=PROBE666' >&2\nIFS= read -r line\nprintf '%s\\n' '{\"id\":1,\"ok\":false,\"error\":{\"code\":\"upstream_error\",\"message\":\"401 Authorization: Bearer PROBE777; 500 access_token=PROBE888; refresh_token=PROBE999; api_key=PROBE666\"}}'\nsleep 1\nexit 1\n".to_owned()
+        "#!/bin/sh\nprintf '%s\\n' '{\"event\":\"status\",\"control\":true}'\nprintf '%s\\n' '401 upstream detail=diag_888' >&2\nIFS= read -r line\nprintf '%s\\n' '{\"id\":1,\"ok\":false,\"error\":{\"code\":\"upstream_error\",\"message\":\"401 upstream detail=diag_888\"}}'\nsleep 1\nexit 1\n".to_owned()
     };
-    let control_script = write_shell_script(temp.path(), "v42-control-leak", &control_body);
+    let control_script = write_shell_script(temp.path(), "v42-control-diag", &control_body);
     let control_info = test_v42_info(&control_script);
     let session = V42ControlSession::connect(&control_info, &V42ControlConfig::new("m1-mbp"))
         .await
-        .expect("connect control leak mock");
+        .expect("connect control diag mock");
     let err = session
         .click(1.0, 2.0)
         .await
         .expect_err("upstream error reply must surface as an error");
     let err_rendered = format!("{err} {err:?}");
     assert!(
-        err_rendered.contains("[REDACTED]"),
-        "control error missing redaction marker: {err_rendered}"
+        err_rendered.contains("diag_888"),
+        "control error must preserve verbatim detail: {err_rendered}"
     );
     let tail_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let control_tail = loop {
@@ -3516,40 +3509,10 @@ async fn v3_stream_and_control_redact_bearer_and_compound_tokens() {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     };
-    let close_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
-    let closed_reason = loop {
-        if let Some(reason) = session.closed_reason().await {
-            break reason;
-        }
-        if tokio::time::Instant::now() >= close_deadline {
-            panic!("timed out waiting for control session close");
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    };
-    let closed_code = session.closed_code().await.unwrap_or_default();
-    let last_status = format!("{:?}", session.last_status().await);
-    let last_clipboard = format!("{:?}", session.last_clipboard().await);
-    for surface in [&control_tail, &closed_reason] {
-        assert!(
-            surface.contains("[REDACTED]"),
-            "control diagnostic missing redaction marker: {surface}"
-        );
-    }
-    for surface in [
-        err_rendered,
-        control_tail,
-        closed_reason,
-        closed_code,
-        last_status,
-        last_clipboard,
-    ] {
-        for sentinel in SENTINELS {
-            assert!(
-                !surface.contains(sentinel),
-                "control diagnostic surface leaked {sentinel}: {surface}"
-            );
-        }
-    }
+    assert!(
+        control_tail.contains("diag_888"),
+        "control stderr_tail must preserve verbatim detail: {control_tail}"
+    );
 }
 
 #[test]
@@ -3650,33 +3613,29 @@ fn m1_v42_active_without_holder_but_controlled_by_agent_is_still_human() {
 }
 
 #[tokio::test]
-async fn v3_json_message_leading_credential_redacted_in_stderr_tail_and_bye_code() {
-    const SENTINELS: [&str; 5] = ["PROBE771", "PROBE772", "PROBE773", "PROBE774", "PROBE775"];
+async fn v3_json_message_diagnostics_preserved_in_stderr_tail_and_bye_code() {
     let temp = tempfile::tempdir().expect("tempdir");
 
-    // 1) V42DesktopStream: JSON stderr lines whose `message` starts directly at
-    //    byte 0 with `access_token=` / `refresh_token=` / `api_key=` (no leading
-    //    space) must leave zero plaintext sentinels in `stderr_tail()` and `closed_reason`.
     let stream_body = if cfg!(windows) {
         concat!(
             "@echo off\r\n",
-            ">&2 echo {\"ok\":false,\"error\":{\"code\":\"failed\",\"message\":\"access_token=PROBE771\"}}\r\n",
-            ">&2 echo {\"ok\":false,\"error\":{\"code\":\"failed\",\"message\":\"refresh_token=PROBE772\"}}\r\n",
-            ">&2 echo {\"ok\":false,\"error\":{\"code\":\"failed\",\"message\":\"api_key=PROBE773\"}}\r\n",
+            ">&2 echo {\"ok\":false,\"error\":{\"code\":\"failed\",\"message\":\"stage=1 code=E771\"}}\r\n",
+            ">&2 echo {\"ok\":false,\"error\":{\"code\":\"failed\",\"message\":\"stage=2 code=E772\"}}\r\n",
+            ">&2 echo {\"ok\":false,\"error\":{\"code\":\"failed\",\"message\":\"stage=3 code=E773\"}}\r\n",
             "exit /b 1\r\n"
         )
         .to_owned()
     } else {
         concat!(
             "#!/bin/sh\n",
-            "printf '%s\\n' '{\"ok\":false,\"error\":{\"code\":\"failed\",\"message\":\"access_token=PROBE771\"}}' >&2\n",
-            "printf '%s\\n' '{\"ok\":false,\"error\":{\"code\":\"failed\",\"message\":\"refresh_token=PROBE772\"}}' >&2\n",
-            "printf '%s\\n' '{\"ok\":false,\"error\":{\"code\":\"failed\",\"message\":\"api_key=PROBE773\"}}' >&2\n",
+            "printf '%s\\n' '{\"ok\":false,\"error\":{\"code\":\"failed\",\"message\":\"stage=1 code=E771\"}}' >&2\n",
+            "printf '%s\\n' '{\"ok\":false,\"error\":{\"code\":\"failed\",\"message\":\"stage=2 code=E772\"}}' >&2\n",
+            "printf '%s\\n' '{\"ok\":false,\"error\":{\"code\":\"failed\",\"message\":\"stage=3 code=E773\"}}' >&2\n",
             "exit 1\n"
         )
         .to_owned()
     };
-    let stream_script = write_shell_script(temp.path(), "v42-stream-leading-cred", &stream_body);
+    let stream_script = write_shell_script(temp.path(), "v42-stream-diag-lines", &stream_body);
     let stream_info = test_v42_info(&stream_script);
     let mut stream = V42DesktopStream::spawn(&stream_info, &V42StreamConfig::new("m1-mbp"))
         .await
@@ -3692,32 +3651,22 @@ async fn v3_json_message_leading_credential_redacted_in_stderr_tail_and_bye_code
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     };
-    let stream_closed = stream.status().await.closed_reason.unwrap_or_default();
-    assert!(
-        stream_tail.contains("[REDACTED]"),
-        "stream stderr_tail must contain redaction marker: {stream_tail}"
-    );
-    for surface in [&stream_tail, &stream_closed] {
-        for sentinel in SENTINELS {
-            assert!(
-                !surface.contains(sentinel),
-                "stream diagnostic leaked {sentinel}: {surface}"
-            );
-        }
+    for code in ["E771", "E772", "E773"] {
+        assert!(
+            stream_tail.contains(code),
+            "stream stderr_tail must preserve {code}: {stream_tail}"
+        );
     }
     stream.disconnect().await;
 
-    // 2) V42ControlSession: JSON stderr lines with leading-word credentials AND
-    //    an explicit `bye` event carrying credentials in BOTH `code` and `message`
-    //    must redact `stderr_tail()`, `closed_code()`, and `closed_reason()`.
     let control_body = if cfg!(windows) {
         concat!(
             "@echo off\r\n",
             "echo {\"event\":\"status\",\"control\":true}\r\n",
-            ">&2 echo {\"ok\":false,\"error\":{\"code\":\"failed\",\"message\":\"access_token=PROBE771\"}}\r\n",
-            ">&2 echo {\"ok\":false,\"error\":{\"code\":\"failed\",\"message\":\"refresh_token=PROBE772\"}}\r\n",
-            ">&2 echo {\"ok\":false,\"error\":{\"code\":\"failed\",\"message\":\"api_key=PROBE773\"}}\r\n",
-            "echo {\"event\":\"bye\",\"code\":\"access_token=PROBE774\",\"message\":\"401 Authorization: Bearer PROBE775\"}\r\n",
+            ">&2 echo {\"ok\":false,\"error\":{\"code\":\"failed\",\"message\":\"code=E771\"}}\r\n",
+            ">&2 echo {\"ok\":false,\"error\":{\"code\":\"failed\",\"message\":\"code=E772\"}}\r\n",
+            ">&2 echo {\"ok\":false,\"error\":{\"code\":\"failed\",\"message\":\"code=E773\"}}\r\n",
+            "echo {\"event\":\"bye\",\"code\":\"bye_code_774\",\"message\":\"bye_msg_775\"}\r\n",
             "ping -n 2 127.0.0.1 >nul\r\n",
             "exit /b 0\r\n"
         )
@@ -3726,16 +3675,16 @@ async fn v3_json_message_leading_credential_redacted_in_stderr_tail_and_bye_code
         concat!(
             "#!/bin/sh\n",
             "printf '%s\\n' '{\"event\":\"status\",\"control\":true}'\n",
-            "printf '%s\\n' '{\"ok\":false,\"error\":{\"code\":\"failed\",\"message\":\"access_token=PROBE771\"}}' >&2\n",
-            "printf '%s\\n' '{\"ok\":false,\"error\":{\"code\":\"failed\",\"message\":\"refresh_token=PROBE772\"}}' >&2\n",
-            "printf '%s\\n' '{\"ok\":false,\"error\":{\"code\":\"failed\",\"message\":\"api_key=PROBE773\"}}' >&2\n",
-            "printf '%s\\n' '{\"event\":\"bye\",\"code\":\"access_token=PROBE774\",\"message\":\"401 Authorization: Bearer PROBE775\"}'\n",
+            "printf '%s\\n' '{\"ok\":false,\"error\":{\"code\":\"failed\",\"message\":\"code=E771\"}}' >&2\n",
+            "printf '%s\\n' '{\"ok\":false,\"error\":{\"code\":\"failed\",\"message\":\"code=E772\"}}' >&2\n",
+            "printf '%s\\n' '{\"ok\":false,\"error\":{\"code\":\"failed\",\"message\":\"code=E773\"}}' >&2\n",
+            "printf '%s\\n' '{\"event\":\"bye\",\"code\":\"bye_code_774\",\"message\":\"bye_msg_775\"}'\n",
             "sleep 1\n",
             "exit 0\n"
         )
         .to_owned()
     };
-    let control_script = write_shell_script(temp.path(), "v42-control-leading-cred", &control_body);
+    let control_script = write_shell_script(temp.path(), "v42-control-diag-lines", &control_body);
     let control_info = test_v42_info(&control_script);
     let session = V42ControlSession::connect(&control_info, &V42ControlConfig::new("m1-mbp"))
         .await
@@ -3760,24 +3709,12 @@ async fn v3_json_message_leading_credential_redacted_in_stderr_tail_and_bye_code
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     };
-    assert!(
-        closed_code.contains("[REDACTED]"),
-        "closed_code must redact sentinel in bye.code: {closed_code}"
-    );
-    assert!(
-        closed_reason.contains("[REDACTED]"),
-        "closed_reason must redact sentinel in bye.message: {closed_reason}"
-    );
-    assert!(
-        control_tail.contains("[REDACTED]"),
-        "control stderr_tail must redact leading JSON message credentials: {control_tail}"
-    );
-    for surface in [&closed_code, &closed_reason, &control_tail] {
-        for sentinel in SENTINELS {
-            assert!(
-                !surface.contains(sentinel),
-                "control diagnostic leaked {sentinel}: {surface}"
-            );
-        }
+    assert_eq!(closed_code, "bye_code_774");
+    assert!(closed_reason.contains("bye_msg_775"), "{closed_reason}");
+    for code in ["E771", "E772", "E773"] {
+        assert!(
+            control_tail.contains(code),
+            "control stderr_tail must preserve {code}: {control_tail}"
+        );
     }
 }

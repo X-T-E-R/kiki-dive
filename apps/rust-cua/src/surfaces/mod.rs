@@ -9,7 +9,6 @@
 pub mod camera;
 pub mod local;
 pub mod phone;
-pub mod phone_stream;
 pub mod plan;
 pub mod remote;
 pub mod router;
@@ -64,6 +63,12 @@ pub struct SurfaceAssemblyContext {
     pub phone_adapter: Option<Arc<cua_targets::AndroidPhoneAdapter>>,
     pub wireless_phones: Vec<String>,
     pub remote_enabled: bool,
+    /// Optional explicit native `cua-devices` runtime; when `None`, assembly falls back
+    /// to `crate::resident_daemon::shared_device_runtime_for_config(config_path)` before probing.
+    pub device_runtime: Option<Arc<cua_devices::DeviceRuntime>>,
+    /// Optional explicit configuration file path (`--config <path>`) used to resolve the
+    /// matching Android `PhoneRuntimeHandle` when no in-process resident runtime is provided.
+    pub config_path: Option<PathBuf>,
     pub remote_providers: Option<Vec<Arc<cua_targets::UuRemoteBusClient>>>,
     pub remote_bus_dir_override: Option<PathBuf>,
 }
@@ -159,8 +164,14 @@ pub async fn assemble_surface_router(
 ) -> Result<Arc<SurfaceRouter>, String> {
     plan.validate()?;
 
-    let mut shared_phone: Option<Arc<cua_targets::AndroidPhoneAdapter>> = ctx.phone_adapter.clone();
-    let mut phone_discovery_attempted = shared_phone.is_some();
+    let shared_device_runtime: Option<Arc<cua_devices::DeviceRuntime>> = ctx
+        .device_runtime
+        .clone()
+        .or_else(|| {
+            crate::resident_daemon::shared_device_runtime_for_config(ctx.config_path.as_deref())
+        });
+    let mut shared_phone_runtime: Option<phone::PhoneRuntimeHandle> = None;
+    let mut phone_discovery_attempted = false;
     let mut shared_remote_providers: Option<Vec<Arc<cua_targets::UuRemoteBusClient>>> =
         ctx.remote_providers.clone();
     let mut slots = Vec::with_capacity(plan.tiles.len());
@@ -269,23 +280,35 @@ pub async fn assemble_surface_router(
                 } else {
                     if !phone_discovery_attempted {
                         phone_discovery_attempted = true;
-                        if let Some(discovered) = cua_targets::AndroidPhoneAdapter::discover() {
-                            shared_phone = Some(Arc::new(
-                                discovered.with_wireless_addresses(ctx.wireless_phones.clone()),
-                            ));
+                        let runtime = shared_device_runtime
+                            .as_ref()
+                            .map(|rt| phone::PhoneRuntimeHandle::InProcess(Arc::clone(rt)))
+                            .unwrap_or_else(|| {
+                                phone::PhoneRuntimeHandle::attach_or_local_for_config(
+                                    ctx.config_path.as_deref(),
+                                )
+                            });
+                        if ctx.phone_adapter.is_some()
+                            || phone::build_unified_phone_adapter_if_available(
+                                runtime.clone(),
+                                ctx.wireless_phones.clone(),
+                            )
+                            .is_some()
+                        {
+                            shared_phone_runtime = Some(runtime);
                         }
                     }
-                    if let Some(ref adapter) = shared_phone {
+                    if let Some(ref runtime) = shared_phone_runtime {
                         let interval = Duration::from_millis(
                             tile.poll_interval_ms
                                 .unwrap_or(phone::DEFAULT_PHONE_POLL_INTERVAL_MS),
                         );
                         (
-                            Arc::new(AndroidPhoneSource::spawn(
+                            Arc::new(AndroidPhoneSource::spawn_with_runtime(
                                 src_ref,
                                 tile.label.clone(),
                                 rotation,
-                                Arc::clone(adapter),
+                                runtime.clone(),
                                 interval,
                                 requested_read_only,
                             )?),
@@ -317,69 +340,88 @@ pub async fn assemble_surface_router(
                         true,
                     )
                 } else {
-                    let providers = match &shared_remote_providers {
-                        Some(list) => list.clone(),
-                        None => {
-                            let list = if let Some(bus_dir) = ctx.remote_bus_dir_override.as_deref()
-                            {
-                                cua_targets::discover_healthy_providers(
-                                    bus_dir,
-                                    Duration::from_millis(
-                                        cua_targets::DEFAULT_BUS_HEALTH_TIMEOUT_MS,
-                                    ),
-                                    cancel.child_token(),
-                                )
-                                .await
-                            } else {
-                                cua_targets::discover_default_healthy_providers(
-                                    Duration::from_millis(
-                                        cua_targets::DEFAULT_BUS_HEALTH_TIMEOUT_MS,
-                                    ),
-                                    cancel.child_token(),
-                                )
-                                .await
-                            };
-                            shared_remote_providers = Some(list.clone());
-                            list
-                        }
-                    };
                     let explicit_id = plan::strip_prefix_ascii_ci(src_ref, "remote:")
                         .map(str::trim)
                         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
                         .map(ToOwned::to_owned);
-                    if let Some(chosen_client) =
-                        select_remote_provider(&providers, explicit_id.as_deref(), &cancel).await
+                    let interval = Duration::from_millis(
+                        tile.poll_interval_ms
+                            .unwrap_or(remote::DEFAULT_REMOTE_POLL_INTERVAL_MS)
+                            .max(1),
+                    );
+                    if let Some(ref runtime) = shared_device_runtime
+                        && let Some(native_target_key) =
+                            select_native_remote_target(runtime, explicit_id.as_deref())
                     {
-                        let interval = Duration::from_millis(
-                            tile.poll_interval_ms
-                                .unwrap_or(remote::DEFAULT_REMOTE_POLL_INTERVAL_MS)
-                                .max(1),
-                        );
                         (
-                            Arc::new(RemoteTargetSource::spawn(
+                            Arc::new(RemoteTargetSource::spawn_from_device_runtime(
                                 src_ref,
                                 tile.label.clone(),
                                 rotation,
-                                chosen_client,
-                                explicit_id,
+                                Arc::clone(runtime),
+                                Some(native_target_key),
                                 interval,
                                 requested_read_only,
                             )),
                             requested_read_only,
                         )
                     } else {
-                        (
-                            Arc::new(OfflineStubSource::new(
-                                &redacted_ref,
-                                SurfaceKind::RemoteDesktop,
-                                tile.label.clone(),
-                                format!(
-                                    "no healthy kiki.cua.provider.v1 remote provider found for tile {:?}",
-                                    tile.id
-                                ),
-                            )),
-                            true,
-                        )
+                        let providers = match &shared_remote_providers {
+                            Some(list) => list.clone(),
+                            None => {
+                                let list =
+                                    if let Some(bus_dir) = ctx.remote_bus_dir_override.as_deref() {
+                                        cua_targets::discover_healthy_providers(
+                                            bus_dir,
+                                            Duration::from_millis(
+                                                cua_targets::DEFAULT_BUS_HEALTH_TIMEOUT_MS,
+                                            ),
+                                            cancel.child_token(),
+                                        )
+                                        .await
+                                    } else {
+                                        cua_targets::discover_default_healthy_providers(
+                                            Duration::from_millis(
+                                                cua_targets::DEFAULT_BUS_HEALTH_TIMEOUT_MS,
+                                            ),
+                                            cancel.child_token(),
+                                        )
+                                        .await
+                                    };
+                                shared_remote_providers = Some(list.clone());
+                                list
+                            }
+                        };
+                        if let Some(chosen_client) =
+                            select_remote_provider(&providers, explicit_id.as_deref(), &cancel)
+                                .await
+                        {
+                            (
+                                Arc::new(RemoteTargetSource::spawn(
+                                    src_ref,
+                                    tile.label.clone(),
+                                    rotation,
+                                    chosen_client,
+                                    explicit_id,
+                                    interval,
+                                    requested_read_only,
+                                )),
+                                requested_read_only,
+                            )
+                        } else {
+                            (
+                                Arc::new(OfflineStubSource::new(
+                                    &redacted_ref,
+                                    SurfaceKind::RemoteDesktop,
+                                    tile.label.clone(),
+                                    format!(
+                                        "no usable native remote target or healthy kiki.cua.provider.v1 provider found for tile {:?}",
+                                        tile.id
+                                    ),
+                                )),
+                                true,
+                            )
+                        }
                     }
                 }
             } else if plan::strip_prefix_ascii_ci(src_ref, "camera:").is_some() {
@@ -468,6 +510,43 @@ fn resolve_authorized_monitor<'a>(
     monitors
         .iter()
         .find(|m| m.id.eq_ignore_ascii_case(selector))
+}
+
+fn is_usable_native_remote(record: &cua_devices::TargetRecord) -> bool {
+    remote::is_remote_desktop_kind(record.kind)
+        && record.presence != cua_devices::TargetPresence::Offline
+        && (record.presence == cua_devices::TargetPresence::Online
+            || matches!(
+                record.connection.phase,
+                cua_devices::ConnectionPhase::Ready
+                    | cua_devices::ConnectionPhase::Verifying
+                    | cua_devices::ConnectionPhase::Degraded
+            ))
+}
+
+fn select_native_remote_target(
+    runtime: &cua_devices::DeviceRuntime,
+    explicit_target: Option<&str>,
+) -> Option<String> {
+    let snapshot = runtime.snapshot(&cua_devices::CatalogScope::default());
+    if let Some(target_id) = explicit_target {
+        return snapshot
+            .records
+            .iter()
+            .find(|r| {
+                is_usable_native_remote(r)
+                    && (r.key == target_id || r.aliases.iter().any(|alias| alias == target_id))
+            })
+            .map(|r| r.key.clone());
+    }
+    snapshot
+        .records
+        .iter()
+        .find(|r| {
+            is_usable_native_remote(r) && r.connection.phase == cua_devices::ConnectionPhase::Ready
+        })
+        .or_else(|| snapshot.records.iter().find(|r| is_usable_native_remote(r)))
+        .map(|r| r.key.clone())
 }
 
 async fn select_remote_provider(
@@ -919,7 +998,7 @@ pub fn decode_image_bytes_to_rgba(bytes: &[u8]) -> Result<RgbaImage, String> {
 }
 
 /// Converts RGBA8 bytes to tightly packed I420 (BT.601 limited range) for OpenH264.
-/// Delegates directly to `native_capture`'s SIMD `yuvutils-rs` converter on Windows;
+/// Delegates directly to `native_capture`'s SIMD `yuv` converter on Windows;
 /// on other targets callers fall back cleanly to `VideoPixelFormat::Rgb24`.
 pub fn rgba_to_i420(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
     let w = width as usize;

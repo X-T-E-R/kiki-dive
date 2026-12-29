@@ -765,52 +765,50 @@ mod tests {
     }
 
     #[test]
-    fn session_recorder_trace_round_trips_redacted_lines() {
+    fn session_recorder_trace_round_trips_verbatim_lines() {
         use super::super::recorder::{SessionMeta, SessionRecorder};
         use serde_json::json;
 
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("live.jsonl");
+        let long_detail = format!("中文诊断路径 C:\\用户\\项目\\日志 {} 尾哨兵", "a".repeat(520));
+        let full_url = "https://gateway.example.test/v1/skydive?account_id=acct_9f2c8b1e4a7d6c5b3a2f1e0d&trace=中文";
         let rec = SessionRecorder::start_trace_file(
             &path,
             SessionMeta::default(),
-            vec!["my-live-secret-1234".to_owned()],
+            vec!["unused-legacy-arg-1234".to_owned()],
         )
         .expect("start trace");
         rec.record_inbound(&json!({
             "type": "computer.commands",
-            "api_key": "my-live-secret-1234",
-            "Authorization": "Bearer abcdef123456",
+            "url": full_url,
+            "account_id": "acct_9f2c8b1e4a7d6c5b3a2f1e0d",
             "nested": {
-                "token": "nested-secret",
-                "text": "sk-test-secret-1234567890"
+                "detail": long_detail,
+                "arguments": { "path": "C:\\测试目录\\截图.png", "code": 123456 }
             }
         }));
         rec.record_outbound(&json!({
-            "type": "computer.command.results",
-            "results": [{"output": "cpr-outbound-secret-999"}]
+            "type": "tool.result.submit",
+            "call_id": "call_1",
+            "status": "succeeded",
+            "output": { "raw_json": {"error": {"message": "上游 500 完整报错", "trace_id": "tr_1234567890abcdef12345678"}} }
         }));
         rec.finalize(json!({ "ok": true })).expect("finalize trace");
 
         let text = std::fs::read_to_string(&path).expect("read trace");
-        for forbidden in [
-            "my-live-secret-1234",
-            "abcdef123456",
-            "sk-test-secret-1234567890",
-            "nested-secret",
-            "cpr-outbound-secret-999",
-        ] {
-            assert!(!text.contains(forbidden), "trace leaked {forbidden:?}");
-        }
-        assert!(text.contains("[REDACTED]"));
+        assert!(!text.contains("[REDACTED]"), "local trace must not mechanically redact: {text}");
+        assert!(text.contains(full_url));
+        assert!(text.contains("上游 500 完整报错"));
+
         let (lines_total, events) = load_inbound_events_from_trace(&path).expect("load trace");
         assert_eq!(lines_total, 2);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event["type"], "computer.commands");
-        assert_eq!(events[0].event["api_key"], "[REDACTED]");
-        assert_eq!(events[0].event["Authorization"], "[REDACTED]");
-        assert_eq!(events[0].event["nested"]["token"], "[REDACTED]");
-        assert_eq!(events[0].event["nested"]["text"], "[REDACTED]");
+        assert_eq!(events[0].event["url"], full_url);
+        assert_eq!(events[0].event["account_id"], "acct_9f2c8b1e4a7d6c5b3a2f1e0d");
+        assert_eq!(events[0].event["nested"]["detail"], long_detail);
+        assert_eq!(events[0].event["nested"]["arguments"]["path"], "C:\\测试目录\\截图.png");
     }
 
     #[test]

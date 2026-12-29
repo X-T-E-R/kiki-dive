@@ -1,0 +1,14 @@
+{
+  "name": "kiki-dive",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Kiki Dive plugin — device runtime IPC transport and service",
+  "scripts": {
+    "bundle:msgpack": "node scripts/bundle-msgpack.mjs",
+    "check:msgpack": "node scripts/bundle-msgpack.mjs --check"
+  },
+  "dependencies": {
+    "@msgpack/msgpack": "3.1.3"
+  }
+}

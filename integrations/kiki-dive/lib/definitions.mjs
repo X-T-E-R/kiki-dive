@@ -1023,12 +1023,12 @@ export const DIVE_SETTINGS_SCHEMA = {
       takeoverThresholdPx: {
         type: 'number',
         title: 'Human takeover mouse threshold (px)',
-        description: 'Physical mouse displacement in pixels that engages auto-yield when autoYield is true (falls back to 48 when autoYield is true without a positive value; inactive when autoYield is false).',
-        default: 0,
+        description: 'Physical mouse displacement in pixels that engages auto-yield when autoYield is true (explicit 0 disables deadband filtering while keeping autoYield active; omitted defaults to 48; inactive when autoYield is false).',
+        default: 48,
         localizations: {
           'zh-CN': {
             title: '人工接管鼠标位移阈值 (px)',
-            description: '仅在自动让行开启时生效的物理鼠标位移阈值；开启但未提供正数时回退 48 px，关闭自动让行时恒为 0 不触发。',
+            description: '仅在自动让行开启时生效的物理鼠标位移阈值；显式填 0 关闭死区过滤但保持自动让行开启，缺省回退 48 px，关闭自动让行时不触发。',
           },
         },
       },
@@ -1049,10 +1049,17 @@ export function normalizeDiveSettings(raw = {}) {
     ? Math.min(3840, Math.max(640, Math.round(rawMaxW)))
     : 1280;
 
-  const hasExplicitTakeoverThreshold = src.takeoverThresholdPx !== undefined && src.takeoverThresholdPx !== null;
-  const hasExplicitDeadband = src.deadbandPx !== undefined && src.deadbandPx !== null;
-  const rawThreshold = Number(hasExplicitTakeoverThreshold ? src.takeoverThresholdPx : src.deadbandPx);
-  const configuredThreshold = Number.isFinite(rawThreshold)
+  const hasExplicitTakeoverThreshold = src.takeoverThresholdPx !== undefined
+    && src.takeoverThresholdPx !== null
+    && src.takeoverThresholdPx !== '';
+  const hasExplicitDeadband = src.deadbandPx !== undefined
+    && src.deadbandPx !== null
+    && src.deadbandPx !== '';
+  const rawThreshold = hasExplicitTakeoverThreshold
+    ? Number(src.takeoverThresholdPx)
+    : (hasExplicitDeadband ? Number(src.deadbandPx) : NaN);
+  const hasValidExplicitThreshold = (hasExplicitTakeoverThreshold || hasExplicitDeadband) && Number.isFinite(rawThreshold);
+  const configuredThreshold = hasValidExplicitThreshold
     ? Math.min(2000, Math.max(0, Math.round(rawThreshold)))
     : 0;
   const explicitAutoYield = parseOptionalBoolean(src.autoYield);
@@ -1068,7 +1075,7 @@ export function normalizeDiveSettings(raw = {}) {
     autoYield = true;
   }
   const effectiveTakeoverThresholdPx = autoYield
-    ? (configuredThreshold > 0 ? configuredThreshold : DEFAULT_AUTO_YIELD_THRESHOLD_PX)
+    ? (hasValidExplicitThreshold ? configuredThreshold : DEFAULT_AUTO_YIELD_THRESHOLD_PX)
     : 0;
   const takeoverThresholdPx = effectiveTakeoverThresholdPx;
 

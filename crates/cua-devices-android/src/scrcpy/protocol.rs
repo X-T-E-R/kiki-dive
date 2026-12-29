@@ -115,11 +115,23 @@ impl ScrcpyLaunchConfig {
         }
     }
 
-    /// Configuration for active interactive control (still keeps `power_on = false` unless explicitly enabled).
+    /// Video-only preview configuration (`control = false, power_on = false, clipboard_autosync = false`)
+    /// for cold read-only observation without opening a control socket.
+    #[must_use]
+    pub fn video_only_preview() -> Self {
+        Self {
+            control: false,
+            ..Self::read_only_preview()
+        }
+    }
+
+    /// Configuration for active interactive control (`control = true, power_on = false, clipboard_autosync = false`).
     #[must_use]
     pub fn active_control() -> Self {
         Self {
-            clipboard_autosync: true,
+            control: true,
+            power_on: false,
+            clipboard_autosync: false,
             ..Self::read_only_preview()
         }
     }
@@ -195,6 +207,9 @@ pub enum ControlMsgType {
     SetClipboard = 9,
     SetDisplayPower = 10,
     RotateDevice = 11,
+    UhidCreate = 12,
+    UhidInput = 13,
+    UhidDestroy = 14,
     ResetVideo = 17,
 }
 
@@ -264,15 +279,42 @@ pub const fn pointer_id_for_slot(pointer_slot: u8) -> i64 {
     }
 }
 
-/// Encodes scrcpy `INJECT_TOUCH_EVENT` (32 bytes, big-endian).
+/// Encodes normalized touch pressure `p` in `[0.0, 1.0]` to scrcpy's unsigned 16-bit
+/// fixed-point format (`min(65535, floor(clamp(p, 0, 1) * 65536))`).
+///
+/// Matches scrcpy v4.0 `util.Binary.floatToU16FixedPoint`: `0.5 -> 0x8000`, `1.0 -> 0xFFFF`,
+/// `0.0` or non-finite -> `0`.
 #[must_use]
-pub fn encode_inject_touch_event(
+pub fn pressure_to_q16(pressure: f32) -> u16 {
+    if !pressure.is_finite() || pressure <= 0.0 {
+        return 0;
+    }
+    if pressure >= 1.0 {
+        return u16::MAX;
+    }
+    let scaled = (f64::from(pressure) * 65_536.0).floor();
+    if scaled >= 65_535.0 {
+        u16::MAX
+    } else if scaled <= 0.0 {
+        0
+    } else {
+        scaled as u16
+    }
+}
+
+/// Encodes scrcpy `INJECT_TOUCH_EVENT` (32 bytes, big-endian) with explicit Q16 pressure.
+///
+/// Release actions (`Up` / `Cancel`) ALWAYS encode `pressure = 0` and `buttons = 0`.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn encode_inject_touch_event_with_pressure(
     action: TouchAction,
     pointer_slot: u8,
     x: i32,
     y: i32,
     screen_width: u32,
     screen_height: u32,
+    pressure_q16: u16,
     buttons: i32,
 ) -> [u8; 32] {
     let sw = screen_width.clamp(1, u16::MAX as u32) as u16;
@@ -281,7 +323,7 @@ pub fn encode_inject_touch_event(
     let py = y.clamp(0, (sh as i32).saturating_sub(1));
     let is_release = matches!(action, TouchAction::Up | TouchAction::Cancel);
     let pointer_id = pointer_id_for_slot(pointer_slot);
-    let pressure: u16 = if is_release { 0 } else { 0xFFFF };
+    let pressure: u16 = if is_release { 0 } else { pressure_q16 };
     let action_button: i32 = if matches!(action, TouchAction::Down | TouchAction::Up) {
         1
     } else {
@@ -307,6 +349,30 @@ pub fn encode_inject_touch_event(
     buf[24..28].copy_from_slice(&action_button.to_be_bytes());
     buf[28..32].copy_from_slice(&effective_buttons.to_be_bytes());
     buf
+}
+
+/// Encodes scrcpy `INJECT_TOUCH_EVENT` (32 bytes, big-endian) with protocol baseline pressure
+/// (`0xFFFF` on contact, `0` on release).
+#[must_use]
+pub fn encode_inject_touch_event(
+    action: TouchAction,
+    pointer_slot: u8,
+    x: i32,
+    y: i32,
+    screen_width: u32,
+    screen_height: u32,
+    buttons: i32,
+) -> [u8; 32] {
+    encode_inject_touch_event_with_pressure(
+        action,
+        pointer_slot,
+        x,
+        y,
+        screen_width,
+        screen_height,
+        u16::MAX,
+        buttons,
+    )
 }
 
 /// Encodes scrcpy `INJECT_SCROLL_EVENT` (21 bytes, big-endian).
@@ -369,6 +435,13 @@ pub fn encode_back_or_screen_on(action: KeyAction) -> [u8; 2] {
 #[must_use]
 pub fn encode_set_display_power(on: bool) -> [u8; 2] {
     [ControlMsgType::SetDisplayPower as u8, u8::from(on)]
+}
+
+/// Encodes scrcpy `GET_CLIPBOARD` (2 bytes: `[8, copy_key]`).
+/// `copy_key = 0` reads current clipboard without simulating Ctrl+C (`COPY_KEY_NONE`).
+#[must_use]
+pub fn encode_get_clipboard(copy_key: u8) -> [u8; 2] {
+    [ControlMsgType::GetClipboard as u8, copy_key]
 }
 
 /// Encodes a 1-byte parameterless control message (`ROTATE_DEVICE`, `RESET_VIDEO`, etc.).
