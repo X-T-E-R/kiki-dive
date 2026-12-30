@@ -12,6 +12,7 @@ import {
   validateOperatorTaskContract,
 } from './definitions.mjs';
 import { createOperatorMcpPool, createStderrCollector, createUtf8StreamCollector } from './operator-mcp-client.mjs';
+import { PREREQUISITE_VERSION, resolveNeutralTargetSpec } from './prerequisite-installer.mjs';
 
 export { createOperatorMcpPool };
 
@@ -49,6 +50,8 @@ const OPERATOR_PRE_ADMISSION_ERRORS = new Set([
   'config_mismatch',
   'model_route_unconfigured',
   'engine_unavailable',
+  'browser_owned_by_kiki_host',
+  'attached_owner_write_requires_device_ipc',
   'budget_unsupported',
   'busy',
   'desktop_busy',
@@ -114,17 +117,24 @@ function platformBinaryNames(hostPlatform) {
 }
 
 /**
- * Probe for the kikidive standalone CLI binary in strict priority order:
- * 1) explicit cliBinaryPath setting
- * 2) env.KIKI_DIVE_CLI_BIN / env.RUSTCUA_CLI_BIN
- * 3) PATH directories
- * 4) ~/.kikidive/bin, $XDG_BIN_HOME / ~/.local/bin (Unix/Linux/macOS), and ~/.cargo/bin
- * 5) repo-relative target/{release,debug}
+ * Probe for the kikidive standalone CLI binary in unified §6.3 priority order:
+ * 1) explicit cliBinaryPath setting (if non-empty and broken, fails loudly — NEVER silently falls back to PATH)
+ * 2) explicit env override (KIKI_DIVE_CLI_BIN / RUSTCUA_CLI_BIN)
+ * 3) Kiki Desktop/SEA bundled `native/<target>/runtime/kikidive[.exe]`
+ * 4) Kiki managed prerequisite path (`managedCliBinaryPath` or `<dataDir>/runtime/<version>/<target>/kikidive[.exe]`)
+ * 5) independent user install (`~/.kikidive/bin`, Unix `$XDG_BIN_HOME` / `~/.local/bin`, `~/.cargo/bin`)
+ * 6) PATH directories
+ * 7) repo-relative target/{release,debug}
  */
 export function probeDiveCliBinary({
   binaryPath = '',
+  managedBinaryPath = '',
+  bundledRuntimeDir = '',
+  kikiHome = '',
+  dataDir = '',
   env = process.env,
   hostPlatform = process.platform,
+  hostArch = process.arch,
   homeDir = os.homedir(),
   repoRoot = REPO_ROOT,
   exists = existsSync,
@@ -145,8 +155,23 @@ export function probeDiveCliBinary({
     return null;
   };
 
-  const explicitHit = checkCandidate(binaryPath, 'setting');
-  if (explicitHit) return explicitHit;
+  const trimmedExplicit = typeof binaryPath === 'string' ? binaryPath.trim() : '';
+  if (trimmedExplicit) {
+    const explicitHit = checkCandidate(trimmedExplicit, 'setting');
+    if (explicitHit) return explicitHit;
+    // §6.3 hard rule: an explicit broken cliBinaryPath MUST report an explicit error
+    // rather than silently falling back to PATH or another binary.
+    return {
+      found: false,
+      path: '',
+      source: null,
+      explicitInvalid: true,
+      explicitPath: trimmedExplicit,
+      errorCode: 'explicit_cli_binary_invalid',
+      errorMessage: `Explicit cliBinaryPath "${trimmedExplicit}" does not exist or is not a regular file.`,
+      searched,
+    };
+  }
 
   for (const envKey of ['KIKI_DIVE_CLI_BIN', 'RUSTCUA_CLI_BIN']) {
     const hit = checkCandidate(env?.[envKey], 'env');
@@ -154,14 +179,70 @@ export function probeDiveCliBinary({
   }
 
   const names = platformBinaryNames(hostPlatform);
+  const targetSpec = resolveNeutralTargetSpec(hostPlatform, hostArch);
+  const targetTriple = targetSpec?.target || '';
 
-  for (const dir of splitPathEnv(env, hostPlatform)) {
+  // 3) Kiki Desktop/SEA bundled native/<target>/runtime/kikidive[.exe]
+  const bundledDirs = [];
+  if (typeof bundledRuntimeDir === 'string' && bundledRuntimeDir.trim()) {
+    bundledDirs.push(bundledRuntimeDir.trim());
+  }
+  if (typeof env?.KIKI_DIVE_BUNDLED_RUNTIME_DIR === 'string' && env.KIKI_DIVE_BUNDLED_RUNTIME_DIR.trim()) {
+    bundledDirs.push(env.KIKI_DIVE_BUNDLED_RUNTIME_DIR.trim());
+  }
+  if (targetTriple) {
+    for (const rootVar of [env?.KIKI_BUNDLED_NATIVE_DIR, env?.KIKI_NATIVE_DIR]) {
+      if (typeof rootVar === 'string' && rootVar.trim()) {
+        bundledDirs.push(path.join(rootVar.trim(), targetTriple, 'runtime'));
+      }
+    }
+    for (const hostRoot of [env?.KIKI_RESOURCES_DIR, env?.KIKI_APP_ROOT]) {
+      if (typeof hostRoot === 'string' && hostRoot.trim()) {
+        bundledDirs.push(path.join(hostRoot.trim(), 'native', targetTriple, 'runtime'));
+      }
+    }
+  }
+  for (const dir of bundledDirs) {
     for (const name of names) {
-      const hit = checkCandidate(path.join(dir, name), 'path');
+      const hit = checkCandidate(path.join(dir, name), 'bundled');
       if (hit) return hit;
     }
   }
 
+  // 4) Kiki managed prerequisite path (`managedCliBinaryPath` + `<dataDir>/runtime/<version>/<target>/`)
+  const trimmedManaged = typeof managedBinaryPath === 'string' ? managedBinaryPath.trim() : '';
+  if (trimmedManaged) {
+    // Prefer complete sibling `<dirname>/runtime/<version>/<target>/kikidive[.exe]` bundle when present
+    if (targetTriple) {
+      const managedBundleDir = path.join(path.dirname(trimmedManaged), 'runtime', PREREQUISITE_VERSION, targetTriple);
+      for (const name of names) {
+        const hit = checkCandidate(path.join(managedBundleDir, name), 'managed');
+        if (hit) return hit;
+      }
+    }
+    const managedHit = checkCandidate(trimmedManaged, 'managed');
+    if (managedHit) return managedHit;
+  }
+  if (targetTriple) {
+    const managedRoots = [];
+    if (typeof dataDir === 'string' && dataDir.trim()) {
+      managedRoots.push(path.join(dataDir.trim(), 'runtime', PREREQUISITE_VERSION, targetTriple));
+    }
+    const effectiveKikiHome = (typeof kikiHome === 'string' && kikiHome.trim())
+      ? kikiHome.trim()
+      : (typeof env?.KIKI_HOME === 'string' && env.KIKI_HOME.trim() ? env.KIKI_HOME.trim() : '');
+    if (effectiveKikiHome) {
+      managedRoots.push(path.join(effectiveKikiHome, 'plugins', 'data', 'kiki-dive', 'runtime', PREREQUISITE_VERSION, targetTriple));
+    }
+    for (const dir of managedRoots) {
+      for (const name of names) {
+        const hit = checkCandidate(path.join(dir, name), 'managed');
+        if (hit) return hit;
+      }
+    }
+  }
+
+  // 5) Independent user install (~/.kikidive/bin, Unix $XDG_BIN_HOME / ~/.local/bin, ~/.cargo/bin)
   const xdgBinHome = hostPlatform !== 'win32' && typeof env?.XDG_BIN_HOME === 'string' && env.XDG_BIN_HOME.trim()
     ? env.XDG_BIN_HOME.trim()
     : '';
@@ -183,6 +264,15 @@ export function probeDiveCliBinary({
     }
   }
 
+  // 6) PATH directories
+  for (const dir of splitPathEnv(env, hostPlatform)) {
+    for (const name of names) {
+      const hit = checkCandidate(path.join(dir, name), 'path');
+      if (hit) return hit;
+    }
+  }
+
+  // 7) Repo-relative target/{release,debug}
   if (typeof repoRoot === 'string' && repoRoot.trim()) {
     for (const profile of ['release', 'debug']) {
       for (const name of names) {
@@ -199,6 +289,24 @@ export function resolveDiveCliBinaryPath(options = {}) {
   return probeDiveCliBinary(options).path;
 }
 
+export const KIKI_DIVE_FORBID_STANDALONE_EGO_ENV = 'KIKI_DIVE_FORBID_STANDALONE_EGO';
+export const MANAGED_BROWSER_OWNER_CAPABILITY = 'managed_browser_owner.v1';
+
+export function withForbidStandaloneEgoEnv(env = process.env) {
+  return {
+    ...(env && typeof env === 'object' ? env : {}),
+    [KIKI_DIVE_FORBID_STANDALONE_EGO_ENV]: '1',
+  };
+}
+
+export function hasManagedBrowserOwnerCapability(statusPayload) {
+  if (!statusPayload || typeof statusPayload !== 'object') return false;
+  const list = Array.isArray(statusPayload.operator_capabilities)
+    ? statusPayload.operator_capabilities
+    : (Array.isArray(statusPayload.status?.operator_capabilities) ? statusPayload.status.operator_capabilities : null);
+  return Array.isArray(list) && list.includes(MANAGED_BROWSER_OWNER_CAPABILITY);
+}
+
 export function buildDiveDaemonStatusArgs({ ipcEndpoint = '' } = {}) {
   const args = ['--json'];
   const trimmedEndpoint = typeof ipcEndpoint === 'string' ? ipcEndpoint.trim() : '';
@@ -209,7 +317,7 @@ export function buildDiveDaemonStatusArgs({ ipcEndpoint = '' } = {}) {
   return args;
 }
 
-export function buildDiveDaemonStartArgs({ ipcEndpoint = '', configPath = '' } = {}) {
+export function buildDiveDaemonStartArgs({ ipcEndpoint = '', configPath = '', managed = false, lease = false } = {}) {
   const args = ['--json'];
   const trimmedConfig = typeof configPath === 'string' ? configPath.trim() : '';
   if (trimmedConfig) {
@@ -220,6 +328,27 @@ export function buildDiveDaemonStartArgs({ ipcEndpoint = '', configPath = '' } =
     args.push('--ipc-endpoint', trimmedEndpoint);
   }
   args.push('daemon', 'start');
+  if (managed) args.push('--managed');
+  if (lease) args.push('--lease');
+  return args;
+}
+
+export function buildDiveDaemonAttachArgs({ runtimeInstance = '', ipcEndpoint = '', configPath = '', json = true } = {}) {
+  const args = [];
+  if (json) args.push('--json');
+  const trimmedConfig = typeof configPath === 'string' ? configPath.trim() : '';
+  if (trimmedConfig) {
+    args.push('--config', trimmedConfig);
+  }
+  const trimmedEndpoint = typeof ipcEndpoint === 'string' ? ipcEndpoint.trim() : '';
+  if (trimmedEndpoint) {
+    args.push('--ipc-endpoint', trimmedEndpoint);
+  }
+  args.push('daemon', 'attach');
+  const trimmedInst = typeof runtimeInstance === 'string' ? runtimeInstance.trim() : '';
+  if (trimmedInst) {
+    args.push('--runtime-instance', trimmedInst);
+  }
   return args;
 }
 
@@ -237,9 +366,14 @@ const defaultDaemonStartInFlight = new Map();
 
 function resolveDiveCliBinaryWithBridgeFallback({
   binaryPath = '',
+  managedBinaryPath = '',
+  bundledRuntimeDir = '',
+  kikiHome = '',
+  dataDir = '',
   bridgeBinaryPath = '',
   env = process.env,
   hostPlatform = process.platform,
+  hostArch = process.arch,
   homeDir = os.homedir(),
   repoRoot = REPO_ROOT,
   exists = existsSync,
@@ -247,15 +381,20 @@ function resolveDiveCliBinaryWithBridgeFallback({
 } = {}) {
   let probe = probeDiveCliBinary({
     binaryPath,
+    managedBinaryPath,
+    bundledRuntimeDir,
+    kikiHome,
+    dataDir,
     env,
     hostPlatform,
+    hostArch,
     homeDir,
     repoRoot,
     exists,
     stat,
   });
 
-  if (!probe.found && typeof bridgeBinaryPath === 'string' && bridgeBinaryPath.trim()) {
+  if (!probe.found && !probe.explicitInvalid && typeof bridgeBinaryPath === 'string' && bridgeBinaryPath.trim()) {
     const bridgeDir = path.dirname(bridgeBinaryPath.trim());
     for (const name of platformBinaryNames(hostPlatform)) {
       const sibling = path.join(bridgeDir, name);
@@ -311,9 +450,14 @@ export async function ensureDiveDaemonStarted({
   ipcEndpoint = '',
   configPath = '',
   binaryPath = '',
+  managedBinaryPath = '',
+  bundledRuntimeDir = '',
+  kikiHome = '',
+  dataDir = '',
   bridgeBinaryPath = '',
   env = process.env,
   hostPlatform = process.platform,
+  hostArch = process.arch,
   homeDir = os.homedir(),
   repoRoot = REPO_ROOT,
   timeoutMs = 20_000,
@@ -329,9 +473,14 @@ export async function ensureDiveDaemonStarted({
 
   const probe = resolveDiveCliBinaryWithBridgeFallback({
     binaryPath,
+    managedBinaryPath,
+    bundledRuntimeDir,
+    kikiHome,
+    dataDir,
     bridgeBinaryPath,
     env,
     hostPlatform,
+    hostArch,
     homeDir,
     repoRoot,
     exists,
@@ -339,10 +488,19 @@ export async function ensureDiveDaemonStarted({
   });
 
   if (!probe.found) {
+    if (probe.explicitInvalid) {
+      return {
+        ok: false,
+        code: probe.errorCode || 'explicit_cli_binary_invalid',
+        binaryPath: probe.explicitPath,
+        message: probe.errorMessage,
+        searchedCandidates: probe.searched,
+      };
+    }
     return {
       ok: false,
       code: 'cli_binary_not_found',
-      message: 'Kiki Dive CLI binary (kikidive) is not installed; cannot auto-start resident daemon. Install kikidive into PATH or ~/.kikidive/bin and run `kikidive daemon start --json`.',
+      message: 'Kiki Dive CLI binary (kikidive) is not installed; cannot auto-start resident daemon. Install kikidive via Kiki prerequisite installer or place it in ~/.kikidive/bin.',
       searchedCandidates: probe.searched,
     };
   }
@@ -373,7 +531,7 @@ export async function ensureDiveDaemonStarted({
           stdio: ['ignore', 'pipe', 'pipe'],
           windowsHide: true,
           shell: false,
-          env,
+          env: withForbidStandaloneEgoEnv(env),
         });
       } catch (spawnErr) {
         resolve({
@@ -479,6 +637,508 @@ export async function ensureDiveDaemonStarted({
 }
 
 /**
+ * Managed lazy starter with `attach lease` (§6.3 / W-2 contract):
+ * Spawns `kikidive --json daemon start --managed --lease`, reads the first JSON receipt line,
+ * and keeps `stdin` open until `leaseHandle.detach()` is invoked on plugin deactivate/dispose.
+ */
+export async function startManagedDiveDaemonWithLease({
+  ipcEndpoint = '',
+  configPath = '',
+  binaryPath = '',
+  managedBinaryPath = '',
+  bundledRuntimeDir = '',
+  kikiHome = '',
+  dataDir = '',
+  bridgeBinaryPath = '',
+  env = process.env,
+  hostPlatform = process.platform,
+  hostArch = process.arch,
+  homeDir = os.homedir(),
+  repoRoot = REPO_ROOT,
+  timeoutMs = 20_000,
+  signal = null,
+  spawnProcess = spawn,
+  exists = existsSync,
+  stat = statSync,
+  inFlightMap = null,
+} = {}) {
+  if (signal?.aborted) {
+    return { ok: false, code: 'aborted', aborted: true, message: 'Aborted before starting managed daemon.' };
+  }
+  const probe = resolveDiveCliBinaryWithBridgeFallback({
+    binaryPath,
+    managedBinaryPath,
+    bundledRuntimeDir,
+    kikiHome,
+    dataDir,
+    bridgeBinaryPath,
+    env,
+    hostPlatform,
+    hostArch,
+    homeDir,
+    repoRoot,
+    exists,
+    stat,
+  });
+  if (!probe.found) {
+    return {
+      ok: false,
+      code: probe.explicitInvalid ? 'explicit_cli_binary_invalid' : 'cli_not_found',
+      binaryPath: '',
+      searched: probe.searched,
+      message: probe.explicitInvalid
+        ? (probe.errorMessage || `Configured cliBinaryPath "${binaryPath}" does not exist or is not an executable file.`)
+        : 'kikidive binary was not found. Install the prerequisite binary or configure cliBinaryPath.',
+    };
+  }
+  const effectiveEndpoint = typeof ipcEndpoint === 'string' && ipcEndpoint.trim()
+    ? ipcEndpoint.trim()
+    : (typeof env?.RUSTCUA_IPC_ENDPOINT === 'string' && env.RUSTCUA_IPC_ENDPOINT.trim()
+      ? env.RUSTCUA_IPC_ENDPOINT.trim()
+      : '');
+  const effectiveConfigPath = typeof configPath === 'string' ? configPath.trim() : '';
+  const singleFlightMap = inFlightMap instanceof Map ? inFlightMap : defaultDaemonStartInFlight;
+  const flightKey = `managed-lease\0${hostPlatform === 'win32' ? probe.path.toLowerCase() : probe.path}\0${effectiveEndpoint}\0${effectiveConfigPath}`;
+
+  let flight = singleFlightMap.get(flightKey);
+  if (!flight) {
+    const argv = buildDiveDaemonStartArgs({
+      ipcEndpoint: effectiveEndpoint,
+      configPath: effectiveConfigPath,
+      managed: true,
+      lease: true,
+    });
+    const parsedTimeout = timeoutMs === null ? 0 : Number(timeoutMs);
+    const effectiveTimeoutMs = (timeoutMs === null || parsedTimeout === 0)
+      ? 0
+      : (Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? Math.round(parsedTimeout) : 20_000);
+
+    const flightState = {
+      activeWaiters: 0,
+      allCancelled: false,
+      leaseHandle: null,
+      settled: false,
+      onLeaseOrphaned: null,
+      promise: null,
+    };
+
+    flightState.promise = new Promise((resolve) => {
+      let child;
+      try {
+        child = spawnProcess(probe.path, argv, {
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true,
+          shell: false,
+          env: withForbidStandaloneEgoEnv(env),
+        });
+      } catch (spawnErr) {
+        flightState.settled = true;
+        resolve({
+          ok: false,
+          code: 'service_unavailable',
+          binaryPath: probe.path,
+          ipcEndpoint: effectiveEndpoint,
+          message: `Failed to start managed Kiki Dive daemon (${spawnErr?.message || String(spawnErr)}).`,
+        });
+        return;
+      }
+      if (!child) {
+        flightState.settled = true;
+        resolve({
+          ok: false,
+          code: 'service_unavailable',
+          binaryPath: probe.path,
+          ipcEndpoint: effectiveEndpoint,
+          message: 'Failed to start managed Kiki Dive daemon (process handle unavailable).',
+        });
+        return;
+      }
+
+      let settled = false;
+      let detached = false;
+      let stdoutBuf = '';
+      const stderrStream = createStderrCollector();
+
+      const detach = () => {
+        if (detached) return;
+        detached = true;
+        try {
+          child.stdin?.end?.();
+        } catch {}
+      };
+
+      const leaseHandle = {
+        detach,
+        isAlive: () => !detached && child.exitCode === null && !child.killed,
+        child,
+      };
+      flightState.leaseHandle = leaseHandle;
+
+      const finish = (payload) => {
+        if (settled) return;
+        settled = true;
+        flightState.settled = true;
+        if (timer) clearTimeout(timer);
+        if (payload?.ok && payload.leaseHandle && (flightState.activeWaiters <= 0 || flightState.allCancelled)) {
+          // Every waiter cancelled before receipt arrived: release lease immediately to avoid leaking stdin!
+          payload.leaseHandle.detach();
+        }
+        resolve(payload);
+      };
+
+      const timer = effectiveTimeoutMs > 0
+        ? setTimeout(() => {
+            detach();
+            killProcessTree(child, hostPlatform, spawnProcess);
+            finish({
+              ok: false,
+              code: 'service_unavailable',
+              binaryPath: probe.path,
+              ipcEndpoint: effectiveEndpoint,
+              message: `Timed out starting managed Kiki Dive daemon after ${effectiveTimeoutMs}ms.`,
+            });
+          }, effectiveTimeoutMs)
+        : null;
+      timer?.unref?.();
+
+      const tryParseReceiptLine = (text, isClose = false) => {
+        const nlIdx = text.indexOf('\n');
+        const candidate = nlIdx >= 0 ? text.slice(0, nlIdx).trim() : (isClose ? text.trim() : '');
+        if (!candidate) return null;
+        return parseDiveCliJsonOutput(candidate);
+      };
+
+      const buildOkPayload = (parsed) => ({
+        ok: true,
+        binaryPath: probe.path,
+        ipcEndpoint: parsed.ipc_endpoint || effectiveEndpoint,
+        pid: Number.isInteger(parsed.pid) ? parsed.pid : null,
+        runtimeInstance: parsed.runtime_instance || null,
+        authoritativeDeviceRuntimeInstance: parsed.authoritative_device_runtime_instance || null,
+        lifecycleMode: parsed.lifecycle_mode || 'managed',
+        deviceEndpoint: parsed.device_endpoint || parsed.device_ipc_endpoint || null,
+        deviceOwnerMode: parsed.device_owner_mode || null,
+        startedByCaller: Boolean(parsed.started_by_caller),
+        managed: true,
+        receipt: parsed,
+        leaseHandle,
+      });
+
+      child.stdout?.on('data', (chunk) => {
+        if (settled) return;
+        stdoutBuf += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+        const parsed = tryParseReceiptLine(stdoutBuf, false);
+        if (parsed && typeof parsed === 'object') {
+          if (parsed.ok === false) {
+            detach();
+            finish({
+              ok: false,
+              code: parsed.code || 'service_unavailable',
+              binaryPath: probe.path,
+              ipcEndpoint: effectiveEndpoint,
+              receipt: parsed,
+              message: parsed.message || parsed.detail || 'Managed daemon start returned error receipt.',
+            });
+            return;
+          }
+          child.unref?.();
+          finish(buildOkPayload(parsed));
+        }
+      });
+
+      child.stderr?.on('data', (chunk) => {
+        stderrStream.append(chunk);
+      });
+
+      child.once('error', (err) => {
+        detach();
+        finish({
+          ok: false,
+          code: 'service_unavailable',
+          binaryPath: probe.path,
+          ipcEndpoint: effectiveEndpoint,
+          message: err?.message || String(err),
+        });
+      });
+
+      child.once('close', (exitCode) => {
+        if (settled) return;
+        const parsed = tryParseReceiptLine(stdoutBuf, true);
+        const stderrText = stderrStream.toString();
+        if (exitCode === 0 && parsed && typeof parsed === 'object' && parsed.ok !== false) {
+          finish(buildOkPayload(parsed));
+          return;
+        }
+        const unsupportedFlags = /unexpected argument.*--(managed|lease)|unknown (option|flag).*--(managed|lease)/i.test(stderrText);
+        finish({
+          ok: false,
+          code: unsupportedFlags ? 'managed_lease_unsupported' : (parsed?.code || 'service_unavailable'),
+          unsupportedFlags,
+          exitCode,
+          binaryPath: probe.path,
+          ipcEndpoint: effectiveEndpoint,
+          ...(stderrText ? { stderr: stderrText } : {}),
+          message: parsed?.message || stderrText || `Managed daemon start exited with code ${String(exitCode)}.`,
+        });
+      });
+    });
+
+    flight = flightState;
+    singleFlightMap.set(flightKey, flight);
+    flight.promise.finally(() => {
+      if (singleFlightMap.get(flightKey) === flight) {
+        singleFlightMap.delete(flightKey);
+      }
+    });
+  }
+
+  flight.activeWaiters += 1;
+  flight.allCancelled = false;
+
+  if (!signal) {
+    return flight.promise;
+  }
+  if (signal.aborted) {
+    flight.activeWaiters = Math.max(0, flight.activeWaiters - 1);
+    if (flight.activeWaiters === 0) {
+      flight.allCancelled = true;
+      if (flight.settled && flight.leaseHandle) {
+        flight.leaseHandle.detach();
+      }
+    }
+    return { ok: false, code: 'aborted', aborted: true, message: 'Aborted while waiting for resident daemon startup.' };
+  }
+
+  return new Promise((resolve) => {
+    let waiterSettled = false;
+    const onAbort = () => {
+      if (waiterSettled) return;
+      waiterSettled = true;
+      flight.activeWaiters = Math.max(0, flight.activeWaiters - 1);
+      if (flight.activeWaiters === 0) {
+        flight.allCancelled = true;
+        if (flight.settled && flight.leaseHandle) {
+          flight.leaseHandle.detach();
+        }
+      }
+      resolve({ ok: false, code: 'aborted', aborted: true, message: 'Aborted while waiting for resident daemon startup.' });
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    flight.promise.then(
+      (res) => {
+        if (waiterSettled) return;
+        waiterSettled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve(res);
+      },
+      (err) => {
+        if (waiterSettled) return;
+        waiterSettled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve({
+          ok: false,
+          code: 'service_unavailable',
+          message: err?.message || String(err),
+        });
+      },
+    );
+  });
+}
+
+/**
+ * Attach a long-lived managed lease (`kikidive --json daemon attach --runtime-instance <id>`)
+ * to an already-online managed daemon, keeping stdin open until `leaseHandle.detach()`.
+ */
+export async function attachManagedDiveDaemonLease({
+  runtimeInstance = '',
+  ipcEndpoint = '',
+  configPath = '',
+  binaryPath = '',
+  managedBinaryPath = '',
+  bundledRuntimeDir = '',
+  kikiHome = '',
+  dataDir = '',
+  bridgeBinaryPath = '',
+  env = process.env,
+  hostPlatform = process.platform,
+  hostArch = process.arch,
+  homeDir = os.homedir(),
+  repoRoot = REPO_ROOT,
+  timeoutMs = 10_000,
+  signal = null,
+  spawnProcess = spawn,
+  exists = existsSync,
+  stat = statSync,
+} = {}) {
+  const trimmedInst = typeof runtimeInstance === 'string' ? runtimeInstance.trim() : '';
+  if (!trimmedInst) {
+    return { ok: false, code: 'invalid_runtime_instance', message: 'attachManagedDiveDaemonLease requires runtimeInstance.' };
+  }
+  if (signal?.aborted) {
+    return { ok: false, code: 'aborted', aborted: true, message: 'Aborted before attaching daemon lease.' };
+  }
+  const probe = resolveDiveCliBinaryWithBridgeFallback({
+    binaryPath,
+    managedBinaryPath,
+    bundledRuntimeDir,
+    kikiHome,
+    dataDir,
+    bridgeBinaryPath,
+    env,
+    hostPlatform,
+    hostArch,
+    homeDir,
+    repoRoot,
+    exists,
+    stat,
+  });
+  if (!probe.found) {
+    return {
+      ok: false,
+      code: probe.explicitInvalid ? 'explicit_cli_binary_invalid' : 'cli_binary_not_found',
+      message: probe.errorMessage || 'kikidive binary was not found for daemon attach.',
+    };
+  }
+  const effectiveEndpoint = typeof ipcEndpoint === 'string' && ipcEndpoint.trim()
+    ? ipcEndpoint.trim()
+    : (typeof env?.RUSTCUA_IPC_ENDPOINT === 'string' && env.RUSTCUA_IPC_ENDPOINT.trim()
+      ? env.RUSTCUA_IPC_ENDPOINT.trim()
+      : '');
+  const argv = buildDiveDaemonAttachArgs({
+    runtimeInstance: trimmedInst,
+    ipcEndpoint: effectiveEndpoint,
+    configPath,
+    json: true,
+  });
+  const parsedTimeout = timeoutMs === null ? 0 : Number(timeoutMs);
+  const effectiveTimeoutMs = (timeoutMs === null || parsedTimeout === 0)
+    ? 0
+    : (Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? Math.round(parsedTimeout) : 10_000);
+
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawnProcess(probe.path, argv, {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+        shell: false,
+        env: withForbidStandaloneEgoEnv(env),
+      });
+    } catch (spawnErr) {
+      resolve({ ok: false, code: 'service_unavailable', message: spawnErr?.message || String(spawnErr) });
+      return;
+    }
+    if (!child) {
+      resolve({ ok: false, code: 'service_unavailable', message: 'Process handle unavailable for daemon attach.' });
+      return;
+    }
+
+    let settled = false;
+    let detached = false;
+    let stdoutBuf = '';
+    const stderrStream = createStderrCollector();
+
+    const detach = () => {
+      if (detached) return;
+      detached = true;
+      try { child.stdin?.end?.(); } catch {}
+    };
+    const leaseHandle = {
+      detach,
+      runtimeInstance: trimmedInst,
+      isAlive: () => !detached && child.exitCode === null && !child.killed,
+      child,
+    };
+
+    const finish = (payload) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve(payload);
+    };
+
+    const onAbort = () => {
+      detach();
+      finish({ ok: false, code: 'aborted', aborted: true, message: 'Aborted during daemon attach.' });
+    };
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const timer = effectiveTimeoutMs > 0
+      ? setTimeout(() => {
+          detach();
+          killProcessTree(child, hostPlatform, spawnProcess);
+          finish({ ok: false, code: 'timeout', message: `Timed out attaching daemon lease after ${effectiveTimeoutMs}ms.` });
+        }, effectiveTimeoutMs)
+      : null;
+    timer?.unref?.();
+
+    const tryParseLine = (text, isClose = false) => {
+      const nlIdx = text.indexOf('\n');
+      const cand = nlIdx >= 0 ? text.slice(0, nlIdx).trim() : (isClose ? text.trim() : '');
+      return cand ? parseDiveCliJsonOutput(cand) : null;
+    };
+
+    child.stdout?.on('data', (chunk) => {
+      if (settled) return;
+      stdoutBuf += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+      const parsed = tryParseLine(stdoutBuf, false);
+      if (parsed && typeof parsed === 'object') {
+        if (parsed.ok === false || parsed.attached === false) {
+          detach();
+          finish({ ok: false, code: parsed.code || 'attach_failed', message: parsed.message || 'Daemon attach rejected.' });
+          return;
+        }
+        child.unref?.();
+        finish({
+          ok: true,
+          attached: true,
+          runtimeInstance: parsed.runtime_instance || trimmedInst,
+          binaryPath: probe.path,
+          ipcEndpoint: effectiveEndpoint,
+          leaseHandle,
+        });
+      }
+    });
+
+    child.stderr?.on('data', (chunk) => stderrStream.append(chunk));
+    child.once('error', (err) => {
+      detach();
+      finish({ ok: false, code: 'service_unavailable', message: err?.message || String(err) });
+    });
+    child.once('close', (exitCode) => {
+      if (settled) return;
+      const parsed = tryParseLine(stdoutBuf, true);
+      const stderrText = stderrStream.toString();
+      if (exitCode === 0 && parsed && parsed.attached !== false && parsed.ok !== false) {
+        finish({
+          ok: true,
+          attached: true,
+          runtimeInstance: parsed.runtime_instance || trimmedInst,
+          binaryPath: probe.path,
+          ipcEndpoint: effectiveEndpoint,
+          leaseHandle,
+        });
+        return;
+      }
+      finish({
+        ok: false,
+        code: parsed?.code || 'attach_failed',
+        exitCode,
+        ...(stderrText ? { stderr: stderrText } : {}),
+        message: parsed?.message || stderrText || `Daemon attach exited with code ${String(exitCode)}.`,
+      });
+    });
+  });
+}
+
+/**
  * Query live targets (including online Android `phone:<serial>` devices discovered via
  * `cua-devices-android`) using `kikidive --json targets list` with a short bounded timeout.
  */
@@ -530,7 +1190,7 @@ export async function queryDiveCliTargets({
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
         shell: false,
-        env,
+        env: withForbidStandaloneEgoEnv(env),
       });
     } catch (spawnErr) {
       resolve({
@@ -637,9 +1297,14 @@ export async function queryDiveCliTargets({
 export async function queryDiveDaemonStatus({
   ipcEndpoint = '',
   binaryPath = '',
+  managedBinaryPath = '',
+  bundledRuntimeDir = '',
+  kikiHome = '',
+  dataDir = '',
   bridgeBinaryPath = '',
   env = process.env,
   hostPlatform = process.platform,
+  hostArch = process.arch,
   homeDir = os.homedir(),
   repoRoot = REPO_ROOT,
   timeoutMs = 4_000,
@@ -650,31 +1315,26 @@ export async function queryDiveDaemonStatus({
 } = {}) {
   signal?.throwIfAborted?.();
 
-  let probe = probeDiveCliBinary({
+  const probe = resolveDiveCliBinaryWithBridgeFallback({
     binaryPath,
+    managedBinaryPath,
+    bundledRuntimeDir,
+    kikiHome,
+    dataDir,
+    bridgeBinaryPath,
     env,
     hostPlatform,
+    hostArch,
     homeDir,
     repoRoot,
     exists,
     stat,
   });
 
-  if (!probe.found && typeof bridgeBinaryPath === 'string' && bridgeBinaryPath.trim()) {
-    const bridgeDir = path.dirname(bridgeBinaryPath.trim());
-    for (const name of platformBinaryNames(hostPlatform)) {
-      const sibling = path.join(bridgeDir, name);
-      if (isRegularFile(sibling, { exists, stat })) {
-        probe = { found: true, path: sibling, source: 'bridge-sibling', searched: [...probe.searched, sibling] };
-        break;
-      }
-    }
-  }
-
   if (!probe.found) {
     return {
       ok: false,
-      code: 'cli_binary_not_found',
+      code: probe.explicitInvalid ? 'explicit_cli_binary_invalid' : 'cli_binary_not_found',
       executionMode: null,
       pid: null,
       status: null,
@@ -687,9 +1347,10 @@ export async function queryDiveDaemonStatus({
         ? env.RUSTCUA_IPC_ENDPOINT.trim()
         : '');
   const argv = buildDiveDaemonStatusArgs({ ipcEndpoint: effectiveEndpoint });
-  const effectiveTimeoutMs = Number.isFinite(Number(timeoutMs))
-    ? Math.min(15_000, Math.max(500, Math.round(Number(timeoutMs))))
-    : 4_000;
+  const parsedTimeout = timeoutMs === null ? 0 : Number(timeoutMs);
+  const effectiveTimeoutMs = (timeoutMs === null || parsedTimeout === 0)
+    ? 0
+    : (Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? Math.round(parsedTimeout) : 4_000);
 
   return new Promise((resolve) => {
     let child;
@@ -698,7 +1359,7 @@ export async function queryDiveDaemonStatus({
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
         shell: false,
-        env,
+        env: withForbidStandaloneEgoEnv(env),
       });
     } catch (spawnErr) {
       resolve({
@@ -723,7 +1384,7 @@ export async function queryDiveDaemonStatus({
     const finish = (payload) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       signal?.removeEventListener?.('abort', onAbort);
       resolve(payload);
     };
@@ -733,11 +1394,13 @@ export async function queryDiveDaemonStatus({
       finish({ ok: false, code: 'aborted', executionMode: null, pid: null, status: null });
     };
 
-    const timer = setTimeout(() => {
-      killProcessTree(child, hostPlatform, spawnProcess);
-      finish({ ok: false, code: 'timeout', executionMode: null, pid: null, status: null });
-    }, effectiveTimeoutMs);
-    timer.unref?.();
+    const timer = effectiveTimeoutMs > 0
+      ? setTimeout(() => {
+          killProcessTree(child, hostPlatform, spawnProcess);
+          finish({ ok: false, code: 'timeout', executionMode: null, pid: null, status: null });
+        }, effectiveTimeoutMs)
+      : null;
+    timer?.unref?.();
 
     if (signal) {
       if (signal.aborted) {
@@ -787,11 +1450,22 @@ export async function queryDiveDaemonStatus({
         ? rawMode.trim().toLowerCase().replace(/-/g, '_')
         : null;
       const pid = Number.isInteger(statusBody?.instance?.pid) ? statusBody.instance.pid : null;
+      const operatorCapabilities = Array.isArray(statusBody?.operator_capabilities)
+        ? statusBody.operator_capabilities
+        : [];
+      const managedBrowserOwnerSupported = hasManagedBrowserOwnerCapability(statusBody);
       finish({
         ok: true,
         exitCode: 0,
         executionMode,
         pid,
+        runtimeInstance: statusBody?.instance?.nonce || null,
+        lifecycleMode: typeof statusBody?.lifecycle_mode === 'string' ? statusBody.lifecycle_mode.toLowerCase() : null,
+        deviceOwnerMode: statusBody?.device_owner_mode || null,
+        deviceEndpoint: statusBody?.device_ipc_endpoint || null,
+        authoritativeDeviceRuntimeInstance: statusBody?.authoritative_device_runtime_instance || null,
+        operatorCapabilities,
+        managedBrowserOwnerSupported,
         status: statusBody,
         binaryPath: probe.path,
       });
@@ -815,6 +1489,7 @@ export function normalizeReasoningEffort(raw) {
 
 export function buildDiveCliArgs({
   prompt,
+  ipcEndpoint = '',
   configPath = '',
   headless = true,
   reasoningEffort = '',
@@ -825,6 +1500,7 @@ export function buildDiveCliArgs({
   if (typeof configPath === 'string' && configPath.trim()) {
     args.push('--config', configPath.trim());
   }
+  if (ipcEndpoint) args.push('--ipc-endpoint', ipcEndpoint);
   args.push('run', '--prompt', String(prompt));
   const effort = normalizeReasoningEffort(reasoningEffort);
   if (effort) {
@@ -901,6 +1577,7 @@ function killProcessTree(child, hostPlatform, spawnProcess) {
 
 export async function runDiveCli({
   prompt,
+  ipcEndpoint = '',
   configPath = '',
   headless = true,
   reasoningEffort = '',
@@ -971,6 +1648,7 @@ export async function runDiveCli({
     : (Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? Math.round(parsedTimeout) : DEFAULT_CLI_TIMEOUT_MS);
   const argv = buildDiveCliArgs({
     prompt: trimmedPrompt,
+    ipcEndpoint,
     configPath,
     headless,
     reasoningEffort: validatedEffort,
@@ -986,7 +1664,7 @@ export async function runDiveCli({
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
         shell: false,
-        env,
+        env: withForbidStandaloneEgoEnv(env),
       });
     } catch (spawnErr) {
       const msg = `Failed to spawn ${probe.path}: ${spawnErr?.message || String(spawnErr)}`;
@@ -1230,43 +1908,7 @@ export function resolveOperatorIpcEndpoint({ ipcEndpoint = '', env = process.env
   return '';
 }
 
-export function resolveOperatorCliBinary({
-  binaryPath = '',
-  bridgeBinaryPath = '',
-  env = process.env,
-  hostPlatform = process.platform,
-  homeDir = os.homedir(),
-  repoRoot = REPO_ROOT,
-  exists = existsSync,
-  stat = statSync,
-} = {}) {
-  let probe = probeDiveCliBinary({
-    binaryPath,
-    env,
-    hostPlatform,
-    homeDir,
-    repoRoot,
-    exists,
-    stat,
-  });
-
-  if (!probe.found && typeof bridgeBinaryPath === 'string' && bridgeBinaryPath.trim()) {
-    const bridgeDir = path.dirname(bridgeBinaryPath.trim());
-    for (const name of platformBinaryNames(hostPlatform)) {
-      const sibling = path.join(bridgeDir, name);
-      if (isRegularFile(sibling, { exists, stat })) {
-        probe = {
-          found: true,
-          path: sibling,
-          source: 'bridge-sibling',
-          searched: [...probe.searched, sibling],
-        };
-        break;
-      }
-    }
-  }
-  return probe;
-}
+export const resolveOperatorCliBinary = resolveDiveCliBinaryWithBridgeFallback;
 
 export function buildOperatorRunArgs({
   taskId,
@@ -1934,35 +2576,9 @@ async function execOperatorV2ViaMcp({
     if (err?.isJsonRpcError) {
       const msg = redactOperatorDiagnosticText(err.message || 'MCP JSON-RPC error');
       const prefixMatch = msg.match(OPERATOR_MCP_JSONRPC_CODE_RE);
-      if (prefixMatch && OPERATOR_PRE_ADMISSION_ERRORS.has(prefixMatch[1])) {
-        const mappedCode = prefixMatch[1];
-        const mappedDetail = prefixMatch[2].trim();
-        if (isV2UnsupportedError(mappedCode, mappedDetail)) {
-          return {
-            ok: false,
-            preAdmissionFailure: true,
-            requestError: makeOperatorV2UnsupportedError({
-              detail: mappedDetail,
-              fallbackTaskId,
-              fallbackSubmissionId,
-            }),
-          };
-        }
-        return {
-          ok: false,
-          preAdmissionFailure: true,
-          requestError: {
-            ok: false,
-            error: mappedCode,
-            detail: mappedDetail,
-            admitted: false,
-            ...(isUuidString(fallbackTaskId) ? { task_id: fallbackTaskId.trim() } : {}),
-            ...(isUuidString(fallbackSubmissionId) ? { submission_id: fallbackSubmissionId.trim() } : {}),
-          },
-        };
-      }
+      const knownPrefix = prefixMatch && OPERATOR_PRE_ADMISSION_ERRORS.has(prefixMatch[1]);
       if (
-        err.rpcCode === -32602
+        !knownPrefix && err.rpcCode === -32602
         && OPERATOR_TOOL_NAMES.has(toolName)
         && MCP_TOOL_NOT_FOUND_RE.test(msg)
       ) {
@@ -2006,22 +2622,10 @@ async function execOperatorV2ViaMcp({
               }),
         };
       }
-      if (err.rpcCode === -32002) {
-        return {
-          ok: false,
-          preAdmissionFailure: true,
-          requestError: {
-            ok: false,
-            error: 'busy',
-            detail: msg,
-            admitted: false,
-            ...(isUuidString(fallbackTaskId) ? { task_id: fallbackTaskId.trim() } : {}),
-            ...(isUuidString(fallbackSubmissionId) ? { submission_id: fallbackSubmissionId.trim() } : {}),
-          },
-        };
-      }
-      const mappedCode = err.rpcCode === -32602 ? 'invalid_request' : 'operator_rpc_error';
-      const mappedDetail = msg;
+      const mappedCode = knownPrefix ? prefixMatch[1]
+        : err.rpcCode === -32002 ? 'busy'
+        : err.rpcCode === -32602 ? 'invalid_request' : 'operator_rpc_error';
+      const mappedDetail = knownPrefix ? prefixMatch[2].trim() : msg;
       if (isStructuredV2UnsupportedError(null, { error: mappedCode, detail: mappedDetail })) {
         return {
           ok: false,
@@ -2175,7 +2779,7 @@ function execOperatorSingleJson({
         stdio: [stdinBytes ? 'pipe' : 'ignore', 'pipe', 'pipe'],
         windowsHide: true,
         shell: false,
-        env,
+        env: withForbidStandaloneEgoEnv(env),
       });
     } catch (spawnErr) {
       resolve({
@@ -2458,7 +3062,7 @@ function followOperatorTask({
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
         shell: false,
-        env,
+        env: withForbidStandaloneEgoEnv(env),
       });
     } catch (spawnErr) {
       resolve({
@@ -3125,7 +3729,11 @@ export async function runOperatorContract({
     configPath,
     ipcEndpoint: effectiveEndpoint,
   });
-  const stdinBytes = Buffer.from(JSON.stringify(checked.value), 'utf8');
+  const wireContract = {
+    ...checked.value,
+    forbid_standalone_ego: true,
+  };
+  const stdinBytes = Buffer.from(JSON.stringify(wireContract), 'utf8');
 
   let abortRequestedDuringAdmission = false;
   const onAdmissionAbort = () => {
@@ -3393,6 +4001,10 @@ export async function runOperatorV2({
 
   const wireRequest = {
     ...request,
+    forbid_standalone_ego: true,
+    ...(request?.contract && typeof request.contract === 'object'
+      ? { contract: { ...request.contract, forbid_standalone_ego: true } }
+      : {}),
     submission_id: effectiveSubmissionId,
     ...(effectiveTaskId ? { task_id: effectiveTaskId } : {}),
   };

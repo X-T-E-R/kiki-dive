@@ -17,7 +17,7 @@
  *      states, and continuous gesture tracking with NO idle/10s timeout cutting off long presses.
  */
 
-import { createInputEnvelope, isEpochCurrent } from './wire-v2.mjs';
+import { createInputEnvelope, safeEpoch, isEpochCurrent } from './wire-v2.mjs';
 
 function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
@@ -182,6 +182,8 @@ export function createInputRouter({
 } = {}) {
   let binding = {
     subscriptionId: '',
+    bindingRef: '',
+    runtimeInstance: '',
     targetKey: '',
     epoch: 0,
     geometryRev: 0,
@@ -195,6 +197,7 @@ export function createInputRouter({
   };
   let sessionPhase = 'idle'; // 'idle' | 'connecting' | 'streaming' | 'degraded' | 'paused' | 'lost' | 'closed'
   let readOnlyPreview = false;
+  let imeComposing = false;
   let inputSeq = 0;
   let gestureSeq = 0;
   let activeGestureId = null;
@@ -234,6 +237,8 @@ export function createInputRouter({
     const env = createInputEnvelope({
       targetId: b.targetKey,
       subscriptionId: b.subscriptionId,
+      ...(b.bindingRef ? { bindingRef: b.bindingRef } : {}),
+      ...(b.runtimeInstance ? { runtimeInstance: b.runtimeInstance } : {}),
       epoch: b.epoch,
       geometryRev: b.geometryRev,
       leaseEpoch: b.leaseEpoch,
@@ -326,16 +331,13 @@ export function createInputRouter({
 
   return {
     setBinding(nextBinding) {
-      const nextLease = nextBinding.leaseEpoch !== undefined
-        ? (typeof nextBinding.leaseEpoch === 'bigint'
-          ? nextBinding.leaseEpoch
-          : Math.max(0, Math.trunc(Number(nextBinding.leaseEpoch) || 0)))
-        : binding.leaseEpoch;
+      const nextLease = safeEpoch(nextBinding.leaseEpoch ?? binding.leaseEpoch);
       const nextTargetKey = nextBinding.targetKey ?? binding.targetKey;
       const nextSubId = nextBinding.subscriptionId ?? binding.subscriptionId;
       const nextEpoch = (nextBinding.epoch ?? binding.epoch) >>> 0;
       const nextGeomRev = (nextBinding.geometryRev ?? binding.geometryRev) >>> 0;
-      const sameStream = nextTargetKey === binding.targetKey
+      const sameStream = (nextBinding.bindingRef ?? binding.bindingRef) === binding.bindingRef
+        && nextTargetKey === binding.targetKey
         && nextSubId === binding.subscriptionId
         && nextEpoch === binding.epoch;
       binding = {
@@ -426,6 +428,8 @@ export function createInputRouter({
       const stamped = {
         targetKey: binding.targetKey,
         subscriptionId: binding.subscriptionId,
+        bindingRef: binding.bindingRef,
+        runtimeInstance: binding.runtimeInstance,
         epoch: binding.epoch,
         geometryRev: binding.geometryRev,
         leaseEpoch: binding.leaseEpoch,
@@ -464,7 +468,13 @@ export function createInputRouter({
         finishGestureIfIdle(ptr.gestureId);
         return block(sessionPhase === 'lost' ? 'target_lost_frozen' : (controlState.emergencyLatched ? 'emergency_latched' : `session_${sessionPhase}`));
       }
-      if (ptr.targetKey !== binding.targetKey || !isEpochCurrent(binding.epoch, ptr.epoch) || ptr.subscriptionId !== binding.subscriptionId) {
+      if (
+        ptr.targetKey !== binding.targetKey
+        || !isEpochCurrent(binding.epoch, ptr.epoch)
+        || ptr.subscriptionId !== binding.subscriptionId
+        || (binding.bindingRef && ptr.bindingRef !== binding.bindingRef)
+        || (binding.runtimeInstance && ptr.runtimeInstance && ptr.runtimeInstance !== binding.runtimeInstance)
+      ) {
         activePointers.delete(pointerId);
         finishGestureIfIdle(ptr.gestureId);
         return block('stale_pointer_epoch');
@@ -500,7 +510,13 @@ export function createInputRouter({
       if (sourceEpoch !== null && !isEpochCurrent(binding.epoch, sourceEpoch)) {
         return block('stale_pointer_epoch');
       }
-      if (ptr.targetKey !== binding.targetKey || !isEpochCurrent(binding.epoch, ptr.epoch) || ptr.subscriptionId !== binding.subscriptionId) {
+      if (
+        ptr.targetKey !== binding.targetKey
+        || !isEpochCurrent(binding.epoch, ptr.epoch)
+        || ptr.subscriptionId !== binding.subscriptionId
+        || (binding.bindingRef && ptr.bindingRef !== binding.bindingRef)
+        || (binding.runtimeInstance && ptr.runtimeInstance && ptr.runtimeInstance !== binding.runtimeInstance)
+      ) {
         return block('stale_pointer_epoch');
       }
       if (sessionPhase === 'lost' || sessionPhase === 'closed' || sessionPhase === 'paused' || controlState.emergencyLatched) {
@@ -562,7 +578,42 @@ export function createInputRouter({
       return { accepted: true, softPreempt: softPreempted, softPreempted, mapped, envelope };
     },
 
-    handleKeyDown({ key, code = key, modifiers = [] }) {
+    pulse(action) {
+      const gate = canAcceptInteractiveInput();
+      if (!gate.ok) return block(gate.reason);
+      const envelope = emitEnvelope(action.kind, { ...action, gestureId: activeGestureId || `gesture-${++gestureSeq}`,
+        gesturePhase: activeGestureId ? 'active' : 'pulse', softPreempt: gate.preempted });
+      return { accepted: true, envelope };
+    },
+
+    handleCompositionStart() {
+      imeComposing = true;
+      return { composing: true };
+    },
+
+    handleCompositionEnd(committedText = '') {
+      imeComposing = false;
+      const text = String(committedText ?? '');
+      if (!text) return { accepted: false, reason: 'empty_ime_commit' };
+      const gate = canAcceptInteractiveInput();
+      if (!gate.ok) return block(gate.reason);
+      const softPreempted = Boolean(gate.preempted);
+      const gestureId = activeGestureId || `gesture-${++gestureSeq}`;
+      const gesturePhase = activeGestureId ? 'active' : 'pulse';
+      const envelope = emitEnvelope('type', {
+        pointerId: 0,
+        text,
+        softPreempt: softPreempted,
+        gestureId,
+        gesturePhase,
+      });
+      return { accepted: true, softPreempt: softPreempted, softPreempted, envelope };
+    },
+
+    handleKeyDown({ key, code = key, modifiers = [], isComposing = false }) {
+      if (imeComposing || isComposing || key === 'Process') {
+        return { accepted: false, reason: 'ime_composing' };
+      }
       if (activeKeys.has(code)) return { accepted: true, repeat: true };
       const gate = canAcceptInteractiveInput();
       if (!gate.ok) return block(gate.reason);
@@ -571,6 +622,8 @@ export function createInputRouter({
       const stamped = {
         targetKey: binding.targetKey,
         subscriptionId: binding.subscriptionId,
+        bindingRef: binding.bindingRef,
+        runtimeInstance: binding.runtimeInstance,
         epoch: binding.epoch,
         geometryRev: binding.geometryRev,
         leaseEpoch: binding.leaseEpoch,
@@ -590,12 +643,21 @@ export function createInputRouter({
       return { accepted: true, softPreempt: softPreempted, softPreempted, envelope };
     },
 
-    handleKeyUp({ key, code = key }) {
+    handleKeyUp({ key, code = key, isComposing = false }) {
+      if (imeComposing || isComposing || key === 'Process') {
+        return { accepted: false, reason: 'ime_composing' };
+      }
       const keyRec = activeKeys.get(code);
       activeKeys.delete(code);
       if (!keyRec) return block('no_matching_key_down');
       const { gestureId, gesturePhase } = finishGestureIfIdle(keyRec.gestureId);
-      if (keyRec.targetKey !== binding.targetKey || !isEpochCurrent(binding.epoch, keyRec.epoch) || keyRec.subscriptionId !== binding.subscriptionId) {
+      if (
+        keyRec.targetKey !== binding.targetKey
+        || !isEpochCurrent(binding.epoch, keyRec.epoch)
+        || keyRec.subscriptionId !== binding.subscriptionId
+        || (binding.bindingRef && keyRec.bindingRef !== binding.bindingRef)
+        || (binding.runtimeInstance && keyRec.runtimeInstance && keyRec.runtimeInstance !== binding.runtimeInstance)
+      ) {
         return block('stale_key_epoch');
       }
       if (sessionPhase === 'lost' || sessionPhase === 'closed' || sessionPhase === 'paused' || controlState.emergencyLatched) {
@@ -608,6 +670,108 @@ export function createInputRouter({
         ...(gestureId ? { gestureId, gesturePhase } : {}),
       }, keyRec);
       return { accepted: true, envelope };
+    },
+  };
+}
+
+/**
+ * Bounded ACK-paced coalescing queue for `stream: 'input'`.
+ *
+ * Rules (§5.4.1):
+ *   - Coalescing happens strictly BEFORE stream `seq` assignment.
+ *   - Only adjacent `pointer_move` envelopes with matching `(bindingRef, targetId, pointerId, button)`
+ *     collapse into the latest coordinates; adjacent `wheel` envelopes at the same anchor accumulate deltas.
+ *   - Any edge event (`pointer_down`, `pointer_up`, `pointer_cancel`, `key_down`, `key_up`, `type`)
+ *     never coalesces and preserves ordering after any preceding coalesced move/wheel.
+ */
+export function createCoalescingInputQueue({
+  send,
+  maxInFlight = 4,
+} = {}) {
+  const pending = [];
+  const inFlight = new Map();
+  let streamSeq = 0;
+  let sentCount = 0;
+  let coalescedCount = 0;
+
+  function isMoveCoalescable(prev, next) {
+    return prev.kind === 'pointer_move'
+      && next.kind === 'pointer_move'
+      && (prev.bindingRef || '') === (next.bindingRef || '')
+      && prev.gestureId === next.gestureId
+      && prev.targetId === next.targetId
+      && (prev.pointerId ?? 0) === (next.pointerId ?? 0)
+      && (prev.button || 'left') === (next.button || 'left');
+  }
+
+  function isWheelCoalescable(prev, next) {
+    return prev.kind === 'wheel'
+      && next.kind === 'wheel'
+      && (prev.bindingRef || '') === (next.bindingRef || '')
+      && prev.targetId === next.targetId
+      && prev.norm1000X === next.norm1000X
+      && prev.norm1000Y === next.norm1000Y;
+  }
+
+  function pump() {
+    while (inFlight.size < maxInFlight && pending.length > 0) {
+      const env = pending.shift();
+      const seq = ++streamSeq;
+      const stamped = { ...env, streamSeq: seq };
+      inFlight.set(seq, stamped);
+      sentCount += 1;
+      const res = send(stamped, seq);
+      if (res && res.ok === false) {
+        inFlight.delete(seq);
+      }
+    }
+  }
+
+  return {
+    enqueue(envelope) {
+      if (!envelope || typeof envelope !== 'object') return;
+      const tail = pending[pending.length - 1];
+      if (tail && isMoveCoalescable(tail, envelope)) {
+        pending[pending.length - 1] = { ...envelope };
+        coalescedCount += 1;
+      } else if (tail && isWheelCoalescable(tail, envelope)) {
+        pending[pending.length - 1] = {
+          ...tail,
+          deltaX: (Number(tail.deltaX) || 0) + (Number(envelope.deltaX) || 0),
+          deltaY: (Number(tail.deltaY) || 0) + (Number(envelope.deltaY) || 0),
+        };
+        coalescedCount += 1;
+      } else {
+        pending.push({ ...envelope });
+      }
+      pump();
+    },
+
+    handleAck(ack) {
+      const seq = Number(ack?.seq);
+      if (Number.isSafeInteger(seq) && inFlight.has(seq) && inFlight.get(seq).bindingRef === ack.bindingRef) {
+        const original = inFlight.get(seq);
+        inFlight.delete(seq);
+        pump();
+        return original;
+      }
+      pump();
+      return null;
+    },
+
+    reset() {
+      pending.length = 0;
+      inFlight.clear();
+    },
+
+    getStats() {
+      return {
+        sentCount,
+        coalescedCount,
+        inFlight: inFlight.size,
+        pendingCount: pending.length,
+        lastSeq: streamSeq,
+      };
     },
   };
 }

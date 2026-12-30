@@ -16,17 +16,25 @@ import {
 import {
   buildBindingFromTargetRecord,
   canonicalizeTargetKey,
+  compareProtocolU64,
+  decodeProtocolU64,
   encodeActionStepsToRust,
+  encodeDecimalIntString,
+  encodeJsonSafeInt,
   encodeObserveOptionsToRust,
   encodeScreenOfferToRust,
+  jsonSafeClone,
   projectSnapshotToLegacyInventory,
   toRustCoordinateMode,
+  toWireU64,
 } from './device-runtime-adapter.mjs';
 import {
+  attachManagedDiveDaemonLease,
   createOperatorMcpPool,
   ensureDiveDaemonStarted,
   queryActiveOperatorSessions,
   queryDiveCliTargets,
+  queryDiveDaemonStatus,
   redactOperatorDiagnosticText,
   resolveOperatorCliBinary,
   resolveOperatorIpcEndpoint,
@@ -35,6 +43,7 @@ import {
   runOperatorControl,
   runOperatorControlV2,
   runOperatorV2,
+  startManagedDiveDaemonWithLease,
 } from './dive-cli.mjs';
 import { applyGridOverlayToPng, parsePngDimensions } from './png-utils.mjs';
 import {
@@ -456,6 +465,10 @@ function sleepMs(ms, signal) {
   });
 }
 
+function stringifyResult(value, _replacer, space) {
+  return JSON.stringify(value, (_, item) => typeof item === 'bigint' ? encodeJsonSafeInt(item) : item, space);
+}
+
 export function createDiveService({
   platform = process.platform,
   localDriver: injectedDriver = null,
@@ -498,6 +511,8 @@ export function createDiveService({
   let activeDriverKind = injectedDriver ? 'legacy' : null;
   let switchInFlight = null;
   let activeDataDir = initialDataDir;
+  let activeKikiHome = null;
+  let activeBundledRuntimeDir = '';
   let rawActiveSettings = null;
   let activeSettings = normalizeDiveSettings({});
   let selectedTargetId = null;
@@ -512,6 +527,14 @@ export function createDiveService({
   const activeOperatorTasks = new Map();
   const activeOperatorFollowChildren = new Map();
   const daemonStartInFlight = new Map();
+  const activeManagedDaemonLeases = new Map();
+  let daemonManagedBrowserOwnerState = 'unknown'; // 'unknown' | 'supported' | 'unsupported'
+  let daemonNegotiatedRuntimeInstance = null;
+  let daemonAuthoritativeDeviceInstance = null;
+  const daemonStatusInFlight = new Map();
+  let serviceDisposed = false;
+  const rustSnapshotCacheByScope = new Map();
+  const sharedScopeWatches = new Map();
   const ownsOperatorMcpPool = !injectedOperatorMcpPool;
   const parseOptNonNegMs = (val) => (
     val !== undefined && val !== null && val !== '' && Number.isFinite(Number(val)) && Number(val) >= 0
@@ -550,35 +573,35 @@ export function createDiveService({
     if (typeof snap.emergency_latched === 'boolean') {
       emergencyState.latched = snap.emergency_latched;
     }
-    if (Number.isFinite(Number(snap.emergency_epoch))) {
-      emergencyState.epoch = Number(snap.emergency_epoch);
-    }
+    emergencyState.epoch = decodeProtocolU64(snap.emergency_epoch, emergencyState.epoch);
   }
   function resolveCallScope(context, fallback = 'default') {
-    if (typeof context?.scope === 'string' && context.scope.trim()) return context.scope.trim();
-    if (typeof context?.sessionId === 'string' && context.sessionId.trim()) return context.sessionId.trim();
-    if (typeof context?.panelSessionId === 'string' && context.panelSessionId.trim()) return context.panelSessionId.trim();
-    if (typeof context?.workspaceId === 'string' && context.workspaceId.trim()) return context.workspaceId.trim();
+    if (!context?.origin && typeof context?.scope === 'string' && context.scope.trim()) return context.scope.trim();
+    const workspaceId = typeof context?.workspaceId === 'string' ? context.workspaceId.trim() : '';
+    const sessionId = typeof context?.sessionId === 'string' ? context.sessionId.trim() : '';
+    const panelInst = context?.panelInstanceId || (typeof context?.panelInstance === 'string' && context.panelInstance.trim())
+      || (typeof context?.panelSessionId === 'string' && context.panelSessionId.trim())
+      || '';
+    if (workspaceId && sessionId) return JSON.stringify([context.homeId, workspaceId, sessionId]);
+    if (sessionId) return sessionId;
+    if (panelInst) return workspaceId ? `${workspaceId}::panel:${panelInst}` : `panel:${panelInst}`;
+    if (workspaceId) return workspaceId;
     if (typeof context?.agentId === 'string' && context.agentId.trim()) return context.agentId.trim();
     return fallback;
   }
-  const panelSubscriptionSessionMap = new Map();
-  function resolvePanelSessionKey(body, context, fallback = 'default') {
-    const subCandidate = (typeof body?.inputEnvelope?.subscriptionId === 'string' && body.inputEnvelope.subscriptionId.trim())
-      || (typeof body?.subscriptionId === 'string' && body.subscriptionId.trim())
+  function resolveObservationScope(context, fallback = 'default') {
+    const baseScope = resolveCallScope(context, fallback);
+    const agent = typeof context?.agentId === 'string' ? context.agentId.trim() : '';
+    const panelInst = context?.panelInstanceId || (typeof context?.panelInstance === 'string' && context.panelInstance.trim())
+      || (typeof context?.panelSessionId === 'string' && context.panelSessionId.trim())
       || '';
-    if (subCandidate && panelSubscriptionSessionMap.has(subCandidate)) {
-      return panelSubscriptionSessionMap.get(subCandidate);
-    }
-    const candidates = [
-      subCandidate,
-      context?.panelSessionId,
-      body?.panelSessionId,
-      context?.sessionId,
-      context?.clientId,
-    ];
-    for (const c of candidates) {
-      if (typeof c === 'string' && c.trim()) return c.trim();
+    if (agent) return `${baseScope}::agent:${agent}`;
+    if (panelInst) return `${baseScope}::panel:${panelInst}`;
+    return baseScope;
+  }
+  function resolvePanelInstanceId(context, fallback = 'panel') {
+    for (const candidate of [context?.panelInstanceId, context?.panelInstance, context?.panelSessionId, context?.clientId]) {
+      if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
     }
     return fallback;
   }
@@ -604,13 +627,13 @@ export function createDiveService({
     }
   }
   function getScopedLastObservation(targetKey, context) {
-    const scope = resolveCallScope(context);
-    const cacheKey = `${scope}::${targetKey}`;
+    const obsScope = resolveObservationScope(context);
+    const cacheKey = `${obsScope}::${targetKey}`;
     return scopedLastObservations.get(cacheKey) || null;
   }
   function setScopedLastObservation(targetKey, context, observation) {
-    const scope = resolveCallScope(context);
-    const cacheKey = `${scope}::${targetKey}`;
+    const obsScope = resolveObservationScope(context);
+    const cacheKey = `${obsScope}::${targetKey}`;
     if (observation) {
       scopedLastObservations.set(cacheKey, observation);
     } else {
@@ -621,10 +644,272 @@ export function createDiveService({
     if (typeof context?.ownerId === 'string' && context.ownerId.trim()) return context.ownerId.trim();
     const agent = typeof context?.agentId === 'string' ? context.agentId.trim() : '';
     const session = typeof context?.sessionId === 'string' ? context.sessionId.trim() : '';
+    const panelInst = context?.panelInstanceId || (typeof context?.panelInstance === 'string' && context.panelInstance.trim())
+      || (typeof context?.panelSessionId === 'string' && context.panelSessionId.trim())
+      || '';
     if (agent && session) return `${agent}:${session}`;
     if (agent) return agent;
+    if (panelInst && session) return `panel:${panelInst}:${session}`;
+    if (panelInst) return `panel:${panelInst}`;
     if (session) return session;
     return fallback;
+  }
+  const panelBindings = new Map();
+  const scopeSelectionState = new Map();
+  const activeScopeHandles = new Map();
+  const activeCatalogStreams = new Set();
+  const activeInputStreams = new Set();
+
+  function getOrCreateScopeSelection(scope) {
+    let entry = scopeSelectionState.get(scope);
+    if (!entry) {
+      entry = {
+        rev: 0, controller: new AbortController(),
+        confirmedRev: 0,
+        targetKey: selectedTargetByScope.get(scope) || null,
+        running: false,
+        pending: null,
+      };
+      scopeSelectionState.set(scope, entry);
+    }
+    return entry;
+  }
+
+  function registerScopeHandle(scope, handle) {
+    let set = activeScopeHandles.get(scope);
+    if (!set) {
+      set = new Set();
+      activeScopeHandles.set(scope, set);
+    }
+    set.add(handle);
+    return () => {
+      set.delete(handle);
+      if (set.size === 0) activeScopeHandles.delete(scope);
+    };
+  }
+
+  function retirePanelBinding(bindingRef) {
+    const binding = panelBindings.get(bindingRef);
+    if (!binding) return;
+    panelBindings.delete(bindingRef);
+    binding.active = false;
+    binding.controller.abort(new Error('Binding retired'));
+    const { targetKey: target, sessionKey: sessionId } = binding;
+    panelActiveGestures.delete(JSON.stringify([sessionId, target]));
+    deviceRuntimeAdapter.closeGestureControl?.({ target, sessionId });
+  }
+
+  function checkBinding(binding, snapshot, { release = false } = {}) {
+    const current = deviceRuntimeAdapter.getHandshake?.()?.runtime_instance;
+    const record = snapshot && findSnapshotTargetRecord(snapshot, binding.targetKey);
+    if (!binding.active || serviceDisposed || panelBindings.get(binding.bindingRef) !== binding
+        || (current && binding.runtimeInstance !== current)
+        || (snapshot && (binding.runtimeInstance !== snapshot.runtime_instance || !record
+          || compareProtocolU64(binding.connectionGeneration, record.connection?.generation) !== 0))) {
+      throw Object.assign(new Error('Input binding is no longer current.'), { code: 'stale_binding_ref' });
+    }
+    if (!release && record?.geometry && compareProtocolU64(record.geometry.rev, binding.geometryRev) !== 0) {
+      throw Object.assign(new Error('Screen geometry changed.'), { code: 'stale_geometry' });
+    }
+  }
+
+  function reportEmergency(scope, snapshot) {
+    const watch = sharedScopeWatches.get(scope);
+    if (!watch) return;
+    const epoch = encodeDecimalIntString(snapshot.emergency_epoch);
+    const latched = snapshot.emergency_latched;
+    const id = `${snapshot.runtime_instance}:${epoch}:${latched}`;
+    if (watch.reported === id) return;
+    watch.reported = id;
+    const reporters = new Map();
+    for (const context of watch.consumers) {
+      if (!context.reportControl || context.signal?.aborted || !context.sessionId || !context.workspaceId) continue;
+      if (context.origin === 'panel') {
+        reporters.clear();
+        reporters.set('panel', context);
+        break;
+      }
+      if (context.origin === 'tool') reporters.set(context.agentId, context);
+    }
+    for (const context of reporters.values()) {
+      void context.reportControl({ runtimeInstance: snapshot.runtime_instance, emergencyEpoch: epoch,
+        latched, affectedDomains: ['all'] }).catch(error => {
+        if (!context.signal?.aborted) console.error('Dive emergency notification failed', error);
+      });
+    }
+  }
+
+  function broadcastCatalogEvent(event, { scope = null } = {}) {
+    const safeEv = jsonSafeClone(event);
+    for (const sub of activeCatalogStreams) {
+      if (scope && sub.scope !== scope) continue;
+      try {
+        sub.sendEvent(safeEv);
+      } catch {}
+    }
+  }
+
+  function closeSharedScopeWatch(scope) {
+    const watch = sharedScopeWatches.get(scope);
+    if (!watch) return;
+    sharedScopeWatches.delete(scope);
+    watch.controller.abort();
+    watch.stream?.close();
+  }
+
+  function retainScopeWatch(context, snapshot) {
+    if (!deviceRuntimeAdapter?.hasCapability?.('catalog.watch.v1') || !deviceRuntimeAdapter.watch) return () => {};
+    const scope = resolveCallScope(context);
+    let watch = sharedScopeWatches.get(scope);
+    if (!watch) {
+      watch = { consumers: new Set(), controller: new AbortController(), snapshot };
+      sharedScopeWatches.set(scope, watch);
+      void pumpCatalog(scope, watch);
+    } else if (watch.snapshot?.runtime_instance !== snapshot.runtime_instance) {
+      watch.stream?.close();
+    }
+    const consumer = { origin: context.origin, reportControl: context.reportControl, signal: context.signal,
+      workspaceId: context.workspaceId, sessionId: context.sessionId, agentId: context.agentId };
+    watch.consumers.add(consumer);
+    return () => {
+      watch.consumers.delete(consumer);
+      if (!watch.consumers.size && sharedScopeWatches.get(scope) === watch) closeSharedScopeWatch(scope);
+    };
+  }
+
+  async function pumpCatalog(scope, watch) {
+    const { signal } = watch.controller;
+    let retryMs = 100;
+    const publish = event => {
+      const prev = watch.snapshot;
+      const snap = event.kind === 'reset' ? event.snapshot : { ...prev, rev: event.rev };
+      if (event.kind === 'emergency') {
+        snap.emergency_latched = event.latched;
+        snap.emergency_epoch = event.epoch;
+      } else if (event.kind === 'selection') {
+        snap.selected = event.selected;
+      } else if (event.kind === 'remove') {
+        snap.records = prev.records.filter(rec => rec.key !== event.key);
+      } else if (event.kind === 'upsert') {
+        snap.records = prev.records.slice();
+        const idx = snap.records.findIndex(rec => rec.key === event.record.key);
+        snap.records[idx < 0 ? snap.records.length : idx] = event.record;
+      }
+      watch.snapshot = snap;
+      recordRustSnapshot(snap, { scope });
+      if (event.kind === 'reset' || event.kind === 'emergency') reportEmergency(scope, snap);
+      broadcastCatalogEvent({ type: 'catalogEvent', scope, runtimeInstance: snap.runtime_instance,
+        rev: encodeJsonSafeInt(snap.rev), revStr: encodeDecimalIntString(snap.rev), event }, { scope });
+    };
+    let recovering = false;
+    while (!signal.aborted) {
+      try {
+        if (recovering) {
+          const online = await ensureDeviceRuntimeOnline({ signal, forceProbe: true });
+          if (!online.active) throw new Error(online.reason);
+          const snapshot = await deviceRuntimeAdapter.snapshot({ scope, signal });
+          if (signal.aborted) break;
+          publish({ kind: 'reset', rev: snapshot.rev, snapshot });
+        }
+        watch.stream = deviceRuntimeAdapter.watch({ scope, signal, afterRev: watch.snapshot.rev });
+        for await (const event of watch.stream) {
+          if (signal.aborted) return;
+          retryMs = 100;
+          if (event.kind === 'selection' && event.scope !== scope) continue;
+          publish(event);
+        }
+        if (!signal.aborted) throw new Error('watch_eof');
+      } catch (error) {
+        if (signal.aborted) break;
+        recovering = true;
+        for (const binding of panelBindings.values()) {
+          if (binding.scope === scope) retirePanelBinding(binding.bindingRef);
+        }
+        broadcastCatalogEvent({ type: 'catalogDisconnected', scope, reason: redactRuntimeMessage(error.message) }, { scope });
+      } finally {
+        watch.stream?.close();
+        watch.stream = null;
+      }
+      if (!signal.aborted) await sleepMs(retryMs, signal).catch(() => {});
+      retryMs = Math.min(2000, retryMs * 2);
+    }
+  }
+
+  function handleRuntimeInstanceChanged(ev = {}) {
+    const previousRuntimeInstance = ev.previousRuntimeInstance ?? ev.previousInstance ?? null;
+    const runtimeInstance = ev.runtimeInstance ?? ev.nextInstance ?? null;
+    if (!previousRuntimeInstance || previousRuntimeInstance === runtimeInstance) return;
+    daemonManagedBrowserOwnerState = 'unknown';
+    daemonNegotiatedRuntimeInstance = null;
+    daemonAuthoritativeDeviceInstance = null;
+    rustSnapshotCacheByScope.clear();
+    for (const watch of sharedScopeWatches.values()) watch.stream?.close();
+    for (const [ref, rec] of panelBindings) {
+      if (!runtimeInstance || (rec.runtimeInstance && rec.runtimeInstance !== runtimeInstance)) {
+        retirePanelBinding(ref);
+      }
+    }
+    for (const [k, gesture] of Array.from(panelActiveGestures.entries())) {
+      if (!runtimeInstance || !gesture.runtimeInstance || gesture.runtimeInstance !== runtimeInstance) {
+        panelActiveGestures.delete(k);
+      }
+    }
+    for (const [k, refEntry] of Array.from(rustLastFrameRefs.entries())) {
+      if (!runtimeInstance || (refEntry?.runtimeInstance && refEntry.runtimeInstance !== runtimeInstance)) {
+        rustLastFrameRefs.delete(k);
+      }
+    }
+    const restartMsg = {
+      type: 'runtimeRestarted',
+      previousRuntimeInstance,
+      runtimeInstance,
+      reason: ev.reason || 'runtime_instance_changed',
+    };
+    broadcastStreamEvent(restartMsg);
+    broadcastCatalogEvent(restartMsg);
+    for (const inputSub of activeInputStreams) {
+      try { inputSub.onRuntimeRestarted?.(restartMsg); } catch {}
+    }
+  }
+
+  let unsubscribeRuntimeInstanceChange = deviceRuntimeAdapter?.onRuntimeInstanceChange?.(handleRuntimeInstanceChanged);
+
+  function revokeScope(scopeOrContext, { reason = 'scope_revoked' } = {}) {
+    const scope = typeof scopeOrContext === 'string' && scopeOrContext.trim()
+      ? scopeOrContext.trim()
+      : resolveCallScope(scopeOrContext);
+    for (const [ref, rec] of Array.from(panelBindings.entries())) {
+      if (rec.scope === scope) {
+        retirePanelBinding(ref);
+      }
+    }
+    const handles = activeScopeHandles.get(scope);
+    if (handles) {
+      for (const h of Array.from(handles)) {
+        try { h.revoke?.(reason); } catch {}
+        try { h.close?.(); } catch {}
+      }
+      activeScopeHandles.delete(scope);
+    }
+    const sel = scopeSelectionState.get(scope);
+    if (sel) {
+      sel.controller.abort(Object.assign(new Error('Scope revoked'), { code: 'scope_revoked' }));
+      sel.pending?.resolve({ ok: false, superseded: true, code: 'scope_revoked', selectionRev: sel.pending.rev });
+      sel.pending = null;
+      scopeSelectionState.delete(scope);
+    }
+    selectedTargetByScope.delete(scope);
+    for (const [k, gesture] of Array.from(panelActiveGestures.entries())) {
+      if (gesture.scope === scope) {
+        panelActiveGestures.delete(k);
+        if (gesture.usedNativePreempt) {
+          deviceRuntimeAdapter?.closeGestureControl?.({ target: gesture.targetKey, sessionId: gesture.sessionKey });
+        }
+      }
+    }
+    rustSnapshotCacheByScope.delete(scope);
+    closeSharedScopeWatch(scope);
+    return { ok: true, scope, reason };
   }
   function resolveCallId(raw, prefix = 'dive') {
     const trimmed = typeof raw === 'string' ? raw.trim() : '';
@@ -635,8 +920,7 @@ export function createDiveService({
     return st === 'cancelled' || st === 'failed' || st === 'unknown' || st === 'rejected' || st === 'error';
   }
   const rustLastFrameRefs = new Map();
-  const rustSnapshotCache = { value: null, raw: null, at: 0, runtimeInstance: null };
-  let rustSnapshotFlight = null;
+  const rustSnapshotFlights = new Map();
   const panelActiveGestures = new Map();
 
   function isUnknownDeliveryError(err) {
@@ -674,7 +958,9 @@ export function createDiveService({
     const diag = getDeviceRuntimeDiagnostics();
     const code = rtState?.reason === 'protocol_version_mismatch'
       ? 'protocol_version_mismatch'
-      : 'device_runtime_unavailable';
+      : (rtState?.reason === 'explicit_cli_binary_invalid'
+        ? 'explicit_cli_binary_invalid'
+        : 'device_runtime_unavailable');
     const detailMsg = rtState?.error?.message
       || (diag?.runtimeFile
         ? `Cannot execute ${operation}: Rust cua-devices runtime is offline (discovery: ${diag.runtimeFile}).`
@@ -690,14 +976,18 @@ export function createDiveService({
     };
   }
 
-  function recordRustSnapshot(snap) {
+  function recordRustSnapshot(snap, { scope = 'default' } = {}) {
     if (!snap || typeof snap !== 'object') return null;
     syncEmergencyFromSnapshot(snap);
     const projected = projectSnapshotToLegacyInventory(snap);
-    rustSnapshotCache.raw = snap;
-    rustSnapshotCache.value = projected;
-    rustSnapshotCache.at = Date.now();
-    rustSnapshotCache.runtimeInstance = snap.runtime_instance || null;
+    const entry = {
+      raw: snap,
+      value: projected,
+      at: Date.now(),
+      runtimeInstance: snap.runtime_instance || null,
+    };
+    rustSnapshotCacheByScope.set(scope, entry);
+    if (!scopeSelectionState.get(scope)?.running) setSelectedTargetForScope(snap.selected, { scope });
     return projected;
   }
 
@@ -747,20 +1037,16 @@ export function createDiveService({
     }
   }
 
-  function triggerBackgroundRustSnapshotRefresh(signal = null) {
-    if (!rustSnapshotFlight) {
-      rustSnapshotFlight = (async () => {
-        const rt = await resolveActiveDeviceRuntime({ signal });
+  function triggerBackgroundRustSnapshotRefresh(scope, signal) {
+    if (!rustSnapshotFlights.has(scope)) {
+      const flight = resolveActiveDeviceRuntime({ signal }).then(async rt => {
         if (!rt.active) return null;
-        const snap = await deviceRuntimeAdapter.snapshot({ signal });
-        return recordRustSnapshot(snap);
-      })()
-        .catch(() => null)
-        .finally(() => {
-          rustSnapshotFlight = null;
-        });
+        const snap = await deviceRuntimeAdapter.snapshot({ scope, signal });
+        return recordRustSnapshot(snap, { scope });
+      }).finally(() => rustSnapshotFlights.delete(scope));
+      rustSnapshotFlights.set(scope, flight);
     }
-    return rustSnapshotFlight;
+    return rustSnapshotFlights.get(scope);
   }
 
   async function ensureAdapterHandshaked(signal = null) {
@@ -790,6 +1076,94 @@ export function createDiveService({
     }
     const handshake = await ensureAdapterHandshaked(signal);
     return { active: true, reason: 'mounted', handshake, discovery: null };
+  }
+
+  function daemonOptions(context, settings, signal) {
+    const runtimeFile = settings.deviceRuntimeFile || getDeviceRuntimeDiagnostics()?.runtimeFile;
+    return {
+      ipcEndpoint: resolveEffectiveIpcEndpoint(), binaryPath: settings.cliBinaryPath,
+      managedBinaryPath: settings.managedCliBinaryPath, bridgeBinaryPath: settings.bridgeBinaryPath,
+      bundledRuntimeDir: context?.bundledRuntimeDir || activeBundledRuntimeDir,
+      kikiHome: context?.kikiHome || activeKikiHome || '', dataDir: context?.dataDir || activeDataDir || '',
+      env: runtimeFile ? { ...env, KIKI_DIVE_DEVICE_RUNTIME_FILE: runtimeFile } : env,
+      hostPlatform: platform, homeDir, repoRoot: cliRepoRoot, spawnProcess: resolveCliSpawnProcess(),
+      inFlightMap: daemonStartInFlight, signal,
+    };
+  }
+
+  function keepLease(receipt) {
+    const { leaseHandle, runtimeInstance } = receipt;
+    if (!leaseHandle) return;
+    const existing = activeManagedDaemonLeases.get(runtimeInstance);
+    if (existing === leaseHandle) return;
+    if (serviceDisposed || !runtimeInstance || existing?.isAlive()) return leaseHandle.detach();
+    activeManagedDaemonLeases.set(runtimeInstance, leaseHandle);
+    leaseHandle.child.once('close', () => {
+      if (activeManagedDaemonLeases.get(runtimeInstance) !== leaseHandle) return;
+      activeManagedDaemonLeases.delete(runtimeInstance);
+      if (runtimeInstance === daemonNegotiatedRuntimeInstance) daemonManagedBrowserOwnerState = 'unknown';
+    });
+  }
+
+  async function negotiateDaemonStatusAndLease(options) {
+    const key = options.ipcEndpoint;
+    if (!daemonStatusInFlight.has(key)) {
+      const flight = (async () => {
+        const status = await queryDiveDaemonStatus({ ...options, signal: activationSignal });
+        if (serviceDisposed) return null;
+        if (status.ok && status.lifecycleMode === 'managed' && !activeManagedDaemonLeases.get(status.runtimeInstance)?.isAlive()) {
+          const attached = await attachManagedDiveDaemonLease({ ...options, signal: activationSignal,
+            runtimeInstance: status.runtimeInstance, binaryPath: status.binaryPath });
+          if (!attached.ok || attached.runtimeInstance !== status.runtimeInstance) {
+            attached.leaseHandle?.detach();
+            throw Object.assign(new Error(attached.message || 'Daemon lease identity changed'), { code: 'attach_failed' });
+          }
+          keepLease(attached);
+        }
+        daemonManagedBrowserOwnerState = status.ok && status.managedBrowserOwnerSupported
+          && status.deviceOwnerMode !== 'attached' ? 'supported' : 'unsupported';
+        daemonNegotiatedRuntimeInstance = status.runtimeInstance;
+        daemonAuthoritativeDeviceInstance = status.authoritativeDeviceRuntimeInstance;
+        return status;
+      })().finally(() => daemonStatusInFlight.delete(key));
+      daemonStatusInFlight.set(key, flight);
+    }
+    return daemonStatusInFlight.get(key);
+  }
+
+  async function ensureDeviceRuntimeOnline({ signal, context, forceProbe = false, allowAutoStart = true, operatorCli = null } = {}) {
+    const settings = normalizeDiveSettings(context?.settings ?? activeSettings);
+    let device = await resolveActiveDeviceRuntime({ signal, forceProbe });
+    if (signal?.aborted || serviceDisposed) return { active: false, reason: 'aborted' };
+    if (!deviceRuntimeAdapter?.isNativeTransport?.() || !allowAutoStart || settings.driverBackend === 'legacy'
+        || ['protocol_version_mismatch', 'not_mounted'].includes(device.reason)) return device;
+    const options = operatorCli || daemonOptions(context, settings, signal);
+    let start;
+    if (!device.active) {
+      start = await startManagedDiveDaemonWithLease(options);
+      if (start.code === 'explicit_cli_binary_invalid') throw Object.assign(new Error(start.message), { code: start.code });
+      if (!start.ok) return device;
+      keepLease(start);
+      options.binaryPath = start.binaryPath;
+    }
+    if (operatorCli || start || forceProbe || daemonManagedBrowserOwnerState === 'unknown'
+        || (daemonAuthoritativeDeviceInstance && device.handshake?.runtime_instance !== daemonAuthoritativeDeviceInstance)) {
+      const status = await negotiateDaemonStatusAndLease(options);
+      if (operatorCli && status?.code === 'explicit_cli_binary_invalid') {
+        throw Object.assign(new Error('Configured cliBinaryPath is not executable.'), { code: status.code });
+      }
+      if (start && (!status?.ok || start.runtimeInstance !== status.runtimeInstance || !status.authoritativeDeviceRuntimeInstance
+          || (start.authoritativeDeviceRuntimeInstance && start.authoritativeDeviceRuntimeInstance !== status.authoritativeDeviceRuntimeInstance))) {
+        throw Object.assign(new Error('Daemon status did not confirm the started instance.'), { code: 'daemon_identity_mismatch' });
+      }
+      if (start) device = await resolveActiveDeviceRuntime({ signal, forceProbe: true });
+    }
+    if (device.active && daemonAuthoritativeDeviceInstance && (device.handshake?.runtime_instance !== daemonAuthoritativeDeviceInstance
+        || (device.discovery?.runtimeInstance && device.discovery.runtimeInstance !== daemonAuthoritativeDeviceInstance))) {
+      daemonManagedBrowserOwnerState = 'unknown';
+      throw Object.assign(new Error('Device handshake disagrees with daemon authority.'), { code: 'runtime_instance_mismatch' });
+    }
+    return device;
   }
 
   function getDeviceRuntimeDiagnostics() {
@@ -851,7 +1225,7 @@ export function createDiveService({
     }
     const scope = resolveCallScope(context);
     const snap = await deviceRuntimeAdapter.snapshot({ scope, signal });
-    recordRustSnapshot(snap);
+    recordRustSnapshot(snap, { scope: resolveCallScope(context) });
     const effectiveTargetId = targetId || getSelectedTargetForScope(context) || null;
     const record = findSnapshotTargetRecord(snap, effectiveTargetId);
     if (!record) {
@@ -870,7 +1244,8 @@ export function createDiveService({
     const logicalH = Number(record.geometry?.logical_px?.[1] || srcH || 0);
     const originX = Number(record.geometry?.origin_px?.[0] || 0);
     const originY = Number(record.geometry?.origin_px?.[1] || 0);
-    const frameRefKey = `${scope}::${record.key}`;
+    const obsScope = resolveObservationScope(context);
+    const frameRefKey = `${obsScope}::${record.key}`;
     const prevRefEntry = rustLastFrameRefs.get(frameRefKey) || null;
 
     let roi = null;
@@ -973,7 +1348,7 @@ export function createDiveService({
     }
 
     const capturedAtMs = Number(frame.frame_ref?.captured_at_ms) || Date.now();
-    const rustObservationId = Number(frame.frame_ref?.observation_id) || 0;
+    const rustObservationId = decodeProtocolU64(frame.frame_ref?.observation_id);
     const observationId = allocateObservationId();
     const screenshotId = `${snap.runtime_instance || 'local'}:${record.key}:${rustObservationId || observationId}`;
     const effectiveCropBounds = frame.frame_ref?.transform?.crop_bounds ?? null;
@@ -1050,6 +1425,7 @@ export function createDiveService({
     panelEnvelope = null,
     preemptedEpoch = null,
     preemptedControl = null,
+    boundBinding = null,
     isRelease = false,
     fromHumanPanel = false,
     timeoutMs = undefined,
@@ -1065,15 +1441,17 @@ export function createDiveService({
         ok: false,
         code: 'emergency_stop_latched',
         emergencyLatched: true,
-        emergencyEpoch: emergencyState.epoch,
+        emergencyEpoch: encodeJsonSafeInt(emergencyState.epoch),
         executed: 0,
         results: [],
         message: 'Action blocked: Emergency Stop is latched. Clear Emergency Stop explicitly before resuming automation.',
       };
     }
     const scope = resolveCallScope(context);
+    if (boundBinding) checkBinding(boundBinding);
     const snap = await deviceRuntimeAdapter.snapshot({ scope, signal });
-    recordRustSnapshot(snap);
+    if (boundBinding) checkBinding(boundBinding, snap, { release: isRelease });
+    recordRustSnapshot(snap, { scope });
     if (emergencyState.latched) {
       return {
         ok: false,
@@ -1102,7 +1480,8 @@ export function createDiveService({
       };
     }
 
-    const frameRefKey = `${scope}::${record.key}`;
+    const obsScope = resolveObservationScope(context);
+    const frameRefKey = `${obsScope}::${record.key}`;
     const cachedRefEntry = rustLastFrameRefs.get(frameRefKey) || null;
     const cropBounds = cachedRefEntry?.cropBounds || cachedRefEntry?.frameRef?.transform?.crop_bounds || null;
     const srcW = Number(record.geometry?.source_px?.[0] || cachedRefEntry?.sourceSize?.width || 1);
@@ -1154,20 +1533,21 @@ export function createDiveService({
     }
 
     const binding = buildBindingFromTargetRecord(record, snap.runtime_instance);
-    let leaseEpoch = Number(record.control?.epoch ?? 0);
+    if (boundBinding) binding.connection_generation = toWireU64(boundBinding.connectionGeneration);
+    let leaseEpoch = decodeProtocolU64(record.control?.epoch, 0);
 
     // Preserve panel-stamped geometryRev & leaseEpoch verbatim unless a fresh human preempt
     // (or the active gesture's confirmed post-begin epoch) advanced the epoch.
     if (fromHumanPanel && panelEnvelope && typeof panelEnvelope === 'object' && !isRelease) {
-      if (panelEnvelope.geometryRev !== undefined && panelEnvelope.geometryRev !== null && Number.isFinite(Number(panelEnvelope.geometryRev))) {
-        binding.geometry_rev = Math.max(0, Math.trunc(Number(panelEnvelope.geometryRev)));
+      if (panelEnvelope.geometryRev !== undefined && panelEnvelope.geometryRev !== null) {
+        binding.geometry_rev = toWireU64(panelEnvelope.geometryRev, binding.geometry_rev);
       }
-      if (panelEnvelope.leaseEpoch !== undefined && panelEnvelope.leaseEpoch !== null && Number.isFinite(Number(panelEnvelope.leaseEpoch))) {
-        leaseEpoch = Math.max(0, Math.trunc(Number(panelEnvelope.leaseEpoch)));
+      if (panelEnvelope.leaseEpoch !== undefined && panelEnvelope.leaseEpoch !== null) {
+        leaseEpoch = decodeProtocolU64(panelEnvelope.leaseEpoch, leaseEpoch);
       }
     }
-    if (fromHumanPanel && preemptedEpoch !== null && preemptedEpoch !== undefined && Number.isFinite(Number(preemptedEpoch))) {
-      leaseEpoch = Math.max(0, Math.trunc(Number(preemptedEpoch)));
+    if (fromHumanPanel && preemptedEpoch !== null && preemptedEpoch !== undefined) {
+      leaseEpoch = decodeProtocolU64(preemptedEpoch, leaseEpoch);
     }
 
     // Enforce explicit screenshotId / observationId geometry guard (fail closed with stale_observation on mismatch).
@@ -1209,7 +1589,7 @@ export function createDiveService({
       : undefined;
     const actorOrigin = fromHumanPanel ? 'human' : 'agent';
     const ownerId = resolveCallOwner(context, fromHumanPanel ? 'dive-preview' : 'kiki-dive');
-    const callId = resolveCallId(requestId, fromHumanPanel ? 'panel-act' : 'act');
+    const callId = resolveCallId(context.callId || requestId, fromHumanPanel ? 'panel-act' : 'act');
     const envelope = {
       binding,
       lease_epoch: leaseEpoch,
@@ -1226,8 +1606,14 @@ export function createDiveService({
         : {}),
     };
 
+    const releaseWatch = !fromHumanPanel ? retainScopeWatch(context, snap) : null;
     let receipt;
     try {
+      if (releaseWatch && context.origin === 'tool' && context.bindControl && context.sessionId && context.workspaceId) {
+        await context.bindControl({ runtimeInstance: snap.runtime_instance,
+          emergencyEpoch: encodeDecimalIntString(snap.emergency_epoch), domains: ['all', ...record.input_domains.map(String)] });
+      }
+      if (boundBinding) checkBinding(boundBinding, snap, { release: isRelease });
       receipt = await deviceRuntimeAdapter.act(envelope, {
         signal,
         actorOrigin,
@@ -1248,6 +1634,8 @@ export function createDiveService({
         ...(err?.epoch !== undefined ? { epoch: err.epoch } : {}),
         message: redactRuntimeMessage(err?.message || String(err)),
       };
+    } finally {
+      releaseWatch?.();
     }
 
     const receiptCleanupFields = receipt.cleanup_unconfirmed
@@ -1289,7 +1677,7 @@ export function createDiveService({
     }
 
     if (receipt.evidence_ref) {
-      const evRustObsId = Number(receipt.evidence_ref.observation_id || 0);
+      const evRustObsId = decodeProtocolU64(receipt.evidence_ref.observation_id);
       const evObsId = allocateObservationId();
       rustLastFrameRefs.set(frameRefKey, {
         frameRef: receipt.evidence_ref,
@@ -1318,6 +1706,71 @@ export function createDiveService({
       ...(preemptedControl ? { control: preemptedControl } : (record.control ? { control: record.control } : {})),
       receipt,
     };
+
+    if (!fromHumanPanel && receipt.delivery_status !== 'not_dispatched' && receipt.delivery_status !== 'unknown') {
+      const coordModeStr = String(envelope.coordinate_mode || 'normalized1000');
+      const isNorm01 = coordModeStr === 'normalized01' || coordModeStr === 'target_normalized01';
+      const scaleCoord = (v) => {
+        const n = Number(v);
+        if (!Number.isFinite(n)) return null;
+        return isNorm01 ? Math.round(n * 1000 * 100) / 100 : n;
+      };
+      const traceSteps = [];
+      for (const step of translated.steps) {
+        if (step.kind === 'type') {
+          traceSteps.push({ kind: 'type', redacted: true });
+        } else if (step.kind === 'click' || step.kind === 'double_click' || step.kind === 'mouse_down' || step.kind === 'mouse_up' || step.kind === 'move') {
+          traceSteps.push({
+            kind: step.kind,
+            x: scaleCoord(step.x),
+            y: scaleCoord(step.y),
+            ...(step.button ? { button: step.button } : {}),
+          });
+        } else if (step.kind === 'drag' || step.kind === 'swipe') {
+          const sx = scaleCoord(step.start_x ?? step.x);
+          const sy = scaleCoord(step.start_y ?? step.y);
+          const ex = scaleCoord(step.end_x ?? step.x2);
+          const ey = scaleCoord(step.end_y ?? step.y2);
+          traceSteps.push({
+            kind: step.kind,
+            x: sx,
+            y: sy,
+            x2: ex,
+            y2: ey,
+            ...(step.button ? { button: step.button } : {}),
+          });
+        } else if (step.kind === 'scroll') {
+          traceSteps.push({
+            kind: 'scroll',
+            x: scaleCoord(step.x),
+            y: scaleCoord(step.y),
+            deltaX: Number(step.delta_x || 0),
+            deltaY: Number(step.delta_y || 0),
+          });
+        } else {
+          traceSteps.push({ kind: step.kind });
+        }
+      }
+      const traceEvent = jsonSafeClone({
+        type: 'aiActionTrace',
+        scope,
+        targetId: record.key,
+        targetKey: record.key,
+        runtimeInstance: snap.runtime_instance || null,
+        connectionGeneration: encodeJsonSafeInt(record.connection?.generation ?? 0),
+        connectionGenerationStr: encodeDecimalIntString(record.connection?.generation ?? 0),
+        geometryRev: encodeJsonSafeInt(record.geometry?.rev ?? 0),
+        coordinateMode: coordModeStr,
+        normalizedCoordinateSpace: isNorm01 ? 'normalized1000' : coordModeStr,
+        callId,
+        deliveryStatus: receipt.delivery_status,
+        executed: receipt.completed_steps,
+        timestampMs: Date.now(),
+        steps: traceSteps,
+      });
+      broadcastCatalogEvent(traceEvent, { scope });
+      broadcastStreamEvent(traceEvent, { scope });
+    }
 
     if (!fromHumanPanel && observeAfter) {
       const isPassiveLocal = isLocalRec && translated.steps.every((s) => s.kind === 'wait');
@@ -2314,7 +2767,7 @@ export function createDiveService({
         : `Action blocked: Operator task "${conflict.taskId}" is currently active on target "${targetId}". Use dive_control to inspect or cancel it before issuing direct writes.`;
       return {
         isError: true,
-        output: JSON.stringify(formatErrorPayload({
+        output: stringifyResult(formatErrorPayload({
           code,
           targetId,
           activeTaskId: conflict.taskId,
@@ -2425,20 +2878,22 @@ export function createDiveService({
 
   async function peekTargets({ context = null, maxAgeMs = 15_000, waitBudgetMs = 200, noSpawn = false } = {}) {
     await ensureSelectionLoaded(context);
+    const scope = resolveCallScope(context);
+    const cached = rustSnapshotCacheByScope.get(scope);
     if (deviceRuntimeAdapter?.isMounted?.()) {
       if (!deviceRuntimeAdapter.isNativeTransport?.()) {
-        const snap = await deviceRuntimeAdapter.snapshot({ signal: context?.signal });
-        return recordRustSnapshot(snap);
+        const snap = await deviceRuntimeAdapter.snapshot({ scope, signal: context?.signal });
+        return recordRustSnapshot(snap, { scope: resolveCallScope(context) });
       }
       const status = deviceRuntimeAdapter.getStatus?.();
       if (status?.endpoint) {
-        const hasFreshCache = rustSnapshotCache.value !== null && (Date.now() - rustSnapshotCache.at) < maxAgeMs;
+        const hasFreshCache = cached && (Date.now() - cached.at) < maxAgeMs;
         if (hasFreshCache) {
-          return rustSnapshotCache.value;
+          return cached?.value;
         }
-        const flight = triggerBackgroundRustSnapshotRefresh(context?.signal);
+        const flight = triggerBackgroundRustSnapshotRefresh(scope, context?.signal);
         if (waitBudgetMs <= 0) {
-          return rustSnapshotCache.value || emptyTargetsSnapshot(context);
+          return cached?.value || emptyTargetsSnapshot(context);
         }
         try {
           const fresh = await raceTimeout(flight, waitBudgetMs, 'cua-devices peekTargets wait budget elapsed');
@@ -2446,7 +2901,7 @@ export function createDiveService({
         } catch {
           // Wait budget elapsed: fall back immediately to cached snapshot without blocking slot.
         }
-        return rustSnapshotCache.value || emptyTargetsSnapshot(context);
+        return cached?.value || emptyTargetsSnapshot(context);
       }
     }
     const hasCached = fastSummaryCache.value !== null;
@@ -2857,8 +3312,9 @@ export function createDiveService({
     return targetId;
   }
 
-  function broadcastStreamEvent(eventPayload) {
+  function broadcastStreamEvent(eventPayload, { scope } = {}) {
     for (const sub of liveStreamSubscribers) {
+      if (scope && sub.scope !== scope) continue;
       try {
         sub.sendMeta(eventPayload);
       } catch {}
@@ -3473,13 +3929,13 @@ export function createDiveService({
     const active = args?.takeoverActive !== undefined ? Boolean(args.takeoverActive) : true;
     const reason = typeof args?.reason === 'string' && args.reason.trim() ? args.reason.trim() : null;
     const requestedTargetId = typeof args?.targetId === 'string' && args.targetId.trim() ? args.targetId.trim() : null;
-    const rtState = await resolveActiveDeviceRuntime({ signal });
+    const rtState = await ensureDeviceRuntimeOnline({ signal, context });
     if (rtState.active) {
       const scope = resolveCallScope(context);
       let resolvedTargetKey = requestedTargetId ? canonicalizeTargetKey(requestedTargetId) : '';
       if (!resolvedTargetKey) {
         const snap = await deviceRuntimeAdapter.snapshot({ scope, signal }).catch(() => null);
-        if (snap) recordRustSnapshot(snap);
+        if (snap) recordRustSnapshot(snap, { scope: resolveCallScope(context) });
         resolvedTargetKey = snap?.selected || getSelectedTargetForScope(context) || snap?.records?.[0]?.key || selectedTargetId || 'local:primary';
       }
       const actor = fromHumanPanel ? 'human' : 'agent';
@@ -3503,7 +3959,7 @@ export function createDiveService({
               signal,
             });
         emergencyState.latched = Boolean(transition.emergency_latched);
-        emergencyState.epoch = Number(transition.emergency_epoch || emergencyState.epoch);
+        emergencyState.epoch = decodeProtocolU64(transition.emergency_epoch, emergencyState.epoch);
         const ctrl = transition.control || null;
         const effectiveActive = ctrl ? (ctrl.holder === 'human' || ctrl.kind === 'agent_pause') : active;
         const controlledBy = ctrl?.holder === 'human' ? 'human' : (effectiveActive ? 'human' : 'agent');
@@ -3517,7 +3973,7 @@ export function createDiveService({
           control: ctrl,
         });
         return {
-          output: JSON.stringify({
+          output: stringifyResult({
             ok: true,
             driverBackend: 'cua-devices',
             targetId: resolvedTargetKey,
@@ -3525,7 +3981,7 @@ export function createDiveService({
             controlledBy,
             acquiredBy: effectiveActive ? actor : null,
             reason: ctrl?.cause ?? (effectiveActive ? reason : null),
-            epoch: Number(ctrl?.epoch ?? transition.revoked_epoch ?? 0),
+            epoch: encodeJsonSafeInt(ctrl?.epoch ?? transition.revoked_epoch),
             ...(ctrl ? { control: ctrl } : {}),
             transition,
           }, null, 2),
@@ -3534,7 +3990,7 @@ export function createDiveService({
         const isUnknownDelivery = isUnknownDeliveryError(err);
         return {
           isError: true,
-          output: JSON.stringify(formatErrorPayload({
+          output: stringifyResult(formatErrorPayload({
             code: isUnknownDelivery ? 'delivery_unknown_after_send' : (err?.code || 'takeover_failed'),
             targetId: resolvedTargetKey,
             ...(isUnknownDelivery ? { remoteRequestSent: true, deliveryStatus: 'unknown' } : {}),
@@ -3545,11 +4001,116 @@ export function createDiveService({
     }
     return {
       isError: true,
-      output: JSON.stringify(formatErrorPayload(deviceRuntimeUnavailablePayload(rtState, {
+      output: stringifyResult(formatErrorPayload(deviceRuntimeUnavailablePayload(rtState, {
         targetId: requestedTargetId,
         operation: 'takeover',
       })), null, 2),
     };
+  }
+
+  async function selectTargetForScopeSerialized({ targetId, requestId = '', context = {}, signal = null } = {}) {
+    const scope = resolveCallScope(context);
+    const canonical = canonicalizeTargetKey(targetId);
+    const state = getOrCreateScopeSelection(scope);
+    const myRev = ++state.rev;
+
+    return new Promise((resolve) => {
+      const item = { targetKey: canonical, rev: myRev, requestId, context,
+        signal: signal ? AbortSignal.any([state.controller.signal, signal]) : state.controller.signal, resolve };
+      if (state.running) {
+        state.pending?.resolve({ ok: false, code: 'superseded', superseded: true, selectionRev: state.pending.rev });
+        state.pending = item;
+        return;
+      }
+
+      const runNext = async (current) => {
+        state.running = true;
+        try {
+          let activeItem = current;
+          while (activeItem) {
+            let outcome;
+            try {
+              state.controller.signal.throwIfAborted();
+              const receipt = await deviceRuntimeAdapter.lifecycle({
+                target: activeItem.targetKey,
+                op: 'select',
+                owner: resolveCallOwner(activeItem.context, 'kiki-dive'),
+                callId: resolveCallId(activeItem.context.callId || activeItem.requestId, 'select'),
+                scope,
+                signal: activeItem.signal,
+              });
+              state.controller.signal.throwIfAborted();
+              if (isLifecycleReceiptFailure(receipt)) {
+                if (typeof receipt.error_message === 'string') {
+                  receipt.error_message = redactRuntimeMessage(receipt.error_message);
+                }
+                outcome = {
+                  ok: false,
+                  code: receipt.error_code || `lifecycle_${receipt.status}`,
+                  status: receipt.status,
+                  targetId: activeItem.targetKey,
+                  selectionRev: activeItem.rev,
+                  message: redactRuntimeMessage(receipt.error_message || `Select "${activeItem.targetKey}" ended with status "${receipt.status}".`),
+                  receipt,
+                };
+              } else {
+                const snap = await deviceRuntimeAdapter.snapshot({ scope, signal: activeItem.signal });
+                state.controller.signal.throwIfAborted();
+                const isLatest = activeItem.rev === state.rev && !state.pending;
+                if (isLatest && snap.selected && canonicalizeTargetKey(snap.selected) !== activeItem.targetKey) {
+                  throw Object.assign(new Error('Selection was not committed.'), { code: 'stale_target_selection' });
+                }
+                recordRustSnapshot(snap, { scope });
+                if (isLatest) {
+                  state.confirmedRev = activeItem.rev;
+                  state.targetKey = activeItem.targetKey;
+                  setSelectedTargetForScope(activeItem.targetKey, activeItem.context);
+                  const selEvent = {
+                    type: 'selected',
+                    scope,
+                    selectedTargetId: activeItem.targetKey,
+                    selectionRev: activeItem.rev,
+                    runtimeInstance: snap?.runtime_instance || null,
+                  };
+                  broadcastCatalogEvent(selEvent, { scope });
+                  broadcastStreamEvent(selEvent, { scope });
+                  for (const binding of panelBindings.values()) {
+                    if (binding.scope === scope && binding.targetKey !== activeItem.targetKey) retirePanelBinding(binding.bindingRef);
+                  }
+                }
+                outcome = {
+                  ok: isLatest,
+                  selectedTargetId: activeItem.targetKey,
+                  selectionRev: activeItem.rev,
+                  superseded: !isLatest,
+                  ...(snap?.runtime_instance ? { runtimeInstance: snap.runtime_instance } : {}),
+                  ...(snap ? { snapshot: snap } : {}),
+                  receipt,
+                };
+              }
+            } catch (err) {
+              const isUnknownDelivery = isUnknownDeliveryError(err);
+              outcome = {
+                ok: false,
+                code: isUnknownDelivery ? 'delivery_unknown_after_send' : (err?.code || 'select_failed'),
+                action: 'select',
+                targetId: activeItem.targetKey,
+                selectionRev: activeItem.rev,
+                ...(isUnknownDelivery ? { remoteRequestSent: true, deliveryStatus: 'unknown' } : {}),
+                message: redactRuntimeMessage(err?.message || String(err)),
+              };
+            }
+            activeItem.resolve(outcome);
+            activeItem = state.pending;
+            state.pending = null;
+          }
+        } finally {
+          state.running = false;
+        }
+      };
+
+      void runNext(item);
+    });
   }
 
   async function executeTargetsTool(args = {}, context = {}) {
@@ -3558,7 +4119,12 @@ export function createDiveService({
     const scope = resolveCallScope(context);
 
     if (action === 'list' || action === 'refresh') {
-      const rtState = await resolveActiveDeviceRuntime({ signal, forceProbe: action === 'refresh' });
+      const rtState = await ensureDeviceRuntimeOnline({
+        signal,
+        context,
+        forceProbe: action === 'refresh',
+        allowAutoStart: action === 'refresh',
+      });
       if (rtState.active) {
         try {
           if (action === 'refresh') {
@@ -3572,10 +4138,10 @@ export function createDiveService({
             });
           }
           const snap = await deviceRuntimeAdapter.snapshot({ scope, signal });
-          const inv = recordRustSnapshot(snap);
+          const inv = recordRustSnapshot(snap, { scope: resolveCallScope(context) });
           const effectiveSelected = (scope !== 'default' ? getSelectedTargetForScope(context) : null) || inv.selectedTargetId;
           return {
-            output: JSON.stringify({
+            output: stringifyResult({
               ok: true,
               driverBackend: 'cua-devices',
               rustBridgeAvailable: true,
@@ -3594,7 +4160,7 @@ export function createDiveService({
           const isUnknownDelivery = isUnknownDeliveryError(err);
           return {
             isError: true,
-            output: JSON.stringify(formatErrorPayload({
+            output: stringifyResult(formatErrorPayload({
               code: isUnknownDelivery ? 'delivery_unknown_after_send' : (err?.code || `${action}_failed`),
               action,
               ...(args?.targetId ? { targetId: args.targetId } : {}),
@@ -3619,7 +4185,7 @@ export function createDiveService({
           ? ((Date.now() - fastSummaryCache.at < fastCacheTtlMs) ? 'fresh' : 'stale')
           : 'cold';
         return {
-          output: JSON.stringify({
+          output: stringifyResult({
             ok: true,
             driverBackend: activeBackend,
             rustBridgeAvailable,
@@ -3646,7 +4212,7 @@ export function createDiveService({
       const activeBackend = getDriverBackend();
       const rustBridgeAvailable = activeBackend === 'rust-bridge' || Boolean(activeDriverSelection?.probe?.found);
       return {
-        output: JSON.stringify({
+        output: stringifyResult({
           ok: true,
           driverBackend: activeBackend,
           rustBridgeAvailable,
@@ -3666,7 +4232,7 @@ export function createDiveService({
     }
 
     if (['pair', 'connect', 'disconnect', 'reconnect', 'forget', 'bind', 'open_client'].includes(action)) {
-      const rtState = await resolveActiveDeviceRuntime({ signal, forceProbe: true });
+      const rtState = await ensureDeviceRuntimeOnline({ signal, context, forceProbe: true });
       if (rtState.active) {
         const rawSecret = args?.password ?? args?.vncPassword ?? args?.pairingCode ?? args?.ticket ?? null;
         const extraSecrets = typeof rawSecret === 'string' && rawSecret.length > 0 ? [rawSecret] : [];
@@ -3701,7 +4267,7 @@ export function createDiveService({
           if (isLifecycleReceiptFailure(receipt)) {
             return {
               isError: true,
-              output: JSON.stringify(formatErrorPayload({
+              output: stringifyResult(formatErrorPayload({
                 code: receipt.error_code || `lifecycle_${receipt.status}`,
                 status: receipt.status,
                 action,
@@ -3715,13 +4281,13 @@ export function createDiveService({
             };
           }
           return {
-            output: JSON.stringify({ ok: true, status: receipt.status, receipt }, null, 2),
+            output: stringifyResult({ ok: true, status: receipt.status, receipt }, null, 2),
           };
         } catch (err) {
           const isUnknownDelivery = isUnknownDeliveryError(err);
           return {
             isError: true,
-            output: JSON.stringify(formatErrorPayload({
+            output: stringifyResult(formatErrorPayload({
               code: isUnknownDelivery ? 'delivery_unknown_after_send' : (err?.code || 'lifecycle_failed'),
               action,
               ...(args?.targetId ? { targetId: args.targetId } : {}),
@@ -3744,7 +4310,7 @@ export function createDiveService({
       const unavailableCode = deviceRuntimeAdapter?.isMounted?.() ? 'device_runtime_unavailable' : 'device_runtime_not_mounted';
       return {
         isError: true,
-        output: JSON.stringify(formatErrorPayload({
+        output: stringifyResult(formatErrorPayload({
           code: unavailableCode,
           action,
           ...(args?.targetId ? { targetId: args.targetId } : {}),
@@ -3761,59 +4327,30 @@ export function createDiveService({
       if (!targetId) {
         return {
           isError: true,
-          output: JSON.stringify(formatErrorPayload({
+          output: stringifyResult(formatErrorPayload({
             code: 'missing_target_id',
             message: 'select requires targetId',
           }), null, 2),
         };
       }
-      const rtState = await resolveActiveDeviceRuntime({ signal });
+      const state = getOrCreateScopeSelection(scope);
+      const rtState = await ensureDeviceRuntimeOnline({ signal, context });
+      if (state.controller.signal.aborted) return { isError: true, output: stringifyResult({ ok: false, code: 'scope_revoked' }) };
       if (rtState.active) {
-        const canonical = canonicalizeTargetKey(targetId);
-        let receipt;
-        try {
-          receipt = await deviceRuntimeAdapter.lifecycle({
-            target: canonical,
-            op: 'select',
-            owner: resolveCallOwner(context, 'kiki-dive'),
-            callId: resolveCallId(args?.requestId, 'select'),
-            scope,
-            signal,
-          });
-        } catch (err) {
-          const isUnknownDelivery = isUnknownDeliveryError(err);
+        const selOut = await selectTargetForScopeSerialized({
+          targetId,
+          requestId: args?.requestId || '',
+          context,
+          signal,
+        });
+        if (!selOut.ok) {
           return {
             isError: true,
-            output: JSON.stringify(formatErrorPayload({
-              code: isUnknownDelivery ? 'delivery_unknown_after_send' : (err?.code || 'select_failed'),
-              action: 'select',
-              targetId: canonical,
-              ...(isUnknownDelivery ? { remoteRequestSent: true, deliveryStatus: 'unknown' } : {}),
-              message: redactRuntimeMessage(err?.message || String(err)),
-            }), null, 2),
+            output: stringifyResult(formatErrorPayload(selOut), null, 2),
           };
-        }
-        if (isLifecycleReceiptFailure(receipt)) {
-          if (typeof receipt.error_message === 'string') {
-            receipt.error_message = redactRuntimeMessage(receipt.error_message);
-          }
-          return {
-            isError: true,
-            output: JSON.stringify(formatErrorPayload({
-              code: receipt.error_code || `lifecycle_${receipt.status}`,
-              status: receipt.status,
-              targetId: canonical,
-              message: redactRuntimeMessage(receipt.error_message || `Select "${canonical}" ended with status "${receipt.status}".`),
-              receipt,
-            }), null, 2),
-          };
-        }
-        setSelectedTargetForScope(canonical, context);
-        if (scope === 'default') {
-          broadcastStreamEvent({ type: 'selected', selectedTargetId: canonical });
         }
         return {
-          output: JSON.stringify({ ok: true, selectedTargetId: canonical, receipt }, null, 2),
+          output: stringifyResult(selOut, null, 2),
         };
       }
       const fastSelect = Boolean(args?.fast);
@@ -3823,7 +4360,7 @@ export function createDiveService({
       } catch (resolveError) {
         return {
           isError: true,
-          output: JSON.stringify(formatErrorPayload({
+          output: stringifyResult(formatErrorPayload({
             code: resolveError?.code || 'target_not_found',
             message: resolveError?.message || String(resolveError),
             targetId: resolveError?.targetId || targetId,
@@ -3845,7 +4382,7 @@ export function createDiveService({
         broadcastStreamEvent({ type: 'selected', selectedTargetId: target.id });
       }
       return {
-        output: JSON.stringify({
+        output: stringifyResult({
           ok: true,
           selectedTargetId: target.id,
           target: stripInternalTargetFields(target),
@@ -3859,7 +4396,7 @@ export function createDiveService({
 
     return {
       isError: true,
-      output: JSON.stringify(formatErrorPayload({
+      output: stringifyResult(formatErrorPayload({
         code: 'unsupported_action',
         message: `Unsupported dive_targets action: ${String(action)}`,
       }), null, 2),
@@ -3925,7 +4462,7 @@ export function createDiveService({
     const normalizedFormat = explicitFormat || 'png';
     const clampedQuality = explicitQuality ?? 80;
 
-    const rtState = await resolveActiveDeviceRuntime({ signal });
+    const rtState = await ensureDeviceRuntimeOnline({ signal, context });
     if (rtState.active) {
       return observeViaDeviceRuntime({
         targetId,
@@ -4301,7 +4838,7 @@ export function createDiveService({
 
   function formatObservationToolOutput(obs, extraFields = {}, imageIn = true) {
     const { imageBase64, ...summary } = obs;
-    const textPayload = JSON.stringify({ ...extraFields, ...summary }, null, 2);
+    const textPayload = stringifyResult({ ...extraFields, ...summary }, null, 2);
     if (imageIn === false || !imageBase64) {
       return { output: [{ type: 'text', text: textPayload }] };
     }
@@ -4336,7 +4873,7 @@ export function createDiveService({
     } catch (err) {
       return {
         isError: true,
-        output: JSON.stringify(formatErrorPayload({
+        output: stringifyResult(formatErrorPayload({
           code: err?.code || 'observe_failed',
           message: redactRuntimeMessage(err?.message || String(err)),
           ...(err?.targetId || args?.targetId ? { targetId: err?.targetId || args?.targetId } : {}),
@@ -4354,7 +4891,7 @@ export function createDiveService({
   async function executeActTool(args = {}, context = {}) {
     const signal = context?.signal;
     const settings = normalizeDiveSettings(context?.settings ?? activeSettings);
-    const rtState = await resolveActiveDeviceRuntime({ signal });
+    const rtState = await ensureDeviceRuntimeOnline({ signal, context });
     if (rtState.active) {
       const res = await actViaDeviceRuntime({
         targetId: args?.targetId ?? null,
@@ -4379,19 +4916,19 @@ export function createDiveService({
       if (!res.ok) {
         return {
           isError: true,
-          output: JSON.stringify(formatErrorPayload(res), null, 2),
+          output: stringifyResult(formatErrorPayload(res), null, 2),
         };
       }
       if (res.withObservation && res.observation) {
         return formatObservationToolOutput(res.observation, { actionResult: res.actionSummary }, context?.imageIn !== false);
       }
       return {
-        output: JSON.stringify(res, null, 2),
+        output: stringifyResult(res, null, 2),
       };
     }
     return {
       isError: true,
-      output: JSON.stringify(formatErrorPayload(deviceRuntimeUnavailablePayload(rtState, {
+      output: stringifyResult(formatErrorPayload(deviceRuntimeUnavailablePayload(rtState, {
         targetId: args?.targetId,
         operation: 'dive_act',
       })), null, 2),
@@ -4403,7 +4940,7 @@ export function createDiveService({
     const signal = context?.signal;
     const settings = normalizeDiveSettings(context?.settings ?? activeSettings);
 
-    const rtState = await resolveActiveDeviceRuntime({ signal });
+    const rtState = await ensureDeviceRuntimeOnline({ signal, context });
     if (rtState.active) {
       if (action === 'list') {
         try {
@@ -4424,7 +4961,7 @@ export function createDiveService({
             metadataComplete: Boolean(w.bounds && w.title !== undefined),
           }));
           return {
-            output: JSON.stringify({
+            output: stringifyResult({
               ok: true,
               driverBackend: 'cua-devices',
               count: windows.length,
@@ -4435,7 +4972,7 @@ export function createDiveService({
         } catch (err) {
           return {
             isError: true,
-            output: JSON.stringify(formatErrorPayload({
+            output: stringifyResult(formatErrorPayload({
               code: err?.code || 'list_windows_failed',
               action: 'list',
               ...(args?.targetId ? { targetId: args.targetId } : {}),
@@ -4453,7 +4990,7 @@ export function createDiveService({
       if (emergencyState.latched) {
         return {
           isError: true,
-          output: JSON.stringify(formatErrorPayload({
+          output: stringifyResult(formatErrorPayload({
             code: 'emergency_stop_latched',
             action,
             emergencyLatched: true,
@@ -4467,7 +5004,7 @@ export function createDiveService({
       if ((action === 'focus' || action === 'restore') && winTargetIsLocal && settings.operationMode === 'background_strict') {
         return {
           isError: true,
-          output: JSON.stringify(formatErrorPayload({
+          output: stringifyResult(formatErrorPayload({
             code: 'background_strict_denied',
             action,
             ...(args?.targetId ? { targetId: args.targetId } : {}),
@@ -4479,7 +5016,7 @@ export function createDiveService({
       if ((action === 'focus' || action === 'restore') && (!rawHandle || typeof rawHandle !== 'string' || !rawHandle.trim())) {
         return {
           isError: true,
-          output: JSON.stringify(formatErrorPayload({
+          output: stringifyResult(formatErrorPayload({
             code: 'missing_hwnd',
             action,
             message: `${action} requires hwnd or windowId.`,
@@ -4498,7 +5035,7 @@ export function createDiveService({
           if (res?.ok === false) {
             return {
               isError: true,
-              output: JSON.stringify(formatErrorPayload({
+              output: stringifyResult(formatErrorPayload({
                 code: 'window_action_failed',
                 action,
                 windowId: hwndTrimmed,
@@ -4522,7 +5059,7 @@ export function createDiveService({
               if (isLifecycleReceiptFailure(pinReceipt)) {
                 return {
                   isError: true,
-                  output: JSON.stringify(formatErrorPayload({
+                  output: stringifyResult(formatErrorPayload({
                     code: pinReceipt.error_code || `pin_target_${pinReceipt.status}`,
                     action,
                     windowId: hwndTrimmed,
@@ -4539,7 +5076,7 @@ export function createDiveService({
               const isUnknownDelivery = isUnknownDeliveryError(pinErr);
               return {
                 isError: true,
-                output: JSON.stringify(formatErrorPayload({
+                output: stringifyResult(formatErrorPayload({
                   code: isUnknownDelivery ? 'delivery_unknown_after_send' : (pinErr?.code || 'pin_target_failed'),
                   action,
                   windowId: hwndTrimmed,
@@ -4551,7 +5088,7 @@ export function createDiveService({
             }
           }
           return {
-            output: JSON.stringify({
+            output: stringifyResult({
               ok: true,
               driverBackend: 'cua-devices',
               action,
@@ -4565,7 +5102,7 @@ export function createDiveService({
           const isUnknownDelivery = isUnknownDeliveryError(err);
           return {
             isError: true,
-            output: JSON.stringify(formatErrorPayload({
+            output: stringifyResult(formatErrorPayload({
               code: isUnknownDelivery ? 'delivery_unknown_after_send' : (err?.code || 'window_action_failed'),
               action,
               ...(isUnknownDelivery ? { remoteRequestSent: true, deliveryStatus: 'unknown' } : {}),
@@ -4578,7 +5115,7 @@ export function createDiveService({
       }
       return {
         isError: true,
-        output: JSON.stringify(formatErrorPayload({
+        output: stringifyResult(formatErrorPayload({
           code: 'unsupported_capability',
           action,
           capability: `window.${action}`,
@@ -4591,7 +5128,7 @@ export function createDiveService({
     if (action !== 'list') {
       return {
         isError: true,
-        output: JSON.stringify(formatErrorPayload(deviceRuntimeUnavailablePayload(rtState, {
+        output: stringifyResult(formatErrorPayload(deviceRuntimeUnavailablePayload(rtState, {
           targetId: args.targetId,
           operation: `window ${action}`,
         })), null, 2),
@@ -4612,7 +5149,7 @@ export function createDiveService({
         .filter(Boolean);
       const partialMetadata = windows.some((w) => w.metadataComplete === false);
       return {
-        output: JSON.stringify({
+        output: stringifyResult({
           ok: true,
           count: windows.length,
           metadataComplete: !partialMetadata,
@@ -4726,154 +5263,41 @@ export function createDiveService({
           actions: [{ kind: 'key_up', key: keyVal, code: env.code || keyVal }],
         };
       }
+      if (rawKind === 'type') {
+        const textVal = String(env.text ?? '');
+        if (!textVal) return { error: 'type requires non-empty text.' };
+        return {
+          kind: 'type',
+          softPreempt: Boolean(env.softPreempt),
+          gestureId,
+          gesturePhase: gesturePhase || 'pulse',
+          endsGesture: false,
+          isRelease: false,
+          reason: env.reason || 'ime_commit',
+          envelope: env,
+          actions: [{
+            kind: 'type',
+            text: textVal,
+            mode: env.mode || 'auto',
+            submit: Boolean(env.submit),
+          }],
+        };
+      }
+      if (rawKind === 'wake' || rawKind === 'sleep') {
+        return { kind: rawKind, gesturePhase: 'pulse', envelope: env, actions: [{ kind: rawKind }] };
+      }
+      if (rawKind === 'key' && env.key) {
+        return { kind: 'key', gesturePhase: 'pulse', envelope: env, actions: [{ kind: 'key', key: env.key }] };
+      }
+      if (rawKind === 'click' && hasXY) {
+        return { kind: 'click', gesturePhase: 'pulse', envelope: env, actions: [{ kind: 'click', x, y, button: env.button || 'left' }] };
+      }
       return { error: `Unsupported inputEnvelope kind: ${rawKind}` };
     }
-
-    const src = (body.action && typeof body.action === 'object') ? body.action : body;
-    const kind = typeof src.kind === 'string' ? src.kind.trim() : '';
-    if (!kind) {
-      return { error: 'Missing required panel action kind.' };
-    }
-    if (kind === 'click') {
-      const x = Number(src.normX ?? src.norm1000X ?? src.x);
-      const y = Number(src.normY ?? src.norm1000Y ?? src.y);
-      if (!Number.isFinite(x) || !Number.isFinite(y)) {
-        return { error: 'click requires finite coordinates.' };
-      }
-      return {
-        kind: 'click',
-        softPreempt: false,
-        isRelease: false,
-        actions: [{
-          kind: 'click',
-          x,
-          y,
-          button: src.button || 'left',
-          count: src.count || 1,
-          ...(Array.isArray(src.modifiers) && src.modifiers.length > 0 ? { modifiers: src.modifiers } : {}),
-        }],
-      };
-    }
-    if (kind === 'drag') {
-      return {
-        kind: 'drag',
-        softPreempt: false,
-        isRelease: false,
-        actions: [{
-          kind: 'drag',
-          startX: Number(src.startNormX ?? src.startX) || 0,
-          startY: Number(src.startNormY ?? src.startY) || 0,
-          endX: Number(src.endNormX ?? src.endX) || 0,
-          endY: Number(src.endNormY ?? src.endY) || 0,
-          button: src.button || 'left',
-          durationMs: src.durationMs || 180,
-        }],
-      };
-    }
-    if (kind === 'scroll') {
-      return {
-        kind: 'scroll',
-        softPreempt: false,
-        isRelease: false,
-        actions: [{
-          kind: 'scroll',
-          x: Number(src.normX ?? src.norm1000X ?? src.x ?? 500),
-          y: Number(src.normY ?? src.norm1000Y ?? src.y ?? 500),
-          deltaX: Number(src.deltaX) || 0,
-          deltaY: Number(src.deltaY) || 0,
-        }],
-      };
-    }
-    if (kind === 'key') {
-      return {
-        kind: 'key',
-        softPreempt: false,
-        isRelease: false,
-        actions: [{
-          kind: 'key',
-          ...(src.keys !== undefined ? { keys: src.keys } : { key: String(src.key || '') }),
-        }],
-      };
-    }
-    if (kind === 'paste') {
-      return {
-        kind: 'paste',
-        softPreempt: false,
-        isRelease: false,
-        actions: [{
-          kind: 'type',
-          text: String(src.text || ''),
-          mode: 'clipboard',
-          submit: Boolean(src.submit),
-        }],
-      };
-    }
-    if (kind === 'type') {
-      return {
-        kind: 'type',
-        softPreempt: false,
-        isRelease: false,
-        actions: [{
-          kind: 'type',
-          text: String(src.text || ''),
-          mode: src.mode || 'auto',
-          submit: Boolean(src.submit),
-        }],
-      };
-    }
-    if (kind === 'move') {
-      const x = Number(src.normX ?? src.norm1000X ?? src.x);
-      const y = Number(src.normY ?? src.norm1000Y ?? src.y);
-      if (!Number.isFinite(x) || !Number.isFinite(y)) {
-        return { error: 'move requires finite coordinates.' };
-      }
-      return {
-        kind: 'move',
-        softPreempt: false,
-        isRelease: false,
-        actions: [{ kind: 'move', x, y }],
-      };
-    }
-    if (kind === 'mouse_down' || kind === 'mouse_up') {
-      const x = Number(src.normX ?? src.norm1000X ?? src.x);
-      const y = Number(src.normY ?? src.norm1000Y ?? src.y);
-      const hasXY = Number.isFinite(x) && Number.isFinite(y);
-      return {
-        kind,
-        softPreempt: false,
-        isRelease: kind === 'mouse_up',
-        endsGesture: kind === 'mouse_up',
-        actions: [{ kind, ...(hasXY ? { x, y } : {}), button: src.button || 'left' }],
-      };
-    }
-    if (kind === 'key_down' || kind === 'key_up') {
-      const keyVal = typeof src.key === 'string' && src.key ? src.key : String(src.code || '');
-      if (!keyVal) return { error: `${kind} requires key or code.` };
-      return {
-        kind,
-        softPreempt: false,
-        isRelease: kind === 'key_up',
-        endsGesture: kind === 'key_up',
-        actions: [{
-          kind,
-          key: keyVal,
-          code: src.code || keyVal,
-          ...(Array.isArray(src.modifiers) && src.modifiers.length > 0 ? { modifiers: src.modifiers } : {}),
-        }],
-      };
-    }
-    if (kind === 'rotate' || kind === 'wake' || kind === 'sleep') {
-      return {
-        kind,
-        softPreempt: false,
-        isRelease: false,
-        actions: [{ kind, ...(src.value !== undefined ? { value: src.value } : {}) }],
-      };
-    }
-    return { error: `Unsupported panel action kind: ${String(kind)}` };
+    return { error: 'Input envelope required.' };
   }
 
-  async function performPanelHumanAction(body = {}, context = {}, { fromHumanPanel = false } = {}) {
+  async function performPanelHumanAction(body = {}, context = {}, { fromHumanPanel = false, boundBinding = null } = {}) {
     const settings = normalizeDiveSettings(context?.settings ?? activeSettings);
     const parsedAction = parsePanelActionBody(body);
     if (parsedAction.error) {
@@ -4881,22 +5305,18 @@ export function createDiveService({
         ok: false,
         code: 'invalid_action',
         message: parsedAction.error,
-        targetId: body?.inputEnvelope?.targetId || body?.inputEnvelope?.targetKey || body?.targetId || selectedTargetId || null,
+        targetId: boundBinding?.targetKey || body?.inputEnvelope?.targetId || body?.inputEnvelope?.targetKey || body?.targetId || selectedTargetId || null,
         executed: 0,
       };
     }
-    const requestedTargetRaw = (typeof body.inputEnvelope?.targetId === 'string' && body.inputEnvelope.targetId.trim())
-      || (typeof body.inputEnvelope?.targetKey === 'string' && body.inputEnvelope.targetKey.trim())
-      || (typeof body.targetId === 'string' && body.targetId.trim())
-      || null;
-    const earlySelectedTargetId = typeof selectedTargetId === 'string' && selectedTargetId.trim() ? selectedTargetId.trim() : '';
-    const rtState = await resolveActiveDeviceRuntime({ signal: context?.signal });
+    const { targetKey: targetModKey, sessionKey: panelSessionKey, scope, ownerId } = boundBinding;
+    const requestedTargetRaw = targetModKey;
+    checkBinding(boundBinding);
+    const rtState = await resolveActiveDeviceRuntime({ signal: context.signal });
+    checkBinding(boundBinding);
     if (rtState.active) {
-      const targetModKey = canonicalizeTargetKey(requestedTargetRaw || getSelectedTargetForScope(context) || earlySelectedTargetId || 'local:primary');
-      const panelSessionKey = resolvePanelSessionKey(body, context);
       const panelTargetKey = JSON.stringify([panelSessionKey, targetModKey]);
       const reason = parsedAction.reason || parsedAction.kind;
-      const ownerId = `dive-preview:${panelSessionKey}`;
       let existingGesture = panelActiveGestures.get(panelTargetKey);
       if (existingGesture?.usedNativePreempt && deviceRuntimeAdapter.isNativeTransport?.()
         && !deviceRuntimeAdapter.hasGestureControl({ target: targetModKey, sessionId: panelSessionKey })) {
@@ -4914,6 +5334,7 @@ export function createDiveService({
       let preemptedControl = null;
       let usedNativePreempt = false;
       let startedPulsePreempt = false;
+      const preRuntimeInstance = boundBinding.runtimeInstance;
       const collectedCleanupUnconfirmed = [];
       const appendCleanupUnconfirmed = (val) => {
         if (!val) return;
@@ -4927,18 +5348,14 @@ export function createDiveService({
       };
 
       if (shouldPreempt) {
-        const scope = resolveCallScope(context);
         const preSnap = await deviceRuntimeAdapter.snapshot({ scope, signal: context?.signal });
-        recordRustSnapshot(preSnap);
+        checkBinding(boundBinding, preSnap);
+        recordRustSnapshot(preSnap, { scope });
         const preRec = findSnapshotTargetRecord(preSnap, targetModKey);
-        const envelopeRev = parsedAction.envelope?.geometryRev;
-        const geometryRevMismatch = envelopeRev !== undefined
-          && envelopeRev !== null
-          && preRec?.geometry?.rev !== undefined
-          && Number.isFinite(Number(envelopeRev))
-          && Number(envelopeRev) !== Number(preRec.geometry.rev);
-
-        if (!geometryRevMismatch) {
+        if (compareProtocolU64(parsedAction.envelope.geometryRev, boundBinding.geometryRev) !== 0) {
+          return { ok: false, code: 'stale_geometry', executed: 0, message: 'Screen geometry changed.' };
+        }
+        {
           const supportsNativePreempt = typeof deviceRuntimeAdapter.humanPreemptBegin === 'function'
             && Boolean(deviceRuntimeAdapter.hasCapability?.('control.human_preempt.v1'));
           if (supportsNativePreempt) {
@@ -4948,13 +5365,15 @@ export function createDiveService({
                 sessionId: panelSessionKey,
                 ownerId,
                 cause: 'preview_human_preempt',
+                expectedRuntimeInstance: boundBinding.runtimeInstance,
                 signal: context?.signal ?? null,
               });
               usedNativePreempt = true;
               preemptedControl = pRes?.control || null;
               appendCleanupUnconfirmed(pRes?.cleanup_unconfirmed);
-              const nextEp = Number(pRes?.control?.epoch ?? pRes?.epoch);
-              if (Number.isFinite(nextEp)) preemptedEpoch = nextEp;
+              preemptedEpoch = decodeProtocolU64(pRes?.control?.epoch ?? pRes?.epoch, null);
+              if (!boundBinding.active) deviceRuntimeAdapter.closeGestureControl?.({ target: targetModKey, sessionId: panelSessionKey });
+              checkBinding(boundBinding, preSnap);
             } catch (preemptErr) {
               // R5-06 / R6-02: Never misclassify post-send unknown errors as unsupported capability.
               if (isUnknownDeliveryError(preemptErr) || preemptErr?.sent === true) {
@@ -4976,6 +5395,7 @@ export function createDiveService({
             && typeof deviceRuntimeAdapter.takeover === 'function') {
             // Preserve existing human holder (e.g. L2 manual_lock); only soft-preempt Free/Agent holders.
             if (preRec && preRec.control?.holder !== 'human') {
+              checkBinding(boundBinding, preSnap);
               const tkRes = await deviceRuntimeAdapter.takeover({
                 target: targetModKey,
                 actor: 'human',
@@ -4986,24 +5406,21 @@ export function createDiveService({
               });
               preemptedControl = tkRes?.control || null;
               appendCleanupUnconfirmed(tkRes?.cleanup_unconfirmed);
-              const nextEp = Number(tkRes?.control?.epoch ?? tkRes?.revoked_epoch);
-              if (Number.isFinite(nextEp)) preemptedEpoch = nextEp;
+              preemptedEpoch = decodeProtocolU64(tkRes?.control?.epoch ?? tkRes?.revoked_epoch, null);
             } else if (preRec?.control) {
               preemptedControl = preRec.control;
-              const curEp = Number(preRec.control.epoch);
-              if (Number.isFinite(curEp)) preemptedEpoch = curEp;
+              preemptedEpoch = decodeProtocolU64(preRec.control.epoch, null);
             }
           }
-          const preBeginLeaseEpoch = parsedAction.envelope?.leaseEpoch !== undefined
-            && parsedAction.envelope?.leaseEpoch !== null
-            && Number.isFinite(Number(parsedAction.envelope.leaseEpoch))
-            ? Math.max(0, Math.trunc(Number(parsedAction.envelope.leaseEpoch)))
-            : null;
+          checkBinding(boundBinding, preSnap);
+          const preBeginLeaseEpoch = decodeProtocolU64(parsedAction.envelope?.leaseEpoch, null);
           if (isContinuousBegin) {
             panelActiveGestures.set(panelTargetKey, {
               targetKey: targetModKey,
               sessionKey: panelSessionKey,
               ownerId,
+              scope,
+              runtimeInstance: preRuntimeInstance,
               usedNativePreempt,
               preBeginLeaseEpoch,
               confirmedLeaseEpoch: preemptedEpoch,
@@ -5017,9 +5434,7 @@ export function createDiveService({
         // leaseEpoch before the begin ACK updated the router, advance it to the confirmed begin epoch
         // (without disabling epoch_revoked for truly stale or externally revoked epochs).
         const envLease = parsedAction.envelope?.leaseEpoch;
-        const envLeaseNum = envLease !== undefined && envLease !== null && Number.isFinite(Number(envLease))
-          ? Math.max(0, Math.trunc(Number(envLease)))
-          : null;
+        const envLeaseNum = decodeProtocolU64(envLease, null);
         if (
           envLeaseNum === null
           || (existingGesture.preBeginLeaseEpoch !== null && envLeaseNum === existingGesture.preBeginLeaseEpoch)
@@ -5038,7 +5453,7 @@ export function createDiveService({
         preemptedEpoch,
         preemptedControl,
         isRelease: parsedAction.isRelease,
-        fromHumanPanel,
+        fromHumanPanel, boundBinding,
         settings,
         context: { ...context, ownerId },
         signal: context.signal,
@@ -5069,12 +5484,100 @@ export function createDiveService({
       return res;
     }
     return deviceRuntimeUnavailablePayload(rtState, {
-      targetId: requestedTargetRaw || earlySelectedTargetId || null,
+      targetId: requestedTargetRaw,
       operation: 'panel_action',
     });
   }
 
-  async function handlePanelRequest(action, args = {}, context = {}, options = {}) {
+  async function executeEmergencyStop(body = {}, context = {}) {
+    const scope = resolveCallScope(context);
+    const rtState = await resolveActiveDeviceRuntime({ signal: context.signal });
+    context.signal?.throwIfAborted();
+    const caps = getAdapterNegotiatedCapabilities();
+    if (!rtState.active || !caps.emergencyStop) {
+      return {
+        ok: false,
+        confirmed: false,
+        unconfirmed: true,
+        code: rtState.reason === 'explicit_cli_binary_invalid' ? 'explicit_cli_binary_invalid' : 'unsupported_capability',
+        emergencyStopSupported: false,
+        ...(getDeviceRuntimeDiagnostics() ? { deviceRuntime: getDeviceRuntimeDiagnostics() } : {}),
+        emergencyLatched: emergencyState.latched,
+        emergencyEpoch: emergencyState.epoch,
+        message: 'Emergency Stop requires a handshaked Wave 0 Rust cua-devices runtime with host token and emergency_stop capability.',
+      };
+    }
+    try {
+      const wantLatched = body.latched !== false;
+      const transition = wantLatched
+        ? await deviceRuntimeAdapter.emergencyStop({ reason: body.reason || 'panel_estop', signal: context?.signal })
+        : await deviceRuntimeAdapter.clearEmergencyStop({ actor: 'human', signal: context?.signal });
+      emergencyState.latched = Boolean(transition.emergency_latched);
+      emergencyState.epoch = decodeProtocolU64(transition.emergency_epoch);
+      emergencyState.reason = wantLatched ? (body.reason || 'panel_estop') : null;
+      const runtimeInstance = deviceRuntimeAdapter.getHandshake?.()?.runtime_instance
+        || rustSnapshotCacheByScope.get(scope)?.runtimeInstance
+        || null;
+      const affectedDomains = Array.isArray(transition.affected_domains)
+        ? transition.affected_domains
+        : (Array.isArray(transition.domains) ? transition.domains : ['all']);
+      const controlEvent = {
+        type: 'emergency',
+        runtimeInstance,
+        emergencyEpoch: encodeJsonSafeInt(emergencyState.epoch),
+        emergencyEpochStr: encodeDecimalIntString(emergencyState.epoch),
+        latched: emergencyState.latched,
+        emergencyLatched: emergencyState.latched,
+        affectedDomains,
+        confirmed: true,
+        reason: emergencyState.reason,
+      };
+      reportEmergency(scope, { runtime_instance: runtimeInstance, emergency_epoch: emergencyState.epoch, emergency_latched: emergencyState.latched });
+      broadcastCatalogEvent(controlEvent);
+      broadcastStreamEvent({
+        type: 'stateChanged',
+        emergencyLatched: emergencyState.latched,
+        emergencyEpoch: emergencyState.epoch,
+        runtimeInstance,
+        affectedDomains,
+      });
+      const snap = await deviceRuntimeAdapter.snapshot({ scope, signal: context?.signal }).catch(() => null);
+      if (snap && compareProtocolU64(snap.emergency_epoch, emergencyState.epoch) >= 0) {
+        recordRustSnapshot(snap);
+      } else if (snap) {
+        recordRustSnapshot({
+          ...snap,
+          emergency_latched: emergencyState.latched,
+          emergency_epoch: emergencyState.epoch,
+        }, { scope });
+      }
+      return {
+        ok: true,
+        confirmed: true,
+        unconfirmed: false,
+        runtimeInstance,
+        affectedDomains,
+        emergencyLatched: emergencyState.latched,
+        emergencyEpoch: emergencyState.epoch,
+        transition,
+        ...(snap ? { snapshot: snap } : {}),
+      };
+    } catch (err) {
+      const isUnknownDelivery = isUnknownDeliveryError(err);
+      return {
+        ok: false,
+        confirmed: false,
+        unconfirmed: true,
+        code: isUnknownDelivery ? 'delivery_unknown_after_send' : (err?.code || 'emergency_stop_failed'),
+        ...(isUnknownDelivery
+          ? { remoteRequestSent: true, deliveryStatus: 'unknown' }
+          : { emergencyLatched: emergencyState.latched, emergencyEpoch: emergencyState.epoch }),
+        message: redactRuntimeMessage(err?.message || 'Emergency Stop transition failed.'),
+      };
+    }
+  }
+
+  async function handlePanelRequest(action, args = {}, context = {}) {
     const rawBody = args && typeof args === 'object' ? args : {};
     const {
       fromHumanPanel: _ignoredFromHumanPanelClaim,
@@ -5082,18 +5585,26 @@ export function createDiveService({
       humanPanelToken: _ignoredHumanPanelTokenClaim,
       ...body
     } = rawBody;
-    const fromHumanPanel = options?.fromHumanPanel === true;
+    const fromHumanPanel = context.origin === 'panel' && Boolean(context.panelInstanceId);
+    if (action === 'action') return { ok: false, code: 'input_stream_required', message: 'Use the bound input stream.' };
+    if (['emergency_stop', 'takeover'].includes(action) && !fromHumanPanel) {
+      return { ok: false, code: 'panel_required', message: 'A mounted panel is required.' };
+    }
     if (context?.settings) {
       rawActiveSettings = context.settings;
       activeSettings = normalizeDiveSettings(context.settings);
     }
 
     if (action === 'state') {
-      const rtState = await resolveActiveDeviceRuntime({ signal: context?.signal });
+      const rtState = await ensureDeviceRuntimeOnline({
+        signal: context?.signal,
+        context,
+        allowAutoStart: body.noSpawn !== true,
+      });
       if (rtState.active) {
         const scope = resolveCallScope(context);
         const snap = await deviceRuntimeAdapter.snapshot({ scope, signal: context?.signal });
-        const inv = recordRustSnapshot(snap);
+        const inv = recordRustSnapshot(snap, { scope: resolveCallScope(context) });
         const effectiveSelected = (scope !== 'default' ? getSelectedTargetForScope(context) : null) || inv.selectedTargetId;
         const activeTarget = inv.targets.find((t) => t.id === effectiveSelected) || null;
         const caps = getAdapterNegotiatedCapabilities();
@@ -5109,6 +5620,7 @@ export function createDiveService({
             watch: caps.watch,
             humanPreempt: Boolean(caps.humanPreempt),
             observeGridOverlay: Boolean(caps.observeGridOverlay),
+            managedBrowserOwner: daemonManagedBrowserOwnerState === 'supported',
           },
           ...(getDeviceRuntimeDiagnostics() ? { deviceRuntime: getDeviceRuntimeDiagnostics() } : {}),
           emergencyLatched: emergencyState.latched,
@@ -5126,7 +5638,7 @@ export function createDiveService({
     }
 
     if (action === 'setControlPolicy' || action === 'set_control_policy') {
-      const rtState = await resolveActiveDeviceRuntime({ signal: context?.signal });
+      const rtState = await ensureDeviceRuntimeOnline({ signal: context?.signal, context });
       if (!rtState.active) {
         return {
           ok: false,
@@ -5155,7 +5667,7 @@ export function createDiveService({
       if (syncRes?.synced) {
         try {
           snap = await deviceRuntimeAdapter.snapshot({ scope: resolveCallScope(context), signal: context?.signal });
-          recordRustSnapshot(snap);
+          recordRustSnapshot(snap, { scope: resolveCallScope(context) });
         } catch (refreshErr) {
           const isUnknownDelivery = isUnknownDeliveryError(refreshErr);
           return {
@@ -5209,7 +5721,7 @@ export function createDiveService({
         ?? null;
       const extraSecrets = typeof rawSecret === 'string' && rawSecret.length > 0 ? [rawSecret] : [];
       try {
-        const rtState = await resolveActiveDeviceRuntime({ signal: context?.signal, forceProbe: true });
+        const rtState = await ensureDeviceRuntimeOnline({ signal: context?.signal, context, forceProbe: true });
         if (!rtState.active) {
           const diag = getDeviceRuntimeDiagnostics();
           const unavailableCode = deviceRuntimeAdapter?.isMounted?.() ? 'device_runtime_unavailable' : 'device_runtime_not_mounted';
@@ -5239,10 +5751,11 @@ export function createDiveService({
           });
         }
         const receipt = await deviceRuntimeAdapter.lifecycle({
+          scope: resolveCallScope(context),
           target: body.target || '',
           op: body.op,
           owner: resolveCallOwner(context, 'dive-preview'),
-          callId: resolveCallId(body.requestId || body.callId, 'panel'),
+          callId: resolveCallId(context.callId, 'panel'),
           address: body.address || undefined,
           sshHost: body.sshHost || undefined,
           credentialRef: credRef,
@@ -5254,8 +5767,8 @@ export function createDiveService({
         if (receipt && typeof receipt.error_message === 'string') {
           receipt.error_message = redactRuntimeMessage(receipt.error_message, extraSecrets);
         }
-        const snap = await deviceRuntimeAdapter.snapshot({ signal: context?.signal }).catch(() => null);
-        if (snap) recordRustSnapshot(snap);
+        const snap = await deviceRuntimeAdapter.snapshot({ scope: resolveCallScope(context), signal: context?.signal }).catch(() => null);
+        if (snap) recordRustSnapshot(snap, { scope: resolveCallScope(context) });
         if (isLifecycleReceiptFailure(receipt)) {
           return {
             ok: false,
@@ -5292,60 +5805,7 @@ export function createDiveService({
     }
 
     if (action === 'emergency_stop') {
-      const rtState = await resolveActiveDeviceRuntime({ signal: context?.signal, forceProbe: true });
-      const caps = getAdapterNegotiatedCapabilities();
-      if (!rtState.active || !caps.emergencyStop) {
-        return {
-          ok: false,
-          code: 'unsupported_capability',
-          emergencyStopSupported: false,
-          ...(getDeviceRuntimeDiagnostics() ? { deviceRuntime: getDeviceRuntimeDiagnostics() } : {}),
-          emergencyLatched: emergencyState.latched,
-          emergencyEpoch: emergencyState.epoch,
-          message: 'Emergency Stop requires a handshaked Wave 0 Rust cua-devices runtime with host token and emergency_stop capability.',
-        };
-      }
-      try {
-        const wantLatched = body.latched !== false;
-        const transition = wantLatched
-          ? await deviceRuntimeAdapter.emergencyStop({ reason: body.reason || 'panel_estop', signal: context?.signal })
-          : await deviceRuntimeAdapter.clearEmergencyStop({ actor: 'human', signal: context?.signal });
-        emergencyState.latched = Boolean(transition.emergency_latched);
-        emergencyState.epoch = Number(transition.emergency_epoch || 0);
-        emergencyState.reason = wantLatched ? (body.reason || 'panel_estop') : null;
-        broadcastStreamEvent({
-          type: 'stateChanged',
-          emergencyLatched: emergencyState.latched,
-          emergencyEpoch: emergencyState.epoch,
-        });
-        const snap = await deviceRuntimeAdapter.snapshot({ signal: context?.signal }).catch(() => null);
-        if (snap && Number(snap.emergency_epoch || 0) >= emergencyState.epoch) {
-          recordRustSnapshot(snap);
-        } else if (snap) {
-          recordRustSnapshot({
-            ...snap,
-            emergency_latched: emergencyState.latched,
-            emergency_epoch: emergencyState.epoch,
-          });
-        }
-        return {
-          ok: true,
-          emergencyLatched: emergencyState.latched,
-          emergencyEpoch: emergencyState.epoch,
-          transition,
-          ...(snap ? { snapshot: snap } : {}),
-        };
-      } catch (err) {
-        const isUnknownDelivery = isUnknownDeliveryError(err);
-        return {
-          ok: false,
-          code: isUnknownDelivery ? 'delivery_unknown_after_send' : (err?.code || 'emergency_stop_failed'),
-          ...(isUnknownDelivery
-            ? { remoteRequestSent: true, deliveryStatus: 'unknown' }
-            : { emergencyLatched: emergencyState.latched, emergencyEpoch: emergencyState.epoch }),
-          message: redactRuntimeMessage(err?.message || 'Emergency Stop transition failed.'),
-        };
-      }
+      return executeEmergencyStop(body, context);
     }
 
     if (action === 'frame') {
@@ -5391,19 +5851,6 @@ export function createDiveService({
         };
     }
 
-    if (action === 'action') {
-      try {
-        return await performPanelHumanAction(body, context, { fromHumanPanel });
-      } catch (actionError) {
-        return {
-          ok: false,
-          code: actionError?.code || 'panel_action_failed',
-          message: actionError?.message || String(actionError),
-          ...(body.targetId ? { targetId: body.targetId } : {}),
-        };
-      }
-    }
-
     if (action === 'windows') {
       const res = await executeWindowsTool(body, context);
       return JSON.parse(res.output);
@@ -5412,17 +5859,357 @@ export function createDiveService({
     return { ok: false, error: `Unsupported Dive panel action: ${String(action)}` };
   }
 
+  async function openCatalogPanelStream(body, session, context) {
+    const rtState = await ensureDeviceRuntimeOnline({
+      signal: session.signal,
+      context,
+      allowAutoStart: body.noSpawn !== true,
+    });
+    if (!rtState.active) {
+      const payload = deviceRuntimeUnavailablePayload(rtState, { operation: 'catalog_stream' });
+      const err = new Error(payload.message);
+      err.code = payload.code;
+      throw err;
+    }
+    const scope = resolveCallScope(context);
+    const snap = await deviceRuntimeAdapter.snapshot({ scope, signal: session.signal });
+    session.signal.throwIfAborted();
+    const inv = recordRustSnapshot(snap, { scope: resolveCallScope(context) });
+    const runtimeInstance = snap.runtime_instance || deviceRuntimeAdapter.getHandshake?.()?.runtime_instance || null;
+    const watchSupported = typeof deviceRuntimeAdapter.watch === 'function'
+      && Boolean(deviceRuntimeAdapter.hasCapability?.('catalog.watch.v1'));
+    const effectiveSelected = (scope !== 'default' ? getSelectedTargetForScope(context) : null) || inv.selectedTargetId;
+
+    let closed = false;
+    const controller = new AbortController();
+    const releaseWatch = retainScopeWatch(context, snap);
+
+    const subscriber = {
+      scope,
+      sendEvent(ev) {
+        if (closed || session.signal?.aborted) return;
+        try { session.sendText(ev); } catch {}
+      },
+      revoke(reason) {
+        if (closed) return;
+        try {
+          session.sendText({ type: 'scopeRevoked', scope, reason });
+        } catch {}
+        cleanup();
+      },
+      close() {
+        cleanup();
+      },
+    };
+
+    const unregisterScope = registerScopeHandle(scope, subscriber);
+    activeCatalogStreams.add(subscriber);
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      session.signal?.removeEventListener?.('abort', cleanup);
+      controller.abort();
+      releaseWatch();
+      activeCatalogStreams.delete(subscriber);
+      unregisterScope();
+    };
+
+    session.signal?.addEventListener?.('abort', cleanup, { once: true });
+
+    const caps = getAdapterNegotiatedCapabilities();
+    return {
+      result: {
+        protocol: 'dive.catalog.v1',
+        mode: watchSupported ? 'watch' : 'snapshot',
+        scope,
+        runtimeInstance,
+        rev: encodeJsonSafeInt(snap.rev ?? 0),
+        revStr: encodeDecimalIntString(snap.rev ?? 0),
+        selectedTargetId: effectiveSelected,
+        selectionRev: getOrCreateScopeSelection(scope).rev,
+        emergencyLatched: emergencyState.latched,
+        emergencyEpoch: encodeJsonSafeInt(emergencyState.epoch),
+        emergencyEpochStr: encodeDecimalIntString(emergencyState.epoch),
+        snapshot: snap,
+        targets: inv.targets,
+        capabilities: {
+          emergencyStop: caps.emergencyStop,
+          lifecycle: caps.lifecycle,
+          windowRescue: caps.windowRescue,
+          transientCredentials: caps.transientCredentials,
+          screenV2: caps.screenV2,
+          watch: caps.watch,
+          humanPreempt: Boolean(caps.humanPreempt),
+          observeGridOverlay: Boolean(caps.observeGridOverlay),
+        },
+      },
+      onText(rawText) {
+        if (closed || session.signal.aborted) return;
+        try {
+          const msg = typeof rawText === 'string' ? JSON.parse(rawText) : rawText;
+          if (!msg || typeof msg !== 'object') return;
+          if (msg.type === 'emergency_stop' || msg.type === 'clear_emergency_stop') {
+            if (context.origin !== 'panel' || !context.panelInstanceId) return;
+            const wantLatched = msg.type === 'clear_emergency_stop' ? false : (msg.latched !== false);
+            void executeEmergencyStop({ latched: wantLatched, reason: msg.reason || 'catalog_estop' }, { ...context, signal: controller.signal })
+              .then((res) => {
+                if (closed) return;
+                session.sendText({
+                  type: 'emergencyStopResult',
+                  requestId: msg.requestId ?? null,
+                  ...res,
+                });
+              })
+              .catch((err) => {
+                if (closed) return;
+                session.sendText({
+                  type: 'emergencyStopResult',
+                  requestId: msg.requestId ?? null,
+                  ok: false,
+                  confirmed: false,
+                  unconfirmed: true,
+                  code: err?.code || 'emergency_stop_failed',
+                  message: redactRuntimeMessage(err?.message || 'Emergency Stop failed.'),
+                });
+              });
+            return;
+          }
+          if (msg.type === 'refresh') {
+            void deviceRuntimeAdapter.snapshot({ scope, signal: session.signal })
+              .then((nextSnap) => {
+                if (closed) return;
+                const nextInv = recordRustSnapshot(nextSnap, { scope });
+                session.sendText({
+                  type: 'catalogSnapshot',
+                  scope,
+                  runtimeInstance: nextSnap.runtime_instance || runtimeInstance,
+                  rev: encodeJsonSafeInt(nextSnap.rev ?? 0),
+                  revStr: encodeDecimalIntString(nextSnap.rev ?? 0),
+                  selectedTargetId: (scope !== 'default' ? getSelectedTargetForScope(context) : null) || nextInv.selectedTargetId,
+                  emergencyLatched: emergencyState.latched,
+                  emergencyEpoch: encodeJsonSafeInt(emergencyState.epoch),
+                  snapshot: nextSnap,
+                  targets: nextInv.targets,
+                });
+              })
+              .catch((err) => {
+                if (closed) return;
+                session.sendText({
+                  type: 'catalogError',
+                  code: err?.code || 'refresh_failed',
+                  message: redactRuntimeMessage(err?.message || String(err)),
+                });
+              });
+            return;
+          }
+          if (msg.type === 'close') {
+            cleanup();
+          }
+        } catch {}
+      },
+      onClose() {
+        cleanup();
+      },
+    };
+  }
+
+  async function openInputPanelStream(body, session, context) {
+    const rtState = await ensureDeviceRuntimeOnline({
+      signal: session.signal,
+      context,
+      allowAutoStart: body.noSpawn !== true,
+    });
+    if (!rtState.active) {
+      const payload = deviceRuntimeUnavailablePayload(rtState, { operation: 'input_stream' });
+      const err = new Error(payload.message);
+      err.code = payload.code;
+      throw err;
+    }
+    const scope = resolveCallScope(context);
+    session.signal.throwIfAborted();
+    const panelInstance = resolvePanelInstanceId(context);
+    const initialRuntimeInstance = deviceRuntimeAdapter.getHandshake?.()?.runtime_instance
+      || rustSnapshotCacheByScope.get(scope)?.runtimeInstance
+      || null;
+    let closed = false;
+    let lastSeq = 0;
+    const owned = new Set();
+
+    const inputHandle = {
+      scope,
+      panelInstance,
+      onRuntimeRestarted(msg) {
+        if (closed) return;
+        try { session.sendText(msg); } catch {}
+        cleanup();
+      },
+      revoke(reason) {
+        if (closed) return;
+        try { session.sendText({ type: 'scopeRevoked', scope, reason }); } catch {}
+        cleanup();
+      },
+      close() {
+        cleanup();
+      },
+    };
+    if (body.bindingRef) {
+      const binding = panelBindings.get(body.bindingRef);
+      if (!binding || binding.input || binding.scope !== scope || binding.panelInstance !== panelInstance
+          || binding.generation !== context.generation || binding.runtimeInstance !== initialRuntimeInstance
+          || (body.targetId && canonicalizeTargetKey(body.targetId) !== binding.targetKey)) {
+        throw Object.assign(new Error('Input binding is stale or belongs to another panel.'), { code: 'stale_binding_ref' });
+      }
+      binding.input = inputHandle;
+      owned.add(binding.bindingRef);
+    }
+    const unregisterScope = registerScopeHandle(scope, inputHandle);
+    activeInputStreams.add(inputHandle);
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      session.signal?.removeEventListener?.('abort', cleanup);
+      activeInputStreams.delete(inputHandle);
+      unregisterScope();
+      for (const ref of owned) retirePanelBinding(ref);
+      owned.clear();
+    };
+    session.signal?.addEventListener?.('abort', cleanup, { once: true });
+
+    function ack(msg, result) {
+      if (closed || session.signal?.aborted) return;
+      session.sendText({ type: 'inputAck', seq: msg.seq, bindingRef: msg.bindingRef, gestureId: msg.gestureId ?? null,
+        ok: result.ok, control: result.control ?? null, executed: result.executed ?? 0,
+        delivery: result.deliveryStatus || (result.ok ? 'accepted' : 'not_dispatched'),
+        cleanupConfirmed: result.cleanupConfirmed !== false, cleanup_unconfirmed: result.cleanup_unconfirmed ?? null,
+        ...(result.staleCleanup ? { staleCleanup: true } : {}),
+        ...(!result.ok ? { error: { code: result.code, message: result.message } } : {}) });
+    }
+
+    const processInputMessage = async (msg, activeBinding) => {
+      if (closed || session.signal?.aborted) return;
+      const payloadObj = msg.payload || {};
+      const actionKind = msg.kind;
+      const phase = msg.phase;
+      checkBinding(activeBinding);
+      const cleanPayload = payloadObj;
+      const mergedAction = {
+        kind: actionKind,
+        targetId: activeBinding.targetKey,
+        subscriptionId: activeBinding.subscriptionId,
+        inputEnvelope: {
+          ...(cleanPayload.inputEnvelope && typeof cleanPayload.inputEnvelope === 'object' ? cleanPayload.inputEnvelope : {}),
+          kind: actionKind, gestureId: msg.gestureId,
+          targetId: activeBinding.targetKey,
+          targetKey: activeBinding.targetKey,
+          subscriptionId: activeBinding.subscriptionId,
+          geometryRev: cleanPayload.inputEnvelope?.geometryRev ?? activeBinding.geometryRev,
+          gesturePhase: phase || cleanPayload.inputEnvelope?.gesturePhase,
+        },
+      };
+
+      const res = await performPanelHumanAction(mergedAction, { ...context,
+        callId: `${context.callId || activeBinding.bindingRef}:${msg.seq}`, signal: activeBinding.controller.signal }, {
+        fromHumanPanel: true, boundBinding: activeBinding,
+      });
+      ack(msg, res);
+    };
+
+    return {
+      result: {
+        protocol: 'dive.input.v1',
+        scope,
+        panelInstance,
+        runtimeInstance: initialRuntimeInstance,
+      },
+      onText(rawText) {
+        if (closed || session.signal?.aborted) return;
+        let msg;
+        try { msg = typeof rawText === 'string' ? JSON.parse(rawText) : rawText; } catch { return; }
+        if (msg?.type === 'close') return cleanup();
+        if (msg?.type !== 'humanAction') return;
+        if (!Number.isSafeInteger(msg.seq) || msg.seq <= lastSeq) {
+          return ack(msg, { ok: false, code: 'out_of_order_seq', message: 'Expected an increasing input sequence.' });
+        }
+        lastSeq = msg.seq;
+        const binding = panelBindings.get(msg.bindingRef);
+        if (!binding || (body.bindingRef && msg.bindingRef !== body.bindingRef)
+            || binding.scope !== scope || binding.panelInstance !== panelInstance
+            || binding.generation !== context.generation || (binding.input && binding.input !== inputHandle)
+            || binding.runtimeInstance !== initialRuntimeInstance) {
+          return ack(msg, { ok: false, code: 'stale_binding_ref', message: 'Binding retired or unavailable.',
+            staleCleanup: msg.phase === 'end' || msg.phase === 'cancel' });
+        }
+        binding.input = inputHandle;
+        owned.add(msg.bindingRef);
+        binding.queue = binding.queue.then(() => processInputMessage(msg, binding)).catch(error => {
+          ack(msg, { ok: false, code: error.code || 'action_failed', message: redactRuntimeMessage(error.message),
+            deliveryStatus: isUnknownDeliveryError(error) ? 'unknown' : 'not_dispatched', cleanupConfirmed: false });
+        });
+      },
+      onClose() {
+        cleanup();
+      },
+    };
+  }
+
   async function openPanelStream(stream, args = {}, session, context = {}) {
+    const scope = resolveCallScope(context);
+    const controller = new AbortController();
+    const signal = session.signal ? AbortSignal.any([controller.signal, session.signal]) : controller.signal;
+    const off = registerScopeHandle(scope, { revoke: () => controller.abort() });
+    try {
+      signal.throwIfAborted();
+      const opened = await openStream(stream, args, {
+        signal, sendBinary: bytes => session.sendBinary(bytes),
+        sendText: message => session.sendText(jsonSafeClone(message)),
+        bufferedAmount: typeof session.bufferedAmount === 'function' ? session.bufferedAmount.bind(session) : () => session.bufferedAmount ?? 0, waitDrain: session.waitDrain?.bind(session),
+      }, context);
+      signal.throwIfAborted();
+      opened.result = jsonSafeClone(opened.result);
+      return opened;
+    } finally { off(); }
+  }
+
+  async function openStream(stream, args, session, context) {
+    const body = args && typeof args === 'object' ? args : {};
+    if (stream === 'catalog') {
+      return openCatalogPanelStream(body, session, context);
+    }
+    if (stream === 'input') {
+      if (context.origin !== 'panel' || !context.panelInstanceId) throw new Error('Mounted panel required for input');
+      return openInputPanelStream(body, session, context);
+    }
     if (stream !== 'screen') {
       throw new Error(`Unsupported Dive panel stream: ${String(stream)}`);
     }
-    const body = args && typeof args === 'object' ? args : {};
-    const rtState = await resolveActiveDeviceRuntime({ signal: session.signal });
+    const rtState = await ensureDeviceRuntimeOnline({
+      signal: session.signal,
+      context,
+      allowAutoStart: body.noSpawn !== true,
+    });
     if (rtState.active && typeof deviceRuntimeAdapter.subscribeScreen === 'function' && deviceRuntimeAdapter.supportsScreenStream?.()) {
       const scope = resolveCallScope(context);
+      const panelInstance = resolvePanelInstanceId(context);
       const snap = await deviceRuntimeAdapter.snapshot({ scope, signal: session.signal });
-      recordRustSnapshot(snap);
-      let currentRecord = findSnapshotTargetRecord(snap, body.targetId || getSelectedTargetForScope(context) || selectedTargetId || null);
+      recordRustSnapshot(snap, { scope: resolveCallScope(context) });
+    session.signal.throwIfAborted();
+
+      if (typeof body.targetId === 'string' && body.targetId.trim()) {
+        const requestedCanonical = canonicalizeTargetKey(body.targetId);
+        const confirmedCanonical = canonicalizeTargetKey(snap.selected || getSelectedTargetForScope(context) || '');
+        if (confirmedCanonical && requestedCanonical !== confirmedCanonical) {
+          const err = new Error(`Target "${requestedCanonical}" does not match confirmed scope selection "${confirmedCanonical}".`);
+          err.code = 'stale_target_selection';
+          err.requestedTargetId = requestedCanonical;
+          err.confirmedTargetId = confirmedCanonical;
+          throw err;
+        }
+      }
+
+      session.signal.throwIfAborted();
+      const currentRecord = findSnapshotTargetRecord(snap, body.targetId || snap.selected || getSelectedTargetForScope(context) || null);
       if (!currentRecord) {
         const err = new Error(body.targetId
           ? `Target "${body.targetId}" was not found in the active Rust cua-devices catalog.`
@@ -5452,31 +6239,35 @@ export function createDiveService({
       let currentTargetKey = currentRecord.key;
       let currentEpoch = 0;
       let currentSubscriptionId = null;
+      let currentBindingRef = null;
+      let currentRuntimeInstance = snap.runtime_instance || null;
       let streamSessionId;
+      let offer = baseOffer;
 
-      const releaseStreamSessionGestures = (reason) => {
-        for (const [k, gesture] of panelActiveGestures) {
-          if (gesture.sessionKey !== streamSessionId) continue;
-          panelActiveGestures.delete(k);
-          if (gesture.usedNativePreempt) {
-            // Rust end_gesture flushes just this owner on control EOF, including under ManualLock.
-            deviceRuntimeAdapter.closeGestureControl?.({ target: gesture.targetKey, sessionId: gesture.sessionKey });
-          } else {
-            void actViaDeviceRuntime({
-              targetId: gesture.targetKey, actions: [{ kind: 'release_all' }], observeAfter: false,
-              isRelease: true, fromHumanPanel: true, context: { ...context, ownerId: gesture.ownerId },
-            }).then((res) => {
-              if (!res.ok || res.cleanupConfirmed === false) {
-                broadcastStreamEvent({ type: 'cleanupUnconfirmed', targetId: gesture.targetKey, reason,
-                  cleanupConfirmed: false, cleanup_unconfirmed: res.cleanup_unconfirmed || [res.message] });
-              }
-            }).catch((error) => console.error('Dive input release failed', error));
-          }
+      // clientReady gate: only delays binary media frames when caller sets awaitClientReady=true,
+      // NEVER delays the Ready open response itself (§5.3).
+      let clientReady = body.awaitClientReady !== true;
+      let resolveClientReady = null;
+      const clientReadyPromise = clientReady
+        ? Promise.resolve()
+        : new Promise((resolve) => { resolveClientReady = resolve; });
+      const markClientReady = () => {
+        if (clientReady) return;
+        clientReady = true;
+        if (resolveClientReady) {
+          const fn = resolveClientReady;
+          resolveClientReady = null;
+          fn();
         }
       };
 
+
       const teardownActiveSub = () => {
         subGeneration += 1;
+        if (currentBindingRef) {
+          retirePanelBinding(currentBindingRef);
+          currentBindingRef = null;
+        }
         if (activeSubSessionAbortHandler && session.signal) {
           try { session.signal.removeEventListener('abort', activeSubSessionAbortHandler); } catch {}
           activeSubSessionAbortHandler = null;
@@ -5491,10 +6282,11 @@ export function createDiveService({
         }
       };
 
-      const waitForDownstreamReady = async () => {
-        if (closed || session.signal?.aborted) return;
+      const waitForDownstreamReady = async (expectedGen) => {
+        if (closed || session.signal?.aborted || (expectedGen !== undefined && expectedGen !== subGeneration)) return;
         if (maxBufferedBytes <= 0 || typeof session.bufferedAmount !== 'function') return;
-        while (!closed && !session.signal?.aborted && session.bufferedAmount() > maxBufferedBytes) {
+        while (!closed && !session.signal?.aborted && (expectedGen === undefined || expectedGen === subGeneration)
+          && session.bufferedAmount() > maxBufferedBytes) {
           if (typeof session.waitDrain === 'function') {
             await session.waitDrain(session.signal);
           } else {
@@ -5503,28 +6295,29 @@ export function createDiveService({
         }
       };
 
-      const dispatchTranslatedFrame = async (translated) => {
-        if (closed || !translated) return;
+      const dispatchTranslatedFrame = async (translated, expectedGen) => {
+        if (closed || !translated || (expectedGen !== undefined && expectedGen !== subGeneration)) return;
         if (translated.kind === 'binary') {
-          await waitForDownstreamReady();
-          if (closed || session.signal?.aborted) return;
+          if (!clientReady) {
+            await clientReadyPromise;
+            if (closed || session.signal?.aborted || (expectedGen !== undefined && expectedGen !== subGeneration)) return;
+          }
+          await waitForDownstreamReady(expectedGen);
+          if (closed || session.signal?.aborted || (expectedGen !== undefined && expectedGen !== subGeneration)) return;
           const sendRes = session.sendBinary(translated.bytes);
           if (sendRes && typeof sendRes.then === 'function') {
             await sendRes;
           }
-          await waitForDownstreamReady();
+          if (closed || session.signal?.aborted || (expectedGen !== undefined && expectedGen !== subGeneration)) return;
+          await waitForDownstreamReady(expectedGen);
           return;
         }
         if (translated.kind === 'control' && translated.message) {
           if (translated.message.type === 'ready' && translated.message.epoch !== undefined) {
             currentEpoch = Number(translated.message.epoch) >>> 0;
-            if (translated.message.subscriptionId) {
-              if (currentSubscriptionId && currentSubscriptionId !== String(translated.message.subscriptionId)) {
-                panelSubscriptionSessionMap.delete(currentSubscriptionId);
-              }
-              currentSubscriptionId = String(translated.message.subscriptionId);
-              panelSubscriptionSessionMap.set(currentSubscriptionId, streamSessionId);
-            }
+          } else if (translated.message.type === 'meta' && currentBindingRef && translated.message.geometryRev !== undefined) {
+            const b = panelBindings.get(currentBindingRef);
+            if (b) b.geometryRev = Number(translated.message.geometryRev) >>> 0;
           }
           const sendRes = session.sendText(translated.message);
           if (sendRes && typeof sendRes.then === 'function') {
@@ -5538,7 +6331,7 @@ export function createDiveService({
         let sawTerminal = false;
         try {
           while (!closed && myGen === subGeneration && !session.signal?.aborted) {
-            await waitForDownstreamReady();
+            await waitForDownstreamReady(myGen);
             if (closed || myGen !== subGeneration || session.signal?.aborted) break;
             const next = await rustStream.next();
             if (next.done) {
@@ -5548,6 +6341,8 @@ export function createDiveService({
                     type: 'lost',
                     targetId: currentTargetKey,
                     targetKey: currentTargetKey,
+                    bindingRef: currentBindingRef,
+                    runtimeInstance: currentRuntimeInstance,
                     epoch: currentEpoch,
                     reason: 'stream_eof',
                     lastSeq: 0,
@@ -5569,9 +6364,15 @@ export function createDiveService({
             if (next.value?.kind === 'control') {
               const msgType = next.value.message?.type;
               if (msgType === 'ready') sawReady = true;
-              if (msgType === 'lost' || msgType === 'closed') sawTerminal = true;
+              if (msgType === 'lost' || msgType === 'closed') {
+                sawTerminal = true;
+                if (currentBindingRef) {
+                  retirePanelBinding(currentBindingRef);
+                  currentBindingRef = null;
+                }
+              }
             }
-            await dispatchTranslatedFrame(next.value);
+            await dispatchTranslatedFrame(next.value, myGen);
           }
         } catch (err) {
           if (!closed && myGen === subGeneration && !session.signal?.aborted && !err?.aborted) {
@@ -5586,16 +6387,55 @@ export function createDiveService({
           }
         } finally {
           if (activeRustStream === rustStream) {
-            releaseStreamSessionGestures('stream_eof');
+            retirePanelBinding(currentBindingRef);
+            currentBindingRef = null;
             rustStream.close?.();
             activeRustStream = null;
           }
         }
       };
 
-      const openRustSubscription = async (targetRecord, runtimeInstance, { awaitReady = false } = {}) => {
+      const registerBindingForReady = (readyMsg, targetRecord, runtimeInstance) => {
+        if (currentBindingRef) {
+          retirePanelBinding(currentBindingRef);
+        }
+        const ref = `bind_${randomUUID()}`;
+        const connGen = readyMsg.generation ?? readyMsg.connectionGeneration ?? targetRecord?.connection?.generation ?? 0;
+        const geomRev = readyMsg.geometryRev ?? readyMsg.geometry?.rev ?? targetRecord?.geometry?.rev ?? 0;
+        currentRuntimeInstance = readyMsg.runtimeInstance || runtimeInstance || currentRuntimeInstance;
+        currentBindingRef = ref;
+        session.signal.throwIfAborted();
+        if (readyMsg.targetKey && readyMsg.targetKey !== targetRecord.key) throw new Error('Ready target changed');
+        if (runtimeInstance !== currentRuntimeInstance) throw new Error('Ready instance changed');
+        const selection = getSelectedTargetForScope(context);
+        if (selection && canonicalizeTargetKey(selection) !== targetRecord.key) throw new Error('Selection changed during open');
+        panelBindings.set(ref, {
+          controller: new AbortController(), queue: Promise.resolve(), generation: context.generation,
+          bindingRef: ref,
+          scope,
+          panelInstance,
+          subscriptionId: readyMsg.subscriptionId || currentSubscriptionId || null,
+          runtimeInstance: currentRuntimeInstance,
+          targetKey: readyMsg.targetKey || currentTargetKey,
+          connectionGeneration: encodeJsonSafeInt(connGen),
+          geometryRev: Number(geomRev) >>> 0,
+          streamEpoch: currentEpoch,
+          sessionKey: streamSessionId,
+          ownerId: `dive-preview:${streamSessionId}`,
+          createdAtMs: Date.now(),
+          active: true,
+        });
+        return {
+          bindingRef: ref,
+          runtimeInstance: currentRuntimeInstance,
+          connectionGeneration: encodeJsonSafeInt(connGen),
+          connectionGenerationStr: encodeDecimalIntString(connGen),
+        };
+      };
+
+      const openRustSubscription = async (targetRecord, runtimeInstance) => {
         teardownActiveSub();
-        streamSessionId = `${resolvePanelSessionKey(body, context, 'panel')}:${randomUUID()}`;
+        streamSessionId = `${panelInstance}:${randomUUID()}`;
         if (closed || session.signal?.aborted) return null;
         const myGen = ++subGeneration;
         const subAbort = new AbortController();
@@ -5615,20 +6455,15 @@ export function createDiveService({
         const binding = buildBindingFromTargetRecord(targetRecord, runtimeInstance);
         const rustStream = deviceRuntimeAdapter.subscribeScreen({
           binding,
-          offer: baseOffer,
+          offer,
           sessionId: streamSessionId,
           includeHostToken: true,
           signal: subAbort.signal,
         });
         activeRustStream = rustStream;
 
-        if (!awaitReady) {
-          void pumpStreamLoop(rustStream, myGen, { readySeen: false });
-          return null;
-        }
-
         let readyMsg = null;
-        for (let step = 0; step < 8; step += 1) {
+        while (!readyMsg) {
           const next = await rustStream.next();
           if (closed || myGen !== subGeneration) {
             try { rustStream.close?.(); } catch {}
@@ -5644,13 +6479,7 @@ export function createDiveService({
             if (msgType === 'ready') {
               readyMsg = next.value.message;
               currentEpoch = Number(readyMsg.epoch || 0) >>> 0;
-              if (readyMsg.subscriptionId) {
-                if (currentSubscriptionId && currentSubscriptionId !== String(readyMsg.subscriptionId)) {
-                  panelSubscriptionSessionMap.delete(currentSubscriptionId);
-                }
-                currentSubscriptionId = String(readyMsg.subscriptionId);
-                panelSubscriptionSessionMap.set(currentSubscriptionId, streamSessionId);
-              }
+              currentSubscriptionId = readyMsg.subscriptionId;
               break;
             }
             if (msgType === 'lost' || msgType === 'closed') {
@@ -5658,16 +6487,11 @@ export function createDiveService({
               err.code = msgType === 'lost' ? 'stream_lost_before_ready' : 'stream_closed_before_ready';
               throw err;
             }
-            await dispatchTranslatedFrame(next.value);
-          } else {
-            await dispatchTranslatedFrame(next.value);
           }
+          throw Object.assign(new Error('Expected Ready as the first screen frame.'), { code: 'stream_missing_ready' });
         }
-        if (!readyMsg) {
-          const err = new Error('Screen stream did not emit a Ready control frame.');
-          err.code = 'stream_missing_ready';
-          throw err;
-        }
+        const boundMeta = registerBindingForReady(readyMsg, targetRecord, runtimeInstance);
+        readyMsg = { ...readyMsg, ...boundMeta };
         void pumpStreamLoop(rustStream, myGen, { readySeen: true });
         return readyMsg;
       };
@@ -5675,34 +6499,41 @@ export function createDiveService({
       const cleanup = () => {
         if (closed) return;
         closed = true;
+        markClientReady();
         session.signal?.removeEventListener?.('abort', cleanup);
-        releaseStreamSessionGestures('stream_closed');
-        if (currentSubscriptionId) {
-          panelSubscriptionSessionMap.delete(currentSubscriptionId);
-        }
         teardownActiveSub();
         liveStreamSubscribers.delete(subscriber);
+        unregisterScope();
       };
 
       const subscriber = {
+        scope,
         sendMeta(meta) {
           if (closed) return;
           session.sendText(meta);
         },
         nudgeFrame() {},
+        revoke(reason) {
+          if (closed) return;
+          try { session.sendText({ type: 'scopeRevoked', scope, reason }); } catch {}
+          cleanup();
+        },
         close: cleanup,
       };
+      const unregisterScope = registerScopeHandle(scope, subscriber);
       liveStreamSubscribers.add(subscriber);
       session.signal?.addEventListener?.('abort', cleanup, { once: true });
 
       let initialReadyMsg;
       try {
-        initialReadyMsg = await openRustSubscription(currentRecord, snap.runtime_instance, { awaitReady: true });
+        initialReadyMsg = await openRustSubscription(currentRecord, snap.runtime_instance);
       } catch (err) {
         cleanup();
         throw err;
       }
 
+      session.signal.throwIfAborted();
+      if (!initialReadyMsg) throw new Error('Stream retired during open');
       const geom = initialReadyMsg.geometry || (currentRecord.geometry
         ? {
             rev: Number(currentRecord.geometry.rev || 0) >>> 0,
@@ -5721,10 +6552,34 @@ export function createDiveService({
         : null);
       const ctrl = initialReadyMsg.control || currentRecord.control;
 
+      async function resubscribe() {
+        if (closed || paused) return;
+        const gen = subGeneration;
+        try {
+          const fresh = await deviceRuntimeAdapter.snapshot({ scope, signal: session.signal });
+          if (closed || paused || gen !== subGeneration) return;
+          if (fresh.runtime_instance !== currentRuntimeInstance || (fresh.selected && fresh.selected !== currentTargetKey)) {
+            throw new Error('Screen binding changed.');
+          }
+          const ready = await openRustSubscription(findSnapshotTargetRecord(fresh, currentTargetKey), fresh.runtime_instance);
+          if (ready && !closed && !paused) session.sendText(ready);
+        } catch (error) {
+          if (!closed) session.sendText({ type: 'lost', reason: redactRuntimeMessage(error.message) });
+          cleanup();
+        }
+      }
+
       return {
         result: {
           protocol: 'dive.screen.v2',
           headerFormat: 'dive.screen.v2',
+          supportsInPlaceBind: false,
+          bindingRef: initialReadyMsg.bindingRef,
+          runtimeInstance: initialReadyMsg.runtimeInstance || snap.runtime_instance || null,
+          runtime_instance: initialReadyMsg.runtimeInstance || snap.runtime_instance || null,
+          connectionGeneration: initialReadyMsg.connectionGeneration ?? encodeJsonSafeInt(currentRecord.connection?.generation ?? 0),
+          connectionGenerationStr: initialReadyMsg.connectionGenerationStr ?? encodeDecimalIntString(currentRecord.connection?.generation ?? 0),
+          connection_generation: initialReadyMsg.connectionGeneration ?? encodeJsonSafeInt(currentRecord.connection?.generation ?? 0),
           subscriptionId: initialReadyMsg.subscriptionId,
           targetId: initialReadyMsg.targetKey || currentTargetKey,
           targetKey: initialReadyMsg.targetKey || currentTargetKey,
@@ -5742,142 +6597,40 @@ export function createDiveService({
         onText(rawText) {
           try {
             const msg = typeof rawText === 'string' ? JSON.parse(rawText) : rawText;
-            if ((msg?.type === 'bind' || msg?.type === 'selectTarget') && typeof (msg.target || msg.targetId) === 'string') {
-              const nextKey = canonicalizeTargetKey(msg.target || msg.targetId);
-              if (!nextKey) return;
-              void (async () => {
-                try {
-                  releaseStreamSessionGestures('target_switch_release');
-                  const selReceipt = await deviceRuntimeAdapter.lifecycle({
-                    target: nextKey,
-                    op: 'select',
-                    owner: resolveCallOwner(context, 'dive-preview'),
-                    callId: resolveCallId('', 'panel-bind'),
-                    scope,
-                    signal: session.signal,
-                  });
-                  if (isLifecycleReceiptFailure(selReceipt)) {
-                    if (!closed) {
-                      session.sendText({
-                        type: 'streamError',
-                        ok: false,
-                        targetId: nextKey,
-                        code: selReceipt.error_code || `lifecycle_${selReceipt.status}`,
-                        message: redactRuntimeMessage(
-                          selReceipt.error_message || `Selecting target "${nextKey}" failed (${selReceipt.status}).`,
-                        ),
-                      });
-                    }
-                    return;
-                  }
-                  const nextSnap = await deviceRuntimeAdapter.snapshot({ scope, signal: session.signal });
-                  recordRustSnapshot(nextSnap);
-                  const nextRec = findSnapshotTargetRecord(nextSnap, nextKey);
-                  if (!nextRec) {
-                    if (!closed) {
-                      session.sendText({
-                        type: 'streamError',
-                        ok: false,
-                        targetId: nextKey,
-                        code: 'target_not_found',
-                        message: `Target "${nextKey}" was not found in the active Rust cua-devices catalog.`,
-                      });
-                    }
-                    return;
-                  }
-                  currentRecord = nextRec;
-                  currentTargetKey = nextRec.key;
-                  setSelectedTargetForScope(nextRec.key, context);
-                  if (!paused && !closed) {
-                    await openRustSubscription(nextRec, nextSnap.runtime_instance, { awaitReady: false });
-                  }
-                } catch (err) {
-                  if (!closed && !session.signal?.aborted) {
-                    session.sendText({
-                      type: 'streamError',
-                      ok: false,
-                      targetId: nextKey,
-                      code: err?.code || 'stream_bind_failed',
-                      message: redactRuntimeMessage(err?.message || String(err)),
-                    });
-                  }
-                }
-              })();
-            } else if (msg?.type === 'pause' || msg?.type === 'setPaused') {
-              const nextPaused = Boolean(msg.paused);
-              if (paused !== nextPaused) {
-                paused = nextPaused;
-                if (paused) {
-                  teardownActiveSub();
-                } else if (!closed) {
-                  void (async () => {
-                    const freshSnap = await deviceRuntimeAdapter.snapshot({ signal: session.signal }).catch(() => null);
-                    if (freshSnap) recordRustSnapshot(freshSnap);
-                    const rec = freshSnap ? (findSnapshotTargetRecord(freshSnap, currentTargetKey) || currentRecord) : currentRecord;
-                    const inst = freshSnap?.runtime_instance || snap.runtime_instance;
-                    if (!closed && !paused) {
-                      await openRustSubscription(rec, inst, { awaitReady: false });
-                    }
-                  })();
-                }
-              }
-            } else if (msg?.type === 'requestKeyframe' || msg?.type === 'nudgeFrame') {
-              if (!closed && !paused) {
-                void (async () => {
-                  const freshSnap = await deviceRuntimeAdapter.snapshot({ signal: session.signal }).catch(() => null);
-                  if (freshSnap) recordRustSnapshot(freshSnap);
-                  const rec = freshSnap ? (findSnapshotTargetRecord(freshSnap, currentTargetKey) || currentRecord) : currentRecord;
-                  const inst = freshSnap?.runtime_instance || snap.runtime_instance;
-                  if (!closed && !paused) {
-                    await openRustSubscription(rec, inst, { awaitReady: false });
-                  }
-                })();
-              }
-            } else if (msg?.type === 'close') {
-              cleanup();
-            } else if (msg?.type === 'humanAction') {
-              const { fromHumanPanel: _ignoredFlag, overrideHumanTakeover: _ignoredOverride, ...actionPayload } = msg;
-              const actionEpoch = currentEpoch;
-              const actionTargetId = currentTargetKey;
-              const actionKind = actionPayload.kind || 'click';
-              void performPanelHumanAction({ ...actionPayload, targetId: actionTargetId }, context, { fromHumanPanel: true })
-                .then((res) => {
-                  if (closed) return;
-                  if (res && res.ok === false) {
-                    session.sendText({
-                      type: 'actionError',
-                      ok: false,
-                      targetId: res.targetId || actionTargetId,
-                      epoch: actionEpoch,
-                      kind: actionKind,
-                      code: res.code || 'action_failed',
-                      message: redactRuntimeMessage(res.message || res.error || 'Input failed'),
-                      ...(res.executed !== undefined ? { executed: res.executed } : {}),
-                    });
-                  } else if (res && res.ok === true) {
-                    session.sendText({
-                      type: 'actionResult',
-                      ok: true,
-                      targetId: res.targetId || actionTargetId,
-                      epoch: actionEpoch,
-                      kind: actionKind,
-                    });
-                  }
-                })
-                .catch((err) => {
-                  if (!closed) {
-                    session.sendText({
-                      type: 'actionError',
-                      ok: false,
-                      targetId: actionTargetId,
-                      epoch: actionEpoch,
-                      kind: actionKind,
-                      code: err?.code || 'action_failed',
-                      message: redactRuntimeMessage(err?.message || 'Input failed'),
-                    });
-                  }
+            if (msg?.type === 'clientReady') {
+              markClientReady();
+            } else if (msg?.type === 'bind' || msg?.type === 'selectTarget') {
+              if (!closed) {
+                session.sendText({
+                  type: 'streamError',
+                  ok: false,
+                  targetId: msg.target || msg.targetId || currentTargetKey,
+                  code: 'in_place_bind_disabled',
+                  message: 'In-place bind is disabled; commit target selection via select RPC and open a fresh screen stream.',
                 });
-            }
+              }
+            } else if (msg?.type === 'pause' || msg?.type === 'setPaused') {
+              paused = Boolean(msg.paused);
+              if (paused) teardownActiveSub();
+              else void resubscribe();
+            } else if (msg?.type === 'requestKeyframe' || msg?.type === 'nudgeFrame') {
+              void resubscribe();
+            } else if (msg?.type === 'clientStats' && currentBindingRef && msg.bindingRef === currentBindingRef) {
+              const fps = offer.fps || msg.fps;
+              if (!(fps > 0) || panelActiveGestures.has(JSON.stringify([streamSessionId, currentTargetKey]))) return;
+              const slow = msg.dropped > 0 || msg.queueDepth > 1 || msg.presentMs > 1000 / fps;
+              const next = { ...offer };
+              if (slow && offer.fps === baseOffer.fps) next.fps = Math.max(1, Math.floor(fps / 2));
+              else if (slow && msg.visibleEdge > 0) {
+                const edge = offer.max_edge || Math.max(...currentRecord.geometry.source_px);
+                next.max_edge = Math.min(edge, Math.ceil(msg.visibleEdge));
+              } else if (!slow && offer.max_edge !== baseOffer.max_edge) next.max_edge = baseOffer.max_edge;
+              else if (!slow) next.fps = baseOffer.fps;
+              if (next.fps !== offer.fps || next.max_edge !== offer.max_edge) {
+                offer = next;
+                void resubscribe();
+              }
+            } else if (msg?.type === 'close') cleanup();
           } catch {}
         },
         onClose() {
@@ -6270,51 +7023,6 @@ export function createDiveService({
           } else if (msg?.type === 'nudgeFrame' || msg?.type === 'requestKeyframe') {
             forceFrame = true;
             subscriber.nudgeFrame(currentTargetId);
-          } else if (msg?.type === 'humanAction') {
-            const { fromHumanPanel: _ignoredFlag, overrideHumanTakeover: _ignoredOverride, ...actionPayload } = msg;
-            const actionEpoch = targetEpoch;
-            const actionTargetId = currentTargetId;
-            const actionKind = actionPayload.kind || 'click';
-            void performPanelHumanAction({ ...actionPayload, targetId: actionTargetId }, context, { fromHumanPanel: true })
-              .then((res) => {
-                if (closed) return;
-                if (res && res.ok === false) {
-                  session.sendText({
-                    type: 'actionError',
-                    ok: false,
-                    targetId: res.targetId || actionTargetId,
-                    epoch: actionEpoch,
-                    kind: actionKind,
-                    code: res.code || 'action_failed',
-                    message: res.message || res.error || 'Input failed',
-                    ...(res.executed !== undefined ? { executed: res.executed } : {}),
-                    ...(Array.isArray(res.results) ? { results: res.results } : {}),
-                    ...(Number.isInteger(res.httpStatus) ? { httpStatus: res.httpStatus } : {}),
-                  });
-                } else if (res && res.ok === true) {
-                  session.sendText({
-                    type: 'actionResult',
-                    ok: true,
-                    targetId: res.targetId || actionTargetId,
-                    epoch: actionEpoch,
-                    kind: actionKind,
-                    ...(actionKind === 'paste' ? { length: String(actionPayload.text || '').length } : {}),
-                  });
-                }
-              })
-              .catch((err) => {
-                if (!closed) {
-                  session.sendText({
-                    type: 'actionError',
-                    ok: false,
-                    targetId: actionTargetId,
-                    epoch: actionEpoch,
-                    kind: actionKind,
-                    code: err?.code || 'action_failed',
-                    message: err?.message || 'Input failed',
-                  });
-                }
-              });
           }
         } catch {}
       },
@@ -6337,23 +7045,29 @@ export function createDiveService({
     activationSignal?.removeEventListener('abort', onActivationAbort);
     if (activeGeneration !== deviceRuntimeAdapter?.bindingGeneration) {
       panelActiveGestures.clear();
-      panelSubscriptionSessionMap.clear();
       rustLastFrameRefs.clear();
-      rustSnapshotCache.value = null;
-      rustSnapshotCache.raw = null;
+      rustSnapshotCacheByScope.clear();
       activeGeneration = deviceRuntimeAdapter?.bindingGeneration;
     }
     if (appContext.dataDir) activeDataDir = appContext.dataDir;
+    if (appContext.kikiHome) {
+      activeKikiHome = appContext.kikiHome;
+    } else if (appContext.userHome) {
+      activeKikiHome = path.join(appContext.userHome, '.kiki');
+    }
+    if (typeof appContext.bundledRuntimeDir === 'string') {
+      activeBundledRuntimeDir = appContext.bundledRuntimeDir;
+    }
+    serviceDisposed = false;
+    unsubscribeRuntimeInstanceChange ??= deviceRuntimeAdapter?.onRuntimeInstanceChange?.(handleRuntimeInstanceChanged);
     if (appContext.settings) {
       rawActiveSettings = appContext.settings;
       activeSettings = normalizeDiveSettings(appContext.settings);
       syncOperatorMcpPoolConfig(activeSettings);
     }
-    await ensureLocalDriverForSettings(activeSettings);
-    await ensureSelectionLoaded({ kikiHome: appContext.userHome ? path.join(appContext.userHome, '.kiki') : undefined });
-    if (deviceRuntimeAdapter?.isMounted?.()) {
-      await resolveActiveDeviceRuntime({ signal: appContext.signal }).catch(() => null);
-    }
+    // Cold activate (§6.3.1): read only tiny local selection metadata; defer native driver/daemon
+    // initialization until the first device tool call or preview panel open.
+    await ensureSelectionLoaded({ kikiHome: activeKikiHome || undefined });
     activationSignal = appContext.signal;
     activationSignal?.addEventListener('abort', onActivationAbort, { once: true });
     if (activationSignal?.aborted) return dispose();
@@ -6364,10 +7078,26 @@ export function createDiveService({
     if (serviceDisposePromise) {
       return serviceDisposePromise;
     }
+    serviceDisposed = true;
+    for (const scope of activeScopeHandles.keys()) revokeScope(scope);
+    for (const scope of sharedScopeWatches.keys()) closeSharedScopeWatch(scope);
     serviceDisposePromise = (async () => {
       activationSignal?.removeEventListener('abort', onActivationAbort);
       activationSignal = null;
+      if (typeof unsubscribeRuntimeInstanceChange === 'function') {
+        try { unsubscribeRuntimeInstanceChange(); } catch {}
+        unsubscribeRuntimeInstanceChange = null;
+      }
       const cleanupErrors = [];
+      for (const lease of activeManagedDaemonLeases.values()) {
+        // Close stdin on `--managed --lease` handles so managed daemons exit gracefully
+        // on last-client EOF while independent daemons only detach (W-2 contract).
+        try { lease.detach?.(); } catch {}
+      }
+      activeManagedDaemonLeases.clear();
+      daemonManagedBrowserOwnerState = 'unknown';
+      daemonAuthoritativeDeviceInstance = null;
+      daemonNegotiatedRuntimeInstance = null;
       for (const child of activeOperatorFollowChildren.keys()) {
         // Gently close follow observer CLI processes only; never tree-kill a shared daemon.
         try { child.kill(); } catch {}
@@ -6380,20 +7110,27 @@ export function createDiveService({
           cleanupErrors.push(err);
         }
       }
+      for (const sub of Array.from(activeCatalogStreams)) {
+        try { sub.close?.(); } catch {}
+      }
+      activeCatalogStreams.clear();
+      for (const sub of Array.from(activeInputStreams)) {
+        try { sub.close?.(); } catch {}
+      }
+      activeInputStreams.clear();
       for (const sub of Array.from(liveStreamSubscribers)) {
         try { sub.sendMeta?.({ type: 'closing' }); } catch {}
         try { sub.close?.(); } catch {}
       }
       liveStreamSubscribers.clear();
+      panelBindings.clear();
+      scopeSelectionState.clear();
+      activeScopeHandles.clear();
       rustLastFrameRefs.clear();
       selectedTargetByScope.clear();
       scopedLastObservations.clear();
-      rustSnapshotCache.value = null;
-      rustSnapshotCache.raw = null;
-      rustSnapshotCache.at = 0;
-      rustSnapshotCache.runtimeInstance = null;
+      rustSnapshotCacheByScope.clear();
       panelActiveGestures.clear();
-      panelSubscriptionSessionMap.clear();
       if (typeof deviceRuntimeAdapter?.dispose === 'function') {
         try {
           await deviceRuntimeAdapter.dispose();
@@ -6437,7 +7174,7 @@ export function createDiveService({
     };
     return {
       isError: true,
-      output: JSON.stringify(payload, null, 2),
+      output: stringifyResult(payload, null, 2),
     };
   }
 
@@ -6448,8 +7185,9 @@ export function createDiveService({
       && !(scope.writeResourceKeys instanceof Set && scope.writeResourceKeys.size > 0);
     const rtState = await resolveActiveDeviceRuntime({ signal });
     if (rtState.active) {
-      const snap = await deviceRuntimeAdapter.snapshot({ signal });
-      recordRustSnapshot(snap);
+      const callScope = resolveCallScope(context);
+      const snap = await deviceRuntimeAdapter.snapshot({ scope: callScope, signal });
+      recordRustSnapshot(snap, { scope: callScope });
       // D-05: Emergency Stop blocks write contracts, NEVER read-only mode="observe".
       if (isReadOnlyObserve) {
         return null;
@@ -6628,26 +7366,20 @@ export function createDiveService({
     return code === 'service_unavailable';
   }
 
-  async function maybeAutoStartOperatorDaemon({
-    ipcEndpoint = '',
-    configPath = '',
-    binaryPath = '',
-    bridgeBinaryPath = '',
-    signal = null,
-  } = {}) {
-    return ensureDiveDaemonStarted({
-      ipcEndpoint,
-      configPath,
-      binaryPath,
-      bridgeBinaryPath,
-      env,
-      hostPlatform: platform,
-      ...(homeDir !== undefined ? { homeDir } : {}),
-      ...(cliRepoRoot !== undefined ? { repoRoot: cliRepoRoot } : {}),
-      signal,
-      singleFlightMap: daemonStartInFlight,
-      ...(resolveCliSpawnProcess() ? { spawnProcess: resolveCliSpawnProcess() } : {}),
-    });
+  function operatorLaunch(context, settings, tracked) {
+    const cli = daemonOptions(context, settings, context?.signal);
+    cli.ipcEndpoint = tracked?.ipcEndpoint || cli.ipcEndpoint;
+    cli.bridgeBinaryPath = activeDriverSelection?.binaryPath || cli.bridgeBinaryPath;
+    cli.binaryPath ||= tracked?.binaryPath || resolveOperatorCliBinary(cli).path;
+    return cli;
+  }
+
+  async function maybeAutoStartOperatorDaemon(operatorCli, configPath) {
+    if (!deviceRuntimeAdapter?.isNativeTransport?.()) {
+      return ensureDiveDaemonStarted({ ...operatorCli, configPath, singleFlightMap: daemonStartInFlight });
+    }
+    const device = await ensureDeviceRuntimeOnline({ signal: operatorCli.signal, forceProbe: true, operatorCli });
+    return { ok: device.active && daemonManagedBrowserOwnerState === 'supported', message: device.reason };
   }
 
   async function executeOperatorContractRun({ contract, detach, taskId, configPath }, context = {}) {
@@ -6662,8 +7394,7 @@ export function createDiveService({
     const preCheckErr = await runOperatorTargetPreChecks(scope, { settings, context, signal });
     if (preCheckErr) return preCheckErr;
 
-    const effectiveEndpoint = resolveEffectiveIpcEndpoint();
-    const bridgeBin = activeDriverSelection?.binaryPath || settings.bridgeBinaryPath || '';
+    const cli = operatorLaunch(context, settings);
     let resolveAdmissionSettled = () => {};
     const admissionSettledPromise = new Promise((resolve) => {
       resolveAdmissionSettled = resolve;
@@ -6676,14 +7407,7 @@ export function createDiveService({
       detach,
       taskId,
       configPath,
-      ipcEndpoint: effectiveEndpoint,
-      binaryPath: settings.cliBinaryPath,
-      bridgeBinaryPath: bridgeBin,
-      env,
-      hostPlatform: platform,
-      ...(homeDir !== undefined ? { homeDir } : {}),
-      ...(cliRepoRoot !== undefined ? { repoRoot: cliRepoRoot } : {}),
-      signal,
+      ...cli,
       onTaskAdmitting: ({ taskId: admittedId, ipcEndpoint: usedEndpoint, binaryPath: usedBinaryPath }) => {
         rememberTaskProtocol(usedEndpoint, admittedId, 1);
         const mapKey = operatorTaskMapKey(usedEndpoint, admittedId);
@@ -6732,22 +7456,16 @@ export function createDiveService({
           activeOperatorFollowChildren.set(currentFollowChild, trackedEntry);
         }
       },
-      ...(resolveCliSpawnProcess() ? { spawnProcess: resolveCliSpawnProcess() } : {}),
     });
 
-    let runRes = await dispatchV1Contract();
+    let runRes = await runManagedOperator(context, cli, dispatchV1Contract);
+    if (runRes.isError) return runRes;
     if (isColdDaemonOfflineResult(runRes)) {
       if (trackedEntry) {
         deleteTrackedOperatorEntry(trackedEntry);
         trackedEntry = null;
       }
-      const startRes = await maybeAutoStartOperatorDaemon({
-        ipcEndpoint: effectiveEndpoint,
-        configPath,
-        binaryPath: settings.cliBinaryPath,
-        bridgeBinaryPath: bridgeBin,
-        signal,
-      });
+      const startRes = await maybeAutoStartOperatorDaemon(cli, configPath);
       if (startRes.ok) {
         runRes = await dispatchV1Contract();
       } else if (startRes.message) {
@@ -6799,11 +7517,11 @@ export function createDiveService({
     }
 
     return {
-      output: JSON.stringify(runRes.payload, null, 2),
+      output: stringifyResult(runRes.payload, null, 2),
     };
   }
 
-  async function resolveSessionTargetScopeForV2Run(sessionId, { settings, effectiveEndpoint, configPath = '', bridgeBin, signal }) {
+  async function resolveSessionTargetScopeForV2Run(sessionId, { settings, cli, configPath = '' }) {
     if (!sessionId) return { scope: null };
     for (const entry of activeOperatorTasks.values()) {
       if (entry.sessionId === sessionId) {
@@ -6823,19 +7541,11 @@ export function createDiveService({
     // Cold cache miss (e.g. plugin reloaded before sync): look up session target from daemon before dispatching.
     const probeRes = await runOperatorControlV2({
       control: { op: 'status', session_id: sessionId },
-      ipcEndpoint: effectiveEndpoint,
+      ...cli,
       configPath,
-      binaryPath: settings.cliBinaryPath || '',
-      bridgeBinaryPath: bridgeBin,
-      env,
-      hostPlatform: platform,
-      ...(homeDir !== undefined ? { homeDir } : {}),
-      ...(cliRepoRoot !== undefined ? { repoRoot: cliRepoRoot } : {}),
       rpcTimeoutMs: 2_000,
-      signal,
       mcpPool: resolveOperatorMcpPool(settings),
       noAutoLaunch: true,
-      ...(resolveCliSpawnProcess() ? { spawnProcess: resolveCliSpawnProcess() } : {}),
     });
     if (!probeRes.ok) {
       if (probeRes.requestError?.error === 'operator_v2_unsupported') {
@@ -6847,8 +7557,8 @@ export function createDiveService({
       const sess = probeRes.payload.session;
       const built = buildScopeFromTargetSummary(sess.target_summary, { writeDefault: true });
       rememberSessionTargetScope(sessionId, built, sess.target_summary);
-      if (sess.active_task_id) rememberTaskProtocol(effectiveEndpoint, sess.active_task_id, 2);
-      if (sess.head_task_id) rememberTaskProtocol(effectiveEndpoint, sess.head_task_id, 2);
+      if (sess.active_task_id) rememberTaskProtocol(cli.ipcEndpoint, sess.active_task_id, 2);
+      if (sess.head_task_id) rememberTaskProtocol(cli.ipcEndpoint, sess.head_task_id, 2);
       return { scope: built, targetSummary: sess.target_summary || '' };
     }
     return { scope: null };
@@ -6857,8 +7567,7 @@ export function createDiveService({
   async function executeOperatorV2Run({ request, detach, taskId, configPath }, context = {}) {
     const signal = context?.signal || null;
     const settings = normalizeDiveSettings(context?.settings ?? activeSettings);
-    const effectiveEndpoint = resolveEffectiveIpcEndpoint();
-    const bridgeBin = activeDriverSelection?.binaryPath || settings.bridgeBinaryPath || '';
+    const cli = operatorLaunch(context, settings);
 
     let scope = {
       ok: true,
@@ -6883,13 +7592,7 @@ export function createDiveService({
         ? 'pure_tools'
         : (typeof request.contract.target === 'string' ? request.contract.target : '');
     } else if (request.session_id) {
-      const resolved = await resolveSessionTargetScopeForV2Run(request.session_id, {
-        settings,
-        effectiveEndpoint,
-        configPath,
-        bridgeBin,
-        signal,
-      });
+      const resolved = await resolveSessionTargetScopeForV2Run(request.session_id, { settings, cli, configPath });
       if (resolved.unsupportedError) {
         return formatOperatorRequestErrorResult(resolved.unsupportedError);
       }
@@ -6923,15 +7626,8 @@ export function createDiveService({
       detach,
       taskId,
       configPath: normalizedConfigPath,
-      ipcEndpoint: effectiveEndpoint,
-      binaryPath: settings.cliBinaryPath,
-      bridgeBinaryPath: bridgeBin,
-      env,
-      hostPlatform: platform,
-      ...(homeDir !== undefined ? { homeDir } : {}),
-      ...(cliRepoRoot !== undefined ? { repoRoot: cliRepoRoot } : {}),
+      ...cli,
       ...(configuredRpcTimeoutMs !== undefined ? { rpcTimeoutMs: configuredRpcTimeoutMs } : {}),
-      signal,
       onTaskAdmitting: ({ taskId: admittedId, sessionId, submissionId, ipcEndpoint: usedEndpoint, binaryPath: usedBinaryPath }) => {
         if (admittedId) rememberTaskProtocol(usedEndpoint, admittedId, 2);
         if (isSteerOnly || !admittedId) return;
@@ -6971,7 +7667,7 @@ export function createDiveService({
         activeOperatorTasks.set(mapKey, trackedEntry);
       },
       onRunAck: (ack) => {
-        if (ack.task_id) rememberTaskProtocol(effectiveEndpoint, ack.task_id, 2);
+        if (ack.task_id) rememberTaskProtocol(cli.ipcEndpoint, ack.task_id, 2);
         if (ack.session_id) {
           const ackScope = Array.isArray(ack.resources) && ack.resources.length > 0
             ? buildScopeFromResources(ack.resources, { forceInteractiveWrites: false })
@@ -7032,22 +7728,16 @@ export function createDiveService({
         }
       },
       mcpPool: resolveOperatorMcpPool(settings),
-      ...(resolveCliSpawnProcess() ? { spawnProcess: resolveCliSpawnProcess() } : {}),
     });
 
-    let runRes = await dispatchV2Run();
+    let runRes = await runManagedOperator(context, cli, dispatchV2Run);
+    if (runRes.isError) return runRes;
     if (isColdDaemonOfflineResult(runRes)) {
       if (trackedEntry) {
         deleteTrackedOperatorEntry(trackedEntry);
         trackedEntry = null;
       }
-      const startRes = await maybeAutoStartOperatorDaemon({
-        ipcEndpoint: effectiveEndpoint,
-        configPath: normalizedConfigPath,
-        binaryPath: settings.cliBinaryPath,
-        bridgeBinaryPath: bridgeBin,
-        signal,
-      });
+      const startRes = await maybeAutoStartOperatorDaemon(cli, normalizedConfigPath);
       if (startRes.ok) {
         runRes = await dispatchV2Run();
       } else if (startRes.message) {
@@ -7100,7 +7790,7 @@ export function createDiveService({
     }
 
     return {
-      output: JSON.stringify(runRes.payload, null, 2),
+      output: stringifyResult(runRes.payload, null, 2),
     };
   }
 
@@ -7117,7 +7807,7 @@ export function createDiveService({
 
     if (!isSmallCompleteImage) {
       return {
-        output: JSON.stringify(chunk, null, 2),
+        output: stringifyResult(chunk, null, 2),
       };
     }
 
@@ -7135,13 +7825,11 @@ export function createDiveService({
     if (!checked.ok) {
       return formatOperatorRequestErrorResult({ error: checked.error, detail: checked.detail });
     }
-    const signal = context?.signal || null;
     const settings = normalizeDiveSettings(context?.settings ?? activeSettings);
     const taskIdForLookup = checked.control.task_id || '';
     const tracked = taskIdForLookup ? findTrackedOperatorEntryByTaskId(taskIdForLookup) : null;
-    const effectiveEndpoint = tracked?.ipcEndpoint || resolveEffectiveIpcEndpoint();
-    const binaryPath = tracked?.binaryPath || settings.cliBinaryPath || '';
-    const bridgeBin = activeDriverSelection?.binaryPath || settings.bridgeBinaryPath || '';
+    const cli = operatorLaunch(context, settings, tracked);
+    const { ipcEndpoint: effectiveEndpoint, binaryPath } = cli;
     const knownProto = taskIdForLookup ? getKnownTaskProtocol(effectiveEndpoint, taskIdForLookup) : null;
 
     // OP2-PLUGIN-2: never assume unknown/finished/queued tasks are v1.
@@ -7158,33 +7846,17 @@ export function createDiveService({
       if (isExplicitOrKnownV1) {
         return runOperatorControl({
           control: checked.control,
-          ipcEndpoint: effectiveEndpoint,
-          binaryPath,
-          bridgeBinaryPath: bridgeBin,
-          env,
-          hostPlatform: platform,
-          ...(homeDir !== undefined ? { homeDir } : {}),
-          ...(cliRepoRoot !== undefined ? { repoRoot: cliRepoRoot } : {}),
-          signal,
-          ...(resolveCliSpawnProcess() ? { spawnProcess: resolveCliSpawnProcess() } : {}),
+          ...cli,
         });
       }
       const configuredRpcTimeoutMs = resolveOperatorRpcTimeoutMs(settings);
       let res = await runOperatorControlV2({
         control: checked.control,
-        ipcEndpoint: effectiveEndpoint,
+        ...cli,
         configPath: tracked?.configPath || '',
-        binaryPath,
-        bridgeBinaryPath: bridgeBin,
-        env,
-        hostPlatform: platform,
-        ...(homeDir !== undefined ? { homeDir } : {}),
-        ...(cliRepoRoot !== undefined ? { repoRoot: cliRepoRoot } : {}),
         ...(configuredRpcTimeoutMs !== undefined ? { rpcTimeoutMs: configuredRpcTimeoutMs } : {}),
-        signal,
         mcpPool: resolveOperatorMcpPool(settings),
         noAutoLaunch: true,
-        ...(resolveCliSpawnProcess() ? { spawnProcess: resolveCliSpawnProcess() } : {}),
       });
       if (
         !res.ok
@@ -7194,29 +7866,17 @@ export function createDiveService({
       ) {
         res = await runOperatorControl({
           control: checked.control,
-          ipcEndpoint: effectiveEndpoint,
-          binaryPath,
-          bridgeBinaryPath: bridgeBin,
-          env,
-          hostPlatform: platform,
-          ...(homeDir !== undefined ? { homeDir } : {}),
-          ...(cliRepoRoot !== undefined ? { repoRoot: cliRepoRoot } : {}),
-          signal,
-          ...(resolveCliSpawnProcess() ? { spawnProcess: resolveCliSpawnProcess() } : {}),
+          ...cli,
         });
       }
       return res;
     };
 
-    let controlRes = await dispatchControl();
+    const requiresOwner = checked.control.op === 'steer';
+    let controlRes = requiresOwner ? await runManagedOperator(context, cli, dispatchControl) : await dispatchControl();
+    if (controlRes.isError) return controlRes;
     if (isColdDaemonOfflineResult(controlRes)) {
-      const startRes = await maybeAutoStartOperatorDaemon({
-        ipcEndpoint: effectiveEndpoint,
-        configPath: tracked?.configPath || '',
-        binaryPath,
-        bridgeBinaryPath: bridgeBin,
-        signal,
-      });
+      const startRes = await maybeAutoStartOperatorDaemon(cli, tracked?.configPath || '');
       if (startRes.ok) {
         controlRes = await dispatchControl();
       } else if (startRes.message) {
@@ -7312,8 +7972,34 @@ export function createDiveService({
     }
 
     return {
-      output: JSON.stringify(controlRes.payload, null, 2),
+      output: stringifyResult(controlRes.payload, null, 2),
     };
+  }
+
+  async function runManagedOperator(context, operatorCli, run) {
+    if (deviceRuntimeAdapter?.isNativeTransport?.()) {
+      let device;
+      try {
+        device = await ensureDeviceRuntimeOnline({ context, signal: context.signal, operatorCli });
+      } catch (error) {
+        if (error.code !== 'explicit_cli_binary_invalid') throw error;
+        return formatOperatorRequestErrorResult({ error: 'cli_binary_not_found', detail: error.message });
+      }
+      if (!device.active || daemonManagedBrowserOwnerState !== 'supported') {
+        return formatOperatorRequestErrorResult({ error: 'managed_browser_owner_unavailable',
+          detail: 'Operator requires managed_browser_owner.v1 on the authoritative device daemon.' });
+      }
+      const scope = resolveCallScope(context);
+      const snapshot = await deviceRuntimeAdapter.snapshot({ scope, signal: context.signal });
+      const release = retainScopeWatch(context, snapshot);
+      try {
+        if (context.origin === 'tool' && context.bindControl && context.sessionId && context.workspaceId) await context.bindControl({
+          runtimeInstance: snapshot.runtime_instance, emergencyEpoch: encodeDecimalIntString(snapshot.emergency_epoch), domains: ['all'],
+        });
+        return await run();
+      } finally { release(); }
+    }
+    return run();
   }
 
   async function executeRunTool(args = {}, context = {}) {
@@ -7350,26 +8036,22 @@ export function createDiveService({
     }, { settings, context, signal });
     if (blocked) return blocked;
 
-
-    const cliRes = await runDiveCli({
+    const cli = operatorLaunch(context, settings);
+    const cliRes = await runManagedOperator(context, cli, () => runDiveCli({
       prompt: args?.prompt,
       configPath: args?.configPath,
       headless: args?.headless !== undefined ? Boolean(args.headless) : true,
       reasoningEffort: args?.reasoningEffort,
       timeoutMs: args?.timeoutMs,
-      binaryPath: settings.cliBinaryPath,
-      env,
-      hostPlatform: platform,
-      ...(homeDir !== undefined ? { homeDir } : {}),
-      ...(cliRepoRoot !== undefined ? { repoRoot: cliRepoRoot } : {}),
-      signal,
-      ...(cliSpawnProcess ? { spawnProcess: cliSpawnProcess } : (spawnProcess ? { spawnProcess } : {})),
-    });
+      ...cli,
+      ipcEndpoint: deviceRuntimeAdapter?.isNativeTransport?.() ? cli.ipcEndpoint : '',
+    }));
+    if (cliRes.isError) return cliRes;
 
     if (!cliRes.ok) {
       return {
         isError: true,
-        output: JSON.stringify({
+        output: stringifyResult({
           ...cliRes,
           executionTargetId,
           verified: false,
@@ -7386,7 +8068,7 @@ export function createDiveService({
 
     if (!observeAfter) {
       return {
-        output: JSON.stringify({
+        output: stringifyResult({
           ...cliRes,
           executionTargetId,
           executionScope,
@@ -7466,7 +8148,7 @@ export function createDiveService({
     } catch (obsErr) {
       if (signal?.aborted) throw obsErr;
       return {
-        output: JSON.stringify({
+        output: stringifyResult({
           ...cliRes,
           executionTargetId,
           executionScope,
@@ -7502,7 +8184,8 @@ export function createDiveService({
       if (name === 'dive_control') return executeControlTool(args, context);
       return Promise.resolve({ isError: true, output: `Unknown Dive tool: ${String(name)}` });
     },
-    handlePanelRequest,
+    handlePanelRequest: async (...args) => jsonSafeClone(await handlePanelRequest(...args)),
     openPanelStream,
+    revokeScope,
   };
 }

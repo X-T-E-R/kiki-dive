@@ -337,6 +337,7 @@ async fn wave3a_real_daemon_discovery_handshake_watch_credential_stream_takeover
                 max_size: Some((320, 320)),
                 roi: None,
                 include_accessibility: false,
+                overlay: None,
             },
         )
         .await

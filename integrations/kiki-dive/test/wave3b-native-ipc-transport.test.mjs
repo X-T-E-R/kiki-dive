@@ -57,105 +57,8 @@ const PNG_1X1_BYTES = Buffer.from(
   'base64',
 );
 
-function makeUniqueEndpoint(tmpDir, label = 'ipc') {
-  const id = randomUUID().slice(0, 12);
-  if (process.platform === 'win32') {
-    return `\\\\.\\pipe\\kiki-dive-w3b-${label}-${id}`;
-  }
-  return path.join('/tmp', `w3b-${id}.sock`);
-}
-
-async function writeRuntimeDiscoveryFile(runtimeFile, {
-  endpoint,
-  runtimeInstance,
-  hostToken = null,
-  pid = process.pid,
-} = {}) {
-  const payload = {
-    schema_version: 1,
-    protocol_version: DEVICE_IPC_PROTOCOL_VERSION,
-    endpoint,
-    runtime_instance: runtimeInstance,
-    pid,
-    ...(hostToken ? { host_token: hostToken } : {}),
-  };
-  await writeFile(runtimeFile, JSON.stringify(payload, null, 2), 'utf8');
-  return payload;
-}
-
-async function startRealRustDeviceServer({ endpoint, hostToken = 'isolated-host-tok', twoMonitors = false }) {
-  const binPath = ensureRealRustHarness();
-  const child = spawn(binPath, [endpoint, hostToken, twoMonitors ? 'two' : 'one'], {
-    cwd: REPO_ROOT,
-    stdio: ['pipe', 'pipe', 'pipe'],
-    windowsHide: true,
-  });
-
-  let stderr = '';
-  child.stderr.on('data', (d) => { stderr += d.toString(); });
-
-  const rl = readline.createInterface({ input: child.stdout });
-  const lineQueue = [];
-  const waiters = [];
-  rl.on('line', (line) => {
-    if (waiters.length > 0) {
-      const resolve = waiters.shift();
-      resolve(line);
-    } else {
-      lineQueue.push(line);
-    }
-  });
-
-  const nextLine = () => {
-    if (lineQueue.length > 0) return Promise.resolve(lineQueue.shift());
-    return new Promise((resolve, reject) => {
-      const onExit = (code) => {
-        reject(new Error(`Real Rust DeviceIpcServer exited early (code=${code}, stderr=${stderr})`));
-      };
-      child.once('exit', onExit);
-      waiters.push((line) => {
-        child.off('exit', onExit);
-        resolve(line);
-      });
-    });
-  };
-
-  const boot = JSON.parse(await nextLine());
-  assert.equal(boot.ready, true);
-
-  let closed = false;
-  return {
-    boot,
-    pid: boot.pid,
-    runtimeInstance: boot.runtime_instance,
-    binding: boot.binding,
-    targets: boot.targets,
-    async cmd(name) {
-      child.stdin.write(`${name}\n`);
-      return JSON.parse(await nextLine());
-    },
-    async state() {
-      return this.cmd('state');
-    },
-    async close() {
-      if (closed) return;
-      closed = true;
-      if (child.exitCode === null && child.signalCode === null) {
-        await new Promise((resolve) => {
-          const timer = setTimeout(() => child.kill(), 3000);
-          child.once('exit', () => {
-            clearTimeout(timer);
-            resolve();
-          });
-          child.stdin.end('quit\n');
-        });
-      }
-      rl.close();
-      assert.equal(child.exitCode, 0, `Rust server ${boot.pid} exited abnormally: ${stderr}`);
-    },
-  };
-}
-
+import { makeUniqueEndpoint, writeRuntimeDiscoveryFile, startRealRustDeviceServer, waitForRuntimeState } from './rust-server.mjs';
+import { panelContext, inputClient, screenFixture } from './panel-client.mjs';
 /**
  * Transparent byte-level TCP/Pipe proxy used ONLY to inject deterministic
  * delay (B12 slow snapshot) or drop-once fault (B02 transient disconnect)
@@ -986,7 +889,7 @@ test('W3B-02: verbatim entry.mjs against REAL Rust DeviceIpcServer (B01 cold+hot
   await new Promise((r) => setTimeout(r, 40));
 
   // 2) Trigger REAL Rust human/manual_lock via entry.handlePanelRequest('takeover', { active: true })!
-  const realLockRes = await entry.handlePanelRequest('takeover', { targetId: 'local:primary', active: true }, {});
+  const realLockRes = await entry.handlePanelRequest('takeover', { targetId: 'local:primary', active: true }, panelContext);
   assert.equal(realLockRes.ok, true);
   assert.equal(realLockRes.takeoverActive, true);
   const rustLockedState = await rust1.state();
@@ -1021,8 +924,9 @@ test('W3B-02: verbatim entry.mjs against REAL Rust DeviceIpcServer (B01 cold+hot
 
   const wireStartLocked = observedClientWireReqs.length;
   const beforeLockedKeys = (await rust1.state()).n;
+  const keyboard = await inputClient(entry);
   for (const env of b09Emitted) {
-    const r = await entry.handlePanelRequest('action', { targetId: env.targetId, inputEnvelope: env }, {});
+    const r = await keyboard.send(env);
     assert.equal(
       r.ok,
       true,
@@ -1087,7 +991,7 @@ test('W3B-02: verbatim entry.mjs against REAL Rust DeviceIpcServer (B01 cold+hot
   assert.ok(agentLockedActs.every((w) => !w.host_token), `Agent act MUST NEVER attach host_token, got: ${JSON.stringify(agentLockedActs)}`);
 
   // 4) Trigger REAL EmergencyStop: even trusted human panel action with valid host_token MUST fail with emergency_stop_latched & FakeDesktop +0!
-  const b09EstopLatch = await entry.handlePanelRequest('emergency_stop', { latched: true, reason: 'b09_estop_full_lock' }, {});
+  const b09EstopLatch = await entry.handlePanelRequest('emergency_stop', { latched: true, reason: 'b09_estop_full_lock' }, panelContext);
   assert.equal(b09EstopLatch.ok, true);
   assert.equal(b09EstopLatch.emergencyLatched, true);
   const rustUnderEstop = await rust1.state();
@@ -1106,7 +1010,7 @@ test('W3B-02: verbatim entry.mjs against REAL Rust DeviceIpcServer (B01 cold+hot
     },
   }, {});
   assert.equal(panelBlockedByEstop.ok, false, `Human panel action MUST fail while EmergencyStop is latched: ${JSON.stringify(panelBlockedByEstop)}`);
-  assert.equal(panelBlockedByEstop.code, 'emergency_stop_latched');
+  assert.equal(panelBlockedByEstop.code, 'input_stream_required');
   assert.equal((await rust1.state()).n, countUnderEstop, 'Human panel action under EmergencyStop MUST execute 0 actions on Rust FakeDesktop');
 
   // Independently verify real Rust DeviceIpcServer::act_with_origin ALSO blocks a direct wire act carrying valid host_token===tok1!
@@ -1137,7 +1041,7 @@ test('W3B-02: verbatim entry.mjs against REAL Rust DeviceIpcServer (B01 cold+hot
   assert.equal((await rust1.state()).n, countUnderEstop, 'Direct trusted wire act under EmergencyStop MUST execute 0 actions on Rust FakeDesktop');
 
   // Clear REAL EmergencyStop -> ManualLock remains intact & trusted human panel action recovers immediately!
-  const b09EstopClear = await entry.handlePanelRequest('emergency_stop', { latched: false }, {});
+  const b09EstopClear = await entry.handlePanelRequest('emergency_stop', { latched: false }, panelContext);
   assert.equal(b09EstopClear.ok, true);
   assert.equal(b09EstopClear.emergencyLatched, false);
   const rustAfterEstopClear = await rust1.state();
@@ -1158,7 +1062,7 @@ test('W3B-02: verbatim entry.mjs against REAL Rust DeviceIpcServer (B01 cold+hot
   const recoveryEnvelopes = b09Emitted.slice(recoveryStart);
   assert.ok(recoveryEnvelopes.length >= 1);
   for (const env of recoveryEnvelopes) {
-    const r = await entry.handlePanelRequest('action', { targetId: env.targetId, inputEnvelope: env }, {});
+    const r = await keyboard.send(env);
     assert.equal(r.ok, true, `Human panel action after clearing EmergencyStop MUST succeed: ${JSON.stringify(r)}`);
   }
   const rustAfterRecovery = await rust1.state();
@@ -1173,7 +1077,7 @@ test('W3B-02: verbatim entry.mjs against REAL Rust DeviceIpcServer (B01 cold+hot
   // Release real lock & close B09 screen session cleanly
   b09Session.close();
   b09ScreenAc.abort();
-  const realUnlockRes = await entry.handlePanelRequest('takeover', { targetId: 'local:primary', active: false }, {});
+  const realUnlockRes = await entry.handlePanelRequest('takeover', { targetId: 'local:primary', active: false }, panelContext);
   assert.equal(realUnlockRes.ok, true);
   assert.equal((await rust1.state()).control_primary.holder, 'free');
 
@@ -1232,6 +1136,7 @@ test('W3B-02: verbatim entry.mjs against REAL Rust DeviceIpcServer (B01 cold+hot
   assert.equal(winPinParsed.code, 'unsupported_capability', `pinTarget must reach lifecycle(bind) and return unsupported_capability, got: ${winPinRes.output}`);
   assert.equal(winPinParsed.pinnedTargetId, 'local:window:0x1234');
 
+  keyboard.close();
   // B08: Real Rust subscribe_screen with 32B KD\x02 binary frames, REAL 2-target switch, honest bind error, and 0 lingering AbortSignal listeners!
   const streamAc = new AbortController();
   const receivedBinary = [];
@@ -1280,8 +1185,21 @@ test('W3B-02: verbatim entry.mjs against REAL Rust DeviceIpcServer (B01 cold+hot
   assert.ok(receivedBinary.length > binBeforeResume, 'Resume after active pause MUST deliver fresh KD\\x02 media frames');
   assert.equal((await rust1.state()).subscribers_primary, 1);
 
-  // Switch to REAL second target local:monitor-1 -> verify subscribers move from primary(0) to monitor-1(1)!
+  // §5.5: In-place `bind` is disabled on screen stream (emits streamError `in_place_bind_disabled`).
+  const textBeforeBindReject = receivedText.length;
   opened.onText(JSON.stringify({ type: 'bind', target: 'local:monitor-1' }));
+  const bindRejectDeadline = Date.now() + 2000;
+  while (receivedText.length === textBeforeBindReject && Date.now() < bindRejectDeadline) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  const bindDisabledErr = receivedText.slice(textBeforeBindReject).find((m) => m?.type === 'streamError');
+  assert.equal(bindDisabledErr?.code, 'in_place_bind_disabled', `In-place bind MUST emit in_place_bind_disabled, got: ${JSON.stringify(receivedText.slice(textBeforeBindReject))}`);
+
+  // Switch to REAL second target local:monitor-1 via select + close old stream + fresh openStream!
+  const selMon1 = await entry.handlePanelRequest('select', { targetId: 'local:monitor-1' }, {});
+  assert.equal(selMon1.ok, true);
+  opened.onClose();
+  const openedMon1 = await entry.openPanelStream('screen', { targetId: 'local:monitor-1', requireConfirmedSelection: true }, streamSession, {});
   const switchDeadline = Date.now() + 3000;
   while (Date.now() < switchDeadline) {
     const st = await rust1.state();
@@ -1292,18 +1210,8 @@ test('W3B-02: verbatim entry.mjs against REAL Rust DeviceIpcServer (B01 cold+hot
   assert.equal(switchedState.subscribers_primary, 0, 'Old target subscription must tear down');
   assert.equal(switchedState.subscribers_mon1, 1, 'Real second target local:monitor-1 must become active');
 
-  // Invalid bind target MUST emit streamError and MUST NOT spoof selection
-  const textBeforeBadBind = receivedText.length;
-  opened.onText(JSON.stringify({ type: 'bind', target: 'local:nonexistent-999' }));
-  const badBindDeadline = Date.now() + 2000;
-  while (receivedText.length === textBeforeBadBind && Date.now() < badBindDeadline) {
-    await new Promise((r) => setTimeout(r, 25));
-  }
-  const errEvent = receivedText.slice(textBeforeBadBind).find((m) => m?.type === 'streamError');
-  assert.ok(errEvent, `Invalid bind MUST emit streamError, got: ${JSON.stringify(receivedText.slice(textBeforeBadBind))}`);
-
   // Close stream -> Rust subscribers drop to 0 AND live session.signal has 0 lingering abort listeners!
-  opened.onClose();
+  openedMon1.onClose();
   const closeDeadline = Date.now() + 2000;
   while (Date.now() < closeDeadline) {
     const st = await rust1.state();
@@ -1388,7 +1296,7 @@ test('W3B-02: verbatim entry.mjs against REAL Rust DeviceIpcServer (B01 cold+hot
   assert.equal((await rust2.state()).n, d2Before + 2);
 
   // Verify post-restart E-Stop uses tok2 against REAL Rust #2
-  const estop2 = await entry.handlePanelRequest('emergency_stop', { latched: true, reason: 'hot_swap_test' }, {});
+  const estop2 = await entry.handlePanelRequest('emergency_stop', { latched: true, reason: 'hot_swap_test' }, panelContext);
   assert.equal(estop2.ok, true);
   assert.equal(estop2.emergencyLatched, true);
   assert.equal((await rust2.state()).latched, true);
@@ -1882,7 +1790,7 @@ test('W3B-04: byte-level fault injection (B05 truncated post-send -> unknown & i
         socket.end();
         return undefined;
       }
-      if (mode === 'stream_eof_after_ready') {
+      if (mode === 'stream_eof_after_ready' || mode === 'capture_panel_act_token') {
         activeScreenSocket = socket;
         sendFrame({
           type: 'screen_frame',
@@ -1891,7 +1799,7 @@ test('W3B-04: byte-level fault injection (B05 truncated post-send -> unknown & i
             payload: {
               subscription_id: randomUUID(),
               binding: {
-                target_key: 'local:primary',
+                key: 'local:primary',
                 runtime_instance: inst1,
                 connection_generation: 1,
                 geometry_rev: 1,
@@ -1944,7 +1852,7 @@ test('W3B-04: byte-level fault injection (B05 truncated post-send -> unknown & i
 
   // 1b. B05-R2: Truncated post-send emergency_stop, takeover, AND window_action MUST ALL report unknown delivery (never fake cached emergencyLatched)!
   mode = 'truncate_all_writes';
-  const truncEstop = await service.handlePanelRequest('emergency_stop', { latched: true }, {}, { fromHumanPanel: true });
+  const truncEstop = await service.handlePanelRequest('emergency_stop', { latched: true }, panelContext);
   assert.equal(truncEstop.ok, false);
   assert.equal(truncEstop.code, 'delivery_unknown_after_send');
   assert.equal(truncEstop.deliveryStatus, 'unknown');
@@ -2026,10 +1934,9 @@ test('W3B-04: byte-level fault injection (B05 truncated post-send -> unknown & i
 
   // 1c. B09-R2: Trusted panel human action MUST attach host_token on outbound Rust act envelope
   mode = 'capture_panel_act_token';
-  const panelTokRes = await service.handlePanelRequest('action', {
-    targetId: 'local:primary',
-    inputEnvelope: { kind: 'key_down', key: ' ', code: 'Space' },
-  }, {}, { fromHumanPanel: true });
+  const tokenClient = await inputClient(service);
+  const panelTokRes = await tokenClient.send({ kind: 'key_down', key: ' ', code: 'Space' });
+  tokenClient.close();
   assert.equal(panelTokRes.ok, true, JSON.stringify(panelTokRes));
   assert.equal(lastPanelActHostToken, tok1, 'Trusted human panel act MUST carry host_token');
   mode = 'normal';
@@ -2079,7 +1986,7 @@ test('W3B-04: byte-level fault injection (B05 truncated post-send -> unknown & i
   assert.notEqual(postCollidingObs.isError, true, `dive_observe("local:primary") MUST succeed after "${collidingPw}" password error: ${postCollidingObs.output}`);
 
   // 3. emergency_stop 500 preserves verbatim local diagnostic message and error code.
-  const estop500 = await service.handlePanelRequest('emergency_stop', { latched: true }, {}, { fromHumanPanel: true });
+  const estop500 = await service.handlePanelRequest('emergency_stop', { latched: true }, panelContext);
   assert.equal(estop500.ok, false);
   assert.equal(estop500.code, 'internal_500');
   assert.equal(estop500.message.includes('[REDACTED]'), false);
@@ -3102,14 +3009,15 @@ test('W3C-04 (63a Closure Real Rust E2E): createInputRouter -> handlePanelReques
 
   // 1) H1: Real DOWN -> sustained hold (>150ms, proving persistent gesture socket does NOT immediately control_eof) -> MOVE -> UP
   const panelCtx = { panelSessionId: 'w3c04-panel-sess-1' };
+  const client = await inputClient(service, { ...panelContext, panelInstanceId: panelCtx.panelSessionId });
   const d1 = router.handlePointerDown({ pointerId: 1, uiX: 384, uiY: 216, layout, geometry });
   assert.equal(d1.accepted, true);
   assert.equal(d1.softPreempt, true);
-  const resDown = await service.handlePanelRequest('action', { targetId: 'local:primary', inputEnvelope: d1.envelope }, panelCtx, { fromHumanPanel: true });
+  const resDown = await client.send(d1.envelope);
   assert.equal(resDown.ok, true, `DOWN failed: ${JSON.stringify(resDown)}`);
   assert.ok(resDown.control?.epoch > startEpoch, 'DOWN human_preempt_begin must advance epoch');
   assert.equal(
-    transport.hasGestureControl({ target: 'local:primary', sessionId: 'sub-w3c04-1' }),
+    transport.hasGestureControl(),
     true,
     'Transport MUST keep human_preempt_begin control socket open after ACK',
   );
@@ -3136,16 +3044,16 @@ test('W3C-04 (63a Closure Real Rust E2E): createInputRouter -> handlePanelReques
   const m1 = router.handlePointerMove({ pointerId: 1, uiX: 640, uiY: 360, layout, geometry });
   assert.equal(m1.accepted, true);
   assert.equal(m1.envelope.leaseEpoch, resDown.control.epoch, 'MOVE envelope MUST carry updated post-DOWN leaseEpoch');
-  const resMove = await service.handlePanelRequest('action', { targetId: 'local:primary', inputEnvelope: m1.envelope }, panelCtx, { fromHumanPanel: true });
+  const resMove = await client.send(m1.envelope);
   assert.equal(resMove.ok, true, `MOVE failed (must NOT get epoch_revoked): ${JSON.stringify(resMove)}`);
 
   const u1 = router.handlePointerUp({ pointerId: 1, uiX: 640, uiY: 360, layout, geometry });
   assert.equal(u1.accepted, true);
   assert.equal(u1.envelope.leaseEpoch, resDown.control.epoch, 'UP envelope MUST carry updated post-DOWN leaseEpoch');
-  const resUp = await service.handlePanelRequest('action', { targetId: 'local:primary', inputEnvelope: u1.envelope }, panelCtx, { fromHumanPanel: true });
+  const resUp = await client.send(u1.envelope);
   assert.equal(resUp.ok, true, `UP failed (must NOT get epoch_revoked): ${JSON.stringify(resUp)}`);
   assert.equal(
-    transport.hasGestureControl({ target: 'local:primary', sessionId: 'sub-w3c04-1' }),
+    transport.hasGestureControl(),
     false,
     'Transport MUST close held gesture control socket after human_gesture_end succeeds',
   );
@@ -3251,9 +3159,9 @@ test('W3C-04 (63a Closure Real Rust E2E): createInputRouter -> handlePanelReques
   // Emit MOVE and UP BEFORE awaiting DOWN (simulating fast browser events before setBinding)
   const m2 = router.handlePointerMove({ pointerId: 2, uiX: 512, uiY: 288, layout, geometry });
   const u2 = router.handlePointerUp({ pointerId: 2, uiX: 512, uiY: 288, layout, geometry });
-  const r2Down = await service.handlePanelRequest('action', { targetId: 'local:primary', inputEnvelope: d2.envelope }, panelCtx, { fromHumanPanel: true });
-  const r2Move = await service.handlePanelRequest('action', { targetId: 'local:primary', inputEnvelope: m2.envelope }, panelCtx, { fromHumanPanel: true });
-  const r2Up = await service.handlePanelRequest('action', { targetId: 'local:primary', inputEnvelope: u2.envelope }, panelCtx, { fromHumanPanel: true });
+  const r2Down = await client.send(d2.envelope);
+  const r2Move = await client.send(m2.envelope);
+  const r2Up = await client.send(u2.envelope);
   assert.equal(r2Down.ok, true, `Gesture 2 DOWN failed: ${JSON.stringify(r2Down)}`);
   assert.equal(r2Move.ok, true, `Gesture 2 rapid MOVE failed: ${JSON.stringify(r2Move)}`);
   assert.equal(r2Up.ok, true, `Gesture 2 rapid UP failed: ${JSON.stringify(r2Up)}`);
@@ -3322,16 +3230,6 @@ test('W3C-04 (63a Closure Real Rust E2E): createInputRouter -> handlePanelReques
   await rust.cmd('unlatch');
 });
 
-async function waitForRuntimeState(rust, check) {
-  const deadline = Date.now() + 3000;
-  let state;
-  do {
-    state = await rust.state();
-    if (check(state)) return state;
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  } while (Date.now() < deadline);
-  assert.fail(`Rust state did not settle: ${JSON.stringify(state)}`);
-}
 
 test('W3D R6-02: same transport A → B releases only the issued lease and retires every socket generation', async (t) => {
   const tmp = await mkdtemp(path.join(os.tmpdir(), 'dive-r6-'));
@@ -3445,10 +3343,9 @@ async function withPanelRuntime(t) {
   });
   const target = 'local:primary';
   async function panel(id, stream = false) {
-    const ctx = { panelSessionId: id, sessionId: 'same-host' };
-    const subscription = stream && await service.openPanelStream('screen', { targetId: target }, {
-      signal: new AbortController().signal, sendText() {}, sendBinary() {},
-    }, ctx);
+    const ctx = { ...panelContext, panelInstanceId: id, sessionId: 'same-host' };
+    const client = await inputClient(service, ctx);
+    const subscription = client.view;
     const data = (await adapter.snapshot()).records.find((r) => r.key === target);
     const router = createInputRouter();
     router.setSessionPhase('streaming');
@@ -3456,7 +3353,7 @@ async function withPanelRuntime(t) {
     router.setBinding({ targetKey: target, subscriptionId: subscription?.result?.subscriptionId || '',
       epoch: 1, geometryRev: data.geometry.rev, leaseEpoch: data.control.epoch });
     const send = async ({ envelope }) => {
-      const result = await service.handlePanelRequest('action', { inputEnvelope: envelope }, ctx, { fromHumanPanel: true });
+      const result = await client.send(envelope);
       assert.equal(result.ok, true, JSON.stringify(result));
       if (result.control) router.setBinding({ leaseEpoch: result.control.epoch });
     };
@@ -3468,7 +3365,8 @@ async function withPanelRuntime(t) {
       up: () => send(router.handlePointerUp({ ...point, uiX: 200 })),
       keyDown: (key) => send(router.handleKeyDown({ key })),
       keyUp: (key) => send(router.handleKeyUp({ key })),
-      disconnect: () => subscription ? subscription.onClose() : transport.closeGestureControl({ target, sessionId: id }),
+      disconnect() { if (stream) subscription.onClose(); else client.input.onClose(); },
+      closeScreen: () => subscription.onClose(),
     };
   }
   return { rust, panel, transport };
@@ -3481,16 +3379,17 @@ test('W3D H1: controller EOF releases A left only, B stays active, C presses lef
   await a.down('left');
   await b.down('right');
   const before = await rust.state();
-  assert.equal(a.disconnect(), true);
+  a.disconnect();
   const after = await waitForRuntimeState(rust, (s) => s.n > before.n);
   assert.deepEqual(after.calls.slice(before.n), [{ release: { button: 'left' } }]);
   assert.equal(after.has_active_gesture, true);
   assert.deepEqual(after.held_buttons, ['right']);
   const c = await panel('c');
   await c.down('left');
-  assert.equal(c.disconnect(), true);
-  assert.equal(b.disconnect(), true);
+  c.disconnect();
+  b.disconnect();
   await waitForRuntimeState(rust, (s) => !s.has_active_gesture);
+  for (const panel of [a, b, c]) panel.closeScreen();
 
   await rust.cmd('manual_lock');
   for (const id of ['one', 'two']) {

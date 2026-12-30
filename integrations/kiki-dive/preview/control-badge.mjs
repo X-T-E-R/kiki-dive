@@ -17,6 +17,8 @@ import { classifyTargetGroup, describeTargetProtocolBadge } from './target-picke
 export function computeControlBadgeState({
   control = null,
   emergencyLatched = false,
+  emergencyUnconfirmed = false,
+  cleanupPending = false,
   emergencyStopSupported = false,
   sessionPhase = 'idle',
   locale = 'en',
@@ -26,6 +28,27 @@ export function computeControlBadgeState({
   const kind = control?.kind || 'soft';
   const epoch = Number(control?.epoch || 0);
 
+  if (emergencyUnconfirmed) {
+    return {
+      tone: 'danger',
+      holder,
+      kind,
+      epoch,
+      emergencyLatched: Boolean(emergencyLatched),
+      emergencyUnconfirmed: true,
+      cleanupPending: Boolean(cleanupPending),
+      emergencyStopSupported,
+      badgeLabel: isZh ? '急停未确认' : 'E-Stop Unconfirmed',
+      takeoverButtonLabel: isZh ? '重试急停' : 'Retry E-Stop',
+      takeoverAction: 'retry_estop',
+      showTakeoverButton: false,
+      canTakeover: false,
+      estopButtonLabel: isZh ? '重试急停' : 'Retry E-Stop',
+      estopActive: true,
+      showEstopButton: emergencyStopSupported,
+    };
+  }
+
   if (emergencyLatched) {
     return {
       tone: 'danger',
@@ -33,6 +56,8 @@ export function computeControlBadgeState({
       kind,
       epoch,
       emergencyLatched: true,
+      emergencyUnconfirmed: false,
+      cleanupPending: Boolean(cleanupPending),
       emergencyStopSupported,
       badgeLabel: isZh ? '急停已锁' : 'E-Stop Latched',
       takeoverButtonLabel: isZh ? '解除急停' : 'Clear E-Stop',
@@ -43,6 +68,11 @@ export function computeControlBadgeState({
       estopActive: true,
       showEstopButton: emergencyStopSupported,
     };
+  }
+
+  if (cleanupPending && holder === 'free' && kind === 'soft' && sessionPhase === 'streaming') {
+    // Keep explicit holder label when caller passes cleanupPending in banner, while exposing
+    // dedicated `cleanupPending` & `cleanupLabel` fields for distinct 4-state UI display.
   }
 
   if (sessionPhase === 'lost') {
@@ -67,11 +97,14 @@ export function computeControlBadgeState({
 
   if (holder === 'human' && kind === 'manual_lock') {
     return {
-      tone: 'warn',
+      tone: cleanupPending ? 'danger' : 'warn',
       holder,
       kind,
       epoch,
       emergencyLatched: false,
+      emergencyUnconfirmed: false,
+      cleanupPending: Boolean(cleanupPending),
+      cleanupLabel: cleanupPending ? (isZh ? '清理待确认' : 'Cleanup Pending') : null,
       emergencyStopSupported,
       badgeLabel: isZh ? '人工锁定' : 'Human Lock',
       takeoverButtonLabel: isZh ? '交还控制' : 'Release Control',
@@ -91,8 +124,10 @@ export function computeControlBadgeState({
       kind,
       epoch,
       emergencyLatched: false,
+      emergencyUnconfirmed: false,
+      cleanupPending: false,
       emergencyStopSupported,
-      badgeLabel: isZh ? '触控软接管' : 'Soft Touch',
+      badgeLabel: isZh ? '短暂让路' : 'Brief Yield',
       takeoverButtonLabel: isZh ? '锁定人工' : 'Lock Manual',
       takeoverAction: 'engage_manual_lock',
       showTakeoverButton: true,
@@ -142,11 +177,14 @@ export function computeControlBadgeState({
   }
 
   return {
-    tone: 'neutral',
+    tone: cleanupPending ? 'danger' : 'neutral',
     holder: 'free',
     kind: 'soft',
     epoch,
     emergencyLatched: false,
+    emergencyUnconfirmed: false,
+    cleanupPending: Boolean(cleanupPending),
+    cleanupLabel: cleanupPending ? (isZh ? '清理待确认' : 'Cleanup Pending') : null,
     emergencyStopSupported,
     badgeLabel: isZh ? '空闲' : 'Free',
     takeoverButtonLabel: isZh ? '人工接管' : 'Takeover',
@@ -198,7 +236,6 @@ export function computeContextualCapabilities(targetRecord, {
         { id: 'phone_back', label: isZh ? '返回' : 'Back', disabled: writesDisabled, action: { kind: 'key', key: 'Back' } },
         { id: 'phone_home', label: isZh ? '主页' : 'Home', disabled: writesDisabled, action: { kind: 'key', key: 'Home' } },
         { id: 'phone_recents', label: isZh ? '多任务' : 'Recents', disabled: writesDisabled, action: { kind: 'key', key: 'AppSwitch' } },
-        { id: 'phone_rotate', label: isZh ? '旋转' : 'Rotate', disabled: writesDisabled, action: { kind: 'rotate', value: 'toggle' } },
         { id: 'phone_power', label: isZh ? '电源' : 'Power', disabled: writesDisabled, action: { kind: 'wake' } },
       ],
     };
@@ -264,6 +301,8 @@ export function createControlBadgeController({
     targetRecord: null,
     control: { holder: 'free', kind: 'soft', epoch: 0 },
     emergencyLatched: false,
+    emergencyUnconfirmed: false,
+    cleanupPending: false,
     emergencyStopSupported: false,
     lifecycleSupported: true,
     windowRescueSupported: true,
@@ -281,6 +320,8 @@ export function createControlBadgeController({
       const badge = computeControlBadgeState({
         control: state.control,
         emergencyLatched: state.emergencyLatched,
+        emergencyUnconfirmed: state.emergencyUnconfirmed,
+        cleanupPending: state.cleanupPending,
         emergencyStopSupported: state.emergencyStopSupported,
         sessionPhase: state.sessionPhase,
         locale: state.locale,
@@ -300,6 +341,13 @@ export function createControlBadgeController({
       if (badge.takeoverAction === 'clear_estop') {
         if (!state.emergencyStopSupported) return { ok: false, reason: 'emergency_stop_unsupported' };
         return onEmergencyToggle?.(false);
+      }
+      if (badge.takeoverAction === 'retry_estop') {
+        if (!state.emergencyStopSupported) return { ok: false, reason: 'emergency_stop_unsupported' };
+        return onEmergencyToggle?.(true);
+      }
+      if (badge.takeoverAction === 'retry_cleanup') {
+        return onTakeoverToggle?.(false, { retryCleanup: true });
       }
       if (badge.takeoverAction === 'reconnect') {
         return onContextAction?.({ kind: 'lifecycle_reconnect' });

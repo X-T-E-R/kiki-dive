@@ -246,6 +246,9 @@ pub struct OperatorBudget {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct OperatorTaskContract {
+    /// Sticky host policy, retained in the session template and queued turns.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forbid_standalone_ego: bool,
     pub schema_version: u32,
     pub goal: String,
     pub mode: OperatorMode,
@@ -308,6 +311,11 @@ impl OperatorValidationError {
             code,
             detail: detail.into(),
         }
+    }
+
+    #[must_use]
+    pub fn browser_owned_by_host() -> Self {
+        Self::new("browser_owned_by_kiki_host", "Use the current Kiki BrowserConnections / BrowserTabs / browser__ego_run instead of standalone Ego")
     }
 
     #[must_use]
@@ -386,6 +394,14 @@ impl OperatorResourceKey {
             "browser" | "ego" | "ego_browser" => Some(Self::EgoShared),
             other => other.strip_prefix("ego:").map(|space| Self::EgoSpace(space.to_owned())),
         }
+    }
+
+    #[must_use]
+    pub fn is_browser_declaration(tool: &str) -> bool {
+        let leaf = tool.rsplit("__").next().unwrap_or(tool).trim();
+        Self::for_browser_tool(tool).is_some()
+            || (leaf != tool && Self::for_browser_tool(leaf).is_some())
+            || leaf.eq_ignore_ascii_case("ego_run") || leaf.eq_ignore_ascii_case("ego_status")
     }
 
     #[must_use]
@@ -698,8 +714,21 @@ impl OperatorTaskContract {
         )
     }
 
+    pub fn check_browser_owner(&self, managed: bool) -> Result<(), OperatorValidationError> {
+        if managed || self.forbid_standalone_ego {
+            let mut declarations = self.tools.iter().flatten().map(String::as_str)
+                .chain(self.target_str())
+                .chain(self.surfaces.iter().flat_map(|s| &s.tiles).map(|t| t.tile_ref.as_str()));
+            if declarations.any(OperatorResourceKey::is_browser_declaration) {
+                return Err(OperatorValidationError::browser_owned_by_host());
+            }
+        }
+        Ok(())
+    }
+
     /// Validate every static contract invariant defined in Operator v1 & v2 blueprint §二/§五/§六/§七.
     pub fn validate(&self) -> Result<(), OperatorValidationError> {
+        self.check_browser_owner(false)?;
         if self.schema_version != OPERATOR_SCHEMA_VERSION
             && self.schema_version != OPERATOR_SCHEMA_VERSION_V2
         {
@@ -1914,6 +1943,40 @@ pub struct OperatorSessionSummary {
     pub last_receipt: Option<OperatorReceipt>,
 }
 
+/// Host-controlled marker on a CLI/MCP child. Never infer origin from which
+/// client happened to start the shared resident process.
+pub fn kiki_managed_caller() -> bool {
+    matches!(std::env::var("KIKI_DIVE_FORBID_STANDALONE_EGO").as_deref(), Ok("1" | "true"))
+}
+
+/// Public CLI/MCP input. A managed submission uses a distinct IPC method so an
+/// older server cannot silently discard the policy and run the browser.
+#[derive(Deserialize)]
+pub struct OperatorRunInput {
+    #[serde(default)]
+    pub forbid_standalone_ego: bool,
+    #[serde(flatten)]
+    pub request: OperatorRunRequest,
+}
+
+impl OperatorRunInput {
+    pub fn request_mut(&mut self) -> &mut OperatorRunRequest {
+        self.forbid_standalone_ego |= kiki_managed_caller();
+        if let Some(contract) = &mut self.request.contract {
+            contract.forbid_standalone_ego |= self.forbid_standalone_ego;
+        }
+        &mut self.request
+    }
+
+    pub fn into_ipc(self) -> super::IpcRequest {
+        if self.forbid_standalone_ego || self.request.contract.as_ref().is_some_and(|c| c.forbid_standalone_ego) {
+            super::IpcRequest::OperatorRunManagedV2(self.request)
+        } else {
+            super::IpcRequest::OperatorRunV2(self.request)
+        }
+    }
+}
+
 /// Unified v2 `run` request envelope (blueprint §七).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct OperatorRunRequest {
@@ -2836,6 +2899,7 @@ pub fn operator_task_contract_schema_inline() -> Value {
         "required": ["schema_version", "goal", "mode", "acceptance_criteria"],
         "properties": {
             "schema_version": {"enum": [1, 2]},
+            "forbid_standalone_ego": {"type": "boolean"},
             "goal": text_schema(),
             "mode": {"enum": ["observe", "read_only", "execute"]},
             "acceptance_criteria": {
@@ -3122,6 +3186,7 @@ fn operator_task_contract_slim_schema() -> Value {
         "description": "Task contract (v1/v2). Call operator_control(op='discover', scope='schema', topic='criteria') for check/wait_for details.",
         "properties": {
             "schema_version": {"enum": [1, 2]},
+            "forbid_standalone_ego": {"type": "boolean"},
             "goal": s,
             "mode": {"enum": ["observe", "read_only", "execute"]},
             "acceptance_criteria": {
@@ -3200,6 +3265,7 @@ pub fn operator_run_tool_schema() -> Value {
             "submission_id": {"type": "string", "format": "uuid"},
             "task_id": {"type": "string", "format": "uuid"},
             "message": text_schema(),
+            "forbid_standalone_ego": {"type": "boolean"},
             "delivery_mode": {"enum": ["queue", "steer"], "default": "queue"},
             "expected_task_id": {"type": "string", "format": "uuid"},
             "reply_to": text_schema(),

@@ -1233,6 +1233,14 @@ impl ServerHandler for DeskdiveMcp {
             self.hub.gate.claim(ticket);
         }
         let name = request.name.to_string();
+        let mut request = request;
+        if matches!(name.as_str(), "operator_run" | "operator_control")
+            && context.peer.peer_info().is_some_and(|peer| peer.client_info.name == "kiki-dive-operator")
+            && let Some(args) = &mut request.arguments
+            && (name == "operator_run" || args.get("op").and_then(Value::as_str) == Some("steer"))
+        {
+            args.insert("forbid_standalone_ego".into(), Value::Bool(true));
+        }
         if name == "session_stop" && self.hub.gate.is_stop_ticket(ticket) {
             let arguments = request
                 .arguments
@@ -2260,6 +2268,9 @@ mod tests {
             runtime_instance_id: None,
             host_kind: Some("desktop_gui".into()),
             host_exe: Some(r"C:\Users\tester\.kikidive\bin\kiki-dive.exe".into()),
+            lifecycle_mode: Default::default(),
+            device_owner_mode: None,
+            authoritative_device_runtime_instance: None,
             build_version: Some("0.1.0".into()),
         };
 
@@ -2427,6 +2438,9 @@ mod tests {
             runtime_instance_id: None,
             host_kind: Some("cli_daemon".into()),
             host_exe: Some("kikidive.exe".into()),
+            lifecycle_mode: Default::default(),
+            device_owner_mode: None,
+            authoritative_device_runtime_instance: None,
             build_version: Some("0.1.0".into()),
         };
 

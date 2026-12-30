@@ -120,6 +120,180 @@ export function createKikiPanelTransport({
       return request('plugin.call', { action, args });
     },
 
+    async openCatalogStream(args = {}, { onEvent, onClose } = {}) {
+      const { result, port } = await request('plugin.openStream', {
+        stream: 'catalog',
+        args: { ...args },
+      }, { withPort: true, reqTimeoutMs: streamOpenTimeoutMs });
+
+      if (!port) throw new Error('Host did not provide catalog stream port');
+      let closed = false;
+      const pendingEstop = new Map();
+      let estopReqSeq = 0;
+
+      const rejectAllPendingEstop = (reason) => {
+        for (const [, entry] of pendingEstop) {
+          if (entry.timer !== null) clearTimeout(entry.timer);
+          entry.resolve({
+            ok: false,
+            confirmed: false,
+            unconfirmed: true,
+            code: 'catalog_stream_closed',
+            message: reason || 'Catalog stream closed before Emergency Stop was confirmed.',
+          });
+        }
+        pendingEstop.clear();
+      };
+
+      const close = () => {
+        if (closed) return;
+        closed = true;
+        rejectAllPendingEstop('catalog_stream_closed');
+        try {
+          port.postMessage({ __kikiStreamControl: 'close' });
+          port.close();
+        } catch {}
+      };
+
+      port.onmessage = (ev) => {
+        const d = ev?.data;
+        if (d && typeof d === 'object' && d.__kikiStreamEvent === 'close') {
+          closed = true;
+          rejectAllPendingEstop(d.reason || 'catalog_stream_closed');
+          onClose?.(d.reason || 'closed', d.code);
+          return;
+        }
+        let msg = d;
+        if (typeof d === 'string') {
+          try { msg = JSON.parse(d); } catch { return; }
+        }
+        if (!msg || typeof msg !== 'object') return;
+        if (msg.type === 'emergencyStopResult' && msg.requestId && pendingEstop.has(msg.requestId)) {
+          const entry = pendingEstop.get(msg.requestId);
+          pendingEstop.delete(msg.requestId);
+          if (entry.timer !== null) clearTimeout(entry.timer);
+          entry.resolve(msg);
+        }
+        onEvent?.(msg);
+      };
+      port.start?.();
+
+      return {
+        initialState: result,
+        sendControl(msg) {
+          if (closed) return { ok: false, error: 'stream_closed' };
+          try {
+            port.postMessage(JSON.stringify(msg));
+            return { ok: true };
+          } catch (err) {
+            onControlError?.(err, msg);
+            return { ok: false, error: err?.message || String(err) };
+          }
+        },
+        sendEmergencyStop({ latched = true, reason = 'panel_estop', estopTimeoutMs = 8_000 } = {}) {
+          if (closed) {
+            return Promise.resolve({
+              ok: false,
+              confirmed: false,
+              unconfirmed: true,
+              code: 'catalog_stream_closed',
+              message: 'Catalog stream is closed; Emergency Stop unconfirmed.',
+            });
+          }
+          const requestId = `estop-${++estopReqSeq}`;
+          return new Promise((resolve) => {
+            const timer = estopTimeoutMs > 0
+              ? setTimeout(() => {
+                  if (!pendingEstop.has(requestId)) return;
+                  pendingEstop.delete(requestId);
+                  resolve({
+                    ok: false,
+                    confirmed: false,
+                    unconfirmed: true,
+                    code: 'emergency_stop_timeout',
+                    message: 'Emergency Stop confirmation timed out.',
+                  });
+                }, estopTimeoutMs)
+              : null;
+            pendingEstop.set(requestId, { resolve, timer });
+            try {
+              port.postMessage(JSON.stringify({
+                type: latched ? 'emergency_stop' : 'clear_emergency_stop',
+                latched: Boolean(latched),
+                reason,
+                requestId,
+              }));
+            } catch (err) {
+              pendingEstop.delete(requestId);
+              if (timer !== null) clearTimeout(timer);
+              resolve({
+                ok: false,
+                confirmed: false,
+                unconfirmed: true,
+                code: 'emergency_stop_send_failed',
+                message: err?.message || String(err),
+              });
+            }
+          });
+        },
+        close,
+      };
+    },
+
+    async openInputStream(args = {}, { onAck, onEvent, onClose } = {}) {
+      const { result, port } = await request('plugin.openStream', {
+        stream: 'input',
+        args: { ...args },
+      }, { withPort: true, reqTimeoutMs: streamOpenTimeoutMs });
+
+      if (!port) throw new Error('Host did not provide input stream port');
+      let closed = false;
+      const close = () => {
+        if (closed) return;
+        closed = true;
+        try {
+          port.postMessage({ __kikiStreamControl: 'close' });
+          port.close();
+        } catch {}
+      };
+
+      port.onmessage = (ev) => {
+        const d = ev?.data;
+        if (d && typeof d === 'object' && d.__kikiStreamEvent === 'close') {
+          closed = true;
+          onClose?.(d.reason || 'closed', d.code);
+          return;
+        }
+        let msg = d;
+        if (typeof d === 'string') {
+          try { msg = JSON.parse(d); } catch { return; }
+        }
+        if (!msg || typeof msg !== 'object') return;
+        if (msg.type === 'inputAck') {
+          onAck?.(msg);
+        } else {
+          onEvent?.(msg);
+        }
+      };
+      port.start?.();
+
+      return {
+        initialState: result,
+        isClosed: () => closed,
+        sendAction(msg) {
+          if (closed) return { ok: false, error: 'stream_closed' };
+          try {
+            port.postMessage(JSON.stringify(msg));
+            return { ok: true };
+          } catch (err) {
+            onControlError?.(err, msg);
+            return { ok: false, error: err?.message || String(err) };
+          }
+        },
+        close,
+      };
+    },
+
     async openScreenStream(offer, { onControl, onBinary, onClose } = {}) {
       const { result, port } = await request('plugin.openStream', {
         stream: 'screen',
@@ -128,6 +302,7 @@ export function createKikiPanelTransport({
           headerFormat: 'epoch-u32-v2',
           targetId: offer.targetId,
           offers: offer.offers,
+          awaitClientReady: true,
           ...(offer.maxEdge !== undefined ? { maxWidth: offer.maxEdge } : {}),
           ...(offer.fps !== undefined ? { fps: offer.fps } : {}),
           ...(offer.bitrate !== undefined ? { bitrate: offer.bitrate } : {}),
@@ -157,7 +332,7 @@ export function createKikiPanelTransport({
         }
         if (d && typeof d === 'object' && d.__kikiStreamEvent === 'close') {
           closed = true;
-          onClose?.(d.reason || 'closed');
+          onClose?.(d.reason || 'closed', d.code);
         }
       };
       port.start?.();
@@ -168,10 +343,13 @@ export function createKikiPanelTransport({
         : (result?.headerFormat === 'epoch-u32-v2' ? 'epoch-u32-v2' : 'v1');
 
       return {
-        supportsInPlaceBind: supportsV2 || negotiatedHeaderFormat === 'epoch-u32-v2',
+        supportsInPlaceBind: false,
         headerFormat: negotiatedHeaderFormat,
         initialReady: {
           subscriptionId: result?.subscriptionId || `panel-${Date.now()}`,
+          bindingRef: result?.bindingRef || '',
+          runtimeInstance: result?.runtimeInstance || result?.runtime_instance || '',
+          connectionGeneration: result?.connectionGeneration ?? result?.connection_generation ?? 0,
           targetKey: result?.targetKey || result?.targetId || offer.targetId,
           epoch: result?.epoch ?? 0,
           headerFormat: negotiatedHeaderFormat,

@@ -103,19 +103,110 @@ export function assertNoSecretFields(obj, pathPrefix = '') {
 }
 
 /**
+ * Preserve u64/i64 wire integers (`rev`, `connection_generation`, `leaseEpoch`, `emergency_epoch`)
+ * across JSON without silent IEEE-754 precision loss: safe integers stay numbers; BigInt or
+ * out-of-range integers become exact decimal strings.
+ */
+export function encodeJsonSafeInt(raw, fallback = 0) {
+  if (typeof raw === 'bigint') {
+    if (raw >= 0n && raw <= BigInt(Number.MAX_SAFE_INTEGER)) {
+      return Number(raw);
+    }
+    return raw.toString(10);
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (/^\d+$/.test(trimmed)) {
+      try {
+        const bi = BigInt(trimmed);
+        return bi <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(bi) : trimmed;
+      } catch {
+        return trimmed;
+      }
+    }
+  }
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return Number.isSafeInteger(raw) ? raw : Math.trunc(raw).toString(10);
+  }
+  return fallback;
+}
+
+export function decodeProtocolU64(raw, fallback = 0) {
+  if (typeof raw === 'bigint') {
+    if (raw < 0n) return fallback;
+    return raw <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(raw) : raw;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const bi = BigInt(trimmed);
+      return bi <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(bi) : bi;
+    }
+    return fallback;
+  }
+  if (Number.isSafeInteger(raw) && raw >= 0) return raw;
+  return fallback;
+}
+
+export function toWireU64(raw, fallback = 0) {
+  return decodeProtocolU64(raw, fallback);
+}
+
+export function compareProtocolU64(a, b) {
+  const ba = BigInt(encodeDecimalIntString(a, '0'));
+  const bb = BigInt(encodeDecimalIntString(b, '0'));
+  if (ba < bb) return -1;
+  if (ba > bb) return 1;
+  return 0;
+}
+
+export function jsonSafeClone(value) {
+  if (typeof value === 'bigint') {
+    return encodeJsonSafeInt(value);
+  }
+  if (value === null || value === undefined || typeof value !== 'object') {
+    return value;
+  }
+  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => jsonSafeClone(item));
+  }
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (v !== undefined) {
+      out[k] = jsonSafeClone(v);
+    }
+  }
+  return out;
+}
+
+export function encodeDecimalIntString(raw, fallback = '0') {
+  if (typeof raw === 'bigint') return raw.toString(10);
+  if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) return raw.trim();
+  if (typeof raw === 'number' && Number.isFinite(raw)) return String(Math.max(0, Math.trunc(raw)));
+  return fallback;
+}
+
+/**
  * Build a versioned `DeviceIpcWireRequest` matching `crates/cua-devices/src/ipc.rs:53-62`.
  */
 export function createDeviceIpcEnvelope(
   request,
-  { protocolVersion = DEVICE_IPC_PROTOCOL_VERSION, hostToken = null } = {},
+  { protocolVersion = DEVICE_IPC_PROTOCOL_VERSION, hostToken = null, runtimeInstance = null } = {},
 ) {
   if (!request || typeof request !== 'object') {
     throw new DeviceIpcError('invalid_request', 'Device IPC request must be a plain object.');
   }
+  const cleanInstance = typeof runtimeInstance === 'string' && runtimeInstance.trim()
+    ? runtimeInstance.trim()
+    : '';
   return {
     protocol_version: protocolVersion,
     request,
     ...(typeof hostToken === 'string' && hostToken ? { host_token: hostToken } : {}),
+    ...(cleanInstance ? { runtime_instance: cleanInstance } : {}),
   };
 }
 
@@ -209,8 +300,8 @@ export function decodeBinding(raw) {
   return {
     runtime_instance: decodeUuid(raw.runtime_instance),
     key: typeof raw.key === 'string' ? raw.key : '',
-    connection_generation: Number.isFinite(Number(raw.connection_generation)) ? Number(raw.connection_generation) : 0,
-    geometry_rev: Number.isFinite(Number(raw.geometry_rev)) ? Number(raw.geometry_rev) : 0,
+    connection_generation: decodeProtocolU64(raw.connection_generation, 0),
+    geometry_rev: decodeProtocolU64(raw.geometry_rev, 0),
   };
 }
 
@@ -219,9 +310,9 @@ export function decodeFrameRef(raw) {
   return {
     ...raw,
     binding: decodeBinding(raw.binding),
-    observation_id: Number.isFinite(Number(raw.observation_id)) ? Number(raw.observation_id) : 0,
-    source_seq: Number.isFinite(Number(raw.source_seq)) ? Number(raw.source_seq) : 0,
-    captured_at_ms: Number.isFinite(Number(raw.captured_at_ms)) ? Number(raw.captured_at_ms) : 0,
+    observation_id: decodeProtocolU64(raw.observation_id, 0),
+    source_seq: decodeProtocolU64(raw.source_seq, 0),
+    captured_at_ms: decodeProtocolU64(raw.captured_at_ms, 0),
     passive: Boolean(raw.passive),
   };
 }
@@ -277,7 +368,7 @@ export function decodeControlState(raw) {
   return {
     holder: CONTROL_HOLDERS.has(raw.holder) ? raw.holder : 'free',
     kind: CONTROL_KINDS.has(raw.kind) ? raw.kind : 'soft',
-    epoch: typeof raw.epoch === 'bigint' ? raw.epoch : (Number.isFinite(Number(raw.epoch)) ? Number(raw.epoch) : 0),
+    epoch: decodeProtocolU64(raw.epoch, 0),
     cause: typeof raw.cause === 'string' ? raw.cause : null,
     owner_id: typeof raw.owner_id === 'string' ? raw.owner_id : null,
     policy: typeof raw.policy?.auto_yield === 'boolean' && Number.isFinite(raw.policy.deadband_px)
@@ -310,7 +401,7 @@ export function decodeTargetRecord(raw) {
     presence: typeof raw.presence === 'string' ? raw.presence : 'unknown',
     connection: {
       phase: typeof raw.connection?.phase === 'string' ? raw.connection.phase : 'detached',
-      generation: Number.isFinite(Number(raw.connection?.generation)) ? Number(raw.connection.generation) : 0,
+      generation: decodeProtocolU64(raw.connection?.generation, 0),
       live_ref: raw.connection?.live_ref ?? null,
       transport: raw.connection?.transport ?? null,
       reason: raw.connection?.reason ?? null,
@@ -325,7 +416,7 @@ export function decodeTargetRecord(raw) {
     geometry: raw.geometry && typeof raw.geometry === 'object' ? raw.geometry : null,
     input_domains: Array.isArray(raw.input_domains) ? raw.input_domains : [],
     control: decodeControlState(raw.control),
-    revision: Number.isFinite(Number(raw.revision)) ? Number(raw.revision) : 0,
+    revision: decodeProtocolU64(raw.revision, 0),
   };
 }
 
@@ -336,11 +427,11 @@ export function decodeSnapshotL0(raw) {
   }
   return {
     runtime_instance: decodeUuid(body.runtime_instance),
-    rev: Number.isFinite(Number(body.rev)) ? Number(body.rev) : 0,
+    rev: decodeProtocolU64(body.rev, 0),
     selected: typeof body.selected === 'string' ? body.selected : null,
     freshness: typeof body.freshness === 'string' ? body.freshness : 'stale',
     emergency_latched: Boolean(body.emergency_latched),
-    emergency_epoch: Number.isFinite(Number(body.emergency_epoch)) ? Number(body.emergency_epoch) : 0,
+    emergency_epoch: decodeProtocolU64(body.emergency_epoch, 0),
     records: Array.isArray(body.records) ? body.records.map(decodeTargetRecord) : [],
   };
 }
@@ -351,15 +442,15 @@ export function decodeWatchEvent(raw) {
     throw new DeviceIpcError('invalid_watch_event', 'WatchEvent missing kind.');
   }
   if (body.kind === 'upsert') {
-    return { kind: 'upsert', rev: Number(body.rev) || 0, record: decodeTargetRecord(body.record) };
+    return { kind: 'upsert', rev: decodeProtocolU64(body.rev, 0), record: decodeTargetRecord(body.record) };
   }
   if (body.kind === 'remove') {
-    return { kind: 'remove', rev: Number(body.rev) || 0, key: String(body.key || '') };
+    return { kind: 'remove', rev: decodeProtocolU64(body.rev, 0), key: String(body.key || '') };
   }
   if (body.kind === 'selection') {
     return {
       kind: 'selection',
-      rev: Number(body.rev) || 0,
+      rev: decodeProtocolU64(body.rev, 0),
       scope: typeof body.scope === 'string' ? body.scope : 'default',
       selected: typeof body.selected === 'string' ? body.selected : null,
     };
@@ -367,14 +458,15 @@ export function decodeWatchEvent(raw) {
   if (body.kind === 'emergency') {
     return {
       kind: 'emergency',
-      rev: Number(body.rev) || 0,
+      rev: decodeProtocolU64(body.rev, 0),
       latched: Boolean(body.latched),
-      epoch: Number(body.epoch) || 0,
+      epoch: decodeProtocolU64(body.epoch, 0),
       reason: typeof body.reason === 'string' ? body.reason : null,
     };
   }
   if (body.kind === 'reset') {
-    return { kind: 'reset', snapshot: decodeSnapshotL0(body.snapshot) };
+    const snap = decodeSnapshotL0(body.snapshot);
+    return { kind: 'reset', rev: snap.rev, snapshot: snap };
   }
   throw new DeviceIpcError('invalid_watch_event', `Unknown WatchEvent kind: ${body.kind}`);
 }
@@ -491,9 +583,9 @@ export function decodeControlTransition(raw) {
     target_key: typeof body.target_key === 'string' ? body.target_key : null,
     domains: Array.isArray(body.domains) ? body.domains : [],
     control: body.control ? decodeControlState(body.control) : null,
-    revoked_epoch: Number.isFinite(Number(body.revoked_epoch)) ? Number(body.revoked_epoch) : 0,
+    revoked_epoch: decodeProtocolU64(body.revoked_epoch, 0),
     emergency_latched: Boolean(body.emergency_latched),
-    emergency_epoch: Number.isFinite(Number(body.emergency_epoch)) ? Number(body.emergency_epoch) : 0,
+    emergency_epoch: decodeProtocolU64(body.emergency_epoch, 0),
     released_adapters: Array.isArray(body.released_adapters) ? body.released_adapters : [],
     cleanup_unconfirmed: Array.isArray(body.cleanup_unconfirmed) ? body.cleanup_unconfirmed : [],
   };
@@ -560,8 +652,8 @@ export function buildBindingFromTargetRecord(record, runtimeInstance = '') {
   return {
     runtime_instance: inst,
     key: record.key,
-    connection_generation: Math.max(0, Math.trunc(Number(record.connection?.generation ?? 0))),
-    geometry_rev: Math.max(0, Math.trunc(Number(record.geometry?.rev ?? 0))),
+    connection_generation: toWireU64(record.connection?.generation ?? 0, 0),
+    geometry_rev: toWireU64(record.geometry?.rev ?? 0, 0),
   };
 }
 
@@ -872,9 +964,9 @@ export function translateRustScreenFrame(raw) {
           subscriptionId: decodeUuid(p.subscription_id),
           targetKey: binding?.key || '',
           runtimeInstance: binding?.runtime_instance || '',
-          generation: Number(binding?.connection_generation || 0),
+          generation: decodeProtocolU64(binding?.connection_generation, 0),
           epoch: (Number(p.epoch) || 0) >>> 0,
-          geometryRev: (Number(binding?.geometry_rev ?? geom?.rev ?? 0)) >>> 0,
+          geometryRev: decodeProtocolU64(binding?.geometry_rev ?? geom?.rev, 0),
           actualCodec: RUST_CODEC_TO_WIRE[p.actual_codec] || String(p.actual_codec || 'none'),
           reason: p.reason ?? null,
           geometry: geom
@@ -1014,8 +1106,17 @@ export function createDeviceRuntimeAdapter({
   let lastProbeError = null;
   const claimedLeases = new Map();
   const pendingClaims = new Set();
+  const runtimeChangeListeners = new Set();
   let bindingGeneration = 0;
   let disposePromise = null;
+
+  function notifyRuntimeInstanceChange(previousInstance, nextInstance, reason = 'runtime_instance_changed') {
+    for (const listener of runtimeChangeListeners) {
+      try {
+        listener({ previousInstance, nextInstance, reason });
+      } catch {}
+    }
+  }
 
   function isMounted() {
     return !disposePromise && typeof activeTransport?.exchange === 'function';
@@ -1083,8 +1184,12 @@ export function createDeviceRuntimeAdapter({
     const pidChanged = Boolean(prev?.pid && disc.pid && disc.pid !== prev.pid);
 
     if (endpointChanged || instanceChanged || pidChanged) {
+      const prevInst = handshakedRuntimeInstance || prev?.runtimeInstance || null;
       clearHandshakeState();
       lastProbeError = null;
+      if (prevInst && disc.runtimeInstance && prevInst !== disc.runtimeInstance) {
+        notifyRuntimeInstanceChange(prevInst, disc.runtimeInstance, 'discovery_changed');
+      }
     }
     return disc;
   }
@@ -1183,7 +1288,7 @@ export function createDeviceRuntimeAdapter({
     };
   }
 
-  async function sendRequest(request, expectedType, { signal, includeHostToken = false, skipAutoHandshake = false, secrets = [], timeoutMs = undefined, endpoint = activeEndpoint } = {}) {
+  async function sendRequest(request, expectedType, { signal, expectedRuntimeInstance = handshakedRuntimeInstance, includeHostToken = false, skipAutoHandshake = false, secrets = [], timeoutMs = undefined, endpoint = activeEndpoint } = {}) {
     if (!isMounted()) {
       throw new DeviceIpcError(
         'device_runtime_not_mounted',
@@ -1198,15 +1303,24 @@ export function createDeviceRuntimeAdapter({
         await ensureHandshake({ signal });
       }
     }
+    signal?.throwIfAborted();
+    if (request.op !== 'handshake' && expectedRuntimeInstance && expectedRuntimeInstance !== handshakedRuntimeInstance) {
+      throw new DeviceIpcError('runtime_instance_mismatch', 'Device runtime changed before dispatch.');
+    }
     const token = includeHostToken ? effectiveHostToken() : null;
+    const pinnedRuntimeInstance = request?.op !== 'handshake' && handshakedRuntimeInstance
+      ? handshakedRuntimeInstance
+      : null;
     const envelope = createDeviceIpcEnvelope(request, {
       protocolVersion: DEVICE_IPC_PROTOCOL_VERSION,
       hostToken: token,
+      runtimeInstance: pinnedRuntimeInstance,
     });
     try {
       const raw = await activeTransport.exchange(envelope, {
         signal,
         endpoint,
+        ...(pinnedRuntimeInstance ? { expectedRuntimeInstance: pinnedRuntimeInstance } : {}),
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
         ...(native ? { includeHostToken, secrets } : {}),
       });
@@ -1215,7 +1329,12 @@ export function createDeviceRuntimeAdapter({
       }
       return unwrapDeviceIpcResponse(raw, expectedType);
     } catch (err) {
-      if (native && (err?.code === 'transport_before_dispatch' || err?.code === 'delivery_unknown_after_send')) {
+      if (err?.code === 'runtime_instance_mismatch') {
+        const prevInst = handshakedRuntimeInstance;
+        clearHandshakeState();
+        lastProbeError = err;
+        notifyRuntimeInstanceChange(prevInst, err?.actualRuntimeInstance || null, 'runtime_instance_mismatch');
+      } else if (native && (err?.code === 'transport_before_dispatch' || err?.code === 'delivery_unknown_after_send')) {
         clearHandshakeState();
         lastProbeError = err;
       }
@@ -1257,10 +1376,14 @@ export function createDeviceRuntimeAdapter({
       }
     }
     const discAfter = isNativeTransport() ? activeTransport.getDiscoveryInfo?.() : discBefore;
+    const prevInst = handshakedRuntimeInstance;
     handshakeInfo = ack;
     handshakedEndpoint = activeEndpoint || discAfter?.endpoint || discBefore?.endpoint || null;
     handshakedRuntimeInstance = ack.runtime_instance;
     lastProbeError = null;
+    if (prevInst && prevInst !== ack.runtime_instance) {
+      notifyRuntimeInstanceChange(prevInst, ack.runtime_instance, 'handshake_restarted');
+    }
     return ack;
   }
 
@@ -1410,6 +1533,13 @@ export function createDeviceRuntimeAdapter({
     getHandshake: () => handshakeInfo,
     getNegotiatedCapabilities,
     getStatus,
+    onRuntimeInstanceChange(listener) {
+      if (typeof listener !== 'function') return () => {};
+      runtimeChangeListeners.add(listener);
+      return () => {
+        runtimeChangeListeners.delete(listener);
+      };
+    },
     hasCapability(cap) {
       return Boolean(handshakeInfo?.capabilities?.includes(cap));
     },
@@ -1435,7 +1565,11 @@ export function createDeviceRuntimeAdapter({
       }
       const rawStream = activeTransport.watch(
         { afterRev, scope, signal },
-        { signal, endpoint: activeEndpoint },
+        {
+          signal,
+          endpoint: activeEndpoint,
+          ...(handshakedRuntimeInstance ? { runtimeInstance: handshakedRuntimeInstance } : {}),
+        },
       );
       return {
         close: () => rawStream.close?.(),
@@ -1597,16 +1731,23 @@ export function createDeviceRuntimeAdapter({
         : (typeof envelope?.actor_origin === 'string' && envelope.actor_origin.trim()
             ? envelope.actor_origin.trim()
             : undefined);
-      let wireEnvelope = envelope;
-      if (
-        envelope
-        && typeof envelope === 'object'
-        && ('actor_origin' in envelope || ('override_human_takeover' in envelope && 'override_soft_takeover' in envelope))
-      ) {
-        wireEnvelope = { ...envelope };
-        delete wireEnvelope.actor_origin;
-        if ('override_human_takeover' in wireEnvelope) {
+      let wireEnvelope = envelope && typeof envelope === 'object' ? { ...envelope } : envelope;
+      if (wireEnvelope && typeof wireEnvelope === 'object') {
+        if ('actor_origin' in wireEnvelope) {
+          delete wireEnvelope.actor_origin;
+        }
+        if ('override_human_takeover' in wireEnvelope && 'override_soft_takeover' in wireEnvelope) {
           delete wireEnvelope.override_soft_takeover;
+        }
+        if (wireEnvelope.binding && typeof wireEnvelope.binding === 'object') {
+          wireEnvelope.binding = {
+            ...wireEnvelope.binding,
+            connection_generation: toWireU64(wireEnvelope.binding.connection_generation, 0),
+            geometry_rev: toWireU64(wireEnvelope.binding.geometry_rev, 0),
+          };
+        }
+        if (wireEnvelope.lease_epoch !== undefined && wireEnvelope.lease_epoch !== null) {
+          wireEnvelope.lease_epoch = toWireU64(wireEnvelope.lease_epoch, 0);
         }
       }
       const req = {
@@ -1616,6 +1757,7 @@ export function createDeviceRuntimeAdapter({
       };
       const payload = await sendRequest(req, 'act_receipt', {
         signal,
+        expectedRuntimeInstance: envelope.binding?.runtime_instance,
         includeHostToken: Boolean(includeHostToken),
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       });
@@ -1645,7 +1787,7 @@ export function createDeviceRuntimeAdapter({
       return decodeControlTransition({ type: 'control_transition', payload });
     },
 
-    async humanPreemptBegin({ target, sessionId = '', ownerId = clientName, cause = 'preview_human_preempt', signal } = {}) {
+    async humanPreemptBegin({ target, sessionId = '', ownerId = clientName, cause = 'preview_human_preempt', expectedRuntimeInstance, signal } = {}) {
       const resolvedOwner = String(ownerId || clientName);
       const resolvedSession = String(sessionId || resolvedOwner);
       const payload = await sendRequest({
@@ -1654,7 +1796,7 @@ export function createDeviceRuntimeAdapter({
         session_id: resolvedSession,
         owner_id: resolvedOwner,
         ...(cause ? { cause: String(cause) } : {}),
-      }, 'control_transition', { signal, includeHostToken: true });
+      }, 'control_transition', { signal, expectedRuntimeInstance, includeHostToken: true });
       return decodeControlTransition({ type: 'control_transition', payload });
     },
 
@@ -1761,6 +1903,7 @@ export function createDeviceRuntimeAdapter({
         ? Boolean(includeHostToken)
         : Boolean(cleanSessionId);
       const token = shouldIncludeHostToken ? effectiveHostToken() : null;
+      const pinnedInstance = decodeUuid(binding?.runtime_instance) || handshakedRuntimeInstance || null;
       const rawStream = activeTransport.subscribeScreen(
         { binding, offer: rustOffer, ...(cleanSessionId ? { sessionId: cleanSessionId } : {}), signal },
         {
@@ -1768,6 +1911,7 @@ export function createDeviceRuntimeAdapter({
           endpoint: activeEndpoint,
           includeHostToken: shouldIncludeHostToken,
           ...(token ? { hostToken: token } : {}),
+          ...(pinnedInstance ? { runtimeInstance: pinnedInstance } : {}),
         },
       );
       return {

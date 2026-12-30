@@ -818,6 +818,21 @@ input:disabled {
   color: var(--ink);
 }
 
+.trace-svg {
+  pointer-events: none;
+  z-index: 3;
+}
+
+.picker-software-title {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--color-border, rgba(128, 128, 128, 0.25));
+}
+
+.picker-browser-row {
+  opacity: 0.92;
+}
+
 /* ── Responsive Narrow Side Panel (<= 560px) ────────────────────────────── */
 @media (max-width: 560px) {
   .topbar {

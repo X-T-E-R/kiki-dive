@@ -14,7 +14,7 @@
 
 import {
   FragmentReassembler,
-  createBindRequest,
+  safeEpoch,
   createClientReady,
   createOpenOffer,
   createPauseControl,
@@ -40,6 +40,9 @@ export function createScreenSession({
 
   let phase = 'idle';
   let subscriptionId = '';
+  let bindingRef = '';
+  let runtimeInstance = '';
+  let connectionGeneration = 0;
   let targetKey = '';
   let generation = 0;
   let epoch = 0;
@@ -59,11 +62,19 @@ export function createScreenSession({
   let openToken = 0;
   let opening = false;
   let pausedByUser = false;
+  const excludedCodecs = new Set();
+  let lastOffer = {};
+  let statsAt = 0;
+  let prevDrops = 0;
+  let latestArrival = 0;
 
   function snapshot() {
     return {
       phase,
       subscriptionId,
+      bindingRef,
+      runtimeInstance,
+      connectionGeneration,
       targetKey,
       generation,
       epoch,
@@ -82,6 +93,7 @@ export function createScreenSession({
       hasActiveStream: Boolean(activeStreamHandle),
       opening: Boolean(opening),
       pausedByUser: Boolean(pausedByUser),
+      excludedCodecs: Array.from(excludedCodecs),
     };
   }
 
@@ -94,6 +106,8 @@ export function createScreenSession({
   function syncRouterBinding(targetMeta = {}) {
     inputRouter?.setBinding({
       subscriptionId,
+      bindingRef,
+      runtimeInstance,
       targetKey,
       epoch,
       geometryRev,
@@ -128,12 +142,23 @@ export function createScreenSession({
 
     if (msg.type === 'ready' || msg.type === 'bound') {
       const incomingTarget = msg.targetKey || msg.targetId || targetKey;
-      // Ignore stale bound/ready for a superseded target
-      if (msg.type === 'bound' && targetKey && incomingTarget && incomingTarget !== targetKey) {
+      // Ignore stale bound OR ready for a superseded target (§5.5 A->B->A guard)
+      if (targetKey && incomingTarget && incomingTarget !== targetKey) {
         return;
       }
       const nextEpoch = (Number(msg.epoch) || 0) >>> 0;
+      if (bindingRef && bindingRef !== msg.bindingRef) inputRouter?.beginTargetSwitch();
+      setPhase('connecting');
+      statsAt = now();
+      prevDrops = frameSink?.getStats?.().droppedFrames || 0;
       if (msg.subscriptionId) subscriptionId = String(msg.subscriptionId);
+      if (msg.bindingRef) bindingRef = String(msg.bindingRef);
+      if (msg.runtimeInstance || msg.runtime_instance) {
+        runtimeInstance = String(msg.runtimeInstance || msg.runtime_instance);
+      }
+      if (msg.connectionGeneration !== undefined || msg.connection_generation !== undefined) {
+        connectionGeneration = safeEpoch(msg.connectionGeneration ?? msg.connection_generation);
+      }
       if (incomingTarget) targetKey = String(incomingTarget);
       if (Number.isInteger(msg.generation)) generation = msg.generation;
       if (msg.headerFormat) headerFormat = msg.headerFormat;
@@ -165,13 +190,19 @@ export function createScreenSession({
         inputRouter?.setControlState({
           holder: msg.control.holder || 'free',
           kind: msg.control.kind || 'soft',
-          emergencyLatched: Boolean(msg.control.emergencyLatched),
+          ...(msg.control.emergencyLatched !== undefined ? { emergencyLatched: msg.control.emergencyLatched } : {}),
         });
       }
       if (!pausedByUser) {
         activeStreamHandle?.sendControl?.(createClientReady(epoch));
       }
       emitState();
+      return;
+    }
+
+    if (msg.type === 'runtimeRestarted' || msg.type === 'scopeRevoked') {
+      bindingRef = '';
+      enterLost(msg.type === 'runtimeRestarted' ? 'runtime_restarted' : (msg.reason || 'scope_revoked'));
       return;
     }
 
@@ -302,6 +333,7 @@ export function createScreenSession({
     if (phase === 'lost' || phase === 'closed' || phase === 'paused') return;
 
     const startMs = now();
+    latestArrival = startMs;
     let frame = null;
     const v2 = decodeMediaFrameV2(rawBytes);
     if (v2.ok) {
@@ -319,6 +351,7 @@ export function createScreenSession({
     if (hasFrameEpoch && !isEpochCurrent(epoch, frame.header.epoch)) {
       return;
     }
+    const expectedBinding = bindingRef;
     const expectedEpochAtStart = epoch;
 
     if (frame.legacy && frame.width && frame.height && (!geometry || geometry.sourceWidth !== frame.width || geometry.sourceHeight !== frame.height)) {
@@ -342,7 +375,7 @@ export function createScreenSession({
     const res = await frameSink?.pushFrame(frame);
 
     // Re-verify (token, epoch, phase) AFTER async decode before touching state!
-    if (token !== openToken || !isEpochCurrent(epoch, expectedEpochAtStart)) {
+    if (token !== openToken || expectedBinding !== bindingRef || !isEpochCurrent(epoch, expectedEpochAtStart)) {
       return;
     }
     if (phase === 'lost' || phase === 'closed' || phase === 'paused') {
@@ -362,6 +395,18 @@ export function createScreenSession({
   return {
     getState: snapshot,
 
+    reportPresentation(info, visibleEdge) {
+      const t = now();
+      if (!bindingRef || awaitingFirstFrame || t - statsAt < 1000) return;
+      const stats = frameSink.getStats();
+      if (stats.token !== info.token) return;
+      activeStreamHandle?.sendControl?.({ type: 'clientStats', bindingRef, seq: info.seq, visibleEdge,
+        dropped: stats.droppedFrames - prevDrops, queueDepth: stats.decodeQueueSize,
+        fps: stats.arrivedFps, presentMs: Math.max(0, t - latestArrival) });
+      statsAt = t;
+      prevDrops = stats.droppedFrames;
+    },
+
     notifyFramePresented(info = {}) {
       if (phase === 'lost' || phase === 'closed' || phase === 'paused') return;
       if (info.epoch !== undefined && !isEpochCurrent(epoch, info.epoch)) return;
@@ -372,6 +417,8 @@ export function createScreenSession({
     },
 
     async open(nextTargetKey, offerOptions = {}) {
+      if (targetKey !== nextTargetKey) excludedCodecs.clear();
+      lastOffer = offerOptions;
       const token = ++openToken;
       opening = true;
       inputRouter?.beginTargetSwitch();
@@ -381,6 +428,7 @@ export function createScreenSession({
       }
 
       targetKey = nextTargetKey;
+      bindingRef = '';
       selectionRev = (selectionRev + 1) >>> 0;
       epoch = (epoch + 1) >>> 0;
       lostReason = null;
@@ -390,7 +438,14 @@ export function createScreenSession({
       frameSink?.resetForTargetSwitch(epoch, { clearDisplay: true });
       setPhase(pausedByUser ? 'paused' : 'connecting');
 
-      const offer = createOpenOffer({ targetId: nextTargetKey, ...offerOptions });
+      const baseOffer = createOpenOffer({ targetId: nextTargetKey, ...offerOptions });
+      const filteredOffers = excludedCodecs.size > 0 && Array.isArray(baseOffer.offers)
+        ? baseOffer.offers.filter((c) => !excludedCodecs.has(c))
+        : baseOffer.offers;
+      const offer = {
+        ...baseOffer,
+        offers: filteredOffers && filteredOffers.length > 0 ? filteredOffers : ['jpeg', 'png'],
+      };
       try {
         const handle = await transport.openScreenStream(offer, {
           onControl: (msg) => {
@@ -433,28 +488,18 @@ export function createScreenSession({
     },
 
     async switchTarget(nextTargetKey, offerOptions = {}) {
-      // Freeze & release old inputs on the OLD target BEFORE mutating targetKey/epoch
-      inputRouter?.beginTargetSwitch();
-      const nextEpoch = (epoch + 1) >>> 0;
-      selectionRev = (selectionRev + 1) >>> 0;
-      targetKey = nextTargetKey;
-      epoch = nextEpoch;
-      awaitingFirstFrame = true;
-      lostReason = null;
-      lostSinceMs = null;
-      reassembler.reset(nextEpoch);
-      frameSink?.resetForTargetSwitch(nextEpoch, { clearDisplay: true });
-      setPhase(pausedByUser ? 'paused' : 'connecting');
-
-      if (activeStreamHandle?.supportsInPlaceBind) {
-        // Send exact expectedEpoch so legacy dive-service and v2 servers converge on identical epoch!
-        const res = activeStreamHandle.sendControl(createBindRequest(nextTargetKey, selectionRev, nextEpoch));
-        if (res && res.ok === false) {
-          return this.open(nextTargetKey, offerOptions);
-        }
-        return snapshot();
-      }
+      // §5.5: In-place bind is disabled in v1 to eliminate A->B->A cross-talk.
+      // Freeze inputs, increment openToken/selectionRev, close old stream, clear decoder/canvas,
+      // and open a fresh stream with explicit targetId.
       return this.open(nextTargetKey, offerOptions);
+    },
+
+    handleCodecFailed(codec) {
+      if (!codec) return;
+      excludedCodecs.add(String(codec));
+      if (targetKey && !pausedByUser && phase !== 'closed') {
+        void this.open(targetKey, lastOffer);
+      }
     },
 
     requestKeyframe(reason = 'manual_refresh') {
@@ -465,8 +510,6 @@ export function createScreenSession({
       pausedByUser = Boolean(paused);
       if (phase === 'lost' || phase === 'closed') return;
       if (!activeStreamHandle && !opening) {
-        // No live subscription exists yet: do not fabricate `connecting` on resume,
-        // and stay `idle` so callers can tell a real subscription still needs `open()`.
         if (pausedByUser) {
           inputRouter?.releaseAllActiveInputs?.('stream_paused');
           setPhase('paused');
@@ -475,22 +518,36 @@ export function createScreenSession({
         }
         return;
       }
-      activeStreamHandle?.sendControl?.(createPauseControl(pausedByUser));
       if (pausedByUser) {
+        // §5.3: When hiding, stop upstream video, release pressed inputs, and require a fresh
+        // Ready + real presented frame on resume (never resurrect old streaming state).
+        bindingRef = '';
+        awaitingFirstFrame = true;
         inputRouter?.releaseAllActiveInputs?.('stream_paused');
+        frameSink?.invalidateInFlight?.();
+        activeStreamHandle?.sendControl?.(createPauseControl(true));
         setPhase('paused');
       } else {
-        setPhase(awaitingFirstFrame ? 'connecting' : (degradedReason ? 'degraded' : 'streaming'));
-        if (awaitingFirstFrame) {
-          activeStreamHandle?.sendControl?.(createRequestKeyframe(epoch, 'resume'));
-        }
+        awaitingFirstFrame = true;
+        setPhase('connecting');
+        activeStreamHandle?.sendControl?.(createPauseControl(false));
       }
+    },
+
+    freezeSelection() {
+      this.close();
+      selectionRev++;
+      bindingRef = '';
+      awaitingFirstFrame = true;
+      frameSink?.resetForTargetSwitch(epoch, { clearDisplay: true });
+      setPhase('connecting');
     },
 
     close() {
       openToken += 1;
       opening = false;
       inputRouter?.beginTargetSwitch();
+      bindingRef = '';
       frameSink?.invalidateInFlight?.();
       if (activeStreamHandle) {
         try { activeStreamHandle.close(); } catch {}

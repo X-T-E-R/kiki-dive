@@ -1758,7 +1758,7 @@ dependencies = [
 [[package]]
 name = "divekit-a11y"
 version = "0.1.0"
-source = "git+https://github.com/X-T-E-R/divekit?rev=c6c83bfb6c9e8960477cb541b677f6527726f4f1#c6c83bfb6c9e8960477cb541b677f6527726f4f1"
+source = "git+https://github.com/X-T-E-R/divekit?rev=1955558da2ad19eeffaa4f7fb0a7415b2e0c893c#1955558da2ad19eeffaa4f7fb0a7415b2e0c893c"
 dependencies = [
  "divekit-contract",
  "serde",
@@ -1776,7 +1776,7 @@ dependencies = [
 [[package]]
 name = "divekit-contract"
 version = "0.1.0"
-source = "git+https://github.com/X-T-E-R/divekit?rev=c6c83bfb6c9e8960477cb541b677f6527726f4f1#c6c83bfb6c9e8960477cb541b677f6527726f4f1"
+source = "git+https://github.com/X-T-E-R/divekit?rev=1955558da2ad19eeffaa4f7fb0a7415b2e0c893c#1955558da2ad19eeffaa4f7fb0a7415b2e0c893c"
 dependencies = [
  "serde",
  "serde_bytes",
@@ -1788,7 +1788,7 @@ dependencies = [
 [[package]]
 name = "divekit-core"
 version = "0.1.0"
-source = "git+https://github.com/X-T-E-R/divekit?rev=c6c83bfb6c9e8960477cb541b677f6527726f4f1#c6c83bfb6c9e8960477cb541b677f6527726f4f1"
+source = "git+https://github.com/X-T-E-R/divekit?rev=1955558da2ad19eeffaa4f7fb0a7415b2e0c893c#1955558da2ad19eeffaa4f7fb0a7415b2e0c893c"
 dependencies = [
  "divekit-contract",
  "divekit-frame",
@@ -1808,7 +1808,7 @@ dependencies = [
 [[package]]
 name = "divekit-desktop"
 version = "0.1.0"
-source = "git+https://github.com/X-T-E-R/divekit?rev=c6c83bfb6c9e8960477cb541b677f6527726f4f1#c6c83bfb6c9e8960477cb541b677f6527726f4f1"
+source = "git+https://github.com/X-T-E-R/divekit?rev=1955558da2ad19eeffaa4f7fb0a7415b2e0c893c#1955558da2ad19eeffaa4f7fb0a7415b2e0c893c"
 dependencies = [
  "cc",
  "core-graphics",
@@ -1841,7 +1841,7 @@ dependencies = [
 [[package]]
 name = "divekit-devices"
 version = "0.1.0"
-source = "git+https://github.com/X-T-E-R/divekit?rev=c6c83bfb6c9e8960477cb541b677f6527726f4f1#c6c83bfb6c9e8960477cb541b677f6527726f4f1"
+source = "git+https://github.com/X-T-E-R/divekit?rev=1955558da2ad19eeffaa4f7fb0a7415b2e0c893c#1955558da2ad19eeffaa4f7fb0a7415b2e0c893c"
 dependencies = [
  "base64 0.23.1",
  "divekit-contract",
@@ -1872,7 +1872,7 @@ dependencies = [
 [[package]]
 name = "divekit-devices-android"
 version = "0.1.0"
-source = "git+https://github.com/X-T-E-R/divekit?rev=c6c83bfb6c9e8960477cb541b677f6527726f4f1#c6c83bfb6c9e8960477cb541b677f6527726f4f1"
+source = "git+https://github.com/X-T-E-R/divekit?rev=1955558da2ad19eeffaa4f7fb0a7415b2e0c893c#1955558da2ad19eeffaa4f7fb0a7415b2e0c893c"
 dependencies = [
  "fastrand",
  "image",
@@ -1893,7 +1893,7 @@ dependencies = [
 [[package]]
 name = "divekit-devices-remote"
 version = "0.1.0"
-source = "git+https://github.com/X-T-E-R/divekit?rev=c6c83bfb6c9e8960477cb541b677f6527726f4f1#c6c83bfb6c9e8960477cb541b677f6527726f4f1"
+source = "git+https://github.com/X-T-E-R/divekit?rev=1955558da2ad19eeffaa4f7fb0a7415b2e0c893c#1955558da2ad19eeffaa4f7fb0a7415b2e0c893c"
 dependencies = [
  "base64 0.23.1",
  "cipher 0.5.3",
@@ -1916,7 +1916,7 @@ dependencies = [
 [[package]]
 name = "divekit-frame"
 version = "0.1.0"
-source = "git+https://github.com/X-T-E-R/divekit?rev=c6c83bfb6c9e8960477cb541b677f6527726f4f1#c6c83bfb6c9e8960477cb541b677f6527726f4f1"
+source = "git+https://github.com/X-T-E-R/divekit?rev=1955558da2ad19eeffaa4f7fb0a7415b2e0c893c#1955558da2ad19eeffaa4f7fb0a7415b2e0c893c"
 dependencies = [
  "divekit-contract",
  "fast_image_resize",
@@ -1933,7 +1933,7 @@ dependencies = [
 [[package]]
 name = "divekit-local-ipc"
 version = "0.1.0"
-source = "git+https://github.com/X-T-E-R/divekit?rev=c6c83bfb6c9e8960477cb541b677f6527726f4f1#c6c83bfb6c9e8960477cb541b677f6527726f4f1"
+source = "git+https://github.com/X-T-E-R/divekit?rev=1955558da2ad19eeffaa4f7fb0a7415b2e0c893c#1955558da2ad19eeffaa4f7fb0a7415b2e0c893c"
 dependencies = [
  "divekit-contract",
  "rmp-serde",
@@ -1949,7 +1949,7 @@ dependencies = [
 [[package]]
 name = "divekit-screen-wire"
 version = "0.1.0"
-source = "git+https://github.com/X-T-E-R/divekit?rev=c6c83bfb6c9e8960477cb541b677f6527726f4f1#c6c83bfb6c9e8960477cb541b677f6527726f4f1"
+source = "git+https://github.com/X-T-E-R/divekit?rev=1955558da2ad19eeffaa4f7fb0a7415b2e0c893c#1955558da2ad19eeffaa4f7fb0a7415b2e0c893c"
 dependencies = [
  "serde",
  "serde_bytes",
@@ -1960,7 +1960,7 @@ dependencies = [
 [[package]]
 name = "divekit-tools"
 version = "0.1.0"
-source = "git+https://github.com/X-T-E-R/divekit?rev=c6c83bfb6c9e8960477cb541b677f6527726f4f1#c6c83bfb6c9e8960477cb541b677f6527726f4f1"
+source = "git+https://github.com/X-T-E-R/divekit?rev=1955558da2ad19eeffaa4f7fb0a7415b2e0c893c#1955558da2ad19eeffaa4f7fb0a7415b2e0c893c"
 dependencies = [
  "divekit-contract",
  "divekit-core",
@@ -8519,7 +8519,7 @@ dependencies = [
 [[package]]
 name = "xa11y-core"
 version = "0.16.4"
-source = "git+https://github.com/X-T-E-R/divekit?rev=c6c83bfb6c9e8960477cb541b677f6527726f4f1#c6c83bfb6c9e8960477cb541b677f6527726f4f1"
+source = "git+https://github.com/X-T-E-R/divekit?rev=1955558da2ad19eeffaa4f7fb0a7415b2e0c893c#1955558da2ad19eeffaa4f7fb0a7415b2e0c893c"
 dependencies = [
  "png",
  "serde",
@@ -8531,7 +8531,7 @@ dependencies = [
 [[package]]
 name = "xa11y-linux"
 version = "0.16.4"
-source = "git+https://github.com/X-T-E-R/divekit?rev=c6c83bfb6c9e8960477cb541b677f6527726f4f1#c6c83bfb6c9e8960477cb541b677f6527726f4f1"
+source = "git+https://github.com/X-T-E-R/divekit?rev=1955558da2ad19eeffaa4f7fb0a7415b2e0c893c#1955558da2ad19eeffaa4f7fb0a7415b2e0c893c"
 dependencies = [
  "async-io",
  "evdev",
@@ -8554,7 +8554,7 @@ dependencies = [
 [[package]]
 name = "xa11y-macos"
 version = "0.16.4"
-source = "git+https://github.com/X-T-E-R/divekit?rev=c6c83bfb6c9e8960477cb541b677f6527726f4f1#c6c83bfb6c9e8960477cb541b677f6527726f4f1"
+source = "git+https://github.com/X-T-E-R/divekit?rev=1955558da2ad19eeffaa4f7fb0a7415b2e0c893c#1955558da2ad19eeffaa4f7fb0a7415b2e0c893c"
 dependencies = [
  "cc",
  "core-foundation",
@@ -8567,7 +8567,7 @@ dependencies = [
 [[package]]
 name = "xa11y-windows"
 version = "0.16.4"
-source = "git+https://github.com/X-T-E-R/divekit?rev=c6c83bfb6c9e8960477cb541b677f6527726f4f1#c6c83bfb6c9e8960477cb541b677f6527726f4f1"
+source = "git+https://github.com/X-T-E-R/divekit?rev=1955558da2ad19eeffaa4f7fb0a7415b2e0c893c#1955558da2ad19eeffaa4f7fb0a7415b2e0c893c"
 dependencies = [
  "rayon",
  "serde_json",

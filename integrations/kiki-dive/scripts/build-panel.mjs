@@ -78,6 +78,9 @@ ${css}
       <button id="takeoverBtn" type="button" class="btn" title="Toggle Human Takeover">Takeover</button>
       <button id="estopBtn" type="button" class="btn danger" title="Emergency Stop — halts all automation immediately" hidden>E-Stop</button>
       <span class="divider" aria-hidden="true"></span>
+      <button id="traceBtn" type="button" class="btn icon-only active" title="Toggle AI action trajectory overlay" aria-label="Toggle AI trajectory">
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="4" cy="12" r="2"/><circle cx="12" cy="4" r="2"/><path d="M5.5 10.5l5-5" stroke-dasharray="2 2"/></svg>
+      </button>
       <button id="gridBtn" type="button" class="btn icon-only" title="Toggle 0..1000 coordinate grid" aria-label="Toggle coordinate grid">
         <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="2" width="12" height="12" rx="1.5"/><path d="M6 2v12M10 2v12M2 6h12M2 10h12"/></svg>
       </button>
@@ -106,6 +109,7 @@ ${css}
       <div id="screenSurface" class="screen-surface" tabindex="0" aria-label="Live target canvas">
         <canvas id="screenCanvas" width="1280" height="720"></canvas>
         <svg id="gridSvg" class="overlay-svg" viewBox="0 0 1000 1000" preserveAspectRatio="none" hidden></svg>
+        <svg id="traceSvg" class="overlay-svg trace-svg" viewBox="0 0 1000 1000" preserveAspectRatio="none"></svg>
       </div>
     </div>
   </main>

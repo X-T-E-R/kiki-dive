@@ -1,3 +1,5 @@
+import { panelContext } from './panel-client.mjs';
+import { makeDom, mountPanelStreams } from './preview-fixture.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import diagnosticsChannel from 'node:diagnostics_channel';
@@ -359,7 +361,7 @@ test('W0B-01: thin device-runtime-adapter matches Rust ipc.rs/model.rs/stream.rs
   assert.equal(bytesToHex(rustFrameEvent.bytes.subarray(0, 32)), RUST_GOLDEN_HEADER_HEX);
 
   await entryMod.activate({ deviceRuntimeTransport: null });
-  const unmountedRes = await entryMod.handlePanelRequest('emergency_stop', { latched: true }, {});
+  const unmountedRes = await entryMod.handlePanelRequest('emergency_stop', { latched: true }, panelContext);
   assert.equal(unmountedRes.ok, false);
   assert.match(unmountedRes.code, /device_runtime_not_mounted|unsupported_capability/);
 
@@ -397,7 +399,7 @@ test('W0B-01: thin device-runtime-adapter matches Rust ipc.rs/model.rs/stream.rs
   assert.equal(winEnv.request.window_id, '0x9A120');
 
   // Panel emergency_stop latch attaches host_token & genuinely blocks subsequent dive_act even with overrideHumanTakeover: true!
-  const estopRes = await entryMod.handlePanelRequest('emergency_stop', { latched: true, reason: 'double_escape' }, {});
+  const estopRes = await entryMod.handlePanelRequest('emergency_stop', { latched: true, reason: 'double_escape' }, panelContext);
   assert.equal(estopRes.ok, true);
   assert.equal(estopRes.emergencyLatched, true);
   const estopEnv = sentEnvelopes.find((e) => e.request.op === 'emergency_stop');
@@ -414,7 +416,7 @@ test('W0B-01: thin device-runtime-adapter matches Rust ipc.rs/model.rs/stream.rs
   assert.equal(blockedParsed.code, 'emergency_stop_latched');
 
   // Unlatch emergency_stop and detach transport cleanly so entry singleton stays clean
-  await entryMod.handlePanelRequest('emergency_stop', { latched: false }, {});
+  await entryMod.handlePanelRequest('emergency_stop', { latched: false }, panelContext);
   await entryMod.getDeviceRuntimeAdapter().configure({ transport: null, hostToken: null });
   await entryMod.deactivate();
 });
@@ -507,7 +509,7 @@ test('W0B-02: wire-v2 32B golden parity, legacy 16B PNG/JPEG & v1/v2 epoch decod
     seq: 1,
     kind: 'pointer_down',
   });
-  assert.equal(envBig.leaseEpoch, 9007199254740993n);
+  assert.equal(envBig.leaseEpoch, '9007199254740993');
   assert.equal(envBig.targetId, 'phone:DEMO_PHONE_01');
 
   // 5. Real dive-service.mjs openPanelStream -> bind target switch emits immediate `bound` + converges epoch
@@ -658,7 +660,7 @@ test('W0B-03 & W0B-04: invalid panel inputs, offline targets and releases never 
   // 1. Malformed / unknown panel action MUST return invalid_action and make 0 calls (NEVER defaults to click(0,0))
   const badRes = await svc.handlePanelRequest('action', { bogusField: true }, {}, { fromHumanPanel: true });
   assert.equal(badRes.ok, false);
-  assert.equal(badRes.code, 'invalid_action');
+  assert.equal(badRes.code, 'input_stream_required');
   assert.equal(localClickCalls, 0);
   assert.equal(srvA.requests.filter((r) => r.url === '/v1/act').length, 0);
 
@@ -673,7 +675,7 @@ test('W0B-03 & W0B-04: invalid panel inputs, offline targets and releases never 
       epoch: 2,
     },
   }, {}, { fromHumanPanel: true });
-  assert.equal(routedRes.code, 'device_runtime_unavailable');
+  assert.equal(routedRes.code, 'input_stream_required');
   assert.equal(srvB.requests.filter((r) => r.url === '/v1/act').length, 0);
   assert.equal(srvA.requests.filter((r) => r.url === '/v1/act').length, 0);
 
@@ -686,7 +688,7 @@ test('W0B-03 & W0B-04: invalid panel inputs, offline targets and releases never 
       epoch: 2,
     },
   }, {}, { fromHumanPanel: true });
-  assert.equal(cancelRes.code, 'device_runtime_unavailable');
+  assert.equal(cancelRes.code, 'input_stream_required');
   assert.equal(srvA.requests.filter((r) => r.url === '/v1/takeover').length, 0);
 
   const softRes = await svc.handlePanelRequest('action', {
@@ -701,7 +703,7 @@ test('W0B-03 & W0B-04: invalid panel inputs, offline targets and releases never 
       epoch: 3,
     },
   }, {}, { fromHumanPanel: true });
-  assert.equal(softRes.code, 'device_runtime_unavailable');
+  assert.equal(softRes.code, 'input_stream_required');
   assert.equal(srvPhone.requests.filter((r) => r.url === '/v1/act').length, 0);
   assert.equal(srvPhone.requests.filter((r) => r.url === '/v1/takeover').length, 0);
 
@@ -767,7 +769,7 @@ test('W0B-05: real child_process zero-spawn on cold E5/E12/list (with symmetric 
 
     const coldE12 = await slots['E12:server-gui-slots']({ kind: 'describe' }, {});
     const capsule = coldE12.guiSlots.find((s) => s.id === 'dive-target-capsule');
-    assert.equal(capsule.dotTone, 'neutral');
+    assert.equal(capsule.dotTone, 'idle');
     assert.match(capsule.valueText, /Unverified|Idle/i);
 
     const l0List = JSON.parse((await svc.executeTool('dive_targets', { action: 'list' }, {})).output);
@@ -1401,7 +1403,7 @@ test('R2 P0-1 & P1-2: verbatim Rust handshake_ack.json auto-handshake with/witho
   const failedHsState = await svcNoToken.handlePanelRequest('state', {}, {}, { fromHumanPanel: true });
   assert.equal(failedHsState.capabilities.emergencyStop, false);
   assert.equal(failedHsState.capabilities.lifecycle, false);
-  const failedHsEstop = await svcNoToken.handlePanelRequest('emergency_stop', { latched: true }, {}, { fromHumanPanel: true });
+  const failedHsEstop = await svcNoToken.handlePanelRequest('emergency_stop', { latched: true }, panelContext);
   assert.equal(failedHsEstop.ok, false);
   assert.equal(failedHsEstop.code, 'unsupported_capability');
 
@@ -1411,7 +1413,7 @@ test('R2 P0-1 & P1-2: verbatim Rust handshake_ack.json auto-handshake with/witho
   assert.equal(noTokState.capabilities.lifecycle, true, 'Verbatim handshake_ack.json lifecycle.v1 MUST negotiate lifecycle:true');
   assert.equal(noTokState.capabilities.emergencyStop, false, 'Without hostToken, emergencyStop MUST remain false');
   assert.equal(noTokState.capabilities.transientCredentials, false);
-  const noTokEstop = await svcNoToken.handlePanelRequest('emergency_stop', { latched: true }, {}, { fromHumanPanel: true });
+  const noTokEstop = await svcNoToken.handlePanelRequest('emergency_stop', { latched: true }, panelContext);
   assert.equal(noTokEstop.ok, false);
   assert.equal(noTokEstop.code, 'unsupported_capability');
 
@@ -1421,7 +1423,7 @@ test('R2 P0-1 & P1-2: verbatim Rust handshake_ack.json auto-handshake with/witho
   assert.match(JSON.parse(blockedAct.output).code, /unsupported_op|unsupported_capability/);
   const blockedPanelAct = await svcNoToken.handlePanelRequest('action', { targetId: 'local:primary', action: { kind: 'click', x: 500, y: 500 } }, {}, { fromHumanPanel: true });
   assert.equal(blockedPanelAct.ok, false);
-  assert.match(blockedPanelAct.code, /unsupported_op|unsupported_capability/);
+  assert.equal(blockedPanelAct.code, 'input_stream_required');
   const blockedFocus = await svcNoToken.handlePanelRequest('windows', { action: 'focus', targetId: 'uu-device:5900566', hwnd: '0x9A120' }, {}, { fromHumanPanel: true });
   assert.equal(blockedFocus.ok, false);
   assert.match(blockedFocus.code, /unsupported_op|unsupported_capability/);
@@ -1478,10 +1480,10 @@ test('R2 P0-1 & P1-2: verbatim Rust handshake_ack.json auto-handshake with/witho
   assert.equal(fullState.capabilities.transientCredentials, true);
 
   // Real emergency_stop latch & clear through panel RPC using verbatim handshake_ack.json
-  const estopLatch = await svcFull.handlePanelRequest('emergency_stop', { latched: true, reason: 'r2_test' }, {}, { fromHumanPanel: true });
+  const estopLatch = await svcFull.handlePanelRequest('emergency_stop', { latched: true, reason: 'r2_test' }, panelContext);
   assert.equal(estopLatch.ok, true);
   assert.equal(estopLatch.emergencyLatched, true);
-  const estopClear = await svcFull.handlePanelRequest('emergency_stop', { latched: false }, {}, { fromHumanPanel: true });
+  const estopClear = await svcFull.handlePanelRequest('emergency_stop', { latched: false }, panelContext);
   assert.equal(estopClear.ok, true);
   assert.equal(estopClear.emergencyLatched, false);
 
@@ -1555,17 +1557,17 @@ test('R2 P0-3 & P1-1: offline panel never writes to old drivers or fabricates ph
   const localSvc = createDiveService({ localDriver });
   t.after(async () => { await localSvc.dispose().catch(() => {}); });
 
-  await localSvc.handlePanelRequest('takeover', { targetId: 'local:primary', active: true }, {}, { fromHumanPanel: true });
+  await localSvc.handlePanelRequest('takeover', { targetId: 'local:primary', active: true }, panelContext);
   const downRes = await localSvc.handlePanelRequest('action', {
     targetId: 'local:primary',
     action: { kind: 'mouse_down', x: 500, y: 500, button: 'left' },
   }, {}, { fromHumanPanel: true });
-  assert.equal(downRes.code, 'device_runtime_unavailable');
+  assert.equal(downRes.code, 'input_stream_required');
   const upRes = await localSvc.handlePanelRequest('action', {
     targetId: 'local:primary',
     action: { kind: 'mouse_up', button: 'left' },
   }, {}, { fromHumanPanel: true });
-  assert.equal(upRes.code, 'device_runtime_unavailable');
+  assert.equal(upRes.code, 'input_stream_required');
   assert.deepEqual(driverCalls, []);
 
   // 2. Real loopback phone & legacy UU providers on isolated bus
@@ -1640,12 +1642,12 @@ test('R2 P0-3 & P1-1: offline panel never writes to old drivers or fabricates ph
   abortCtrl.abort();
   opened.onClose?.();
 
-  await mixedSvc.handlePanelRequest('takeover', { targetId: 'uu:5900566', active: true }, {}, { fromHumanPanel: true });
+  await mixedSvc.handlePanelRequest('takeover', { targetId: 'uu:5900566', active: true }, panelContext);
   const keyDownRes = await mixedSvc.handlePanelRequest('action', {
     targetId: 'uu:5900566',
     inputEnvelope: { kind: 'key_down', targetId: 'uu:5900566', key: 'Enter', code: 'Enter' },
   }, {}, { fromHumanPanel: true });
-  assert.equal(keyDownRes.code, 'device_runtime_unavailable');
+  assert.equal(keyDownRes.code, 'input_stream_required');
   assert.deepEqual(deliveredActions, []);
 
   const countBeforeKeyUp = deliveredActions.length;
@@ -1653,7 +1655,7 @@ test('R2 P0-3 & P1-1: offline panel never writes to old drivers or fabricates ph
     targetId: 'uu:5900566',
     inputEnvelope: { kind: 'key_up', targetId: 'uu:5900566', key: 'Enter', code: 'Enter' },
   }, {}, { fromHumanPanel: true });
-  assert.equal(keyUpRes.code, 'device_runtime_unavailable');
+  assert.equal(keyUpRes.code, 'input_stream_required');
   assert.equal(deliveredActions.length, countBeforeKeyUp);
 
   // 3. Honest UU Focus button & dead `cancel` removal (capability name alone without real handle MUST NOT show Focus)
@@ -1879,11 +1881,11 @@ test('R2 P1-3 & P0-2: 8.3MiB real DecompressionStream Deflate without deadlock, 
           },
         };
       }
-      if (action === 'action') {
-        receivedContextActions.push(params);
-        return { ok: true, targetId: params.targetId };
-      }
+      assert.notEqual(action, 'action');
       return { ok: true };
+    },
+    async openInputStream() {
+      return { sendAction(msg) { receivedContextActions.push(msg); }, close() {} };
     },
     async openScreenStream(offer, cbs) {
       streamCtrlCb = cbs.onControl;
@@ -1892,6 +1894,7 @@ test('R2 P1-3 & P0-2: 8.3MiB real DecompressionStream Deflate without deadlock, 
         supportsInPlaceBind: true,
         headerFormat: 'dive.screen.v2',
         initialReady: {
+          bindingRef: 'bound-' + boundTarget,
           subscriptionId: 'sub-dom',
           targetKey: boundTarget,
           epoch: 1,
@@ -1930,11 +1933,12 @@ test('R2 P1-3 & P0-2: 8.3MiB real DecompressionStream Deflate without deadlock, 
     // Click the ACTUAL rendered DOM "返回" button inside #contextBar!
     const backBtn = byId.get('contextBar').children.find((c) => c.textContent === '返回');
     assert.ok(backBtn, 'Rendered #contextBar MUST contain phone 返回 button');
+    shell.session.notifyFramePresented({ epoch: 1 });
     backBtn.click();
     await new Promise((r) => setTimeout(r, 20));
 
-    const bBacks = receivedContextActions.filter((a) => a.targetId === 'phone:probeB' && a.action?.kind === 'key' && a.action?.key === 'Back');
-    const aBacks = receivedContextActions.filter((a) => a.targetId === 'phone:probeA');
+    const bBacks = receivedContextActions.filter(a => a.bindingRef === 'bound-phone:probeB' && a.kind === 'key' && a.payload.inputEnvelope.key === 'Back');
+    const aBacks = receivedContextActions.filter(a => a.bindingRef === 'bound-phone:probeA');
     assert.equal(bBacks.length, 1, 'Clicking rendered DOM Back button after external select B MUST deliver 1 Back to B');
     assert.equal(aBacks.length, 0, 'Target A MUST receive 0 actions after external select B');
     shell.dispose();
@@ -2086,16 +2090,20 @@ test('A3: Preview target select failure retains effective target with error bann
           control: { holder: params.active ? 'human' : 'free', kind: params.active ? 'manual_lock' : 'soft', epoch: 2 },
         };
       }
-      if (action === 'action') {
-        return { ok: true, cleanupConfirmed: false, cleanupUnconfirmed: ['Keyboard release failed'] };
-      }
+      assert.notEqual(action, 'action');
       return { ok: true };
+    },
+    async openInputStream(_args, { onAck }) {
+      return { sendAction({ seq, bindingRef }) {
+        onAck({ ok: true, seq, bindingRef, cleanupConfirmed: false, cleanup_unconfirmed: ['Keyboard release failed'] });
+      }, close() {} };
     },
     async openScreenStream(offer) {
       return {
         supportsInPlaceBind: true,
         headerFormat: 'dive.screen.v2',
         initialReady: {
+          bindingRef: 'bound-' + offer.targetId,
           subscriptionId: 'sub-a3',
           targetKey: offer.targetId,
           epoch: 1,
@@ -2167,77 +2175,26 @@ test('A3: Preview target select failure retains effective target with error bann
   }
 });
 
-test('UX-01+UX-03: Retry stays bound to original failed target, monotonic switch discards stale slow select, real cleanup_unconfirmed keeps human lock active, and first state retry opens stream', async () => {
-  const makeDom = () => {
-    const byId = new Map();
-    const makeFakeEl = (tag = 'div', id = '') => {
-      const listeners = new Map();
-      const el = {
-        tagName: tag.toUpperCase(),
-        id,
-        className: '',
-        textContent: '',
-        value: '',
-        placeholder: '',
-        type: '',
-        hidden: false,
-        disabled: false,
-        dataset: {},
-        style: { setProperty() {} },
-        children: [],
-        classList: {
-          _set: new Set(),
-          toggle(cls, force) {
-            if (force === undefined) {
-              if (this._set.has(cls)) this._set.delete(cls);
-              else this._set.add(cls);
-            } else if (force) this._set.add(cls);
-            else this._set.delete(cls);
-          },
-          contains(cls) { return this._set.has(cls); },
-        },
-        setAttribute() {},
-        toggleAttribute(name, force) { if (name === 'hidden') el.hidden = Boolean(force); },
-        getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 480 }; },
-        getContext() { return null; },
-        focus() {},
-        appendChild(child) { el.children.push(child); return child; },
-        append(...nodes) { el.children.push(...nodes); },
-        replaceChildren(...nodes) { el.children = [...nodes]; },
-        addEventListener(type, fn) {
-          if (!listeners.has(type)) listeners.set(type, []);
-          listeners.get(type).push(fn);
-        },
-        removeEventListener() {},
-        click() {
-          for (const fn of (listeners.get('click') || [])) {
-            fn({ preventDefault() {}, stopPropagation() {} });
-          }
-        },
-        querySelector(sel) {
-          if (sel.startsWith('#')) return byId.get(sel.slice(1)) || null;
-          return null;
-        },
-      };
-      if (id) byId.set(id, el);
-      return el;
-    };
-    const rootEl = makeFakeEl('div', 'root');
-    for (const id of [
-      'targetTrigger', 'statusDot', 'protoTag', 'targetName', 'resMeta',
-      'connToggleBtn', 'controlBadge', 'takeoverBtn', 'estopBtn',
-      'gridBtn', 'liveBtn', 'refreshBtn', 'contextBar', 'stage',
-      'deviceFrame', 'screenSurface', 'screenCanvas', 'gridSvg',
-      'lostBanner', 'lostBannerTitle', 'lostBannerSub', 'lostReconnectBtn',
-      'pickerPopover', 'pickerSearch', 'pickerList', 'addAndroidBtn', 'addVncBtn',
-      'modalBackdrop', 'modalTitle', 'modalBody', 'modalFoot', 'modalCloseBtn',
-      'telemetryLine', 'coordReadout',
-    ]) {
-      makeFakeEl('div', id);
-    }
-    return { rootEl, byId, makeFakeEl };
-  };
+test('W1 B4: visibility resumes the last confirmed selection after a hidden watch disconnect and Reset', async t => {
+  const { shell, snapshot, screens, state, catalog, post, present } = await mountPanelStreams(t);
+  post({ kind: 'visibility', visible: false });
+  catalog.postMessage({ type: 'catalogDisconnected' });
+  await t.waitFor(() => assert.equal(state().hasActiveStream, false));
+  const selected = snapshot.records[1].key;
+  catalog.postMessage({ type: 'catalogEvent', event: { kind: 'reset', snapshot: { ...snapshot, selected, rev: 2 } } });
+  await t.waitFor(() => assert.equal(shell.picker.getViewModel().selectedKey, selected));
+  assert.equal(state().pausedByUser, true);
+  assert.equal(state().hasActiveStream, false);
+  assert.equal(screens.length, 1);
+  post({ kind: 'visibility', visible: true });
+  assert.deepEqual(screens.map(s => s.key), [snapshot.selected, selected]);
+  await t.waitFor(() => assert.ok(state().hasActiveStream));
+  assert.equal(state().awaitingFirstFrame, true);
+  assert.equal(state().phase, 'connecting');
+  await present(screens[1], Uint8Array.of(20, 77, 145, 255));
+});
 
+test('UX-01+UX-03: Retry stays bound to original failed target, monotonic switch discards stale slow select, real cleanup_unconfirmed keeps human lock active, and first state retry opens stream', async () => {
   const prevDoc = globalThis.document;
   const prevWin = globalThis.window;
 

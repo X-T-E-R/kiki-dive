@@ -614,7 +614,9 @@ impl ResidentDeviceFactory {
 
 fn advertise_host(server: &DaemonServer, host: &DeviceHost) {
     let doc = host.discovery().expect("open_or_attach always has a descriptor");
+    use kiki_dive_runtime::daemon::DeviceOwnerMode;
     server.set_device_ipc_info(kiki_dive_runtime::daemon::DeviceIpcAdvertisedInfo {
+        owner_mode: if host.runtime().is_some() { DeviceOwnerMode::Owner } else { DeviceOwnerMode::Attached },
         endpoint: doc.endpoint.clone(),
         protocol_version: doc.protocol_version,
         capabilities: doc.capabilities.clone(),
@@ -2071,8 +2073,37 @@ mod host_role_tests {
         )
         .await
         .unwrap();
+        use divekit_contract::{ClientIdentity, CoreIpcRequest, CoreIpcResponse, GrantOwner, InputDomain};
+        use kiki_dive_runtime::daemon::{DeviceOwnerMode, IpcRequest, IpcResponse};
         assert!(mounted.host().runtime().is_none());
         assert!(shared_device_runtime_for_config(Some(&resident)).is_none());
+        let acquire = || CoreIpcRequest::AcquireLease {
+            holder: ClientIdentity::new("reverse", GrantOwner::Cli, Some(std::process::id())),
+            domain: InputDomain::local_desktop(),
+            ttl_ms: None,
+        };
+        let IpcResponse::Status(status) = server.request(IpcRequest::Status).await else { panic!() };
+        assert_eq!(status.device_owner_mode, Some(DeviceOwnerMode::Attached));
+        assert_eq!(status.authoritative_device_runtime_instance, Some(owner.runtime_instance().to_string()));
+        let held = rt.arbiter().acquire_lease("external", &[DomainReservation::write(PhysicalDomainKey::Local)], false).unwrap();
+        let focus = CoreIpcRequest::DesktopDirect {
+            lease: None,
+            envelope: None,
+            request: divekit_contract::DesktopDirect::FocusWindow { window: "0x1234".into() },
+        };
+        for operation in [acquire(), focus] {
+            assert!(matches!(server.core_request(operation).await,
+                CoreIpcResponse::Error { message, .. } if message == "attached_owner_write_requires_device_ipc"));
+        }
+        let request = serde_json::from_value(serde_json::json!({"contract": {
+            "schema_version": 2, "mode": "execute", "allowed_side_effects": ["click"],
+            "goal": "click", "acceptance_criteria": [{"id":"c1", "description":"clicked"}]
+        }})).unwrap();
+        assert!(matches!(server.request(IpcRequest::OperatorRunV2(request)).await,
+            IpcResponse::Error { code, .. } if code == "attached_owner_write_requires_device_ipc"));
+        assert!(rt.arbiter().as_contract().has_active_write(&PhysicalDomainKey::Local));
+        assert!(!held.cancel.is_cancelled());
+        assert!(!server.domain_arbiter().has_active_write(&PhysicalDomainKey::Local));
         assert_eq!(
             server.device_ipc_info().unwrap().runtime_instance_id,
             owner.runtime_instance().to_string()
@@ -2099,6 +2130,15 @@ mod host_role_tests {
             .unwrap();
         let next = mounted.host();
         assert!(next.runtime().is_some());
+        let IpcResponse::Status(status) = server.request(IpcRequest::Status).await else { panic!() };
+        assert_eq!(status.device_owner_mode, Some(DeviceOwnerMode::Owner));
+        assert_eq!(status.authoritative_device_runtime_instance, Some(next.runtime_instance().to_string()));
+        // The explicit emergency stop above is independent of device ownership.
+        next.runtime().unwrap().clear_emergency_stop(ActorOrigin::System).unwrap();
+        let result = server.core_request(acquire()).await;
+        let CoreIpcResponse::LeaseGranted(grant) = result else { panic!("{result:?}") };
+        assert!(next.runtime().unwrap().arbiter().as_contract().has_active_write(&PhysicalDomainKey::Local));
+        server.core_request(CoreIpcRequest::ReleaseLease { lease_id: grant.lease_id, holder: grant.holder }).await;
         assert_eq!(
             shared_device_runtime_for_config(Some(&resident))
                 .unwrap()

@@ -395,6 +395,9 @@ impl DaemonServer {
     }
 
     pub(super) async fn start_job(&self, name: String, text: String) -> Response {
+        if self.attached_device_owner() {
+            return Err(Failure::Invalid(super::ATTACHED_WRITE));
+        }
         let (_, adapter) = self
             .0
             .routes
@@ -1965,6 +1968,7 @@ mod tests {
             tools: None,
             skills: Vec::new(),
             budget: None,
+            forbid_standalone_ego: false,
             caller_context: None,
             resume_from: None,
             evidence_mode: EvidenceMode::Metadata,
@@ -2577,6 +2581,7 @@ mod tests {
             tools: None,
             skills: Vec::new(),
             budget: None,
+            forbid_standalone_ego: false,
             caller_context: None,
             resume_from: None,
             evidence_mode: EvidenceMode::Metadata,
@@ -3399,6 +3404,74 @@ mod tests {
             "D1 positive control: unblocked Submit must execute exactly 1 real action on FakeDesktop, got {:?}",
             fake_desktop.recorded()
         );
+    }
+
+    #[tokio::test]
+    async fn managed_operator_rejects_ego_on_resume_queue_steer_and_handoff() {
+        use serde_json::json;
+        let starts = Arc::new(AtomicU64::new(0));
+        let started = starts.clone();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let wait = gate.clone();
+        let runner = Arc::new(FnOperatorRunner(Arc::new(move |ctx| {
+            started.fetch_add(1, Ordering::SeqCst);
+            let gate = wait.clone();
+            Ok(OperatorPreparedRun {
+                engine: OperatorEngine::Byok,
+                binding: None,
+                steer_sink: Arc::new(TestSteerSink::new()),
+                effective_timeout_ms: None,
+                run: Box::pin(async move {
+                    gate.notified().await;
+                    completed_receipt(ctx.task_id.0, 0, "done")
+                }),
+            })
+        })));
+        let (_dir, server) = operator_test_server(Some(runner)).await;
+        server.enable_managed_lifetime(Duration::from_millis(80));
+        server.start_managed_watchdog();
+        let client = server.attach_client().unwrap();
+        let run = async |payload| {
+            let input: OperatorRunInput = serde_json::from_value(payload).unwrap();
+            server.request(input.into_ipc()).await
+        };
+        let mut contract = v2_contract_for_target("local:desktop", OperatorMode::Observe, OperatorEnginePreference::Byok);
+        let denied = |reply: IpcResponse| {
+            assert!(matches!(&reply, IpcResponse::Error { code, message }
+                if code == "browser_owned_by_kiki_host" && message.contains("BrowserConnections")), "{reply:?}");
+        };
+        for alias in ["browser", " Ego ", "ego_browser", "ego:1", "ego_run", "ego:x__y", "mcp__srv__ego_run"] {
+            contract.tools = Some(vec![alias.into()]);
+            denied(run(json!({"forbid_standalone_ego": true, "contract": contract})).await);
+        }
+        contract.tools = None;
+        contract.target = Some(Some("ego:1".into()));
+        denied(run(json!({"forbid_standalone_ego": true, "contract": contract})).await);
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+        contract.target = Some(Some("local:desktop".into()));
+        let IpcResponse::OperatorRunV2(first) = run(json!({"forbid_standalone_ego": true, "contract": contract})).await else { panic!() };
+        assert!(server.operator_store().unwrap().load_session(first.session_id).unwrap().unwrap().contract_template.forbid_standalone_ego);
+        contract.tools = Some(vec!["browser".into()]);
+        denied(run(json!({"session_id": first.session_id, "contract": contract})).await);
+        denied(run(json!({"handoff_from": first.task_id, "contract": contract})).await);
+        contract.resume_from = Some(first.task_id);
+        denied(run(json!({"contract": contract})).await);
+        contract.resume_from = None;
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        let IpcResponse::OperatorRunV2(other) = run(json!({"contract": contract})).await else { panic!() };
+        for mode in ["queue", "steer"] {
+            denied(run(json!({"session_id": other.session_id, "message":"continue", "delivery_mode":mode, "forbid_standalone_ego": true})).await);
+        }
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
+        drop(client);
+        let cancel = server.cancellation_token();
+        assert!(tokio::time::timeout(Duration::from_millis(160), cancel.cancelled()).await.is_err());
+        gate.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(2), cancel.cancelled()).await.unwrap();
+        let store = server.operator_store().unwrap();
+        for id in [first.task_id, other.task_id] {
+            assert_eq!(store.load_turn(id).unwrap().unwrap().state, TaskState::Finished);
+        }
     }
 
     #[tokio::test]

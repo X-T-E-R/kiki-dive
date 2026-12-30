@@ -17,14 +17,14 @@ exclude = ["workers/cua-perception", "vendor/crossterm", "vendor/nsh"]
 resolver = "2"
 
 [workspace.dependencies]
-divekit-contract = { git = "https://github.com/X-T-E-R/divekit", rev = "c6c83bfb6c9e8960477cb541b677f6527726f4f1", default-features = false }
-divekit-frame = { git = "https://github.com/X-T-E-R/divekit", rev = "c6c83bfb6c9e8960477cb541b677f6527726f4f1", default-features = false }
-divekit-local-ipc = { git = "https://github.com/X-T-E-R/divekit", rev = "c6c83bfb6c9e8960477cb541b677f6527726f4f1", default-features = false }
-divekit-desktop = { git = "https://github.com/X-T-E-R/divekit", rev = "c6c83bfb6c9e8960477cb541b677f6527726f4f1", default-features = false }
-divekit-tools = { git = "https://github.com/X-T-E-R/divekit", rev = "c6c83bfb6c9e8960477cb541b677f6527726f4f1", default-features = false }
-divekit-devices = { git = "https://github.com/X-T-E-R/divekit", rev = "c6c83bfb6c9e8960477cb541b677f6527726f4f1", default-features = false }
-divekit-devices-remote = { git = "https://github.com/X-T-E-R/divekit", rev = "c6c83bfb6c9e8960477cb541b677f6527726f4f1", default-features = false }
-divekit-devices-android = { git = "https://github.com/X-T-E-R/divekit", rev = "c6c83bfb6c9e8960477cb541b677f6527726f4f1", default-features = false }
+divekit-contract = { git = "https://github.com/X-T-E-R/divekit", rev = "1955558da2ad19eeffaa4f7fb0a7415b2e0c893c", default-features = false }
+divekit-frame = { git = "https://github.com/X-T-E-R/divekit", rev = "1955558da2ad19eeffaa4f7fb0a7415b2e0c893c", default-features = false }
+divekit-local-ipc = { git = "https://github.com/X-T-E-R/divekit", rev = "1955558da2ad19eeffaa4f7fb0a7415b2e0c893c", default-features = false }
+divekit-desktop = { git = "https://github.com/X-T-E-R/divekit", rev = "1955558da2ad19eeffaa4f7fb0a7415b2e0c893c", default-features = false, features = ["driver"] }
+divekit-tools = { git = "https://github.com/X-T-E-R/divekit", rev = "1955558da2ad19eeffaa4f7fb0a7415b2e0c893c", default-features = false }
+divekit-devices = { git = "https://github.com/X-T-E-R/divekit", rev = "1955558da2ad19eeffaa4f7fb0a7415b2e0c893c", default-features = false }
+divekit-devices-remote = { git = "https://github.com/X-T-E-R/divekit", rev = "1955558da2ad19eeffaa4f7fb0a7415b2e0c893c", default-features = false }
+divekit-devices-android = { git = "https://github.com/X-T-E-R/divekit", rev = "1955558da2ad19eeffaa4f7fb0a7415b2e0c893c", default-features = false }
 kiki-dive-contract = { path = "crates/kiki-dive-contract", default-features = false }
 
 [workspace.lints.rust]

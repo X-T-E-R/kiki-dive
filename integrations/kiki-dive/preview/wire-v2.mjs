@@ -509,6 +509,12 @@ export function createPauseControl(paused) {
   return { type: 'pause', paused: Boolean(paused) };
 }
 
+export function safeEpoch(value = 0) {
+  if (Number.isSafeInteger(value) && value >= 0) return value;
+  if (typeof value === 'bigint' || (typeof value === 'string' && /^\d+$/.test(value))) return String(value);
+  throw new RangeError('Invalid protocol epoch');
+}
+
 export function createInputEnvelope({
   targetId = '',
   subscriptionId,
@@ -520,17 +526,13 @@ export function createInputEnvelope({
   kind,
   ...rest
 }) {
-  // Preserve 64-bit leaseEpoch precision (BigInt or non-negative integer, never truncated to u32)
-  const preservedLeaseEpoch = typeof leaseEpoch === 'bigint'
-    ? leaseEpoch
-    : Math.max(0, Math.trunc(Number(leaseEpoch) || 0));
   return {
     type: 'input',
     ...(targetId ? { targetId } : {}),
     subscriptionId,
     epoch: epoch >>> 0,
     geometryRev: geometryRev >>> 0,
-    leaseEpoch: preservedLeaseEpoch,
+    leaseEpoch: safeEpoch(leaseEpoch),
     seq: seq >>> 0,
     pointerId,
     kind,

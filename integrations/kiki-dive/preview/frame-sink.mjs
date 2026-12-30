@@ -364,6 +364,7 @@ function normalizeRot(rot) {
 export function createFrameSink({
   canvas = null,
   onRequestKeyframe = null,
+  onCodecFailed = null,
   onFramePresented = null,
   onStats = null,
   inflate = defaultInflateDeflate,
@@ -371,6 +372,7 @@ export function createFrameSink({
   EncodedVideoChunkCtor = typeof EncodedVideoChunk === 'function' ? EncodedVideoChunk : null,
   createImageBitmapFn = typeof createImageBitmap === 'function' ? createImageBitmap : null,
   maxH264DecodeQueue = DEFAULT_MAX_H264_DECODE_QUEUE,
+  maxConsecutiveCodecFailures = 3,
   keyframeCooldownMs = DEFAULT_KEYFRAME_REQ_COOLDOWN_MS,
   now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now()),
 } = {}) {
@@ -400,6 +402,26 @@ export function createFrameSink({
   let pendingH264Chunks = [];
   let configuringPromise = null;
   let decoderGen = 0;
+  let consecutiveH264Failures = 0;
+  let codecFailedNotifiedEpoch = null;
+
+  function recordH264Failure(epoch, reason, { immediate = false } = {}) {
+    consecutiveH264Failures += 1;
+    const threshold = Math.max(1, Number(maxConsecutiveCodecFailures) || 3);
+    if (immediate || consecutiveH264Failures >= threshold) {
+      closeVideoDecoder();
+      degradedReason = reason || 'h264_codec_failed';
+      if (codecFailedNotifiedEpoch !== (epoch >>> 0)) {
+        codecFailedNotifiedEpoch = epoch >>> 0;
+        if (typeof onCodecFailed === 'function') {
+          onCodecFailed({ codec: 'h264-annexb', reason: degradedReason, epoch: epoch >>> 0 });
+        }
+      }
+      emitStats();
+      return true;
+    }
+    return false;
+  }
 
   // Bitmap (JPEG/PNG) drop-old-keep-new state
   let bitmapInFlight = false;
@@ -508,6 +530,7 @@ export function createFrameSink({
     presentDimensions(width, height);
     presentedWin.record(t);
     hasPresentedFrame = true;
+    consecutiveH264Failures = 0;
     if (typeof onFramePresented === 'function') {
       onFramePresented({
         token,
@@ -537,12 +560,20 @@ export function createFrameSink({
     try {
       if (typeof VideoDecoderCtor.isConfigSupported === 'function') {
         const support = await VideoDecoderCtor.isConfigSupported(cfg);
+        if (gen !== decoderGen || token !== sinkToken) return null;
         if (!support?.supported) {
           cfg = { codec, optimizeForLatency: true, hardwareAcceleration: 'no-preference' };
+          const swSupport = await VideoDecoderCtor.isConfigSupported(cfg);
+          if (gen !== decoderGen || token !== sinkToken) return null;
+          if (!swSupport?.supported) {
+            recordH264Failure(epoch, 'h264_config_unsupported', { immediate: true });
+            return null;
+          }
           degradedReason = 'software_h264_fallback';
         }
       }
     } catch {
+      if (gen !== decoderGen || token !== sinkToken) return null;
       cfg = { codec, optimizeForLatency: true, hardwareAcceleration: 'no-preference' };
       degradedReason = 'software_h264_fallback';
     }
@@ -567,7 +598,9 @@ export function createFrameSink({
           waitingForKeyframe = true;
           lastDecodedH264Seq = null;
           pendingH264Chunks = [];
-          requestKeyframeThrottled(epoch, 'h264_decoder_error');
+          if (!recordH264Failure(epoch, 'h264_decoder_error')) {
+            requestKeyframeThrottled(epoch, 'h264_decoder_error');
+          }
         },
       });
     }
@@ -592,7 +625,7 @@ export function createFrameSink({
     if (!VideoDecoderCtor || !EncodedVideoChunkCtor) {
       droppedFrames += 1;
       degradedReason = 'webcodecs_unavailable';
-      requestKeyframeThrottled(epoch, 'webcodecs_unavailable');
+      recordH264Failure(epoch, 'webcodecs_unavailable', { immediate: true });
       return { ok: false, reason: 'webcodecs_unavailable' };
     }
 
@@ -697,7 +730,9 @@ export function createFrameSink({
         droppedFrames += 1;
         waitingForKeyframe = true;
         lastDecodedH264Seq = null;
-        requestKeyframeThrottled(epoch, 'h264_decode_exception');
+        if (!recordH264Failure(epoch, 'h264_decode_exception')) {
+          requestKeyframeThrottled(epoch, 'h264_decode_exception');
+        }
         return { ok: false, reason: 'h264_decode_exception' };
       }
     }
@@ -894,12 +929,16 @@ export function createFrameSink({
       sinkToken += 1;
       pendingBitmap = null;
       rectFb.resetGen += 1;
+      consecutiveH264Failures = 0;
+      codecFailedNotifiedEpoch = null;
       closeVideoDecoder();
       emitStats();
     },
 
     resetForTargetSwitch(nextEpoch = 0, { clearDisplay = true } = {}) {
       sinkToken += 1;
+      consecutiveH264Failures = 0;
+      codecFailedNotifiedEpoch = null;
       activeEpoch = nextEpoch >>> 0;
       lastKeyframeReqMs = -Infinity; // Never let old target's cooldown suppress new target's recovery!
       closeVideoDecoder();

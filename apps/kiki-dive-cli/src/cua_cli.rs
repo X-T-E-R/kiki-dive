@@ -4055,6 +4055,7 @@ fn translate_actions_to_device_steps(
                     end_y: ey,
                     button: parse_mouse_button_opt(button.as_deref())?,
                     duration_ms: None,
+                    steps: None,
                 });
             }
             CliAction::Scroll {
@@ -4065,8 +4066,8 @@ fn translate_actions_to_device_steps(
             } => {
                 let (mx, my) = map_norm1000_point(*x, *y, zoom)?;
                 steps.push(divekit_devices::ActionStep::Scroll {
-                    x: mx,
-                    y: my,
+                    x: Some(mx),
+                    y: Some(my),
                     delta_x: delta_x.unwrap_or(0.0),
                     delta_y: delta_y.unwrap_or(0.0),
                 });
@@ -5135,6 +5136,26 @@ mod tests {
     }
 
     #[test]
+    fn device_steps_keep_scroll_anchors_and_delegate_drag_interpolation() {
+        use divekit_devices::ActionStep;
+        let actions = parse_actions_spec(
+            r#"[{"kind":"scroll","x":0,"y":1000,"deltaY":-3},
+                {"kind":"scroll","deltaX":2},
+                {"kind":"drag","startX":5,"startY":6,"endX":10,"endY":12}]"#,
+        )
+        .expect("parse CLI actions");
+        let steps = translate_actions_to_device_steps(&actions, None).expect("device steps");
+        assert!(matches!(
+            steps.as_slice(),
+            [
+                ActionStep::Scroll { x: Some(0.0), y: Some(1000.0), delta_y: -3.0, .. },
+                ActionStep::Scroll { x: Some(500.0), y: Some(500.0), delta_x: 2.0, .. },
+                ActionStep::Drag { steps: None, duration_ms: None, .. },
+            ]
+        ));
+    }
+
+    #[test]
     fn translate_actions_maps_zoom_relative_coordinates_through_coord_mapper() {
         let source = Rect {
             x: 0,
@@ -5569,6 +5590,7 @@ mod tests {
                         active_window_title: None,
                         accessibility: Default::default(),
                         crop_applied: None,
+                        remote: None,
                     })
                 })
             }

@@ -25,7 +25,8 @@ pub use ipc::{DaemonIpc, IpcRequest, IpcResponse, LocalIpcClient, spawn_ipc_serv
 pub use lifecycle::InstanceMetadata;
 #[cfg(feature = "byok")]
 pub use lifecycle::{
-    ConfigApplyIssue, ConfigApplyReport, DaemonStatus, DeviceIpcAdvertisedInfo, HostIdentityInfo,
+    ConfigApplyIssue, ConfigApplyReport, DaemonStatus, DeviceIpcAdvertisedInfo, DeviceOwnerMode,
+    HostIdentityInfo, LifecycleMode,
     RuntimeSettings, RuntimeSettingsPatch, SteerDelivery, SteerReceipt, UplinkInfo,
     UplinkProgressEntry, UplinkProgressPage,
 };
@@ -44,7 +45,7 @@ pub use operator::{
     OperatorControlV2Response, OperatorDeliverySnapshot, OperatorDeliverySnapshotProvider,
     OperatorEngine, OperatorEnginePreference, OperatorInspectPage, OperatorJournalResume,
     OperatorMode, OperatorPreparedRun, OperatorReceipt, OperatorResourceKey,
-    OperatorResumeSummary, OperatorRunAck, OperatorRunContext, OperatorRunRequest, OperatorRunner,
+    OperatorResumeSummary, OperatorRunAck, OperatorRunContext, OperatorRunInput, OperatorRunRequest, OperatorRunner,
     OperatorSessionListPage, OperatorSessionState, OperatorSessionSummary, OperatorStartError,
     OperatorStatus, OperatorStatusResponse, OperatorSteerCommand, OperatorSteerError,
     OperatorSteerSink, OperatorSurfaceTile, OperatorSurfaces, OperatorTaskContract,

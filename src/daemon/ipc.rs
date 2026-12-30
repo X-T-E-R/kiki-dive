@@ -1,6 +1,6 @@
 use std::{io, path::PathBuf, time::Duration};
 
-pub use divekit_local_ipc::{CoreLocalIpcClient, IPC_CLIENT_TIMEOUT};
+pub use divekit_local_ipc::{ClientStream as AttachLease, CoreLocalIpcClient, IPC_CLIENT_TIMEOUT};
 #[cfg(feature = "byok")]
 use divekit_local_ipc::{
     self as transport, CoreClientWireRequest, CoreWireSurface, MAX_REQUEST, MAX_RESPONSE,
@@ -62,6 +62,7 @@ impl From<super::ConfigApplyReport> for IpcResponse {
 pub enum IpcRequest {
     Status,
     StatusCurrent,
+    AttachLease { runtime_instance: Uuid },
     Prompt {
         text: String,
     },
@@ -136,6 +137,8 @@ pub enum IpcRequest {
         contract: OperatorTaskContract,
     },
     OperatorControl(OperatorControl),
+    OperatorStartManaged { task_id: JobRef, contract: OperatorTaskContract },
+    OperatorControlManaged(OperatorControl),
     OperatorWatch {
         task_id: JobRef,
         after_seq: u64,
@@ -144,6 +147,7 @@ pub enum IpcRequest {
     },
     /// Operator v2 unified run envelope (new session / same-session continue / queue / steer / handoff).
     OperatorRunV2(OperatorRunRequest),
+    OperatorRunManagedV2(OperatorRunRequest),
     /// Operator v2 unified control envelope (`discover` / `list` / `status` / `inspect` / `artifact` / `wait` / `cancel`).
     OperatorControlV2(OperatorControlV2),
     /// Truly passive Form B observation view that never mutates the active writer's observation_id.
@@ -516,6 +520,17 @@ pub struct LocalIpcClient {
 }
 
 #[cfg(feature = "byok")]
+impl IpcRequest {
+    pub fn operator_start(task_id: JobRef, contract: OperatorTaskContract) -> Self {
+        if contract.forbid_standalone_ego {
+            Self::OperatorStartManaged { task_id, contract }
+        } else {
+            Self::OperatorStart { task_id, contract }
+        }
+    }
+}
+
+#[cfg(feature = "byok")]
 impl LocalIpcClient {
     pub fn new(endpoint: impl Into<PathBuf>) -> Self {
         Self {
@@ -735,6 +750,27 @@ impl LocalIpcClient {
             }
         });
         Ok(rx)
+    }
+
+    /// Hold a resident lease until this stream is dropped. EOF from the server
+    /// means this particular instance has gone away; never reattach implicitly.
+    pub async fn attach_lease(&self, runtime_instance: Uuid) -> io::Result<AttachLease> {
+        tokio::time::timeout(self.timeout, async {
+            let mut stream = transport::connect(&self.endpoint).await?;
+            let wire = IpcWireRequest {
+                protocol_version: crate::host::IPC_PROTOCOL_VERSION,
+                request: IpcRequest::AttachLease { runtime_instance },
+            };
+            send(&mut stream, &wire, MAX_REQUEST).await?;
+            match receive(&mut stream, MAX_RESPONSE).await? {
+                IpcResponse::Accepted => Ok(stream),
+                IpcResponse::Error { code, message } if code == "runtime_instance_mismatch" => {
+                    Err(io::Error::new(io::ErrorKind::ConnectionAborted, format!("{code}: {message}")))
+                }
+                IpcResponse::Error { code, message } => Err(io::Error::other(format!("{code}: {message}"))),
+                other => Err(io::Error::other(format!("unexpected attach response: {other:?}"))),
+            }
+        }).await?
     }
 
     /// Has the service show that a browser script runs, until the returned value is
@@ -1013,6 +1049,7 @@ pub fn spawn_ipc_server(
     let endpoint = endpoint.into();
     server.set_ipc_endpoint(endpoint.clone());
     let mut listener = transport::LocalListener::bind(endpoint, server.instance())?;
+    server.start_managed_watchdog();
     let cancel = server.cancellation_token();
     let guard = cancel.clone().drop_guard();
     let background = server.run_background();
@@ -1134,6 +1171,16 @@ async fn serve(
             }
         }
     };
+    if let IpcRequest::AttachLease { runtime_instance } = request {
+        if runtime_instance != server.instance().nonce {
+            return send(&mut stream, &IpcResponse::Error {
+                code: "runtime_instance_mismatch".into(),
+                message: "The requested resident instance has been replaced".into(),
+            }, MAX_RESPONSE).await;
+        }
+        let _lease = server.attach_client()?;
+        return acknowledge_until_disconnect(stream, &server).await;
+    }
     // Dedicated long-lived read-only event streams on the Form B IPC boundary.
     if let IpcRequest::DeliverySubscribeEvents {
         session_id,
@@ -1147,6 +1194,8 @@ async fn serve(
         return serve_hotkey_event_stream(&mut stream, &server).await;
     }
     if let IpcRequest::ControlSubscribeState { approver } = request {
+        // The desktop GUI's existing service link is itself an EOF-bound lease.
+        let _lease = server.attach_client()?;
         return serve_control_state_stream(stream, &server, approver).await;
     }
     if let IpcRequest::OperatorWatch {
@@ -1190,6 +1239,10 @@ async fn serve(
     }
 
     // The original v2 Status predates Russian locale support.
+    let _lease = match request {
+        IpcRequest::Status | IpcRequest::StatusCurrent => None,
+        _ => server.keep_alive()?,
+    };
     let legacy_status_client = matches!(request, IpcRequest::Status);
     let shutdown = matches!(request, IpcRequest::Shutdown);
     let mut response = server.request(request).await;
@@ -1541,6 +1594,12 @@ async fn serve_browser_run(stream: impl AsyncRead + AsyncWrite + Unpin, server: 
     }
     let shown = Shown(server.control().clone());
     shown.0.note_browser_run(true);
+    let _lease = server.keep_alive()?;
+    acknowledge_until_disconnect(stream, server).await
+}
+
+#[cfg(feature = "byok")]
+async fn acknowledge_until_disconnect(stream: impl AsyncRead + AsyncWrite + Unpin, server: &DaemonServer) -> io::Result<()> {
     let cancel = server.cancellation_token();
     let (mut reader, mut writer) = tokio::io::split(stream);
     let mut hangup = [0_u8; 1];

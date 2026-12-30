@@ -256,11 +256,14 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn request_fingerprint(req: &OperatorRunRequest) -> String {
+fn request_fingerprint(req: &OperatorRunRequest, managed: bool) -> String {
     let mut normalized = req.clone();
     normalized.submission_id = None;
     let payload = serde_json::to_vec(&normalized).unwrap_or_default();
     let mut hasher = Sha256::new();
+    if managed {
+        hasher.update(b"kiki_managed:");
+    }
     hasher.update(payload);
     format!("{:x}", hasher.finalize())
 }
@@ -561,6 +564,27 @@ impl DaemonServer {
         })
     }
 
+    fn check_operator_resources(
+        &self,
+        contract: &OperatorTaskContract,
+        resources: &[ResourceReservation],
+    ) -> Result<(), OperatorValidationError> {
+        for resource in resources {
+            match resource.key {
+                OperatorResourceKey::EgoSpace(_) | OperatorResourceKey::EgoShared => {
+                    if contract.forbid_standalone_ego {
+                        return Err(OperatorValidationError::browser_owned_by_host());
+                    }
+                }
+                _ if resource.access == ResourceAccess::Write && self.attached_device_owner() => {
+                    return Err(OperatorValidationError::new(ATTACHED_WRITE, "Send physical writes to the authoritative Device IPC endpoint"));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn launch_operator_turn_inner(
         &self,
@@ -598,6 +622,20 @@ impl DaemonServer {
             .operator_store()
             .map_err(|(code, message)| LaunchTurnError::Ipc { code, message })?;
 
+        // Cover preparation, settlement and the gap between consecutive queued turns.
+        let turn_lease = self.keep_alive().map_err(|err| LaunchTurnError::Ipc {
+            code: "service_unavailable".into(), message: err.to_string(),
+        })?;
+        let sqlite_resume_turn = contract.resume_from.map(|prev_id| store.load_turn(prev_id))
+            .transpose().map_err(|err| LaunchTurnError::Ipc {
+                code: err.code.into(), message: err.message,
+            })?.flatten();
+        let mut contract = contract;
+        if let Some(previous) = &sqlite_resume_turn {
+            contract.forbid_standalone_ego |= previous.contract.forbid_standalone_ego;
+            previous.contract.check_browser_owner(contract.forbid_standalone_ego)
+                .map_err(|err| LaunchTurnError::Ipc { code: err.code.into(), message: err.detail })?;
+        }
         if let Err(err) = contract.validate() {
             return Err(LaunchTurnError::Ipc {
                 code: err.code.into(),
@@ -619,8 +657,10 @@ impl DaemonServer {
                 })?
             }
         };
-        let contract = resolved_targets.contract;
         let resolved_resources = normalize_resource_reservations(resolved_targets.resources);
+        self.check_operator_resources(&contract, &resolved_resources)
+            .map_err(|err| LaunchTurnError::Ipc { code: err.code.into(), message: err.detail })?;
+        let contract = resolved_targets.contract;
         let target_sig = contract.target_signature();
         if cancel.is_cancelled() {
             return Err(cancelled_err());
@@ -633,13 +673,6 @@ impl DaemonServer {
                 message: format!("operator task {} already exists", task_id.0),
             });
         }
-
-        // Resolve legacy `resume_from` outside async locks if already persisted in SQLite.
-        let sqlite_resume_turn = if let Some(prev_id) = contract.resume_from {
-            store.load_turn(prev_id).ok().flatten()
-        } else {
-            None
-        };
 
         // Fixed lock order: `job` (Uplink) -> `operators` (multi-slot Operator table).
         let uplink_guard = self.0.job.lock().await;
@@ -1059,9 +1092,9 @@ impl DaemonServer {
             .operator_status_view(task_id, 0, None)
             .map_err(|(code, message)| LaunchTurnError::Ipc { code, message })?;
 
-        // Spawn supervisor task AFTER releasing locks and persisting initial state.
         let server = self.clone();
         tokio::spawn(async move {
+            let _turn_lease = turn_lease;
             let mut run = prepared.run;
             let daemon_cancel = server.0.cancel.clone();
             let deadline = async {
@@ -1429,6 +1462,7 @@ impl DaemonServer {
                 let server_reap = server.clone();
                 tokio::spawn(async move {
                     let _quarantine_guard = quarantined_domain_guard;
+                    let _lease = _turn_lease;
                     let _ = run.await;
                     drop(_quarantine_guard);
                     server_reap.notify_operator_update();
@@ -1751,6 +1785,7 @@ impl DaemonServer {
 
         // R4-05: Fill omitted provider/model/reasoning_effort from the LATEST settled session
         // binding at dequeue time so an earlier queued turn never drifts back to an outdated model.
+        effective_contract.forbid_standalone_ego |= sess.contract_template.forbid_standalone_ego;
         apply_session_binding_defaults(&mut effective_contract, &sess);
 
         let context_mode = effective_contract
@@ -1890,7 +1925,10 @@ impl DaemonServer {
     }
 
     /// Operator v2 unified run entrypoint (blueprint §三, §四, §七).
-    pub(super) async fn operator_run_v2(&self, req: OperatorRunRequest) -> Response {
+    pub(super) async fn operator_run_v2(&self, mut req: OperatorRunRequest, managed: bool) -> Response {
+        if let Some(contract) = &mut req.contract {
+            contract.forbid_standalone_ego |= managed;
+        }
         if self.0.operator_runner.is_none() {
             return Ok(IpcResponse::Error {
                 code: "operator_unavailable".into(),
@@ -1909,7 +1947,7 @@ impl DaemonServer {
         }
 
         let submission_id = req.submission_id.unwrap_or_else(Uuid::new_v4);
-        let fingerprint = request_fingerprint(&req);
+        let fingerprint = request_fingerprint(&req, managed);
 
         // R4-01: Coalesce concurrent requests sharing `submission_id` before turn creation so a
         // duplicate retry arriving during slow `phone:auto` discovery never receives a phantom
@@ -2023,7 +2061,7 @@ impl DaemonServer {
         };
 
         let res = self
-            .operator_run_v2_claimed(&store, req, submission_id, fingerprint)
+            .operator_run_v2_claimed(&store, req, submission_id, fingerprint, managed)
             .await;
         inflight_guard.finish(&res);
         res
@@ -2035,6 +2073,7 @@ impl DaemonServer {
         req: OperatorRunRequest,
         submission_id: Uuid,
         fingerprint: String,
+        managed: bool,
     ) -> Response {
         // Branch 1 & 2: New session (plain or explicit `handoff_from`).
         if req.session_id.is_none() {
@@ -2056,6 +2095,12 @@ impl DaemonServer {
                             "handoff_from source '{source_id}' was not found as a task or session"
                         ),
                     });
+                }
+                for source in turn.iter().map(|t| &t.contract).chain(sess.iter().map(|s| &s.contract_template)) {
+                    contract.forbid_standalone_ego |= source.forbid_standalone_ego;
+                    if let Err(err) = source.check_browser_owner(contract.forbid_standalone_ego) {
+                        return Ok(IpcResponse::Error { code: err.code.into(), message: err.detail });
+                    }
                 }
                 let src_task = turn
                     .as_ref()
@@ -2124,7 +2169,7 @@ impl DaemonServer {
         let session_lock = self.operator_session_lock(session_id);
         let _session_guard = session_lock.lock().await;
 
-        let Some(stored_session) = store
+        let Some(mut stored_session) = store
             .load_session(session_id)
             .map_err(|_| Failure::Invalid("store_unavailable"))?
         else {
@@ -2133,6 +2178,12 @@ impl DaemonServer {
                 message: format!("operator session {session_id} not found"),
             });
         };
+
+        let template = &mut stored_session.contract_template;
+        template.forbid_standalone_ego |= managed || req.contract.as_ref().is_some_and(|c| c.forbid_standalone_ego);
+        if let Err(err) = template.check_browser_owner(false) {
+            return Ok(IpcResponse::Error { code: err.code.into(), message: err.detail });
+        }
 
         // R4-01: Re-check idempotency inside `session_lock` in case a concurrent duplicate
         // arrived while we waited for the lock.
@@ -2276,6 +2327,10 @@ impl DaemonServer {
         // back to an earlier model.
         let will_queue = active_task.is_some();
         let next_contract = if let Some(mut contract) = req.contract.clone() {
+            contract.forbid_standalone_ego |= stored_session.contract_template.forbid_standalone_ego;
+            if let Err(err) = contract.check_browser_owner(false) {
+                return Ok(IpcResponse::Error { code: err.code.into(), message: err.detail });
+            }
             if contract.schema_version < OPERATOR_SCHEMA_VERSION_V2 {
                 contract.schema_version = OPERATOR_SCHEMA_VERSION_V2;
             }
@@ -2363,6 +2418,9 @@ impl DaemonServer {
             };
             let next_contract = resolved.contract;
             let resolved_resources = normalize_resource_reservations(resolved.resources);
+            if let Err(err) = self.check_operator_resources(&next_contract, &resolved_resources) {
+                return Ok(IpcResponse::Error { code: err.code.into(), message: err.detail });
+            }
             let queued_task_id = req.task_id.unwrap_or_else(Uuid::new_v4);
             let write_domain_epochs: Vec<(divekit_contract::PhysicalDomainKey, u64)> =
                 resolved_resources

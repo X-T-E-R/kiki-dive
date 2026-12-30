@@ -86,8 +86,30 @@ pub struct UplinkProgressPage {
     pub finished: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LifecycleMode {
+    #[default]
+    Standalone,
+    Managed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceOwnerMode {
+    #[default]
+    Owner,
+    Attached,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
+    #[serde(default)]
+    pub lifecycle_mode: LifecycleMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_owner_mode: Option<DeviceOwnerMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authoritative_device_runtime_instance: Option<String>,
     pub session: ControlStatus,
     pub grant_owner: Option<GrantOwner>,
     #[serde(default)]
@@ -135,7 +157,7 @@ pub struct DaemonStatus {
     /// Capabilities advertised by the mounted `divekit-devices` sub-endpoint.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub device_capabilities: Vec<String>,
-    /// Stable runtime instance UUID shared between Form B daemon and `divekit-devices`.
+    /// Device UUID, which can differ from the resident instance nonce while attached.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_instance_id: Option<String>,
     /// Host process role serving this resident daemon (e.g. `"desktop_gui"` or `"cli_daemon"`).
@@ -164,6 +186,8 @@ pub struct HostIdentityInfo {
 /// same owner process as [`crate::daemon::DaemonServer`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceIpcAdvertisedInfo {
+    #[serde(default)]
+    pub owner_mode: DeviceOwnerMode,
     pub endpoint: String,
     pub protocol_version: u32,
     #[serde(default)]

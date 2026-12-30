@@ -83,6 +83,24 @@ if (checkOnly) {
 }
 
 const { DIVE_SETTINGS_SCHEMA, definitions } = await import('../lib/definitions.mjs');
+const { stat } = await import('node:fs/promises');
+
+const MAX_TOOLS_JSON_UTF8_BYTES = 15_600;
+const MAX_PANEL_HTML_BYTES = 262_144;
+
+async function assertInRepoBudgets(targetManifest) {
+  for (const panel of targetManifest['x-kiki'].panels) {
+    if (Object.hasOwn(panel, 'icon')) throw new Error('Use rail.icon instead of panel.icon for a pinned workspace panel.');
+  }
+  const toolsBytes = Buffer.byteLength(JSON.stringify(targetManifest['x-kiki']?.tools ?? []), 'utf8');
+  if (toolsBytes > MAX_TOOLS_JSON_UTF8_BYTES) {
+    throw new Error(`x-kiki.tools UTF-8 size ${toolsBytes} B exceeds budget ${MAX_TOOLS_JSON_UTF8_BYTES} B.`);
+  }
+  const panelStat = await stat(path.join(pluginRoot, 'panel.html'));
+  if (panelStat.size > MAX_PANEL_HTML_BYTES) {
+    throw new Error(`panel.html size ${panelStat.size} B exceeds Kiki host limit ${MAX_PANEL_HTML_BYTES} B.`);
+  }
+}
 
 const text = await readFile(manifestPath, 'utf8');
 const manifest = JSON.parse(text);
@@ -101,6 +119,8 @@ if (checkOnly) {
     );
     process.exit(1);
   }
+  await assertInRepoBudgets(current);
 } else {
+  await assertInRepoBudgets(manifest);
   await writeFile(manifestPath, next, 'utf8');
 }

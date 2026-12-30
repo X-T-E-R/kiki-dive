@@ -979,13 +979,27 @@ export const DIVE_SETTINGS_SCHEMA = {
       cliBinaryPath: {
         type: 'string',
         title: 'kikidive CLI binary path',
-        description: 'Optional explicit path to the kikidive executable used by dive_run (advanced; auto-detected from PATH or ~/.kikidive/bin when empty).',
+        description: 'Optional explicit path to the kikidive executable (overrides bundled/managed runtime; explicit broken path fails loudly without falling back to PATH).',
         default: '',
         advanced: true,
         localizations: {
           'zh-CN': {
             title: 'kikidive CLI 路径',
-            description: '可选的 kikidive 二进制路径，供 dive_run 长链路视觉任务调用（留空时自动探测 PATH 与 ~/.kikidive/bin）。',
+            description: '可选的显式 kikidive 二进制路径（优先级高于随包与受管安装；若显式路径无效将直接报错而不会静默回退到 PATH）。',
+          },
+        },
+      },
+      managedCliBinaryPath: {
+        type: 'string',
+        title: 'Managed kikidive runtime binary path',
+        description: 'Managed kikidive executable installed by Kiki prerequisite installer (never overwrites user cliBinaryPath).',
+        default: '',
+        hidden: true,
+        advanced: true,
+        localizations: {
+          'zh-CN': {
+            title: 'Kiki 受管 kikidive 运行时路径',
+            description: '由 Kiki 依赖安装通道自动维护的 kikidive 可执行文件路径（绝不覆写用户显式设置的 cliBinaryPath）。',
           },
         },
       },
@@ -1089,6 +1103,9 @@ export function normalizeDiveSettings(raw = {}) {
   const cliBinaryPath = typeof src.cliBinaryPath === 'string' && src.cliBinaryPath.trim()
     ? src.cliBinaryPath.trim()
     : '';
+  const managedCliBinaryPath = typeof src.managedCliBinaryPath === 'string' && src.managedCliBinaryPath.trim()
+    ? src.managedCliBinaryPath.trim()
+    : '';
   const parseOptionalNonNegativeMs = (val) => {
     if (val === undefined || val === null || val === '') return undefined;
     const num = Number(val);
@@ -1109,6 +1126,7 @@ export function normalizeDiveSettings(raw = {}) {
     driverBackend,
     bridgeBinaryPath,
     cliBinaryPath,
+    managedCliBinaryPath,
     defaultMaxWidth,
     operationMode,
     autoYield,

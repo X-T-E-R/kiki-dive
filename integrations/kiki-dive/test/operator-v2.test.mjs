@@ -2851,7 +2851,11 @@ if (argv.includes('daemon') && argv.includes('start')) {
   s.daemonStartCount += 1;
   s.daemonOnline = true;
   writeState(s);
-  process.stdout.write(JSON.stringify({ ok: true, running: true }) + '\\n');
+  process.stdout.write(JSON.stringify({ runtime_instance: 'main', lifecycle_mode: 'standalone', authoritative_device_runtime_instance: process.env.DEVICE_ID }) + '\\n');
+  process.exit(0);
+}
+if (argv.includes('daemon') && argv.includes('status')) {
+  process.stdout.write(JSON.stringify({ status: { instance: { nonce: 'main' }, lifecycle_mode: 'standalone', operator_capabilities: ['managed_browser_owner.v1'], authoritative_device_runtime_instance: process.env.DEVICE_ID } }) + '\\n');
   process.exit(0);
 }
 
@@ -2896,6 +2900,9 @@ process.exit(2);
     }),
     clientName: 'kiki-dive',
   });
+  const { makeUniqueEndpoint, startRealRustDeviceServer, writeRuntimeDiscoveryFile } = await import('./rust-server.mjs');
+  const endpoint = makeUniqueEndpoint(workDir);
+  const rust = await startRealRustDeviceServer({ endpoint });
 
   const service = createDiveService({
     localDriver: createFakeLocalDriver(),
@@ -2909,7 +2916,7 @@ process.exit(2);
     cliSpawnProcess: (_exe, args, opts) => spawn(process.execPath, [fakeCliScript, ...args], {
       ...opts,
       shell: false,
-      env: { ...opts?.env, PHONE_TEST_STATE: statePath },
+      env: { ...opts?.env, PHONE_TEST_STATE: statePath, DEVICE_ID: rust.runtimeInstance },
     }),
   });
 
@@ -2953,7 +2960,10 @@ process.exit(2);
       'Cached phone must appear in subsequent dive_targets(list)',
     );
 
-    // 11d. Cold dive_run targeting phone:demo_phone_01 auto-launches daemon via `daemon start --json` and retries successfully
+    // Device discovery is now live; reuse the instance started by refresh.
+    await writeRuntimeDiscoveryFile(path.join(workDir, 'nonexistent-device-runtime.json'), {
+      endpoint, runtimeInstance: rust.runtimeInstance, pid: rust.pid, hostToken: 'isolated-host-tok',
+    });
     const runRes = await service.executeTool('dive_run', {
       contract: makeV2Contract({ target: 'phone:demo_phone_01' }),
       detach: true,
@@ -2966,6 +2976,7 @@ process.exit(2);
     void spawnLogPath;
   } finally {
     await service.dispose();
+    await rust.close();
     await rm(workDir, { recursive: true, force: true });
   }
 });
@@ -3085,6 +3096,10 @@ if (argv.includes('mcp')) {
         });
         return;
       }
+      if (currentMode === 'browser_owned_by_kiki_host' || currentMode === 'attached_owner_write_requires_device_ipc') {
+        send({ jsonrpc: '2.0', id: req.id, error: { code: -32602, message: currentMode + ': rejected by managed daemon' } });
+        return;
+      }
       if (currentMode === 'bad_params') {
         send({
           jsonrpc: '2.0',
@@ -3175,6 +3190,16 @@ if (argv.includes('mcp')) {
     assert.equal(badParams.body.error, 'invalid_request');
     assert.equal(badParams.body.admitted, false);
     assert.match(badParams.body.detail, /missing field 'goal'/);
+
+    for (const code of ['browser_owned_by_kiki_host', 'attached_owner_write_requires_device_ipc']) {
+      const rejected = await runCase(code, 'dive_run', { detach: true, contract: {
+        schema_version: 2, goal: 'Inspect', mode: 'observe', tools: ['browser'],
+        acceptance_criteria: [{ id: 'ok', description: 'Checked' }],
+      } });
+      assert.equal(rejected.isError, true);
+      assert.equal(rejected.body.error, code);
+      assert.equal(rejected.body.admitted, false);
+    }
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }

@@ -145,6 +145,9 @@ fn collect_byok_candidates(
     config: &AppConfig,
     store: &EnvAndFileKeyStore,
 ) -> (Vec<ByokCandidate>, Vec<String>) {
+    if !cua_brain::turn_engine::turn_engine_available() {
+        return (Vec::new(), vec!["EngineUnavailable".into()]);
+    }
     let catalog = Catalog::builtin();
     let mut entries: Vec<ByokCandidate> = Vec::new();
     let mut reasons: Vec<String> = Vec::new();
@@ -397,7 +400,7 @@ pub(crate) async fn discover_with_runtime(
     // Supports either a single explicit `provider` or omitted `provider` (concurrent refresh
     // across all valid configured BYOK providers), coalescing only simultaneous in-flight probes
     // with zero artificial cooldown window.
-    if req.refresh {
+    if req.refresh && cua_brain::turn_engine::turn_engine_available() {
         let target_providers: Vec<String> = if let Some(pid_raw) = req
             .provider
             .as_deref()
@@ -534,7 +537,9 @@ pub(crate) async fn discover_with_runtime(
             default_reasoning_effort: default_byok.and_then(|c| c.route.reasoning_effort.clone()),
             model_list_complete: true,
             unavailable_reason: (!byok_available).then(|| {
-                if byok_candidates.is_empty() {
+                if !cua_brain::turn_engine::turn_engine_available() {
+                    "EngineUnavailable".to_owned()
+                } else if byok_candidates.is_empty() {
                     "no_byok_provider_configured".to_owned()
                 } else {
                     "byok_credential_missing".to_owned()
@@ -1016,6 +1021,15 @@ pub(crate) async fn discover_with_runtime(
         });
     }
 
+    if !cua_brain::turn_engine::turn_engine_available() {
+        for tool in &mut all_tools {
+            tool.engines.retain(|e| *e != OperatorEngine::Byok);
+            if tool.engines.is_empty() {
+                tool.available = false;
+                tool.blocked_reason.get_or_insert_with(|| "EngineUnavailable".into());
+            }
+        }
+    }
     let mut base = DiscoverResponse {
         protocol_version: OPERATOR_PROTOCOL_VERSION,
         supported_versions: OPERATOR_SUPPORTED_VERSIONS.to_vec(),
@@ -1171,6 +1185,8 @@ pub(crate) fn resolve_operator_binding(
     contract: &OperatorTaskContract,
     has_skydive_factory: bool,
 ) -> Result<ResolvedOperatorBinding, OperatorStartError> {
+    contract.check_browser_owner(false)
+        .map_err(|err| OperatorStartError::new(err.code, err.detail))?;
     let store = credential_store_for_config(config_path);
     let (byok_candidates, _) = collect_byok_candidates(config, &store);
     let sky_ok = skydive_available(config, has_skydive_factory);
@@ -1214,6 +1230,9 @@ pub(crate) fn resolve_operator_binding(
         ));
     }
     let must_byok = hard_must_byok || (!must_skydive && !contract.skills.is_empty());
+    if must_byok && !cua_brain::turn_engine::turn_engine_available() {
+        return Err(OperatorStartError::new("engine_unavailable", "EngineUnavailable: no BYOK turn engine is compiled into this daemon"));
+    }
 
     let cost_cap = contract
         .budget
@@ -1902,6 +1921,40 @@ mod tests {
 
         fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DeviceError>> {
             Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn operator_discovery_distinguishes_byok_turn_engine_from_protocol_v2() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = AppConfig::from_toml_str(r#"
+            version = 1
+            local_only = true
+            [providers.local]
+            kind = "openai-compat"
+            model = "gpt-4o"
+            endpoint = "http://127.0.0.1:9999/v1"
+            [routing]
+            brain = "local"
+        "#).unwrap();
+        let summary = discover_with_runtime(
+            cfg, dir.path().join("config.toml"), dir.path().join("test.ipc"),
+            DiscoverRequest {
+                scope: DiscoverScope::Summary,
+                topic: None, engine: None, provider: None, target: None,
+                refresh: false, cursor: None, limit: None,
+            },
+            false, Some(divekit_devices::DeviceRuntime::new_in_memory()),
+            Some(dir.path().to_path_buf()),
+        ).await.unwrap();
+        assert!(summary.supported_versions.contains(&2));
+        let byok = summary.engines.iter().find(|e| e.engine == OperatorEngine::Byok).unwrap();
+        if cfg!(feature = "engine-zenpi") {
+            assert_eq!(byok.default_model.as_deref(), Some("gpt-4o"));
+        } else {
+            assert!(!byok.available);
+            assert_eq!(byok.unavailable_reason.as_deref(), Some("EngineUnavailable"));
+            assert!(byok.default_model.is_none());
         }
     }
 

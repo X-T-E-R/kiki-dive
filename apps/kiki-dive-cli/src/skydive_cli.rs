@@ -106,7 +106,7 @@ pub const SKYDIVE_DIRECT_ENDPOINT_ENV: &str = "RUSTCUA_SKYDIVE_DIRECT_ENDPOINT";
 pub const SKYDIVE_OAUTH_TOKEN_ENV: &str = "SKYDIVE_OAUTH_TOKEN";
 /// Async readiness hook invoked after connect validation and before E1 use.
 pub(crate) type E1ReadyHook =
-    Arc<dyn Fn() -> SessionFuture<'static, Result<(), Error>> + Send + Sync>;
+    Arc<dyn Fn() -> SessionFuture<'static, Result<Option<kiki_dive_runtime::daemon::ipc::AttachLease>, Error>> + Send + Sync>;
 /// Module providing the Skydive client implementation.
 pub const SKYDIVE_CLIENT_MODULE: &str = "cua_brain::skydive";
 /// E1 lease TTL requested for Skydive sessions.
@@ -2644,10 +2644,11 @@ async fn run_session(
     };
     let needs_local_desktop_input = needs_local_desktop_capture && runtime.desktop_input_enabled;
 
+    let _lease;
     let (discovered_monitors, active_monitor_id, bounds, max_frame_width, max_frame_height) =
         if needs_local_desktop_capture {
             if let Some(e1_ready) = &e1_ready {
-                e1_ready().await?;
+                _lease = e1_ready().await?;
             }
             let probe_client = E1Client::new(options.ipc_endpoint.clone());
             let probe_fut = probe_authorized_display(

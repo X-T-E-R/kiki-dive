@@ -103,28 +103,144 @@ jobs:
           name: release-${{ matrix.target }}
           path: ${{ matrix.archive }}
 
+  build-neutral:
+    name: Build Neutral ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Engine-neutral release line (--no-default-features: zero zenpi, zero voice-hub DLLs)
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            archive: kikidive-neutral-x86_64-unknown-linux-gnu.tar.gz
+            bin: kikidive
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: kikidive-neutral-aarch64-unknown-linux-gnu.tar.gz
+            bin: kikidive
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: kikidive-neutral-aarch64-apple-darwin.tar.gz
+            bin: kikidive
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            archive: kikidive-neutral-x86_64-apple-darwin.tar.gz
+            bin: kikidive
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: kikidive-neutral-x86_64-pc-windows-msvc.zip
+            bin: kikidive.exe
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: neutral-${{ matrix.target }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Match the macOS deployment target for Rust and Objective-C
+        if: runner.os == 'macOS'
+        run: echo "MACOSX_DEPLOYMENT_TARGET=11.0" >> "$GITHUB_ENV"
+
+      - name: Build engine-neutral release binary
+        run: cargo build --release --locked -p kiki-dive-cli --bin kikidive --no-default-features --target ${{ matrix.target }}
+
+      - name: Stage neutral bundle (<version>/<target>) on Unix
+        if: runner.os != 'Windows'
+        run: |
+          set -eu
+          rm -rf dist-neutral scrcpy-stage
+          python3 scripts/stage-scrcpy.py scrcpy-stage
+          node scripts/stage-neutral-release.mjs \
+            --stage \
+            --target "${{ matrix.target }}" \
+            --bin "target/${{ matrix.target }}/release/${{ matrix.bin }}" \
+            --scrcpy-dir scrcpy-stage \
+            --out dist-neutral
+          (cd dist-neutral && tar -czf "../${{ matrix.archive }}" *)
+
+      - name: Stage neutral bundle (<version>/<target>) on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path dist-neutral) { Remove-Item -Recurse -Force dist-neutral }
+          if (Test-Path scrcpy-stage) { Remove-Item -Recurse -Force scrcpy-stage }
+          python scripts/stage-scrcpy.py scrcpy-stage
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to stage scrcpy assets' }
+          node scripts/stage-neutral-release.mjs `
+            --stage `
+            --target "${{ matrix.target }}" `
+            --bin "target/${{ matrix.target }}/release/${{ matrix.bin }}" `
+            --scrcpy-dir scrcpy-stage `
+            --out dist-neutral
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to stage engine-neutral Windows bundle' }
+          $stageItems = @(Get-ChildItem -LiteralPath dist-neutral | ForEach-Object { $_.FullName })
+          Compress-Archive -Path $stageItems -DestinationPath "${{ matrix.archive }}" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-neutral-${{ matrix.target }}
+          path: ${{ matrix.archive }}
+
   publish:
-    needs: build
+    needs: [build, build-neutral]
     runs-on: ubuntu-latest
     permissions:
       contents: write
 
     steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
 
-      - name: Compute SHA256SUMS
+      - name: Package co-sourced kiki-dive plugin ZIP and compute digest manifests
         run: |
-          cd artifacts
-          sha256sum kikidive-* > SHA256SUMS
+          set -eu
+          node integrations/kiki-dive/scripts/build-panel.mjs --check
+          cargo fetch --locked
+          node integrations/kiki-dive/scripts/sync-manifest.mjs --check
+          PLUGIN_VER=$(node -e "console.log(JSON.parse(require('fs').readFileSync('integrations/kiki-dive/kimi.plugin.json','utf8')).version)")
+          rm -rf dist-plugin
+          node scripts/stage-neutral-release.mjs --stage-plugin --out dist-plugin
+          (cd dist-plugin && zip -r "../artifacts/kiki-dive-plugin-v${PLUGIN_VER}.zip" kiki-dive)
+          (
+            cd artifacts
+            full_files=$(ls kikidive-* | grep -v '^kikidive-neutral-' || true)
+            if [ -n "$full_files" ]; then
+              sha256sum $full_files > SHA256SUMS
+            fi
+          )
+          node scripts/stage-neutral-release.mjs \
+            --index \
+            --artifacts-dir artifacts \
+            --out-manifest artifacts/neutral-assets-manifest.json \
+            --out-sums artifacts/SHA256SUMS-neutral
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
             artifacts/kikidive-*
+            artifacts/kiki-dive-plugin-*.zip
             artifacts/SHA256SUMS
+            artifacts/SHA256SUMS-neutral
+            artifacts/neutral-assets-manifest.json
           generate_release_notes: true
           prerelease: false

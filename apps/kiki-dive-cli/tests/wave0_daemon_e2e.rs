@@ -57,12 +57,7 @@ fn unique_pipe(label: &str) -> PathBuf {
     }
 }
 
-fn spawn_isolated_daemon(
-    home: &Path,
-    lock_dir: &Path,
-    config_path: Option<&Path>,
-    endpoint: &Path,
-) -> ProcessGuard {
+fn isolated_cli(home: &Path, lock_dir: &Path, config_path: Option<&Path>, endpoint: &Path) -> Command {
     let bin = env!("CARGO_BIN_EXE_kikidive");
     let mut cmd = Command::new(bin);
     // F11: Isolate ALL real config/state/lock roots so tests NEVER touch user's real `.kikidive`.
@@ -73,16 +68,12 @@ fn spawn_isolated_daemon(
     if let Some(cfg) = config_path {
         cmd.args(["--config", cfg.to_str().expect("utf8 cfg")]);
     }
-    cmd.args([
-        "--ipc-endpoint",
-        endpoint.to_str().expect("utf8 pipe"),
-        "daemon",
-        "run",
-        "--headless",
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::piped());
+    cmd.arg("--ipc-endpoint").arg(endpoint)
+        .env_remove("KIKI_DIVE_DEVICE_RUNTIME_FILE")
+        .env_remove("KIKI_DIVE_FORBID_STANDALONE_EGO")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
 
     #[cfg(windows)]
     {
@@ -91,7 +82,18 @@ fn spawn_isolated_daemon(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let child = cmd.spawn().expect("spawn built kikidive binary");
+    cmd
+}
+
+fn spawn_isolated_daemon(
+    home: &Path,
+    lock_dir: &Path,
+    config_path: Option<&Path>,
+    endpoint: &Path,
+) -> ProcessGuard {
+    let child = isolated_cli(home, lock_dir, config_path, endpoint)
+        .args(["daemon", "run", "--headless"])
+        .spawn().expect("spawn built kikidive binary");
     ProcessGuard { child }
 }
 
@@ -144,6 +146,265 @@ async fn shutdown_and_verify_exit(
         es.success(),
         "kikidive daemon ({label}) must exit with status 0, got {es}"
     );
+}
+
+#[tokio::test]
+async fn managed_mcp_peer_cannot_opt_back_into_standalone_ego() {
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    let locks = dir.path().join("locks");
+    std::fs::create_dir_all(&locks).unwrap();
+    let pipe = unique_pipe("managed-mcp");
+    let mut daemon = spawn_isolated_daemon(dir.path(), &locks, None, &pipe);
+    let ipc = LocalIpcClient::new(&pipe);
+    wait_daemon_ready("managed-mcp", &mut daemon, &ipc).await;
+    let mut cmd = isolated_cli(dir.path(), &locks, None, &pipe);
+    cmd.arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut mcp = tokio::process::Command::from(cmd).kill_on_drop(true).spawn().unwrap();
+    let mut output = BufReader::new(mcp.stdout.take().unwrap()).lines();
+    let mut input = mcp.stdin.take().unwrap();
+    let exchange = async {
+        let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":"2025-06-18","capabilities":{},
+            "clientInfo":{"name":"kiki-dive-operator","version":"2.0.0"}
+        }});
+        input.write_all(format!("{init}\n").as_bytes()).await.unwrap();
+        let reply = output.next_line().await.unwrap().unwrap();
+        assert!(serde_json::from_str::<serde_json::Value>(&reply).unwrap()["result"].is_object());
+        let ready = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+        input.write_all(format!("{ready}\n").as_bytes()).await.unwrap();
+        for version in [1, 2] {
+            let run = json!({"jsonrpc":"2.0","id":version+1,"method":"tools/call","params":{
+                "name":"operator_run","arguments":{"forbid_standalone_ego":false,"contract":{
+                    "schema_version": version,"goal":"inspect","mode":"observe","tools":["browser"],
+                    "acceptance_criteria":[{"id":"ok","description":"inspected"}]
+                }}
+            }});
+            input.write_all(format!("{run}\n").as_bytes()).await.unwrap();
+            let reply = output.next_line().await.unwrap().unwrap();
+            assert!(reply.contains("browser_owned_by_kiki_host"), "{reply}");
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(12), exchange).await.unwrap();
+    drop(input);
+    assert!(tokio::time::timeout(Duration::from_secs(5), mcp.wait()).await.unwrap().unwrap().success());
+    shutdown_and_verify_exit("managed-mcp", &mut daemon, &ipc).await;
+
+    // Cold managed MCP startup must keep its own lease between tool calls.
+    let mut cmd = isolated_cli(dir.path(), &locks, None, &pipe);
+    cmd.env("KIKI_DIVE_FORBID_STANDALONE_EGO", "1")
+        .env("KIKIDIVE_MANAGED_GRACE_MS", "800")
+        .arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut mcp = tokio::process::Command::from(cmd).kill_on_drop(true).spawn().unwrap();
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            if let Ok(IpcResponse::Status(status)) = ipc.request(IpcRequest::Status).await {
+                assert_eq!(status.lifecycle_mode, kiki_dive_runtime::daemon::LifecycleMode::Managed);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(ipc.request(IpcRequest::Status).await.is_ok());
+    mcp.kill().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while ipc.request(IpcRequest::Status).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.unwrap();
+}
+
+async fn receipt(child: &mut tokio::process::Child) -> serde_json::Value {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(20), reader.read_line(&mut line)).await.unwrap().unwrap();
+    if line.is_empty() {
+        let mut stderr = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).await.unwrap();
+        panic!("CLI failed: {stderr}");
+    }
+    serde_json::from_str(&line).unwrap()
+}
+
+#[tokio::test]
+async fn managed_zero_grace_reconnect_when_previous_owner_exits_between_status_and_attach() {
+    use divekit_local_ipc::{LocalListener, MAX_REQUEST, MAX_RESPONSE, receive_raw, send_raw, receive_msgpack};
+    use kiki_dive_runtime::daemon::ipc::IpcWireRequest;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let locks = home.join("locks");
+    std::fs::create_dir_all(&locks).unwrap();
+    let discovery = home.join("run/device-ipc.runtime.json");
+    let start = |pipe: &Path| {
+        let mut cmd = isolated_cli(home, &locks, None, pipe);
+        cmd.env("KIKIDIVE_MANAGED_GRACE_MS", "0")
+            .env("KIKI_DIVE_DEVICE_RUNTIME_FILE", &discovery)
+            .args(["--json", "daemon", "start", "--managed", "--lease"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped());
+        tokio::process::Command::from(cmd).kill_on_drop(true).spawn().unwrap()
+    };
+    let backend = unique_pipe("zero-backend");
+    let public = unique_pipe("zero-public");
+    let mut first = start(&backend);
+    let initial = receipt(&mut first).await;
+    assert_eq!(initial["started_by_caller"], true);
+    let previous = LocalIpcClient::new(&backend);
+    let IpcResponse::Status(status) = previous.request(IpcRequest::Status).await.unwrap() else { panic!() };
+    let meta = status.instance.unwrap();
+    let mut ingress = LocalListener::bind(public.clone(), &meta).unwrap();
+    let mut second = start(&public);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        // Forward the actual first owner's status byte-for-byte, then hold the
+        // next frame at the transport boundary until that owner has exited.
+        let mut probe = ingress.accept().await.unwrap();
+        let mut upstream = divekit_local_ipc::connect(&backend).await.unwrap();
+        let bytes = receive_raw(&mut probe, MAX_REQUEST).await.unwrap();
+        send_raw(&mut upstream, &bytes, MAX_REQUEST).await.unwrap();
+        let reply = receive_raw(&mut upstream, MAX_RESPONSE).await.unwrap();
+        send_raw(&mut probe, &reply, MAX_RESPONSE).await.unwrap();
+        drop(probe);
+        let mut pending = ingress.accept().await.unwrap();
+        let wire: IpcWireRequest = receive_msgpack(&mut pending, MAX_REQUEST).await.unwrap();
+        assert_eq!(wire.request, IpcRequest::AttachLease { runtime_instance: meta.nonce });
+        drop(first.stdin.take());
+        assert!(first.wait().await.unwrap().success());
+        while discovery.exists() || previous.request(IpcRequest::Status).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        drop(ingress);
+        drop(pending);
+    }).await.expect("intercept attach and retire the previous owner");
+    let next = receipt(&mut second).await;
+    assert_eq!(next["started_by_caller"], true);
+    assert_eq!(next["lifecycle_mode"], "managed");
+    assert_ne!(next["runtime_instance"], initial["runtime_instance"]);
+    let live = LocalIpcClient::new(&public);
+    let IpcResponse::Status(status) = live.request(IpcRequest::Status).await.unwrap() else { panic!() };
+    assert_eq!(status.instance.unwrap().nonce.to_string(), next["runtime_instance"]);
+    assert!(discovery.exists());
+    drop(second.stdin.take());
+    assert!(tokio::time::timeout(Duration::from_secs(4), second.wait()).await.unwrap().unwrap().success());
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while discovery.exists() || live.request(IpcRequest::Status).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("zero grace must apply immediately after detach, not before first attach");
+}
+
+#[tokio::test]
+async fn managed_daemon_concurrent_launch_eof_pin_and_standalone_detach() {
+    use kiki_dive_runtime::daemon::{DeviceOwnerMode, LifecycleMode};
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let locks = dir.path().join("locks");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&locks).unwrap();
+    let pipe = unique_pipe("managed");
+    let client = LocalIpcClient::new(&pipe);
+    let discovery = home.join("run/device-ipc.runtime.json");
+    let start = || {
+        let mut cmd = isolated_cli(&home, &locks, None, &pipe);
+        cmd.env("KIKIDIVE_MANAGED_GRACE_MS", "800")
+            .env("KIKI_DIVE_DEVICE_RUNTIME_FILE", &discovery)
+            .args(["--json", "daemon", "start", "--managed", "--lease"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped());
+        tokio::process::Command::from(cmd).kill_on_drop(true).spawn().unwrap()
+    };
+    let mut one = start();
+    let mut two = start();
+    let (a, b) = tokio::join!(receipt(&mut one), receipt(&mut two));
+    assert_ne!(a["started_by_caller"].as_bool().unwrap(), b["started_by_caller"].as_bool().unwrap());
+    assert_eq!(a["pid"], b["pid"]);
+    assert_eq!(a["runtime_instance"], b["runtime_instance"]);
+    assert_eq!(a["lifecycle_mode"], "managed");
+    assert_eq!(a["build_version"], env!("CARGO_PKG_VERSION"));
+    let nonce = Uuid::parse_str(a["runtime_instance"].as_str().unwrap()).unwrap();
+    assert!(client.attach_lease(Uuid::new_v4()).await.is_err());
+    assert!(discovery.is_file());
+    one.kill().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let IpcResponse::Status(status) = client.request(IpcRequest::Status).await.unwrap() else { panic!() };
+    assert_eq!(status.lifecycle_mode, LifecycleMode::Managed);
+    assert_eq!(status.device_owner_mode, Some(DeviceOwnerMode::Owner));
+    assert_eq!(status.instance.unwrap().nonce, nonce);
+    assert_eq!(status.build_version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+    assert_eq!(status.device_ipc_endpoint.unwrap(), a["device_endpoint"]);
+    let dev = DeviceIpcClient::new(PathBuf::from(a["device_endpoint"].as_str().unwrap()));
+    let ack = dev.handshake("managed-e2e", vec!["catalog.snapshot.l0".into()]).await.unwrap();
+    assert_eq!(ack.runtime_instance.to_string(), a["authoritative_device_runtime_instance"]);
+    dev.snapshot(Default::default()).await.unwrap();
+    let cli = |args: &[&str], managed: bool| {
+        let mut cmd = isolated_cli(&home, &locks, None, &pipe);
+        cmd.arg("--json").args(args).stdout(Stdio::piped());
+        if managed {
+            cmd.env("KIKI_DIVE_FORBID_STANDALONE_EGO", "1");
+        }
+        let output = cmd.output().unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|_| panic!("{args:?}: {output:?}"));
+        if value["error"] == "browser_owned_by_kiki_host" {
+            assert_eq!(output.status.code(), Some(5));
+        }
+        (output.status.success(), value)
+    };
+    let (ok, view) = cli(&["daemon", "status"], false);
+    assert!(ok);
+    assert_eq!(view["status"]["build_version"], env!("CARGO_PKG_VERSION"));
+    let task = home.join("operator.json");
+    let args = ["operator", "--no-auto-launch", "run", "--task", task.to_str().unwrap(), "--detach"];
+    let mut input = serde_json::json!({"contract": {
+        "schema_version": 2, "mode": "observe", "goal": "inspect", "engine": "byok",
+        "tools": ["browser"], "acceptance_criteria": [{"id": "ok", "description": "checked"}]
+    }});
+    std::fs::write(&task, input.to_string()).unwrap();
+    for (ok, rejection) in [cli(&args, true), cli(&["run", "--headless", "--prompt", "inspect"], true)] {
+        assert!(!ok);
+        assert_eq!(rejection["error"], "browser_owned_by_kiki_host", "{rejection}");
+        assert_eq!(rejection["admitted"], false);
+    }
+    input["forbid_standalone_ego"] = true.into();
+    std::fs::write(&task, input.to_string()).unwrap();
+    assert_eq!(cli(&args, false).1["error"], "browser_owned_by_kiki_host");
+    if !cfg!(feature = "engine-zenpi") {
+        assert!(status.operator_versions.contains(&2));
+        assert!(!status.operator_capabilities.iter().any(|s| s == "byok_cross_target"));
+        input["contract"]["tools"] = serde_json::json!([]);
+        std::fs::write(&task, input.to_string()).unwrap();
+        let (ok, rejection) = cli(&args, true);
+        assert!(!ok);
+        assert_eq!(rejection["error"], "engine_unavailable", "{rejection}");
+        assert!(rejection["detail"].as_str().unwrap().contains("EngineUnavailable"));
+    }
+    let mut gui_link = client.subscribe_control_state(true).await.unwrap();
+    assert!(gui_link.recv().await.is_some());
+    drop(two.stdin.take());
+    assert!(tokio::time::timeout(Duration::from_secs(4), two.wait()).await.unwrap().unwrap().success());
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(client.request(IpcRequest::Status).await.is_ok());
+    drop(gui_link);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while discovery.exists() || client.request(IpcRequest::Status).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.expect("last EOF should stop both endpoints and remove discovery");
+    assert!(dev.handshake("managed-e2e", vec!["catalog.snapshot.l0".into()]).await.is_err());
+
+    let mut standalone = spawn_isolated_daemon(&home, &locks, None, &pipe);
+    let status = wait_daemon_ready("standalone", &mut standalone, &client).await;
+    assert_eq!(status.lifecycle_mode, LifecycleMode::Standalone);
+    assert!(client.attach_lease(nonce).await.is_err());
+    let mut third = start();
+    let c = receipt(&mut third).await;
+    assert_eq!(c["started_by_caller"], false);
+    assert_eq!(c["lifecycle_mode"], "standalone");
+    assert_eq!(c["pid"], standalone.child.id());
+    third.kill().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(client.request(IpcRequest::Status).await.is_ok());
+    shutdown_and_verify_exit("standalone", &mut standalone, &client).await;
 }
 
 #[tokio::test]

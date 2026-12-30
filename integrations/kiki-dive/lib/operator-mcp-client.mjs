@@ -337,11 +337,15 @@ function createOperatorMcpConnection({
       const argv = buildOperatorMcpArgs({ ipcEndpoint, configPath, headless, autoLaunch });
       let proc;
       try {
+        const childEnv = {
+          ...(env && typeof env === 'object' ? env : process.env),
+          KIKI_DIVE_FORBID_STANDALONE_EGO: '1',
+        };
         proc = spawnProcess(binaryPath, argv, {
           stdio: ['pipe', 'pipe', 'pipe'],
           windowsHide: true,
           shell: false,
-          env,
+          env: childEnv,
         });
       } catch (spawnErr) {
         const err = new Error(`Failed to spawn ${binaryPath} mcp: ${spawnErr?.message || String(spawnErr)}`);

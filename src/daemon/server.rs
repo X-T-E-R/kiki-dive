@@ -32,6 +32,9 @@ use tokio_util::sync::CancellationToken;
 
 mod hints;
 mod jobs;
+mod managed;
+
+const ATTACHED_WRITE: &str = "attached_owner_write_requires_device_ipc";
 mod operator_v2;
 use hints::Hints;
 use jobs::Job;
@@ -91,6 +94,7 @@ struct Resident {
         std::sync::Mutex<Option<Arc<dyn Fn(crate::control::CoexistencePolicy) + Send + Sync>>>,
     on_host_session_state: std::sync::Mutex<Option<Arc<dyn Fn(SessionState) + Send + Sync>>>,
     on_host_resume: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    managed: std::sync::OnceLock<(watch::Sender<managed::Activity>, std::time::Duration)>,
     device_ipc_info: std::sync::Mutex<Option<DeviceIpcAdvertisedInfo>>,
     device_capabilities_provider:
         std::sync::Mutex<Option<Arc<dyn Fn() -> Vec<String> + Send + Sync>>>,
@@ -368,6 +372,7 @@ impl DaemonServer {
             on_coexistence_changed: std::sync::Mutex::new(None),
             on_host_session_state: std::sync::Mutex::new(None),
             on_host_resume: std::sync::Mutex::new(None),
+            managed: Default::default(),
             device_ipc_info: std::sync::Mutex::new(None),
             device_capabilities_provider: std::sync::Mutex::new(None),
             host_identity: std::sync::Mutex::new(None),
@@ -545,6 +550,11 @@ impl DaemonServer {
             .device_ipc_info
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(info);
+    }
+
+    fn attached_device_owner(&self) -> bool {
+        self.0.device_ipc_info.lock().unwrap_or_else(|e| e.into_inner())
+            .as_ref().is_some_and(|info| info.owner_mode == DeviceOwnerMode::Attached)
     }
 
     /// Advertise the host executable identity and role on [`DaemonStatus`].
@@ -1900,7 +1910,15 @@ impl DaemonServer {
         let session = self.0.host.status().await?;
         let grant_owner = session.grant_owner;
         let has_operator = self.0.operator_runner.is_some();
+        let device = self.device_ipc_info();
         Ok(DaemonStatus {
+            lifecycle_mode: if self.0.managed.get().is_some() {
+                LifecycleMode::Managed
+            } else {
+                LifecycleMode::Standalone
+            },
+            device_owner_mode: device.as_ref().map(|d| d.owner_mode),
+            authoritative_device_runtime_instance: device.as_ref().map(|d| d.runtime_instance_id.clone()),
             session,
             grant_owner,
             settings: self.0.settings.borrow().clone(),
@@ -1929,7 +1947,7 @@ impl DaemonServer {
                 vec![
                     "discover".into(),
                     "concurrent_resources".into(),
-                    "byok_cross_target".into(),
+                    "managed_browser_owner.v1".into(),
                     "v2_predicates".into(),
                     "sessions".into(),
                     "queue_steer".into(),
@@ -1938,13 +1956,14 @@ impl DaemonServer {
                     "chunked_artifacts".into(),
                     "wait".into(),
                     "nonblocking_mcp".into(),
-                ]
+                ].into_iter().chain(cua_brain::turn_engine::turn_engine_available()
+                    .then(|| "byok_cross_target".into())).collect()
             } else {
                 Vec::new()
             },
             config_path: Some(self.0.config.to_string_lossy().into_owned()),
-            device_ipc_endpoint: self.device_ipc_info().map(|i| i.endpoint),
-            device_protocol_version: self.device_ipc_info().map(|i| i.protocol_version),
+            device_ipc_endpoint: device.as_ref().map(|i| i.endpoint.clone()),
+            device_protocol_version: device.as_ref().map(|i| i.protocol_version),
             device_capabilities: {
                 let provider = self
                     .0
@@ -1955,12 +1974,12 @@ impl DaemonServer {
                 if let Some(p) = provider {
                     p()
                 } else {
-                    self.device_ipc_info()
-                        .map(|i| i.capabilities)
+                    device.as_ref()
+                        .map(|i| i.capabilities.clone())
                         .unwrap_or_default()
                 }
             },
-            runtime_instance_id: self.device_ipc_info().map(|i| i.runtime_instance_id),
+            runtime_instance_id: device.map(|i| i.runtime_instance_id),
             host_kind: self.host_identity().map(|i| i.host_kind),
             host_exe: self.host_identity().and_then(|i| i.host_exe),
             build_version: self.host_identity().and_then(|i| i.build_version),
@@ -2040,6 +2059,9 @@ impl DaemonServer {
             .unwrap_or_else(Into::into)
     }
     async fn run_prompt(&self, owner: GrantOwner, text: String) -> Response {
+        if self.attached_device_owner() {
+            return Err(Failure::Invalid(ATTACHED_WRITE));
+        }
         let origin = match owner {
             GrantOwner::Cli => CommandOrigin::Cli,
             GrantOwner::Tui => CommandOrigin::Tui,
@@ -2168,7 +2190,29 @@ impl DaemonServer {
         use divekit_contract::{
             CoreIpcRequest, CoreIpcResponse, ExecutionReceipt, IpcErrorCode,
         };
+        let _lease = if !matches!(request, CoreIpcRequest::Status) {
+            match self.keep_alive() {
+                Ok(lease) => lease,
+                Err(err) => return CoreIpcResponse::Error {
+                    code: IpcErrorCode::ControlUnavailable, message: err.to_string(),
+                },
+            }
+        } else {
+            None
+        };
         let control = self.control();
+        let writes_device = match &request {
+            CoreIpcRequest::AcquireLease { .. } => true,
+            CoreIpcRequest::Submit { action, .. } => !matches!(action, divekit_contract::CoreAction::Stop),
+            CoreIpcRequest::DesktopDirect { request, .. } => crate::control::desktop_ops::direct_is_mutating(request),
+            _ => false,
+        };
+        if writes_device && self.attached_device_owner() {
+            return CoreIpcResponse::Error {
+                code: IpcErrorCode::Blocked,
+                message: ATTACHED_WRITE.into(),
+            };
+        }
         match request {
             CoreIpcRequest::Status => {
                 let session = match control.status().await {
@@ -2611,6 +2655,9 @@ impl DaemonServer {
                 // so Local `ManualLock` / human takeover / E-stop can NEVER be bypassed.
                 let _local_domain_guard = if !matches!(update, crate::control::Update::Cancelled(_))
                 {
+                    if self.attached_device_owner() {
+                        return Err(Failure::Invalid(ATTACHED_WRITE));
+                    }
                     let holder = format!("ipc-submit:{:?}", owner.unwrap_or(GrantOwner::Cli));
                     match self
                         .try_acquire_domain_with_reclaim(
@@ -2746,9 +2793,25 @@ impl DaemonServer {
             OperatorStart { task_id, contract } => {
                 return self.operator_start(task_id, contract).await;
             }
+            OperatorStartManaged { task_id, mut contract } => {
+                contract.forbid_standalone_ego = true;
+                return self.operator_start(task_id, contract).await;
+            }
+            OperatorControlManaged(control) => {
+                if let super::OperatorControl::Steer { task_id, .. } = &control {
+                    let store = self.operator_store().map_err(|_| Failure::Invalid("store_unavailable"))?;
+                    let turn = store.load_turn(*task_id).map_err(|_| Failure::Invalid("store_unavailable"))?
+                        .ok_or(Failure::Invalid("task_not_found"))?;
+                    if let Err(err) = turn.contract.check_browser_owner(true) {
+                        return Ok(IpcResponse::Error { code: err.code.into(), message: err.detail });
+                    }
+                }
+                return self.operator_control(control).await;
+            }
             OperatorControl(control) => return self.operator_control(control).await,
             OperatorWatch { .. } => return Err(Failure::Invalid("streaming_only")),
-            OperatorRunV2(req) => return self.operator_run_v2(req).await,
+            OperatorRunV2(req) => return self.operator_run_v2(req, false).await,
+            OperatorRunManagedV2(req) => return self.operator_run_v2(req, true).await,
             OperatorControlV2(control) => return self.operator_control_v2(control).await,
             ObserveViewPassive(req) => {
                 let (meta, image) = control.observe_view_passive(req).await?;
@@ -3371,6 +3434,7 @@ impl DaemonServer {
             DeliverySubscribeEvents { .. }
             | ControlSubscribeHotkeys
             | ControlSubscribeState { .. }
+            | AttachLease { .. }
             | ControlShowBrowserRun
             | AudioSubscribeTelemetry
             | VoiceSubscribeEvents

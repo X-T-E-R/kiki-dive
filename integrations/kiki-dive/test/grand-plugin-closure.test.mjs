@@ -1,3 +1,4 @@
+import { panelContext, inputClient, screenFixture } from './panel-client.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
@@ -128,7 +129,7 @@ function makeInjectedRuntime({
             protocol_version: 1,
             runtime_instance: '11111111-2222-4333-8444-555555555555',
             pid: process.pid,
-            capabilities,
+            capabilities: [...capabilities, 'screen.dive_screen_v2'],
           },
         };
       }
@@ -268,7 +269,7 @@ function makeInjectedRuntime({
       }
       return { type: 'error', payload: { code: 'unsupported_op', message: `Unhandled op ${req.op}` } };
     },
-    ...(subscribeScreenImpl ? { subscribeScreen: subscribeScreenImpl } : {}),
+    subscribeScreen: subscribeScreenImpl || screenFixture,
     async dispose() {
       if (typeof disposeImpl === 'function') {
         await disposeImpl();
@@ -376,9 +377,8 @@ test('GP-01 (H1 & H4): input-router Free/Agent first DOWN + key + wheel direct p
   });
   const svc = createDiveService({ deviceRuntimeAdapter: adapter });
   try {
-    const downRes = await svc.handlePanelRequest('action', {
-      targetId: 'phone:SER1',
-      inputEnvelope: {
+    const client = await inputClient(svc, { ...panelContext, panelInstanceId: 'panel-A' }, null, 'phone:SER1');
+    const downRes = await client.send({
         kind: 'pointer_down',
         subscriptionId: 'panel-A',
         norm1000X: 500,
@@ -388,8 +388,7 @@ test('GP-01 (H1 & H4): input-router Free/Agent first DOWN + key + wheel direct p
         softPreempt: true,
         gestureId: 'g-1',
         gesturePhase: 'begin',
-      },
-    }, {}, { fromHumanPanel: true });
+      });
     assert.equal(downRes.ok, true);
     const beginReqs = requests.filter((r) => r.request?.op === 'human_preempt_begin');
     assert.equal(beginReqs.length, 1);
@@ -399,7 +398,7 @@ test('GP-01 (H1 & H4): input-router Free/Agent first DOWN + key + wheel direct p
       'human_preempt_begin wire keys must match Rust DeviceIpcRequest::HumanPreemptBegin',
     );
     assert.equal(beginReqs[0].request.target, 'phone:SER1');
-    assert.equal(beginReqs[0].request.session_id, 'panel-A');
+    assert.match(beginReqs[0].request.session_id, /^panel-A:/);
     assert.equal(typeof beginReqs[0].request.owner_id, 'string');
     assert.ok(beginReqs[0].request.owner_id.length > 0);
     assert.equal(beginReqs[0].request.cause, 'preview_human_preempt');
@@ -408,9 +407,7 @@ test('GP-01 (H1 & H4): input-router Free/Agent first DOWN + key + wheel direct p
     assert.equal(actEnv.lease_epoch, 5, 'First DOWN after preempt must use advanced lease_epoch');
     assert.equal(requests.filter((r) => r.request?.op === 'human_gesture_end').length, 0, 'Continuous gesture must not end before pointer_up');
 
-    const upRes = await svc.handlePanelRequest('action', {
-      targetId: 'phone:SER1',
-      inputEnvelope: {
+    const upRes = await client.send({
         kind: 'pointer_up',
         subscriptionId: 'panel-A',
         norm1000X: 520,
@@ -419,8 +416,7 @@ test('GP-01 (H1 & H4): input-router Free/Agent first DOWN + key + wheel direct p
         leaseEpoch: 5,
         gestureId: 'g-1',
         gesturePhase: 'end',
-      },
-    }, {}, { fromHumanPanel: true });
+      });
     assert.equal(upRes.ok, true);
     const endReqs = requests.filter((r) => r.request?.op === 'human_gesture_end');
     assert.equal(endReqs.length, 1, 'pointer_up must emit op="human_gesture_end"');
@@ -430,7 +426,7 @@ test('GP-01 (H1 & H4): input-router Free/Agent first DOWN + key + wheel direct p
       'human_gesture_end wire keys must match Rust DeviceIpcRequest::HumanGestureEnd (no owner_id/reason)',
     );
     assert.equal(endReqs[0].request.target, 'phone:SER1');
-    assert.equal(endReqs[0].request.session_id, 'panel-A');
+    assert.equal(endReqs[0].request.session_id, beginReqs[0].request.session_id);
     assert.equal(endReqs[0].request.cause, 'pointer_up');
 
     const directEnd = await adapter.humanGestureEnd({
@@ -883,7 +879,7 @@ test('GP-08 (D2): dual caller contexts isolate default target & last frame ref, 
     assert.equal(crossShot.isError, true);
     assert.equal(JSON.parse(crossShot.output).code, 'stale_observation');
 
-    // Session A zoomRelative click(500, 500) must map into Session A's [0..200] crop (x~100, y~100), NOT Session B's [800..1000]!
+    // The Rust mapper owns crop-relative projection. Verify the input and exact attached crop.
     await svc.executeTool('dive_act', {
       targetId: 'local:primary',
       zoomRelative: true,
@@ -891,43 +887,35 @@ test('GP-08 (D2): dual caller contexts isolate default target & last frame ref, 
       actions: [{ kind: 'click', x: 500, y: 500 }],
       observeAfter: false,
     }, { sessionId: 'sess-A' });
-    const lastActStepA = requests.filter((r) => r.request?.op === 'act').at(-1).request.envelope.steps[0];
-    const ax = lastActStepA.point?.x ?? lastActStepA.x;
-    assert.ok(ax >= 90 && ax <= 110, `Expected Session A x~100, got ${ax} (step=${JSON.stringify(lastActStepA)})`);
+    const actA = requests.filter(r => r.request.op === 'act').at(-1).request.envelope;
+    assert.equal(actA.steps[0].x, 500);
+    assert.equal(actA.coordinate_mode, 'normalized1000');
+    assert.equal(actA.frame_ref.transform.crop_bounds.x, 0);
+    assert.equal(actA.frame_ref.transform.crop_bounds.width, 200);
 
     // 3. Dual panel modifier isolation + window_blur bulk clear
     // Panel 1 holds Control on local:primary
-    const p1Mod = await svc.handlePanelRequest('action', {
-      targetId: 'local:primary',
-      inputEnvelope: { kind: 'key_down', subscriptionId: 'panel-1', key: 'Control', code: 'ControlLeft' },
-    }, {}, { fromHumanPanel: true });
+    const panel1 = await inputClient(svc);
+    const panel2 = await inputClient(svc, { ...panelContext, panelInstanceId: 'preview-2' });
+    const p1Mod = await panel1.send({ kind: 'key_down', subscriptionId: 'panel-1', key: 'Control', code: 'ControlLeft' });
     assert.equal(p1Mod.ok, true);
     const p1 = requests.filter((r) => r.request?.op === 'act').at(-1).request.envelope;
     assert.deepEqual(p1.steps, [{ kind: 'key_down', key: 'Control' }]);
 
     // Panel 2 presses 'c' on the SAME local:primary -> MUST receive bare ['c'], NEVER ['Control', 'c']!
-    const p2Key = await svc.handlePanelRequest('action', {
-      targetId: 'local:primary',
-      inputEnvelope: { kind: 'key_down', subscriptionId: 'panel-2', key: 'c', code: 'KeyC' },
-    }, {}, { fromHumanPanel: true });
+    const p2Key = await panel2.send({ kind: 'key_down', subscriptionId: 'panel-2', key: 'c', code: 'KeyC' });
     assert.equal(p2Key.ok, true);
     const p2Step = requests.filter((r) => r.request?.op === 'act').at(-1).request.envelope.steps[0];
     assert.deepEqual(p2Step, { kind: 'key_down', key: 'c' });
     assert.notEqual(requests.filter((r) => r.request?.op === 'act').at(-1).request.envelope.owner_id, p1.owner_id);
 
-    const p1Blur = await svc.handlePanelRequest('action', {
-      targetId: 'local:primary',
-      inputEnvelope: { kind: 'key_up', subscriptionId: 'panel-1', key: 'Control', code: 'ControlLeft', reason: 'window_blur' },
-    }, {}, { fromHumanPanel: true });
+    const p1Blur = await panel1.send({ kind: 'key_up', subscriptionId: 'panel-1', key: 'Control', code: 'ControlLeft', reason: 'window_blur' });
     assert.equal(p1Blur.ok, true);
     const p1BlurStep = requests.filter((r) => r.request?.op === 'act').at(-1).request.envelope.steps[0];
     assert.deepEqual(p1BlurStep, { kind: 'key_up', key: 'Control' });
 
     // Panel 1 pressing 'c' after window_blur sends bare ['c']
-    await svc.handlePanelRequest('action', {
-      targetId: 'local:primary',
-      inputEnvelope: { kind: 'key_down', subscriptionId: 'panel-1', key: 'c', code: 'KeyC' },
-    }, {}, { fromHumanPanel: true });
+    await panel1.send({ kind: 'key_down', subscriptionId: 'panel-1', key: 'c', code: 'KeyC' });
     const p1AfterBlurStep = requests.filter((r) => r.request?.op === 'act').at(-1).request.envelope.steps[0];
     assert.deepEqual(p1AfterBlurStep, { kind: 'key_down', key: 'c' });
   } finally {
@@ -1204,7 +1192,7 @@ test('GP-10 (H1): modifier key_down preempts, regular key_down holds until key_u
               },
             };
           }
-          return { done: true, value: undefined };
+          return new Promise(resolve => opts.signal.addEventListener('abort', () => resolve({ done: true }), { once: true }));
         },
       };
     },
@@ -1220,7 +1208,8 @@ test('GP-10 (H1): modifier key_down preempts, regular key_down holds until key_u
       signal: abortCtrl.signal,
       sendText() {},
       sendBinary() {},
-    }, { panelSessionId: 'panel-sess-gp10' });
+    }, { ...panelContext, panelInstanceId: 'panel-sess-gp10' });
+    const client = await inputClient(service, { ...panelContext, panelInstanceId: 'panel-sess-gp10' }, stream);
     assert.equal(capturedSubscribeRequests.length, 1);
     assert.match(capturedSubscribeRequests[0].sessionId, /^panel-sess-gp10:/);
     assert.equal(capturedSubscribeRequests[0].includeHostToken, true);
@@ -1234,7 +1223,7 @@ test('GP-10 (H1): modifier key_down preempts, regular key_down holds until key_u
 
     // 2) Modifier key_down ("Control") MUST trigger human_preempt_begin (never early-return before begin)
     const modDown = router.handleKeyDown({ key: 'Control', code: 'ControlLeft' });
-    const modDownRes = await service.handlePanelRequest('action', { targetId: 'local:primary', inputEnvelope: modDown.envelope }, {}, { fromHumanPanel: true });
+    const modDownRes = await client.send(modDown.envelope);
     assert.equal(modDownRes.ok, true);
     assert.equal(events.at(-1).step, 'key_down');
     assert.equal(events.filter((e) => e.op === 'begin').length, 1, 'Modifier key_down must call human_preempt_begin');
@@ -1243,30 +1232,30 @@ test('GP-10 (H1): modifier key_down preempts, regular key_down holds until key_u
 
     // Press 'c' while Control is held -> active gesture continues, NO end yet
     const cDown = router.handleKeyDown({ key: 'c', code: 'KeyC' });
-    await service.handlePanelRequest('action', { targetId: 'local:primary', inputEnvelope: cDown.envelope }, {}, { fromHumanPanel: true });
+    await client.send(cDown.envelope);
     assert.equal(events.filter((e) => e.op === 'end').length, 0, 'Regular key_down must NOT pulse-end gesture');
 
     // Release 'c' (Control still held -> gesturePhase === 'active') -> MUST NOT end gesture!
     const cUp = router.handleKeyUp({ key: 'c', code: 'KeyC' });
     assert.equal(cUp.envelope.gesturePhase, 'active');
-    await service.handlePanelRequest('action', { targetId: 'local:primary', inputEnvelope: cUp.envelope }, {}, { fromHumanPanel: true });
+    await client.send(cUp.envelope);
     assert.equal(events.filter((e) => e.op === 'end').length, 0, 'Non-final UP with gesturePhase=active must NOT call human_gesture_end');
 
     // Release 'Control' (last held key -> gesturePhase === 'end') -> NOW calls human_gesture_end!
     const modUp = router.handleKeyUp({ key: 'Control', code: 'ControlLeft' });
     assert.equal(modUp.envelope.gesturePhase, 'end');
-    await service.handlePanelRequest('action', { targetId: 'local:primary', inputEnvelope: modUp.envelope }, {}, { fromHumanPanel: true });
+    await client.send(modUp.envelope);
     assert.equal(events.filter((e) => e.op === 'end').length, 1, 'Final key_up must call human_gesture_end');
     assert.equal(events.at(-1).session_id, capturedSubscribeRequests[0].sessionId);
 
     // 3) Regular standalone key_down ('a') holds continuous gesture until key_up
     events.length = 0;
     const aDown = router.handleKeyDown({ key: 'a', code: 'KeyA' });
-    await service.handlePanelRequest('action', { targetId: 'local:primary', inputEnvelope: aDown.envelope }, {}, { fromHumanPanel: true });
+    await client.send(aDown.envelope);
     assert.equal(events.filter((e) => e.op === 'begin').length, 1);
     assert.equal(events.filter((e) => e.op === 'end').length, 0, 'Standalone key_down must NOT immediately call human_gesture_end');
     const aUp = router.handleKeyUp({ key: 'a', code: 'KeyA' });
-    await service.handlePanelRequest('action', { targetId: 'local:primary', inputEnvelope: aUp.envelope }, {}, { fromHumanPanel: true });
+    await client.send(aUp.envelope);
     assert.equal(events.filter((e) => e.op === 'end').length, 1, 'Matching key_up must call human_gesture_end');
 
     // 4) Failed UP must NOT drop active gesture handle or call human_gesture_end
@@ -1274,18 +1263,18 @@ test('GP-10 (H1): modifier key_down preempts, regular key_down holds until key_u
     const layout = { offsetX: 0, offsetY: 0, width: 1920, height: 1080, rotation: 0 };
     const geom = { sourceWidth: 1920, sourceHeight: 1080, contentRect: { x: 0, y: 0, width: 1920, height: 1080 }, rotation: 0 };
     const pDown = router.handlePointerDown({ pointerId: 1, uiX: 400, uiY: 400, layout, geometry: geom });
-    await service.handlePanelRequest('action', { targetId: 'local:primary', inputEnvelope: pDown.envelope }, {}, { fromHumanPanel: true });
+    await client.send(pDown.envelope);
     assert.equal(events.filter((e) => e.op === 'begin').length, 1);
 
     failNextUp = true;
     const pUp = router.handlePointerUp({ pointerId: 1, uiX: 400, uiY: 400, layout, geometry: geom });
-    const failedUpRes = await service.handlePanelRequest('action', { targetId: 'local:primary', inputEnvelope: pUp.envelope }, {}, { fromHumanPanel: true });
+    const failedUpRes = await client.send(pUp.envelope);
     assert.equal(failedUpRes.ok, false);
     assert.equal(failedUpRes.code, 'epoch_revoked');
     assert.equal(events.filter((e) => e.op === 'end').length, 0, 'Failed UP MUST NOT call human_gesture_end or drop handle');
 
     // Retry UP succeeds -> now human_gesture_end runs cleanly
-    const retryUpRes = await service.handlePanelRequest('action', { targetId: 'local:primary', inputEnvelope: pUp.envelope }, {}, { fromHumanPanel: true });
+    const retryUpRes = await client.send(pUp.envelope);
     assert.equal(retryUpRes.ok, true);
     assert.equal(events.filter((e) => e.op === 'end').length, 1, 'Successful retry UP must end the preserved gesture handle');
 
@@ -1329,7 +1318,7 @@ test('GP-11 (H2 & H3/F4): tri-state override_human_takeover + explicit actor_ori
             protocol_version: 1,
             runtime_instance: runtimeInstance,
             pid: process.pid,
-            capabilities: ['catalog.snapshot.l0', 'arbiter.physical_domains.v1', 'control.human_preempt.v1'],
+            capabilities: ['screen.dive_screen_v2', 'catalog.snapshot.l0', 'arbiter.physical_domains.v1', 'control.human_preempt.v1'],
           },
         };
       }
@@ -1386,6 +1375,7 @@ test('GP-11 (H2 & H3/F4): tri-state override_human_takeover + explicit actor_ori
     async dispose() {},
   };
 
+  transport.subscribeScreen = screenFixture;
   const adapter = createDeviceRuntimeAdapter({ transport, hostToken: 'tok-gp11', clientName: 'kiki-dive' });
   const service = createDiveService({ deviceRuntimeAdapter: adapter });
   try {
@@ -1429,12 +1419,12 @@ test('GP-11 (H2 & H3/F4): tri-state override_human_takeover + explicit actor_ori
     assert.equal(seenEnvelopes[2].envelope.override_human_takeover, true);
 
     // (d) Preview human panel action -> actor_origin="human" + hostToken + cleanup_unconfirmed surfaced
-    const panelRes = await service.handlePanelRequest('action', {
+    const client = await inputClient(service, panelContext, null, 'phone:SER1');
+    const panelRes = await client.send({
       targetId: 'phone:SER1',
       kind: 'click',
       x: 500,
-      y: 500,
-    }, {}, { fromHumanPanel: true });
+      y: 500 });
     assert.equal(seenEnvelopes[3].hostToken, 'tok-gp11');
     assert.equal(seenEnvelopes[3].actorOrigin, 'human');
     assert.equal(Object.hasOwn(seenEnvelopes[3].envelope, 'override_soft_takeover'), false);
@@ -1477,7 +1467,7 @@ test('GP-12 (R5-06 / R6-02): dual-pipe disconnect NEVER replays human_preempt_be
           protocol_version: 1,
           runtime_instance: instA,
           pid: process.pid,
-          capabilities: ['catalog.snapshot.l0', 'control.human_preempt.v1', 'control.takeover.v1'],
+          capabilities: ['screen.dive_screen_v2', 'catalog.snapshot.l0', 'control.human_preempt.v1', 'control.takeover.v1'],
         },
       };
     }
@@ -1537,10 +1527,10 @@ test('GP-12 (R5-06 / R6-02): dual-pipe disconnect NEVER replays human_preempt_be
 
   // 3) Full service panel path: delivery_unknown_after_send on human_preempt_begin MUST NOT fall back to takeover!
   await writeDiscovery(epA, instA, tokA);
+  transport.subscribeScreen = screenFixture;
   const service = createDiveService({ deviceRuntimeAdapter: adapter });
-  const panelRes = await service.handlePanelRequest('action', {
-    targetId: 'local:primary',
-    inputEnvelope: {
+  const client = await inputClient(service);
+  const panelRes = await client.send({
       kind: 'pointer_down',
       targetId: 'local:primary',
       subscriptionId: 'sub-gp12',
@@ -1552,8 +1542,7 @@ test('GP-12 (R5-06 / R6-02): dual-pipe disconnect NEVER replays human_preempt_be
       gesturePhase: 'begin',
       norm1000X: 500,
       norm1000Y: 500,
-    },
-  }, {}, { fromHumanPanel: true });
+  });
   assert.equal(panelRes.ok, false);
   assert.equal(panelRes.code, 'delivery_unknown_after_send');
   assert.equal(opsA.filter((o) => o === 'takeover').length, 0, 'MUST NOT fall back to takeover after delivery_unknown_after_send');

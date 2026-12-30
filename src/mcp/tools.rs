@@ -13,7 +13,7 @@ use crate::{
     control::{self, Action, ControlError, ControlStatus, Envelope, Update},
     daemon::{
         DaemonIpc, GrantOwner, IpcRequest, IpcResponse, JobRef, OperatorControl,
-        OperatorControlV2, OperatorControlV2Response, OperatorRunRequest, OperatorTaskContract,
+        OperatorControlV2, OperatorControlV2Response, OperatorRunInput, OperatorTaskContract,
         RequestError, operator_control_tool_schema, operator_run_tool_schema,
     },
     desktop::{CaptureRequest, Rect},
@@ -115,6 +115,8 @@ pub(crate) fn operator_tools() -> Value {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OperatorRunArgs {
+    #[serde(default)]
+    forbid_standalone_ego: bool,
     contract: OperatorTaskContract,
     #[serde(default)]
     task_id: Option<Uuid>,
@@ -167,13 +169,14 @@ pub(crate) async fn call_operator_tool(
     match name {
         "operator_run" => {
             if is_v2_operator_run_args(&args) {
-                let mut req: OperatorRunRequest = params(args)?;
+                let mut input: OperatorRunInput = params(args)?;
+                let req = input.request_mut();
                 if let Err(err) = req.validate() {
                     return Err(error(-32602, err.to_string()));
                 }
                 let req_task_id = req.task_id;
                 let req_sub_id = *req.submission_id.get_or_insert_with(Uuid::new_v4);
-                let reply = ipc.request(IpcRequest::OperatorRunV2(req)).await;
+                let reply = ipc.request(input.into_ipc()).await;
                 return match reply {
                     Ok(IpcResponse::OperatorRunV2(ack)) => {
                         structured_tool_result(ack, None, Some(false))
@@ -235,17 +238,13 @@ pub(crate) async fn call_operator_tool(
                     }
                 };
             }
-            let parsed: OperatorRunArgs = params(args)?;
+            let mut parsed: OperatorRunArgs = params(args)?;
+            parsed.contract.forbid_standalone_ego |= parsed.forbid_standalone_ego || crate::daemon::operator::kiki_managed_caller();
             if let Err(err) = parsed.contract.validate() {
                 return Err(error(-32602, err.to_string()));
             }
             let task_id = parsed.task_id.unwrap_or_else(Uuid::new_v4);
-            let reply = ipc
-                .request(IpcRequest::OperatorStart {
-                    task_id: JobRef(task_id),
-                    contract: parsed.contract,
-                })
-                .await;
+            let reply = ipc.request(IpcRequest::operator_start(JobRef(task_id), parsed.contract)).await;
             match reply {
                 Ok(IpcResponse::OperatorTask(view)) => structured_tool_result(view, None, Some(false)),
                 Ok(IpcResponse::Busy { owner }) => Err(control_error(ControlError::Busy(owner))),
@@ -352,6 +351,8 @@ pub(crate) async fn call_operator_tool(
                     }
                 };
             }
+            let managed = crate::daemon::operator::kiki_managed_caller()
+                || args.get("forbid_standalone_ego").and_then(Value::as_bool) == Some(true);
             let control: OperatorControl = params(args)?;
             if let Err(err) = control.validate() {
                 return Err(error(-32602, err.to_string()));
@@ -365,7 +366,12 @@ pub(crate) async fn call_operator_tool(
                 control,
                 OperatorControl::Steer { .. } | OperatorControl::Cancel { .. }
             );
-            let reply = ipc.request(IpcRequest::OperatorControl(control)).await;
+            let request = if matches!(control, OperatorControl::Steer { .. }) && managed {
+                IpcRequest::OperatorControlManaged(control)
+            } else {
+                IpcRequest::OperatorControl(control)
+            };
+            let reply = ipc.request(request).await;
             match reply {
                 Ok(IpcResponse::OperatorTask(view)) => structured_tool_result(view, None, Some(false)),
                 Ok(IpcResponse::OperatorSteered(ack)) => structured_tool_result(ack, None, Some(false)),

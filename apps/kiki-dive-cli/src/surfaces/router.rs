@@ -3230,7 +3230,7 @@ mod tests {
             let slots = phones.iter().enumerate().map(|(i, phone)| {
                 phone.tx.send(Arc::new(TileState::Starting)).unwrap();
                 RegisteredSurface {
-                    tile_id: TileId::new(format!("P{i}")),
+                    tile_id: TileId::new(format!("P{}", i + 1)),
                     label: phone.default_label(),
                     role: HitRole::Direct,
                     rotation: SurfaceRotation::Deg0,
@@ -3254,7 +3254,7 @@ mod tests {
             let router = SurfaceRouter::new(cfg, slots, None, CancellationToken::new()).await.unwrap();
             assert!(router.active_focus().is_none());
             if switched {
-                router.switch_display("P0").await.unwrap();
+                router.switch_display("P1").await.unwrap();
             }
             for phone in &phones {
                 phone.set_size(100, 200, 2);
@@ -3262,7 +3262,7 @@ mod tests {
             router.capture_baseline(640, 360).await.unwrap();
             let list = router.manage(serde_json::from_value(json!({"op": "list"})).unwrap()).await.unwrap();
             let request = serde_json::from_value(json!({
-                "tile": "P0", "token": list["tiles"][0]["token"], "op": "key", "value": "KEYCODE_HOME"
+                "tile": "P1", "token": list["tiles"][0]["token"], "op": "key", "value": "KEYCODE_HOME"
             })).unwrap();
             let result = router.input(request).await;
             if count > 1 || switched {

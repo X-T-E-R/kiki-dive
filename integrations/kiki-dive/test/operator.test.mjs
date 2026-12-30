@@ -941,7 +941,11 @@ test('2. Sync contract run: stdin UTF-8 JSON, byte-buffered Chinese NDJSON split
       '--json', '--config', '/tmp/op-deskdive.toml', '--ipc-endpoint', 'ipc-op-sync-test',
       'operator', 'run', '--task', '-', '--task-id', taskId1, '--detach',
     ]);
-    assert.deepEqual(st1.calls[0].contract, contract1, 'Contract must arrive verbatim via stdin UTF-8 JSON');
+    assert.deepEqual(
+      st1.calls[0].contract,
+      { ...contract1, forbid_standalone_ego: true },
+      'Contract must arrive via stdin UTF-8 JSON with W-2 forbid_standalone_ego: true enforced',
+    );
     assert.equal(st1.calls[1].kind, 'operator_follow');
     assert.deepEqual(st1.calls[1].argv, [
       '--ipc-endpoint', 'ipc-op-sync-test',
@@ -1210,7 +1214,7 @@ test('5. Offline panel does not consult the legacy bus; background_strict still 
 
   try {
     await service.executeTool('dive_targets', { action: 'select', targetId: 'uu:op-remote-1' }, {});
-    const rejected = await service.handlePanelRequest('takeover', { targetId: 'uu:op-remote-1', active: true }, {}, { fromHumanPanel: true });
+    const rejected = await service.handlePanelRequest('takeover', { targetId: 'uu:op-remote-1', active: true }, { origin: 'panel', panelInstanceId: 'preview' });
     assert.equal(rejected.code, 'device_runtime_unavailable');
     assert.deepEqual(provider.calls.takeover, []);
     // 5c. background_strict denies local read_only/execute contract, allows pure observe

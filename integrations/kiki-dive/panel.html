@@ -826,6 +826,21 @@ input:disabled {
   color: var(--ink);
 }
 
+.trace-svg {
+  pointer-events: none;
+  z-index: 3;
+}
+
+.picker-software-title {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--color-border, rgba(128, 128, 128, 0.25));
+}
+
+.picker-browser-row {
+  opacity: 0.92;
+}
+
 /* ── Responsive Narrow Side Panel (<= 560px) ────────────────────────────── */
 @media (max-width: 560px) {
   .topbar {
@@ -901,6 +916,9 @@ input:disabled {
       <button id="takeoverBtn" type="button" class="btn" title="Toggle Human Takeover">Takeover</button>
       <button id="estopBtn" type="button" class="btn danger" title="Emergency Stop — halts all automation immediately" hidden>E-Stop</button>
       <span class="divider" aria-hidden="true"></span>
+      <button id="traceBtn" type="button" class="btn icon-only active" title="Toggle AI action trajectory overlay" aria-label="Toggle AI trajectory">
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="4" cy="12" r="2"/><circle cx="12" cy="4" r="2"/><path d="M5.5 10.5l5-5" stroke-dasharray="2 2"/></svg>
+      </button>
       <button id="gridBtn" type="button" class="btn icon-only" title="Toggle 0..1000 coordinate grid" aria-label="Toggle coordinate grid">
         <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="2" width="12" height="12" rx="1.5"/><path d="M6 2v12M10 2v12M2 6h12M2 10h12"/></svg>
       </button>
@@ -929,6 +947,7 @@ input:disabled {
       <div id="screenSurface" class="screen-surface" tabindex="0" aria-label="Live target canvas">
         <canvas id="screenCanvas" width="1280" height="720"></canvas>
         <svg id="gridSvg" class="overlay-svg" viewBox="0 0 1000 1000" preserveAspectRatio="none" hidden></svg>
+        <svg id="traceSvg" class="overlay-svg trace-svg" viewBox="0 0 1000 1000" preserveAspectRatio="none"></svg>
       </div>
     </div>
   </main>
@@ -1480,6 +1499,12 @@ function createPauseControl(paused) {
   return { type: 'pause', paused: Boolean(paused) };
 }
 
+function safeEpoch(value = 0) {
+  if (Number.isSafeInteger(value) && value >= 0) return value;
+  if (typeof value === 'bigint' || (typeof value === 'string' && /^\d+$/.test(value))) return String(value);
+  throw new RangeError('Invalid protocol epoch');
+}
+
 function createInputEnvelope({
   targetId = '',
   subscriptionId,
@@ -1491,17 +1516,13 @@ function createInputEnvelope({
   kind,
   ...rest
 }) {
-  // Preserve 64-bit leaseEpoch precision (BigInt or non-negative integer, never truncated to u32)
-  const preservedLeaseEpoch = typeof leaseEpoch === 'bigint'
-    ? leaseEpoch
-    : Math.max(0, Math.trunc(Number(leaseEpoch) || 0));
   return {
     type: 'input',
     ...(targetId ? { targetId } : {}),
     subscriptionId,
     epoch: epoch >>> 0,
     geometryRev: geometryRev >>> 0,
-    leaseEpoch: preservedLeaseEpoch,
+    leaseEpoch: safeEpoch(leaseEpoch),
     seq: seq >>> 0,
     pointerId,
     kind,
@@ -1875,6 +1896,7 @@ function normalizeRot(rot) {
 function createFrameSink({
   canvas = null,
   onRequestKeyframe = null,
+  onCodecFailed = null,
   onFramePresented = null,
   onStats = null,
   inflate = defaultInflateDeflate,
@@ -1882,6 +1904,7 @@ function createFrameSink({
   EncodedVideoChunkCtor = typeof EncodedVideoChunk === 'function' ? EncodedVideoChunk : null,
   createImageBitmapFn = typeof createImageBitmap === 'function' ? createImageBitmap : null,
   maxH264DecodeQueue = DEFAULT_MAX_H264_DECODE_QUEUE,
+  maxConsecutiveCodecFailures = 3,
   keyframeCooldownMs = DEFAULT_KEYFRAME_REQ_COOLDOWN_MS,
   now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now()),
 } = {}) {
@@ -1911,6 +1934,26 @@ function createFrameSink({
   let pendingH264Chunks = [];
   let configuringPromise = null;
   let decoderGen = 0;
+  let consecutiveH264Failures = 0;
+  let codecFailedNotifiedEpoch = null;
+
+  function recordH264Failure(epoch, reason, { immediate = false } = {}) {
+    consecutiveH264Failures += 1;
+    const threshold = Math.max(1, Number(maxConsecutiveCodecFailures) || 3);
+    if (immediate || consecutiveH264Failures >= threshold) {
+      closeVideoDecoder();
+      degradedReason = reason || 'h264_codec_failed';
+      if (codecFailedNotifiedEpoch !== (epoch >>> 0)) {
+        codecFailedNotifiedEpoch = epoch >>> 0;
+        if (typeof onCodecFailed === 'function') {
+          onCodecFailed({ codec: 'h264-annexb', reason: degradedReason, epoch: epoch >>> 0 });
+        }
+      }
+      emitStats();
+      return true;
+    }
+    return false;
+  }
 
   // Bitmap (JPEG/PNG) drop-old-keep-new state
   let bitmapInFlight = false;
@@ -2019,6 +2062,7 @@ function createFrameSink({
     presentDimensions(width, height);
     presentedWin.record(t);
     hasPresentedFrame = true;
+    consecutiveH264Failures = 0;
     if (typeof onFramePresented === 'function') {
       onFramePresented({
         token,
@@ -2048,12 +2092,20 @@ function createFrameSink({
     try {
       if (typeof VideoDecoderCtor.isConfigSupported === 'function') {
         const support = await VideoDecoderCtor.isConfigSupported(cfg);
+        if (gen !== decoderGen || token !== sinkToken) return null;
         if (!support?.supported) {
           cfg = { codec, optimizeForLatency: true, hardwareAcceleration: 'no-preference' };
+          const swSupport = await VideoDecoderCtor.isConfigSupported(cfg);
+          if (gen !== decoderGen || token !== sinkToken) return null;
+          if (!swSupport?.supported) {
+            recordH264Failure(epoch, 'h264_config_unsupported', { immediate: true });
+            return null;
+          }
           degradedReason = 'software_h264_fallback';
         }
       }
     } catch {
+      if (gen !== decoderGen || token !== sinkToken) return null;
       cfg = { codec, optimizeForLatency: true, hardwareAcceleration: 'no-preference' };
       degradedReason = 'software_h264_fallback';
     }
@@ -2078,7 +2130,9 @@ function createFrameSink({
           waitingForKeyframe = true;
           lastDecodedH264Seq = null;
           pendingH264Chunks = [];
-          requestKeyframeThrottled(epoch, 'h264_decoder_error');
+          if (!recordH264Failure(epoch, 'h264_decoder_error')) {
+            requestKeyframeThrottled(epoch, 'h264_decoder_error');
+          }
         },
       });
     }
@@ -2103,7 +2157,7 @@ function createFrameSink({
     if (!VideoDecoderCtor || !EncodedVideoChunkCtor) {
       droppedFrames += 1;
       degradedReason = 'webcodecs_unavailable';
-      requestKeyframeThrottled(epoch, 'webcodecs_unavailable');
+      recordH264Failure(epoch, 'webcodecs_unavailable', { immediate: true });
       return { ok: false, reason: 'webcodecs_unavailable' };
     }
 
@@ -2208,7 +2262,9 @@ function createFrameSink({
         droppedFrames += 1;
         waitingForKeyframe = true;
         lastDecodedH264Seq = null;
-        requestKeyframeThrottled(epoch, 'h264_decode_exception');
+        if (!recordH264Failure(epoch, 'h264_decode_exception')) {
+          requestKeyframeThrottled(epoch, 'h264_decode_exception');
+        }
         return { ok: false, reason: 'h264_decode_exception' };
       }
     }
@@ -2405,12 +2461,16 @@ function createFrameSink({
       sinkToken += 1;
       pendingBitmap = null;
       rectFb.resetGen += 1;
+      consecutiveH264Failures = 0;
+      codecFailedNotifiedEpoch = null;
       closeVideoDecoder();
       emitStats();
     },
 
     resetForTargetSwitch(nextEpoch = 0, { clearDisplay = true } = {}) {
       sinkToken += 1;
+      consecutiveH264Failures = 0;
+      codecFailedNotifiedEpoch = null;
       activeEpoch = nextEpoch >>> 0;
       lastKeyframeReqMs = -Infinity; // Never let old target's cooldown suppress new target's recovery!
       closeVideoDecoder();
@@ -2646,6 +2706,8 @@ function createInputRouter({
 } = {}) {
   let binding = {
     subscriptionId: '',
+    bindingRef: '',
+    runtimeInstance: '',
     targetKey: '',
     epoch: 0,
     geometryRev: 0,
@@ -2659,6 +2721,7 @@ function createInputRouter({
   };
   let sessionPhase = 'idle'; // 'idle' | 'connecting' | 'streaming' | 'degraded' | 'paused' | 'lost' | 'closed'
   let readOnlyPreview = false;
+  let imeComposing = false;
   let inputSeq = 0;
   let gestureSeq = 0;
   let activeGestureId = null;
@@ -2698,6 +2761,8 @@ function createInputRouter({
     const env = createInputEnvelope({
       targetId: b.targetKey,
       subscriptionId: b.subscriptionId,
+      ...(b.bindingRef ? { bindingRef: b.bindingRef } : {}),
+      ...(b.runtimeInstance ? { runtimeInstance: b.runtimeInstance } : {}),
       epoch: b.epoch,
       geometryRev: b.geometryRev,
       leaseEpoch: b.leaseEpoch,
@@ -2790,16 +2855,13 @@ function createInputRouter({
 
   return {
     setBinding(nextBinding) {
-      const nextLease = nextBinding.leaseEpoch !== undefined
-        ? (typeof nextBinding.leaseEpoch === 'bigint'
-          ? nextBinding.leaseEpoch
-          : Math.max(0, Math.trunc(Number(nextBinding.leaseEpoch) || 0)))
-        : binding.leaseEpoch;
+      const nextLease = safeEpoch(nextBinding.leaseEpoch ?? binding.leaseEpoch);
       const nextTargetKey = nextBinding.targetKey ?? binding.targetKey;
       const nextSubId = nextBinding.subscriptionId ?? binding.subscriptionId;
       const nextEpoch = (nextBinding.epoch ?? binding.epoch) >>> 0;
       const nextGeomRev = (nextBinding.geometryRev ?? binding.geometryRev) >>> 0;
-      const sameStream = nextTargetKey === binding.targetKey
+      const sameStream = (nextBinding.bindingRef ?? binding.bindingRef) === binding.bindingRef
+        && nextTargetKey === binding.targetKey
         && nextSubId === binding.subscriptionId
         && nextEpoch === binding.epoch;
       binding = {
@@ -2890,6 +2952,8 @@ function createInputRouter({
       const stamped = {
         targetKey: binding.targetKey,
         subscriptionId: binding.subscriptionId,
+        bindingRef: binding.bindingRef,
+        runtimeInstance: binding.runtimeInstance,
         epoch: binding.epoch,
         geometryRev: binding.geometryRev,
         leaseEpoch: binding.leaseEpoch,
@@ -2928,7 +2992,13 @@ function createInputRouter({
         finishGestureIfIdle(ptr.gestureId);
         return block(sessionPhase === 'lost' ? 'target_lost_frozen' : (controlState.emergencyLatched ? 'emergency_latched' : `session_${sessionPhase}`));
       }
-      if (ptr.targetKey !== binding.targetKey || !isEpochCurrent(binding.epoch, ptr.epoch) || ptr.subscriptionId !== binding.subscriptionId) {
+      if (
+        ptr.targetKey !== binding.targetKey
+        || !isEpochCurrent(binding.epoch, ptr.epoch)
+        || ptr.subscriptionId !== binding.subscriptionId
+        || (binding.bindingRef && ptr.bindingRef !== binding.bindingRef)
+        || (binding.runtimeInstance && ptr.runtimeInstance && ptr.runtimeInstance !== binding.runtimeInstance)
+      ) {
         activePointers.delete(pointerId);
         finishGestureIfIdle(ptr.gestureId);
         return block('stale_pointer_epoch');
@@ -2964,7 +3034,13 @@ function createInputRouter({
       if (sourceEpoch !== null && !isEpochCurrent(binding.epoch, sourceEpoch)) {
         return block('stale_pointer_epoch');
       }
-      if (ptr.targetKey !== binding.targetKey || !isEpochCurrent(binding.epoch, ptr.epoch) || ptr.subscriptionId !== binding.subscriptionId) {
+      if (
+        ptr.targetKey !== binding.targetKey
+        || !isEpochCurrent(binding.epoch, ptr.epoch)
+        || ptr.subscriptionId !== binding.subscriptionId
+        || (binding.bindingRef && ptr.bindingRef !== binding.bindingRef)
+        || (binding.runtimeInstance && ptr.runtimeInstance && ptr.runtimeInstance !== binding.runtimeInstance)
+      ) {
         return block('stale_pointer_epoch');
       }
       if (sessionPhase === 'lost' || sessionPhase === 'closed' || sessionPhase === 'paused' || controlState.emergencyLatched) {
@@ -3026,7 +3102,42 @@ function createInputRouter({
       return { accepted: true, softPreempt: softPreempted, softPreempted, mapped, envelope };
     },
 
-    handleKeyDown({ key, code = key, modifiers = [] }) {
+    pulse(action) {
+      const gate = canAcceptInteractiveInput();
+      if (!gate.ok) return block(gate.reason);
+      const envelope = emitEnvelope(action.kind, { ...action, gestureId: activeGestureId || `gesture-${++gestureSeq}`,
+        gesturePhase: activeGestureId ? 'active' : 'pulse', softPreempt: gate.preempted });
+      return { accepted: true, envelope };
+    },
+
+    handleCompositionStart() {
+      imeComposing = true;
+      return { composing: true };
+    },
+
+    handleCompositionEnd(committedText = '') {
+      imeComposing = false;
+      const text = String(committedText ?? '');
+      if (!text) return { accepted: false, reason: 'empty_ime_commit' };
+      const gate = canAcceptInteractiveInput();
+      if (!gate.ok) return block(gate.reason);
+      const softPreempted = Boolean(gate.preempted);
+      const gestureId = activeGestureId || `gesture-${++gestureSeq}`;
+      const gesturePhase = activeGestureId ? 'active' : 'pulse';
+      const envelope = emitEnvelope('type', {
+        pointerId: 0,
+        text,
+        softPreempt: softPreempted,
+        gestureId,
+        gesturePhase,
+      });
+      return { accepted: true, softPreempt: softPreempted, softPreempted, envelope };
+    },
+
+    handleKeyDown({ key, code = key, modifiers = [], isComposing = false }) {
+      if (imeComposing || isComposing || key === 'Process') {
+        return { accepted: false, reason: 'ime_composing' };
+      }
       if (activeKeys.has(code)) return { accepted: true, repeat: true };
       const gate = canAcceptInteractiveInput();
       if (!gate.ok) return block(gate.reason);
@@ -3035,6 +3146,8 @@ function createInputRouter({
       const stamped = {
         targetKey: binding.targetKey,
         subscriptionId: binding.subscriptionId,
+        bindingRef: binding.bindingRef,
+        runtimeInstance: binding.runtimeInstance,
         epoch: binding.epoch,
         geometryRev: binding.geometryRev,
         leaseEpoch: binding.leaseEpoch,
@@ -3054,12 +3167,21 @@ function createInputRouter({
       return { accepted: true, softPreempt: softPreempted, softPreempted, envelope };
     },
 
-    handleKeyUp({ key, code = key }) {
+    handleKeyUp({ key, code = key, isComposing = false }) {
+      if (imeComposing || isComposing || key === 'Process') {
+        return { accepted: false, reason: 'ime_composing' };
+      }
       const keyRec = activeKeys.get(code);
       activeKeys.delete(code);
       if (!keyRec) return block('no_matching_key_down');
       const { gestureId, gesturePhase } = finishGestureIfIdle(keyRec.gestureId);
-      if (keyRec.targetKey !== binding.targetKey || !isEpochCurrent(binding.epoch, keyRec.epoch) || keyRec.subscriptionId !== binding.subscriptionId) {
+      if (
+        keyRec.targetKey !== binding.targetKey
+        || !isEpochCurrent(binding.epoch, keyRec.epoch)
+        || keyRec.subscriptionId !== binding.subscriptionId
+        || (binding.bindingRef && keyRec.bindingRef !== binding.bindingRef)
+        || (binding.runtimeInstance && keyRec.runtimeInstance && keyRec.runtimeInstance !== binding.runtimeInstance)
+      ) {
         return block('stale_key_epoch');
       }
       if (sessionPhase === 'lost' || sessionPhase === 'closed' || sessionPhase === 'paused' || controlState.emergencyLatched) {
@@ -3072,6 +3194,108 @@ function createInputRouter({
         ...(gestureId ? { gestureId, gesturePhase } : {}),
       }, keyRec);
       return { accepted: true, envelope };
+    },
+  };
+}
+
+/**
+ * Bounded ACK-paced coalescing queue for `stream: 'input'`.
+ *
+ * Rules (§5.4.1):
+ *   - Coalescing happens strictly BEFORE stream `seq` assignment.
+ *   - Only adjacent `pointer_move` envelopes with matching `(bindingRef, targetId, pointerId, button)`
+ *     collapse into the latest coordinates; adjacent `wheel` envelopes at the same anchor accumulate deltas.
+ *   - Any edge event (`pointer_down`, `pointer_up`, `pointer_cancel`, `key_down`, `key_up`, `type`)
+ *     never coalesces and preserves ordering after any preceding coalesced move/wheel.
+ */
+function createCoalescingInputQueue({
+  send,
+  maxInFlight = 4,
+} = {}) {
+  const pending = [];
+  const inFlight = new Map();
+  let streamSeq = 0;
+  let sentCount = 0;
+  let coalescedCount = 0;
+
+  function isMoveCoalescable(prev, next) {
+    return prev.kind === 'pointer_move'
+      && next.kind === 'pointer_move'
+      && (prev.bindingRef || '') === (next.bindingRef || '')
+      && prev.gestureId === next.gestureId
+      && prev.targetId === next.targetId
+      && (prev.pointerId ?? 0) === (next.pointerId ?? 0)
+      && (prev.button || 'left') === (next.button || 'left');
+  }
+
+  function isWheelCoalescable(prev, next) {
+    return prev.kind === 'wheel'
+      && next.kind === 'wheel'
+      && (prev.bindingRef || '') === (next.bindingRef || '')
+      && prev.targetId === next.targetId
+      && prev.norm1000X === next.norm1000X
+      && prev.norm1000Y === next.norm1000Y;
+  }
+
+  function pump() {
+    while (inFlight.size < maxInFlight && pending.length > 0) {
+      const env = pending.shift();
+      const seq = ++streamSeq;
+      const stamped = { ...env, streamSeq: seq };
+      inFlight.set(seq, stamped);
+      sentCount += 1;
+      const res = send(stamped, seq);
+      if (res && res.ok === false) {
+        inFlight.delete(seq);
+      }
+    }
+  }
+
+  return {
+    enqueue(envelope) {
+      if (!envelope || typeof envelope !== 'object') return;
+      const tail = pending[pending.length - 1];
+      if (tail && isMoveCoalescable(tail, envelope)) {
+        pending[pending.length - 1] = { ...envelope };
+        coalescedCount += 1;
+      } else if (tail && isWheelCoalescable(tail, envelope)) {
+        pending[pending.length - 1] = {
+          ...tail,
+          deltaX: (Number(tail.deltaX) || 0) + (Number(envelope.deltaX) || 0),
+          deltaY: (Number(tail.deltaY) || 0) + (Number(envelope.deltaY) || 0),
+        };
+        coalescedCount += 1;
+      } else {
+        pending.push({ ...envelope });
+      }
+      pump();
+    },
+
+    handleAck(ack) {
+      const seq = Number(ack?.seq);
+      if (Number.isSafeInteger(seq) && inFlight.has(seq) && inFlight.get(seq).bindingRef === ack.bindingRef) {
+        const original = inFlight.get(seq);
+        inFlight.delete(seq);
+        pump();
+        return original;
+      }
+      pump();
+      return null;
+    },
+
+    reset() {
+      pending.length = 0;
+      inFlight.clear();
+    },
+
+    getStats() {
+      return {
+        sentCount,
+        coalescedCount,
+        inFlight: inFlight.size,
+        pendingCount: pending.length,
+        lastSeq: streamSeq,
+      };
     },
   };
 }
@@ -3107,6 +3331,9 @@ function createScreenSession({
 
   let phase = 'idle';
   let subscriptionId = '';
+  let bindingRef = '';
+  let runtimeInstance = '';
+  let connectionGeneration = 0;
   let targetKey = '';
   let generation = 0;
   let epoch = 0;
@@ -3126,11 +3353,19 @@ function createScreenSession({
   let openToken = 0;
   let opening = false;
   let pausedByUser = false;
+  const excludedCodecs = new Set();
+  let lastOffer = {};
+  let statsAt = 0;
+  let prevDrops = 0;
+  let latestArrival = 0;
 
   function snapshot() {
     return {
       phase,
       subscriptionId,
+      bindingRef,
+      runtimeInstance,
+      connectionGeneration,
       targetKey,
       generation,
       epoch,
@@ -3149,6 +3384,7 @@ function createScreenSession({
       hasActiveStream: Boolean(activeStreamHandle),
       opening: Boolean(opening),
       pausedByUser: Boolean(pausedByUser),
+      excludedCodecs: Array.from(excludedCodecs),
     };
   }
 
@@ -3161,6 +3397,8 @@ function createScreenSession({
   function syncRouterBinding(targetMeta = {}) {
     inputRouter?.setBinding({
       subscriptionId,
+      bindingRef,
+      runtimeInstance,
       targetKey,
       epoch,
       geometryRev,
@@ -3195,12 +3433,23 @@ function createScreenSession({
 
     if (msg.type === 'ready' || msg.type === 'bound') {
       const incomingTarget = msg.targetKey || msg.targetId || targetKey;
-      // Ignore stale bound/ready for a superseded target
-      if (msg.type === 'bound' && targetKey && incomingTarget && incomingTarget !== targetKey) {
+      // Ignore stale bound OR ready for a superseded target (§5.5 A->B->A guard)
+      if (targetKey && incomingTarget && incomingTarget !== targetKey) {
         return;
       }
       const nextEpoch = (Number(msg.epoch) || 0) >>> 0;
+      if (bindingRef && bindingRef !== msg.bindingRef) inputRouter?.beginTargetSwitch();
+      setPhase('connecting');
+      statsAt = now();
+      prevDrops = frameSink?.getStats?.().droppedFrames || 0;
       if (msg.subscriptionId) subscriptionId = String(msg.subscriptionId);
+      if (msg.bindingRef) bindingRef = String(msg.bindingRef);
+      if (msg.runtimeInstance || msg.runtime_instance) {
+        runtimeInstance = String(msg.runtimeInstance || msg.runtime_instance);
+      }
+      if (msg.connectionGeneration !== undefined || msg.connection_generation !== undefined) {
+        connectionGeneration = safeEpoch(msg.connectionGeneration ?? msg.connection_generation);
+      }
       if (incomingTarget) targetKey = String(incomingTarget);
       if (Number.isInteger(msg.generation)) generation = msg.generation;
       if (msg.headerFormat) headerFormat = msg.headerFormat;
@@ -3232,13 +3481,19 @@ function createScreenSession({
         inputRouter?.setControlState({
           holder: msg.control.holder || 'free',
           kind: msg.control.kind || 'soft',
-          emergencyLatched: Boolean(msg.control.emergencyLatched),
+          ...(msg.control.emergencyLatched !== undefined ? { emergencyLatched: msg.control.emergencyLatched } : {}),
         });
       }
       if (!pausedByUser) {
         activeStreamHandle?.sendControl?.(createClientReady(epoch));
       }
       emitState();
+      return;
+    }
+
+    if (msg.type === 'runtimeRestarted' || msg.type === 'scopeRevoked') {
+      bindingRef = '';
+      enterLost(msg.type === 'runtimeRestarted' ? 'runtime_restarted' : (msg.reason || 'scope_revoked'));
       return;
     }
 
@@ -3369,6 +3624,7 @@ function createScreenSession({
     if (phase === 'lost' || phase === 'closed' || phase === 'paused') return;
 
     const startMs = now();
+    latestArrival = startMs;
     let frame = null;
     const v2 = decodeMediaFrameV2(rawBytes);
     if (v2.ok) {
@@ -3386,6 +3642,7 @@ function createScreenSession({
     if (hasFrameEpoch && !isEpochCurrent(epoch, frame.header.epoch)) {
       return;
     }
+    const expectedBinding = bindingRef;
     const expectedEpochAtStart = epoch;
 
     if (frame.legacy && frame.width && frame.height && (!geometry || geometry.sourceWidth !== frame.width || geometry.sourceHeight !== frame.height)) {
@@ -3409,7 +3666,7 @@ function createScreenSession({
     const res = await frameSink?.pushFrame(frame);
 
     // Re-verify (token, epoch, phase) AFTER async decode before touching state!
-    if (token !== openToken || !isEpochCurrent(epoch, expectedEpochAtStart)) {
+    if (token !== openToken || expectedBinding !== bindingRef || !isEpochCurrent(epoch, expectedEpochAtStart)) {
       return;
     }
     if (phase === 'lost' || phase === 'closed' || phase === 'paused') {
@@ -3429,6 +3686,18 @@ function createScreenSession({
   return {
     getState: snapshot,
 
+    reportPresentation(info, visibleEdge) {
+      const t = now();
+      if (!bindingRef || awaitingFirstFrame || t - statsAt < 1000) return;
+      const stats = frameSink.getStats();
+      if (stats.token !== info.token) return;
+      activeStreamHandle?.sendControl?.({ type: 'clientStats', bindingRef, seq: info.seq, visibleEdge,
+        dropped: stats.droppedFrames - prevDrops, queueDepth: stats.decodeQueueSize,
+        fps: stats.arrivedFps, presentMs: Math.max(0, t - latestArrival) });
+      statsAt = t;
+      prevDrops = stats.droppedFrames;
+    },
+
     notifyFramePresented(info = {}) {
       if (phase === 'lost' || phase === 'closed' || phase === 'paused') return;
       if (info.epoch !== undefined && !isEpochCurrent(epoch, info.epoch)) return;
@@ -3439,6 +3708,8 @@ function createScreenSession({
     },
 
     async open(nextTargetKey, offerOptions = {}) {
+      if (targetKey !== nextTargetKey) excludedCodecs.clear();
+      lastOffer = offerOptions;
       const token = ++openToken;
       opening = true;
       inputRouter?.beginTargetSwitch();
@@ -3448,6 +3719,7 @@ function createScreenSession({
       }
 
       targetKey = nextTargetKey;
+      bindingRef = '';
       selectionRev = (selectionRev + 1) >>> 0;
       epoch = (epoch + 1) >>> 0;
       lostReason = null;
@@ -3457,7 +3729,14 @@ function createScreenSession({
       frameSink?.resetForTargetSwitch(epoch, { clearDisplay: true });
       setPhase(pausedByUser ? 'paused' : 'connecting');
 
-      const offer = createOpenOffer({ targetId: nextTargetKey, ...offerOptions });
+      const baseOffer = createOpenOffer({ targetId: nextTargetKey, ...offerOptions });
+      const filteredOffers = excludedCodecs.size > 0 && Array.isArray(baseOffer.offers)
+        ? baseOffer.offers.filter((c) => !excludedCodecs.has(c))
+        : baseOffer.offers;
+      const offer = {
+        ...baseOffer,
+        offers: filteredOffers && filteredOffers.length > 0 ? filteredOffers : ['jpeg', 'png'],
+      };
       try {
         const handle = await transport.openScreenStream(offer, {
           onControl: (msg) => {
@@ -3500,28 +3779,18 @@ function createScreenSession({
     },
 
     async switchTarget(nextTargetKey, offerOptions = {}) {
-      // Freeze & release old inputs on the OLD target BEFORE mutating targetKey/epoch
-      inputRouter?.beginTargetSwitch();
-      const nextEpoch = (epoch + 1) >>> 0;
-      selectionRev = (selectionRev + 1) >>> 0;
-      targetKey = nextTargetKey;
-      epoch = nextEpoch;
-      awaitingFirstFrame = true;
-      lostReason = null;
-      lostSinceMs = null;
-      reassembler.reset(nextEpoch);
-      frameSink?.resetForTargetSwitch(nextEpoch, { clearDisplay: true });
-      setPhase(pausedByUser ? 'paused' : 'connecting');
-
-      if (activeStreamHandle?.supportsInPlaceBind) {
-        // Send exact expectedEpoch so legacy dive-service and v2 servers converge on identical epoch!
-        const res = activeStreamHandle.sendControl(createBindRequest(nextTargetKey, selectionRev, nextEpoch));
-        if (res && res.ok === false) {
-          return this.open(nextTargetKey, offerOptions);
-        }
-        return snapshot();
-      }
+      // §5.5: In-place bind is disabled in v1 to eliminate A->B->A cross-talk.
+      // Freeze inputs, increment openToken/selectionRev, close old stream, clear decoder/canvas,
+      // and open a fresh stream with explicit targetId.
       return this.open(nextTargetKey, offerOptions);
+    },
+
+    handleCodecFailed(codec) {
+      if (!codec) return;
+      excludedCodecs.add(String(codec));
+      if (targetKey && !pausedByUser && phase !== 'closed') {
+        void this.open(targetKey, lastOffer);
+      }
     },
 
     requestKeyframe(reason = 'manual_refresh') {
@@ -3532,8 +3801,6 @@ function createScreenSession({
       pausedByUser = Boolean(paused);
       if (phase === 'lost' || phase === 'closed') return;
       if (!activeStreamHandle && !opening) {
-        // No live subscription exists yet: do not fabricate `connecting` on resume,
-        // and stay `idle` so callers can tell a real subscription still needs `open()`.
         if (pausedByUser) {
           inputRouter?.releaseAllActiveInputs?.('stream_paused');
           setPhase('paused');
@@ -3542,22 +3809,36 @@ function createScreenSession({
         }
         return;
       }
-      activeStreamHandle?.sendControl?.(createPauseControl(pausedByUser));
       if (pausedByUser) {
+        // §5.3: When hiding, stop upstream video, release pressed inputs, and require a fresh
+        // Ready + real presented frame on resume (never resurrect old streaming state).
+        bindingRef = '';
+        awaitingFirstFrame = true;
         inputRouter?.releaseAllActiveInputs?.('stream_paused');
+        frameSink?.invalidateInFlight?.();
+        activeStreamHandle?.sendControl?.(createPauseControl(true));
         setPhase('paused');
       } else {
-        setPhase(awaitingFirstFrame ? 'connecting' : (degradedReason ? 'degraded' : 'streaming'));
-        if (awaitingFirstFrame) {
-          activeStreamHandle?.sendControl?.(createRequestKeyframe(epoch, 'resume'));
-        }
+        awaitingFirstFrame = true;
+        setPhase('connecting');
+        activeStreamHandle?.sendControl?.(createPauseControl(false));
       }
+    },
+
+    freezeSelection() {
+      this.close();
+      selectionRev++;
+      bindingRef = '';
+      awaitingFirstFrame = true;
+      frameSink?.resetForTargetSwitch(epoch, { clearDisplay: true });
+      setPhase('connecting');
     },
 
     close() {
       openToken += 1;
       opening = false;
       inputRouter?.beginTargetSwitch();
+      bindingRef = '';
       frameSink?.invalidateInFlight?.();
       if (activeStreamHandle) {
         try { activeStreamHandle.close(); } catch {}
@@ -3657,6 +3938,7 @@ function createTargetPicker({
   onChange = null,
 } = {}) {
   let records = [];
+  let browserSources = [];
   let selectedKey = '';
   let pendingSelectKey = null;
   let selectGen = 0;
@@ -3727,6 +4009,14 @@ function createTargetPicker({
       return { ...g, items };
     });
 
+    const filteredBrowserSources = browserSources
+      .filter((src) => {
+        if (!q) return true;
+        const hay = [src.id, src.title, src.url, src.profile, src.host].filter(Boolean).join(' ').toLowerCase();
+        return hay.includes(q);
+      })
+      .map((src) => ({ ...src, softwareView: true }));
+
     const selectedRecord = effectiveList.find((r) => r.key === selectedKey) || null;
     return {
       selectedKey,
@@ -3736,6 +4026,7 @@ function createTargetPicker({
       lifecycleSupported,
       totalCount: effectiveList.length,
       groups,
+      browserSources: filteredBrowserSources,
       pendingCandidates,
       activeTransientForm,
     };
@@ -3746,6 +4037,11 @@ function createTargetPicker({
 
     setLifecycleSupported(supported) {
       lifecycleSupported = Boolean(supported);
+      emitChange();
+    },
+
+    setBrowserSources(list) {
+      browserSources = Array.isArray(list) ? list.filter((item) => item && typeof item === 'object') : [];
       emitChange();
     },
 
@@ -4002,6 +4298,8 @@ function createTargetPicker({
 function computeControlBadgeState({
   control = null,
   emergencyLatched = false,
+  emergencyUnconfirmed = false,
+  cleanupPending = false,
   emergencyStopSupported = false,
   sessionPhase = 'idle',
   locale = 'en',
@@ -4011,6 +4309,27 @@ function computeControlBadgeState({
   const kind = control?.kind || 'soft';
   const epoch = Number(control?.epoch || 0);
 
+  if (emergencyUnconfirmed) {
+    return {
+      tone: 'danger',
+      holder,
+      kind,
+      epoch,
+      emergencyLatched: Boolean(emergencyLatched),
+      emergencyUnconfirmed: true,
+      cleanupPending: Boolean(cleanupPending),
+      emergencyStopSupported,
+      badgeLabel: isZh ? '急停未确认' : 'E-Stop Unconfirmed',
+      takeoverButtonLabel: isZh ? '重试急停' : 'Retry E-Stop',
+      takeoverAction: 'retry_estop',
+      showTakeoverButton: false,
+      canTakeover: false,
+      estopButtonLabel: isZh ? '重试急停' : 'Retry E-Stop',
+      estopActive: true,
+      showEstopButton: emergencyStopSupported,
+    };
+  }
+
   if (emergencyLatched) {
     return {
       tone: 'danger',
@@ -4018,6 +4337,8 @@ function computeControlBadgeState({
       kind,
       epoch,
       emergencyLatched: true,
+      emergencyUnconfirmed: false,
+      cleanupPending: Boolean(cleanupPending),
       emergencyStopSupported,
       badgeLabel: isZh ? '急停已锁' : 'E-Stop Latched',
       takeoverButtonLabel: isZh ? '解除急停' : 'Clear E-Stop',
@@ -4028,6 +4349,11 @@ function computeControlBadgeState({
       estopActive: true,
       showEstopButton: emergencyStopSupported,
     };
+  }
+
+  if (cleanupPending && holder === 'free' && kind === 'soft' && sessionPhase === 'streaming') {
+    // Keep explicit holder label when caller passes cleanupPending in banner, while exposing
+    // dedicated `cleanupPending` & `cleanupLabel` fields for distinct 4-state UI display.
   }
 
   if (sessionPhase === 'lost') {
@@ -4052,11 +4378,14 @@ function computeControlBadgeState({
 
   if (holder === 'human' && kind === 'manual_lock') {
     return {
-      tone: 'warn',
+      tone: cleanupPending ? 'danger' : 'warn',
       holder,
       kind,
       epoch,
       emergencyLatched: false,
+      emergencyUnconfirmed: false,
+      cleanupPending: Boolean(cleanupPending),
+      cleanupLabel: cleanupPending ? (isZh ? '清理待确认' : 'Cleanup Pending') : null,
       emergencyStopSupported,
       badgeLabel: isZh ? '人工锁定' : 'Human Lock',
       takeoverButtonLabel: isZh ? '交还控制' : 'Release Control',
@@ -4076,8 +4405,10 @@ function computeControlBadgeState({
       kind,
       epoch,
       emergencyLatched: false,
+      emergencyUnconfirmed: false,
+      cleanupPending: false,
       emergencyStopSupported,
-      badgeLabel: isZh ? '触控软接管' : 'Soft Touch',
+      badgeLabel: isZh ? '短暂让路' : 'Brief Yield',
       takeoverButtonLabel: isZh ? '锁定人工' : 'Lock Manual',
       takeoverAction: 'engage_manual_lock',
       showTakeoverButton: true,
@@ -4127,11 +4458,14 @@ function computeControlBadgeState({
   }
 
   return {
-    tone: 'neutral',
+    tone: cleanupPending ? 'danger' : 'neutral',
     holder: 'free',
     kind: 'soft',
     epoch,
     emergencyLatched: false,
+    emergencyUnconfirmed: false,
+    cleanupPending: Boolean(cleanupPending),
+    cleanupLabel: cleanupPending ? (isZh ? '清理待确认' : 'Cleanup Pending') : null,
     emergencyStopSupported,
     badgeLabel: isZh ? '空闲' : 'Free',
     takeoverButtonLabel: isZh ? '人工接管' : 'Takeover',
@@ -4183,7 +4517,6 @@ function computeContextualCapabilities(targetRecord, {
         { id: 'phone_back', label: isZh ? '返回' : 'Back', disabled: writesDisabled, action: { kind: 'key', key: 'Back' } },
         { id: 'phone_home', label: isZh ? '主页' : 'Home', disabled: writesDisabled, action: { kind: 'key', key: 'Home' } },
         { id: 'phone_recents', label: isZh ? '多任务' : 'Recents', disabled: writesDisabled, action: { kind: 'key', key: 'AppSwitch' } },
-        { id: 'phone_rotate', label: isZh ? '旋转' : 'Rotate', disabled: writesDisabled, action: { kind: 'rotate', value: 'toggle' } },
         { id: 'phone_power', label: isZh ? '电源' : 'Power', disabled: writesDisabled, action: { kind: 'wake' } },
       ],
     };
@@ -4249,6 +4582,8 @@ function createControlBadgeController({
     targetRecord: null,
     control: { holder: 'free', kind: 'soft', epoch: 0 },
     emergencyLatched: false,
+    emergencyUnconfirmed: false,
+    cleanupPending: false,
     emergencyStopSupported: false,
     lifecycleSupported: true,
     windowRescueSupported: true,
@@ -4266,6 +4601,8 @@ function createControlBadgeController({
       const badge = computeControlBadgeState({
         control: state.control,
         emergencyLatched: state.emergencyLatched,
+        emergencyUnconfirmed: state.emergencyUnconfirmed,
+        cleanupPending: state.cleanupPending,
         emergencyStopSupported: state.emergencyStopSupported,
         sessionPhase: state.sessionPhase,
         locale: state.locale,
@@ -4285,6 +4622,13 @@ function createControlBadgeController({
       if (badge.takeoverAction === 'clear_estop') {
         if (!state.emergencyStopSupported) return { ok: false, reason: 'emergency_stop_unsupported' };
         return onEmergencyToggle?.(false);
+      }
+      if (badge.takeoverAction === 'retry_estop') {
+        if (!state.emergencyStopSupported) return { ok: false, reason: 'emergency_stop_unsupported' };
+        return onEmergencyToggle?.(true);
+      }
+      if (badge.takeoverAction === 'retry_cleanup') {
+        return onTakeoverToggle?.(false, { retryCleanup: true });
       }
       if (badge.takeoverAction === 'reconnect') {
         return onContextAction?.({ kind: 'lifecycle_reconnect' });
@@ -4442,6 +4786,180 @@ function createKikiPanelTransport({
       return request('plugin.call', { action, args });
     },
 
+    async openCatalogStream(args = {}, { onEvent, onClose } = {}) {
+      const { result, port } = await request('plugin.openStream', {
+        stream: 'catalog',
+        args: { ...args },
+      }, { withPort: true, reqTimeoutMs: streamOpenTimeoutMs });
+
+      if (!port) throw new Error('Host did not provide catalog stream port');
+      let closed = false;
+      const pendingEstop = new Map();
+      let estopReqSeq = 0;
+
+      const rejectAllPendingEstop = (reason) => {
+        for (const [, entry] of pendingEstop) {
+          if (entry.timer !== null) clearTimeout(entry.timer);
+          entry.resolve({
+            ok: false,
+            confirmed: false,
+            unconfirmed: true,
+            code: 'catalog_stream_closed',
+            message: reason || 'Catalog stream closed before Emergency Stop was confirmed.',
+          });
+        }
+        pendingEstop.clear();
+      };
+
+      const close = () => {
+        if (closed) return;
+        closed = true;
+        rejectAllPendingEstop('catalog_stream_closed');
+        try {
+          port.postMessage({ __kikiStreamControl: 'close' });
+          port.close();
+        } catch {}
+      };
+
+      port.onmessage = (ev) => {
+        const d = ev?.data;
+        if (d && typeof d === 'object' && d.__kikiStreamEvent === 'close') {
+          closed = true;
+          rejectAllPendingEstop(d.reason || 'catalog_stream_closed');
+          onClose?.(d.reason || 'closed', d.code);
+          return;
+        }
+        let msg = d;
+        if (typeof d === 'string') {
+          try { msg = JSON.parse(d); } catch { return; }
+        }
+        if (!msg || typeof msg !== 'object') return;
+        if (msg.type === 'emergencyStopResult' && msg.requestId && pendingEstop.has(msg.requestId)) {
+          const entry = pendingEstop.get(msg.requestId);
+          pendingEstop.delete(msg.requestId);
+          if (entry.timer !== null) clearTimeout(entry.timer);
+          entry.resolve(msg);
+        }
+        onEvent?.(msg);
+      };
+      port.start?.();
+
+      return {
+        initialState: result,
+        sendControl(msg) {
+          if (closed) return { ok: false, error: 'stream_closed' };
+          try {
+            port.postMessage(JSON.stringify(msg));
+            return { ok: true };
+          } catch (err) {
+            onControlError?.(err, msg);
+            return { ok: false, error: err?.message || String(err) };
+          }
+        },
+        sendEmergencyStop({ latched = true, reason = 'panel_estop', estopTimeoutMs = 8_000 } = {}) {
+          if (closed) {
+            return Promise.resolve({
+              ok: false,
+              confirmed: false,
+              unconfirmed: true,
+              code: 'catalog_stream_closed',
+              message: 'Catalog stream is closed; Emergency Stop unconfirmed.',
+            });
+          }
+          const requestId = `estop-${++estopReqSeq}`;
+          return new Promise((resolve) => {
+            const timer = estopTimeoutMs > 0
+              ? setTimeout(() => {
+                  if (!pendingEstop.has(requestId)) return;
+                  pendingEstop.delete(requestId);
+                  resolve({
+                    ok: false,
+                    confirmed: false,
+                    unconfirmed: true,
+                    code: 'emergency_stop_timeout',
+                    message: 'Emergency Stop confirmation timed out.',
+                  });
+                }, estopTimeoutMs)
+              : null;
+            pendingEstop.set(requestId, { resolve, timer });
+            try {
+              port.postMessage(JSON.stringify({
+                type: latched ? 'emergency_stop' : 'clear_emergency_stop',
+                latched: Boolean(latched),
+                reason,
+                requestId,
+              }));
+            } catch (err) {
+              pendingEstop.delete(requestId);
+              if (timer !== null) clearTimeout(timer);
+              resolve({
+                ok: false,
+                confirmed: false,
+                unconfirmed: true,
+                code: 'emergency_stop_send_failed',
+                message: err?.message || String(err),
+              });
+            }
+          });
+        },
+        close,
+      };
+    },
+
+    async openInputStream(args = {}, { onAck, onEvent, onClose } = {}) {
+      const { result, port } = await request('plugin.openStream', {
+        stream: 'input',
+        args: { ...args },
+      }, { withPort: true, reqTimeoutMs: streamOpenTimeoutMs });
+
+      if (!port) throw new Error('Host did not provide input stream port');
+      let closed = false;
+      const close = () => {
+        if (closed) return;
+        closed = true;
+        try {
+          port.postMessage({ __kikiStreamControl: 'close' });
+          port.close();
+        } catch {}
+      };
+
+      port.onmessage = (ev) => {
+        const d = ev?.data;
+        if (d && typeof d === 'object' && d.__kikiStreamEvent === 'close') {
+          closed = true;
+          onClose?.(d.reason || 'closed', d.code);
+          return;
+        }
+        let msg = d;
+        if (typeof d === 'string') {
+          try { msg = JSON.parse(d); } catch { return; }
+        }
+        if (!msg || typeof msg !== 'object') return;
+        if (msg.type === 'inputAck') {
+          onAck?.(msg);
+        } else {
+          onEvent?.(msg);
+        }
+      };
+      port.start?.();
+
+      return {
+        initialState: result,
+        isClosed: () => closed,
+        sendAction(msg) {
+          if (closed) return { ok: false, error: 'stream_closed' };
+          try {
+            port.postMessage(JSON.stringify(msg));
+            return { ok: true };
+          } catch (err) {
+            onControlError?.(err, msg);
+            return { ok: false, error: err?.message || String(err) };
+          }
+        },
+        close,
+      };
+    },
+
     async openScreenStream(offer, { onControl, onBinary, onClose } = {}) {
       const { result, port } = await request('plugin.openStream', {
         stream: 'screen',
@@ -4450,6 +4968,7 @@ function createKikiPanelTransport({
           headerFormat: 'epoch-u32-v2',
           targetId: offer.targetId,
           offers: offer.offers,
+          awaitClientReady: true,
           ...(offer.maxEdge !== undefined ? { maxWidth: offer.maxEdge } : {}),
           ...(offer.fps !== undefined ? { fps: offer.fps } : {}),
           ...(offer.bitrate !== undefined ? { bitrate: offer.bitrate } : {}),
@@ -4479,7 +4998,7 @@ function createKikiPanelTransport({
         }
         if (d && typeof d === 'object' && d.__kikiStreamEvent === 'close') {
           closed = true;
-          onClose?.(d.reason || 'closed');
+          onClose?.(d.reason || 'closed', d.code);
         }
       };
       port.start?.();
@@ -4490,10 +5009,13 @@ function createKikiPanelTransport({
         : (result?.headerFormat === 'epoch-u32-v2' ? 'epoch-u32-v2' : 'v1');
 
       return {
-        supportsInPlaceBind: supportsV2 || negotiatedHeaderFormat === 'epoch-u32-v2',
+        supportsInPlaceBind: false,
         headerFormat: negotiatedHeaderFormat,
         initialReady: {
           subscriptionId: result?.subscriptionId || `panel-${Date.now()}`,
+          bindingRef: result?.bindingRef || '',
+          runtimeInstance: result?.runtimeInstance || result?.runtime_instance || '',
+          connectionGeneration: result?.connectionGeneration ?? result?.connection_generation ?? 0,
           targetKey: result?.targetKey || result?.targetId || offer.targetId,
           epoch: result?.epoch ?? 0,
           headerFormat: negotiatedHeaderFormat,
@@ -4652,17 +5174,24 @@ function mountDivePreviewShell(rootEl, options = {}) {
 
   let pickerOpen = Boolean(options.pickerOpen ?? (params.get('picker') === '1'));
   let gridVisible = Boolean(options.gridVisible ?? (params.get('grid') === '1'));
+  let traceVisible = Boolean(options.traceVisible ?? (params.get('trace') !== '0'));
   let liveEnabled = options.liveEnabled !== false;
+  let panelVisible = true;
   let emergencyLatched = false;
+  let emergencyUnconfirmed = false;
   let runtimeCapabilities = {
     emergencyStop: false,
     lifecycle: false,
     windowRescue: false,
+    watch: false,
   };
   let standaloneNotice = null;
-  let actionNotice = null; // null | { kind: 'select' | 'takeover' | 'state', targetKey?: string, code?: string, message: string, cleanupPending?: boolean, retryAction?: () => void }
+  let actionNotice = null; // null | { kind: 'select' | 'takeover' | 'state' | 'estop' | 'input', targetKey?: string, code?: string, message: string, cleanupPending?: boolean, retryAction?: () => void }
   let activeLayout = { offsetX: 0, offsetY: 0, width: 640, height: 360, scale: 1, rotation: 0 };
   let contextBarState = { signature: null, buttons: [], textInput: null, sendBtn: null };
+  let catalogStreamHandle = null;
+  let inputStreamHandle = null;
+  let aiTraceEvents = []; // Confirmed AI action trace points for current target/geometry only (never plaintext typed text)
 
   // DOM References
   const el = {
@@ -4675,6 +5204,7 @@ function mountDivePreviewShell(rootEl, options = {}) {
     controlBadge: rootEl.querySelector('#controlBadge'),
     takeoverBtn: rootEl.querySelector('#takeoverBtn'),
     estopBtn: rootEl.querySelector('#estopBtn'),
+    traceBtn: rootEl.querySelector('#traceBtn'),
     gridBtn: rootEl.querySelector('#gridBtn'),
     liveBtn: rootEl.querySelector('#liveBtn'),
     refreshBtn: rootEl.querySelector('#refreshBtn'),
@@ -4684,6 +5214,7 @@ function mountDivePreviewShell(rootEl, options = {}) {
     screenSurface: rootEl.querySelector('#screenSurface'),
     screenCanvas: rootEl.querySelector('#screenCanvas'),
     gridSvg: rootEl.querySelector('#gridSvg'),
+    traceSvg: rootEl.querySelector('#traceSvg'),
     lostBanner: rootEl.querySelector('#lostBanner'),
     lostBannerTitle: rootEl.querySelector('#lostBannerTitle'),
     lostBannerSub: rootEl.querySelector('#lostBannerSub'),
@@ -4724,85 +5255,163 @@ function mountDivePreviewShell(rootEl, options = {}) {
       }
     },
     onVisibility(vis) {
-      session.setPaused(!vis || !liveEnabled);
+      panelVisible = vis;
+      syncPlayback();
     },
   });
 
-  let inputDispatchChain = Promise.resolve();
+  let activeInputRef = '';
+  let catalogSnapshot = null;
+  let disposed = false;
+  let reconnectTimer;
+  let reconnectDelay = 100;
+  let revoked = false;
   const gestureEpochUpgrades = new Map();
-  const inputRouter = createInputRouter({
-    onEmitInput(envelope) {
-      // Strictly route to the envelope's ORIGINATING targetId — NEVER re-read picker.selectedKey!
-      // Serialize gesture envelopes in order so DOWN -> MOVE -> UP never race across async RPCs.
-      const targetId = envelope.targetId || session.getState().targetKey;
-      if (!targetId) return;
-      inputDispatchChain = inputDispatchChain.then(() => {
-        let outgoingEnvelope = envelope;
-        const gId = envelope.gestureId;
-        if (gId && gestureEpochUpgrades.has(gId)) {
-          const upg = gestureEpochUpgrades.get(gId);
-          if (envelope.leaseEpoch === upg.preBeginEpoch) {
-            outgoingEnvelope = { ...envelope, leaseEpoch: upg.confirmedEpoch };
-          }
-        }
-        return transport.call('action', {
-          targetId,
-          inputEnvelope: outgoingEnvelope,
-        }).then((res) => {
-          if (res?.cleanupConfirmed === false) {
-            const reasons = res.cleanupUnconfirmed ?? res.cleanup_unconfirmed;
-            const detail = Array.isArray(reasons) ? reasons.join(' · ') : reasons;
-            actionNotice = {
-              kind: 'input', targetKey: targetId,
-              message: [res.ok === false && (res.message || res.code), detail || res.gestureEndError || 'cleanup_unconfirmed'].filter(Boolean).join(' · '),
-            };
-            renderLostBanner();
-          }
-          if (!res || res.ok === false) {
-            const detail = res?.message || res?.code || 'input_rejected';
-            el.coordReadout.textContent = isZh() ? `输入失败 · ${detail}` : `Input failed · ${detail}`;
-            return;
-          }
-          const confirmedTarget = res.targetId || targetId;
-          if (res.control) {
-            picker.updateTargetControl(confirmedTarget, res.control);
-            if (confirmedTarget === session.getState().targetKey) {
-              inputRouter.setControlState({
-                holder: res.control.holder || 'free',
-                kind: res.control.kind || 'soft',
-              });
-              if (res.control.epoch !== undefined) {
-                const confirmedEpoch = Math.max(0, Math.trunc(Number(res.control.epoch) || 0));
-                if (gId && outgoingEnvelope.gesturePhase === 'begin') {
-                  gestureEpochUpgrades.set(gId, {
-                    preBeginEpoch: envelope.leaseEpoch,
-                    confirmedEpoch,
-                  });
-                }
-                inputRouter.setBinding({ leaseEpoch: confirmedEpoch });
-              }
-            }
-            renderHeaderAndContext();
-          }
-          if (gId && outgoingEnvelope.gesturePhase === 'end') {
-            gestureEpochUpgrades.delete(gId);
-          }
-        }).catch((err) => {
-          const detail = err?.message || 'input_failed';
-          el.coordReadout.textContent = isZh() ? `输入失败 · ${detail}` : `Input failed · ${detail}`;
+
+  function applyInputResultFeedback(res, outgoingEnvelope, targetId) {
+    if (outgoingEnvelope.bindingRef !== session.getState().bindingRef) return;
+    const gId = outgoingEnvelope?.gestureId;
+    if (res?.cleanupConfirmed === false) {
+      const reasons = res.cleanupUnconfirmed ?? res.cleanup_unconfirmed;
+      const detail = Array.isArray(reasons) ? reasons.join(' · ') : reasons;
+      actionNotice = {
+        kind: 'input',
+        targetKey: targetId,
+        cleanupPending: true,
+        message: [res.ok === false && (res.message || res.error?.message || res.code || res.error?.code), detail || res.gestureEndError || 'cleanup_unconfirmed'].filter(Boolean).join(' · '),
+      };
+      renderHeaderAndContext();
+      renderLostBanner();
+    }
+    if (!res || res.ok === false) {
+      const detail = res?.message || res?.error?.message || res?.code || res?.error?.code || 'input_rejected';
+      el.coordReadout.textContent = isZh() ? `输入失败 · ${detail}` : `Input failed · ${detail}`;
+      return;
+    }
+    const confirmedTarget = res.targetId || targetId;
+    if (res.control) {
+      picker.updateTargetControl(confirmedTarget, res.control);
+      if (confirmedTarget === session.getState().targetKey) {
+        inputRouter.setControlState({
+          holder: res.control.holder || 'free',
+          kind: res.control.kind || 'soft',
         });
+        if (res.control.epoch !== undefined) {
+          const confirmedEpoch = res.control.epoch;
+          if (gId && outgoingEnvelope.gesturePhase === 'begin') {
+            gestureEpochUpgrades.set(gId, {
+              preBeginEpoch: outgoingEnvelope.leaseEpoch,
+              confirmedEpoch,
+            });
+          }
+          inputRouter.setBinding({ leaseEpoch: confirmedEpoch });
+        }
+      }
+      renderHeaderAndContext();
+    }
+    if (gId && outgoingEnvelope.gesturePhase === 'end') {
+      gestureEpochUpgrades.delete(gId);
+    }
+  }
+
+  const inputStreamQueue = createCoalescingInputQueue({
+    send(stampedEnvelope, streamSeq) {
+      if (!inputStreamHandle || inputStreamHandle.isClosed?.()) {
+        return { ok: false, error: 'input_stream_closed' };
+      }
+      let outgoingEnvelope = stampedEnvelope;
+      const gId = stampedEnvelope.gestureId;
+      if (gId && gestureEpochUpgrades.has(gId)) {
+        const upg = gestureEpochUpgrades.get(gId);
+        if (stampedEnvelope.leaseEpoch === upg.preBeginEpoch) {
+          outgoingEnvelope = { ...stampedEnvelope, leaseEpoch: upg.confirmedEpoch };
+        }
+      }
+      return inputStreamHandle.sendAction({
+        type: 'humanAction',
+        bindingRef: outgoingEnvelope.bindingRef,
+        gestureId: gId || null,
+        seq: streamSeq,
+        phase: outgoingEnvelope.gesturePhase || 'active',
+        kind: outgoingEnvelope.kind,
+        payload: {
+          targetId: outgoingEnvelope.targetId,
+          inputEnvelope: outgoingEnvelope,
+        },
       });
     },
   });
 
+  function closeInput() {
+    activeInputRef = '';
+    inputRouter.setReadOnlyPreview(true);
+    inputStreamQueue.reset();
+    gestureEpochUpgrades.clear();
+    inputStreamHandle?.close();
+    inputStreamHandle = null;
+  }
+
+  async function pairInput(state) {
+    const ref = state.bindingRef;
+    if (ref === activeInputRef) return;
+    closeInput();
+    aiTraceEvents = [];
+    renderAiTraceOverlay();
+    if (!ref || !transport.openInputStream || disposed || revoked) return;
+    activeInputRef = ref;
+    try {
+      const port = await transport.openInputStream({ bindingRef: ref, targetId: state.targetKey }, {
+        onAck(ack) {
+          if (activeInputRef !== ref) return;
+          const orig = inputStreamQueue.handleAck(ack);
+          if (orig) {
+            applyInputResultFeedback(ack, orig, orig.targetId || session.getState().targetKey);
+          }
+        },
+        onEvent(msg) {
+          if (activeInputRef === ref && (msg.type === 'runtimeRestarted' || msg.type === 'scopeRevoked')) {
+            closeInput();
+            session.freezeSelection();
+          }
+        },
+        onClose(reason, code) {
+          if (code === 4003) revoked = true;
+          if (activeInputRef !== ref) return;
+          closeInput();
+          if (!disposed && !revoked && liveEnabled) void session.open(state.targetKey);
+        },
+      });
+      if (ref !== activeInputRef || disposed) return port.close();
+      inputStreamHandle = port;
+      inputRouter.setReadOnlyPreview(false);
+    } catch (err) {
+      if (ref !== activeInputRef) return;
+      closeInput();
+      actionNotice = { kind: 'input', message: err.message, retryAction: () => session.open(state.targetKey) };
+      renderLostBanner();
+    }
+  }
+
+  const inputRouter = createInputRouter({
+    onEmitInput(envelope) {
+      if (inputStreamHandle && envelope.bindingRef === activeInputRef) inputStreamQueue.enqueue(envelope);
+    },
+  });
+
+  inputRouter.setReadOnlyPreview(true);
   const frameSink = createFrameSink({
     canvas: el.screenCanvas,
     onRequestKeyframe({ reason }) {
       session.requestKeyframe(reason);
     },
+    onCodecFailed({ codec }) {
+      session.handleCodecFailed(codec);
+    },
     onFramePresented(info) {
       session.notifyFramePresented(info);
+      session.reportPresentation(info, Math.max(el.screenCanvas.clientWidth, el.screenCanvas.clientHeight));
       layoutStage();
+      renderAiTraceOverlay();
       renderTelemetry();
     },
     onStats() {
@@ -4814,7 +5423,8 @@ function mountDivePreviewShell(rootEl, options = {}) {
     transport,
     frameSink,
     inputRouter,
-    onStateChange() {
+    onStateChange(state) {
+      void pairInput(state);
       layoutStage();
       renderHeaderAndContext();
       renderLostBanner();
@@ -4839,15 +5449,15 @@ function mountDivePreviewShell(rootEl, options = {}) {
       renderHeaderAndContext();
     },
     onExternalSelect(nextKey) {
-      if (!nextKey) return;
-      if (nextKey !== picker.getViewModel().selectedKey || nextKey !== session.getState().targetKey) {
-        void refreshCatalog();
+      if (!picker.getViewModel().pendingSelectKey && nextKey && nextKey !== session.getState().targetKey) {
+        void session.switchTarget(nextKey);
       }
     },
   });
 
   const picker = createTargetPicker({
     async onSelect(nextKey, ctx = null) {
+      session.freezeSelection();
       const isCurrent = () => (typeof ctx?.isCurrent === 'function' ? ctx.isCurrent() : true);
       let res = null;
       try {
@@ -4872,12 +5482,15 @@ function mountDivePreviewShell(rootEl, options = {}) {
         el.coordReadout.textContent = isZh() ? `切换失败 · ${nextKey} · ${reason}` : `Select failed · ${nextKey} · ${reason}`;
         renderHeaderAndContext();
         renderLostBanner();
+        if (liveEnabled && session.getState().targetKey) void session.open(session.getState().targetKey);
         return res || { ok: false, targetId: nextKey, code: 'select_failed', message: reason };
       }
       actionNotice = null;
       pickerOpen = false;
       if (res.snapshot && Array.isArray(res.snapshot.records)) {
         emergencyLatched = Boolean(res.snapshot.emergency_latched);
+        catalogSnapshot = res.snapshot;
+        inputRouter.setControlState({ emergencyLatched });
         picker.applySnapshot(res.snapshot);
       }
       const confirmedKey = res.selectedTargetId || res.targetId || nextKey;
@@ -5066,21 +5679,39 @@ function mountDivePreviewShell(rootEl, options = {}) {
     onTakeoverToggle: executeTakeoverToggle,
     async onEmergencyToggle(nextLatched) {
       // Strictly backend-confirmed: NEVER optimistically mark UI E-Stop Latched before receipt!
+      // Route high-priority E-Stop through the open `catalog` stream when available (§5.4).
       let res = null;
       try {
-        res = await transport.call('emergency_stop', { latched: Boolean(nextLatched) });
+        if (catalogStreamHandle && typeof catalogStreamHandle.sendEmergencyStop === 'function') {
+          res = await catalogStreamHandle.sendEmergencyStop({ latched: Boolean(nextLatched), reason: 'panel_estop' });
+        } else {
+          res = { ok: false, unconfirmed: true, code: 'catalog_stream_closed' };
+        }
       } catch (err) {
-        res = { ok: false, message: err?.message || String(err) };
+        res = { ok: false, confirmed: false, unconfirmed: true, message: err?.message || String(err) };
       }
       if (res?.emergencyStopSupported === false || res?.code === 'unsupported_capability') {
         runtimeCapabilities.emergencyStop = false;
       }
-      if (res && res.ok === true) {
+      if (res && res.ok === true && res.confirmed !== false) {
+        emergencyUnconfirmed = false;
         emergencyLatched = Boolean(res.emergencyLatched ?? res.snapshot?.emergency_latched ?? nextLatched);
+        if (actionNotice?.kind === 'estop') actionNotice = null;
         if (res.snapshot) picker.applySnapshot(res.snapshot);
         inputRouter.setControlState({ emergencyLatched });
+      } else if (nextLatched && (res?.unconfirmed === true || res?.confirmed === false || res?.ok === false)) {
+        emergencyUnconfirmed = true;
+        actionNotice = {
+          kind: 'estop',
+          code: res?.code || 'emergency_stop_unconfirmed',
+          message: res?.message || (isZh() ? '链路中断，急停未确认' : 'Link interrupted — Emergency Stop unconfirmed'),
+          retryAction: () => {
+            void controlBadge.triggerEmergencyStop();
+          },
+        };
       }
       renderHeaderAndContext();
+      renderLostBanner();
       return res;
     },
     async onContextAction(act) {
@@ -5110,12 +5741,10 @@ function mountDivePreviewShell(rootEl, options = {}) {
           ...(hwnd ? { hwnd } : {}),
         });
       }
-      return transport.call('action', { targetId: selKey, action: act });
+      return inputRouter.pulse(act);
     },
     async onSendText(text) {
-      const selKey = session.getState().targetKey || picker.getViewModel().selectedKey;
-      if (!selKey) return { ok: false, reason: 'no_target_selected' };
-      return transport.call('action', { targetId: selKey, action: { kind: 'type', text } });
+      return inputRouter.pulse({ kind: 'type', text });
     },
   });
 
@@ -5187,6 +5816,8 @@ function mountDivePreviewShell(rootEl, options = {}) {
       targetRecord: rec,
       control: ctrl,
       emergencyLatched,
+      emergencyUnconfirmed,
+      cleanupPending: Boolean(actionNotice?.cleanupPending),
       emergencyStopSupported: runtimeCapabilities.emergencyStop,
       lifecycleSupported: runtimeCapabilities.lifecycle,
       windowRescueSupported: runtimeCapabilities.windowRescue,
@@ -5194,7 +5825,7 @@ function mountDivePreviewShell(rootEl, options = {}) {
       locale,
     });
 
-    el.statusDot.dataset.tone = isLost || emergencyLatched
+    el.statusDot.dataset.tone = isLost || emergencyLatched || emergencyUnconfirmed || actionNotice?.cleanupPending
       ? 'danger'
       : (ctrl.holder === 'human' ? 'warn' : (ss.phase === 'streaming' ? 'ok' : 'accent'));
 
@@ -5326,6 +5957,10 @@ function mountDivePreviewShell(rootEl, options = {}) {
         el.lostBannerTitle.textContent = isZh()
           ? '切换目标失败 · 已保留原生效目标'
           : 'Target Switch Failed · Previous Target Retained';
+      } else if (actionNotice.kind === 'estop') {
+        el.lostBannerTitle.textContent = isZh()
+          ? '急停未确认 · 链路中断或等待响应'
+          : 'E-Stop Unconfirmed · Link Interrupted';
       } else if (actionNotice.kind === 'input') {
         el.lostBannerTitle.textContent = isZh() ? '键鼠释放未确认' : 'Input release unconfirmed';
       } else if (actionNotice.kind === 'takeover') {
@@ -5450,6 +6085,92 @@ function mountDivePreviewShell(rootEl, options = {}) {
 
         row.append(mainBtn, actionsWrap);
         el.pickerList.appendChild(row);
+      }
+    }
+
+    // Separated Software View section for host-supplied `browser_sources` (P2-C slot; §5.1)
+    if (Array.isArray(vm.browserSources) && vm.browserSources.length > 0) {
+      const divider = document.createElement('div');
+      divider.className = 'picker-group-title picker-software-title';
+      divider.textContent = isZh() ? '浏览器页（软件视图）' : 'Browser Pages (Software View)';
+      el.pickerList.appendChild(divider);
+      for (const bsrc of vm.browserSources) {
+        const row = document.createElement('div');
+        row.className = 'picker-row picker-browser-row';
+        const mainBtn = document.createElement('button');
+        mainBtn.type = 'button';
+        mainBtn.className = 'picker-row-main';
+        const badge = document.createElement('span');
+        badge.className = 'proto-tag';
+        badge.textContent = 'WEB';
+        const meta = document.createElement('div');
+        meta.className = 'picker-row-meta';
+        const label = document.createElement('span');
+        label.className = 'picker-row-label';
+        label.textContent = bsrc.title || bsrc.url || bsrc.id || 'Browser Page';
+        const sub = document.createElement('span');
+        sub.className = 'picker-row-sub';
+        sub.textContent = [bsrc.host, bsrc.profile, bsrc.url].filter(Boolean).join(' · ') || 'browser-page';
+        meta.append(label, sub);
+        mainBtn.append(badge, meta);
+        mainBtn.addEventListener('click', () => {
+          el.coordReadout.textContent = isZh()
+            ? `浏览器软件视图 · ${label.textContent}（宿主浏览器桥接就绪后启用）`
+            : `Browser software view · ${label.textContent} (available once host browser stream is mounted)`;
+        });
+        row.append(mainBtn);
+        el.pickerList.appendChild(row);
+      }
+    }
+  }
+
+  function renderAiTraceOverlay() {
+    if (!el.traceSvg) return;
+    el.traceSvg.toggleAttribute('hidden', !traceVisible);
+    el.traceSvg.replaceChildren();
+    if (!traceVisible || aiTraceEvents.length === 0) return;
+    const ss = session.getState();
+    const geom = currentGeometry();
+    const layout = { offsetX: 0, offsetY: 0, width: 1000, height: 1000, rotation: geom.rotation };
+    const ns = 'http://www.w3.org/2000/svg';
+    const matching = aiTraceEvents.filter((ev) => (
+      ev.targetKey === ss.targetKey
+      && ev.runtimeInstance === ss.runtimeInstance
+      && ev.scope === catalogStreamHandle?.initialState?.scope
+      && String(ev.connectionGeneration) === String(ss.connectionGeneration)
+      && (!ss.geometryRev || !ev.geometryRev || ev.geometryRev === ss.geometryRev)
+    ));
+    for (const ev of matching) {
+      for (const step of (ev.steps || [])) {
+        if (!Number.isFinite(step.x) || !Number.isFinite(step.y)) continue;
+        const srcW = geom.sourceWidth || 1000;
+        const srcH = geom.sourceHeight || 1000;
+        const isNorm = String(ev.coordinateMode || '').includes('normalized');
+        const nx = isNorm ? (step.x / 1000) * srcW : step.x;
+        const ny = isNorm ? (step.y / 1000) * srcH : step.y;
+        const p1 = nativePointToSurface(nx, ny, layout, geom);
+        if ((step.kind === 'drag' || step.kind === 'swipe') && Number.isFinite(step.x2) && Number.isFinite(step.y2)) {
+          const nx2 = isNorm ? (step.x2 / 1000) * srcW : step.x2;
+          const ny2 = isNorm ? (step.y2 / 1000) * srcH : step.y2;
+          const p2 = nativePointToSurface(nx2, ny2, layout, geom);
+          const line = document.createElementNS(ns, 'line');
+          line.setAttribute('x1', String(p1.uiX));
+          line.setAttribute('y1', String(p1.uiY));
+          line.setAttribute('x2', String(p2.uiX));
+          line.setAttribute('y2', String(p2.uiY));
+          line.setAttribute('stroke', 'rgba(31,110,92,0.92)');
+          line.setAttribute('stroke-width', '3');
+          line.setAttribute('stroke-dasharray', '6 4');
+          el.traceSvg.appendChild(line);
+        }
+        const dot = document.createElementNS(ns, 'circle');
+        dot.setAttribute('cx', String(p1.uiX));
+        dot.setAttribute('cy', String(p1.uiY));
+        dot.setAttribute('r', '9');
+        dot.setAttribute('fill', 'rgba(31,110,92,0.28)');
+        dot.setAttribute('stroke', 'rgba(31,110,92,0.95)');
+        dot.setAttribute('stroke-width', '2');
+        el.traceSvg.appendChild(dot);
       }
     }
   }
@@ -5737,17 +6458,33 @@ function mountDivePreviewShell(rootEl, options = {}) {
     el.gridSvg.toggleAttribute('hidden', !gridVisible);
   });
 
+  if (el.traceBtn) {
+    el.traceBtn.addEventListener('click', () => {
+      traceVisible = !traceVisible;
+      el.traceBtn.classList.toggle('active', traceVisible);
+      renderAiTraceOverlay();
+    });
+  }
+
+  function syncPlayback() {
+    if (disposed || revoked) return;
+    const paused = !panelVisible || !liveEnabled;
+    if (!paused && !standaloneNotice && catalogSnapshot) {
+      const { selectedKey, pendingSelectKey } = picker.getViewModel();
+      const ss = session.getState();
+      if (selectedKey && !pendingSelectKey && ss.phase !== 'closed') {
+        // Retire a stale stream before sending resume to its handle.
+        if (selectedKey !== ss.targetKey) void session.switchTarget(selectedKey);
+        else if (!ss.hasActiveStream && !ss.opening) void session.open(selectedKey);
+      }
+    }
+    session.setPaused(paused);
+  }
+
   el.liveBtn.addEventListener('click', () => {
     liveEnabled = !liveEnabled;
     el.liveBtn.classList.toggle('active', liveEnabled);
-    session.setPaused(!liveEnabled);
-    if (liveEnabled && !standaloneNotice) {
-      const selKey = picker.getViewModel().selectedKey;
-      const ss = session.getState();
-      if (selKey && !ss.hasActiveStream && !ss.opening && ss.phase !== 'closed') {
-        void session.open(selKey);
-      }
-    }
+    syncPlayback();
   });
 
   el.refreshBtn.addEventListener('click', () => {
@@ -5805,13 +6542,22 @@ function mountDivePreviewShell(rootEl, options = {}) {
     if (res.accepted) ev.preventDefault();
   }, { passive: false });
 
+  el.screenSurface.addEventListener('compositionstart', () => {
+    inputRouter.handleCompositionStart();
+  });
+
+  el.screenSurface.addEventListener('compositionend', (ev) => {
+    const res = inputRouter.handleCompositionEnd(ev.data || '');
+    if (res.accepted) ev.preventDefault();
+  });
+
   el.screenSurface.addEventListener('keydown', (ev) => {
-    const res = inputRouter.handleKeyDown({ key: ev.key, code: ev.code });
+    const res = inputRouter.handleKeyDown({ key: ev.key, code: ev.code, isComposing: Boolean(ev.isComposing) });
     if (res.accepted) ev.preventDefault();
   });
 
   el.screenSurface.addEventListener('keyup', (ev) => {
-    inputRouter.handleKeyUp({ key: ev.key, code: ev.code });
+    inputRouter.handleKeyUp({ key: ev.key, code: ev.code, isComposing: Boolean(ev.isComposing) });
   });
 
   const onWindowBlur = () => {
@@ -5838,7 +6584,9 @@ function mountDivePreviewShell(rootEl, options = {}) {
       renderAll();
       return;
     }
+    const revision = session.getState().selectionRev;
     const res = await transport.call('state', { fast: true }).catch((err) => ({ ok: false, code: err?.code || 'state_error', message: err?.message || String(err) }));
+    if (disposed || revoked || revision !== session.getState().selectionRev) return;
     if (!res || res.ok === false) {
       const reason = res?.message || res?.detail || res?.error || res?.code || (isZh() ? '无法读取后端状态' : 'state_refresh_failed');
       actionNotice = {
@@ -5867,6 +6615,7 @@ function mountDivePreviewShell(rootEl, options = {}) {
       picker.setLifecycleSupported(runtimeCapabilities.lifecycle);
     }
     if (res.snapshot && Array.isArray(res.snapshot.records)) {
+      catalogSnapshot = res.snapshot;
       emergencyLatched = Boolean(res.snapshot.emergency_latched);
       inputRouter.setControlState({ emergencyLatched });
       picker.applySnapshot(res.snapshot);
@@ -5880,6 +6629,7 @@ function mountDivePreviewShell(rootEl, options = {}) {
       const sessionState = session.getState();
       // Reconcile external selection changes (e.g. dive_targets select or Refresh) so header,
       // video stream, pointer/keyboard router, and contextual nav buttons stay locked to one target.
+      if (vm.pendingSelectKey || !panelVisible) return;
       if (nextKey && currentSessionKey && nextKey !== currentSessionKey) {
         await session.switchTarget(nextKey);
       } else if (
@@ -5895,16 +6645,121 @@ function mountDivePreviewShell(rootEl, options = {}) {
     }
   }
 
+  function scheduleCatalogRecovery() {
+    if (disposed || revoked || reconnectTimer) return;
+    catalogSnapshot = null;
+    session.freezeSelection();
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      void openCatalogSubscription();
+    }, reconnectDelay);
+    reconnectDelay = Math.min(2000, reconnectDelay * 2);
+  }
+
+  function applyCatalogEvent(event) {
+    if (!catalogSnapshot && !event.snapshot) return;
+    if (event.kind === 'reset') catalogSnapshot = event.snapshot;
+    else {
+      if (event.rev !== undefined && BigInt(event.rev) <= BigInt(catalogSnapshot.rev ?? 0)) return;
+      const snap = catalogSnapshot;
+      snap.rev = event.rev;
+      if (event.kind === 'selection') snap.selected = event.selected;
+      if (event.kind === 'emergency') {
+        snap.emergency_epoch = event.epoch;
+        snap.emergency_latched = event.latched;
+      }
+      if (event.kind === 'remove') snap.records = snap.records.filter(rec => rec.key !== event.key);
+      if (event.kind === 'upsert') {
+        const i = snap.records.findIndex(rec => rec.key === event.record.key);
+        snap.records[i < 0 ? snap.records.length : i] = event.record;
+      }
+    }
+    emergencyLatched = Boolean(catalogSnapshot.emergency_latched);
+    inputRouter.setControlState({ emergencyLatched });
+    const vm = picker.applySnapshot(catalogSnapshot);
+    const state = session.getState();
+    if (!vm.pendingSelectKey && liveEnabled && !state.pausedByUser && vm.selectedKey &&
+        (event.kind === 'reset' || vm.selectedKey !== state.targetKey)) void session.switchTarget(vm.selectedKey);
+    renderAll();
+  }
+
+  async function openCatalogSubscription() {
+    if (typeof transport.openCatalogStream !== 'function') return null;
+    if (catalogStreamHandle) return catalogStreamHandle;
+    try {
+      const opened = await transport.openCatalogStream({}, {
+        onEvent(msg) {
+          if (!msg || typeof msg !== 'object') return;
+          if (msg.type === 'emergency') {
+            emergencyUnconfirmed = false;
+            emergencyLatched = Boolean(msg.latched ?? msg.emergencyLatched);
+            inputRouter.setControlState({ emergencyLatched });
+            renderHeaderAndContext();
+            renderLostBanner();
+            return;
+          }
+          if (msg.type === 'aiActionTrace') {
+            aiTraceEvents.push(msg);
+            if (aiTraceEvents.length > (options.traceLimit ?? 24)) aiTraceEvents.shift();
+            renderAiTraceOverlay();
+            return;
+          }
+          if (msg.type === 'browserSources' && Array.isArray(msg.sources)) {
+            picker.setBrowserSources(msg.sources);
+            return;
+          }
+          if (msg.type === 'scopeRevoked') {
+            revoked = true;
+            session.freezeSelection();
+            catalogStreamHandle?.close();
+            catalogStreamHandle = null;
+          } else if (msg.type === 'runtimeRestarted' || msg.type === 'catalogDisconnected') {
+            catalogSnapshot = null;
+            session.freezeSelection();
+          } else if (msg.type === 'catalogSnapshot') {
+            applyCatalogEvent({ kind: 'reset', snapshot: msg.snapshot });
+          } else if (msg.type === 'catalogEvent' && msg.event) {
+            applyCatalogEvent(msg.event);
+          }
+        },
+        onClose(reason, code) {
+          if (code === 4003) { revoked = true; session.freezeSelection(); }
+          catalogStreamHandle = null;
+          scheduleCatalogRecovery();
+        },
+      });
+      if (disposed || revoked) return opened.close();
+      catalogStreamHandle = opened;
+      reconnectDelay = 100;
+      if (opened.initialState?.snapshot) {
+        runtimeCapabilities = opened.initialState.capabilities;
+        picker.setLifecycleSupported(runtimeCapabilities.lifecycle);
+        applyCatalogEvent({ kind: 'reset', snapshot: opened.initialState.snapshot });
+      }
+      return catalogStreamHandle;
+    } catch {
+      catalogStreamHandle = null;
+      scheduleCatalogRecovery();
+      return null;
+    }
+  }
+
   async function boot() {
     el.gridBtn.classList.toggle('active', gridVisible);
     el.gridSvg.toggleAttribute('hidden', !gridVisible);
+    if (el.traceBtn) el.traceBtn.classList.toggle('active', traceVisible);
+    if (el.traceSvg) el.traceSvg.toggleAttribute('hidden', !traceVisible);
     el.liveBtn.classList.toggle('active', liveEnabled);
 
-    await refreshCatalog();
+    if (typeof transport.isStandalone !== 'function' || !transport.isStandalone()) {
+      await openCatalogSubscription();
+    }
+    if (!catalogSnapshot) await refreshCatalog();
     const vm = picker.getViewModel();
     const ss = session.getState();
     if (
       !standaloneNotice
+      && panelVisible
       && liveEnabled
       && vm.selectedKey
       && !ss.hasActiveStream
@@ -5926,13 +6781,19 @@ function mountDivePreviewShell(rootEl, options = {}) {
     inputRouter,
     controlBadge,
     transport,
+    inputStreamQueue,
     refreshCatalog,
     renderAll,
     dispose() {
+      disposed = true;
+      clearTimeout(reconnectTimer);
       el.screenSurface.removeEventListener('blur', onWindowBlur);
       window.removeEventListener('blur', onWindowBlur);
       window.removeEventListener('keydown', onWindowKeyDown);
       window.removeEventListener('resize', onWindowResize);
+      catalogStreamHandle?.close?.();
+      catalogStreamHandle = null;
+      closeInput();
       session.close();
       frameSink.dispose();
       transport.dispose?.();

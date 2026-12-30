@@ -85,6 +85,7 @@ export function createTargetPicker({
   onChange = null,
 } = {}) {
   let records = [];
+  let browserSources = [];
   let selectedKey = '';
   let pendingSelectKey = null;
   let selectGen = 0;
@@ -155,6 +156,14 @@ export function createTargetPicker({
       return { ...g, items };
     });
 
+    const filteredBrowserSources = browserSources
+      .filter((src) => {
+        if (!q) return true;
+        const hay = [src.id, src.title, src.url, src.profile, src.host].filter(Boolean).join(' ').toLowerCase();
+        return hay.includes(q);
+      })
+      .map((src) => ({ ...src, softwareView: true }));
+
     const selectedRecord = effectiveList.find((r) => r.key === selectedKey) || null;
     return {
       selectedKey,
@@ -164,6 +173,7 @@ export function createTargetPicker({
       lifecycleSupported,
       totalCount: effectiveList.length,
       groups,
+      browserSources: filteredBrowserSources,
       pendingCandidates,
       activeTransientForm,
     };
@@ -174,6 +184,11 @@ export function createTargetPicker({
 
     setLifecycleSupported(supported) {
       lifecycleSupported = Boolean(supported);
+      emitChange();
+    },
+
+    setBrowserSources(list) {
+      browserSources = Array.isArray(list) ? list.filter((item) => item && typeof item === 'object') : [];
       emitChange();
     },
 

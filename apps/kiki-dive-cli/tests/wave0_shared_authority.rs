@@ -207,6 +207,7 @@ async fn shared_arbiter_cross_boundary_conflicts_and_revocation_hook() {
     );
     let host_token = device_server.host_control_token().to_owned();
     server.set_device_ipc_info(DeviceIpcAdvertisedInfo {
+        owner_mode: Default::default(),
         endpoint: device_endpoint.display().to_string(),
         protocol_version: DEVICE_IPC_PROTOCOL_VERSION,
         capabilities: device_server.capabilities().to_vec(),
@@ -877,6 +878,7 @@ async fn r2_delta_f03_f01_estop_single_local_epoch_alt_t_manual_lock_pause_and_l
             cancel.clone(),
         );
         server.set_device_ipc_info(DeviceIpcAdvertisedInfo {
+            owner_mode: Default::default(),
             endpoint: device_endpoint.display().to_string(),
             protocol_version: DEVICE_IPC_PROTOCOL_VERSION,
             capabilities: device_server.capabilities(),

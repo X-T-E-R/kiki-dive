@@ -6306,6 +6306,7 @@ fn remote_action_to_device_step(
             end_y: f64::from(to_y),
             button: parse_btn(&button)?,
             duration_ms: Some(250),
+            steps: None,
         }),
         cua_targets::RemoteTargetAction::Scroll {
             x,
@@ -6313,8 +6314,8 @@ fn remote_action_to_device_step(
             delta_x,
             delta_y,
         } => Ok(divekit_devices::ActionStep::Scroll {
-            x: f64::from(x),
-            y: f64::from(y),
+            x: Some(f64::from(x)),
+            y: Some(f64::from(y)),
             delta_x: f64::from(delta_x),
             delta_y: f64::from(delta_y),
         }),
@@ -7710,6 +7711,7 @@ impl OperatorActionDeliveryTracker {
 /// Ordinary Chat and standalone SkyDive pass `None` and retain full legacy behavior.
 #[derive(Clone, Default)]
 pub struct MountTargetScope {
+    pub forbid_standalone_ego: bool,
     pub allow_ego: bool,
     pub allow_android: bool,
     /// When `Some`, strictly pins `AndroidPhoneAdapter` to these exact serials (empty = zero devices).
@@ -7942,14 +7944,17 @@ async fn mount_targets_into(
     scope: Option<&MountTargetScope>,
 ) -> Result<(), CatalogToolError> {
     let channels = host_target_channels();
+    let forbid_standalone_ego = scope.is_some_and(|s| s.forbid_standalone_ego)
+        || kiki_dive_runtime::daemon::operator::kiki_managed_caller();
     let allow_ego = scope.map_or(true, |s| s.allow_ego);
     let allow_android = scope.map_or(true, |s| s.allow_android);
     let allow_mcp = scope.map_or(true, |s| s.allow_mcp);
     let allow_remote = scope.map_or(true, |s| s.allow_remote);
 
     if allow_ego
-        && engine_permission(tools, engine, "ego_browser")
-        && let Some(ego) = cua_targets::EgoTargetAdapter::discover()
+        && (forbid_standalone_ego || engine_permission(tools, engine, "ego_browser"))
+        && let Some(ego) = cua_targets::EgoTargetAdapter::discover_for_host(forbid_standalone_ego)
+            .map_err(|err| CatalogToolError::Internal(err.to_string()))?
     {
         let (effective_timeout, clamped) = effective_ego_timeout_ms(tools.ego.timeout_ms);
         if clamped {
@@ -8044,6 +8049,26 @@ async fn mount_targets_into(
             )
             .await
         };
+        let mut scoped_mcp = scope.cloned();
+        if let Some(policy) = scoped_mcp.as_mut().filter(|s| s.forbid_standalone_ego) {
+            // Use the raw names before MCP qualification/shortening. Never edit
+            // the shared client pool's grants for another concurrent task.
+            let mut allowed = BTreeSet::new();
+            for client in &clients {
+                for tool in client.authorized_tools() {
+                    let raw = tool.name.rsplit("__").next().unwrap_or(&tool.name);
+                    if !kiki_dive_runtime::daemon::OperatorResourceKey::is_browser_declaration(&tool.name)
+                        && !matches!(raw, "operator_run" | "dive_run" | "operator_control" | "dive_control" | "prompt")
+                    {
+                        allowed.insert(client.qualified_tool_name(&tool.name));
+                    }
+                }
+            }
+            if let Some(existing) = &policy.allowed_tool_names {
+                allowed.retain(|name| existing.contains(name));
+            }
+            policy.allowed_tool_names = Some(allowed);
+        }
         for client in clients {
             let server_id = client.server_id().to_owned();
             match registry.register(client) {
@@ -8057,7 +8082,7 @@ async fn mount_targets_into(
             mount_mcp_runner_with_scope(
                 catalog,
                 registry as Arc<dyn cua_targets::TargetToolRunner>,
-                scope,
+                scoped_mcp.as_ref(),
                 channels.clone(),
             )?;
         }
@@ -11955,6 +11980,7 @@ mod byok_harness_policy_tests {
                         active_window_title: None,
                         accessibility: Default::default(),
                         crop_applied: None,
+                        remote: None,
                     })
                 })
             }
@@ -12271,6 +12297,7 @@ mod byok_harness_policy_tests {
             geometry_rev: 5,
         };
         let frame_ref = divekit_devices::FrameRef {
+            remote: None,
             binding: binding.clone(),
             observation_id: 99,
             source_seq: 4,

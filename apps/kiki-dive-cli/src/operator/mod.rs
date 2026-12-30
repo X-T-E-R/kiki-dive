@@ -442,6 +442,7 @@ fn build_mount_target_scope(
         .flatten();
 
     MountTargetScope {
+        forbid_standalone_ego: contract.forbid_standalone_ego,
         allow_ego,
         allow_android,
         pinned_android_serials,
@@ -2321,10 +2322,17 @@ mod tests {
             contract.validate().unwrap();
             cfg.tools.permissions.entry("chat".into()).or_default().insert("ego_browser".into(), false);
             let err = resolver::resolve_operator_binding(&cfg, &path, &contract, false).err().expect("disabled browser");
-            assert_eq!(err.code, "capability_disabled");
+            let byok = cua_brain::turn_engine::turn_engine_available();
+            assert_eq!(err.code, if byok { "capability_disabled" } else { "engine_unavailable" });
             cfg.tools.permissions.get_mut("chat").unwrap().insert("ego_browser".into(), true);
-            let binding = resolver::resolve_operator_binding(&cfg, &path, &contract, false).unwrap();
-            assert_eq!(binding.engine, OperatorEngine::Byok);
+            let binding = resolver::resolve_operator_binding(&cfg, &path, &contract, false);
+            if byok {
+                assert_eq!(binding.unwrap().engine, OperatorEngine::Byok);
+            } else {
+                let err = binding.err().unwrap();
+                assert_eq!(err.code, "engine_unavailable");
+                assert!(err.message.contains("EngineUnavailable"));
+            }
             let resources = contract.static_resource_reservations();
             let expected = if tool == "ego:alpha" {
                 OperatorResourceKey::EgoSpace("alpha".into())
@@ -2334,9 +2342,9 @@ mod tests {
             assert_eq!(resources, vec![ResourceReservation {
                 key: expected, access: kiki_dive_runtime::daemon::ResourceAccess::Write,
             }]);
-            let plan = resolve_target_plan(&contract, &resources, binding.engine).unwrap();
-            let scope = build_mount_target_scope(
-                &contract, &plan, binding.engine, Arc::new(OperatorActionDeliveryTracker::new()), None, None,
+            let plan = resolve_target_plan(&contract, &resources, OperatorEngine::Byok).unwrap();
+            let mut scope = build_mount_target_scope(
+                &contract, &plan, OperatorEngine::Byok, Arc::new(OperatorActionDeliveryTracker::new()), None, None,
             );
             assert!(scope.allow_ego && !scope.allow_android && !scope.allow_remote);
             let mut catalog = cua_brain::tool_catalog::DiveToolCatalog::new();
@@ -2354,6 +2362,15 @@ mod tests {
             let installed = cua_targets::EgoTargetAdapter::discover().is_some();
             assert_eq!(mounted.ego, installed);
             assert_eq!(catalog.names().iter().any(|name| name == "ego_run"), installed);
+            scope.forbid_standalone_ego = true;
+            let mut managed_catalog = cua_brain::tool_catalog::DiveToolCatalog::new();
+            let failure = crate::tool_wiring::mount_configured_targets_scoped(
+                &mut managed_catalog, &cfg.targets, &cfg.tools, "chat",
+                &cua_brain::key_ref::EnvAndFileKeyStore::new(dir.path().join("env")),
+                &dir.path().join("test.ipc"), Some(&scope),
+            ).await.err().unwrap();
+            assert!(failure.to_string().contains("browser_owned_by_kiki_host"));
+            assert!(managed_catalog.names().is_empty());
         }
     }
 
@@ -3962,6 +3979,7 @@ mod tests {
             tools: None,
             skills: Vec::new(),
             budget: None,
+            forbid_standalone_ego: false,
             caller_context: None,
             resume_from: None,
             evidence_mode: EvidenceMode::default(),

@@ -2919,6 +2919,7 @@ mod tests {
             tools: None,
             skills: Vec::new(),
             budget: None,
+            forbid_standalone_ego: false,
             caller_context: None,
             resume_from: None,
             evidence_mode: EvidenceMode::Metadata,

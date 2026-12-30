@@ -23,6 +23,7 @@ import {
   DEVICE_IPC_PROTOCOL_VERSION,
   DeviceIpcError,
   parseDeviceIpcError,
+  toWireU64,
 } from './device-runtime-adapter.mjs';
 import {
   DecodeError,
@@ -487,6 +488,31 @@ export function decodeMsgPack(input, { maxDepth = MAX_MSGPACK_DEPTH } = {}) {
 }
 
 // ── u32 BE Length-Prefixed Framing (`src/daemon/ipc.rs:1030-1072`) ───────────
+
+const UUID_HYPHEN_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function encodeUuidBytes(raw) {
+  if (raw instanceof Uint8Array && raw.byteLength === 16) return raw;
+  if (ArrayBuffer.isView(raw) && raw.byteLength === 16) {
+    return new Uint8Array(raw.buffer, raw.byteOffset, 16);
+  }
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!UUID_HYPHEN_RE.test(trimmed)) return null;
+  const buf = Buffer.from(trimmed.replace(/-/g, ''), 'hex');
+  return new Uint8Array(buf.buffer, buf.byteOffset, 16);
+}
+
+function prepareWireEnvelopeForMsgPack(envelope) {
+  if (!envelope || typeof envelope !== 'object') return envelope;
+  if (typeof envelope.runtime_instance === 'string' && envelope.runtime_instance.trim()) {
+    const uuidBytes = encodeUuidBytes(envelope.runtime_instance);
+    if (uuidBytes) {
+      return { ...envelope, runtime_instance: uuidBytes };
+    }
+  }
+  return envelope;
+}
 
 export function frameMsgPack(value, { maxBytes = MAX_REQUEST_BYTES } = {}) {
   const payload = encodeMsgPack(value);
@@ -1073,7 +1099,7 @@ export function createNativeDeviceIpcTransport({
   }) {
     const opName = typeof envelope?.request?.op === 'string' ? envelope.request.op : '';
     const isMutating = MUTATING_IPC_OPS.has(opName);
-    const framed = frameMsgPack(envelope, { maxBytes: maxRequestBytes });
+    const framed = frameMsgPack(prepareWireEnvelopeForMsgPack(envelope), { maxBytes: maxRequestBytes });
     const startMs = Date.now();
     const socket = await connectAndWrite({
       targetEndpoint: target.endpoint,
@@ -1249,6 +1275,21 @@ export function createNativeDeviceIpcTransport({
       );
     }
 
+    const pinnedInstance = (typeof envelope.runtime_instance === 'string' && envelope.runtime_instance.trim())
+      ? envelope.runtime_instance.trim()
+      : null;
+    if (pinnedInstance && target.runtimeInstance && target.runtimeInstance !== pinnedInstance) {
+      throw new DeviceIpcError(
+        'runtime_instance_mismatch',
+        `Device runtime instance changed (expected ${pinnedInstance}, found ${target.runtimeInstance}); refusing to dispatch pinned request into new instance.`,
+        {
+          expectedRuntimeInstance: pinnedInstance,
+          actualRuntimeInstance: target.runtimeInstance,
+          retryable: false,
+        },
+      );
+    }
+
     const wantsToken = Boolean(includeHostToken || (typeof envelope.host_token === 'string' && envelope.host_token));
     const buildEnvelopeForTarget = (t) => {
       if (!wantsToken) return envelope;
@@ -1300,6 +1341,17 @@ export function createNativeDeviceIpcTransport({
       // Daemon may have restarted and updated device-ipc.runtime.json with a new pipe/token.
       const reloaded = resolveTarget({ endpointOverride, forceReload: true });
       if (!reloaded) throw err;
+      if (pinnedInstance && reloaded.runtimeInstance && reloaded.runtimeInstance !== pinnedInstance) {
+        throw new DeviceIpcError(
+          'runtime_instance_mismatch',
+          `Device runtime restarted (expected ${pinnedInstance}, found ${reloaded.runtimeInstance}); refusing to replay pinned request with a new token.`,
+          {
+            expectedRuntimeInstance: pinnedInstance,
+            actualRuntimeInstance: reloaded.runtimeInstance,
+            retryable: false,
+          },
+        );
+      }
       const changedTarget = reloaded.endpoint !== target.endpoint
         || reloaded.runtimeInstance !== target.runtimeInstance
         || reloaded.hostToken !== target.hostToken;
@@ -1390,6 +1442,7 @@ export function createNativeDeviceIpcTransport({
     endpointOverride = null,
     includeHostToken = false,
     hostToken: streamHostToken = null,
+    runtimeInstance: streamRuntimeInstance = null,
     maxQueuedFrames = DEFAULT_STREAM_MAX_QUEUED_FRAMES,
     maxQueuedBytes = DEFAULT_STREAM_MAX_QUEUED_BYTES,
   }) {
@@ -1498,6 +1551,18 @@ export function createNativeDeviceIpcTransport({
         return;
       }
 
+      const pinnedInstance = (typeof streamRuntimeInstance === 'string' && streamRuntimeInstance.trim())
+        ? streamRuntimeInstance.trim()
+        : null;
+      if (pinnedInstance && target.runtimeInstance && target.runtimeInstance !== pinnedInstance) {
+        failStream(new DeviceIpcError(
+          'runtime_instance_mismatch',
+          `Device runtime instance changed (expected ${pinnedInstance}, found ${target.runtimeInstance}); refusing to open pinned stream on new instance.`,
+          { expectedRuntimeInstance: pinnedInstance, actualRuntimeInstance: target.runtimeInstance },
+        ));
+        return;
+      }
+
       const resolvedToken = includeHostToken
         ? (target.hostToken || streamHostToken || explicitHostToken || null)
         : null;
@@ -1505,8 +1570,9 @@ export function createNativeDeviceIpcTransport({
         protocol_version: DEVICE_IPC_PROTOCOL_VERSION,
         request,
         ...(resolvedToken ? { host_token: resolvedToken } : {}),
+        ...(pinnedInstance ? { runtime_instance: pinnedInstance } : {}),
       };
-      const framed = frameMsgPack(envelope, { maxBytes: maxRequestBytes });
+      const framed = frameMsgPack(prepareWireEnvelopeForMsgPack(envelope), { maxBytes: maxRequestBytes });
 
       let connectedSocket;
       try {
@@ -1523,6 +1589,14 @@ export function createNativeDeviceIpcTransport({
         }
         if (err?.retryable) {
           const reloaded = resolveTarget({ endpointOverride });
+          if (pinnedInstance && reloaded?.runtimeInstance && reloaded.runtimeInstance !== pinnedInstance) {
+            failStream(new DeviceIpcError(
+              'runtime_instance_mismatch',
+              `Device runtime restarted (expected ${pinnedInstance}, found ${reloaded.runtimeInstance}); refusing to rebind pinned stream.`,
+              { expectedRuntimeInstance: pinnedInstance, actualRuntimeInstance: reloaded.runtimeInstance },
+            ));
+            return;
+          }
           const changed = Boolean(
             reloaded
             && (reloaded.endpoint !== target.endpoint
@@ -1537,11 +1611,12 @@ export function createNativeDeviceIpcTransport({
               protocol_version: DEVICE_IPC_PROTOCOL_VERSION,
               request,
               ...(retryToken ? { host_token: retryToken } : {}),
+              ...(pinnedInstance ? { runtime_instance: pinnedInstance } : {}),
             };
             try {
               connectedSocket = await connectAndWrite({
                 targetEndpoint: reloaded.endpoint,
-                framedBytes: frameMsgPack(retryEnvelope, { maxBytes: maxRequestBytes }),
+                framedBytes: frameMsgPack(prepareWireEnvelopeForMsgPack(retryEnvelope), { maxBytes: maxRequestBytes }),
                 signal,
                 connectTimeoutMs: activeTimeoutMs,
               });
@@ -1695,13 +1770,14 @@ export function createNativeDeviceIpcTransport({
     return openMessageStream({
       request: {
         op: 'watch',
-        after_rev: Math.max(0, Math.trunc(Number(afterRev) || 0)),
+        after_rev: toWireU64(afterRev),
         scope: scopeObj,
       },
       expectedType: 'watch_event',
       signal: opts?.signal ?? signal,
       endpointOverride: opts?.endpoint || null,
       includeHostToken: false,
+      runtimeInstance: typeof opts?.runtimeInstance === 'string' && opts.runtimeInstance.trim() ? opts.runtimeInstance.trim() : null,
     });
   }
 
@@ -1713,6 +1789,9 @@ export function createNativeDeviceIpcTransport({
     const includeHostToken = opts?.includeHostToken !== undefined
       ? Boolean(opts.includeHostToken)
       : Boolean(cleanSessionId);
+    const runtimeInstance = (typeof opts?.runtimeInstance === 'string' && opts.runtimeInstance.trim())
+      ? opts.runtimeInstance.trim()
+      : (typeof binding.runtime_instance === 'string' && binding.runtime_instance.trim() ? binding.runtime_instance.trim() : null);
     return openMessageStream({
       request: {
         op: 'subscribe_screen',
@@ -1725,6 +1804,7 @@ export function createNativeDeviceIpcTransport({
       endpointOverride: opts?.endpoint || null,
       includeHostToken,
       hostToken: typeof opts?.hostToken === 'string' && opts.hostToken.trim() ? opts.hostToken.trim() : null,
+      runtimeInstance,
       ...(opts?.maxQueuedFrames !== undefined ? { maxQueuedFrames: opts.maxQueuedFrames } : {}),
       ...(opts?.maxQueuedBytes !== undefined ? { maxQueuedBytes: opts.maxQueuedBytes } : {}),
     });

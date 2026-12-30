@@ -57,6 +57,17 @@ impl EgoTargetAdapter {
         EgoRunner::discover().map(Self::new)
     }
 
+    /// Refuse before even discovering a standalone runner for a host-owned browser.
+    pub fn discover_for_host(forbid_standalone_ego: bool) -> Result<Option<Self>, TargetError> {
+        if forbid_standalone_ego {
+            return Err(TargetError::Unauthorized {
+                target_id: "ego".into(),
+                reason: "browser_owned_by_kiki_host: use BrowserConnections / BrowserTabs / browser__ego_run".into(),
+            });
+        }
+        Ok(Self::discover())
+    }
+
     /// Configures the default script timeout in milliseconds (`0` = no hard upper limit,
     /// or `1_000..=600_000`).
     pub fn with_default_timeout_ms(mut self, timeout_ms: u64) -> Result<Self, TargetError> {

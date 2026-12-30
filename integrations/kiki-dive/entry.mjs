@@ -2,6 +2,7 @@ import { createDiveService } from './lib/dive-service.mjs';
 import { createNativeDeviceIpcTransport } from './lib/device-ipc-transport.mjs';
 import { createDeviceRuntimeAdapter } from './lib/device-runtime-adapter.mjs';
 import { definitions } from './lib/definitions.mjs';
+import { installKikiDivePrerequisite } from './lib/prerequisite-installer.mjs';
 import { createDiveSlotHandlers } from './lib/slots.mjs';
 
 const nativeDeviceIpcTransport = createNativeDeviceIpcTransport({
@@ -73,11 +74,19 @@ export async function deactivate() {
 }
 
 export async function handlePanelRequest(action, args, context) {
-  return diveService.handlePanelRequest(action, args, context, { fromHumanPanel: true });
+  return diveService.handlePanelRequest(action, args, context);
 }
 
 export async function openPanelStream(stream, args, session, context) {
   return diveService.openPanelStream(stream, args, session, context);
+}
+
+export function revokeScope(scopeOrContext, options) {
+  return diveService.revokeScope(scopeOrContext, options);
+}
+
+export async function installPrerequisite(input, options) {
+  return installKikiDivePrerequisite(input, options);
 }
 
 export function getDeviceRuntimeAdapter() {

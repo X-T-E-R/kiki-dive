@@ -18,7 +18,13 @@
 
 import { createControlBadgeController } from './control-badge.mjs';
 import { createFrameSink } from './frame-sink.mjs';
-import { computeProportionalStageLayout, createInputRouter, surfacePointToNative } from './input-router.mjs';
+import {
+  computeProportionalStageLayout,
+  createCoalescingInputQueue,
+  createInputRouter,
+  nativePointToSurface,
+  surfacePointToNative,
+} from './input-router.mjs';
 import { createScreenSession } from './screen-session.mjs';
 import { classifyTargetGroup, createTargetPicker, describeTargetProtocolBadge } from './target-picker.mjs';
 import { createKikiPanelTransport } from './transport.mjs';
@@ -101,17 +107,24 @@ export function mountDivePreviewShell(rootEl, options = {}) {
 
   let pickerOpen = Boolean(options.pickerOpen ?? (params.get('picker') === '1'));
   let gridVisible = Boolean(options.gridVisible ?? (params.get('grid') === '1'));
+  let traceVisible = Boolean(options.traceVisible ?? (params.get('trace') !== '0'));
   let liveEnabled = options.liveEnabled !== false;
+  let panelVisible = true;
   let emergencyLatched = false;
+  let emergencyUnconfirmed = false;
   let runtimeCapabilities = {
     emergencyStop: false,
     lifecycle: false,
     windowRescue: false,
+    watch: false,
   };
   let standaloneNotice = null;
-  let actionNotice = null; // null | { kind: 'select' | 'takeover' | 'state', targetKey?: string, code?: string, message: string, cleanupPending?: boolean, retryAction?: () => void }
+  let actionNotice = null; // null | { kind: 'select' | 'takeover' | 'state' | 'estop' | 'input', targetKey?: string, code?: string, message: string, cleanupPending?: boolean, retryAction?: () => void }
   let activeLayout = { offsetX: 0, offsetY: 0, width: 640, height: 360, scale: 1, rotation: 0 };
   let contextBarState = { signature: null, buttons: [], textInput: null, sendBtn: null };
+  let catalogStreamHandle = null;
+  let inputStreamHandle = null;
+  let aiTraceEvents = []; // Confirmed AI action trace points for current target/geometry only (never plaintext typed text)
 
   // DOM References
   const el = {
@@ -124,6 +137,7 @@ export function mountDivePreviewShell(rootEl, options = {}) {
     controlBadge: rootEl.querySelector('#controlBadge'),
     takeoverBtn: rootEl.querySelector('#takeoverBtn'),
     estopBtn: rootEl.querySelector('#estopBtn'),
+    traceBtn: rootEl.querySelector('#traceBtn'),
     gridBtn: rootEl.querySelector('#gridBtn'),
     liveBtn: rootEl.querySelector('#liveBtn'),
     refreshBtn: rootEl.querySelector('#refreshBtn'),
@@ -133,6 +147,7 @@ export function mountDivePreviewShell(rootEl, options = {}) {
     screenSurface: rootEl.querySelector('#screenSurface'),
     screenCanvas: rootEl.querySelector('#screenCanvas'),
     gridSvg: rootEl.querySelector('#gridSvg'),
+    traceSvg: rootEl.querySelector('#traceSvg'),
     lostBanner: rootEl.querySelector('#lostBanner'),
     lostBannerTitle: rootEl.querySelector('#lostBannerTitle'),
     lostBannerSub: rootEl.querySelector('#lostBannerSub'),
@@ -173,85 +188,163 @@ export function mountDivePreviewShell(rootEl, options = {}) {
       }
     },
     onVisibility(vis) {
-      session.setPaused(!vis || !liveEnabled);
+      panelVisible = vis;
+      syncPlayback();
     },
   });
 
-  let inputDispatchChain = Promise.resolve();
+  let activeInputRef = '';
+  let catalogSnapshot = null;
+  let disposed = false;
+  let reconnectTimer;
+  let reconnectDelay = 100;
+  let revoked = false;
   const gestureEpochUpgrades = new Map();
-  const inputRouter = createInputRouter({
-    onEmitInput(envelope) {
-      // Strictly route to the envelope's ORIGINATING targetId — NEVER re-read picker.selectedKey!
-      // Serialize gesture envelopes in order so DOWN -> MOVE -> UP never race across async RPCs.
-      const targetId = envelope.targetId || session.getState().targetKey;
-      if (!targetId) return;
-      inputDispatchChain = inputDispatchChain.then(() => {
-        let outgoingEnvelope = envelope;
-        const gId = envelope.gestureId;
-        if (gId && gestureEpochUpgrades.has(gId)) {
-          const upg = gestureEpochUpgrades.get(gId);
-          if (envelope.leaseEpoch === upg.preBeginEpoch) {
-            outgoingEnvelope = { ...envelope, leaseEpoch: upg.confirmedEpoch };
-          }
-        }
-        return transport.call('action', {
-          targetId,
-          inputEnvelope: outgoingEnvelope,
-        }).then((res) => {
-          if (res?.cleanupConfirmed === false) {
-            const reasons = res.cleanupUnconfirmed ?? res.cleanup_unconfirmed;
-            const detail = Array.isArray(reasons) ? reasons.join(' · ') : reasons;
-            actionNotice = {
-              kind: 'input', targetKey: targetId,
-              message: [res.ok === false && (res.message || res.code), detail || res.gestureEndError || 'cleanup_unconfirmed'].filter(Boolean).join(' · '),
-            };
-            renderLostBanner();
-          }
-          if (!res || res.ok === false) {
-            const detail = res?.message || res?.code || 'input_rejected';
-            el.coordReadout.textContent = isZh() ? `输入失败 · ${detail}` : `Input failed · ${detail}`;
-            return;
-          }
-          const confirmedTarget = res.targetId || targetId;
-          if (res.control) {
-            picker.updateTargetControl(confirmedTarget, res.control);
-            if (confirmedTarget === session.getState().targetKey) {
-              inputRouter.setControlState({
-                holder: res.control.holder || 'free',
-                kind: res.control.kind || 'soft',
-              });
-              if (res.control.epoch !== undefined) {
-                const confirmedEpoch = Math.max(0, Math.trunc(Number(res.control.epoch) || 0));
-                if (gId && outgoingEnvelope.gesturePhase === 'begin') {
-                  gestureEpochUpgrades.set(gId, {
-                    preBeginEpoch: envelope.leaseEpoch,
-                    confirmedEpoch,
-                  });
-                }
-                inputRouter.setBinding({ leaseEpoch: confirmedEpoch });
-              }
-            }
-            renderHeaderAndContext();
-          }
-          if (gId && outgoingEnvelope.gesturePhase === 'end') {
-            gestureEpochUpgrades.delete(gId);
-          }
-        }).catch((err) => {
-          const detail = err?.message || 'input_failed';
-          el.coordReadout.textContent = isZh() ? `输入失败 · ${detail}` : `Input failed · ${detail}`;
+
+  function applyInputResultFeedback(res, outgoingEnvelope, targetId) {
+    if (outgoingEnvelope.bindingRef !== session.getState().bindingRef) return;
+    const gId = outgoingEnvelope?.gestureId;
+    if (res?.cleanupConfirmed === false) {
+      const reasons = res.cleanupUnconfirmed ?? res.cleanup_unconfirmed;
+      const detail = Array.isArray(reasons) ? reasons.join(' · ') : reasons;
+      actionNotice = {
+        kind: 'input',
+        targetKey: targetId,
+        cleanupPending: true,
+        message: [res.ok === false && (res.message || res.error?.message || res.code || res.error?.code), detail || res.gestureEndError || 'cleanup_unconfirmed'].filter(Boolean).join(' · '),
+      };
+      renderHeaderAndContext();
+      renderLostBanner();
+    }
+    if (!res || res.ok === false) {
+      const detail = res?.message || res?.error?.message || res?.code || res?.error?.code || 'input_rejected';
+      el.coordReadout.textContent = isZh() ? `输入失败 · ${detail}` : `Input failed · ${detail}`;
+      return;
+    }
+    const confirmedTarget = res.targetId || targetId;
+    if (res.control) {
+      picker.updateTargetControl(confirmedTarget, res.control);
+      if (confirmedTarget === session.getState().targetKey) {
+        inputRouter.setControlState({
+          holder: res.control.holder || 'free',
+          kind: res.control.kind || 'soft',
         });
+        if (res.control.epoch !== undefined) {
+          const confirmedEpoch = res.control.epoch;
+          if (gId && outgoingEnvelope.gesturePhase === 'begin') {
+            gestureEpochUpgrades.set(gId, {
+              preBeginEpoch: outgoingEnvelope.leaseEpoch,
+              confirmedEpoch,
+            });
+          }
+          inputRouter.setBinding({ leaseEpoch: confirmedEpoch });
+        }
+      }
+      renderHeaderAndContext();
+    }
+    if (gId && outgoingEnvelope.gesturePhase === 'end') {
+      gestureEpochUpgrades.delete(gId);
+    }
+  }
+
+  const inputStreamQueue = createCoalescingInputQueue({
+    send(stampedEnvelope, streamSeq) {
+      if (!inputStreamHandle || inputStreamHandle.isClosed?.()) {
+        return { ok: false, error: 'input_stream_closed' };
+      }
+      let outgoingEnvelope = stampedEnvelope;
+      const gId = stampedEnvelope.gestureId;
+      if (gId && gestureEpochUpgrades.has(gId)) {
+        const upg = gestureEpochUpgrades.get(gId);
+        if (stampedEnvelope.leaseEpoch === upg.preBeginEpoch) {
+          outgoingEnvelope = { ...stampedEnvelope, leaseEpoch: upg.confirmedEpoch };
+        }
+      }
+      return inputStreamHandle.sendAction({
+        type: 'humanAction',
+        bindingRef: outgoingEnvelope.bindingRef,
+        gestureId: gId || null,
+        seq: streamSeq,
+        phase: outgoingEnvelope.gesturePhase || 'active',
+        kind: outgoingEnvelope.kind,
+        payload: {
+          targetId: outgoingEnvelope.targetId,
+          inputEnvelope: outgoingEnvelope,
+        },
       });
     },
   });
 
+  function closeInput() {
+    activeInputRef = '';
+    inputRouter.setReadOnlyPreview(true);
+    inputStreamQueue.reset();
+    gestureEpochUpgrades.clear();
+    inputStreamHandle?.close();
+    inputStreamHandle = null;
+  }
+
+  async function pairInput(state) {
+    const ref = state.bindingRef;
+    if (ref === activeInputRef) return;
+    closeInput();
+    aiTraceEvents = [];
+    renderAiTraceOverlay();
+    if (!ref || !transport.openInputStream || disposed || revoked) return;
+    activeInputRef = ref;
+    try {
+      const port = await transport.openInputStream({ bindingRef: ref, targetId: state.targetKey }, {
+        onAck(ack) {
+          if (activeInputRef !== ref) return;
+          const orig = inputStreamQueue.handleAck(ack);
+          if (orig) {
+            applyInputResultFeedback(ack, orig, orig.targetId || session.getState().targetKey);
+          }
+        },
+        onEvent(msg) {
+          if (activeInputRef === ref && (msg.type === 'runtimeRestarted' || msg.type === 'scopeRevoked')) {
+            closeInput();
+            session.freezeSelection();
+          }
+        },
+        onClose(reason, code) {
+          if (code === 4003) revoked = true;
+          if (activeInputRef !== ref) return;
+          closeInput();
+          if (!disposed && !revoked && liveEnabled) void session.open(state.targetKey);
+        },
+      });
+      if (ref !== activeInputRef || disposed) return port.close();
+      inputStreamHandle = port;
+      inputRouter.setReadOnlyPreview(false);
+    } catch (err) {
+      if (ref !== activeInputRef) return;
+      closeInput();
+      actionNotice = { kind: 'input', message: err.message, retryAction: () => session.open(state.targetKey) };
+      renderLostBanner();
+    }
+  }
+
+  const inputRouter = createInputRouter({
+    onEmitInput(envelope) {
+      if (inputStreamHandle && envelope.bindingRef === activeInputRef) inputStreamQueue.enqueue(envelope);
+    },
+  });
+
+  inputRouter.setReadOnlyPreview(true);
   const frameSink = createFrameSink({
     canvas: el.screenCanvas,
     onRequestKeyframe({ reason }) {
       session.requestKeyframe(reason);
     },
+    onCodecFailed({ codec }) {
+      session.handleCodecFailed(codec);
+    },
     onFramePresented(info) {
       session.notifyFramePresented(info);
+      session.reportPresentation(info, Math.max(el.screenCanvas.clientWidth, el.screenCanvas.clientHeight));
       layoutStage();
+      renderAiTraceOverlay();
       renderTelemetry();
     },
     onStats() {
@@ -263,7 +356,8 @@ export function mountDivePreviewShell(rootEl, options = {}) {
     transport,
     frameSink,
     inputRouter,
-    onStateChange() {
+    onStateChange(state) {
+      void pairInput(state);
       layoutStage();
       renderHeaderAndContext();
       renderLostBanner();
@@ -288,15 +382,15 @@ export function mountDivePreviewShell(rootEl, options = {}) {
       renderHeaderAndContext();
     },
     onExternalSelect(nextKey) {
-      if (!nextKey) return;
-      if (nextKey !== picker.getViewModel().selectedKey || nextKey !== session.getState().targetKey) {
-        void refreshCatalog();
+      if (!picker.getViewModel().pendingSelectKey && nextKey && nextKey !== session.getState().targetKey) {
+        void session.switchTarget(nextKey);
       }
     },
   });
 
   const picker = createTargetPicker({
     async onSelect(nextKey, ctx = null) {
+      session.freezeSelection();
       const isCurrent = () => (typeof ctx?.isCurrent === 'function' ? ctx.isCurrent() : true);
       let res = null;
       try {
@@ -321,12 +415,15 @@ export function mountDivePreviewShell(rootEl, options = {}) {
         el.coordReadout.textContent = isZh() ? `切换失败 · ${nextKey} · ${reason}` : `Select failed · ${nextKey} · ${reason}`;
         renderHeaderAndContext();
         renderLostBanner();
+        if (liveEnabled && session.getState().targetKey) void session.open(session.getState().targetKey);
         return res || { ok: false, targetId: nextKey, code: 'select_failed', message: reason };
       }
       actionNotice = null;
       pickerOpen = false;
       if (res.snapshot && Array.isArray(res.snapshot.records)) {
         emergencyLatched = Boolean(res.snapshot.emergency_latched);
+        catalogSnapshot = res.snapshot;
+        inputRouter.setControlState({ emergencyLatched });
         picker.applySnapshot(res.snapshot);
       }
       const confirmedKey = res.selectedTargetId || res.targetId || nextKey;
@@ -515,21 +612,39 @@ export function mountDivePreviewShell(rootEl, options = {}) {
     onTakeoverToggle: executeTakeoverToggle,
     async onEmergencyToggle(nextLatched) {
       // Strictly backend-confirmed: NEVER optimistically mark UI E-Stop Latched before receipt!
+      // Route high-priority E-Stop through the open `catalog` stream when available (§5.4).
       let res = null;
       try {
-        res = await transport.call('emergency_stop', { latched: Boolean(nextLatched) });
+        if (catalogStreamHandle && typeof catalogStreamHandle.sendEmergencyStop === 'function') {
+          res = await catalogStreamHandle.sendEmergencyStop({ latched: Boolean(nextLatched), reason: 'panel_estop' });
+        } else {
+          res = { ok: false, unconfirmed: true, code: 'catalog_stream_closed' };
+        }
       } catch (err) {
-        res = { ok: false, message: err?.message || String(err) };
+        res = { ok: false, confirmed: false, unconfirmed: true, message: err?.message || String(err) };
       }
       if (res?.emergencyStopSupported === false || res?.code === 'unsupported_capability') {
         runtimeCapabilities.emergencyStop = false;
       }
-      if (res && res.ok === true) {
+      if (res && res.ok === true && res.confirmed !== false) {
+        emergencyUnconfirmed = false;
         emergencyLatched = Boolean(res.emergencyLatched ?? res.snapshot?.emergency_latched ?? nextLatched);
+        if (actionNotice?.kind === 'estop') actionNotice = null;
         if (res.snapshot) picker.applySnapshot(res.snapshot);
         inputRouter.setControlState({ emergencyLatched });
+      } else if (nextLatched && (res?.unconfirmed === true || res?.confirmed === false || res?.ok === false)) {
+        emergencyUnconfirmed = true;
+        actionNotice = {
+          kind: 'estop',
+          code: res?.code || 'emergency_stop_unconfirmed',
+          message: res?.message || (isZh() ? '链路中断，急停未确认' : 'Link interrupted — Emergency Stop unconfirmed'),
+          retryAction: () => {
+            void controlBadge.triggerEmergencyStop();
+          },
+        };
       }
       renderHeaderAndContext();
+      renderLostBanner();
       return res;
     },
     async onContextAction(act) {
@@ -559,12 +674,10 @@ export function mountDivePreviewShell(rootEl, options = {}) {
           ...(hwnd ? { hwnd } : {}),
         });
       }
-      return transport.call('action', { targetId: selKey, action: act });
+      return inputRouter.pulse(act);
     },
     async onSendText(text) {
-      const selKey = session.getState().targetKey || picker.getViewModel().selectedKey;
-      if (!selKey) return { ok: false, reason: 'no_target_selected' };
-      return transport.call('action', { targetId: selKey, action: { kind: 'type', text } });
+      return inputRouter.pulse({ kind: 'type', text });
     },
   });
 
@@ -636,6 +749,8 @@ export function mountDivePreviewShell(rootEl, options = {}) {
       targetRecord: rec,
       control: ctrl,
       emergencyLatched,
+      emergencyUnconfirmed,
+      cleanupPending: Boolean(actionNotice?.cleanupPending),
       emergencyStopSupported: runtimeCapabilities.emergencyStop,
       lifecycleSupported: runtimeCapabilities.lifecycle,
       windowRescueSupported: runtimeCapabilities.windowRescue,
@@ -643,7 +758,7 @@ export function mountDivePreviewShell(rootEl, options = {}) {
       locale,
     });
 
-    el.statusDot.dataset.tone = isLost || emergencyLatched
+    el.statusDot.dataset.tone = isLost || emergencyLatched || emergencyUnconfirmed || actionNotice?.cleanupPending
       ? 'danger'
       : (ctrl.holder === 'human' ? 'warn' : (ss.phase === 'streaming' ? 'ok' : 'accent'));
 
@@ -775,6 +890,10 @@ export function mountDivePreviewShell(rootEl, options = {}) {
         el.lostBannerTitle.textContent = isZh()
           ? '切换目标失败 · 已保留原生效目标'
           : 'Target Switch Failed · Previous Target Retained';
+      } else if (actionNotice.kind === 'estop') {
+        el.lostBannerTitle.textContent = isZh()
+          ? '急停未确认 · 链路中断或等待响应'
+          : 'E-Stop Unconfirmed · Link Interrupted';
       } else if (actionNotice.kind === 'input') {
         el.lostBannerTitle.textContent = isZh() ? '键鼠释放未确认' : 'Input release unconfirmed';
       } else if (actionNotice.kind === 'takeover') {
@@ -899,6 +1018,92 @@ export function mountDivePreviewShell(rootEl, options = {}) {
 
         row.append(mainBtn, actionsWrap);
         el.pickerList.appendChild(row);
+      }
+    }
+
+    // Separated Software View section for host-supplied `browser_sources` (P2-C slot; §5.1)
+    if (Array.isArray(vm.browserSources) && vm.browserSources.length > 0) {
+      const divider = document.createElement('div');
+      divider.className = 'picker-group-title picker-software-title';
+      divider.textContent = isZh() ? '浏览器页（软件视图）' : 'Browser Pages (Software View)';
+      el.pickerList.appendChild(divider);
+      for (const bsrc of vm.browserSources) {
+        const row = document.createElement('div');
+        row.className = 'picker-row picker-browser-row';
+        const mainBtn = document.createElement('button');
+        mainBtn.type = 'button';
+        mainBtn.className = 'picker-row-main';
+        const badge = document.createElement('span');
+        badge.className = 'proto-tag';
+        badge.textContent = 'WEB';
+        const meta = document.createElement('div');
+        meta.className = 'picker-row-meta';
+        const label = document.createElement('span');
+        label.className = 'picker-row-label';
+        label.textContent = bsrc.title || bsrc.url || bsrc.id || 'Browser Page';
+        const sub = document.createElement('span');
+        sub.className = 'picker-row-sub';
+        sub.textContent = [bsrc.host, bsrc.profile, bsrc.url].filter(Boolean).join(' · ') || 'browser-page';
+        meta.append(label, sub);
+        mainBtn.append(badge, meta);
+        mainBtn.addEventListener('click', () => {
+          el.coordReadout.textContent = isZh()
+            ? `浏览器软件视图 · ${label.textContent}（宿主浏览器桥接就绪后启用）`
+            : `Browser software view · ${label.textContent} (available once host browser stream is mounted)`;
+        });
+        row.append(mainBtn);
+        el.pickerList.appendChild(row);
+      }
+    }
+  }
+
+  function renderAiTraceOverlay() {
+    if (!el.traceSvg) return;
+    el.traceSvg.toggleAttribute('hidden', !traceVisible);
+    el.traceSvg.replaceChildren();
+    if (!traceVisible || aiTraceEvents.length === 0) return;
+    const ss = session.getState();
+    const geom = currentGeometry();
+    const layout = { offsetX: 0, offsetY: 0, width: 1000, height: 1000, rotation: geom.rotation };
+    const ns = 'http://www.w3.org/2000/svg';
+    const matching = aiTraceEvents.filter((ev) => (
+      ev.targetKey === ss.targetKey
+      && ev.runtimeInstance === ss.runtimeInstance
+      && ev.scope === catalogStreamHandle?.initialState?.scope
+      && String(ev.connectionGeneration) === String(ss.connectionGeneration)
+      && (!ss.geometryRev || !ev.geometryRev || ev.geometryRev === ss.geometryRev)
+    ));
+    for (const ev of matching) {
+      for (const step of (ev.steps || [])) {
+        if (!Number.isFinite(step.x) || !Number.isFinite(step.y)) continue;
+        const srcW = geom.sourceWidth || 1000;
+        const srcH = geom.sourceHeight || 1000;
+        const isNorm = String(ev.coordinateMode || '').includes('normalized');
+        const nx = isNorm ? (step.x / 1000) * srcW : step.x;
+        const ny = isNorm ? (step.y / 1000) * srcH : step.y;
+        const p1 = nativePointToSurface(nx, ny, layout, geom);
+        if ((step.kind === 'drag' || step.kind === 'swipe') && Number.isFinite(step.x2) && Number.isFinite(step.y2)) {
+          const nx2 = isNorm ? (step.x2 / 1000) * srcW : step.x2;
+          const ny2 = isNorm ? (step.y2 / 1000) * srcH : step.y2;
+          const p2 = nativePointToSurface(nx2, ny2, layout, geom);
+          const line = document.createElementNS(ns, 'line');
+          line.setAttribute('x1', String(p1.uiX));
+          line.setAttribute('y1', String(p1.uiY));
+          line.setAttribute('x2', String(p2.uiX));
+          line.setAttribute('y2', String(p2.uiY));
+          line.setAttribute('stroke', 'rgba(31,110,92,0.92)');
+          line.setAttribute('stroke-width', '3');
+          line.setAttribute('stroke-dasharray', '6 4');
+          el.traceSvg.appendChild(line);
+        }
+        const dot = document.createElementNS(ns, 'circle');
+        dot.setAttribute('cx', String(p1.uiX));
+        dot.setAttribute('cy', String(p1.uiY));
+        dot.setAttribute('r', '9');
+        dot.setAttribute('fill', 'rgba(31,110,92,0.28)');
+        dot.setAttribute('stroke', 'rgba(31,110,92,0.95)');
+        dot.setAttribute('stroke-width', '2');
+        el.traceSvg.appendChild(dot);
       }
     }
   }
@@ -1186,17 +1391,33 @@ export function mountDivePreviewShell(rootEl, options = {}) {
     el.gridSvg.toggleAttribute('hidden', !gridVisible);
   });
 
+  if (el.traceBtn) {
+    el.traceBtn.addEventListener('click', () => {
+      traceVisible = !traceVisible;
+      el.traceBtn.classList.toggle('active', traceVisible);
+      renderAiTraceOverlay();
+    });
+  }
+
+  function syncPlayback() {
+    if (disposed || revoked) return;
+    const paused = !panelVisible || !liveEnabled;
+    if (!paused && !standaloneNotice && catalogSnapshot) {
+      const { selectedKey, pendingSelectKey } = picker.getViewModel();
+      const ss = session.getState();
+      if (selectedKey && !pendingSelectKey && ss.phase !== 'closed') {
+        // Retire a stale stream before sending resume to its handle.
+        if (selectedKey !== ss.targetKey) void session.switchTarget(selectedKey);
+        else if (!ss.hasActiveStream && !ss.opening) void session.open(selectedKey);
+      }
+    }
+    session.setPaused(paused);
+  }
+
   el.liveBtn.addEventListener('click', () => {
     liveEnabled = !liveEnabled;
     el.liveBtn.classList.toggle('active', liveEnabled);
-    session.setPaused(!liveEnabled);
-    if (liveEnabled && !standaloneNotice) {
-      const selKey = picker.getViewModel().selectedKey;
-      const ss = session.getState();
-      if (selKey && !ss.hasActiveStream && !ss.opening && ss.phase !== 'closed') {
-        void session.open(selKey);
-      }
-    }
+    syncPlayback();
   });
 
   el.refreshBtn.addEventListener('click', () => {
@@ -1254,13 +1475,22 @@ export function mountDivePreviewShell(rootEl, options = {}) {
     if (res.accepted) ev.preventDefault();
   }, { passive: false });
 
+  el.screenSurface.addEventListener('compositionstart', () => {
+    inputRouter.handleCompositionStart();
+  });
+
+  el.screenSurface.addEventListener('compositionend', (ev) => {
+    const res = inputRouter.handleCompositionEnd(ev.data || '');
+    if (res.accepted) ev.preventDefault();
+  });
+
   el.screenSurface.addEventListener('keydown', (ev) => {
-    const res = inputRouter.handleKeyDown({ key: ev.key, code: ev.code });
+    const res = inputRouter.handleKeyDown({ key: ev.key, code: ev.code, isComposing: Boolean(ev.isComposing) });
     if (res.accepted) ev.preventDefault();
   });
 
   el.screenSurface.addEventListener('keyup', (ev) => {
-    inputRouter.handleKeyUp({ key: ev.key, code: ev.code });
+    inputRouter.handleKeyUp({ key: ev.key, code: ev.code, isComposing: Boolean(ev.isComposing) });
   });
 
   const onWindowBlur = () => {
@@ -1287,7 +1517,9 @@ export function mountDivePreviewShell(rootEl, options = {}) {
       renderAll();
       return;
     }
+    const revision = session.getState().selectionRev;
     const res = await transport.call('state', { fast: true }).catch((err) => ({ ok: false, code: err?.code || 'state_error', message: err?.message || String(err) }));
+    if (disposed || revoked || revision !== session.getState().selectionRev) return;
     if (!res || res.ok === false) {
       const reason = res?.message || res?.detail || res?.error || res?.code || (isZh() ? '无法读取后端状态' : 'state_refresh_failed');
       actionNotice = {
@@ -1316,6 +1548,7 @@ export function mountDivePreviewShell(rootEl, options = {}) {
       picker.setLifecycleSupported(runtimeCapabilities.lifecycle);
     }
     if (res.snapshot && Array.isArray(res.snapshot.records)) {
+      catalogSnapshot = res.snapshot;
       emergencyLatched = Boolean(res.snapshot.emergency_latched);
       inputRouter.setControlState({ emergencyLatched });
       picker.applySnapshot(res.snapshot);
@@ -1329,6 +1562,7 @@ export function mountDivePreviewShell(rootEl, options = {}) {
       const sessionState = session.getState();
       // Reconcile external selection changes (e.g. dive_targets select or Refresh) so header,
       // video stream, pointer/keyboard router, and contextual nav buttons stay locked to one target.
+      if (vm.pendingSelectKey || !panelVisible) return;
       if (nextKey && currentSessionKey && nextKey !== currentSessionKey) {
         await session.switchTarget(nextKey);
       } else if (
@@ -1344,16 +1578,121 @@ export function mountDivePreviewShell(rootEl, options = {}) {
     }
   }
 
+  function scheduleCatalogRecovery() {
+    if (disposed || revoked || reconnectTimer) return;
+    catalogSnapshot = null;
+    session.freezeSelection();
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      void openCatalogSubscription();
+    }, reconnectDelay);
+    reconnectDelay = Math.min(2000, reconnectDelay * 2);
+  }
+
+  function applyCatalogEvent(event) {
+    if (!catalogSnapshot && !event.snapshot) return;
+    if (event.kind === 'reset') catalogSnapshot = event.snapshot;
+    else {
+      if (event.rev !== undefined && BigInt(event.rev) <= BigInt(catalogSnapshot.rev ?? 0)) return;
+      const snap = catalogSnapshot;
+      snap.rev = event.rev;
+      if (event.kind === 'selection') snap.selected = event.selected;
+      if (event.kind === 'emergency') {
+        snap.emergency_epoch = event.epoch;
+        snap.emergency_latched = event.latched;
+      }
+      if (event.kind === 'remove') snap.records = snap.records.filter(rec => rec.key !== event.key);
+      if (event.kind === 'upsert') {
+        const i = snap.records.findIndex(rec => rec.key === event.record.key);
+        snap.records[i < 0 ? snap.records.length : i] = event.record;
+      }
+    }
+    emergencyLatched = Boolean(catalogSnapshot.emergency_latched);
+    inputRouter.setControlState({ emergencyLatched });
+    const vm = picker.applySnapshot(catalogSnapshot);
+    const state = session.getState();
+    if (!vm.pendingSelectKey && liveEnabled && !state.pausedByUser && vm.selectedKey &&
+        (event.kind === 'reset' || vm.selectedKey !== state.targetKey)) void session.switchTarget(vm.selectedKey);
+    renderAll();
+  }
+
+  async function openCatalogSubscription() {
+    if (typeof transport.openCatalogStream !== 'function') return null;
+    if (catalogStreamHandle) return catalogStreamHandle;
+    try {
+      const opened = await transport.openCatalogStream({}, {
+        onEvent(msg) {
+          if (!msg || typeof msg !== 'object') return;
+          if (msg.type === 'emergency') {
+            emergencyUnconfirmed = false;
+            emergencyLatched = Boolean(msg.latched ?? msg.emergencyLatched);
+            inputRouter.setControlState({ emergencyLatched });
+            renderHeaderAndContext();
+            renderLostBanner();
+            return;
+          }
+          if (msg.type === 'aiActionTrace') {
+            aiTraceEvents.push(msg);
+            if (aiTraceEvents.length > (options.traceLimit ?? 24)) aiTraceEvents.shift();
+            renderAiTraceOverlay();
+            return;
+          }
+          if (msg.type === 'browserSources' && Array.isArray(msg.sources)) {
+            picker.setBrowserSources(msg.sources);
+            return;
+          }
+          if (msg.type === 'scopeRevoked') {
+            revoked = true;
+            session.freezeSelection();
+            catalogStreamHandle?.close();
+            catalogStreamHandle = null;
+          } else if (msg.type === 'runtimeRestarted' || msg.type === 'catalogDisconnected') {
+            catalogSnapshot = null;
+            session.freezeSelection();
+          } else if (msg.type === 'catalogSnapshot') {
+            applyCatalogEvent({ kind: 'reset', snapshot: msg.snapshot });
+          } else if (msg.type === 'catalogEvent' && msg.event) {
+            applyCatalogEvent(msg.event);
+          }
+        },
+        onClose(reason, code) {
+          if (code === 4003) { revoked = true; session.freezeSelection(); }
+          catalogStreamHandle = null;
+          scheduleCatalogRecovery();
+        },
+      });
+      if (disposed || revoked) return opened.close();
+      catalogStreamHandle = opened;
+      reconnectDelay = 100;
+      if (opened.initialState?.snapshot) {
+        runtimeCapabilities = opened.initialState.capabilities;
+        picker.setLifecycleSupported(runtimeCapabilities.lifecycle);
+        applyCatalogEvent({ kind: 'reset', snapshot: opened.initialState.snapshot });
+      }
+      return catalogStreamHandle;
+    } catch {
+      catalogStreamHandle = null;
+      scheduleCatalogRecovery();
+      return null;
+    }
+  }
+
   async function boot() {
     el.gridBtn.classList.toggle('active', gridVisible);
     el.gridSvg.toggleAttribute('hidden', !gridVisible);
+    if (el.traceBtn) el.traceBtn.classList.toggle('active', traceVisible);
+    if (el.traceSvg) el.traceSvg.toggleAttribute('hidden', !traceVisible);
     el.liveBtn.classList.toggle('active', liveEnabled);
 
-    await refreshCatalog();
+    if (typeof transport.isStandalone !== 'function' || !transport.isStandalone()) {
+      await openCatalogSubscription();
+    }
+    if (!catalogSnapshot) await refreshCatalog();
     const vm = picker.getViewModel();
     const ss = session.getState();
     if (
       !standaloneNotice
+      && panelVisible
       && liveEnabled
       && vm.selectedKey
       && !ss.hasActiveStream
@@ -1375,13 +1714,19 @@ export function mountDivePreviewShell(rootEl, options = {}) {
     inputRouter,
     controlBadge,
     transport,
+    inputStreamQueue,
     refreshCatalog,
     renderAll,
     dispose() {
+      disposed = true;
+      clearTimeout(reconnectTimer);
       el.screenSurface.removeEventListener('blur', onWindowBlur);
       window.removeEventListener('blur', onWindowBlur);
       window.removeEventListener('keydown', onWindowKeyDown);
       window.removeEventListener('resize', onWindowResize);
+      catalogStreamHandle?.close?.();
+      catalogStreamHandle = null;
+      closeInput();
       session.close();
       frameSink.dispose();
       transport.dispose?.();

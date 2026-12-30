@@ -155,6 +155,7 @@ impl RemoteTransport {
                     max_size: None,
                     roi: None,
                     include_accessibility: false,
+                    overlay: None,
                 };
                 match runtime.observe(target_id, opts, cancel.clone()).await {
                     Ok(obs) => {
@@ -214,6 +215,7 @@ impl RemoteTransport {
                     max_size: None,
                     roi: None,
                     include_accessibility: false,
+                    overlay: None,
                 };
                 match client.observe(target_id, opts).await {
                     Ok(obs) => {
@@ -564,6 +566,7 @@ fn map_surface_action_to_device_step(action: SurfaceAction) -> ActionStep {
             end_y: f64::from(y2),
             button: MouseButton::Left,
             duration_ms: (duration_ms > 0).then_some(u64::from(duration_ms)),
+            steps: None,
         },
         SurfaceAction::LongPress { x, y, duration_ms } => ActionStep::LongPress {
             x: f64::from(x),
@@ -576,8 +579,8 @@ fn map_surface_action_to_device_step(action: SurfaceAction) -> ActionStep {
             delta_x,
             delta_y,
         } => ActionStep::Scroll {
-            x: f64::from(x),
-            y: f64::from(y),
+            x: Some(f64::from(x)),
+            y: Some(f64::from(y)),
             delta_x: f64::from(delta_x),
             delta_y: f64::from(delta_y),
         },
@@ -1232,6 +1235,7 @@ mod device_runtime_remote_tests {
                     active_window_title: None,
                     accessibility: Default::default(),
                     crop_applied: None,
+                    remote: None,
                 })
             })
         }
@@ -1976,6 +1980,7 @@ mod device_runtime_remote_tests {
                         active_window_title: None,
                         accessibility: Default::default(),
                         crop_applied: None,
+                        remote: None,
                     })
                 })
             }
@@ -2166,6 +2171,7 @@ mod device_runtime_remote_tests {
                         active_window_title: None,
                         accessibility: Default::default(),
                         crop_applied: None,
+                        remote: None,
                     })
                 })
             }

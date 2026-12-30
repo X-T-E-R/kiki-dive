@@ -830,6 +830,7 @@ impl PhoneRuntimeBridge for DeviceRuntimePhoneBridge {
                         max_size: None,
                         roi: None,
                         include_accessibility: false,
+                        overlay: None,
                     },
                     cancel,
                 )
@@ -874,6 +875,7 @@ impl PhoneRuntimeBridge for DeviceRuntimePhoneBridge {
                         max_size: (max_edge > 0).then_some((max_edge, max_edge)),
                         roi: None,
                         include_accessibility: false,
+                        overlay: None,
                     },
                     cancel,
                 )
@@ -960,6 +962,7 @@ impl PhoneRuntimeBridge for DeviceRuntimePhoneBridge {
                         end_y: f64::from(y2),
                         button: MouseButton::Left,
                         duration_ms: Some(u64::from(duration_ms)),
+                        steps: None,
                     }],
                     cancel,
                 )
@@ -1128,6 +1131,7 @@ impl SurfaceControl for PhoneControlHandle {
                         end_y: f64::from(*y2),
                         button: MouseButton::Left,
                         duration_ms: Some(u64::from((*duration_ms).max(1))),
+                        steps: None,
                     }],
                     "phone_swipe".to_owned(),
                 ),
@@ -1149,8 +1153,8 @@ impl SurfaceControl for PhoneControlHandle {
                         compute_safe_scroll_swipe(source_size, *x, *y, *delta_x, *delta_y);
                     (
                         vec![ActionStep::Scroll {
-                            x: f64::from(sx),
-                            y: f64::from(sy),
+                            x: Some(f64::from(sx)),
+                            y: Some(f64::from(sy)),
                             delta_x: f64::from(sx - ex),
                             delta_y: f64::from(sy - ey),
                         }],
@@ -1531,6 +1535,7 @@ impl TileSource for AndroidPhoneSource {
                         max_size: None,
                         roi: None,
                         include_accessibility: false,
+                        overlay: None,
                     },
                     cancel.clone(),
                 )
@@ -1867,6 +1872,7 @@ async fn run_unified_phone_capture_loop(
                                             max_size: Some((1080, 1080)),
                                             roi: None,
                                             include_accessibility: false,
+                                            overlay: None,
                                         },
                                         cancel.clone(),
                                     )
@@ -1918,6 +1924,7 @@ async fn run_unified_phone_capture_loop(
                     max_size: Some((1080, 1080)),
                     roi: None,
                     include_accessibility: false,
+                    overlay: None,
                 },
                 cancel.clone(),
             )
@@ -3411,6 +3418,7 @@ mod tests {
                         active_window_title: None,
                         accessibility: Default::default(),
                         crop_applied: None,
+                        remote: None,
                     })
                 })
             }

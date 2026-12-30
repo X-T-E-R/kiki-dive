@@ -24,7 +24,8 @@ use kiki_dive_runtime::{
     },
     control::{self, SessionState},
     daemon::{
-        DaemonIpc, DaemonServer, IpcRequest, IpcResponse, LocalIpcClient, ShutdownSignal,
+        DaemonIpc, DaemonServer, DaemonStatus, IpcRequest, IpcResponse, LifecycleMode,
+        LocalIpcClient, ShutdownSignal, ipc::{AttachLease, IPC_CLIENT_TIMEOUT},
         default_ipc_endpoint,
     },
     desktop,
@@ -39,8 +40,8 @@ use crate::brain_run::{self, BrainConfig, check_route_policy, map_brain_error};
 use crate::cua_cli::{self, ActArgs, ObserveArgs, TargetsAction, WindowsAction};
 use crate::error::{CodedError, Error, interrupted};
 use crate::replay::{
-    E1ClientRoute, ReplayCancel, ReplayError, ReplayOutcome, ReplayPendingState, ReplayRequest,
-    handle_replay_history_with_cancel, route_to_e1_service, save_replay_guard,
+    ReplayCancel, ReplayError, ReplayOutcome, ReplayPendingState, ReplayRequest,
+    handle_replay_history_with_cancel, save_replay_guard,
 };
 use crate::skydive_cli::{
     self, SKYDIVE_CLIENT_MODULE, SkydiveConnectCliOverrides, SkydiveReplayOptions,
@@ -328,12 +329,26 @@ pub enum DaemonAction {
         /// Hide the on-screen HUD.
         #[arg(long)]
         headless: bool,
+        /// Exit after all clients and pending tasks are gone.
+        #[arg(long)]
+        managed: bool,
     },
     /// Start the service in the background.
     Start {
         /// Run the background service in headless mode (default; accepted for compatibility).
         #[arg(long)]
         headless: bool,
+        /// Start on demand; never change an existing service's lifetime.
+        #[arg(long)]
+        managed: bool,
+        /// Hold the connection until stdin closes after printing the startup receipt.
+        #[arg(long, requires = "managed")]
+        lease: bool,
+    },
+    /// Hold a lease on a specific resident until stdin closes.
+    Attach {
+        #[arg(long)]
+        runtime_instance: Uuid,
     },
     /// Ask the running service to shut down.
     Stop,
@@ -753,6 +768,7 @@ impl LocalDaemonProcess {
 
     fn command(&self, exe: &Path) -> std::process::Command {
         let mut command = std::process::Command::new(exe);
+        command.env_remove("KIKI_DIVE_FORBID_STANDALONE_EGO");
         if self.desktop_host {
             command.arg("--cli");
         }
@@ -791,8 +807,11 @@ impl LocalDaemonProcess {
         command
     }
 
-    fn start(&self) -> io::Result<u32> {
+    fn start(&self, managed: bool) -> io::Result<kiki_dive_runtime::daemon::DaemonStatus> {
         let mut command = self.command(&std::env::current_exe()?);
+        if managed {
+            command.arg("--managed");
+        }
         let dir = run_dir()?;
         crate::resident_daemon::fs_ensure_private_dir(&dir)?;
         let log_path = dir.join("daemon.log");
@@ -813,7 +832,7 @@ impl LocalDaemonProcess {
         let pid = child.id();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let probe_endpoint = self.ipc_endpoint.clone();
-        let probe = std::thread::spawn(move || -> io::Result<()> {
+        let probe = std::thread::spawn(move || -> io::Result<kiki_dive_runtime::daemon::DaemonStatus> {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
@@ -828,7 +847,7 @@ impl LocalDaemonProcess {
                         meta.pid == pid && meta.protocol_version == IPC_PROTOCOL_VERSION
                     })
                 {
-                    return Ok(());
+                    return Ok(status);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
@@ -841,8 +860,77 @@ impl LocalDaemonProcess {
         });
         probe
             .join()
-            .map_err(|_| io::Error::other("probe panicked"))??;
-        Ok(pid)
+            .map_err(|_| io::Error::other("probe panicked"))?
+    }
+}
+
+struct ResidentSession {
+    host: IpcHost,
+    status: Box<DaemonStatus>,
+    connection: Option<AttachLease>,
+    started_by_caller: bool,
+}
+
+#[derive(Clone, Copy)]
+enum ResidentIntent<'a> {
+    Start { managed: bool, lease: bool, config: &'a Path },
+    Auto { headless: bool },
+    AttachOnly,
+}
+
+fn is_handover(err: &io::Error) -> bool {
+    matches!(err.kind(), io::ErrorKind::ConnectionAborted | io::ErrorKind::BrokenPipe
+        | io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof
+        | io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound)
+        || (cfg!(windows) && err.raw_os_error() == Some(231)) // ERROR_PIPE_BUSY while closing
+}
+
+async fn probe_resident(ipc: &LocalIpcClient, intent: ResidentIntent<'_>) -> io::Result<Option<ResidentSession>> {
+    match ipc.request(IpcRequest::Status).await {
+        Ok(IpcResponse::Status(status)) => pin_resident(ipc, status, intent, false).await.map(Some),
+        Ok(IpcResponse::Error { code, message }) => Err(io::Error::other(format!("{code}: {message}"))),
+        Ok(_) => Err(io::Error::other("unexpected daemon status response")),
+        Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+async fn pin_resident(
+    ipc: &LocalIpcClient,
+    status: DaemonStatus,
+    intent: ResidentIntent<'_>,
+    started_by_caller: bool,
+) -> io::Result<ResidentSession> {
+    let meta = status.instance.as_ref().filter(|m| m.protocol_version == IPC_PROTOCOL_VERSION)
+        .ok_or_else(|| io::Error::other("incompatible resident daemon protocol"))?;
+    let connection = if status.lifecycle_mode == LifecycleMode::Managed
+        || matches!(intent, ResidentIntent::Start { lease: true, .. })
+    {
+        Some(ipc.attach_lease(meta.nonce).await?)
+    } else {
+        None
+    };
+    Ok(ResidentSession {
+        host: IpcHost::new(Arc::new(ipc.clone())),
+        status: Box::new(status),
+        connection,
+        started_by_caller,
+    })
+}
+
+async fn hold_daemon_lease(mut stream: impl tokio::io::AsyncRead + Unpin) -> Result<(), Error> {
+    use tokio::io::AsyncReadExt;
+    io::stdout().flush()?;
+    // Tokio's blocking stdin worker would keep the runtime alive if the server
+    // disappeared first. A detached reader can exit with this client instead.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(io::copy(&mut io::stdin().lock(), &mut io::sink()));
+    });
+    let mut eof = [0];
+    tokio::select! {
+        result = rx => { result??; Ok(()) }
+        result = stream.read(&mut eof) => { result?; Err("resident daemon disconnected".into()) }
     }
 }
 
@@ -875,66 +963,76 @@ fn daemon_start_lock_path(endpoint: &Path) -> io::Result<PathBuf> {
     daemon_start_lock_path_in_dir(&dir, endpoint)
 }
 
-/// Attach to the resident E1 service, starting it first when it is absent.
-///
-/// Both local launch and attach share this function. There is deliberately no
-/// branch that constructs a separate writable desktop owner.
-async fn ensure_e1_service(cli: &Cli, headless: bool) -> Result<IpcHost, Error> {
+/// Only the read-only handshake may be retried. A returned session already owns
+/// its connection, so callers never have to race an idle exit after discovery.
+fn open_resident<'a>(cli: &'a Cli, intent: ResidentIntent<'a>) -> futures::future::BoxFuture<'a, Result<ResidentSession, Error>> {
+    // Keep the handshake's status frames off the caller's async stack (notably
+    // the Windows CLI main thread during Operator dispatch).
+    Box::pin(connect_resident(cli, intent))
+}
+
+async fn connect_resident(cli: &Cli, intent: ResidentIntent<'_>) -> Result<ResidentSession, Error> {
     let endpoint = ipc_endpoint(cli);
-    let existing = IpcHost::attach(Arc::new(LocalIpcClient::new(endpoint.clone()))).await?;
-    if let Some(host) = existing {
-        match route_to_e1_service(true) {
-            E1ClientRoute::AttachToResident => return Ok(host),
-            E1ClientRoute::StartResidentThenAttach => {}
+    let ipc = LocalIpcClient::new(&endpoint);
+    if !matches!(intent, ResidentIntent::Start { .. }) {
+        match probe_resident(&ipc, intent).await {
+            Ok(Some(session)) => return Ok(session),
+            Ok(None) if matches!(intent, ResidentIntent::AttachOnly) => return Err("no resident service".into()),
+            Ok(None) => {}
+            Err(err) if is_handover(&err) => {}
+            Err(err) => return Err(err.into()),
         }
     }
-    // Serialize cold auto-launch across concurrent processes for the same IPC endpoint
-    // so parallel CLI calls never race to spawn two resident daemons.
     let lock_target = daemon_start_lock_path(&endpoint)?;
     let _start_guard = tokio::task::spawn_blocking(move || {
         divekit_contract::atomic_file::lock_path(&lock_target)
-    })
-    .await
-    .map_err(|err| io::Error::other(format!("daemon start lock task failed: {err}")))??;
-    if let Some(host) = IpcHost::attach(Arc::new(LocalIpcClient::new(endpoint.clone()))).await? {
-        match route_to_e1_service(true) {
-            E1ClientRoute::AttachToResident => return Ok(host),
-            E1ClientRoute::StartResidentThenAttach => {}
+    }).await.map_err(|err| io::Error::other(format!("daemon start lock task failed: {err}")))??;
+
+    // Re-probe under the same lock as the launch. Never spawn on a busy or
+    // broken pipe: wait for an absent endpoint or a pinnable successor.
+    let existing = tokio::time::timeout(IPC_CLIENT_TIMEOUT, async {
+        loop {
+            match probe_resident(&ipc, intent).await {
+                Err(err) if is_handover(&err) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                result => break result,
+            }
         }
+    }).await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "resident handover timed out"))??;
+    let session = if let Some(session) = existing {
+        session
+    } else {
+        let (managed, headless) = match intent {
+            ResidentIntent::Start { managed, .. } => (managed, true),
+            ResidentIntent::Auto { headless } => (kiki_dive_runtime::daemon::operator::kiki_managed_caller(), headless),
+            ResidentIntent::AttachOnly => return Err("no resident service".into()),
+        };
+        let process = LocalDaemonProcess::from_cli(cli, headless || managed);
+        let status = tokio::task::spawn_blocking(move || process.start(managed))
+            .await.map_err(|err| io::Error::other(format!("daemon start task failed: {err}")))??;
+        pin_resident(&ipc, status, intent, true).await?
+    };
+    if let ResidentIntent::Start { config, .. } = intent {
+        validate_resident_daemon_for_start(cli, config, &session.status)?;
     }
-    match route_to_e1_service(false) {
-        E1ClientRoute::StartResidentThenAttach => {
-            let process = LocalDaemonProcess::from_cli(cli, headless);
-            tokio::task::spawn_blocking(move || process.start())
-                .await
-                .map_err(|err| io::Error::other(format!("daemon start task failed: {err}")))??;
-        }
-        E1ClientRoute::AttachToResident => {
-            return Err("The local service did not answer the status probe".into());
-        }
-    }
-    let host = IpcHost::attach(Arc::new(LocalIpcClient::new(endpoint))).await?;
-    host.ok_or_else(|| {
-        "The local service started but did not answer. Check `kikidive daemon logs`.".into()
-    })
+    Ok(session)
+}
+
+async fn ensure_e1_service(cli: &Cli, headless: bool) -> Result<ResidentSession, Error> {
+    open_resident(cli, ResidentIntent::Auto { headless }).await
 }
 
 /// Ensure the local E1 service is reachable, starting it only when requested
 /// by an execution path that actually needs E1.
-async fn ensure_e1_ready(cli: &Cli, headless: bool) -> Result<(), Error> {
+async fn ensure_e1_ready(cli: &Cli, headless: bool) -> Result<Option<AttachLease>, Error> {
     let endpoint = ipc_endpoint(cli);
-    if crate::e1_client::E1Client::new(endpoint.clone())
-        .status_full()
-        .await
-        .is_ok()
-    {
-        return Ok(());
+    let client = crate::e1_client::E1Client::new(endpoint.clone());
+    // Preserve Core-only hosts, which have no product lease protocol.
+    if client.status_full().await.is_ok() && resident_status(&endpoint).await.is_err() {
+        return Ok(None);
     }
-    ensure_e1_service(cli, headless).await?;
-    crate::e1_client::E1Client::new(endpoint)
-        .status_full()
-        .await?;
-    Ok(())
+    let session = ensure_e1_service(cli, headless).await?;
+    client.status_full().await?;
+    Ok(session.connection)
 }
 
 fn e1_ready_hook(cli: &Cli, headless: bool) -> skydive_cli::E1ReadyHook {
@@ -2082,8 +2180,8 @@ async fn run_command(cli: &Cli, args: RunArgs) -> Result<(), Error> {
     let expected_route = brain_config.expected_route();
     let local_only = brain_config.local_only() || deskdive_app.local_only;
     let endpoint = ipc_endpoint(cli);
-    let host = ensure_e1_service(cli, args.headless).await?;
-    let resident = resident_status(&endpoint).await?;
+    let ResidentSession { host, status: resident, connection: _lease, .. } =
+        ensure_e1_service(cli, args.headless).await?;
     // Explicit single-run CLI overrides (`--provider`/`--model`/`--reasoning-effort`)
     // execute on the client-side brain route without modifying the resident daemon's
     // config; skip the resident-vs-client route label mismatch gate for explicit
@@ -2243,6 +2341,7 @@ async fn execute(cli: Cli) -> Result<(), Error> {
             .await;
         }
         Command::Act(args) => {
+            let mut _lease = None;
             let endpoint = ipc_endpoint(&cli);
             let cfg_opt = cli.config.clone();
             return cua_cli::run_act_with_config(
@@ -2251,17 +2350,16 @@ async fn execute(cli: Cli) -> Result<(), Error> {
                 cfg_opt.as_deref(),
                 cli.json,
                 || async {
-                    if let Ok(status) = resident_status(&endpoint).await {
-                        check_operator_config_identity_with_json(&cli, cli.json, &status)?;
-                        return Ok(());
-                    }
-                    let _ = ensure_e1_service(&cli, true).await?;
+                    let session = ensure_e1_service(&cli, true).await?;
+                    check_operator_config_identity_with_json(&cli, cli.json, &session.status)?;
+                    _lease = session.connection;
                     Ok(())
                 },
             )
             .await;
         }
         Command::Windows { action } => {
+            let mut _lease = None;
             let endpoint = ipc_endpoint(&cli);
             let cfg_opt = cli.config.clone();
             return cua_cli::run_windows_with_config(
@@ -2270,11 +2368,9 @@ async fn execute(cli: Cli) -> Result<(), Error> {
                 cfg_opt.as_deref(),
                 cli.json,
                 || async {
-                    if let Ok(status) = resident_status(&endpoint).await {
-                        check_operator_config_identity_with_json(&cli, cli.json, &status)?;
-                        return Ok(());
-                    }
-                    let _ = ensure_e1_service(&cli, true).await?;
+                    let session = ensure_e1_service(&cli, true).await?;
+                    check_operator_config_identity_with_json(&cli, cli.json, &session.status)?;
+                    _lease = session.connection;
                     Ok(())
                 },
             )
@@ -2312,12 +2408,18 @@ async fn execute(cli: Cli) -> Result<(), Error> {
         Command::Daemon { action } => {
             let locale = output_locale(&cli);
             match action {
-                DaemonAction::Run { headless } => {
+                DaemonAction::Run { headless, managed } => {
                     let (config_path, app) = management_app_config(&cli)?;
                     let hud = cli.hud_options(&app);
                     let main_endpoint = ipc_endpoint(&cli);
                     let (server, mounted_device_ipc) =
-                        launch_resident(app, hud, config_path, headless, &main_endpoint).await?;
+                        launch_resident(app, hud, config_path, headless || managed, &main_endpoint).await?;
+                    if managed {
+                        let grace = std::env::var("KIKIDIVE_MANAGED_GRACE_MS").ok()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(5_000);
+                        server.enable_managed_lifetime(std::time::Duration::from_millis(grace));
+                    }
                     let run_res =
                         kiki_dive_runtime::daemon::run_server_until_signal(main_endpoint, server.clone())
                             .await;
@@ -2342,67 +2444,33 @@ async fn execute(cli: Cli) -> Result<(), Error> {
                         }
                     }
                 }
-                DaemonAction::Start { headless: _ } => {
+                DaemonAction::Attach { runtime_instance } => {
+                    let ipc = LocalIpcClient::new(ipc_endpoint(&cli));
+                    let lease = ipc.attach_lease(runtime_instance).await?;
+                    print_result_localized(&json!({"runtime_instance": runtime_instance, "attached": true}), cli.json, locale)?;
+                    hold_daemon_lease(lease).await
+                }
+                DaemonAction::Start { managed, lease, .. } => {
                     // Standalone CLI daemon always launches headless & trayless;
                     // desktop GUI, tray, floating orb, and floating bar belong exclusively to `kiki-dive`.
                     let (requested_cfg_path, _) = management_app_config(&cli)?;
-                    let endpoint = ipc_endpoint(&cli);
-                    let lock_target = daemon_start_lock_path(&endpoint).map_err(|error| {
-                        CodedError::with_detail(
-                            ExitStatusCode::Runtime,
-                            "runtime",
-                            format!("Could not acquire daemon start lock: {error}"),
-                            true,
-                        )
-                    })?;
-                    let _start_guard = tokio::task::spawn_blocking(move || {
-                        divekit_contract::atomic_file::lock_path(&lock_target)
-                    })
-                    .await
-                    .map_err(|error| {
-                        CodedError::with_detail(
-                            ExitStatusCode::Runtime,
-                            "runtime",
-                            format!("Daemon start lock task failed: {error}"),
-                            true,
-                        )
-                    })?
-                    .map_err(|error| {
-                        CodedError::with_detail(
-                            ExitStatusCode::Runtime,
-                            "runtime",
-                            format!("Could not acquire daemon start lock: {error}"),
-                            true,
-                        )
-                    })?;
-                    let pid = if let Ok(status) = resident_status(&endpoint).await
-                        && let Some(meta) = status.instance.as_ref()
-                        && meta.protocol_version == IPC_PROTOCOL_VERSION
-                    {
-                        validate_resident_daemon_for_start(&cli, &requested_cfg_path, &status)?;
-                        meta.pid
-                    } else {
-                        let process = LocalDaemonProcess::from_cli(&cli, true);
-                        tokio::task::spawn_blocking(move || process.start())
-                            .await
-                            .map_err(|error| {
-                                CodedError::with_detail(
-                                    ExitStatusCode::Runtime,
-                                    "runtime",
-                                    format!("Daemon start task failed: {error}"),
-                                    true,
-                                )
-                            })?
-                            .map_err(|error| {
-                                CodedError::with_detail(
-                                    ExitStatusCode::Runtime,
-                                    "runtime",
-                                    format!("Could not start the local service: {error}"),
-                                    true,
-                                )
-                            })?
-                    };
-                    print_result_localized(&json!({"pid": pid}), cli.json, locale)?;
+                    let ResidentSession { status, started_by_caller, connection, .. } = open_resident(
+                        &cli, ResidentIntent::Start { managed, lease, config: &requested_cfg_path },
+                    ).await?;
+                    let meta = status.instance.as_ref().expect("validated resident identity");
+                    print_result_localized(&json!({
+                        "pid": meta.pid,
+                        "started_by_caller": started_by_caller,
+                        "lifecycle_mode": status.lifecycle_mode,
+                        "runtime_instance": meta.nonce,
+                        "device_endpoint": status.device_ipc_endpoint,
+                        "device_owner_mode": status.device_owner_mode,
+                        "authoritative_device_runtime_instance": status.authoritative_device_runtime_instance,
+                        "build_version": status.build_version,
+                    }), cli.json, locale)?;
+                    if lease && let Some(connection) = connection {
+                        return hold_daemon_lease(connection).await;
+                    }
                     Ok(())
                 }
                 DaemonAction::Stop => {
@@ -2441,7 +2509,7 @@ async fn execute(cli: Cli) -> Result<(), Error> {
                 None
             };
             let session = match &attached {
-                Some(host) => bench::BenchSession::Attached(host, capture),
+                Some(session) => bench::BenchSession::Attached(&session.host, capture),
                 None => bench::BenchSession::Observe(capture),
             };
             bench::run_benchmarks(&args.output, &*desktop_backend, &models, Some(session)).await?;
@@ -2459,6 +2527,12 @@ async fn execute(cli: Cli) -> Result<(), Error> {
             }
             Ok(())
         }
+        Command::Run(_) if kiki_dive_runtime::daemon::operator::kiki_managed_caller() => {
+            let err = kiki_dive_runtime::daemon::OperatorValidationError::browser_owned_by_host();
+            Err(emit_operator_request_error(&cli, ExitStatusCode::Blocked,
+                kiki_dive_runtime::daemon::RequestError::new(err.code, format!("Legacy prompt cannot scope tools; use Operator v2. {}", err.detail))
+                    .with_admitted(false)))
+        }
         Command::Run(args) => run_command(&cli, args).await,
         Command::Operator {
             no_auto_launch,
@@ -2469,44 +2543,18 @@ async fn execute(cli: Cli) -> Result<(), Error> {
                 return print_mcp_config(cli, &args);
             }
             let _ = management_app_config(&cli)?;
-            let endpoint = ipc_endpoint(&cli);
-            let host = if args.no_auto_launch {
-                let status = resident_status(&endpoint).await.map_err(|err| -> Error {
-                    Box::new(CodedError::with_detail(
-                        ExitStatusCode::Unavailable,
-                        "service_unavailable",
-                        format!("service_unavailable: {err}"),
-                        true,
-                    ))
-                })?;
-                check_operator_config_identity_with_json(&cli, false, &status)?;
-                IpcHost::attach(Arc::new(LocalIpcClient::new(endpoint)))
-                    .await?
-                    .ok_or_else(|| -> Error {
-                        Box::new(CodedError::with_detail(
-                            ExitStatusCode::Unavailable,
-                            "service_unavailable",
-                            "service_unavailable: The local service did not answer the status probe.",
-                            true,
-                        ))
-                    })?
+            let session = if args.no_auto_launch {
+                open_resident(&cli, ResidentIntent::AttachOnly).await.map_err(|err| {
+                    CodedError::with_detail(ExitStatusCode::Unavailable, "service_unavailable",
+                        format!("service_unavailable: {err}"), true)
+                })?
             } else {
-                if cli.config.is_some()
-                    && let Ok(status) = resident_status(&endpoint).await
-                {
-                    check_operator_config_identity_with_json(&cli, false, &status)?;
-                }
-                let host = ensure_e1_service(&cli, args.headless).await?;
-                if cli.config.is_some()
-                    && let Ok(status) = resident_status(&endpoint).await
-                {
-                    check_operator_config_identity_with_json(&cli, false, &status)?;
-                }
-                host
+                ensure_e1_service(&cli, args.headless).await?
             };
+            check_operator_config_identity_with_json(&cli, false, &session.status)?;
             tracing::info!("MCP ready over the resident kikidive service");
             let work = async {
-                mcp::serve_stdio_over_ipc(&host)
+                mcp::serve_stdio_over_ipc(&session.host)
                     .await
                     .map_err(|error| -> Error { Box::new(error) })
             };
@@ -2550,6 +2598,8 @@ fn operator_error_exit(code: &str) -> ExitStatusCode {
         | "store_unavailable"
         | "artifact_unavailable" => ExitStatusCode::Unavailable,
         "busy"
+        | "browser_owned_by_kiki_host"
+        | "attached_owner_write_requires_device_ipc"
         | "desktop_busy"
         | "resource_busy"
         | "session_busy"
@@ -2657,6 +2707,9 @@ fn submission_error(
         | "id_conflict"
         | "task_exists"
         | "resource_busy"
+        | "browser_owned_by_kiki_host"
+        | "attached_owner_write_requires_device_ipc"
+        | "engine_unavailable"
         | "task_running"
         | "resume_unavailable"
         | "operator_unavailable"
@@ -2812,36 +2865,21 @@ fn send_operator_ipc<'a>(
         err
     };
 
-    // Only pre-check `resident_status` when explicit `--config` identity must be verified.
+    // Keep cold-start leases through the actual request, including zero-grace servers.
+    let _session;
     if cli.config.is_some() {
-        let status = match resident_status(endpoint).await {
-            Ok(st) => st,
-            Err(_) if auto_launch => {
-                let _ = ensure_e1_service(cli, true).await.map_err(|err| {
-                    emit_operator_request_error_with_json(
-                        json_stdout,
-                        ExitStatusCode::Unavailable,
-                        decorate(RequestError::new("service_unavailable", err.to_string()).with_admitted(false)),
-                    )
-                })?;
-                resident_status(endpoint).await.map_err(|err| {
-                    emit_operator_request_error_with_json(
-                        json_stdout,
-                        ExitStatusCode::Unavailable,
-                        decorate(RequestError::new("service_unavailable", err.to_string()).with_admitted(false)),
-                    )
-                })?
-            }
-            Err(_) => {
-                return Err(emit_operator_request_error_with_json(
-                    json_stdout,
-                    ExitStatusCode::Unavailable,
-                    decorate(RequestError::new(offline_error_code, offline_error_detail).with_admitted(false)),
-                ));
-            }
-        };
-        check_operator_capability_with_json(json_stdout, &status, require_v2)?;
-        check_operator_config_identity_with_json(cli, json_stdout, &status)?;
+        let intent = if auto_launch { ResidentIntent::Auto { headless: true } } else { ResidentIntent::AttachOnly };
+        _session = open_resident(cli, intent).await.map_err(|err| {
+            let error = if auto_launch {
+                RequestError::new("service_unavailable", err.to_string())
+            } else {
+                RequestError::new(offline_error_code, offline_error_detail)
+            };
+            emit_operator_request_error_with_json(json_stdout, ExitStatusCode::Unavailable,
+                decorate(error.with_admitted(false)))
+        })?;
+        check_operator_capability_with_json(json_stdout, &_session.status, require_v2)?;
+        check_operator_config_identity_with_json(cli, json_stdout, &_session.status)?;
     }
 
     let client = LocalIpcClient::new(endpoint.to_path_buf());
@@ -2940,7 +2978,7 @@ fn send_operator_ipc<'a>(
                     ))
                 }
                 Err(_) if auto_launch => {
-                    let _ = ensure_e1_service(cli, true).await.map_err(|err| {
+                    let session = ensure_e1_service(cli, true).await.map_err(|err| {
                         emit_operator_request_error_with_json(
                             json_stdout,
                             ExitStatusCode::Unavailable,
@@ -2950,17 +2988,7 @@ fn send_operator_ipc<'a>(
                             ),
                         )
                     })?;
-                    let status = resident_status(endpoint).await.map_err(|err| {
-                        emit_operator_request_error_with_json(
-                            json_stdout,
-                            ExitStatusCode::Unavailable,
-                            decorate(
-                                RequestError::new("service_unavailable", err.to_string())
-                                    .with_admitted(false),
-                            ),
-                        )
-                    })?;
-                    check_operator_capability_with_json(json_stdout, &status, require_v2)?;
+                    check_operator_capability_with_json(json_stdout, &session.status, require_v2)?;
                     match client.request(request).await {
                         Ok(resp) => Ok(resp),
                         Err(retry_err) => {
@@ -3007,7 +3035,7 @@ async fn operator_command(
     no_auto_launch: bool,
 ) -> Result<(), Error> {
     use kiki_dive_runtime::daemon::{
-        JobRef, OperatorControl, OperatorControlV2, OperatorControlV2Response, OperatorRunRequest,
+        JobRef, OperatorControl, OperatorControlV2, OperatorControlV2Response, OperatorRunInput,
         OperatorStatus, OperatorTaskContract, RequestError, SubmissionDisposition, TaskState,
     };
     use io::Read as _;
@@ -3095,7 +3123,7 @@ async fn operator_command(
             });
 
             if is_v2_envelope {
-                let mut req: OperatorRunRequest =
+                let mut input: OperatorRunInput =
                     serde_json::from_value(raw_val).map_err(|err| {
                         emit_operator_request_error(
                             cli,
@@ -3107,6 +3135,7 @@ async fn operator_command(
                             .with_admitted(false),
                         )
                     })?;
+                let req = input.request_mut();
                 if req.task_id.is_none() {
                     req.task_id = task_id;
                 }
@@ -3126,7 +3155,7 @@ async fn operator_command(
                 let resp = send_operator_ipc(
                     cli,
                     &endpoint,
-                    IpcRequest::OperatorRunV2(req),
+                    input.into_ipc(),
                     cli.json,
                     true,
                     auto_launch,
@@ -3262,7 +3291,7 @@ async fn operator_command(
                 };
             }
 
-            let contract: OperatorTaskContract =
+            let mut contract: OperatorTaskContract =
                 serde_json::from_value(raw_val).map_err(|err| {
                     emit_operator_request_error(
                         cli,
@@ -3274,6 +3303,7 @@ async fn operator_command(
                         .with_admitted(false),
                     )
                 })?;
+            contract.forbid_standalone_ego |= kiki_dive_runtime::daemon::operator::kiki_managed_caller();
             if let Err(verr) = contract.validate() {
                 return Err(emit_operator_request_error(
                     cli,
@@ -3286,10 +3316,7 @@ async fn operator_command(
             let resp = send_operator_ipc(
                 cli,
                 &endpoint,
-                IpcRequest::OperatorStart {
-                    task_id: JobRef(assigned_task_id),
-                    contract,
-                },
+                IpcRequest::operator_start(JobRef(assigned_task_id), contract),
                 cli.json,
                 false,
                 allow_auto_launch,
@@ -3775,7 +3802,11 @@ async fn operator_command(
             let resp = send_operator_ipc(
                 cli,
                 &endpoint,
-                IpcRequest::OperatorControl(ctrl),
+                if kiki_dive_runtime::daemon::operator::kiki_managed_caller() {
+                    IpcRequest::OperatorControlManaged(ctrl)
+                } else {
+                    IpcRequest::OperatorControl(ctrl)
+                },
                 cli.json,
                 false,
                 false,
@@ -4636,13 +4667,20 @@ brain = "ds_flash"
     }
 
     #[test]
+    fn operator_host_ownership_errors_exit_blocked() {
+        for code in ["browser_owned_by_kiki_host", "attached_owner_write_requires_device_ipc"] {
+            assert_eq!(operator_error_exit(code), ExitStatusCode::Blocked);
+        }
+    }
+
+    #[test]
     fn cli_parses_daemon_start_headless_and_operator_no_auto_launch_and_list() {
         let start_headless = Cli::try_parse_from(["kikidive", "--json", "daemon", "start", "--headless"])
             .expect("daemon start --headless must parse without exit 2");
         assert!(start_headless.json);
         match start_headless.command {
             Command::Daemon {
-                action: DaemonAction::Start { headless },
+                action: DaemonAction::Start { headless, .. },
             } => assert!(headless),
             _ => panic!("expected DaemonAction::Start"),
         }
@@ -4651,7 +4689,7 @@ brain = "ds_flash"
             .expect("daemon start without --headless must remain valid");
         match start_default.command {
             Command::Daemon {
-                action: DaemonAction::Start { headless },
+                action: DaemonAction::Start { headless, .. },
             } => assert!(!headless),
             _ => panic!("expected DaemonAction::Start"),
         }
@@ -4838,6 +4876,9 @@ brain = "ds_flash"
             runtime_instance_id: None,
             host_kind: Some("desktop_gui".into()),
             host_exe: Some(r"C:\Users\tester\.kikidive\bin\kiki-dive.exe".into()),
+            lifecycle_mode: Default::default(),
+            device_owner_mode: None,
+            authoritative_device_runtime_instance: None,
             build_version: Some(env!("CARGO_PKG_VERSION").into()),
         };
         // 1. Old v2 IPC daemon with NO Operator

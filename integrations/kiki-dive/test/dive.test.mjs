@@ -1,3 +1,4 @@
+import { panelContext, inputClient, screenFixture } from './panel-client.mjs';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -341,8 +342,11 @@ test('manifest, sync-manifest --check, 6-tool compact surface, settings defaults
   const xk = manifest['x-kiki'];
   assert.deepEqual(xk.slots, ['E5:prompt-context', 'E12:server-gui-slots']);
   assert.deepEqual(xk.panels, [
-    { schemaVersion: 1, id: 'preview', label: 'Dive Preview', slot: 'workspace', icon: 'panel', path: './panel.html' },
+    { schemaVersion: 1, id: 'preview', label: 'Dive Preview', slot: 'workspace', path: './panel.html' },
   ]);
+  assert.equal(xk.prerequisites?.schemaVersion, 1);
+  assert.equal(xk.prerequisites?.items?.[0]?.id, 'kikidive');
+  assert.equal(xk.prerequisites?.items?.[0]?.setting, 'managedCliBinaryPath');
   for (const bin of ['divekit-bridge', 'cua-kiki-bridge', 'kikidive', 'rust-cua', 'adb', 'ssh', 'uuyc-cli', 'v42', 'powershell.exe', 'pwsh', 'osascript', 'xdotool', 'ydotool', 'grim']) {
     assert.ok(xk.permissions.exec.includes(bin), `permissions.exec missing ${bin}`);
   }
@@ -781,7 +785,7 @@ test('cross-plugin kiki.cua.provider.v1 bus shares uu:*, pve:*, and v42:* remote
       {},
       { fromHumanPanel: true },
     );
-    assert.equal(panelActRes.code, 'device_runtime_unavailable');
+    assert.equal(panelActRes.code, 'input_stream_required');
     assert.deepEqual(receivedActs, []);
   } finally {
     await service.dispose();
@@ -1127,7 +1131,7 @@ test('P2-01 (D4 Anti-Slop): real entry.mjs refuses legacy kiki.cua.provider.v1 w
       y: 240,
     }, ctx);
     assert.equal(offlinePanelRes.ok, false);
-    assert.equal(offlinePanelRes.code, 'device_runtime_unavailable');
+    assert.equal(offlinePanelRes.code, 'input_stream_required');
 
     const offlineTakeoverRes = await diveTargets({
       action: 'takeover',
@@ -1150,12 +1154,12 @@ test('P2-01 (D4 Anti-Slop): real entry.mjs refuses legacy kiki.cua.provider.v1 w
     const click = { kind: 'click', x: 320, y: 240 };
     for (const denied of [
       await entryMod.handlePanelRequest('action', { targetId, ...click }, ctx),
-      await entryMod.handlePanelRequest('takeover', { targetId, active: true }, ctx),
+      await entryMod.handlePanelRequest('takeover', { targetId, active: true }, { ...ctx, ...panelContext }),
       JSON.parse((await diveAct({ targetId, actions: [click] }, ctx)).output),
       JSON.parse((await diveTargets({ targetId, action: 'takeover', takeoverActive: true }, ctx)).output),
     ]) {
       assert.equal(denied.ok, false);
-      assert.equal(denied.code, 'device_runtime_unavailable');
+      assert.ok(['device_runtime_unavailable', 'input_stream_required'].includes(denied.code));
     }
     assert.deepEqual(legacyReceived, []);
 
@@ -1172,7 +1176,7 @@ test('P2-01 (D4 Anti-Slop): real entry.mjs refuses legacy kiki.cua.provider.v1 w
               protocol_version: 1,
               runtime_instance: runtimeInstance,
               pid: process.pid,
-              capabilities: ['catalog.snapshot.l0', 'arbiter.physical_domains.v1', 'control.takeover.v1', 'control.human_preempt.v1'],
+              capabilities: ['screen.dive_screen_v2', 'catalog.snapshot.l0', 'arbiter.physical_domains.v1', 'control.takeover.v1', 'control.human_preempt.v1'],
             },
           };
         }
@@ -1230,6 +1234,7 @@ test('P2-01 (D4 Anti-Slop): real entry.mjs refuses legacy kiki.cua.provider.v1 w
         }
         throw new Error(`Unexpected op: ${req.op}`);
       },
+      subscribeScreen: screenFixture,
       async dispose() {},
     };
     await entryMod.activate({ ...ctx, deviceRuntimeTransport: mockRuntimeTransport, deviceHostToken: 'host-tok-p201' });
@@ -1243,12 +1248,8 @@ test('P2-01 (D4 Anti-Slop): real entry.mjs refuses legacy kiki.cua.provider.v1 w
     assert.equal(runtimeActs.length, 1);
     assert.equal(runtimeActs[0].actor_origin, 'agent');
 
-    const onlinePanelRes = await entryMod.handlePanelRequest('action', {
-      targetId: 'uu:loopback-1',
-      kind: 'click',
-      x: 320,
-      y: 240,
-    }, ctx);
+    const client = await inputClient(entryMod, { ...ctx, ...panelContext }, null, 'uu-device:loopback-1');
+    const onlinePanelRes = await client.send({ kind: 'click', x: 320, y: 240 });
     assert.equal(onlinePanelRes.ok, true, JSON.stringify(onlinePanelRes));
     assert.equal(runtimeActs.length, 2);
     assert.equal(runtimeActs[1].actor_origin, 'human');

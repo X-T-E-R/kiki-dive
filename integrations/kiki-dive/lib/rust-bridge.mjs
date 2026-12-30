@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { resolveNeutralTargetSpec } from './prerequisite-installer.mjs';
 
 
 const LIB_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -63,8 +64,10 @@ function binaryNamesForPlatform(baseName, hostPlatform) {
  */
 export function probeRustBridgeBinary({
   binaryPath = '',
+  bundledRuntimeDir = '',
   env = process.env,
   hostPlatform = process.platform,
+  hostArch = process.arch,
   homeDir = os.homedir(),
   repoRoot = REPO_ROOT,
   exists = existsSync,
@@ -85,8 +88,21 @@ export function probeRustBridgeBinary({
     return null;
   };
 
-  const explicitHit = checkCandidate(binaryPath, 'setting');
-  if (explicitHit) return explicitHit;
+  const trimmedExplicit = typeof binaryPath === 'string' ? binaryPath.trim() : '';
+  if (trimmedExplicit) {
+    const explicitHit = checkCandidate(trimmedExplicit, 'setting');
+    if (explicitHit) return explicitHit;
+    return {
+      found: false,
+      path: '',
+      source: null,
+      explicitInvalid: true,
+      explicitPath: trimmedExplicit,
+      errorCode: 'explicit_bridge_binary_invalid',
+      errorMessage: `Explicit bridgeBinaryPath "${trimmedExplicit}" does not exist or is not a regular file.`,
+      searched,
+    };
+  }
 
   for (const envKey of BRIDGE_ENV_KEYS) {
     const hit = checkCandidate(env?.[envKey], 'env');
@@ -94,6 +110,32 @@ export function probeRustBridgeBinary({
   }
 
   const nameGroups = RUST_BRIDGE_BINARY_NAMES.map((base) => binaryNamesForPlatform(base, hostPlatform));
+
+  const targetTriple = resolveNeutralTargetSpec(hostPlatform, hostArch)?.target || '';
+  const bundledDirs = [];
+  if (typeof bundledRuntimeDir === 'string' && bundledRuntimeDir.trim()) {
+    bundledDirs.push(bundledRuntimeDir.trim());
+  }
+  if (targetTriple) {
+    for (const rootVar of [env?.KIKI_BUNDLED_NATIVE_DIR, env?.KIKI_NATIVE_DIR]) {
+      if (typeof rootVar === 'string' && rootVar.trim()) {
+        bundledDirs.push(path.join(rootVar.trim(), targetTriple, 'runtime'));
+      }
+    }
+    for (const hostRoot of [env?.KIKI_RESOURCES_DIR, env?.KIKI_APP_ROOT]) {
+      if (typeof hostRoot === 'string' && hostRoot.trim()) {
+        bundledDirs.push(path.join(hostRoot.trim(), 'native', targetTriple, 'runtime'));
+      }
+    }
+  }
+  for (const names of nameGroups) {
+    for (const dir of bundledDirs) {
+      for (const name of names) {
+        const hit = checkCandidate(path.join(dir, name), 'bundled');
+        if (hit) return hit;
+      }
+    }
+  }
 
   const pathDirs = splitPathEnv(env, hostPlatform);
   for (const names of nameGroups) {

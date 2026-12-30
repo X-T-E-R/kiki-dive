@@ -107,7 +107,7 @@ export function buildDiveGuiSlots(pluginId = KIKI_DIVE_PLUGIN_ID, liveSummary = 
     let dotTone;
     if (emergencyLatched) {
       valueText = 'E-Stop';
-      dotTone = 'danger';
+      dotTone = 'error';
     } else if (isOffline && !isUnverified) {
       valueText = 'Offline';
       dotTone = 'warn';
@@ -116,13 +116,13 @@ export function buildDiveGuiSlots(pluginId = KIKI_DIVE_PLUGIN_ID, liveSummary = 
       dotTone = 'warn';
     } else if (isUnverified) {
       valueText = 'Unverified';
-      dotTone = 'neutral';
+      dotTone = 'idle';
     } else if (w > 0 && h > 0) {
       valueText = `${w}×${h}`;
       dotTone = 'ok';
     } else {
       valueText = 'Unverified';
-      dotTone = 'neutral';
+      dotTone = 'idle';
     }
 
     slots.push({
@@ -151,8 +151,6 @@ export function buildDiveGuiSlots(pluginId = KIKI_DIVE_PLUGIN_ID, liveSummary = 
 export const DIVE_HTTP_ROUTES = [
   { method: 'GET', subpath: '/preview/state', scopeAcl: 'session' },
   { method: 'POST', subpath: '/preview/frame', scopeAcl: 'session' },
-  { method: 'POST', subpath: '/preview/action', scopeAcl: 'session' },
-  { method: 'POST', subpath: '/preview/takeover', scopeAcl: 'session' },
 ];
 
 export const DEFAULT_E5_MAX_CONTEXT_BYTES = 2048;
@@ -469,18 +467,10 @@ export function createDiveSlotHandlers(diveService, { pluginId = KIKI_DIVE_PLUGI
         const subpath = String(payload.subpath || '').replace(/^\/+|\/+$/g, '');
         const body = payload.body && typeof payload.body === 'object' ? payload.body : {};
         if (subpath === 'preview/state' && payload.method === 'GET') {
-          return { status: 200, data: await diveService.handlePanelRequest('state', { fast: true }, context) };
+          return { status: 200, data: await diveService.handlePanelRequest('state', { fast: true, noSpawn: true }, context) };
         }
         if (subpath === 'preview/frame' && payload.method === 'POST') {
           return { status: 200, data: await diveService.handlePanelRequest('frame', body, context) };
-        }
-        if (subpath === 'preview/action' && payload.method === 'POST') {
-          const { fromHumanPanel: _ignored, ...sanitized } = body;
-          return { status: 200, data: await diveService.handlePanelRequest('action', sanitized, context, { fromHumanPanel: true }) };
-        }
-        if (subpath === 'preview/takeover' && payload.method === 'POST') {
-          const { fromHumanPanel: _ignored, ...sanitized } = body;
-          return { status: 200, data: await diveService.handlePanelRequest('takeover', sanitized, context, { fromHumanPanel: true }) };
         }
         return { status: 404, errorMessage: `Unknown Dive route: ${payload.method} /${subpath}` };
       }
