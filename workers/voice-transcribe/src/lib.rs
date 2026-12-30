@@ -17,14 +17,9 @@ pub use protocol::{
     device_key, encode_message, read_message, write_message, DeviceInfo, DeviceSelector, LoadedInfo, Request, Response,
     MAX_SECTION_BYTES, PROTOCOL_VERSION,
 };
-pub use worker::LOG_LINE_PREFIX;
-
-/// Worker invocation flag (kept identical to Handy for parent supervisor parity).
-pub const WORKER_FLAG: &str = "--transcribe-worker";
-/// Worker argument: register only CPU compute backends (`BackendMask::CPU`).
-pub const CPU_ONLY_FLAG: &str = "--cpu-only";
-/// Environment variable controlling worker log verbosity (`error`/`warn`/`info`/`debug`/`trace`).
-/// Matches `TRANSCRIBE_LOG_LEVEL_ENV` in `crates/cua-contract/src/transcribe_wire.rs`.
-pub const LOG_LEVEL_ENV: &str = "KIKI_TRANSCRIBE_LOG_LEVEL";
+pub use kiki_dive_contract::transcribe_wire::{
+    TRANSCRIBE_CPU_ONLY_FLAG as CPU_ONLY_FLAG, TRANSCRIBE_LOG_LEVEL_ENV as LOG_LEVEL_ENV,
+    TRANSCRIBE_LOG_LINE_PREFIX as LOG_LINE_PREFIX, TRANSCRIBE_WORKER_FLAG as WORKER_FLAG,
+};
 /// Donor-compatible fallback environment variable for worker log verbosity.
 pub const HANDY_LOG_LEVEL_ENV: &str = "HANDY_TRANSCRIBE_WORKER_LOG";

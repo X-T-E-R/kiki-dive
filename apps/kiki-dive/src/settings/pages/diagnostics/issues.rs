@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use deskdive::control::{HotkeyMonitorState, SpeechListenState};
+use kiki_dive_runtime::control::{HotkeyMonitorState, SpeechListenState};
 use kiki_desktop_core::commands::{
     ControlHealth, DaemonLifecycleDto, DaemonLifecycleState, DesktopConfigSnapshot,
 };
@@ -159,7 +159,7 @@ pub fn issues(
 
 #[cfg(test)]
 mod tests {
-    use deskdive::config::InvalidField;
+    use kiki_dive_runtime::config::InvalidField;
     use kiki_desktop_core::commands::{DesktopAppState, HudStatus, build_config_snapshot};
 
     use super::*;

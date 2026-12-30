@@ -2,7 +2,7 @@
 
 mod support;
 
-use deskdive::config::DefaultEngine;
+use kiki_dive_runtime::config::DefaultEngine;
 use kiki_dive::nav::Page;
 use support::settings_at;
 

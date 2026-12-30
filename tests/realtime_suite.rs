@@ -2,7 +2,7 @@
 use std::{sync::Arc, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use deskdive::{
+use kiki_dive_runtime::{
     config::{AppConfig, EnvFileStore},
     control::{ExecutionMode, ResultMsg},
     desktop::{Observation, Rect},

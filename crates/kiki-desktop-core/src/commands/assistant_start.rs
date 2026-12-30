@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use deskdive::{
+use kiki_dive_runtime::{
     config::SkydiveAccessMethod,
     daemon::{
         DaemonIpc,
@@ -30,7 +30,7 @@ use crate::{
     host::{DesktopApp, DesktopEvent},
 };
 
-type ActivityReceiver = tokio::sync::watch::Receiver<rust_cua::skydive_audio::UplinkActivity>;
+type ActivityReceiver = tokio::sync::watch::Receiver<kiki_dive_cli::skydive_audio::UplinkActivity>;
 
 async fn follow_uplink_activity(
     mut activity: ActivityReceiver,
@@ -241,7 +241,7 @@ async fn start_assistant_session_inner(
         let _ = fs::create_dir_all(&run_dir);
         let trace_name = format!("skydive-session-{}.jsonl", uuid::Uuid::new_v4());
         let trace_file = run_dir.join(&trace_name);
-        let overrides = rust_cua::skydive_cli::SkydiveConnectCliOverrides {
+        let overrides = kiki_dive_cli::skydive_cli::SkydiveConnectCliOverrides {
             prompt: initial_prompt
                 .as_deref()
                 .map(str::trim)
@@ -257,7 +257,7 @@ async fn start_assistant_session_inner(
             Ok(())
         };
         let built = match signed_in {
-            Ok(()) => rust_cua::skydive_cli::build_production_runtime_with_gate(
+            Ok(()) => kiki_dive_cli::skydive_cli::build_production_runtime_with_gate(
                 &config,
                 state.ipc_endpoint.clone(),
                 overrides,
@@ -351,7 +351,7 @@ async fn start_assistant_session_inner(
         tell_service(
             state,
             IpcRequest::AudioSetInputMuted {
-                muted: current_snap.mic_mode == cua_contract::MicMode::Off,
+                muted: current_snap.mic_mode == kiki_dive_contract::MicMode::Off,
             },
         )
         .await?;
@@ -457,7 +457,7 @@ async fn start_assistant_session_inner(
                     let live = activity.as_ref().map(|rx| *rx.borrow()).unwrap_or_default();
                     let real_actual = AssistantActualActivity {
                         connected: true,
-                        capturing_mic: live.microphone && initial_mic_mode == cua_contract::MicMode::Continuous,
+                        capturing_mic: live.microphone && initial_mic_mode == kiki_dive_contract::MicMode::Continuous,
                         capturing_system_audio: live.system,
                         sharing_screen: desktop_input_enabled,
                         wake_word_active: false,
@@ -481,7 +481,7 @@ async fn start_assistant_session_inner(
                     }
                 }
             }));
-            let err_msg = match rust_cua::skydive_cli::run_connect_with_runtime(runtime).await {
+            let err_msg = match kiki_dive_cli::skydive_cli::run_connect_with_runtime(runtime).await {
                 Ok(_) => None,
                 Err(_) if task_cancel.is_cancelled() => None,
                 Err(err) => Some(format!("SkyDive 会话已断开：{err}")),
@@ -599,7 +599,7 @@ async fn start_assistant_session_inner(
     let actual = AssistantActualActivity {
         connected: true,
         capturing_mic: daemon_speech_listening
-            && current_snap.mic_mode == cua_contract::MicMode::Continuous,
+            && current_snap.mic_mode == kiki_dive_contract::MicMode::Continuous,
         capturing_system_audio: false,
         sharing_screen: false,
         wake_word_active: daemon_speech_listening
@@ -737,15 +737,15 @@ pub async fn start_assistant_session(
 mod tests {
     use super::*;
     use crate::test_support::{eventually, test_app};
-    use rust_cua::skydive_audio::UplinkActivity;
+    use kiki_dive_cli::skydive_audio::UplinkActivity;
 
     #[tokio::test]
     async fn w3c_uplink_activity_tracks_each_hot_source_across_config_saves() {
         let dir = tempfile::tempdir().unwrap();
         let (app, _) = test_app(dir.path());
         let power = &app.assistant_power;
-        let mut config = deskdive::config::AppConfig::default();
-        config.audio_input.mic_mode = Some(cua_contract::MicMode::Continuous);
+        let mut config = kiki_dive_runtime::config::AppConfig::default();
+        config.audio_input.mic_mode = Some(kiki_dive_contract::MicMode::Continuous);
         power.sync_preferences_from_config(&config, false);
         let (epoch, cancel, _) = power.begin_start(AssistantEngineKind::Skydive);
         power.sync_skydive_listener(epoch, true);

@@ -48,7 +48,7 @@ pub(super) async fn locate(
     let (query, roi) = scoped
         .as_ref()
         .map_or((query, obs.bounds), |q| (q.query.as_str(), q.roi));
-    let (x, y, w, h) = crate::frame::frame_roi(obs, roi)
+    let (x, y, w, h) = divekit_frame::frame_roi(obs, roi)
         .ok_or_else(|| ModelError::Config("Invalid grounding region".into()))?;
     if query.trim().is_empty() {
         return Err(ModelError::Config("Empty grounding query".into()));

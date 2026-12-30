@@ -13,21 +13,30 @@ use tokio::{
     time::Instant,
 };
 
-#[path = "owner/authority.rs"]
-pub mod authority;
-#[path = "owner/holder_process.rs"]
-pub(crate) mod holder_process;
+pub use divekit_desktop::control::{
+    authority, claim, coexistence, core_runtime, monitor_health, ActionPacing, Authority,
+    BrowserRuntime, BrowserServiceAdapter, BrowserStopHub, BrowserStopSnapshot, ClaimError,
+    ClientIdentity, CoexistencePolicy, CommandOutcome, ControlStatus, CoreControlConfig,
+    CoreControlError, CoreControlHandle, CoreResultMsg, CoreSessionEvent, CoreTimings,
+    DOUBLE_ESCAPE_WINDOW, DesktopClaim, Envelope, ExecutionEpoch, ExecutionMode, GlobalHotkeyEvent,
+    GrantId, GrantLease, GrantOwner, HotkeyMonitorFault, HotkeyMonitorHealth, HotkeyMonitorState,
+    InputDomain, LeaseError, LeaseToken, OperationMode, PHYSICAL_KEY_ALT, PHYSICAL_KEY_ALT_T,
+    PHYSICAL_KEY_ESCAPE, PHYSICAL_KEY_T, PhysicalInputAction, PhysicalInputTracker, ProposalOrigin,
+    SessionBoundary, SessionResetOutcome, SessionResetReason, SessionState, StopReport,
+    canonical_hotkey_display, normalize_hotkey_chord, requires_physical_monitor,
+    should_pause_on_monitor_failure,
+};
+#[cfg(feature = "byok")]
+use divekit_desktop::control::idempotency;
+#[cfg(all(test, feature = "byok"))]
+mod coexistence_tests;
 #[cfg(feature = "byok")]
 pub mod block;
+#[cfg(feature = "ego-service")]
 pub mod browser;
 #[cfg(feature = "byok")]
 mod canvas;
-pub mod claim;
-pub mod coexistence;
-pub mod core_runtime;
 pub mod desktop_ops;
-pub(crate) mod idempotency;
-pub mod monitor_health;
 #[cfg(feature = "byok")]
 mod gate;
 #[cfg(feature = "byok")]
@@ -45,31 +54,10 @@ pub mod validation;
 #[cfg(feature = "byok")]
 mod work;
 
-pub use authority::{
-    Authority, ExecutionEpoch, GrantId, GrantLease, GrantOwner, LeaseError, ProposalOrigin,
-};
 #[cfg(feature = "byok")]
 pub use block::{ActionBlock, ActionBlockStep, BlockOutcome};
-pub use browser::{BrowserRuntime, BrowserServiceAdapter, BrowserStopHub, BrowserStopSnapshot};
 #[cfg(feature = "ego-service")]
 pub use browser::EgoBrowserAdapter;
-pub use claim::{ClaimError, DesktopClaim};
-pub use coexistence::{
-    DOUBLE_ESCAPE_WINDOW, GlobalHotkeyEvent, PHYSICAL_KEY_ALT, PHYSICAL_KEY_ALT_T,
-    PHYSICAL_KEY_ESCAPE, PHYSICAL_KEY_T, PhysicalInputAction, PhysicalInputTracker,
-    canonical_hotkey_display, normalize_hotkey_chord, requires_physical_monitor,
-    should_pause_on_monitor_failure,
-};
-pub use core_runtime::{
-    CoreControlConfig, CoreControlError, CoreControlHandle, CoreResultMsg, CoreSessionEvent,
-    CoreTimings, SessionBoundary,
-};
-pub use monitor_health::{HotkeyMonitorFault, HotkeyMonitorHealth, HotkeyMonitorState};
-pub use cua_contract::{
-    ActionPacing, ClientIdentity, CoexistencePolicy, CommandOutcome, ControlStatus, Envelope,
-    ExecutionMode, InputDomain, LeaseToken, OperationMode, SessionResetOutcome, SessionResetReason,
-    SessionState, StopReport,
-};
 #[cfg(feature = "byok")]
 pub use owner::{
     PreviewError,
@@ -308,7 +296,7 @@ pub enum Gate {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResultMsg {
     Block(BlockOutcome),
-    Batch(cua_contract::BatchReceipt),
+    Batch(divekit_contract::BatchReceipt),
     Planned {
         observation_id: u64,
         preview: Option<ConfirmPreview>,
@@ -424,7 +412,7 @@ pub struct ControlConfig {
     pub capture: CaptureRequest,
 }
 
-pub const DEFAULT_DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(350);
+pub const DEFAULT_DOUBLE_ESCAPE_WINDOW: Duration = DOUBLE_ESCAPE_WINDOW;
 
 impl Default for ControlConfig {
     fn default() -> Self {
@@ -493,7 +481,7 @@ impl From<&crate::config::AppConfig> for SpeechInputConfig {
 
 fn barge_in(app: &crate::config::AppConfig) -> bool {
     app.resolve_audio_input(None, None, false)
-        .map_or_else(|_| cua_contract::EffectiveDuplex::default(), |r| r.effective.duplex)
+        .map_or_else(|_| kiki_dive_contract::EffectiveDuplex::default(), |r| r.effective.duplex)
         .barge_in
 }
 
@@ -516,7 +504,7 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
             early_asr_ms: settings.early_asr_ms,
             min_silence_ms: settings.min_silence_ms,
             min_speech_ms: settings.min_speech_ms,
-            barge_in: cua_contract::EffectiveDuplex::default().barge_in,
+            barge_in: kiki_dive_contract::EffectiveDuplex::default().barge_in,
             max_session_micro_usd: settings.max_session_micro_usd,
             deadband_px: f64::from(settings.coexistence.deadband_px),
             estop_hotkey: Some(coexistence::PHYSICAL_KEY_ESTOP.to_owned()),
@@ -545,13 +533,13 @@ pub enum ControlError {
     Busy(GrantOwner),
     #[error("Lease rejected ({code}): {message}")]
     LeaseRejected {
-        code: cua_contract::IpcErrorCode,
+        code: divekit_contract::IpcErrorCode,
         message: String,
     },
     #[error("Background-strict mode requires directed or isolated input; shared foreground injection is denied")]
     BackgroundStrictDenied,
     #[error("Input cleanup pending after stop at epoch {epoch}: {detail}", epoch = .0.latched_epoch.0, detail = .0.cleanup_error.as_deref().unwrap_or("unconfirmed"))]
-    CleanupPending(Box<cua_contract::StopReport>),
+    CleanupPending(Box<divekit_contract::StopReport>),
     #[error("Invalid control request: {0}")]
     InvalidRequest(String),
     #[error("Stale observation binding: {0}")]
@@ -571,8 +559,26 @@ pub enum ControlError {
     Model(#[from] ModelError),
 }
 
-impl From<cua_contract::ContractError> for ControlError {
-    fn from(error: cua_contract::ContractError) -> Self {
+impl From<CoreControlError> for ControlError {
+    fn from(error: CoreControlError) -> Self {
+        match error {
+            CoreControlError::Unavailable => Self::Unavailable,
+            CoreControlError::Blocked(state) => Self::Blocked(state),
+            CoreControlError::Busy(owner) => Self::Busy(owner),
+            CoreControlError::LeaseRejected { code, message } => Self::LeaseRejected { code, message },
+            CoreControlError::BackgroundStrictDenied => Self::BackgroundStrictDenied,
+            CoreControlError::CleanupPending(report) => Self::CleanupPending(Box::new(report)),
+            CoreControlError::InvalidRequest(reason) => Self::InvalidRequest(reason),
+            CoreControlError::StaleBinding(reason) => Self::StaleBinding(reason),
+            CoreControlError::InvalidRoi { monitor_id, bounds } => Self::InvalidRoi { monitor_id, bounds },
+            CoreControlError::Desktop(error) => Self::Desktop(error),
+            CoreControlError::Claim(_) | CoreControlError::ConfirmationRequired => Self::InvalidRequest(error.to_string()),
+        }
+    }
+}
+
+impl From<divekit_contract::ContractError> for ControlError {
+    fn from(error: divekit_contract::ContractError) -> Self {
         Self::InvalidRequest(error.to_string())
     }
 }
@@ -667,13 +673,13 @@ pub(super) enum Control {
     SetMuted(bool, Reply<()>),
     ReloadMemory(Reply<()>),
     Stop(Reply<()>),
-    StopReport(Reply<cua_contract::StopReport>),
+    StopReport(Reply<divekit_contract::StopReport>),
     Interrupt(Envelope, Update, Reply<ResultMsg>),
     SetSpeechInput(SpeechInputConfig, Reply<()>),
     BrowserRun(bool),
     Cancel(u64, Reply<()>),
     PreviewFeedback(
-        Option<Box<cua_contract::InputFeedbackConfig>>,
+        Option<Box<divekit_contract::InputFeedbackConfig>>,
         oneshot::Sender<Result<(), PreviewError>>,
     ),
     AnswerApproval {
@@ -725,14 +731,14 @@ pub(super) enum Request {
         Option<GrantOwner>,
         Option<Box<LeaseToken>>,
         Envelope,
-        cua_contract::CoreAction,
+        divekit_contract::CoreAction,
         Reply<ResultMsg>,
     ),
     Direct {
         lease: Option<Box<LeaseToken>>,
         envelope: Option<Envelope>,
-        request: cua_contract::DesktopDirect,
-        reply: Reply<cua_contract::DesktopDirectResponse>,
+        request: divekit_contract::DesktopDirect,
+        reply: Reply<divekit_contract::DesktopDirectResponse>,
     },
 }
 
@@ -844,6 +850,9 @@ impl ControlHandle {
         runtime: ControlRuntime,
         direct_mode: desktop_ops::DesktopDirectHostMode,
     ) -> Result<Self, ControlError> {
+        crate::desktop::register_first_motion_hook(crate::models::motor::telemetry::record_first_motion);
+        #[cfg(target_os = "macos")]
+        crate::desktop::macos::register_hover_wake_hook(crate::overlay::NativeOverlay::wake_hover);
         ControlValidation::model_timeout(config.model_timeout)?;
         if !config.deadband_px.is_finite() || config.deadband_px < 0. {
             return Err(ControlError::InvalidRequest(
@@ -951,7 +960,7 @@ impl ControlHandle {
     }
 
     /// Register a lightweight probe reporting whether another in-process local
-    /// writer (e.g. `cua-devices::DeviceRuntime`) currently holds active write
+    /// writer (e.g. `divekit-devices::DeviceRuntime`) currently holds active write
     /// authority on `PhysicalDomainKey::Local`, so coexistence `auto_yield`
     /// reacts to human pointer/keyboard motion during device writes as well.
     pub fn set_external_local_write_active(&self, probe: Arc<dyn Fn() -> bool + Send + Sync>) {
@@ -993,7 +1002,7 @@ impl ControlHandle {
     /// use, and returns when it is over. No real input is involved.
     pub async fn preview_feedback(
         &self,
-        config: Option<cua_contract::InputFeedbackConfig>,
+        config: Option<divekit_contract::InputFeedbackConfig>,
     ) -> Result<(), PreviewError> {
         if let Some(config) = &config {
             config.validate().map_err(PreviewError::InvalidConfig)?;
@@ -1054,7 +1063,7 @@ impl ControlHandle {
     }
 
     /// Lightweight display topology and pointer query without capturing pixels.
-    pub async fn display_topology(&self) -> Result<cua_contract::DisplayTopology, ControlError> {
+    pub async fn display_topology(&self) -> Result<divekit_contract::DisplayTopology, ControlError> {
         self.desktop.display_topology().await.map_err(Into::into)
     }
 
@@ -1251,7 +1260,7 @@ impl ControlHandle {
     /// Observing review results grants no authority to approve a proposal.
     ///
     /// ```compile_fail
-    /// async fn forge(handle: &deskdive::control::ControlHandle) {
+    /// async fn forge(handle: &kiki_dive_runtime::control::ControlHandle) {
     ///     handle.confirm_review(1).await.unwrap();
     /// }
     /// ```
@@ -1489,15 +1498,15 @@ impl ControlHandle {
         .await
     }
 
-    /// Dispatches a wire [`cua_contract::CoreAction`] (single or [`cua_contract::CoreAction::Batch`])
+    /// Dispatches a wire [`divekit_contract::CoreAction`] (single or [`divekit_contract::CoreAction::Batch`])
     /// directly into the Form B owner with lease authorization.
     pub async fn submit_core_with_lease(
         &self,
         lease: LeaseToken,
         envelope: Envelope,
-        action: cua_contract::CoreAction,
+        action: divekit_contract::CoreAction,
     ) -> Result<ResultMsg, ControlError> {
-        if matches!(action, cua_contract::CoreAction::Stop) {
+        if matches!(action, divekit_contract::CoreAction::Stop) {
             return ask(&self.controls, |tx| {
                 Control::Interrupt(envelope, Update::Ready(Action::Stop), tx)
             })
@@ -1511,7 +1520,7 @@ impl ControlHandle {
     }
 
     /// Runtime-advertised direct desktop capabilities for this host.
-    pub fn desktop_direct_capabilities(&self) -> cua_contract::DesktopDirectCapabilities {
+    pub fn desktop_direct_capabilities(&self) -> divekit_contract::DesktopDirectCapabilities {
         self.direct_host.capabilities()
     }
 
@@ -1520,8 +1529,8 @@ impl ControlHandle {
         &self,
         lease: Option<LeaseToken>,
         envelope: Option<Envelope>,
-        request: cua_contract::DesktopDirect,
-    ) -> Result<cua_contract::DesktopDirectResponse, ControlError> {
+        request: divekit_contract::DesktopDirect,
+    ) -> Result<divekit_contract::DesktopDirectResponse, ControlError> {
         ask(&self.requests, |tx| Request::Direct {
             lease: lease.map(Box::new),
             envelope,
@@ -1535,8 +1544,8 @@ impl ControlHandle {
     /// optional bounded accessibility summaries without duplicating raster caches.
     pub async fn observe_view(
         &self,
-        req: cua_contract::ObserveViewRequest,
-    ) -> Result<(cua_contract::ObservationMeta, Vec<u8>), ControlError> {
+        req: divekit_contract::ObserveViewRequest,
+    ) -> Result<(divekit_contract::ObservationMeta, Vec<u8>), ControlError> {
         use desktop_ops::{
             ViewBuildError, build_derived_observation_view,
             build_fresh_observation_view_with_prefetched_ax,
@@ -1645,8 +1654,8 @@ impl ControlHandle {
     #[cfg(feature = "byok")]
     pub async fn observe_view_passive(
         &self,
-        req: cua_contract::ObserveViewRequest,
-    ) -> Result<(cua_contract::ObservationMeta, Vec<u8>), ControlError> {
+        req: divekit_contract::ObserveViewRequest,
+    ) -> Result<(divekit_contract::ObservationMeta, Vec<u8>), ControlError> {
         use desktop_ops::{
             ViewBuildError, build_fresh_observation_view_with_prefetched_ax,
             build_passive_roi_observation_view_with_prefetched_ax,
@@ -1737,7 +1746,7 @@ impl ControlHandle {
         ask(&self.controls, Control::Stop).await
     }
 
-    pub async fn stop_with_report(&self) -> Result<cua_contract::StopReport, ControlError> {
+    pub async fn stop_with_report(&self) -> Result<divekit_contract::StopReport, ControlError> {
         ask(&self.controls, Control::StopReport).await
     }
 }

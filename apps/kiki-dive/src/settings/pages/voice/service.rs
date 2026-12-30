@@ -1,8 +1,8 @@
 //! Adding a service that speaks OpenAI's protocol, for hearing, speaking or
 //! looking at pictures.
 
-use cua_contract::{TtsBackendKind, TtsProfileConfig, TtsResponseFormat, voice_hub::VoiceSlot};
-use deskdive::{
+use kiki_dive_contract::{TtsBackendKind, TtsProfileConfig, TtsResponseFormat, voice_hub::VoiceSlot};
+use kiki_dive_runtime::{
     config::{AppConfig, KeyRef, ProviderConfig, RoleRoute},
     models::{CapabilityRole, Catalog},
 };

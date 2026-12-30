@@ -11,8 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cua_contract::DeliverySeverity;
-use deskdive::{
+use kiki_dive_contract::DeliverySeverity;
+use kiki_dive_runtime::{
     audio::AudioDuplexGate,
     config::{AppConfig, EnvFileStore},
     control::{ControlConfig, ControlHandle, ControlRuntime},
@@ -54,7 +54,7 @@ impl RunningDaemon {
         let config_path = config_dir.join("config.toml");
         let cfg = AppConfig::default();
         let env_store = EnvFileStore::new(config_dir.join("env"));
-        let models = deskdive::models::routing::build_models_for_app(&cfg, &env_store)
+        let models = kiki_dive_runtime::models::routing::build_models_for_app(&cfg, &env_store)
             .expect("model bundle");
         let desktop: Arc<dyn DesktopBackend> = Arc::new(FakeDesktop::new());
         let overlay: Arc<dyn Overlay> = Arc::new(NoopOverlay::new());

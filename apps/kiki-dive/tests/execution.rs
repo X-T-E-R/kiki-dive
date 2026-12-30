@@ -4,7 +4,7 @@ mod support;
 
 use std::time::Duration;
 
-use deskdive::control::{
+use kiki_dive_runtime::control::{
     ActionPacing, ExecutionMode, HotkeyMonitorFault, HotkeyMonitorHealth, HotkeyMonitorState, SpeechListenFault,
     SpeechListenState, SpeechListenStatus,
 };
@@ -62,7 +62,7 @@ fn the_mouse_and_the_pace_are_the_users_to_set() -> Result<(), String> {
     on.ui.press("label:执行方式")?;
     on.ui.press("text:逐步确认")?;
     on.wait_saved("mode, pace and confirmation", |c| {
-        c.control.coexistence.operation_mode == deskdive::config::OperationMode::BackgroundStrict
+        c.control.coexistence.operation_mode == kiki_dive_runtime::config::OperationMode::BackgroundStrict
             && c.control.pacing == ActionPacing::Fast
             && c.control.execution_mode == ExecutionMode::StepConfirm
     });

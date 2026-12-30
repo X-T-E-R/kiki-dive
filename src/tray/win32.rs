@@ -193,7 +193,7 @@ mod os {
         ));
         let sender = actions.clone();
         let Ok(thread) = thread::Builder::new()
-            .name("deskdive-tray".into())
+            .name("kiki-dive-tray".into())
             .spawn(move || {
                 run(ready, status, sender, items);
             })

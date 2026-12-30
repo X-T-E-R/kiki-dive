@@ -6,8 +6,8 @@ mod xvfb;
 
 use std::{sync::Arc, time::Duration};
 
-use deskdive::{control::*, desktop::*, models::*, overlay::*};
-use deskdive::{
+use kiki_dive_runtime::{control::*, desktop::*, models::*, overlay::*};
+use kiki_dive_runtime::{
     i18n::Locale,
     recording::{RecordingErrorCode, RecordingState, RecordingStatus},
 };
@@ -509,7 +509,7 @@ fn closed_pill() -> impl Fn() -> Vec<u8> {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn native_panel_updates_redraw_the_closed_pill_and_restore_tray_only() {
-    use deskdive::{config::HudStyle, tray::TrayAvailability};
+    use kiki_dive_runtime::{config::HudStyle, tray::TrayAvailability};
     if !isolated_x11("native_panel_updates_redraw_the_closed_pill_and_restore_tray_only") {
         return;
     }
@@ -714,7 +714,7 @@ async fn trusted_preview_pins_ring_and_box_and_suppresses_model_marks() {
     let prompt = ReviewPrompt {
         review_id: 1,
         presentation_id: 9,
-        details: deskdive::overlay::ReviewDetails::from_summary("Save"),
+        details: kiki_dive_runtime::overlay::ReviewDetails::from_summary("Save"),
         deadline: tokio::time::Instant::now() + Duration::from_secs(60),
     };
     let scene = Scene {
@@ -849,7 +849,7 @@ async fn dry_run_draws_distinct_numbered_badges_and_a_label_without_confirm() {
 
 #[tokio::test]
 async fn agent_permission_paints_only_offered_actions_and_dismisses_cleanly() {
-    use deskdive::daemon::{AgentPermissionDecision, AgentPermissionRequest, JobRef};
+    use kiki_dive_runtime::daemon::{AgentPermissionDecision, AgentPermissionRequest, JobRef};
     use futures::{FutureExt, StreamExt};
     let hud = FakeOverlay::new();
     let mut events = hud.events();
@@ -926,7 +926,7 @@ async fn agent_permission_paints_only_offered_actions_and_dismisses_cleanly() {
 
 #[test]
 fn overlay_edge_grip_tracks_all_six_docks_at_fractional_dpi() {
-    use deskdive::config::HudAnchor::*;
+    use kiki_dive_runtime::config::HudAnchor::*;
     let host = Rect {
         x: -1440,
         y: 60,
@@ -971,7 +971,7 @@ fn companion_scene(pill: PillState) -> Scene {
 
 #[tokio::test(start_paused = true)]
 async fn overlay_companion_opens_without_resume_and_yields_to_trusted_cards() {
-    use deskdive::{config::HudStyle, tray::TrayAvailability};
+    use kiki_dive_runtime::{config::HudStyle, tray::TrayAvailability};
     use futures::{FutureExt, StreamExt};
     let overlay = FakeOverlay::with_options(HudOptions {
         style: HudStyle::Companion,
@@ -1027,7 +1027,7 @@ async fn overlay_companion_opens_without_resume_and_yields_to_trusted_cards() {
             prompt: ReviewPrompt {
                 review_id: 8,
                 presentation_id: 7,
-                details: deskdive::overlay::ReviewDetails::from_summary("Review"),
+                details: kiki_dive_runtime::overlay::ReviewDetails::from_summary("Review"),
                 deadline: tokio::time::Instant::now() + Duration::from_secs(60),
             },
             preview: None,
@@ -1035,8 +1035,8 @@ async fn overlay_companion_opens_without_resume_and_yields_to_trusted_cards() {
         TrustedPresentation::AgentPermission {
             presentation_id: 9,
             uplink_name: "codex".into(),
-            request: deskdive::daemon::AgentPermissionRequest {
-                job_ref: deskdive::daemon::JobRef(uuid::Uuid::new_v4()),
+            request: kiki_dive_runtime::daemon::AgentPermissionRequest {
+                job_ref: kiki_dive_runtime::daemon::JobRef(uuid::Uuid::new_v4()),
                 request_id: "request".into(),
                 title: "Read".into(),
                 allow: Some("yes".into()),
@@ -1064,7 +1064,7 @@ async fn overlay_companion_opens_without_resume_and_yields_to_trusted_cards() {
 #[tokio::test(start_paused = true)]
 async fn overlay_done_requires_a_verified_completion_and_returns_to_still_idle() {
     let overlay = FakeOverlay::with_options(HudOptions {
-        style: deskdive::config::HudStyle::Companion,
+        style: kiki_dive_runtime::config::HudStyle::Companion,
         ..Default::default()
     });
     overlay
@@ -1118,7 +1118,7 @@ async fn overlay_custom_art_cannot_change_trusted_decisions() {
     let prompt = ReviewPrompt {
         review_id: 42,
         presentation_id: 41,
-        details: deskdive::overlay::ReviewDetails::from_summary("Review this action"),
+        details: kiki_dive_runtime::overlay::ReviewDetails::from_summary("Review this action"),
         deadline: tokio::time::Instant::now() + Duration::from_secs(30),
     };
     for hud in [&builtin, &custom] {
@@ -1162,7 +1162,7 @@ async fn overlay_custom_art_cannot_change_trusted_decisions() {
 
 #[tokio::test(start_paused = true)]
 async fn overlay_localized_decision_regions_scale_with_the_display() {
-    use deskdive::i18n::Locale;
+    use kiki_dive_runtime::i18n::Locale;
     for scale in [1., 1.5, 2.] {
         let mut widths = std::collections::BTreeSet::new();
         for locale in Locale::ALL {
@@ -1175,8 +1175,8 @@ async fn overlay_localized_decision_regions_scale_with_the_display() {
             let card = TrustedPresentation::AgentPermission {
                 presentation_id: 3,
                 uplink_name: "codex".into(),
-                request: deskdive::daemon::AgentPermissionRequest {
-                    job_ref: deskdive::daemon::JobRef(uuid::Uuid::new_v4()),
+                request: kiki_dive_runtime::daemon::AgentPermissionRequest {
+                    job_ref: kiki_dive_runtime::daemon::JobRef(uuid::Uuid::new_v4()),
                     request_id: "request".into(),
                     title: "保存当前文档 · Guardar el documento actual".into(),
                     allow: Some("once".into()),
@@ -1205,7 +1205,7 @@ async fn overlay_localized_decision_regions_scale_with_the_display() {
 
 #[tokio::test]
 async fn live_pill_reflows_in_place_and_body_opens_without_editing() {
-    use deskdive::i18n::Locale;
+    use kiki_dive_runtime::i18n::Locale;
     use futures::{FutureExt, StreamExt};
     let hud = FakeOverlay::new();
     let mut events = hud.events();
@@ -1324,7 +1324,7 @@ async fn steady_recording_keeps_the_closed_pill_and_stop_fixed_even_at_an_hour()
 
 #[tokio::test]
 async fn watcher_changes_only_the_passive_header_and_keeps_every_popover_hit() {
-    use deskdive::daemon::WatchState;
+    use kiki_dive_runtime::daemon::WatchState;
     let scene = companion_scene(PillState::Listening);
     let host = scene.bounds;
     let mut fonts = cosmic_text::FontSystem::new();
@@ -1365,7 +1365,7 @@ async fn watcher_changes_only_the_passive_header_and_keeps_every_popover_hit() {
 
 #[tokio::test]
 async fn idle_recording_has_no_extra_surface_or_popover_height() {
-    use deskdive::config::HudStyle;
+    use kiki_dive_runtime::config::HudStyle;
     let scene = companion_scene(PillState::Ready);
     let hud = FakeOverlay::with_options(HudOptions {
         style: HudStyle::Companion,
@@ -1390,7 +1390,7 @@ async fn idle_recording_has_no_extra_surface_or_popover_height() {
 
 #[tokio::test]
 async fn tray_only_temporarily_shows_a_recording_pill_and_restores_on_stop() {
-    use deskdive::{config::HudStyle, tray::TrayAvailability};
+    use kiki_dive_runtime::{config::HudStyle, tray::TrayAvailability};
     let hud = FakeOverlay::with_options(HudOptions {
         style: HudStyle::TrayOnly,
         locale: Locale::Ru,
@@ -1424,7 +1424,7 @@ async fn tray_only_temporarily_shows_a_recording_pill_and_restores_on_stop() {
 
 #[tokio::test]
 async fn russian_trusted_cards_keep_one_slot_and_fixed_decisions_during_recording() {
-    use deskdive::daemon::{AgentPermissionRequest, JobRef};
+    use kiki_dive_runtime::daemon::{AgentPermissionRequest, JobRef};
     let title = "Ёжик, Йод, Щука, Ъъ, Ыы, ёйщ — сохранить документ";
     let prompt = ReviewPrompt {
         review_id: 8,
@@ -1547,7 +1547,7 @@ async fn recording_row_dispatches_one_explicit_action_and_wraps_localized_errors
 
 #[tokio::test]
 async fn pill_and_tray_navigate_the_same_picker_and_dispatch_one_exact_trace() {
-    use deskdive::i18n::Locale;
+    use kiki_dive_runtime::i18n::Locale;
     use futures::{FutureExt, StreamExt};
     use panel::PanelTarget::{Action, Language};
     let hud = FakeOverlay::new();

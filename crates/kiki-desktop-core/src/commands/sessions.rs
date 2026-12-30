@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use deskdive::audio::AudioDuplexGate;
+use kiki_dive_runtime::audio::AudioDuplexGate;
 use tokio_util::sync::CancellationToken;
 
 use crate::assistant_power::AssistantPowerController;
@@ -15,12 +15,12 @@ use crate::assistant_power::AssistantPowerController;
 /// control channels (never a synthetic UUID routed to `IpcRequest::Prompt`).
 #[derive(Clone)]
 pub enum ActiveEngineChannel {
-    Chat(tokio::sync::mpsc::UnboundedSender<rust_cua::brain_run::ChatFollowUpRequest>),
+    Chat(tokio::sync::mpsc::UnboundedSender<kiki_dive_cli::brain_run::ChatFollowUpRequest>),
     Skydive {
         text_tx: tokio::sync::mpsc::UnboundedSender<cua_brain::skydive::UserTextFollowUp>,
-        overlay: Option<Arc<dyn deskdive::overlay::Overlay>>,
+        overlay: Option<Arc<dyn kiki_dive_runtime::overlay::Overlay>>,
         audio_gate: Option<Arc<AudioDuplexGate>>,
-        audio_uplink: Option<rust_cua::skydive_audio::AudioUplinkController>,
+        audio_uplink: Option<kiki_dive_cli::skydive_audio::AudioUplinkController>,
     },
 }
 

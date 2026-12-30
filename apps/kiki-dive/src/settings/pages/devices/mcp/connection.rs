@@ -1,6 +1,6 @@
 //! The connection of a server, and trying it.
 
-use deskdive::config::{InvalidField, McpServerEntryConfig};
+use kiki_dive_runtime::config::{InvalidField, McpServerEntryConfig};
 use kiki_desktop_core::{
     DesktopApp,
     commands::{self, McpConnectionReport, McpConnectionState},

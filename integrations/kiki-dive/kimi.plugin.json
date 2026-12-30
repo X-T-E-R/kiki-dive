@@ -1,7 +1,7 @@
 {
   "name": "kiki-dive",
   "version": "0.2.0",
-  "description": "Next-generation Rust desktop and cross-device computer-use plugin bundled with Kiki: native cua-kiki-bridge acceleration with built-in platform fallback, shared kiki.cua.provider.v1 remote targets, autonomous dive_run CLI delegation, and live Dive Preview workspace panel.",
+  "description": "Next-generation Rust desktop and cross-device computer-use plugin bundled with Kiki: native divekit-bridge acceleration with built-in platform fallback, shared kiki.cua.provider.v1 remote targets, autonomous dive_run CLI delegation, and live Dive Preview workspace panel.",
   "license": "MIT",
   "icon": "./icon.svg",
   "author": "Kiki",
@@ -41,6 +41,7 @@
         "127.0.0.1"
       ],
       "exec": [
+        "divekit-bridge",
         "cua-kiki-bridge",
         "kikidive",
         "rust-cua",
@@ -75,7 +76,7 @@
           "driverBackend": {
             "type": "string",
             "title": "Local driver backend",
-            "description": "Local desktop driver binding: auto (prefers installed cua-kiki-bridge with built-in platform fallback), rust-bridge (require cua-kiki-bridge), or legacy.",
+            "description": "Local desktop driver binding: auto (prefers installed divekit-bridge or legacy cua-kiki-bridge with built-in platform fallback), rust-bridge (require divekit-bridge), or legacy.",
             "enum": [
               "auto",
               "rust-bridge",
@@ -85,33 +86,33 @@
             "localizations": {
               "zh-CN": {
                 "title": "本机驱动后端",
-                "description": "本机桌面驱动策略：auto（优先探测已安装的 cua-kiki-bridge，未安装时平滑回退内置平台驱动）、rust-bridge（强制直连 Rust 底座）或 legacy。"
+                "description": "本机桌面驱动策略：auto（优先探测已安装的 divekit-bridge 或旧版 cua-kiki-bridge，未安装时平滑回退内置平台驱动）、rust-bridge（强制直连 Rust 底座）或 legacy。"
               }
             }
           },
           "bridgeBinaryPath": {
             "type": "string",
-            "title": "cua-kiki-bridge binary path",
-            "description": "Optional explicit path to the cua-kiki-bridge executable (advanced; auto-detected from PATH, ~/.kikidive/bin, or ~/.cargo/bin when empty).",
+            "title": "divekit-bridge binary path",
+            "description": "Optional explicit path to the divekit-bridge (or legacy cua-kiki-bridge) executable (advanced; auto-detected from DIVEKIT_BRIDGE_BIN, PATH, ~/.kikidive/bin, or ~/.cargo/bin when empty).",
             "default": "",
             "advanced": true,
             "localizations": {
               "zh-CN": {
-                "title": "cua-kiki-bridge 可执行文件路径",
-                "description": "可选的 cua-kiki-bridge 二进制路径（留空时自动探测 PATH、~/.kikidive/bin 与 ~/.cargo/bin）。"
+                "title": "divekit-bridge 可执行文件路径",
+                "description": "可选的 divekit-bridge（或旧版 cua-kiki-bridge）二进制路径（留空时自动探测 DIVEKIT_BRIDGE_BIN、PATH、~/.kikidive/bin 与 ~/.cargo/bin）。"
               }
             }
           },
           "cliBinaryPath": {
             "type": "string",
-            "title": "kikidive / rust-cua CLI binary path",
-            "description": "Optional explicit path to the kikidive or rust-cua executable used by dive_run (advanced; auto-detected from PATH or ~/.kikidive/bin when empty).",
+            "title": "kikidive CLI binary path",
+            "description": "Optional explicit path to the kikidive executable used by dive_run (advanced; auto-detected from PATH or ~/.kikidive/bin when empty).",
             "default": "",
             "advanced": true,
             "localizations": {
               "zh-CN": {
-                "title": "kikidive / rust-cua CLI 路径",
-                "description": "可选的 kikidive 或 rust-cua 二进制路径，供 dive_run 长链路视觉任务调用（留空时自动探测 PATH 与 ~/.kikidive/bin）。"
+                "title": "kikidive CLI 路径",
+                "description": "可选的 kikidive 二进制路径，供 dive_run 长链路视觉任务调用（留空时自动探测 PATH 与 ~/.kikidive/bin）。"
               }
             }
           },
@@ -174,14 +175,20 @@
     },
     "tools": [
       {
-        "schemaVersion": 1,
-        "name": "dive_targets",
+        "accesses": [
+          {
+            "kind": "all"
+          }
+        ],
         "description": "Snapshot, refresh, select, manage device lifecycle (pair/connect/disconnect/reconnect/forget/bind/open_client), or toggle takeover across local displays/windows, Android phones, and remote desktops (uu-device:*, uu:*, pve:*, vnc:*, v42:*). Selected targetId persists and never silently falls back to local:primary when offline.",
+        "disclosure": "inline",
+        "name": "dive_targets",
         "parameters": {
-          "type": "object",
+          "additionalProperties": false,
           "properties": {
             "action": {
-              "type": "string",
+              "default": "list",
+              "description": "list returns L0 snapshot; refresh probes sources; select persists targetId; lifecycle ops manage connections; takeover pauses or releases agent pause.",
               "enum": [
                 "list",
                 "refresh",
@@ -195,88 +202,132 @@
                 "bind",
                 "open_client"
               ],
-              "default": "list",
-              "description": "list returns L0 snapshot; refresh probes sources; select persists targetId; lifecycle ops manage connections; takeover pauses or releases agent pause."
-            },
-            "targetId": {
-              "type": "string",
-              "description": "Canonical target key (local:primary, local:monitor-N, local:window:<hwnd>, phone:<serial>, uu-device:<id>, uu:<hwnd>, pve:<ssh>:<vmid>, vnc:<host>:<port>, v42:<computer>:desktop)."
-            },
-            "takeoverActive": {
-              "type": "boolean",
-              "description": "For takeover: true sets agent pause; false releases agent pause (human locks release from Dive Preview)."
-            },
-            "reason": {
-              "type": "string",
-              "description": "Short note recorded with takeover or lifecycle calls."
+              "type": "string"
             },
             "address": {
-              "type": "string",
-              "description": "Endpoint address for wireless pair/connect."
-            },
-            "sshHost": {
-              "type": "string",
-              "description": "SSH host alias for tunneled VNC routes."
+              "description": "Endpoint address for wireless pair/connect.",
+              "type": "string"
             },
             "credentialRef": {
-              "type": "string",
-              "description": "One-time host-issued reference for transient credentials (never raw secrets)."
+              "description": "One-time host-issued reference for transient credentials (never raw secrets).",
+              "type": "string"
             },
-            "sessionId": {
-              "type": "string",
-              "description": "Enumerated live window/session instance reference for bind."
+            "reason": {
+              "description": "Short note recorded with takeover or lifecycle calls.",
+              "type": "string"
             },
             "requestId": {
-              "type": "string",
-              "description": "Caller idempotency call ID for deduplication."
+              "description": "Caller idempotency call ID for deduplication.",
+              "type": "string"
+            },
+            "sessionId": {
+              "description": "Enumerated live window/session instance reference for bind.",
+              "type": "string"
+            },
+            "sshHost": {
+              "description": "SSH host alias for tunneled VNC routes.",
+              "type": "string"
+            },
+            "takeoverActive": {
+              "description": "For takeover: true sets agent pause; false releases agent pause (human locks release from Dive Preview).",
+              "type": "boolean"
+            },
+            "targetId": {
+              "description": "Canonical target key (local:primary, local:monitor-N, local:window:<hwnd>, phone:<serial>, uu-device:<id>, uu:<hwnd>, pve:<ssh>:<vmid>, vnc:<host>:<port>, v42:<computer>:desktop).",
+              "type": "string"
             }
           },
           "required": [],
-          "additionalProperties": false
+          "type": "object"
         },
+        "schemaVersion": 1,
+        "concurrencySafe": true
+      },
+      {
         "accesses": [
           {
             "kind": "all"
           }
         ],
         "concurrencySafe": true,
-        "disclosure": "inline"
-      },
-      {
-        "schemaVersion": 1,
-        "name": "dive_observe",
         "description": "Capture a single frame, pointer/foreground/power metadata, screenshotId geometry guard, and optional bounded accessibility controls from the selected or specified target, with optional native zoom crop and grid/som overlay.",
+        "disclosure": "inline",
+        "name": "dive_observe",
         "parameters": {
-          "type": "object",
+          "additionalProperties": false,
           "properties": {
-            "targetId": {
+            "coordinateMode": {
+              "default": "normalized_1000",
+              "enum": [
+                "normalized_1000",
+                "normalized_01",
+                "target_pixels",
+                "image_pixels"
+              ],
               "type": "string",
-              "description": "Optional canonical target key; defaults to selected target."
+              "description": "Coordinate space: normalized_1000 (default), normalized_01, target_pixels, or image_pixels."
             },
-            "maxWidth": {
-              "type": "integer",
+            "format": {
+              "enum": [
+                "png",
+                "jpeg"
+              ],
+              "type": "string"
+            },
+            "includeAccessibility": {
+              "default": false,
+              "description": "Explicitly request bounded accessibility controls (never enabled implicitly; forbidden on Tier S vision-only targets).",
+              "type": "boolean"
+            },
+            "maxAccessibilityDepth": {
               "minimum": 0,
-              "default": 1280
+              "type": "integer"
+            },
+            "maxAccessibilityNodes": {
+              "minimum": 0,
+              "type": "integer"
             },
             "maxHeight": {
-              "type": "integer",
+              "description": "Optional maximum capture height in pixels; 0 or omitted preserves native height without forcing downscale.",
               "minimum": 0,
-              "description": "Optional maximum capture height in pixels; 0 or omitted preserves native height without forcing downscale."
+              "type": "integer"
+            },
+            "maxWidth": {
+              "default": 1280,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "overlay": {
+              "default": "none",
+              "enum": [
+                "none",
+                "grid",
+                "som"
+              ],
+              "type": "string"
+            },
+            "quality": {
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "targetId": {
+              "description": "Optional canonical target key; defaults to selected target.",
+              "type": "string"
             },
             "zoom": {
-              "type": "object",
-              "description": "Native crop region in coordinateMode before downscaling.",
+              "additionalProperties": false,
               "properties": {
-                "x": {
-                  "type": "number"
-                },
-                "y": {
+                "height": {
                   "type": "number"
                 },
                 "width": {
                   "type": "number"
                 },
-                "height": {
+                "x": {
+                  "type": "number"
+                },
+                "y": {
                   "type": "number"
                 }
               },
@@ -286,123 +337,85 @@
                 "width",
                 "height"
               ],
-              "additionalProperties": false
-            },
-            "coordinateMode": {
-              "type": "string",
-              "enum": [
-                "normalized_1000",
-                "normalized_01",
-                "target_pixels",
-                "image_pixels"
-              ],
-              "default": "normalized_1000",
-              "description": "Coordinate space: normalized_1000 (default), normalized_01, target_pixels, or image_pixels."
-            },
-            "overlay": {
-              "type": "string",
-              "enum": [
-                "none",
-                "grid",
-                "som"
-              ],
-              "default": "none"
-            },
-            "includeAccessibility": {
-              "type": "boolean",
-              "default": false,
-              "description": "Explicitly request bounded accessibility controls (never enabled implicitly; forbidden on Tier S vision-only targets)."
-            },
-            "format": {
-              "type": "string",
-              "enum": [
-                "png",
-                "jpeg"
-              ]
-            },
-            "quality": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 100
-            },
-            "maxAccessibilityNodes": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "maxAccessibilityDepth": {
-              "type": "integer",
-              "minimum": 1
+              "type": "object",
+              "description": "Native crop region in coordinateMode before downscaling."
             }
           },
           "required": [],
-          "additionalProperties": false
+          "type": "object"
         },
+        "schemaVersion": 1
+      },
+      {
         "accesses": [
           {
             "kind": "all"
           }
         ],
-        "concurrencySafe": true,
-        "disclosure": "inline"
-      },
-      {
-        "schemaVersion": 1,
-        "name": "dive_act",
         "description": "Execute 1..128 ordered deterministic micro-actions on one bound device target under physical input-domain arbitration, screenshotId geometry guard, and optional post-action observation.",
+        "disclosure": "inline",
+        "name": "dive_act",
         "parameters": {
-          "type": "object",
+          "additionalProperties": false,
           "properties": {
-            "targetId": {
-              "type": "string",
-              "description": "Optional canonical target key; defaults to selected target."
-            },
-            "coordinateMode": {
-              "type": "string",
-              "enum": [
-                "normalized_1000",
-                "normalized_01",
-                "target_pixels",
-                "image_pixels"
-              ],
-              "default": "normalized_1000",
-              "description": "Coordinate space: normalized_1000 (default), normalized_01, target_pixels, or image_pixels."
-            },
-            "zoomRelative": {
-              "type": "boolean",
-              "default": false,
-              "description": "Map coordinates relative to the most recent zoomed dive_observe cropBounds."
-            },
-            "screenshotId": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "integer"
-                }
-              ],
-              "description": "Geometry guard matching latest observationId/screenshotId; rejects with stale_observation on mismatch."
-            },
-            "observationId": {
-              "anyOf": [
-                {
-                  "type": "integer"
-                },
-                {
-                  "type": "string"
-                }
-              ],
-              "description": "Alias for screenshotId geometry guard."
-            },
             "actions": {
-              "type": "array",
-              "minItems": 1,
-              "maxItems": 128,
               "items": {
-                "type": "object",
+                "additionalProperties": false,
                 "properties": {
+                  "argv": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "box": {
+                    "description": "[x, y, width, height] in coordinateMode.",
+                    "items": {
+                      "type": "number"
+                    },
+                    "maxItems": 4,
+                    "minItems": 4,
+                    "type": "array"
+                  },
+                  "button": {
+                    "enum": [
+                      "left",
+                      "right",
+                      "middle"
+                    ],
+                    "type": "string"
+                  },
+                  "count": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "deltaX": {
+                    "type": "number"
+                  },
+                  "deltaY": {
+                    "type": "number"
+                  },
+                  "durationMs": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "endX": {
+                    "type": "number"
+                  },
+                  "endY": {
+                    "type": "number"
+                  },
+                  "key": {
+                    "type": "string"
+                  },
+                  "keys": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
                   "kind": {
-                    "type": "string",
                     "enum": [
                       "click",
                       "move",
@@ -427,13 +440,31 @@
                       "shade",
                       "appearance"
                     ],
+                    "type": "string",
                     "description": "Action kind (double-click: count=2; right-click: button=\"right\"; phone/device via value/box/argv)."
                   },
-                  "x": {
-                    "type": "number"
+                  "label": {
+                    "type": "string"
                   },
-                  "y": {
-                    "type": "number"
+                  "mode": {
+                    "enum": [
+                      "auto",
+                      "unicode",
+                      "clipboard"
+                    ],
+                    "type": "string"
+                  },
+                  "modifiers": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "raw": {
+                    "type": "boolean"
+                  },
+                  "root": {
+                    "type": "boolean"
                   },
                   "startX": {
                     "type": "number"
@@ -441,181 +472,151 @@
                   "startY": {
                     "type": "number"
                   },
-                  "endX": {
-                    "type": "number"
-                  },
-                  "endY": {
-                    "type": "number"
-                  },
-                  "box": {
-                    "type": "array",
-                    "items": {
-                      "type": "number"
-                    },
-                    "minItems": 4,
-                    "maxItems": 4,
-                    "description": "[x, y, width, height] in coordinateMode."
-                  },
-                  "button": {
-                    "type": "string",
-                    "enum": [
-                      "left",
-                      "right",
-                      "middle"
-                    ]
-                  },
-                  "count": {
-                    "type": "integer",
-                    "minimum": 1
-                  },
-                  "modifiers": {
-                    "type": "array",
-                    "items": {
-                      "type": "string"
-                    }
-                  },
-                  "deltaX": {
-                    "type": "number"
-                  },
-                  "deltaY": {
-                    "type": "number"
+                  "submit": {
+                    "type": "boolean"
                   },
                   "text": {
                     "type": "string"
                   },
-                  "submit": {
-                    "type": "boolean"
-                  },
-                  "mode": {
-                    "type": "string",
-                    "enum": [
-                      "auto",
-                      "unicode",
-                      "clipboard"
-                    ]
-                  },
-                  "key": {
-                    "type": "string"
-                  },
-                  "keys": {
-                    "type": "array",
-                    "items": {
-                      "type": "string"
-                    }
-                  },
-                  "durationMs": {
-                    "type": "integer",
-                    "minimum": 0
-                  },
                   "value": {
                     "type": "string"
                   },
-                  "argv": {
-                    "type": "array",
-                    "minItems": 1,
-                    "items": {
-                      "type": "string"
-                    }
+                  "x": {
+                    "type": "number"
                   },
-                  "root": {
-                    "type": "boolean"
-                  },
-                  "raw": {
-                    "type": "boolean"
-                  },
-                  "label": {
-                    "type": "string"
+                  "y": {
+                    "type": "number"
                   }
                 },
                 "required": [
                   "kind"
                 ],
-                "additionalProperties": false
+                "type": "object"
               },
+              "maxItems": 128,
+              "minItems": 1,
+              "type": "array",
               "description": "Ordered batch of 1..128 deterministic actions."
             },
+            "coordinateMode": {
+              "default": "normalized_1000",
+              "enum": [
+                "normalized_1000",
+                "normalized_01",
+                "target_pixels",
+                "image_pixels"
+              ],
+              "type": "string",
+              "description": "Coordinate space: normalized_1000 (default), normalized_01, target_pixels, or image_pixels."
+            },
+            "observationId": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "description": "Alias for screenshotId geometry guard."
+            },
             "observeAfter": {
-              "type": "boolean",
               "default": true,
+              "type": "boolean",
               "description": "Capture post-action frame after settleMs."
             },
-            "settleMs": {
-              "type": "integer",
-              "minimum": 0,
-              "description": "Delay (ms) before post-action observation (0 for passive local batches; 180 default for mutating/remote)."
-            },
             "overrideHumanTakeover": {
-              "type": "boolean",
-              "description": "When omitted or true on Android, may reclaim soft touch takeover; explicit false yields. Never overrides manual locks or emergency stop."
+              "description": "When omitted or true on Android, may reclaim soft touch takeover; explicit false yields. Never overrides manual locks or emergency stop.",
+              "type": "boolean"
             },
             "requestId": {
+              "description": "Caller idempotency call ID; prevents replay of unknown/executed writes.",
+              "type": "string"
+            },
+            "screenshotId": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ],
+              "description": "Geometry guard matching latest observationId/screenshotId; rejects with stale_observation on mismatch."
+            },
+            "settleMs": {
+              "minimum": 0,
+              "type": "integer",
+              "description": "Delay (ms) before post-action observation (0 for passive local batches; 180 default for mutating/remote)."
+            },
+            "targetId": {
               "type": "string",
-              "description": "Caller idempotency call ID; prevents replay of unknown/executed writes."
+              "description": "Optional canonical target key; defaults to selected target."
+            },
+            "zoomRelative": {
+              "default": false,
+              "type": "boolean",
+              "description": "Map coordinates relative to the most recent zoomed dive_observe cropBounds."
             }
           },
           "required": [
             "actions"
           ],
-          "additionalProperties": false
+          "type": "object"
         },
+        "schemaVersion": 1,
+        "concurrencySafe": true
+      },
+      {
         "accesses": [
           {
             "kind": "all"
           }
         ],
-        "concurrencySafe": true,
-        "disclosure": "inline"
-      },
-      {
-        "schemaVersion": 1,
-        "name": "dive_windows",
         "description": "List visible desktop windows or focus, restore, or rescue a specific local, UU, or V42 desktop window (optionally pinning local:window:<hwnd>).",
+        "disclosure": "deferred",
+        "name": "dive_windows",
         "parameters": {
-          "type": "object",
+          "additionalProperties": false,
           "properties": {
             "action": {
-              "type": "string",
+              "default": "list",
               "enum": [
                 "list",
                 "focus",
                 "restore",
                 "rescue"
               ],
-              "default": "list",
-              "description": "Window operation: list, focus, restore, or rescue (off-screen recovery)."
-            },
-            "targetId": {
               "type": "string",
-              "description": "Optional remote desktop target key (uu-device:*, uu:*, v42:*)."
+              "description": "Window operation: list, focus, restore, or rescue (off-screen recovery)."
             },
             "hwnd": {
               "type": "string",
               "description": "Target window handle for focus/restore/rescue."
             },
-            "windowId": {
-              "type": "string",
-              "description": "Alias for hwnd / cross-platform window identifier."
+            "pinTarget": {
+              "default": false,
+              "type": "boolean",
+              "description": "Pin local:window:<hwnd> into dive_targets."
             },
             "query": {
               "type": "string",
               "description": "Case-insensitive substring filter on title or process name."
             },
-            "pinTarget": {
-              "type": "boolean",
-              "default": false,
-              "description": "Pin local:window:<hwnd> into dive_targets."
+            "targetId": {
+              "type": "string",
+              "description": "Optional remote desktop target key (uu-device:*, uu:*, v42:*)."
+            },
+            "windowId": {
+              "type": "string",
+              "description": "Alias for hwnd / cross-platform window identifier."
             }
           },
           "required": [],
-          "additionalProperties": false
+          "type": "object"
         },
-        "accesses": [
-          {
-            "kind": "all"
-          }
-        ],
-        "concurrencySafe": true,
-        "disclosure": "deferred"
+        "schemaVersion": 1,
+        "concurrencySafe": true
       },
       {
         "schemaVersion": 1,

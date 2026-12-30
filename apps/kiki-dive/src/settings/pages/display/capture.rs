@@ -1,8 +1,8 @@
 //! Whether the pointer is in what is sent of the screen, and how much of a window's
 //! structure is told.
 
-use cua_contract::settings::{A11Y_MAX_DEPTH_CAP, A11Y_MAX_NODES_CAP, A11yPatch, EffectiveA11yConfig};
-use deskdive::config::AppConfig;
+use divekit_contract::settings::{A11Y_MAX_DEPTH_CAP, A11Y_MAX_NODES_CAP, A11yPatch, EffectiveA11yConfig};
+use kiki_dive_runtime::config::AppConfig;
 use kiki_desktop_core::commands::SettingsEngine;
 use nsh_core::prelude::*;
 

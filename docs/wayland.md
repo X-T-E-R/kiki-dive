@@ -1,27 +1,29 @@
 # Linux Wayland and X11 Guide
 
-On Linux, DeskDive detects your display server automatically and verifies that it answers, so a Wayland desktop that also exposes XWayland is recognized accurately. Run `deskdive doctor --json` to inspect the active backend and fix commands.
+On Linux, Kiki Dive (via `X-T-E-R/divekit`'s `divekit-desktop` backend) detects your display server automatically and verifies that it answers, so a Wayland desktop that also exposes XWayland is recognized accurately. Run `kikidive doctor --no-hud --json` to inspect the active backend and fix commands.
 
-## Wayland is now built into official Linux releases
+## Building Linux releases with Wayland support
 
-Starting with `v0.4.0`, both Linux release archives (`x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, `GLIBC 2.39` baseline on Ubuntu 24.04) are compiled with `--features wayland`. If building from source, pass the feature flag explicitly:
+Official Linux CLI archives (`x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, `GLIBC 2.39` baseline on Ubuntu 24.04) are built by `.github/workflows/release.yml`. When building `kiki-dive-runtime` or `kikidive` from source with optional Wayland support enabled:
 
 ```sh
-cargo install --locked --features wayland --git https://github.com/lymvista/DeskDive
+cargo build --release --locked -p kiki-dive-cli --bin kikidive
+# To enable optional Wayland capture/overlay features in kiki-dive-runtime:
+cargo check --locked -p kiki-dive-runtime --features wayland
 ```
 
 ## Session selection
 
-In rare ambiguous cases (such as nested compositors), an interactive terminal asks once and remembers your choice. In non-interactive contexts (pipes or `deskdive mcp`), DeskDive follows the declared session automatically.
+In rare ambiguous cases (such as nested compositors), an interactive terminal asks once and remembers your choice. In non-interactive contexts (pipes or `kikidive mcp`), Kiki Dive follows the declared session automatically.
 
 ```sh
-deskdive run --session wayland                  # choose explicitly (also: --session x11)
-DESKDIVE_SESSION=x11 deskdive run               # override from environment
-deskdive run --forget-session                   # clear a remembered choice
-deskdive mcp --print-config --session wayland   # keep --session in the printed MCP command
+kikidive run --session wayland                  # choose explicitly (also: --session x11)
+DESKDIVE_SESSION=x11 kikidive run               # legacy env override still honored
+kikidive run --forget-session                   # clear a remembered choice
+kikidive mcp --print-config --session wayland   # keep --session in the printed MCP command
 ```
 
-## Compositor matrix (`v0.4.0`)
+## Compositor matrix (upstream DeskDive v0.4.0 baseline)
 
 | Compositor | Screen capture | Overlay & tray | Honest boundary |
 | --- | --- | --- | --- |
@@ -32,10 +34,10 @@ deskdive mcp --print-config --session wayland   # keep --session in the printed 
 
 ## KDE Plasma registration
 
-Run `deskdive register` once (or `deskdive register --overwrite` to update an existing entry while keeping unrelated keys) so KWin authorizes `ScreenShot2` in `~/.local/share/applications/deskdive.desktop`. `deskdive doctor` checks whether the entry is present without modifying it.
+Run `kikidive register` once (or `kikidive register --overwrite` to update an existing entry while keeping unrelated keys) so KWin authorizes `ScreenShot2` in `~/.local/share/applications/deskdive.desktop`. `kikidive doctor --no-hud` checks whether the entry is present without modifying it.
 
 ## Safety boundary on native Wayland
 
 The default mode runs actions directly and is unaffected by this section. With `execution_mode = "step_confirm"`, current Wayland pointer backends do not expose physical input origin, so confirmation cards return `Unavailable` on native Wayland and the step is refused. On Wayland desktops that provide XWayland, `--session x11` remains available for interactive confirmation.
 
-Wayland compositors vary across distributions and GPU drivers. Issues and PRs with `deskdive doctor --json` output are welcome in the issue tracker or the Wayland thread in GitHub Discussions.
+Wayland compositors vary across distributions and GPU drivers. Issues and PRs with `kikidive doctor --no-hud --json` output are welcome.

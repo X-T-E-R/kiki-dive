@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use cua_contract::{PluginSettingField, PluginSettingType};
+use kiki_dive_contract::{PluginSettingField, PluginSettingType};
 use kiki_desktop_core::plugins::{is_color, slider, value_of};
 use nsh_base::{ColorChannel, ColorPickerEvent, color_area, color_picker, color_slider, popover};
 use nsh_core::{element::StyleRefinement, prelude::*};

@@ -10,7 +10,7 @@ Both `install.ps1` (Windows) and `install.sh` (macOS/Linux) default to `~/.kikid
 | Windows Git Bash | `type -a kikidive` | `"$HOME/.kikidive/bin/kikidive.exe" --help` |
 | macOS / Linux | `command -v kikidive` | `"$HOME/.kikidive/bin/kikidive" --help` |
 
-In Kiki set `cliBinaryPath` to the CLI, not the desktop app or `bridgeBinaryPath`. An older build may print `rust-cua` in help. Check `kikidive operator --help` for the actual subcommands.
+In Kiki set `cliBinaryPath` to the standalone `kikidive` CLI (`apps/kiki-dive-cli`), not the desktop app or `bridgeBinaryPath`. An older build may still print `rust-cua` in help. Check `kikidive operator --help` for the actual subcommands.
 
 ## 2. Is the service cold or incompatible?
 
@@ -24,7 +24,7 @@ Start with `kikidive doctor --no-hud --json` and `kikidive daemon status --json`
 | `invalid_request` or malformed parameters | Check the schema and arguments. A parameter error alone does not identify an old host. |
 | `admission_unknown` or interrupted write | Check submission/task status and the destination before retrying. Don't restart and replay. |
 
-Kiki Dive plugin 0.2.0 (`integrations/kiki-dive`, distinct from `rust-cua` CLI 0.1.0 and `kiki-dive` desktop app 0.6.0) can start the headless service for explicit `dive_control` or Operator `dive_run` calls. On pre-admission `service_unavailable`, the plugin shares its `daemon start` attempt across calls with the same binary, endpoint and config. Passive session and takeover checks only attach. Let the first `discover` finish before parallel calls: CLI fallback can also start the service. On `store_locked`, check the running owner instead of launching again.
+Kiki Dive plugin 0.2.0 (`integrations/kiki-dive`, distinct from `kiki-dive-cli` `0.6.0`, `kiki-dive-runtime` `0.4.1`, and `kiki-dive` desktop app `0.6.0`) can start the headless service for explicit `dive_control` or Operator `dive_run` calls. On pre-admission `service_unavailable`, the plugin shares its `daemon start` attempt across calls with the same binary, endpoint and config. Passive session and takeover checks only attach. Let the first `discover` finish before parallel calls: CLI fallback can also start the service. On `store_locked`, check the running owner instead of launching again.
 
 To identify the owner, inspect `status.host_kind` (`desktop_gui` or `cli_daemon`), `status.host_exe` and `status.instance.pid`. On Windows: `$s = (kikidive daemon status --json | ConvertFrom-Json).status; Get-Process -Id $s.instance.pid`. After active work finishes, quit an obsolete `kiki-dive.exe` from the tray or stop an idle standalone daemon with `kikidive daemon stop --json`. Verify the old owner is gone, start the updated app or matching CLI daemon, reconnect MCP and refresh `tools/list`. Recheck `kikidive operator discover --json` and `kikidive operator status --active --json`.
 

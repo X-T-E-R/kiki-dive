@@ -221,7 +221,7 @@ function createTestDriver({ withStop = true } = {}) {
   return driver;
 }
 
-async function createMockBridgeFixture() {
+async function createMockBridgeFixture({ binaryName = 'divekit-bridge' } = {}) {
   const workDir = await makeIsolatedTmpDir('rust-bridge');
   const scriptPath = path.join(workDir, 'mock-bridge.mjs');
   const logPath = path.join(workDir, 'bridge-log.jsonl');
@@ -229,7 +229,7 @@ async function createMockBridgeFixture() {
   await mkdir(binDir, { recursive: true });
   const fakeBinaryPath = path.join(
     binDir,
-    process.platform === 'win32' ? 'cua-kiki-bridge.exe' : 'cua-kiki-bridge',
+    process.platform === 'win32' ? `${binaryName}.exe` : binaryName,
   );
   await writeFile(fakeBinaryPath, '', 'utf8');
 
@@ -343,7 +343,7 @@ test('manifest, sync-manifest --check, 6-tool compact surface, settings defaults
   assert.deepEqual(xk.panels, [
     { schemaVersion: 1, id: 'preview', label: 'Dive Preview', slot: 'workspace', icon: 'panel', path: './panel.html' },
   ]);
-  for (const bin of ['cua-kiki-bridge', 'kikidive', 'rust-cua', 'adb', 'ssh', 'uuyc-cli', 'v42', 'powershell.exe', 'pwsh', 'osascript', 'xdotool', 'ydotool', 'grim']) {
+  for (const bin of ['divekit-bridge', 'cua-kiki-bridge', 'kikidive', 'rust-cua', 'adb', 'ssh', 'uuyc-cli', 'v42', 'powershell.exe', 'pwsh', 'osascript', 'xdotool', 'ydotool', 'grim']) {
     assert.ok(xk.permissions.exec.includes(bin), `permissions.exec missing ${bin}`);
   }
 
@@ -408,26 +408,32 @@ test('manifest, sync-manifest --check, 6-tool compact surface, settings defaults
   assert.equal(typeof slots['E12:server-gui-slots'], 'function');
 });
 
-test('Rust bridge binary probing priority (setting > env > PATH > home > repo), auto Rust-first selection, graceful bundled fallback, and strict rust-bridge error', async () => {
-  const fixture = await createMockBridgeFixture();
+test('Rust bridge binary probing priority (setting > env > PATH > home > repo), divekit-bridge PATH auto/strict handshake, legacy cua-kiki-bridge compat, graceful fallback, and strict error', async () => {
+  const fixture = await createMockBridgeFixture({ binaryName: 'divekit-bridge' });
+  const legacyFixture = await createMockBridgeFixture({ binaryName: 'cua-kiki-bridge' });
   try {
-    const binName = process.platform === 'win32' ? 'cua-kiki-bridge.exe' : 'cua-kiki-bridge';
-    const envBin = path.join(fixture.workDir, 'env-bridge');
-    await writeFile(envBin, '', 'utf8');
+    const newBinName = process.platform === 'win32' ? 'divekit-bridge.exe' : 'divekit-bridge';
+    const envDivekitBin = path.join(fixture.workDir, 'env-divekit-bridge');
+    const envKikiBin = path.join(fixture.workDir, 'env-kiki-bridge');
+    const envLegacyBin = path.join(fixture.workDir, 'env-legacy-bridge');
+    await writeFile(envDivekitBin, '', 'utf8');
+    await writeFile(envKikiBin, '', 'utf8');
+    await writeFile(envLegacyBin, '', 'utf8');
 
     const fakeHome = path.join(fixture.workDir, 'home');
-    const homeBin = path.join(fakeHome, '.kikidive', 'bin', binName);
+    const homeBin = path.join(fakeHome, '.kikidive', 'bin', newBinName);
     await mkdir(path.dirname(homeBin), { recursive: true });
     await writeFile(homeBin, '', 'utf8');
 
     const emptyHome = path.join(fixture.workDir, 'empty-home');
     const emptyRepo = path.join(fixture.workDir, 'empty-repo');
+    const pathSep = process.platform === 'win32' ? ';' : ':';
 
-    // Priority: explicit > env > PATH > ~/.kikidive/bin
+    // Priority: explicit > DIVEKIT_BRIDGE_BIN > KIKI_DIVE_BRIDGE_BIN > RUSTCUA_KIKI_BRIDGE_BIN > PATH > ~/.kikidive/bin
     assert.equal(
       probeRustBridgeBinary({
         binaryPath: fixture.fakeBinaryPath,
-        env: { KIKI_DIVE_BRIDGE_BIN: envBin, PATH: fixture.binDir },
+        env: { DIVEKIT_BRIDGE_BIN: envDivekitBin, KIKI_DIVE_BRIDGE_BIN: envKikiBin, PATH: fixture.binDir },
         homeDir: fakeHome,
         repoRoot: emptyRepo,
       }).source,
@@ -436,21 +442,57 @@ test('Rust bridge binary probing priority (setting > env > PATH > home > repo), 
     assert.equal(
       resolveRustBridgeBinaryPath({
         binaryPath: '',
-        env: { KIKI_DIVE_BRIDGE_BIN: envBin, PATH: fixture.binDir },
+        env: {
+          DIVEKIT_BRIDGE_BIN: envDivekitBin,
+          KIKI_DIVE_BRIDGE_BIN: envKikiBin,
+          RUSTCUA_KIKI_BRIDGE_BIN: envLegacyBin,
+          PATH: fixture.binDir,
+        },
         homeDir: fakeHome,
         repoRoot: emptyRepo,
       }),
-      envBin,
+      envDivekitBin,
     );
     assert.equal(
-      probeRustBridgeBinary({
+      resolveRustBridgeBinaryPath({
         binaryPath: '',
-        env: { PATH: fixture.binDir },
+        env: {
+          KIKI_DIVE_BRIDGE_BIN: envKikiBin,
+          RUSTCUA_KIKI_BRIDGE_BIN: envLegacyBin,
+          PATH: fixture.binDir,
+        },
         homeDir: fakeHome,
         repoRoot: emptyRepo,
-      }).source,
-      'path',
+      }),
+      envKikiBin,
     );
+    assert.equal(
+      resolveRustBridgeBinaryPath({
+        binaryPath: '',
+        env: { RUSTCUA_KIKI_BRIDGE_BIN: envLegacyBin, PATH: fixture.binDir },
+        homeDir: fakeHome,
+        repoRoot: emptyRepo,
+      }),
+      envLegacyBin,
+    );
+    // divekit-bridge on PATH wins over legacy cua-kiki-bridge even when legacy dir appears earlier in PATH
+    const bothPathProbe = probeRustBridgeBinary({
+      binaryPath: '',
+      env: { PATH: `${legacyFixture.binDir}${pathSep}${fixture.binDir}` },
+      homeDir: emptyHome,
+      repoRoot: emptyRepo,
+    });
+    assert.equal(bothPathProbe.source, 'path');
+    assert.equal(bothPathProbe.path, fixture.fakeBinaryPath);
+    // Legacy cua-kiki-bridge alone on PATH remains discoverable for backward compatibility
+    const legacyPathProbe = probeRustBridgeBinary({
+      binaryPath: '',
+      env: { PATH: legacyFixture.binDir },
+      homeDir: emptyHome,
+      repoRoot: emptyRepo,
+    });
+    assert.equal(legacyPathProbe.source, 'path');
+    assert.equal(legacyPathProbe.path, legacyFixture.fakeBinaryPath);
     assert.equal(
       probeRustBridgeBinary({
         binaryPath: '',
@@ -461,17 +503,22 @@ test('Rust bridge binary probing priority (setting > env > PATH > home > repo), 
       homeBin,
     );
 
-    // 1) driverBackend="auto" with cua-kiki-bridge on PATH -> automatically binds rust-bridge & captures via real JSON-RPC subprocess
+    // 1a) driverBackend="auto" with ONLY divekit-bridge on PATH -> discovers divekit-bridge & completes real JSON-RPC handshake
+    let autoSpawnedExe = '';
     const autoRustService = createDiveService({
       env: { KIKI_CUA_BUS_DIR: path.join(fixture.workDir, 'bus1'), PATH: fixture.binDir },
       homeDir: emptyHome,
       bridgeRepoRoot: emptyRepo,
       dataDir: path.join(fixture.workDir, 'state1'),
-      spawnProcess: (_exe, _args, opts) => spawn(process.execPath, [fixture.scriptPath], opts),
+      spawnProcess: (exe, _args, opts) => {
+        autoSpawnedExe = exe;
+        return spawn(process.execPath, [fixture.scriptPath], opts);
+      },
     });
     try {
       const obsRes = await autoRustService.executeTool('dive_observe', {}, { settings: { driverBackend: 'auto' } });
       assert.equal(Boolean(obsRes.isError), false, JSON.stringify(obsRes));
+      assert.equal(autoSpawnedExe, fixture.fakeBinaryPath);
       assert.equal(autoRustService.getLocalDriverBackend(), 'rust-bridge');
       assert.ok(Array.isArray(obsRes.output));
       const meta = JSON.parse(obsRes.output[0].text);
@@ -485,7 +532,52 @@ test('Rust bridge binary probing priority (setting > env > PATH > home > repo), 
       await autoRustService.dispose();
     }
 
-    // 2) driverBackend="auto" without cua-kiki-bridge installed (fresh bundled Kiki) -> smoothly falls back to legacy driver
+    // 1b) driverBackend="rust-bridge" (strict) with ONLY divekit-bridge on PATH -> succeeds without bridge_binary_not_found
+    let strictSpawnedExe = '';
+    const strictFoundService = createDiveService({
+      env: { KIKI_CUA_BUS_DIR: path.join(fixture.workDir, 'bus1b'), PATH: fixture.binDir },
+      homeDir: emptyHome,
+      bridgeRepoRoot: emptyRepo,
+      dataDir: path.join(fixture.workDir, 'state1b'),
+      spawnProcess: (exe, _args, opts) => {
+        strictSpawnedExe = exe;
+        return spawn(process.execPath, [fixture.scriptPath], opts);
+      },
+    });
+    try {
+      const obsRes = await strictFoundService.executeTool('dive_observe', {}, { settings: { driverBackend: 'rust-bridge' } });
+      assert.equal(Boolean(obsRes.isError), false, JSON.stringify(obsRes));
+      assert.equal(strictSpawnedExe, fixture.fakeBinaryPath);
+      assert.equal(strictFoundService.getLocalDriverBackend(), 'rust-bridge');
+      const targetsRes = JSON.parse((await strictFoundService.executeTool('dive_targets', { action: 'list' }, {})).output);
+      assert.equal(targetsRes.driverBackend, 'rust-bridge');
+      assert.equal(targetsRes.rustBridgeAvailable, true);
+    } finally {
+      await strictFoundService.dispose();
+    }
+
+    // 1c) Backward compatibility: ONLY legacy cua-kiki-bridge on PATH still binds rust-bridge in auto mode
+    let legacySpawnedExe = '';
+    const legacyCompatService = createDiveService({
+      env: { KIKI_CUA_BUS_DIR: path.join(legacyFixture.workDir, 'bus1c'), PATH: legacyFixture.binDir },
+      homeDir: emptyHome,
+      bridgeRepoRoot: emptyRepo,
+      dataDir: path.join(legacyFixture.workDir, 'state1c'),
+      spawnProcess: (exe, _args, opts) => {
+        legacySpawnedExe = exe;
+        return spawn(process.execPath, [legacyFixture.scriptPath], opts);
+      },
+    });
+    try {
+      const obsRes = await legacyCompatService.executeTool('dive_observe', {}, { settings: { driverBackend: 'auto' } });
+      assert.equal(Boolean(obsRes.isError), false, JSON.stringify(obsRes));
+      assert.equal(legacySpawnedExe, legacyFixture.fakeBinaryPath);
+      assert.equal(legacyCompatService.getLocalDriverBackend(), 'rust-bridge');
+    } finally {
+      await legacyCompatService.dispose();
+    }
+
+    // 2) driverBackend="auto" without divekit-bridge or cua-kiki-bridge installed -> smoothly falls back to legacy driver
     const fallbackService = createDiveService({
       env: { KIKI_CUA_BUS_DIR: path.join(fixture.workDir, 'bus2'), PATH: '' },
       homeDir: emptyHome,
@@ -516,6 +608,7 @@ test('Rust bridge binary probing priority (setting > env > PATH > home > repo), 
       const parsed = JSON.parse(obsErr.output);
       assert.equal(parsed.ok, false);
       assert.equal(parsed.code, 'bridge_binary_not_found');
+      assert.match(parsed.message, /divekit-bridge/);
       assert.match(parsed.message, /cua-kiki-bridge/);
     } finally {
       await strictRustService.dispose();
@@ -532,6 +625,7 @@ test('Rust bridge binary probing priority (setting > env > PATH > home > repo), 
     await missingBridge.dispose();
   } finally {
     await rm(fixture.workDir, { recursive: true, force: true });
+    await rm(legacyFixture.workDir, { recursive: true, force: true });
   }
 });
 
@@ -697,7 +791,7 @@ test('cross-plugin kiki.cua.provider.v1 bus shares uu:*, pve:*, and v42:* remote
   }
 });
 
-test('dive_run delegates to kikidive/rust-cua CLI, attaches final observation, and fails honestly on missing binary or non-complete runs', async () => {
+test('dive_run delegates to kikidive CLI, attaches final observation, and fails honestly on missing binary or non-complete runs', async () => {
   const workDir = await makeIsolatedTmpDir('dive-run');
   const emptyHome = path.join(workDir, 'empty-home');
   const emptyRepo = path.join(workDir, 'empty-repo');
@@ -776,7 +870,7 @@ if (mode === 'ok') {
       const parsed = JSON.parse(missingRes.output);
       assert.equal(parsed.ok, false);
       assert.equal(parsed.code, 'cli_binary_not_found');
-      assert.match(parsed.message, /kikidive \/ rust-cua/);
+      assert.match(parsed.message, /kikidive/);
     } finally {
       await missingService.dispose();
     }
@@ -1423,7 +1517,7 @@ if (mode === 'ok_false_exit0') {
 const realBridgeBinPath = (process.env.KIKI_DIVE_REAL_BRIDGE_BIN || '').trim();
 const realCliBinPath = (process.env.KIKI_DIVE_REAL_CLI_BIN || '').trim();
 
-test('Real binary E2E: cua-kiki-bridge (no-resident embedded vs isolated DryRun IPC resident) and rust-cua CLI error projection', {
+test('Real binary E2E: cua-kiki-bridge (no-resident embedded vs isolated DryRun IPC resident) and kikidive CLI error projection', {
   skip: !(realBridgeBinPath && realCliBinPath && existsSync(realBridgeBinPath) && existsSync(realCliBinPath)),
 }, async () => {
   const workDir = await makeIsolatedTmpDir('real-bin-e2e');

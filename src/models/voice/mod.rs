@@ -1,7 +1,7 @@
 //! Wave 3 local voice engine runtime, adapters, and custom script/HTTP providers.
 //!
-//! Strictly gated behind `#[cfg(feature = "voice-hub")]` so Form A (`cua-kiki-bridge`
-//! and `deskdive --no-default-features`) incurs zero dependency or binary overhead.
+//! Strictly gated behind `#[cfg(feature = "voice-hub")]` so Form A (`divekit-bridge`
+//! and `kiki-dive-runtime --no-default-features`) incurs zero dependency or binary overhead.
 
 pub mod audio_norm;
 pub mod audiocpp_server;

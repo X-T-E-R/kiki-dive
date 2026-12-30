@@ -36,8 +36,8 @@ const MAX_AUDIO_SAMPLES: usize = 24_000 * 60;
 
 type Job = BoxFuture<'static, (Work, Completion)>;
 type DirectJobResult = (
-    Reply<cua_contract::DesktopDirectResponse>,
-    Result<(cua_contract::DesktopDirectResponse, Option<Observation>), ControlError>,
+    Reply<divekit_contract::DesktopDirectResponse>,
+    Result<(divekit_contract::DesktopDirectResponse, Option<Observation>), ControlError>,
     Option<PendingIdempotency>,
 );
 type MemoryReloadTask = (
@@ -136,7 +136,7 @@ pub(super) struct Owner {
     active_job_cancel: Option<CancellationToken>,
     active_direct_cancel: Option<CancellationToken>,
     direct_review_job: Option<BoxFuture<'static, Result<(), ControlError>>>,
-    direct_idempotency: idempotency::IdempotencyLedger<cua_contract::DesktopDirectResponse>,
+    direct_idempotency: idempotency::IdempotencyLedger<divekit_contract::DesktopDirectResponse>,
     direct_ledger_scope: Option<(String, u64)>,
     last: Option<Observation>,
     client_observation: Option<Observation>,
@@ -530,7 +530,7 @@ impl Owner {
     fn record_direct_idempotency(
         &mut self,
         pending: &PendingIdempotency,
-        response: &cua_contract::DesktopDirectResponse,
+        response: &divekit_contract::DesktopDirectResponse,
     ) {
         if pending.session_id == self.status.session_id
             && pending.generation_id == self.status.generation_id
@@ -549,8 +549,8 @@ impl Owner {
 
     fn start_direct_job(
         &mut self,
-        reply: Reply<cua_contract::DesktopDirectResponse>,
-        request: cua_contract::DesktopDirect,
+        reply: Reply<divekit_contract::DesktopDirectResponse>,
+        request: divekit_contract::DesktopDirect,
         ctx: desktop_ops::DirectContext,
         pending_idempotency: Option<PendingIdempotency>,
     ) {
@@ -560,12 +560,12 @@ impl Owner {
         self.active_direct_cancel = Some(cancel.clone());
         let cues = self.feedback();
         let settle = match &request {
-            cua_contract::DesktopDirect::WaitSettle { max_wait_ms, .. } => Some(*max_wait_ms),
+            divekit_contract::DesktopDirect::WaitSettle { max_wait_ms, .. } => Some(*max_wait_ms),
             _ => None,
         };
         let view = match &request {
-            cua_contract::DesktopDirect::ObserveView { request, .. }
-            | cua_contract::DesktopDirect::WaitSettle {
+            divekit_contract::DesktopDirect::ObserveView { request, .. }
+            | divekit_contract::DesktopDirect::WaitSettle {
                 observe: request, ..
             } => Some(request.roi),
             _ => None,
@@ -575,7 +575,9 @@ impl Owner {
                 cues.waiting(Duration::from_millis(ms), Some("等待画面稳定"));
             }
             let result =
-                desktop_ops::execute_desktop_direct(&desktop, &host, request, &ctx, cancel).await;
+                desktop_ops::execute_desktop_direct(&desktop, &host, request, &ctx, cancel)
+                    .await
+                    .map_err(ControlError::from);
             if settle.is_some() {
                 cues.wait_over();
             }
@@ -651,13 +653,13 @@ impl Owner {
                 self.sync_boundary();
                 let _ = self.events.send(SessionEvent::State(state));
                 let overlay_state = match state {
-                    Running => cua_contract::OverlaySessionState::Working,
-                    Reviewing => cua_contract::OverlaySessionState::Confirming,
-                    Paused | Editing => cua_contract::OverlaySessionState::Takeover,
-                    Terminated => cua_contract::OverlaySessionState::Stopped,
-                    Ready | Listening => cua_contract::OverlaySessionState::Idle,
+                    Running => divekit_contract::OverlaySessionState::Working,
+                    Reviewing => divekit_contract::OverlaySessionState::Confirming,
+                    Paused | Editing => divekit_contract::OverlaySessionState::Takeover,
+                    Terminated => divekit_contract::OverlaySessionState::Stopped,
+                    Ready | Listening => divekit_contract::OverlaySessionState::Idle,
                 };
-                let payload = cua_contract::RuntimeEventPayload::SessionState {
+                let payload = kiki_dive_contract::RuntimeEventPayload::SessionState {
                     state: overlay_state,
                     reason: self
                         .pending
@@ -668,7 +670,7 @@ impl Owner {
                 let canonical = if let Some(hub) = &self.runtime.event_hub {
                     hub.publish(self.status.session_id.clone(), None, payload)
                 } else {
-                    cua_contract::RuntimeEvent {
+                    kiki_dive_contract::RuntimeEvent {
                         seq: self.hud_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
                         ts_ms: std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
@@ -1059,7 +1061,7 @@ impl Owner {
                             ..Destination::new(self.proposal_origin())
                         };
                         match action {
-                            cua_contract::CoreAction::Batch { steps } => {
+                            divekit_contract::CoreAction::Batch { steps } => {
                                 self.submit_core_batch(envelope, steps, dest).await;
                             }
                             single => match desktop_ops::core_action_to_update(single) {
@@ -1089,7 +1091,7 @@ impl Owner {
                                 || env.scene_revision != self.status.scene_revision)
                         {
                             let _ = reply.send(Err(ControlError::LeaseRejected {
-                                code: cua_contract::IpcErrorCode::RevisionConflict,
+                                code: divekit_contract::IpcErrorCode::RevisionConflict,
                                 message: "DesktopDirect envelope does not match the active session, generation, or scene revision".into(),
                             }));
                             continue;
@@ -1112,7 +1114,7 @@ impl Owner {
                         if mutating {
                             if lease.is_none() {
                                 let _ = reply.send(Err(ControlError::LeaseRejected {
-                                    code: cua_contract::IpcErrorCode::LeaseInvalid,
+                                    code: divekit_contract::IpcErrorCode::LeaseInvalid,
                                     message: "DesktopDirect mutating requests require an execution lease"
                                         .into(),
                                 }));
@@ -1160,7 +1162,7 @@ impl Owner {
                                 }
                                 idempotency::LedgerLookup::Conflict => {
                                     let _ = reply.send(Err(ControlError::LeaseRejected {
-                                        code: cua_contract::IpcErrorCode::RevisionConflict,
+                                        code: divekit_contract::IpcErrorCode::RevisionConflict,
                                         message: format!(
                                             "Command ID '{key}' was already consumed for a different holder, lease, or payload"
                                         ),
@@ -1169,7 +1171,7 @@ impl Owner {
                                 }
                                 idempotency::LedgerLookup::EvictedOrConsumed => {
                                     let _ = reply.send(Err(ControlError::LeaseRejected {
-                                        code: cua_contract::IpcErrorCode::RevisionConflict,
+                                        code: divekit_contract::IpcErrorCode::RevisionConflict,
                                         message: format!(
                                             "Command '{key}' (seq {}) was already consumed in this session",
                                             env.seq
@@ -1181,7 +1183,7 @@ impl Owner {
                         }
                         if mutating && self.config.execution_mode == ExecutionMode::StepConfirm {
                             if !self.can_ask_user() {
-                                let response = cua_contract::DesktopDirectResponse::Outcome(
+                                let response = divekit_contract::DesktopDirectResponse::Outcome(
                                     desktop_ops::direct_review_refused_outcome(
                                         &request,
                                         "confirmation_required",
@@ -1361,7 +1363,7 @@ impl Owner {
                     .interrupt_with(
                         Ready,
                         ControlError::LeaseRejected {
-                            code: cua_contract::IpcErrorCode::LeaseExpired,
+                            code: divekit_contract::IpcErrorCode::LeaseExpired,
                             message: "Execution lease has expired".into(),
                         },
                     )
@@ -1458,7 +1460,7 @@ impl Owner {
                     }
                     if self.active_direct_lease.is_some() {
                         let _ = reply.send(Err(ControlError::LeaseRejected {
-                            code: cua_contract::IpcErrorCode::LeaseInvalid,
+                            code: divekit_contract::IpcErrorCode::LeaseInvalid,
                             message: "Active desktop action belongs to a lease holder".into(),
                         }));
                         return;
@@ -1685,7 +1687,7 @@ impl Owner {
                         let _ = self.interrupt_with(
                             Ready,
                             ControlError::LeaseRejected {
-                                code: cua_contract::IpcErrorCode::LeaseInvalid,
+                                code: divekit_contract::IpcErrorCode::LeaseInvalid,
                                 message: "Execution lease released while in flight".into(),
                             },
                         )
@@ -1854,7 +1856,7 @@ impl Owner {
                 self.browser_runs = if running {
                     self.feedback().runtime_event(
                         None,
-                        cua_contract::RuntimeEventPayload::BrowserStep {
+                        kiki_dive_contract::RuntimeEventPayload::BrowserStep {
                             op: "运行脚本".into(),
                             summary: String::new(),
                         },
@@ -1890,14 +1892,14 @@ impl Owner {
                         let _ = self.interrupt(Ready).await;
                     }
                     self.dialogue = None;
-                    let payload = cua_contract::RuntimeEventPayload::SessionState {
-                        state: cua_contract::OverlaySessionState::Stopped,
+                    let payload = kiki_dive_contract::RuntimeEventPayload::SessionState {
+                        state: divekit_contract::OverlaySessionState::Stopped,
                         reason: Some("assistant_power_off".into()),
                     };
                     let canonical = if let Some(hub) = &self.runtime.event_hub {
                         hub.publish(self.status.session_id.clone(), None, payload)
                     } else {
-                        cua_contract::RuntimeEvent {
+                        kiki_dive_contract::RuntimeEvent {
                             seq: self.hud_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
                             ts_ms: std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
@@ -2188,7 +2190,7 @@ impl Owner {
                 let _ = self.interrupt(Paused).await;
             }
             PhysicalInputAction::Stop => {
-                struct EstopLatchReset(Arc<super::browser::BrowserStopHub>, bool);
+                struct EstopLatchReset(Arc<BrowserStopHub>, bool);
                 impl Drop for EstopLatchReset {
                     fn drop(&mut self) {
                         if self.1 {
@@ -2844,17 +2846,17 @@ impl Owner {
     async fn submit_core_batch(
         &mut self,
         envelope: Envelope,
-        steps: Vec<cua_contract::CoreAction>,
+        steps: Vec<divekit_contract::CoreAction>,
         reply: Destination,
     ) {
         let pure_inplace_cleanup = !steps.is_empty()
             && steps.iter().all(|step| {
                 matches!(
                     step,
-                    cua_contract::CoreAction::KeyUp { .. }
-                        | cua_contract::CoreAction::MouseUp { target: None, .. }
-                        | cua_contract::CoreAction::ReleaseAll
-                        | cua_contract::CoreAction::WaitMs(_)
+                    divekit_contract::CoreAction::KeyUp { .. }
+                        | divekit_contract::CoreAction::MouseUp { target: None, .. }
+                        | divekit_contract::CoreAction::ReleaseAll
+                        | divekit_contract::CoreAction::WaitMs(_)
                 )
             });
         if envelope.session_id != self.status.session_id
@@ -2963,7 +2965,7 @@ impl Owner {
             return;
         }
         let wait_only = pure_inplace_cleanup
-            && steps.iter().all(|step| matches!(step, cua_contract::CoreAction::WaitMs(_)));
+            && steps.iter().all(|step| matches!(step, divekit_contract::CoreAction::WaitMs(_)));
         let caps = self.desktop.capabilities();
         if !wait_only && !caps.capture {
             self.active_submit_lease = None;
@@ -3170,10 +3172,10 @@ impl Owner {
                     applied_prefix,
                     in_flight_applying,
                 };
-                let check_authority = move || -> Result<(), (cua_contract::StepOutcome, String, String)> {
+                let check_authority = move || -> Result<(), (divekit_contract::StepOutcome, String, String)> {
                     if cancel.is_cancelled() {
                         return Err((
-                            cua_contract::StepOutcome::Interrupted,
+                            divekit_contract::StepOutcome::Interrupted,
                             "cancelled".into(),
                             "Batch interrupted by cancellation or stop".into(),
                         ));
@@ -3185,7 +3187,7 @@ impl Owner {
                         || blocked(snap.state)
                     {
                         return Err((
-                            cua_contract::StepOutcome::Interrupted,
+                            divekit_contract::StepOutcome::Interrupted,
                             "authority_revoked".into(),
                             "Session boundary or execution epoch changed mid-batch".into(),
                         ));
@@ -3194,7 +3196,7 @@ impl Owner {
                         && std::time::Instant::now() >= deadline
                     {
                         return Err((
-                            cua_contract::StepOutcome::Failed,
+                            divekit_contract::StepOutcome::Failed,
                             "lease_expired".into(),
                             "Execution lease expired mid-batch".into(),
                         ));
@@ -3206,13 +3208,13 @@ impl Owner {
                 let before_step = move |step: &desktop_ops::ValidatedBatchStep| {
                     let admission_work = Arc::clone(&admission_work);
                     let action = step.action.clone();
-                    if let cua_contract::CoreAction::WaitMs(ms) = &action {
+                    if let divekit_contract::CoreAction::WaitMs(ms) = &action {
                         wait_cues.waiting(Duration::from_millis(*ms), None);
                     }
                     async move {
                         let mut update = desktop_ops::core_action_to_update(action).map_err(|detail| {
                             desktop_ops::StepGuardError {
-                                outcome: cua_contract::StepOutcome::Failed,
+                                outcome: divekit_contract::StepOutcome::Failed,
                                 code: "invalid_step".into(),
                                 detail,
                             }
@@ -3227,24 +3229,24 @@ impl Owner {
                             Ok(AdmissionDecision::Allow | AdmissionDecision::Plan(_)) => Ok(()),
                             Ok(AdmissionDecision::Review { .. }) if approved => Ok(()),
                             Ok(AdmissionDecision::Review { .. }) => Err(desktop_ops::StepGuardError {
-                                outcome: cua_contract::StepOutcome::Failed,
+                                outcome: divekit_contract::StepOutcome::Failed,
                                 code: "confirmation_required".into(),
                                 detail: "Step requires interactive confirmation and cannot run unattended inside a batch".into(),
                             }),
                             Ok(AdmissionDecision::Block(detail)) => Err(desktop_ops::StepGuardError {
-                                outcome: cua_contract::StepOutcome::Failed,
+                                outcome: divekit_contract::StepOutcome::Failed,
                                 code: "admission_blocked".into(),
                                 detail,
                             }),
                             Err(ControlError::Desktop(DesktopError::Cancelled)) => {
                                 Err(desktop_ops::StepGuardError {
-                                    outcome: cua_contract::StepOutcome::Interrupted,
+                                    outcome: divekit_contract::StepOutcome::Interrupted,
                                     code: "cancelled".into(),
                                     detail: "Admission interrupted by cancellation".into(),
                                 })
                             }
                             Err(err) => Err(desktop_ops::StepGuardError {
-                                outcome: cua_contract::StepOutcome::Failed,
+                                outcome: divekit_contract::StepOutcome::Failed,
                                 code: "admission_error".into(),
                                 detail: err.to_string(),
                             }),

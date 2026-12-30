@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use base64::Engine as _;
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     CustomProviderKind, VoiceDefinitionKind, VoiceDefinitionRecord, VoiceError,
     VoiceProviderDefinition, VoiceProviderSummary, VoiceSourceDefinition, VoiceSourceSummary,
 };
@@ -437,17 +437,17 @@ impl VoiceDefinitionStore {
                 push_secret(&mut secrets, pw);
             }
             match &http.body {
-                cua_contract::voice_hub::HttpBodySpec::Json { template } => {
+                kiki_dive_contract::voice_hub::HttpBodySpec::Json { template } => {
                     collect_json_strings(template, &mut secrets);
                 }
-                cua_contract::voice_hub::HttpBodySpec::Multipart { fields, .. }
-                | cua_contract::voice_hub::HttpBodySpec::Form { fields } => {
+                kiki_dive_contract::voice_hub::HttpBodySpec::Multipart { fields, .. }
+                | kiki_dive_contract::voice_hub::HttpBodySpec::Form { fields } => {
                     for v in fields.values() {
                         push_secret(&mut secrets, v);
                     }
                 }
-                cua_contract::voice_hub::HttpBodySpec::Raw { template, .. }
-                | cua_contract::voice_hub::HttpBodySpec::Text { template, .. } => {
+                kiki_dive_contract::voice_hub::HttpBodySpec::Raw { template, .. }
+                | kiki_dive_contract::voice_hub::HttpBodySpec::Text { template, .. } => {
                     if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(template) {
                         collect_json_strings(&parsed, &mut secrets);
                     }
@@ -462,8 +462,8 @@ impl VoiceDefinitionStore {
                 push_secret(&mut secrets, v);
             }
             let args: &[String] = match &script.launch {
-                cua_contract::voice_hub::ScriptLaunch::Argv { args, .. }
-                | cua_contract::voice_hub::ScriptLaunch::Shell { args, .. } => args,
+                kiki_dive_contract::voice_hub::ScriptLaunch::Argv { args, .. }
+                | kiki_dive_contract::voice_hub::ScriptLaunch::Shell { args, .. } => args,
             };
             for arg in args {
                 if let Some((_, rhs)) = arg.split_once('=') {
@@ -481,10 +481,10 @@ pub fn summarize_provider(def: &VoiceProviderDefinition, revision: u64) -> Voice
     let summary = match def.kind {
         CustomProviderKind::Script => match &def.script {
             Some(s) => match &s.launch {
-                cua_contract::voice_hub::ScriptLaunch::Argv { program, .. } => {
+                kiki_dive_contract::voice_hub::ScriptLaunch::Argv { program, .. } => {
                     format!("argv: {program}")
                 }
-                cua_contract::voice_hub::ScriptLaunch::Shell { program, .. } => {
+                kiki_dive_contract::voice_hub::ScriptLaunch::Shell { program, .. } => {
                     format!("shell: {program}")
                 }
             },
@@ -549,7 +549,7 @@ pub fn summarize_source(def: &VoiceSourceDefinition, revision: u64) -> VoiceSour
 /// Scrub all known secrets (plus their base64/percent-encoded forms) and generic token patterns
 /// from arbitrary error / stderr / HTTP diagnostic text.
 pub fn redact_voice_text(raw: &str, extra_secrets: &[String]) -> String {
-    let mut out = cua_contract::sanitize_preserving_whitespace(raw, true);
+    let mut out = kiki_dive_contract::sanitize_preserving_whitespace(raw, true);
     for secret in extra_secrets {
         if !secret.is_empty() {
             out = out.replace(secret, "[REDACTED]");
@@ -569,7 +569,7 @@ pub fn redact_voice_text(raw: &str, extra_secrets: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cua_contract::voice_hub::*;
+    use kiki_dive_contract::voice_hub::*;
 
     #[test]
     fn definition_store_saves_reads_plaintext_and_never_leaks_secrets_in_summary() {

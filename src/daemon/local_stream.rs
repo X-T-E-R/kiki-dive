@@ -141,7 +141,7 @@ async fn result(s: &mut Session<'_>, id: u64) -> io::Result<Value> {
 }
 
 pub(super) async fn run_codex(s: &mut Session<'_>, text: String) -> io::Result<CommandOutcome> {
-    s.send(json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"deskdive","title":"DeskDive","version":env!("CARGO_PKG_VERSION")}}})).await?;
+    s.send(json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"kikidive","title":"Kiki Dive","version":env!("CARGO_PKG_VERSION")}}})).await?;
     result(s, 1).await?;
     s.send(json!({"method":"initialized"})).await?;
     s.send(json!({"id":2,"method":"thread/start","params":{}}))

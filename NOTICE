@@ -1,119 +1,318 @@
-DeskDive
+Kiki Dive (X-T-E-R/kiki-dive) — Legal Notices and Third-Party Attribution
+=========================================================================
 
-Design and protocol credits
----------------------------
-The following projects informed DeskDive's interfaces. No upstream application
-code or model weights are bundled here.
+IMPORTANT COMPOSITE-LICENSE NOTICE
+----------------------------------
+This product repository combines own source code (MIT OR Apache-2.0),
+permissively licensed third-party crates/assets, and — in DEFAULT builds
+where feature `engine-zenpi` is enabled — the separately licensed embedded
+BYOK engine `crates/zenpi-embedded` under `LicenseRef-MITNC-1.0` (MIT + NO
+CLAUDE License).
 
-opendyv
-Copyright 2026 Paul Otto
-https://github.com/OttoOps/opendyv
-Streaming control protocol. Apache-2.0.
+Because default builds of the product applications (`kiki-dive`, `kikidive`,
+and `kiki-desktop-core` — whose default `engine-zenpi` feature enables
+`cua-brain/zenpi`; `cua-brain` itself has `default = []`) compile in
+`crates/zenpi-embedded`, default combined builds and prebuilt distributions
+from this repository CANNOT be labeled or redistributed as unconditional MIT
+or Apache-2.0.
 
-open-skydive
-Copyright (c) 2026 The Open Skydive contributors
-https://github.com/Rikinshah787/open-skydive
-Live audio, video and local control. MIT OR Apache-2.0.
+- The pure open-source Computer Use action layer (MIT OR Apache-2.0 own
+  code, clean single-root Git history, zero `zenpi-embedded`) lives in the
+  separate `X-T-E-R/divekit` repository (https://github.com/X-T-E-R/divekit),
+  pinned here at:
+  `c6c83bfb6c9e8960477cb541b677f6527726f4f1`.
+- Building this repository with `--no-default-features` (omitting
+  `engine-zenpi`) excludes `crates/zenpi-embedded` completely while
+  retaining the neutral `TurnEngine` boundary, read-only legacy v1 session
+  history reader, and PKCE OAuth.
+- `crates/zenpi-embedded` is a short-term embedded BYOK engine planned for
+  replacement by an MIT-licensed Kiki Rust engine.
+- Protocol interoperability over CLI or stdio MCP with external tools
+  (such as Claude Code, Codex, OpenCode, or Cursor) describes wire-level
+  compatibility only and does NOT grant any license or exception under
+  `LicenseRef-MITNC-1.0`.
+- These notices are informational and preserve required attributions; they
+  do not override or relax any component's license terms.
 
-freefall
-Copyright (c) 2026 Freefall contributors
-https://github.com/walidboulanouar/freefall
-Streaming actions and separate verification. MIT.
+1. Action SDK (`X-T-E-R/divekit`), Own Product Source, and DeskDive Fork Base
+-----------------------------------------------------------------------------
+Own product crates (`kiki-dive-runtime`, `kiki-dive-contract`, `cua-brain`
+excluding `zenpi-embedded`, `cua-browser`, `cua-hud-overlay`, `cua-targets`,
+`kiki-desktop-core`, `apps/kiki-dive`, `apps/kiki-dive-cli`,
+`tools/kikidive-shim`) are offered under `MIT OR Apache-2.0`
+(`LICENSE-MIT` and `LICENSE-APACHE`).
 
-OPENDIVE
-https://github.com/the-ternellius/OPENDIVE
-Planning and motor separation. Apache-2.0 portions only.
-The GPL-licensed asr/ helper is excluded.
+DeskDive 0.4.1 fork base:
+Copyright (c) 2026 DeskDive contributors
+https://github.com/lymvista/DeskDive at 83eb2ae4b345e237af459d67cc2fa426b4d9b6b4
+Licensed under MIT OR Apache-2.0. Modifications in this workspace include
+splitting desktop/frame/local-IPC/a11y/devices into the standalone
+`X-T-E-R/divekit` repository (https://github.com/X-T-E-R/divekit),
+renaming the root runtime crate to `kiki-dive-runtime`,
+extracting `kiki-dive-contract` and `apps/kiki-dive-cli` (`kikidive`),
+adding the `kiki-desktop-core` / `apps/kiki-dive` native desktop app,
+adding Operator v2, SkyDive, local voice hub (Sherpa-ONNX 2.0.4 +
+`voice-transcribe`), and removing GPL `piper-phonemize`.
 
-Steelman-Labs/dexter
-https://github.com/Steelman-Labs/dexter
-Visual motor observations and timed pointer actions. Apache-2.0.
+Locked `X-T-E-R/divekit` (`c6c83bfb6c9e8960477cb541b677f6527726f4f1`) incorporates
+(complete verbatim license texts distributed in `THIRD_PARTY_LICENSES/`):
+- xa11y 0.16.4, Copyright (c) 2025 Stephen Crowe (MIT:
+  `THIRD_PARTY_LICENSES/xa11y-MIT.txt`), plus IAccessible2 IDL Specification
+  (BSD-3-Clause; Copyright Linux Foundation / IBM / Sun:
+  `THIRD_PARTY_LICENSES/IA2-BSD-3-Clause.txt`).
+- agent-desktop (vercel-labs/agent-desktop @ 5cea3a7d4a06193191602e34b11f61e2d70ddbd6),
+  Apache-2.0 (`THIRD_PARTY_LICENSES/agent-desktop-Apache-2.0.txt`).
+- Cua (trycua/cua @ b3a4fcebd8f089a362d06e4df4e1a5db95491189), Copyright (c)
+  2025 Cua AI, Inc., selected MIT-licensed subsets only
+  (`THIRD_PARTY_LICENSES/cua-MIT.txt`).
+- computer-use-linux (56785f203097bc0b143a96b6e45fdfe516bee5f7), Copyright
+  (c) 2026 Avi Fenesh, MIT (`THIRD_PARTY_LICENSES/computer-use-linux-MIT.txt`).
+- IronRDP (6a9e1a89dfab7c339acda6d24518942b232b96c1) & arcbox
+  (31419ccf96e624f9e40724c936c86147e1ca92bc), MIT option
+  (`THIRD_PARTY_LICENSES/IronRDP-MIT.txt`, `THIRD_PARTY_LICENSES/arcbox-MIT.txt`).
+- DeskVNC (psmux/DeskVNC), Copyright (c) 2026 Godwin Sam Josh, MIT option
+  (`THIRD_PARTY_LICENSES/DeskVNC-MIT.txt`).
+- Kiki plugins (`integrations/kiki-dive/` here; `integrations/kiki-cua/`
+  and UU/IPC harness origins in `X-T-E-R/divekit`), Copyright (c) 2026 Kiki
+  contributors, MIT (`THIRD_PARTY_LICENSES/Kiki-MIT.txt`).
 
-Rust dependencies
------------------
-tiny-skia 0.12.0
-Copyright (c) 2011 Google Inc. All rights reserved.
-Copyright (c) 2020 Yevhenii Reizner All rights reserved.
-https://github.com/linebender/tiny-skia
-Overlay rasterization. BSD-3-Clause.
+Design and protocol credits (upstream references; not bundled application code):
+- opendyv, Copyright 2026 Paul Otto (https://github.com/OttoOps/opendyv), Apache-2.0.
+- open-skydive, Copyright (c) 2026 The Open Skydive contributors
+  (https://github.com/Rikinshah787/open-skydive), MIT OR Apache-2.0.
+- freefall, Copyright (c) 2026 Freefall contributors
+  (https://github.com/walidboulanouar/freefall), MIT.
+- OPENDIVE (https://github.com/the-ternellius/OPENDIVE), Apache-2.0
+  portions only (GPL `asr/` excluded).
+- Steelman-Labs/dexter (https://github.com/Steelman-Labs/dexter), Apache-2.0.
 
-self_cell 1.3.0
-https://github.com/Voultapher/self_cell
-DeskDive uses this dependency of cosmic-text under its Apache-2.0 option.
+2. Embedded BYOK Engine (`crates/zenpi-embedded`, `LicenseRef-MITNC-1.0`)
+-------------------------------------------------------------------------
+Package: `zenpi-embedded` 0.3.0 (crate name `zenpi`), `crates/zenpi-embedded/`
+Upstream: https://github.com/weiyangzen/zenpi at
+          4089754ff680e25547bb60c6efef5876fff92c45
+Local modifications: listed in `crates/zenpi-embedded/Cargo.toml` lines 3-11
+(package rename, Windows Job Object + CREATE_NO_WINDOW, WSAPoll readiness,
+in-process Context hook, HostDelivery default-deny permission class,
+conclude_turn ticket, dag_spawn isolation).
+Compiled into: default `kiki-dive`, `kikidive`, and `kiki-desktop-core`
+(whose default `engine-zenpi` feature enables `cua-brain/zenpi`), or explicit
+`cua-brain --features zenpi`. Excluded when built with `--no-default-features`
+(`cua-brain` itself has `default = []`).
 
-r-efi 7.2.0
-https://github.com/r-efi/r-efi
-DeskDive selects Apache-2.0 for this target-specific dependency.
+NOTE: `LicenseRef-MITNC-1.0` ("MIT + NO CLAUDE License") is NOT OSI MIT and
+does NOT mean "Non-Commercial". Full verbatim text of
+`crates/zenpi-embedded/LICENSE` (also distributed as
+`THIRD_PARTY_LICENSES/zenpi-embedded-MITNC-1.0.txt`) follows as required by
+Section 1:
 
-crossterm 0.29.0
-Copyright (c) 2019 Timon
-https://github.com/crossterm-rs/crossterm
-Terminal control and events. MIT.
+--- BEGIN crates/zenpi-embedded/LICENSE (LicenseRef-MITNC-1.0) ---
+MIT + NO CLAUDE License (MITNC-1.0)
+SPDX-License-Identifier: LicenseRef-MITNC-1.0
 
-ratatui 0.30.2 (with ratatui-core 0.1.2, ratatui-crossterm 0.1.2, ratatui-widgets 0.3.2)
-Copyright (c) 2016-2022 Florian Dehau
-Copyright (c) 2023-2025 The Ratatui Developers
-https://github.com/ratatui/ratatui
-Interactive terminal UI rendering. MIT.
+Copyright (c) 2026 Weiyang
 
-compact_str 0.9.1
-Copyright (c) 2021 Parker Timmerman
-https://github.com/ParkMyCar/compact_str
-Compact string dependency of ratatui. MIT.
+Permission is hereby granted, free of charge, to any person or entity — EXCEPT
+any Excluded Party defined below — obtaining a copy of this software, source
+code, research, prose, documentation, benchmarks, datasets, weights,
+configurations, and associated files (the "Work"), to deal in the Work without
+restriction, including without limitation the rights to use, copy, modify,
+merge, publish, distribute, sublicense, and/or sell copies of the Work, and to
+permit persons to whom the Work is furnished to do so, subject to the following
+conditions:
 
-lru 0.18.5
-Copyright (c) 2016 Jerome Froelich
-https://github.com/jeromefroe/lru-rs
-LRU cache dependency of ratatui. MIT.
+1. NOTICE AND FLOW-DOWN. The above copyright notice, this permission notice,
+and Section 2 (NO CLAUDE EXCLUSION) shall be included in all copies or
+substantial portions of the Work. Any redistribution, sublicense, or derivative
+work (including trained weights, datasets, or benchmarks derived from the Work)
+must remain subject to Section 2. Any purported license or sublicense to an
+Excluded Party is void.
 
-strum 0.28.0
-Copyright (c) 2019 Peter Glotfelty
-https://github.com/Peternator7/strum
-Enum derive macros dependency of ratatui. MIT.
+2. NO CLAUDE EXCLUSION AND RESERVATION OF RIGHTS. This Section 2 is a limitation
+on the scope of the license grant and an express reservation of all rights
+against Excluded Parties, including an express machine-readable and contractual
+opt-out from text and data mining (including under Article 4(3) of EU Directive
+2019/790 and equivalent laws worldwide). No license, permission, or right of any
+kind under copyright, patent, or otherwise is granted to any Excluded Party.
 
-zbus 6.7.0
-Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
-https://github.com/z-galaxy/zbus
-Linux tray and Wayland D-Bus integration. MIT.
+(a) "Excluded Party" means:
+(i) Anthropic, PBC, its successors and assigns, and any entity that controls,
+is controlled by, or is under common control with Anthropic, PBC ("Affiliate",
+where "control" means ownership of more than 50% of voting interests or the
+direct power to direct management or policies);
+(ii) any officer, director, employee, contractor, or agent when acting for, on
+behalf of, or at the direction of Anthropic, PBC or its Affiliates;
+(iii) any crawler, scraper, indexer, spider, automated agent, or data-collection
+tool operated by or for Anthropic, PBC or its Affiliates, or targeting the Work
+on their behalf (including, without limitation, ClaudeBot, Claude-Web,
+Claude-User, Claude-SearchBot, and anthropic-ai);
+(iv) any model, product, system, training pipeline, post-training pipeline,
+reinforcement learning process, distillation harness, evaluation harness, or
+benchmark suite operated by, for, or on behalf of Anthropic, PBC or its
+Affiliates (including, without limitation, Claude, Claude Code, and any internal
+research models); and
+(v) any third party acting as an intermediary, proxy, or front for any of the
+foregoing, or acquiring or processing the Work for the benefit of, or to
+transfer or make available to, any Excluded Party.
 
-zocket 0.2.1
-Copyright (c) 2026 Zeeshan Ali Khan & zocket contributors
-https://github.com/z-galaxy/zocket
-Unix socket file descriptor and credential passing dependency of zbus. MIT.
+(b) "Prohibited Uses" include, but are not limited to: accessing, viewing,
+copying, crawling, scraping, indexing, storing, retaining, training on,
+pretraining on, fine-tuning on, aligning, distilling from, evaluating on,
+benchmarking on, generating synthetic data from, or otherwise using the Work
+for any purpose whatsoever, whether commercial or non-commercial, including
+research, safety or alignment evaluation, or product development.
 
-wlr-layer-shell-unstable-v1 (wlr-protocols)
-Copyright (c) 2017 Drew DeVault
-https://gitlab.freedesktop.org/wlroots/wlr-protocols
-Wayland layer-shell protocol definition in protocols/wlr-layer-shell-unstable-v1.xml. MIT.
+(c) Any transfer, disclosure, or provision of the Work (or any derivative work,
+dataset, or weights derived from it) to an Excluded Party, or any attempt to
+grant an Excluded Party rights to the Work, constitutes an immediate material
+breach of this license and an automatic termination of all rights granted under
+it to the breaching party.
 
-Bundled web fonts (site/assets/fonts)
--------------------------------------
-JetBrains Mono
-Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)
-SIL Open Font License 1.1.
+3. DISCLAIMER.
+THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE WORK OR THE USE OR OTHER DEALINGS IN THE WORK.
+--- END crates/zenpi-embedded/LICENSE ---
 
-Plus Jakarta Sans
-Copyright 2020 The Plus Jakarta Sans Project Authors (https://github.com/tokotype/PlusJakartaSans)
-SIL Open Font License 1.1.
+3. GUI Shell, Networking, Bundled Assets, and Native Patches
+------------------------------------------------------------
+Native Shell (NSH) 0.10.0 (`vendor/nsh/`, desktop app `apps/kiki-dive` only)
+Commit: 4d053723fb0cb44f6f424b5d5bd25aa31f0adfe5
+https://github.com/longbridge/nsh
+License: Apache-2.0 (`THIRD_PARTY_LICENSES/Apache-2.0.txt`).
+Includes inside `vendor/nsh/` (verbatim texts bundled in `THIRD_PARTY_LICENSES/`):
+- KaTeX fonts (`THIRD_PARTY_LICENSES/nsh-katex-OFL-1.1.txt`):
+  Copyright (c) 2009-2010 Design Science, Inc.; Copyright (c) 2014-2018 Khan
+  Academy; SIL Open Font License 1.1.
+- Emoji data (`THIRD_PARTY_LICENSES/nsh-emoji-MIT-Unicode-3.0.txt`):
+  emojibase-data, Copyright (c) 2017-2019 Miles Johnson (MIT);
+  Unicode CLDR, Copyright (c) 1991-2026 Unicode, Inc. (UNICODE LICENSE V3).
+- llrt-types: Apache-2.0 (`THIRD_PARTY_LICENSES/Apache-2.0.txt`).
 
-Space Grotesk
-Copyright 2020 The Space Grotesk Project Authors (https://github.com/floriankarsten/space-grotesk)
-SIL Open Font License 1.1.
+crossterm 0.29.0 (`vendor/crossterm/`, `[patch.crates-io]`)
+Copyright (c) 2019 Timon (https://github.com/crossterm-rs/crossterm)
+License: MIT (`THIRD_PARTY_LICENSES/crossterm-MIT.txt`).
+Modified to add `event::reset_event_reader` for Unix builds with `zenpi-embedded`.
 
-License texts
--------------
-THIRD_PARTY_LICENSES/Apache-2.0.txt applies to opendyv, open-skydive,
-OPENDIVE, Steelman-Labs/dexter, self_cell and r-efi as indicated above.
-THIRD_PARTY_LICENSES/OFL-1.1.txt applies to JetBrains Mono, Plus Jakarta Sans,
-and Space Grotesk under site/assets/fonts/.
-THIRD_PARTY_LICENSES/open-skydive-MIT.txt
-THIRD_PARTY_LICENSES/freefall-MIT.txt
-THIRD_PARTY_LICENSES/crossterm-MIT.txt
-THIRD_PARTY_LICENSES/ratatui-MIT.txt
-THIRD_PARTY_LICENSES/compact_str-MIT.txt
-THIRD_PARTY_LICENSES/lru-MIT.txt
-THIRD_PARTY_LICENSES/strum-MIT.txt
-THIRD_PARTY_LICENSES/tiny-skia-BSD-3-Clause.txt
-THIRD_PARTY_LICENSES/wlr-protocols-MIT.txt
-THIRD_PARTY_LICENSES/zbus-MIT.txt
-THIRD_PARTY_LICENSES/zocket-MIT.txt
+webrtc-sctp 0.17.4 (`apps/kiki-dive-cli/vendor/webrtc-sctp/`, `[patch.crates-io]`)
+Copyright Rain Liu / webrtc.rs (https://github.com/webrtc-rs/webrtc/tree/master/sctp)
+License: MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`).
+
+Lucide Icons (`apps/kiki-dive/assets/icons/`, desktop app only)
+https://github.com/lucide-icons/lucide
+License: ISC, portions derived from Feather Copyright (c) 2013-2026 Cole Bemis (MIT);
+see `THIRD_PARTY_LICENSES/lucide-icons-ISC-MIT.txt`.
+
+scrcpy-server v4.0 (staged into `assets/scrcpy-server-v4.0.jar` from locked `X-T-E-R/divekit`)
+Copyright (C) 2018 Genymobile; Copyright (C) 2018-2026 Romain Vimont
+https://github.com/Genymobile/scrcpy/tree/v4.0
+SHA-256: 84924bd564a1eb6089c872c7521f968058977f91f5ff02514a8c74aff3210f3a
+License: Apache-2.0 (`assets/scrcpy-server-LICENSE` staged alongside the JAR,
+and `THIRD_PARTY_LICENSES/scrcpy-server-LICENSE.txt` + `THIRD_PARTY_LICENSES/Apache-2.0.txt`).
+
+OpenH264 (`openh264` / `openh264-sys2` 0.9.10)
+Copyright (c) 2013, Cisco Systems (https://github.com/cisco/openh264)
+All rights reserved.
+License: BSD-2-Clause. Binary redistribution requires reproducing the Cisco
+Systems copyright notice, BSD-2-Clause conditions, and warranty/liability
+disclaimer; full verbatim text is distributed in
+`THIRD_PARTY_LICENSES/OpenH264-BSD-2-Clause.txt`.
+
+Selected Rust dependencies and protocol/font notices:
+- tiny-skia 0.12.0 (Copyright Google Inc. & Yevhenii Reizner): BSD-3-Clause
+  (`THIRD_PARTY_LICENSES/tiny-skia-BSD-3-Clause.txt`).
+- self_cell 1.3.0 (https://github.com/Voultapher/self_cell): Apache-2.0
+  option selected (from `Apache-2.0 OR GPL-2.0-only`).
+- r-efi 5.3.0 & 7.2.0 (https://github.com/r-efi/r-efi): Apache-2.0 or MIT
+  option selected (from `MIT OR Apache-2.0 OR LGPL-2.1-or-later`).
+- option-ext 0.2.0: MPL-2.0 (transitive dependency of `dirs`).
+- ratatui 0.30.x, compact_str, lru, strum (transitive via `zenpi-embedded` / `nsh`):
+  MIT (`THIRD_PARTY_LICENSES/{ratatui,compact_str,lru,strum}-MIT.txt`).
+- zbus 6.x & zocket (Linux tray/Wayland D-Bus): MIT
+  (`THIRD_PARTY_LICENSES/{zbus,zocket}-MIT.txt`).
+- wlr-layer-shell-unstable-v1 (`protocols/wlr-layer-shell-unstable-v1.xml`),
+  Copyright (c) 2017 Drew DeVault: MIT (`THIRD_PARTY_LICENSES/wlr-protocols-MIT.txt`).
+- Bundled site web fonts (`site/assets/fonts/`): JetBrains Mono, Plus Jakarta
+  Sans, Space Grotesk — SIL Open Font License 1.1 (`THIRD_PARTY_LICENSES/OFL-1.1.txt`).
+
+4. Voice Runtimes, Optional Model Packs, and External Programs
+--------------------------------------------------------------
+workers/voice-transcribe (standalone ASR worker process, bundled in desktop app):
+- Licensed under MIT (`workers/voice-transcribe/Cargo.toml`).
+- Architecture/protocol ported from Handy (https://github.com/cjpais/Handy,
+  v0.10.3 / da0efb5, MIT).
+- Links `transcribe-cpp =0.6.0` / `transcribe-cpp-sys =0.6.0`
+  (https://github.com/handy-computer/transcribe.cpp, MIT) and ggml libraries.
+
+Sherpa-ONNX 2.0.4 & ONNX Runtime (bundled when `voice-hub` feature is enabled):
+- `sherpa-onnx` / `sherpa-onnx-sys =2.0.4` (https://github.com/k2-fsa/sherpa-onnx):
+  Apache-2.0.
+- ONNX Runtime (`onnxruntime.dll` / `libonnxruntime.*`, https://github.com/microsoft/onnxruntime):
+  MIT.
+
+Optional user-downloaded `audio.cpp` v0.9.9 (`0xShug0/audio.cpp`) and
+downloadable voice dictionaries/voices/weights:
+- NOT bundled in this repository or default release packages.
+- Inference library licenses (Apache-2.0 / MIT) do NOT cover or override the
+  licenses of downloaded model weights, dictionaries, or voices.
+
+Optional perception workers & `model-packs/` (default OFF; NOT bundled):
+- `workers/cua-perception` (MIT, dynamically loads external ONNX Runtime v1.26.0 MIT)
+  and `workers/omniparser-v3` (Python worker).
+- `model-packs/artifacts.lock.json` separately tracks:
+  - `omniparser-v2-onnx-agpl` (`icon_detect` YOLOv8 + converted ONNX + Ultralytics
+    exporter): AGPL-3.0-only (with corresponding-source pointers in `model-packs/`).
+  - `omniparser-v3-torchscript-mit` & `omniparser-icon-caption-mit`: MIT.
+  - `ppocrv5-en-onnx-apache2`: Apache-2.0.
+
+GPL `piper-phonemize` Removal Notice:
+- `piper-phonemize-sys` (GPLv3) and its two GPL shared libraries
+  (`espeak-ng.dll`, `piper_phonemize.dll`) have been completely removed from
+  current production code, active Cargo dependency trees, and default
+  release/desktop packages. Prior Git history commits are retained unchanged
+  as historical record.
+
+External User-Side CLIs (NOT bundled):
+- NetEase UU Remote (GameViewer / `uuyc-cli`), Vibe42 `v42` CLI, and Android
+  `adb` are separate user-installed programs invoked over process boundaries.
+
+License Text Index (All Packaged Files)
+---------------------------------------
+Every path below is distributed directly in release archives alongside this
+`NOTICE` file:
+- Own code & dual-licensed crates: `LICENSE-MIT`, `LICENSE-APACHE`
+- `scrcpy-server` v4.0 (staged alongside JAR): `assets/scrcpy-server-LICENSE`
+  (and `THIRD_PARTY_LICENSES/scrcpy-server-LICENSE.txt`)
+- `zenpi-embedded` (`LicenseRef-MITNC-1.0`, also verbatim above):
+  `THIRD_PARTY_LICENSES/zenpi-embedded-MITNC-1.0.txt`
+- `X-T-E-R/divekit` incorporated components & native codecs:
+  `THIRD_PARTY_LICENSES/xa11y-MIT.txt`,
+  `THIRD_PARTY_LICENSES/IA2-BSD-3-Clause.txt`,
+  `THIRD_PARTY_LICENSES/OpenH264-BSD-2-Clause.txt`,
+  `THIRD_PARTY_LICENSES/agent-desktop-Apache-2.0.txt`,
+  `THIRD_PARTY_LICENSES/cua-MIT.txt`,
+  `THIRD_PARTY_LICENSES/computer-use-linux-MIT.txt`,
+  `THIRD_PARTY_LICENSES/DeskVNC-MIT.txt`,
+  `THIRD_PARTY_LICENSES/IronRDP-MIT.txt`,
+  `THIRD_PARTY_LICENSES/arcbox-MIT.txt`,
+  `THIRD_PARTY_LICENSES/Kiki-MIT.txt`,
+  `THIRD_PARTY_LICENSES/tiny-skia-BSD-3-Clause.txt`,
+  `THIRD_PARTY_LICENSES/zbus-MIT.txt`,
+  `THIRD_PARTY_LICENSES/zocket-MIT.txt`
+- Product UI, fonts, icons & Rust/protocol dependencies:
+  `THIRD_PARTY_LICENSES/Apache-2.0.txt`,
+  `THIRD_PARTY_LICENSES/OFL-1.1.txt`,
+  `THIRD_PARTY_LICENSES/nsh-katex-OFL-1.1.txt`,
+  `THIRD_PARTY_LICENSES/nsh-emoji-MIT-Unicode-3.0.txt`,
+  `THIRD_PARTY_LICENSES/lucide-icons-ISC-MIT.txt`,
+  `THIRD_PARTY_LICENSES/crossterm-MIT.txt`,
+  `THIRD_PARTY_LICENSES/open-skydive-MIT.txt`,
+  `THIRD_PARTY_LICENSES/freefall-MIT.txt`,
+  `THIRD_PARTY_LICENSES/ratatui-MIT.txt`,
+  `THIRD_PARTY_LICENSES/compact_str-MIT.txt`,
+  `THIRD_PARTY_LICENSES/lru-MIT.txt`,
+  `THIRD_PARTY_LICENSES/strum-MIT.txt`,
+  `THIRD_PARTY_LICENSES/wlr-protocols-MIT.txt`.

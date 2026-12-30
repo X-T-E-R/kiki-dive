@@ -81,7 +81,7 @@ const fn default_click_count() -> u8 {
 }
 
 /// JSON Schema properties of the `remote_action` tool, without target selection.
-pub(crate) fn remote_action_properties() -> Map<String, Value> {
+pub fn remote_action_properties() -> Map<String, Value> {
     let Value::Object(properties) = json!({
         "action": {
             "type": "string",
@@ -108,7 +108,7 @@ pub(crate) fn remote_action_properties() -> Map<String, Value> {
     properties
 }
 
-fn parse_remote_action(obj: &Map<String, Value>) -> Result<RemoteTargetAction, TargetError> {
+pub fn parse_remote_action(obj: &Map<String, Value>) -> Result<RemoteTargetAction, TargetError> {
     let invalid = |message: String| TargetError::InvalidArguments(message);
     let action = obj
         .get("action")
@@ -180,6 +180,121 @@ fn parse_remote_action(obj: &Map<String, Value>) -> Result<RemoteTargetAction, T
         "key_press" => RemoteTargetAction::KeyPress { key: text("key")? },
         other => return Err(invalid(format!("unsupported remote action '{other}'"))),
     })
+}
+
+/// Parses `remote_action` arguments with an optional string `target_id` in one single pass so
+/// native `DeviceRuntime`, legacy `kiki.cua.provider.v1`, and hybrid runners enforce identical
+/// field validation and never parse the action payload twice.
+pub fn parse_remote_action_with_target(
+    obj: &Map<String, Value>,
+) -> Result<(Option<String>, RemoteTargetAction), TargetError> {
+    let target_id = match obj.get("target_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Some(_) => {
+            return Err(TargetError::InvalidArguments(
+                "field 'target_id' must be a string".to_owned(),
+            ));
+        }
+    };
+    let mut forwarded = obj.clone();
+    forwarded.remove("target_id");
+    let action = parse_remote_action(&forwarded)?;
+    Ok((target_id, action))
+}
+
+/// Single authoritative tool descriptor set for remote computer runners (shared by
+/// `UuRemoteFleetRunner` and `UnifiedRemoteTargetRunner`).
+#[must_use]
+pub fn remote_tool_descriptors(
+    observe_only: bool,
+    expose_takeover: bool,
+) -> Vec<TargetToolDescriptor> {
+    let mut action_properties = remote_action_properties();
+    action_properties.insert(
+        "target_id".to_owned(),
+        json!({ "type": "string", "description": "Optional remote session id." }),
+    );
+    let mut tools = vec![
+        TargetToolDescriptor {
+            name: crate::uu_remote::REMOTE_TARGETS_TOOL.to_owned(),
+            description: "List live remote computer sessions (UU Remote, Proxmox VM, VNC, V42)."
+                .to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+            read_only: true,
+            target_kind: TargetKind::RemoteDesktop,
+        },
+        TargetToolDescriptor {
+            name: REMOTE_INSPECT_TOOL.to_owned(),
+            description:
+                "Inspect live online, human-takeover, or offline state of a remote computer target."
+                    .to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "target_id": { "type": "string", "description": "Optional remote session id (e.g. uu:<hwnd>, pve:<host>:<vmid>, vnc:<host>:<port>)." }
+                },
+                "additionalProperties": false
+            }),
+            read_only: true,
+            target_kind: TargetKind::RemoteDesktop,
+        },
+        TargetToolDescriptor {
+            name: REMOTE_OBSERVE_TOOL.to_owned(),
+            description:
+                "Capture a screenshot observation from a remote computer session without sending input."
+                    .to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "target_id": { "type": "string", "description": "Optional remote session id." }
+                },
+                "additionalProperties": false
+            }),
+            read_only: true,
+            target_kind: TargetKind::RemoteDesktop,
+        },
+    ];
+    if !observe_only {
+        tools.push(TargetToolDescriptor {
+            name: REMOTE_ACTION_TOOL.to_owned(),
+            description: "Execute a control action on a remote computer session. Fails closed on human takeover or offline state without falling back to local desktop.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": action_properties,
+                "required": ["action"],
+                "additionalProperties": false
+            }),
+            read_only: false,
+            target_kind: TargetKind::RemoteDesktop,
+        });
+    }
+    if expose_takeover {
+        tools.push(TargetToolDescriptor {
+            name: crate::uu_remote::REMOTE_TAKEOVER_TOOL.to_owned(),
+            description: "Hand a remote computer session over to the person using it. Only that person can end the takeover.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "target_id": { "type": "string", "description": "Remote session id." },
+                    "active": { "type": "boolean", "enum": [true], "description": "Always true: hand control to the person." },
+                    "reason": { "type": "string", "description": "Optional takeover reason." }
+                },
+                "required": ["target_id", "active"],
+                "additionalProperties": false
+            }),
+            read_only: false,
+            target_kind: TargetKind::RemoteDesktop,
+        });
+    }
+    tools
 }
 
 impl RemoteTargetAction {

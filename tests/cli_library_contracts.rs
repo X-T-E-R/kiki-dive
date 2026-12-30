@@ -1,8 +1,8 @@
 //! Library-level CLI exit code, JSON output, and IPC error-mapping contracts
-//! retained for the active `deskdive::cli` surface used by `apps/rust-cua`.
+//! retained for the active `kiki_dive_runtime::cli` surface used by `apps/kiki-dive-cli`.
 
 mod cli_shared_contracts {
-    use deskdive::{
+    use kiki_dive_runtime::{
         cli::{ExitStatusCode, ipc_error_exit, ipc_output, machine_error, write_json},
         daemon::IpcResponse,
     };
@@ -24,7 +24,7 @@ mod cli_shared_contracts {
     #[test]
     fn ipc_output_maps_io_and_recording_errors_to_exit_codes() {
         use ExitStatusCode::{Blocked, Config, Runtime, Unavailable, Usage};
-        use deskdive::recording::{RecordingError, RecordingErrorCode::*};
+        use kiki_dive_runtime::recording::{RecordingError, RecordingErrorCode::*};
 
         assert_eq!(
             ipc_output(Err(io::Error::from(io::ErrorKind::TimedOut))),
@@ -44,7 +44,7 @@ mod cli_shared_contracts {
             (NoFfmpeg, "no_ffmpeg", Unavailable),
             (CleanUnsupported, "clean_unsupported", Unavailable),
             (
-                deskdive::recording::RecordingErrorCode::Unavailable,
+                kiki_dive_runtime::recording::RecordingErrorCode::Unavailable,
                 "unavailable",
                 Unavailable,
             ),

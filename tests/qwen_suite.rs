@@ -1,5 +1,5 @@
 //! End-to-end DashScope wire tests over loopback.
-use deskdive::{
+use kiki_dive_runtime::{
     control::{Action, BlockOutcome, ExecutionMode, ResultMsg, Update},
     desktop::{Observation, Rect},
     frame::FrameDelivery,
@@ -75,7 +75,7 @@ async fn handshake(listener: &TcpListener) -> (Socket, Value) {
 struct Client {
     brain: Arc<dyn Brain>,
     input: UnboundedSender<BrainInput>,
-    events: UnboundedReceiver<Result<BrainEvent, deskdive::models::ModelError>>,
+    events: UnboundedReceiver<Result<BrainEvent, kiki_dive_runtime::models::ModelError>>,
 }
 impl Client {
     fn open(listener: &TcpListener, mode: ExecutionMode) -> Self {
@@ -326,7 +326,7 @@ async fn guide_rejects_actuation_and_returns_structured_results_before_rotation(
 
 #[tokio::test]
 async fn tool_response_completion_cannot_retire_the_follow_up_and_retirement_forgets_memory() {
-    use deskdive::{
+    use kiki_dive_runtime::{
         config::EpochSnapshot,
         models::brain::history::{AnchorKind, PinnedAnchors},
     };
@@ -837,7 +837,7 @@ async fn incompatible_turn_detection_is_a_protocol_error() {
         .await;
         assert!(matches!(
             client.events.next().await,
-            Some(Err(deskdive::models::ModelError::Protocol(_)))
+            Some(Err(kiki_dive_runtime::models::ModelError::Protocol(_)))
         ));
     }
 }
@@ -945,7 +945,7 @@ async fn budget_rotation_keeps_completed_text_and_tool_outcomes_only() {
 
 #[tokio::test]
 async fn dashscope_text_turn_sends_the_screen_before_each_response() {
-    use deskdive::{control::Evidence, models::Verdict};
+    use kiki_dive_runtime::{control::Evidence, models::Verdict};
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut client = Client::open(&listener, ExecutionMode::Standard);

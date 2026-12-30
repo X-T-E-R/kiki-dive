@@ -2,7 +2,7 @@
 
 use std::{cell::Cell, pin::Pin, rc::Rc};
 
-use deskdive::config::{TargetDeviceConfig, TargetDeviceKind};
+use kiki_dive_runtime::config::{TargetDeviceConfig, TargetDeviceKind};
 use kiki_desktop_core::commands::{
     self, CrossTargetsProbeDto, DaemonLifecycleState, DeviceReadiness, TargetKind, UuRemoteProbeDto,
 };

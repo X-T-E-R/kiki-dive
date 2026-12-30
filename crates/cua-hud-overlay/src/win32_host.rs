@@ -181,6 +181,6 @@ pub fn create_layered_hud_hwnd(
 }
 
 #[must_use]
-pub fn default_scheduler_for(config: &cua_contract::InputFeedbackConfig) -> RefreshScheduler {
+pub fn default_scheduler_for(config: &divekit_contract::InputFeedbackConfig) -> RefreshScheduler {
     RefreshScheduler::new(config.refresh_mode, None)
 }

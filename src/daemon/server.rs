@@ -19,6 +19,7 @@ use crate::{
     recording::{RecordingController, RecordingError, RecordingErrorCode},
     telemetry::JsonlLedger,
 };
+use divekit_contract::DomainArbiter;
 use futures::StreamExt;
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
@@ -47,7 +48,7 @@ pub struct DeliverySessionGrant {
     pub channel: cua_brain::catalog::ToolChannel,
     pub capabilities: BTreeSet<cua_brain::catalog::ToolCapability>,
     pub is_root_session: bool,
-    pub epoch: cua_contract::ExecutionEpoch,
+    pub epoch: divekit_contract::ExecutionEpoch,
 }
 
 #[derive(Clone)]
@@ -83,8 +84,8 @@ struct Resident {
     /// Fallback terminal settlement receipts kept in memory if SQLite settlement persistence fails (R4-02).
     failed_settlements:
         std::sync::Mutex<std::collections::HashMap<uuid::Uuid, operator_v2::FailedSettlementRecord>>,
-    domain_arbiter: Arc<dyn cua_contract::DomainArbiter>,
-    core_lease_domains: Arc<std::sync::Mutex<std::collections::HashMap<cua_contract::GrantId, jobs::DomainGrantGuard>>>,
+    domain_arbiter: Arc<divekit_contract::UnifiedDomainArbiter>,
+    core_lease_domains: Arc<std::sync::Mutex<std::collections::HashMap<divekit_contract::GrantId, jobs::CoreLeaseDomain>>>,
     on_config_applied: std::sync::Mutex<Option<Arc<dyn Fn(&AppConfig) + Send + Sync>>>,
     on_coexistence_changed:
         std::sync::Mutex<Option<Arc<dyn Fn(crate::control::CoexistencePolicy) + Send + Sync>>>,
@@ -361,7 +362,7 @@ impl DaemonServer {
             operator_session_locks: Default::default(),
             inflight_submissions: Default::default(),
             failed_settlements: Default::default(),
-            domain_arbiter: Arc::new(cua_contract::UnifiedDomainArbiter::new()),
+            domain_arbiter: Arc::new(divekit_contract::UnifiedDomainArbiter::new()),
             core_lease_domains: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             on_config_applied: std::sync::Mutex::new(None),
             on_coexistence_changed: std::sync::Mutex::new(None),
@@ -479,12 +480,11 @@ impl DaemonServer {
         )
     }
 
-    /// Attach a shared [`cua_contract::DomainArbiter`] (such as `cua-devices`'s
-    /// `UnifiedDomainArbiter`) before cloning/sharing the server so Form B
+    /// Attach the shared [`divekit_contract::UnifiedDomainArbiter`] before cloning the server so Form B
     /// Operator/Uplink and `DeviceRuntime` share one physical write authority.
     pub fn with_domain_arbiter(
         mut self,
-        arbiter: Arc<dyn cua_contract::DomainArbiter>,
+        arbiter: Arc<divekit_contract::UnifiedDomainArbiter>,
     ) -> Self {
         Arc::get_mut(&mut self.0)
             .expect("attach domain arbiter before sharing the server")
@@ -505,17 +505,17 @@ impl DaemonServer {
         let arbiter = Arc::clone(&self.0.domain_arbiter);
         self.control()
             .set_external_local_write_active(Arc::new(move || {
-                arbiter.has_active_write(&cua_contract::PhysicalDomainKey::Local)
+                arbiter.has_active_write(&divekit_contract::PhysicalDomainKey::Local)
             }));
     }
 
     #[must_use]
-    pub fn domain_arbiter(&self) -> Arc<dyn cua_contract::DomainArbiter> {
-        Arc::clone(&self.0.domain_arbiter)
+    pub fn domain_arbiter(&self) -> Arc<dyn divekit_contract::DomainArbiter> {
+        self.0.domain_arbiter.clone()
     }
 
     /// Subscribe the daemon to high-priority revocation events (human takeover /
-    /// emergency stop) from the mounted [`cua_contract::DomainArbiter`] using a
+    /// emergency stop) from the mounted [`divekit_contract::DomainArbiter`] using a
     /// weak back-reference. Call after all `.with_*` builder methods complete.
     pub fn install_domain_revocation_hook(&self) {
         let weak = Arc::downgrade(&self.0);
@@ -538,7 +538,7 @@ impl DaemonServer {
             }));
     }
 
-    /// Advertise the mounted `cua-devices` sub-endpoint on [`DaemonStatus`].
+    /// Advertise the mounted `divekit-devices` sub-endpoint on [`DaemonStatus`].
     pub fn set_device_ipc_info(&self, info: DeviceIpcAdvertisedInfo) {
         *self
             .0
@@ -582,8 +582,8 @@ impl DaemonServer {
     pub(super) async fn try_acquire_domain_with_reclaim(
         &self,
         owner_id: &str,
-        reservations: &[cua_contract::DomainReservation],
-    ) -> Result<cua_contract::ReservationReceipt, Vec<cua_contract::DomainConflict>> {
+        reservations: &[divekit_contract::DomainReservation],
+    ) -> Result<divekit_contract::ReservationReceipt, Vec<divekit_contract::DomainConflict>> {
         match self.0.domain_arbiter.try_acquire(owner_id, reservations) {
             Ok(receipt) => Ok(receipt),
             Err(conflicts) if conflicts.iter().any(|c| c.holder_id.starts_with("core:")) => {
@@ -814,8 +814,8 @@ impl DaemonServer {
                 rt.is_speech_text_routed(sc).then(|| {
                     (
                         sc,
-                        rt.effective_binding(sc, cua_contract::voice_hub::VoiceSlot::Asr),
-                        rt.effective_binding(sc, cua_contract::voice_hub::VoiceSlot::Refiner),
+                        rt.effective_binding(sc, kiki_dive_contract::voice_hub::VoiceSlot::Asr),
+                        rt.effective_binding(sc, kiki_dive_contract::voice_hub::VoiceSlot::Refiner),
                         rt.effective_mic_route(sc),
                     )
                 })
@@ -896,7 +896,7 @@ impl DaemonServer {
             if matches!(plan.speech, crate::models::SpeechPlan::VoiceHub)
                 && let Some(ref rt) = voice_runtime
             {
-                models.speech = rt.speech_adapter(cua_contract::voice_hub::VoiceScope::All);
+                models.speech = rt.speech_adapter(kiki_dive_contract::voice_hub::VoiceScope::All);
             }
             let speech =
                 crate::models::speech::with_eot(models.speech, cfg.control.speech_eot.as_ref())?;
@@ -1016,7 +1016,7 @@ impl DaemonServer {
     pub async fn set_assistant_power(
         &self,
         active: bool,
-        mic_mode: Option<cua_contract::MicMode>,
+        mic_mode: Option<kiki_dive_contract::MicMode>,
         system_audio: Option<bool>,
         enable_byok_background: bool,
     ) -> Result<(), String> {
@@ -1035,9 +1035,9 @@ impl DaemonServer {
             + 1;
         #[cfg(feature = "voice-hub")]
         let active_scope = if enable_byok_background {
-            cua_contract::voice_hub::VoiceScope::Chat
+            kiki_dive_contract::voice_hub::VoiceScope::Chat
         } else {
-            cua_contract::voice_hub::VoiceScope::Skydive
+            kiki_dive_contract::voice_hub::VoiceScope::Skydive
         };
         #[cfg(feature = "voice-hub")]
         if let Some(ref rt) = self.0.voice_runtime {
@@ -1088,7 +1088,7 @@ impl DaemonServer {
                 delivery.duplex_gate().set_mic_mode(eff_mic);
                 delivery.duplex_gate().set_authorizations(
                     true,
-                    eff_mic != cua_contract::MicMode::Off,
+                    eff_mic != kiki_dive_contract::MicMode::Off,
                     eff_sys,
                 );
             } else {
@@ -1235,7 +1235,7 @@ impl DaemonServer {
     /// left, `B0-3`).
     pub async fn request_voice_apply_cancellable(
         &self,
-        payload: cua_contract::voice_hub::DaemonVoiceApplyPayload,
+        payload: kiki_dive_contract::voice_hub::DaemonVoiceApplyPayload,
         cancel: tokio_util::sync::CancellationToken,
     ) -> IpcResponse {
         #[cfg(feature = "voice-hub")]
@@ -1259,7 +1259,7 @@ impl DaemonServer {
             return match apply_res {
                 Ok(mut res) => {
                     if !cancel.is_cancelled()
-                        && res.status != cua_contract::voice_hub::SelectVoiceStatus::Reverted
+                        && res.status != kiki_dive_contract::voice_hub::SelectVoiceStatus::Reverted
                     {
                         let power_active = self.is_assistant_power_active();
                         let active_scope = rt.active_scope();
@@ -1270,7 +1270,7 @@ impl DaemonServer {
                                 .set_mic_route_speech_text(speech_text && power_active);
                         }
                         if power_active {
-                            if active_scope == cua_contract::voice_hub::VoiceScope::Skydive
+                            if active_scope == kiki_dive_contract::voice_hub::VoiceScope::Skydive
                                 && !speech_text
                             {
                                 let _ = self
@@ -1280,14 +1280,14 @@ impl DaemonServer {
                             }
                             if matches!(
                                 applied_slot,
-                                cua_contract::voice_hub::VoiceSlot::Asr
-                                    | cua_contract::voice_hub::VoiceSlot::Refiner
-                            ) && (active_scope == cua_contract::voice_hub::VoiceScope::Chat
+                                kiki_dive_contract::voice_hub::VoiceSlot::Asr
+                                    | kiki_dive_contract::voice_hub::VoiceSlot::Refiner
+                            ) && (active_scope == kiki_dive_contract::voice_hub::VoiceScope::Chat
                                 || speech_text)
                             {
                                 if let Err(reason) = self.rebind_from_disk().await {
                                     res.error.get_or_insert_with(|| {
-                                        cua_contract::voice_hub::VoiceError::new(
+                                        kiki_dive_contract::voice_hub::VoiceError::new(
                                             "voice_rebind_failed",
                                             "select",
                                             format!("语音引擎已选好，但未能切换正在进行的监听：{reason}"),
@@ -1296,7 +1296,7 @@ impl DaemonServer {
                                     });
                                 }
                             }
-                            if active_scope == cua_contract::voice_hub::VoiceScope::Skydive
+                            if active_scope == kiki_dive_contract::voice_hub::VoiceScope::Skydive
                                 && speech_text
                             {
                                 let _ = self
@@ -1316,7 +1316,7 @@ impl DaemonServer {
         }
         #[cfg(not(feature = "voice-hub"))]
         let _ = (payload, cancel);
-        IpcResponse::VoiceError(cua_contract::voice_hub::VoiceError::new(
+        IpcResponse::VoiceError(kiki_dive_contract::voice_hub::VoiceError::new(
             "unsupported_host",
             "select",
             "当前守护服务不支持此引擎",
@@ -1324,21 +1324,21 @@ impl DaemonServer {
         ))
     }
 
-    pub fn capabilities(&self) -> cua_contract::ServiceCapabilities {
-        cua_contract::ServiceCapabilities {
+    pub fn capabilities(&self) -> divekit_contract::ServiceCapabilities {
+        divekit_contract::ServiceCapabilities {
             ego_v1: self.0.browser.get().is_some(),
             desktop_batch: true,
             observe_view: true,
         }
     }
 
-    pub fn route_info(&self) -> cua_contract::ResidentRouteInfo {
+    pub fn route_info(&self) -> divekit_contract::ResidentRouteInfo {
         self.route().info.clone()
     }
 
     /// Overrides the sanitized resident route identity advertised over
     /// `CoreIpcResponse::Status` before sharing the server.
-    pub fn with_route_info(mut self, mut route: cua_contract::ResidentRouteInfo) -> Self {
+    pub fn with_route_info(mut self, mut route: divekit_contract::ResidentRouteInfo) -> Self {
         route.endpoint = route.endpoint.as_deref().and_then(sanitize_endpoint);
         Arc::get_mut(&mut self.0).expect("attach route info before sharing the server");
         self.route().info = route;
@@ -1442,7 +1442,7 @@ impl DaemonServer {
         if let Some(ref rt) = resident.voice_runtime {
             let del_for_unload = Arc::clone(&delivery);
             rt.set_slot_unload_hook(Arc::new(move |_scope, slot| {
-                if slot == cua_contract::voice_hub::VoiceSlot::Tts {
+                if slot == kiki_dive_contract::voice_hub::VoiceSlot::Tts {
                     del_for_unload.barge_in_all_sync();
                 }
             }));
@@ -2078,22 +2078,94 @@ impl DaemonServer {
         self.dispatch(request).await.unwrap_or_else(Into::into)
     }
 
+    async fn borrow_operator_domain(
+        &self,
+        holder: &divekit_contract::ClientIdentity,
+        peer_pid: Option<u32>,
+        domains: &[divekit_contract::PhysicalDomainKey],
+    ) -> Option<divekit_contract::ArbiterCancelToken> {
+        // Only the transport knows the peer PID. A client-supplied PID or task UUID alone
+        // is not proof that the request came from this daemon's running engine.
+        if peer_pid != Some(std::process::id())
+            || holder.pid != peer_pid
+            || holder.owner != GrantOwner::Cli
+        {
+            return None;
+        }
+        let task = JobRef(holder.client_id.strip_prefix("operator:")?.parse().ok()?);
+        let ops = self.0.operators.lock().await;
+        let job = ops.active.get(&task)?;
+        if job.cancelling || job.cancel.is_cancelled() {
+            return None;
+        }
+        job.domain_guard
+            .as_ref()?
+            .borrow_for_operator(&holder.client_id, domains)
+    }
+
+    fn track_core_lease(
+        &self,
+        lease: &divekit_contract::LeaseToken,
+        domain: jobs::CoreLeaseDomain,
+    ) -> bool {
+        let borrowed = match &domain {
+            jobs::CoreLeaseDomain::Operator(token) => Some(token.clone()),
+            jobs::CoreLeaseDomain::Owned(_) => None,
+        };
+        let id = lease.lease_id;
+        self.0
+            .core_lease_domains
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, domain);
+        let Some(token) = borrowed else { return true };
+
+        // Release even TTL-less inner leases when the exact outer grant ends. Register
+        // after insertion: on_cancel fires inline if revocation raced Core admission.
+        let weak = Arc::downgrade(&self.0);
+        let rt = tokio::runtime::Handle::current();
+        let holder = lease.holder.clone();
+        token.on_cancel(move || {
+            let Some(resident) = weak.upgrade() else { return };
+            let removed = resident
+                .core_lease_domains
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+            if removed.is_some() {
+                rt.spawn(async move {
+                    let _ = DaemonServer(resident).control().release_lease(id, holder).await;
+                });
+            }
+        });
+        !token.is_cancelled()
+    }
+
+    fn core_lease_valid(&self, id: divekit_contract::GrantId, peer_pid: Option<u32>) -> bool {
+        self.0
+            .core_lease_domains
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .is_some_and(|domain| domain.valid_for_peer(peer_pid))
+    }
+
     /// Dispatches a model-free `CoreIpcRequest` directly onto this server's
     /// single production `Owner`, sharing `Authority`, `CoexistencePolicy`,
     /// execution queue, and `DesktopCore` with Form B clients.
     pub async fn core_request(
         &self,
-        request: cua_contract::CoreIpcRequest,
-    ) -> cua_contract::CoreIpcResponse {
+        request: divekit_contract::CoreIpcRequest,
+    ) -> divekit_contract::CoreIpcResponse {
         self.core_request_with_peer_pid(request, None).await
     }
 
     pub(crate) async fn core_request_with_peer_pid(
         &self,
-        request: cua_contract::CoreIpcRequest,
+        request: divekit_contract::CoreIpcRequest,
         peer_pid: Option<u32>,
-    ) -> cua_contract::CoreIpcResponse {
-        use cua_contract::{
+    ) -> divekit_contract::CoreIpcResponse {
+        use divekit_contract::{
             CoreIpcRequest, CoreIpcResponse, ExecutionReceipt, IpcErrorCode,
         };
         let control = self.control();
@@ -2154,10 +2226,10 @@ impl DaemonServer {
                 };
                 let frame = obs.frame.clone();
                 let encoded = tokio::task::spawn_blocking(move || {
-                    crate::frame::encode_jpeg_rgba(
+                    divekit_frame::encode_jpeg_rgba(
                         frame.as_ref(),
-                        cua_contract::DEFAULT_JPEG_QUALITY,
-                        cua_contract::JpegSubsampling::S444,
+                        divekit_contract::DEFAULT_JPEG_QUALITY,
+                        divekit_contract::JpegSubsampling::S444,
                     )
                 })
                 .await;
@@ -2196,13 +2268,17 @@ impl DaemonServer {
                 // either ride on a lease already admitted into `domain_arbiter` or
                 // acquire a transient `Local` write guard from `domain_arbiter`.
                 let _transient_guard = if crate::control::desktop_ops::direct_is_mutating(&request) {
-                    let already_admitted = lease.as_ref().is_some_and(|l| {
-                        self.0
-                            .core_lease_domains
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .contains_key(&l.lease_id)
-                    });
+                    let already_admitted = lease
+                        .as_ref()
+                        .is_some_and(|l| self.core_lease_valid(l.lease_id, peer_pid));
+                    if !already_admitted
+                        && lease.as_ref().is_some_and(|l| l.holder.client_id.starts_with("operator:"))
+                    {
+                        return CoreIpcResponse::Error {
+                            code: IpcErrorCode::LeaseInvalid,
+                            message: "Operator lease is not active for this peer".into(),
+                        };
+                    }
                     if !already_admitted {
                         let holder = match lease.as_ref() {
                             Some(l) => format!("core-direct:{}", l.holder.client_id),
@@ -2211,8 +2287,8 @@ impl DaemonServer {
                         match self
                             .try_acquire_domain_with_reclaim(
                                 &holder,
-                                &[cua_contract::DomainReservation::write(
-                                    cua_contract::PhysicalDomainKey::Local,
+                                &[divekit_contract::DomainReservation::write(
+                                    divekit_contract::PhysicalDomainKey::Local,
                                 )],
                             )
                             .await
@@ -2220,7 +2296,7 @@ impl DaemonServer {
                             Ok(receipt) => Some(jobs::DomainGrantGuard::new(
                                 receipt.grant_id,
                                 holder,
-                                vec![cua_contract::PhysicalDomainKey::Local],
+                                vec![divekit_contract::PhysicalDomainKey::Local],
                                 Arc::clone(&self.0.domain_arbiter),
                             )),
                             Err(_) => {
@@ -2247,41 +2323,32 @@ impl DaemonServer {
             } => {
                 // Single physical write authority: reserve physical domain(s) in the
                 // shared `DomainArbiter` BEFORE granting a Core lease.
-                let write_domains = cua_contract::canonical_domains_for_target(domain.as_str());
-                let reservations: Vec<cua_contract::DomainReservation> = if write_domains.is_empty()
-                {
-                    vec![cua_contract::DomainReservation::write(
-                        cua_contract::PhysicalDomainKey::Local,
-                    )]
+                let mut domains = divekit_contract::canonical_domains_for_target(domain.as_str());
+                if domains.is_empty() {
+                    domains.push(divekit_contract::PhysicalDomainKey::Local);
+                }
+                let domain_guard = if holder.client_id.starts_with("operator:") {
+                    let Some(token) = self.borrow_operator_domain(&holder, peer_pid, &domains).await else {
+                        return CoreIpcResponse::Busy { owner: GrantOwner::Cli };
+                    };
+                    jobs::CoreLeaseDomain::Operator(token)
                 } else {
-                    write_domains
+                    let reservations: Vec<_> = domains
                         .iter()
                         .cloned()
-                        .map(cua_contract::DomainReservation::write)
-                        .collect()
+                        .map(divekit_contract::DomainReservation::write)
+                        .collect();
+                    let owner = format!("core:{}", holder.client_id);
+                    let Ok(receipt) = self.try_acquire_domain_with_reclaim(&owner, &reservations).await else {
+                        return CoreIpcResponse::Busy { owner: GrantOwner::Cli };
+                    };
+                    jobs::CoreLeaseDomain::Owned(jobs::DomainGrantGuard::new(
+                        receipt.grant_id,
+                        owner,
+                        domains,
+                        Arc::clone(&self.0.domain_arbiter),
+                    ))
                 };
-                let effective_domains: Vec<cua_contract::PhysicalDomainKey> = reservations
-                    .iter()
-                    .map(|r| r.key.clone())
-                    .collect();
-                let arbiter_holder = format!("core:{}", holder.client_id);
-                let domain_receipt = match self
-                    .try_acquire_domain_with_reclaim(&arbiter_holder, &reservations)
-                    .await
-                {
-                    Ok(receipt) => receipt,
-                    Err(_) => {
-                        return CoreIpcResponse::Busy {
-                            owner: GrantOwner::Cli,
-                        };
-                    }
-                };
-                let domain_guard = jobs::DomainGrantGuard::new(
-                    domain_receipt.grant_id,
-                    arbiter_holder,
-                    effective_domains,
-                    Arc::clone(&self.0.domain_arbiter),
-                );
                 match control
                     .acquire_lease_with_peer_pid(
                         holder,
@@ -2292,18 +2359,26 @@ impl DaemonServer {
                     .await
                 {
                     Ok(Ok(lease)) => {
-                        self.0
-                            .core_lease_domains
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(lease.lease_id, domain_guard);
-                        CoreIpcResponse::LeaseGranted(lease)
+                        if self.track_core_lease(&lease, domain_guard) {
+                            CoreIpcResponse::LeaseGranted(lease)
+                        } else {
+                            CoreIpcResponse::Error {
+                                code: IpcErrorCode::LeaseInvalid,
+                                message: "Operator grant was revoked during lease acquisition".into(),
+                            }
+                        }
                     }
                     Ok(Err(owner)) => CoreIpcResponse::Busy { owner },
                     Err(error) => form_b_control_error_to_core(error),
                 }
             }
             CoreIpcRequest::ReleaseLease { lease_id, holder } => {
+                if holder.client_id.starts_with("operator:") && peer_pid != Some(std::process::id()) {
+                    return CoreIpcResponse::Error {
+                        code: IpcErrorCode::LeaseInvalid,
+                        message: "Operator lease belongs to another peer".into(),
+                    };
+                }
                 // F01: Validate and release in Core FIRST. Only remove/drop the shared
                 // physical domain guard when Core genuinely released the lease (never on
                 // holder_mismatch or lease_invalid).
@@ -2330,13 +2405,8 @@ impl DaemonServer {
                 envelope,
                 action,
             } => {
-                if !matches!(action, cua_contract::CoreAction::Stop) {
-                    let still_valid = self
-                        .0
-                        .core_lease_domains
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .contains_key(&lease.lease_id);
+                if !matches!(action, divekit_contract::CoreAction::Stop) {
+                    let still_valid = self.core_lease_valid(lease.lease_id, peer_pid);
                     if !still_valid {
                         return CoreIpcResponse::Error {
                             code: IpcErrorCode::LeaseInvalid,
@@ -2545,8 +2615,8 @@ impl DaemonServer {
                     match self
                         .try_acquire_domain_with_reclaim(
                             &holder,
-                            &[cua_contract::DomainReservation::write(
-                                cua_contract::PhysicalDomainKey::Local,
+                            &[divekit_contract::DomainReservation::write(
+                                divekit_contract::PhysicalDomainKey::Local,
                             )],
                         )
                         .await
@@ -2554,7 +2624,7 @@ impl DaemonServer {
                         Ok(receipt) => Some(jobs::DomainGrantGuard::new(
                             receipt.grant_id,
                             holder,
-                            vec![cua_contract::PhysicalDomainKey::Local],
+                            vec![divekit_contract::PhysicalDomainKey::Local],
                             Arc::clone(&self.0.domain_arbiter),
                         )),
                         Err(conflicts) => {
@@ -2912,12 +2982,12 @@ impl DaemonServer {
                         &store,
                         &resolved.effective,
                         self.0.voice_runtime.as_ref(),
-                        cua_contract::voice_hub::VoiceScope::All,
+                        kiki_dive_contract::voice_hub::VoiceScope::All,
                     );
                 #[cfg(not(feature = "voice-hub"))]
                 let (synth, tts_req) =
                     crate::models::tts::build_tts_backend(&app, &store, &resolved.effective);
-                let degraded = resolved.effective.mode != cua_contract::DeliveryMode::TextOnly
+                let degraded = resolved.effective.mode != kiki_dive_contract::DeliveryMode::TextOnly
                     && tts_req.backend != resolved.effective.tts.backend;
                 delivery.update_config(resolved.effective.clone(), tts_req, Some(synth));
                 if degraded {
@@ -2996,7 +3066,7 @@ impl DaemonServer {
                 delivery.duplex_gate().apply_config(&resolved, true);
                 delivery.duplex_gate().set_authorizations(
                     powered_on,
-                    powered_on && resolved.mic_mode != cua_contract::MicMode::Off,
+                    powered_on && resolved.mic_mode != kiki_dive_contract::MicMode::Off,
                     powered_on && resolved.system_audio,
                 );
                 delivery.set_duplex_timings(
@@ -3110,7 +3180,7 @@ impl DaemonServer {
                     return Ok(IpcResponse::VoiceState(rt.snapshot()));
                 }
                 return Ok(IpcResponse::VoiceError(
-                    cua_contract::voice_hub::VoiceError::new(
+                    kiki_dive_contract::voice_hub::VoiceError::new(
                         "unsupported_host",
                         "ipc",
                         "当前守护服务不支持此引擎",
@@ -3138,11 +3208,11 @@ impl DaemonServer {
                     // Chat uses its own independent ASR) must never interrupt active listening.
                     let active_scope = rt.active_scope();
                     let borrowed_asr_scope =
-                        rt.resolve_slot_scope(active_scope, cua_contract::voice_hub::VoiceSlot::Asr);
-                    let affects_active_listener = slot == cua_contract::voice_hub::VoiceSlot::Asr
+                        rt.resolve_slot_scope(active_scope, kiki_dive_contract::voice_hub::VoiceSlot::Asr);
+                    let affects_active_listener = slot == kiki_dive_contract::voice_hub::VoiceSlot::Asr
                         && req_scope == borrowed_asr_scope;
                     if affects_active_listener
-                        && action == cua_contract::voice_hub::VoiceResidencyAction::Unload
+                        && action == kiki_dive_contract::voice_hub::VoiceResidencyAction::Unload
                     {
                         // Drop the Owner's active speech stream BEFORE draining slot leases so
                         // `VoiceHubSpeech`'s `SlotLeaseGuard` releases immediately (`B0-3`).
@@ -3158,12 +3228,12 @@ impl DaemonServer {
                         Ok(mut res) => {
                             if affects_active_listener {
                                 match action {
-                                    cua_contract::voice_hub::VoiceResidencyAction::Unload => {
+                                    kiki_dive_contract::voice_hub::VoiceResidencyAction::Unload => {
                                         if res.confirmed {
                                             let _ = self.control().stop_speech_listening().await;
                                         }
                                     }
-                                    cua_contract::voice_hub::VoiceResidencyAction::Resume => {
+                                    kiki_dive_contract::voice_hub::VoiceResidencyAction::Resume => {
                                         if res.confirmed && self.is_assistant_power_active() {
                                             let active_scope = rt.active_scope();
                                             let speech_text = rt.is_speech_text_routed(active_scope);
@@ -3175,16 +3245,16 @@ impl DaemonServer {
                                             let wants_listen = !matches!(
                                                 rt.effective_binding(
                                                     active_scope,
-                                                    cua_contract::voice_hub::VoiceSlot::Asr
+                                                    kiki_dive_contract::voice_hub::VoiceSlot::Asr
                                                 ),
-                                                cua_contract::voice_hub::VoiceBinding::Disabled
-                                                    | cua_contract::voice_hub::VoiceBinding::NativeEngine
+                                                kiki_dive_contract::voice_hub::VoiceBinding::Disabled
+                                                    | kiki_dive_contract::voice_hub::VoiceBinding::NativeEngine
                                             ) && (active_scope
-                                                == cua_contract::voice_hub::VoiceScope::Chat
+                                                == kiki_dive_contract::voice_hub::VoiceScope::Chat
                                                 || speech_text);
                                             if wants_listen {
                                                 if active_scope
-                                                    == cua_contract::voice_hub::VoiceScope::Skydive
+                                                    == kiki_dive_contract::voice_hub::VoiceScope::Skydive
                                                 {
                                                     let _ = self
                                                         .control()
@@ -3206,7 +3276,7 @@ impl DaemonServer {
                                                         .unwrap_or(false);
                                                 }
                                                 if !listening {
-                                                    let err = cua_contract::voice_hub::VoiceError::new(
+                                                    let err = kiki_dive_contract::voice_hub::VoiceError::new(
                                                         "resume_listen_failed",
                                                         "residency",
                                                         match reason {
@@ -3217,14 +3287,14 @@ impl DaemonServer {
                                                     );
                                                     res.confirmed = false;
                                                     res.slot_state.phase =
-                                                        cua_contract::voice_hub::VoiceSlotPhase::Paused;
+                                                        kiki_dive_contract::voice_hub::VoiceSlotPhase::Paused;
                                                     res.slot_state.error = Some(err.clone());
                                                     res.error = Some(err);
                                                 }
                                             }
                                         }
                                     }
-                                    cua_contract::voice_hub::VoiceResidencyAction::SetTtl => {}
+                                    kiki_dive_contract::voice_hub::VoiceResidencyAction::SetTtl => {}
                                 }
                             }
                             Ok(IpcResponse::VoiceResidencyResult(res))
@@ -3235,7 +3305,7 @@ impl DaemonServer {
                 #[cfg(not(feature = "voice-hub"))]
                 let _ = req;
                 return Ok(IpcResponse::VoiceError(
-                    cua_contract::voice_hub::VoiceError::new(
+                    kiki_dive_contract::voice_hub::VoiceError::new(
                         "unsupported_host",
                         "residency",
                         "当前守护服务不支持此引擎",
@@ -3252,7 +3322,7 @@ impl DaemonServer {
                 #[cfg(not(feature = "voice-hub"))]
                 let _ = payload;
                 return Ok(IpcResponse::VoiceError(
-                    cua_contract::voice_hub::VoiceError::new(
+                    kiki_dive_contract::voice_hub::VoiceError::new(
                         "unsupported_host",
                         "test",
                         "当前守护服务不支持此引擎",
@@ -3271,7 +3341,7 @@ impl DaemonServer {
                 #[cfg(not(feature = "voice-hub"))]
                 let _ = operation_id;
                 return Ok(IpcResponse::VoiceError(
-                    cua_contract::voice_hub::VoiceError::new(
+                    kiki_dive_contract::voice_hub::VoiceError::new(
                         "unsupported_host",
                         "cancel",
                         "当前守护服务不支持此引擎",
@@ -3290,7 +3360,7 @@ impl DaemonServer {
                 #[cfg(not(feature = "voice-hub"))]
                 let _ = operation_id;
                 return Ok(IpcResponse::VoiceError(
-                    cua_contract::voice_hub::VoiceError::new(
+                    kiki_dive_contract::voice_hub::VoiceError::new(
                         "unsupported_host",
                         "inspect",
                         "当前守护服务不支持此引擎",
@@ -3383,8 +3453,7 @@ impl DaemonServer {
             }
             OpenConsole => {
                 let exe = std::env::current_exe().ok();
-                let config_path = self.0.config.clone();
-                let spawned = exe.is_some_and(|exe| spawn_console(&exe, &config_path));
+                let spawned = exe.is_some_and(|exe| spawn_console(&exe));
                 return if spawned {
                     IpcResponse::Accepted
                 } else {
@@ -3507,7 +3576,7 @@ impl DaemonServer {
             let gate = delivery.duplex_gate();
             let lost_ptt_capability = next_audio_eff
                 .as_ref()
-                .is_some_and(|eff| eff.mic_mode != cua_contract::MicMode::Ptt);
+                .is_some_and(|eff| eff.mic_mode != kiki_dive_contract::MicMode::Ptt);
             // Release a held PTT latch ONLY when the PTT binding actually changed,
             // mic mode left PTT, or microphone/session authorization was revoked.
             if ptt_binding_changed || lost_ptt_capability || !gate.is_mic_authorized() {
@@ -3547,9 +3616,9 @@ impl DaemonServer {
             next.mode = mode;
         }
         // F01: Sync ONLY the host's genuinely active execution mode & coexistence
-        // policy to `cua-devices` AFTER OS claim acquisition & mode switch settle.
+        // policy to `divekit-devices` AFTER OS claim acquisition & mode switch settle.
         // If `DryRun -> Standard` failed because the OS lock is held externally,
-        // `next.mode` stays `DryRun` and `cua-devices` remains read-only.
+        // `next.mode` stays `DryRun` and `divekit-devices` remains read-only.
         effective_app.control.execution_mode = next.mode;
         effective_app.control.coexistence = effective_coexistence;
         let config_hook = self
@@ -3924,15 +3993,6 @@ pub async fn run_server_until_signal(
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum ConsoleLaunchPlan {
-    DesktopClient(std::path::PathBuf),
-    LegacyCliUi {
-        exe: std::path::PathBuf,
-        args: Vec<std::ffi::OsString>,
-    },
-}
-
 fn desktop_client_binary_name() -> &'static str {
     if cfg!(target_os = "windows") {
         "kiki-dive.exe"
@@ -3941,121 +4001,32 @@ fn desktop_client_binary_name() -> &'static str {
     }
 }
 
-fn exe_supports_legacy_ui(exe: &std::path::Path) -> bool {
-    let Some(stem) = exe.file_stem().and_then(|s| s.to_str()) else {
-        return false;
-    };
-    !stem.eq_ignore_ascii_case("kikidive") && !stem.eq_ignore_ascii_case("rust-cua")
+fn desktop_client(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    let sibling = exe.parent()?.join(desktop_client_binary_name());
+    sibling.is_file().then_some(sibling)
 }
 
-fn resolve_console_launch_plan(
-    exe: &std::path::Path,
-    config_path: &std::path::Path,
-) -> Option<ConsoleLaunchPlan> {
-    if let Some(dir) = exe.parent() {
-        let sibling = dir.join(desktop_client_binary_name());
-        if sibling.is_file() {
-            return Some(ConsoleLaunchPlan::DesktopClient(sibling));
-        }
-    }
-    if !exe_supports_legacy_ui(exe) {
-        return None;
-    }
-    let mut ui_args: Vec<std::ffi::OsString> = Vec::new();
-    if config_path.exists() {
-        ui_args.push("--config".into());
-        ui_args.push(config_path.as_os_str().to_os_string());
-    }
-    ui_args.push("ui".into());
-    Some(ConsoleLaunchPlan::LegacyCliUi {
-        exe: exe.to_path_buf(),
-        args: ui_args,
-    })
-}
-
-fn spawn_console(exe: &std::path::Path, config_path: &std::path::Path) -> bool {
+fn spawn_console(exe: &std::path::Path) -> bool {
     use std::process::{Command, Stdio};
-    let Some(plan) = resolve_console_launch_plan(exe, config_path) else {
+    let Some(desktop_exe) = desktop_client(exe) else {
         return false;
     };
-    match plan {
-        ConsoleLaunchPlan::DesktopClient(desktop_exe) => {
-            let mut cmd = Command::new(desktop_exe);
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                cmd.creation_flags(CREATE_NO_WINDOW);
-            }
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .is_ok()
-        }
-        ConsoleLaunchPlan::LegacyCliUi { exe, args: ui_args } => {
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                // Hides the short-lived `cmd`; `start` still opens a console for the UI.
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                Command::new("cmd")
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .args(["/C", "start", ""])
-                    .arg(exe)
-                    .args(&ui_args)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .is_ok()
-            }
-            #[cfg(target_os = "macos")]
-            {
-                Command::new("open")
-                    .args(["-a", "Terminal"])
-                    .arg(exe)
-                    .arg("--args")
-                    .args(&ui_args)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .is_ok()
-            }
-            #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-            {
-                let launchers: &[(&str, &[&str])] = &[
-                    ("x-terminal-emulator", &["-e"]),
-                    ("kitty", &["-e"]),
-                    ("alacritty", &["-e"]),
-                    ("wezterm", &["start", "--"]),
-                    ("gnome-terminal", &["--"]),
-                    ("konsole", &["-e"]),
-                    ("xterm", &["-e"]),
-                ];
-                for (term, prefix) in launchers {
-                    if Command::new(term)
-                        .args(*prefix)
-                        .arg(&exe)
-                        .args(&ui_args)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn()
-                        .is_ok()
-                    {
-                        return true;
-                    }
-                }
-                false
-            }
-        }
+    let mut cmd = Command::new(desktop_exe);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
 }
 
-fn form_b_control_error_to_core(error: ControlError) -> cua_contract::CoreIpcResponse {
-    use cua_contract::{CoreIpcResponse, IpcErrorCode};
+fn form_b_control_error_to_core(error: ControlError) -> divekit_contract::CoreIpcResponse {
+    use divekit_contract::{CoreIpcResponse, IpcErrorCode};
     match error {
         ControlError::Busy(owner) => CoreIpcResponse::Busy { owner },
         ControlError::LeaseRejected { code, message } => CoreIpcResponse::Error { code, message },
@@ -4098,8 +4069,8 @@ fn form_b_control_error_to_core(error: ControlError) -> cua_contract::CoreIpcRes
     }
 }
 
-fn form_b_host_error_to_core(error: HostError) -> cua_contract::CoreIpcResponse {
-    use cua_contract::{CoreIpcResponse, IpcErrorCode};
+fn form_b_host_error_to_core(error: HostError) -> divekit_contract::CoreIpcResponse {
+    use divekit_contract::{CoreIpcResponse, IpcErrorCode};
     match error {
         HostError::Control(err) => form_b_control_error_to_core(err),
         HostError::Busy(owner) => CoreIpcResponse::Busy { owner },
@@ -4118,8 +4089,8 @@ fn form_b_host_error_to_core(error: HostError) -> cua_contract::CoreIpcResponse 
     }
 }
 
-fn form_b_failure_to_core(failure: Failure) -> cua_contract::CoreIpcResponse {
-    use cua_contract::{CoreIpcResponse, IpcErrorCode};
+fn form_b_failure_to_core(failure: Failure) -> divekit_contract::CoreIpcResponse {
+    use divekit_contract::{CoreIpcResponse, IpcErrorCode};
     match failure {
         Failure::Busy(owner) => CoreIpcResponse::Busy { owner },
         Failure::Invalid(code) => CoreIpcResponse::Error {
@@ -4174,7 +4145,7 @@ fn is_builtin_route_kind(
 /// How the bound brain is described to clients.
 struct ActiveRoute {
     name: Option<String>,
-    info: cua_contract::ResidentRouteInfo,
+    info: divekit_contract::ResidentRouteInfo,
 }
 
 impl ActiveRoute {
@@ -4183,7 +4154,7 @@ impl ActiveRoute {
         match &plan.brain {
             BrainPlan::Disabled => Self {
                 name: None,
-                info: cua_contract::ResidentRouteInfo {
+                info: divekit_contract::ResidentRouteInfo {
                     provider: None,
                     model: None,
                     endpoint: None,
@@ -4195,7 +4166,7 @@ impl ActiveRoute {
                     Some(model) => format!("{}/{model}", route.provider_name),
                     None => route.provider_name.clone(),
                 }),
-                info: cua_contract::ResidentRouteInfo {
+                info: divekit_contract::ResidentRouteInfo {
                     provider: Some(route.provider_name.clone()),
                     model: route.model.clone(),
                     endpoint: sanitize_endpoint(route.endpoint.as_str()),
@@ -4238,10 +4209,10 @@ fn speech_credential_fingerprint(
 
 #[cfg(feature = "voice-hub")]
 type LocalSpeech = (
-    cua_contract::voice_hub::VoiceScope,
-    cua_contract::voice_hub::VoiceBinding,
-    cua_contract::voice_hub::VoiceBinding,
-    cua_contract::voice_hub::MicRoute,
+    kiki_dive_contract::voice_hub::VoiceScope,
+    kiki_dive_contract::voice_hub::VoiceBinding,
+    kiki_dive_contract::voice_hub::VoiceBinding,
+    kiki_dive_contract::voice_hub::MicRoute,
 );
 #[cfg(not(feature = "voice-hub"))]
 type LocalSpeech = ();
@@ -4440,7 +4411,7 @@ mod route_signature_tests {
     #[cfg(feature = "voice-hub")]
     #[test]
     fn a_local_recognizer_does_not_depend_on_the_service_it_replaces() {
-        use cua_contract::voice_hub::{MicRoute, VoiceBinding, VoiceScope};
+        use kiki_dive_contract::voice_hub::{MicRoute, VoiceBinding, VoiceScope};
         let local = |id: &str| {
             (
                 VoiceScope::All,
@@ -4461,49 +4432,15 @@ mod route_signature_tests {
     #[test]
     fn spawn_console_prefers_sibling_kiki_dive_and_never_passes_ui_to_kikidive() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let cfg = dir.path().join("deskdive.toml");
-        std::fs::write(&cfg, "version = 1\n").unwrap();
-
         let kikidive_exe = dir.path().join(if cfg!(target_os = "windows") {
             "kikidive.exe"
         } else {
             "kikidive"
         });
-        let rust_cua_exe = dir.path().join(if cfg!(target_os = "windows") {
-            "rust-cua.exe"
-        } else {
-            "rust-cua"
-        });
-        let legacy_exe = dir.path().join(if cfg!(target_os = "windows") {
-            "deskdive.exe"
-        } else {
-            "deskdive"
-        });
-
-        // Without sibling kiki-dive desktop client: kikidive & rust-cua refuse invalid `ui`.
-        assert_eq!(resolve_console_launch_plan(&kikidive_exe, &cfg), None);
-        assert_eq!(resolve_console_launch_plan(&rust_cua_exe, &cfg), None);
-
-        // Legacy deskdive binary still falls back to `--config <cfg> ui`.
-        assert_eq!(
-            resolve_console_launch_plan(&legacy_exe, &cfg),
-            Some(ConsoleLaunchPlan::LegacyCliUi {
-                exe: legacy_exe.clone(),
-                args: vec!["--config".into(), cfg.as_os_str().to_os_string(), "ui".into()],
-            })
-        );
-
-        // Once sibling kiki-dive[.exe] exists, it wins for all binaries.
+        assert_eq!(desktop_client(&kikidive_exe), None);
         let desktop_exe = dir.path().join(desktop_client_binary_name());
         std::fs::write(&desktop_exe, b"stub").unwrap();
-        assert_eq!(
-            resolve_console_launch_plan(&kikidive_exe, &cfg),
-            Some(ConsoleLaunchPlan::DesktopClient(desktop_exe.clone()))
-        );
-        assert_eq!(
-            resolve_console_launch_plan(&legacy_exe, &cfg),
-            Some(ConsoleLaunchPlan::DesktopClient(desktop_exe))
-        );
+        assert_eq!(desktop_client(&kikidive_exe), Some(desktop_exe));
     }
 
     async fn test_daemon_server(config_path: PathBuf, app: &AppConfig) -> DaemonServer {

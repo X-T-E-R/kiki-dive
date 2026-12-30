@@ -2,8 +2,8 @@
 
 use std::path::PathBuf;
 
-use cua_contract::{CoreIpcRequest, CoreIpcResponse, OverlaySessionState};
-use deskdive::daemon::{
+use divekit_contract::{CoreIpcRequest, CoreIpcResponse, OverlaySessionState};
+use kiki_dive_runtime::daemon::{
     DaemonIpc,
     ipc::{CoreLocalIpcClient, IpcRequest, IpcResponse, LocalIpcClient},
 };
@@ -240,18 +240,18 @@ pub async fn trigger_estop(app: &DesktopApp) -> Result<ControlActionReceipt, Str
 }
 
 /// Reads the authoritative local domain lock and L3 emergency-stop latch directly from
-/// the resident [`cua_devices::DeviceRuntime`] when mounted in-process (H4).
+/// the resident [`divekit_devices::DeviceRuntime`] when mounted in-process (H4).
 #[must_use]
 pub fn resident_local_authority_state() -> (bool, bool) {
-    let Some(rt) = rust_cua::resident_daemon::shared_device_runtime() else {
+    let Some(rt) = kiki_dive_cli::resident_daemon::shared_device_runtime() else {
         return (false, false);
     };
-    let estop = cua_contract::DomainArbiter::is_emergency_latched(rt.arbiter().as_ref());
+    let estop = divekit_contract::DomainArbiter::is_emergency_latched(rt.arbiter().as_ref());
     let local_locked = rt
         .arbiter()
-        .control_state(&cua_contract::PhysicalDomainKey::Local)
+        .control_state(&divekit_contract::PhysicalDomainKey::Local)
         .holder
-        == cua_contract::ControlHolder::Human;
+        == divekit_contract::ControlHolder::Human;
     (local_locked, estop)
 }
 
@@ -288,7 +288,7 @@ pub async fn toggle_takeover(app: &DesktopApp) -> Result<ControlActionReceipt, S
             }
             if before.emergency_latched {
                 client
-                    .clear_emergency_stop(rust_cua::cua_devices::ActorOrigin::System)
+                    .clear_emergency_stop(divekit_devices::ActorOrigin::System)
                     .await
                     .map_err(|err| format!("解除设备急停失败：{err}"))?;
                 let after = client
@@ -315,11 +315,11 @@ pub async fn toggle_takeover(app: &DesktopApp) -> Result<ControlActionReceipt, S
                 resume_err = Some(err.to_string());
             }
         }
-        if let Some(rt) = rust_cua::resident_daemon::shared_device_runtime()
-            && cua_contract::DomainArbiter::is_emergency_latched(rt.arbiter().as_ref())
+        if let Some(rt) = kiki_dive_cli::resident_daemon::shared_device_runtime()
+            && divekit_contract::DomainArbiter::is_emergency_latched(rt.arbiter().as_ref())
         {
             if let Err(err) =
-                rt.clear_emergency_stop(rust_cua::cua_devices::ActorOrigin::System)
+                rt.clear_emergency_stop(divekit_devices::ActorOrigin::System)
             {
                 let msg = format!("解除设备急停失败：{err}");
                 let snap = state.assistant_power.snapshot();
@@ -333,8 +333,8 @@ pub async fn toggle_takeover(app: &DesktopApp) -> Result<ControlActionReceipt, S
             }
         }
         // Independent readback: confirm the authoritative DeviceRuntime latch is actually cleared.
-        if let Some(rt) = rust_cua::resident_daemon::shared_device_runtime()
-            && cua_contract::DomainArbiter::is_emergency_latched(rt.arbiter().as_ref())
+        if let Some(rt) = kiki_dive_cli::resident_daemon::shared_device_runtime()
+            && divekit_contract::DomainArbiter::is_emergency_latched(rt.arbiter().as_ref())
         {
             let snap = state.assistant_power.snapshot();
             emit_assistant_snapshot(app, app, &snap);
@@ -413,11 +413,11 @@ pub async fn toggle_takeover(app: &DesktopApp) -> Result<ControlActionReceipt, S
         if before.runtime_instance != id {
             return Err("设备服务已更换，请重试".into());
         }
-        if rust_cua::resident_daemon::local_manual_lock(&before) {
+        if kiki_dive_cli::resident_daemon::local_manual_lock(&before) {
             let receipt = client
                 .release_takeover(
                     "local:primary",
-                    rust_cua::cua_devices::ActorOrigin::Human,
+                    divekit_devices::ActorOrigin::Human,
                     None,
                     Some("capsule_unlock".into()),
                 )
@@ -431,12 +431,12 @@ pub async fn toggle_takeover(app: &DesktopApp) -> Result<ControlActionReceipt, S
                 .await
                 .map_err(|err| err.to_string())?;
             if after.runtime_instance != id
-                || rust_cua::resident_daemon::local_manual_lock(&after)
+                || kiki_dive_cli::resident_daemon::local_manual_lock(&after)
                 || after.emergency_latched
             {
                 return Err("设备端尚未确认交还控制权".into());
             }
-            if super::query_daemon_status_detail(&state.ipc_endpoint).await?.1 != cua_contract::SessionState::Paused {
+            if super::query_daemon_status_detail(&state.ipc_endpoint).await?.1 != divekit_contract::SessionState::Paused {
                 let snap = state.assistant_power.apply_takeover(false);
                 emit_assistant_snapshot(app, app, &snap);
                 *state.session_state.lock().unwrap() = OverlaySessionState::Idle;
@@ -454,17 +454,17 @@ pub async fn toggle_takeover(app: &DesktopApp) -> Result<ControlActionReceipt, S
     // when the assistant is powered Off), release it directly on the authoritative runtime and
     // verify via independent arbiter readback so unlocking never requires turning the assistant on.
     if !entering_takeover
-        && let Some(rt) = rust_cua::resident_daemon::shared_device_runtime()
+        && let Some(rt) = kiki_dive_cli::resident_daemon::shared_device_runtime()
         && rt
             .arbiter()
-            .control_state(&cua_contract::PhysicalDomainKey::Local)
+            .control_state(&divekit_contract::PhysicalDomainKey::Local)
             .holder
-            == cua_contract::ControlHolder::Human
+            == divekit_contract::ControlHolder::Human
     {
         if let Err(err) = rt
             .release_takeover(
                 "local:primary",
-                rust_cua::cua_devices::ActorOrigin::Human,
+                divekit_devices::ActorOrigin::Human,
                 Some("capsule_unlock".to_owned()),
             )
             .await
@@ -485,9 +485,9 @@ pub async fn toggle_takeover(app: &DesktopApp) -> Result<ControlActionReceipt, S
         // Independent readback from the authoritative arbiter.
         let still_locked = rt
             .arbiter()
-            .control_state(&cua_contract::PhysicalDomainKey::Local)
+            .control_state(&divekit_contract::PhysicalDomainKey::Local)
             .holder
-            == cua_contract::ControlHolder::Human;
+            == divekit_contract::ControlHolder::Human;
         if still_locked {
             let snap = state.assistant_power.snapshot();
             emit_assistant_snapshot(app, app, &snap);
@@ -580,14 +580,14 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (app, _) = test_app(dir.path());
         let daemon = TestDaemon::start_at(app.ipc_endpoint.clone(), false).await;
-        dispatch_global_hotkey(&app, deskdive::control::GlobalHotkeyEvent::Takeover).await;
+        dispatch_global_hotkey(&app, kiki_dive_runtime::control::GlobalHotkeyEvent::Takeover).await;
         assert!(!toggle_takeover(&app).await.expect("receipt").delivered);
         let snap = app.assistant_power.snapshot();
         assert_eq!(snap.control, AssistantControlState::Normal);
         assert_eq!(snap.error, None, "the key says nothing when there is nothing to do");
         assert!(matches!(
             query_daemon_status_detail(&daemon.endpoint).await,
-            Ok((_, state)) if state != cua_contract::SessionState::Paused
+            Ok((_, state)) if state != divekit_contract::SessionState::Paused
         ));
         daemon.shutdown().await;
     }

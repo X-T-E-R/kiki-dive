@@ -8,8 +8,8 @@ use std::{
     time::Duration,
 };
 
-use cua_contract::InputFeedbackConfig;
-use deskdive::{
+use divekit_contract::InputFeedbackConfig;
+use kiki_dive_runtime::{
     audio::AudioDuplexGate,
     config::{AppConfig, EnvFileStore},
     control::{ControlConfig, ControlHandle, ControlRuntime},

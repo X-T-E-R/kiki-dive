@@ -2,16 +2,16 @@
 
 use std::{sync::Arc, time::Duration};
 
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     DaemonVoiceApplyPayload, MicRoute, SelectVoiceResult, VoiceBinding, VoiceError, VoiceScope,
     VoiceSlot,
 };
-use deskdive::{
+use kiki_dive_runtime::{
     config::AppConfig,
     daemon::{DaemonIpc, IpcRequest, IpcResponse, LocalIpcClient},
 };
 #[cfg(feature = "voice-hub")]
-use deskdive::models::voice::VoiceRuntime;
+use kiki_dive_runtime::models::voice::VoiceRuntime;
 
 use super::{
     VOICE_IPC_CONTROL_TIMEOUT, VOICE_IPC_PROBE_TIMEOUT, fetch_voice_state,

@@ -1,13 +1,13 @@
 //! The user's own voice providers and download sources.
 
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     GetVoiceDefinitionRequest, RemoveVoiceDefinitionRequest, RemoveVoiceDefinitionResult,
     SaveVoiceDefinitionRequest, VoiceBinding, VoiceDefinitionKind, VoiceDefinitionRecord,
     VoiceError, VoiceScope, VoiceSlot,
 };
-use deskdive::config::VoiceConfig;
+use kiki_dive_runtime::config::VoiceConfig;
 #[cfg(feature = "voice-hub")]
-use deskdive::models::voice::VoiceDefinitionStore;
+use kiki_dive_runtime::models::voice::VoiceDefinitionStore;
 
 use super::{
     emit_inventory_changed,

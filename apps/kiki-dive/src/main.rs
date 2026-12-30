@@ -19,7 +19,7 @@ fn main() -> ExitCode {
     if args.get(1).is_some_and(|arg| arg == "--cli") {
         #[cfg(windows)]
         attach_cli_console();
-        return rust_cua::cli_entry::run_desktop_cli("kikidive", &args[2..]);
+        return kiki_dive_cli::cli_entry::run_desktop_cli("kikidive", &args[2..]);
     }
     // SkyDive runs its media worker as this executable.
     if let Some(done) = kiki_desktop_core::run_as_worker(&args) {

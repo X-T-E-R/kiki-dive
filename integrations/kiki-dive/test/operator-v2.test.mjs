@@ -21,15 +21,15 @@ import { createDiveSlotHandlers } from '../lib/slots.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(TEST_DIR, '..');
+const targetDir = process.env.CARGO_TARGET_DIR || path.resolve(PLUGIN_ROOT, '../../target');
+const cliName = process.platform === 'win32' ? 'kikidive.exe' : 'kikidive';
 const REAL_RUST_CUA_CANDIDATES = [
   process.env.KIKI_DIVE_REAL_RUST_CUA_BIN || '',
-  'C:/Programs/AI/RustCUA/workspace/target/debug/rust-cua.exe',
-  path.resolve(PLUGIN_ROOT, '../../target/debug', process.platform === 'win32' ? 'rust-cua.exe' : 'rust-cua'),
+  path.resolve(targetDir, 'debug', cliName),
 ].filter(Boolean);
 const REAL_RUST_CUA_RELEASE_CANDIDATES = [
   process.env.KIKI_DIVE_REAL_RUST_CUA_RELEASE_BIN || '',
-  'C:/Programs/AI/RustCUA/workspace/target/release/rust-cua.exe',
-  path.resolve(PLUGIN_ROOT, '../../target/release', process.platform === 'win32' ? 'rust-cua.exe' : 'rust-cua'),
+  path.resolve(targetDir, 'release', cliName),
 ].filter(Boolean);
 
 function makeMinimalPng(width = 32, height = 24) {
@@ -1291,8 +1291,8 @@ test('4. Local cancellation does not kill phone/pure-tools, status --active reco
 const realRustCuaBin = REAL_RUST_CUA_CANDIDATES.find((p) => existsSync(p));
 
 test(
-  '5. Real rust-cua.exe cross-end smoke (isolated KIKIDIVE_HOME + unique named pipe): discover, list, status --active, structured errors & zero-leak teardown',
-  { skip: !realRustCuaBin ? 'rust-cua.exe debug binary not found' : false },
+  '5. Real kikidive.exe cross-end smoke (isolated KIKIDIVE_HOME + unique named pipe): discover, list, status --active, structured errors & zero-leak teardown',
+  { skip: !realRustCuaBin ? 'kikidive.exe debug binary not found' : false },
   async () => {
     const workDir = await makeIsolatedTmpDir('real-bin');
     const pipeName = process.platform === 'win32'
@@ -1344,7 +1344,7 @@ test(
           break;
         } catch {}
       }
-      assert.equal(ready, true, `Real rust-cua daemon failed to start: ${daemonStderr}`);
+      assert.equal(ready, true, `Real kikidive daemon failed to start: ${daemonStderr}`);
 
       const ctx = { settings: { cliBinaryPath: realRustCuaBin } };
 
@@ -1626,8 +1626,8 @@ function binarySupportsHeadlessMcp(binPath) {
 }
 
 test(
-  '7. P0-4 real release rust-cua.exe persistent MCP: offline zero-auto-launch, 1 spawn for warm list/discover/status/artifact (<15ms p50), concurrent wait+list+cancel multiplexing, non-cancelling wait abort, and millisecond dispose/close',
-  { skip: !realRustCuaReleaseBin ? 'workspace/target/release/rust-cua.exe not found' : false },
+  '7. P0-4 real release kikidive.exe persistent MCP: offline zero-auto-launch, 1 spawn for warm list/discover/status/artifact (<15ms p50), concurrent wait+list+cancel multiplexing, non-cancelling wait abort, and millisecond dispose/close',
+  { skip: !realRustCuaReleaseBin ? 'workspace/target/release/kikidive.exe not found' : false },
   async () => {
     const supportsHeadlessMcp = binarySupportsHeadlessMcp(realRustCuaReleaseBin);
     const workDir = await makeIsolatedTmpDir('p0-4-release');
@@ -1825,7 +1825,7 @@ test(
           break;
         } catch {}
       }
-      assert.equal(ready, true, `Release rust-cua daemon failed to start: ${daemonStderr}`);
+      assert.equal(ready, true, `Release kikidive daemon failed to start: ${daemonStderr}`);
 
       if (!supportsHeadlessMcp) {
         // Pre-merge 072a7d4 release binary lacks `mcp --headless --no-auto-launch`: verify clean CLI fallback without error
@@ -1852,7 +1852,7 @@ test(
         const mismatchBody = JSON.parse(mismatchCompat.output);
         assert.equal(mismatchBody.error, 'config_mismatch');
         assert.equal(mismatchBody.admitted, false);
-        console.log('[P0-4 release compat] current workspace/target/release/rust-cua.exe lacks mcp --headless/--no-auto-launch (072a7d4); verified offline zero-auto-launch, safe CLI fallback & config_mismatch.');
+        console.log('[P0-4 release compat] current workspace/target/release/kikidive.exe lacks mcp --headless/--no-auto-launch (072a7d4); verified offline zero-auto-launch, safe CLI fallback & config_mismatch.');
         return;
       }
 
@@ -2142,7 +2142,7 @@ test('8. P0-4 persistent MCP safety invariants: write disconnect NEVER auto-retr
   const workDir = await makeIsolatedTmpDir('p0-4-mcp-safety');
   const binDir = path.join(workDir, 'bin');
   await mkdir(binDir, { recursive: true });
-  const fakeBinPath = path.join(binDir, process.platform === 'win32' ? 'rust-cua.exe' : 'rust-cua');
+  const fakeBinPath = path.join(binDir, process.platform === 'win32' ? 'kikidive.exe' : 'kikidive');
   await writeFile(fakeBinPath, '', 'utf8');
 
   const statePath = path.join(workDir, 'mcp-fault-state.json');
@@ -2395,7 +2395,7 @@ test('9. PERF-PLUGIN-2 standalone ESM top-level await service.dispose() exits 0 
   const workDir = await makeIsolatedTmpDir('p0-4-dispose-exit0');
   const binDir = path.join(workDir, 'bin');
   await mkdir(binDir, { recursive: true });
-  const fakeBinPath = path.join(binDir, process.platform === 'win32' ? 'rust-cua.exe' : 'rust-cua');
+  const fakeBinPath = path.join(binDir, process.platform === 'win32' ? 'kikidive.exe' : 'kikidive');
   await writeFile(fakeBinPath, '', 'utf8');
 
   const exitMarkerPath = path.join(workDir, 'mcp-exited.txt');
@@ -2529,7 +2529,7 @@ test('10. PERF-SEAM-1 & settings: --headless/--no-auto-launch policy, full-lifec
   const workDir = await makeIsolatedTmpDir('p0-4-seam-contract');
   const binDir = path.join(workDir, 'bin');
   await mkdir(binDir, { recursive: true });
-  const fakeBinPath = path.join(binDir, process.platform === 'win32' ? 'rust-cua.exe' : 'rust-cua');
+  const fakeBinPath = path.join(binDir, process.platform === 'win32' ? 'kikidive.exe' : 'kikidive');
   await writeFile(fakeBinPath, '', 'utf8');
 
   const logPath = path.join(workDir, 'seam-log.json');

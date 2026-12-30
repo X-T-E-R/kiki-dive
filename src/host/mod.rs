@@ -10,7 +10,7 @@ pub use ipc::IpcHost;
 #[cfg(feature = "byok")]
 pub use local::LocalHost;
 
-pub use cua_contract::{ExecutionReceipt, IPC_PROTOCOL_VERSION, Plan, Rejection, ReviewId};
+pub use divekit_contract::{ExecutionReceipt, IPC_PROTOCOL_VERSION, Plan, Rejection, ReviewId};
 #[cfg(feature = "byok")]
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -29,7 +29,7 @@ use crate::desktop::CaptureRequest;
 #[cfg(feature = "byok")]
 use crate::models::Verdict;
 #[cfg(not(feature = "byok"))]
-use cua_contract::Verdict;
+use divekit_contract::Verdict;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

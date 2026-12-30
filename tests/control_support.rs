@@ -5,7 +5,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use deskdive::{
+use kiki_dive_runtime::{
     audio::{AudioBackend, AudioError},
     control::{
         Action, ControlConfig, ControlHandle, ControlStatus, Envelope, Update, start_control,
@@ -99,7 +99,7 @@ pub fn config() -> ControlConfig {
 /// The user asked to approve every desktop action.
 pub fn confirming_config() -> ControlConfig {
     ControlConfig {
-        execution_mode: deskdive::control::ExecutionMode::StepConfirm,
+        execution_mode: kiki_dive_runtime::control::ExecutionMode::StepConfirm,
         ..config()
     }
 }
@@ -288,8 +288,8 @@ impl DesktopBackend for Harness {
             input_injection: !self.capture_only.load(Ordering::Relaxed),
             physical_input_monitoring: true,
             keyboard_confirmation: false,
-            intervention: Some(deskdive::desktop::InterventionCapability {
-                source: deskdive::desktop::InterventionSource::Fake,
+            intervention: Some(divekit_desktop::desktop::InterventionCapability {
+                source: divekit_desktop::desktop::InterventionSource::Fake,
                 relinquishment_bound: std::time::Duration::from_millis(50),
             }),
         }

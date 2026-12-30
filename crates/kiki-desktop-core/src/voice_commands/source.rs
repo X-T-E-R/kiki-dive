@@ -4,7 +4,7 @@
 //! service, and either could be left over from an earlier choice. These types
 //! say which one counts, and switching clears the rest.
 
-use cua_contract::{
+use kiki_dive_contract::{
     TtsBackendKind, TtsProfileConfig,
     voice_hub::{
         DaemonVoiceApplyPayload, MicRoute, SelectVoiceModelRequest, SelectVoiceStatus,
@@ -12,7 +12,7 @@ use cua_contract::{
         VoiceSlot,
     },
 };
-use deskdive::{
+use kiki_dive_runtime::{
     config::{AppConfig, RoleRoute, VoiceConfig},
     daemon::{DaemonIpc, IpcRequest, LocalIpcClient},
 };

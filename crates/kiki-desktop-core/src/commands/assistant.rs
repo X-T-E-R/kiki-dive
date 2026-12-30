@@ -5,8 +5,8 @@ use std::{
     time::Duration,
 };
 
-use cua_contract::AudioInputPatch;
-use deskdive::daemon::{
+use kiki_dive_contract::AudioInputPatch;
+use kiki_dive_runtime::daemon::{
     DaemonIpc,
     ipc::{IpcRequest, IpcResponse, LocalIpcClient},
 };
@@ -123,7 +123,7 @@ pub async fn verify_assistant_state_impl(
         Ok(IpcResponse::AssistantPowerState { active, .. }) => {
             let terminated = matches!(
                 query_daemon_status_detail(&state.ipc_endpoint).await,
-                Ok((_, cua_contract::SessionState::Terminated))
+                Ok((_, divekit_contract::SessionState::Terminated))
             );
             state
                 .assistant_power
@@ -471,7 +471,7 @@ pub async fn toggle_assistant_power(app: &DesktopApp) -> Result<AssistantSnapsho
 pub async fn set_assistant_mic_mode_impl(
     state: &DesktopAppState,
     app: Option<&DesktopApp>,
-    mode: cua_contract::MicMode,
+    mode: kiki_dive_contract::MicMode,
 ) -> Result<AssistantSnapshot, String> {
     let before = state.assistant_power.snapshot();
     let live = before.power == AssistantPowerState::On;
@@ -523,7 +523,7 @@ fn report_saved_preference(
 
 /// Switches the microphone in the running service and in a SkyDive session
 /// that has its own uplink.
-async fn apply_mic_mode(state: &DesktopAppState, mode: cua_contract::MicMode) -> Result<(), String> {
+async fn apply_mic_mode(state: &DesktopAppState, mode: kiki_dive_contract::MicMode) -> Result<(), String> {
     let patch = AudioInputPatch {
         mic_mode: Some(mode),
         ..Default::default()
@@ -538,7 +538,7 @@ async fn apply_mic_mode(state: &DesktopAppState, mode: cua_contract::MicMode) ->
         },
     )
     .await?;
-    let muted = mode == cua_contract::MicMode::Off;
+    let muted = mode == kiki_dive_contract::MicMode::Off;
     tell_service(state, IpcRequest::AudioSetInputMuted { muted }).await?;
     if let Some(ActiveEngineSession {
         channel: ActiveEngineChannel::Skydive {
@@ -562,7 +562,7 @@ async fn apply_mic_mode(state: &DesktopAppState, mode: cua_contract::MicMode) ->
 /// the choice could not be saved.
 pub async fn set_assistant_mic_mode(
     app: &DesktopApp,
-    mode: cua_contract::MicMode,
+    mode: kiki_dive_contract::MicMode,
 ) -> Result<AssistantSnapshot, String> {
     set_assistant_mic_mode_impl(app, Some(app), mode).await
 }
@@ -601,7 +601,7 @@ pub async fn set_assistant_speaker_muted(
 /// The push-to-talk key went down or up.
 pub async fn apply_ptt_hotkey(app: &DesktopApp, pressed: bool) -> AssistantSnapshot {
     let snap = app.assistant_power.set_ptt_pressed(pressed);
-    if snap.power == AssistantPowerState::On && snap.mic_mode == cua_contract::MicMode::Ptt {
+    if snap.power == AssistantPowerState::On && snap.mic_mode == kiki_dive_contract::MicMode::Ptt {
         let _ = set_push_to_talk(app, snap.ptt_pressed).await;
     }
     emit_assistant_snapshot(app, app, &snap);
@@ -610,7 +610,7 @@ pub async fn apply_ptt_hotkey(app: &DesktopApp, pressed: bool) -> AssistantSnaps
 
 #[cfg(test)]
 mod tests {
-    use cua_contract::MicMode;
+    use kiki_dive_contract::MicMode;
 
     use super::*;
     use crate::{
@@ -688,7 +688,7 @@ mod tests {
     #[cfg(feature = "voice-hub")]
     #[tokio::test]
     async fn turning_the_assistant_off_leaves_a_model_download_running() {
-        use cua_contract::voice_hub::{
+        use kiki_dive_contract::voice_hub::{
             CatalogEntryKind, DownloadJobPhase, DownloadVoiceModelRequest, PackageRef, ResolveVoiceSourceRequest,
         };
 

@@ -1,7 +1,7 @@
 #[path = "control_support.rs"]
 pub mod support;
 
-use deskdive::{
+use kiki_dive_runtime::{
     config::AppConfig,
     control::{
         Action, ActionBlock, ActionBlockStep, BlockOutcome, ClaimError, DesktopClaim,
@@ -177,7 +177,7 @@ async fn observations_rejections_and_lifecycle_share_one_session() {
 
 #[tokio::test]
 async fn ipc_prompts_preserve_terminal_outcomes() {
-    use deskdive::control::CommandOutcome;
+    use kiki_dive_runtime::control::CommandOutcome;
     for (mode, expected) in [
         (ExecutionMode::DryRun, CommandOutcome::Planned),
         (ExecutionMode::Standard, CommandOutcome::Completed),
@@ -197,7 +197,7 @@ async fn ipc_prompts_preserve_terminal_outcomes() {
 
 #[tokio::test]
 async fn ipc_prompt_preserves_applied_unverified_after_lost_capture() {
-    use deskdive::{control::CommandOutcome, models::BrainEvent};
+    use kiki_dive_runtime::{control::CommandOutcome, models::BrainEvent};
     let f = Fixture::start(true, ExecutionMode::Standard).await;
     let host = IpcHost::new(f.client.clone());
     let prompt = host.command(IpcRequest::Prompt {
@@ -311,7 +311,7 @@ async fn review_holds_the_grant_until_physical_resolution() {
 #[cfg(unix)]
 #[tokio::test]
 async fn version_one_cannot_mutate_a_live_v2_session() {
-    use deskdive::daemon::ipc::IpcWireRequest;
+    use kiki_dive_runtime::daemon::ipc::IpcWireRequest;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let f = Fixture::start(true, ExecutionMode::Standard).await;
     let before = f.host.status().await.unwrap();
@@ -374,7 +374,7 @@ async fn timeout_leaves_execution_uncertain_without_retrying_or_starting_an_owne
 #[test]
 fn live_claim_rejects_second_holder_until_released() {
     let dir = tempfile::tempdir().unwrap();
-    let runtime = dir.path().join(deskdive::config::HOME_DIR_NAME).join("run");
+    let runtime = dir.path().join(kiki_dive_runtime::config::HOME_DIR_NAME).join("run");
     let claim = DesktopClaim::try_acquire(&runtime).unwrap();
     assert!(matches!(
         DesktopClaim::try_acquire(&runtime),
@@ -445,7 +445,7 @@ async fn a_generic_acknowledgement_cannot_be_reported_as_execution() {
 
 #[tokio::test]
 async fn differential_observation_compares_raw_pixels_focus_and_viewport_before_encoding() {
-    use deskdive::host::ObserveResult;
+    use kiki_dive_runtime::host::ObserveResult;
     for remote in [false, true] {
         let f = Fixture::start(remote, ExecutionMode::Standard).await;
         let ObserveResult::Full(mut full) = f
@@ -519,7 +519,7 @@ async fn differential_observation_compares_raw_pixels_focus_and_viewport_before_
 
 #[tokio::test]
 async fn only_unsupported_observe_since_falls_back_to_legacy_capture() {
-    use deskdive::host::ObserveResult;
+    use kiki_dive_runtime::host::ObserveResult;
     use std::sync::Mutex;
     struct Legacy(&'static str, Mutex<Vec<IpcRequest>>);
     impl DaemonIpc for Legacy {
@@ -610,7 +610,7 @@ async fn only_unsupported_observe_since_falls_back_to_legacy_capture() {
 
 #[tokio::test]
 async fn monitor_roi_ignores_outside_pixels_but_invalidates_on_pointer_or_scale_change() {
-    use deskdive::{
+    use kiki_dive_runtime::{
         desktop::{CaptureRequest, FakeDesktop, InputKind, MonitorInfo},
         host::ObserveResult,
     };

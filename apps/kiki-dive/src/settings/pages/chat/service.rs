@@ -3,7 +3,7 @@
 
 use std::net::IpAddr;
 
-use deskdive::config::{AppConfig, ProviderCacheConfig, ProviderConfig, RoleRoute};
+use kiki_dive_runtime::config::{AppConfig, ProviderCacheConfig, ProviderConfig, RoleRoute};
 use kiki_desktop_core::commands::ProviderRole;
 use nsh_core::prelude::SharedString;
 

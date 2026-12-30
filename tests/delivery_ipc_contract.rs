@@ -6,11 +6,9 @@ mod support;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use cua_contract::{
-    ArtifactKind, CoreIpcRequest, CoreIpcResponse, DeliveryMode, DeliverySeverity,
-    EffectiveDelivery, RuntimeEventPayload, RuntimeEventTopic, TtsBackendKind, UserMessageItem,
-};
-use deskdive::{
+use divekit_contract::{CoreIpcRequest, CoreIpcResponse};
+use kiki_dive_contract::{ArtifactKind, DeliveryMode, DeliverySeverity, EffectiveDelivery, RuntimeEventPayload, RuntimeEventTopic, TtsBackendKind, UserMessageItem};
+use kiki_dive_runtime::{
     audio::{AudioDuplexGate, MockAudio},
     config::AppConfig,
     daemon::{
@@ -106,7 +104,7 @@ async fn form_b_ipc_delivery_submit_artifact_stream_and_core_stop_integration() 
     assert_eq!(initial.session_id, "sess-ipc");
     assert_eq!(
         initial.payload,
-        RuntimeEventPayload::UserMessage(cua_contract::UserMessageWindow { items: vec![] })
+        RuntimeEventPayload::UserMessage(kiki_dive_contract::UserMessageWindow { items: vec![] })
     );
 
     // 1b. S0-2: Unbound session MUST be rejected with `not_authorized` (no hardcoded root self-minting).
@@ -522,8 +520,8 @@ format = "pcm"
         other => panic!("expected DeliveryConfig on valid local_only reload, got {other:?}"),
     }
 
-    let mut bad_patch = cua_contract::DeliveryPatch::default();
-    let mut bad_tts = cua_contract::TtsPatch::default();
+    let mut bad_patch = kiki_dive_contract::DeliveryPatch::default();
+    let mut bad_tts = kiki_dive_contract::TtsPatch::default();
     bad_tts.backend = Some(TtsBackendKind::OpenAiCompatible);
     bad_tts.profile = Some("missing_profile".into());
     bad_patch.tts = Some(bad_tts);
@@ -612,9 +610,9 @@ mode = "audio_only"
     let remote_toml = valid_toml.replace("http://127.0.0.1:8080/v1", "https://api.openai.com/v1");
     let remote = AppConfig::from_toml_str(&remote_toml).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let keys = deskdive::config::EnvFileStore::for_config_dir(dir.path());
+    let keys = kiki_dive_runtime::config::EnvFileStore::for_config_dir(dir.path());
     let speech = remote.resolve_delivery(Some("tui"), None, false).unwrap().effective;
-    let (synth, request) = deskdive::models::tts::build_tts_backend(&remote, &keys, &speech);
+    let (synth, request) = kiki_dive_runtime::models::tts::build_tts_backend(&remote, &keys, &speech);
     let ctx = Ctx {
         budget: None,
         execution_mode: Default::default(),
@@ -648,7 +646,7 @@ mode = "sync_with_audio"
 [delivery.tts]
 backend = "winrt"
 "#;
-    if deskdive::models::tts::WinRtTts::is_supported_in_build() {
+    if kiki_dive_runtime::models::tts::WinRtTts::is_supported_in_build() {
         assert!(AppConfig::from_toml_str(winrt_toml).is_ok());
     } else {
         assert!(AppConfig::from_toml_str(winrt_toml).is_err());
@@ -699,17 +697,17 @@ echo_tail_ms = 260
         .channels
         .get("feishu")
         .expect("channels.feishu preserved across reload");
-    assert_eq!(ch.media.max_edge, Some(1280));
-    assert_eq!(ch.media.jpeg_quality, Some(75));
-    assert_eq!(ch.a11y.max_depth, Some(12));
-    assert_eq!(ch.a11y.max_nodes, Some(240));
+    assert_eq!(ch.device.media.max_edge, Some(1280));
+    assert_eq!(ch.device.media.jpeg_quality, Some(75));
+    assert_eq!(ch.device.a11y.max_depth, Some(12));
+    assert_eq!(ch.device.a11y.max_nodes, Some(240));
     assert_eq!(
         ch.delivery.as_ref().and_then(|d| d.mode),
         Some(DeliveryMode::SyncWithAudio)
     );
     assert_eq!(
         ch.audio_input.as_ref().and_then(|a| a.mic_mode),
-        Some(cua_contract::MicMode::Ptt)
+        Some(kiki_dive_contract::MicMode::Ptt)
     );
 
     let resolver = reloaded.config_resolver();
@@ -723,7 +721,7 @@ echo_tail_ms = 260
     assert_eq!(eff_del.effective.mode, DeliveryMode::SyncWithAudio);
     assert_eq!(eff_del.effective.tts.profile.as_deref(), Some("local_tts"));
     let eff_audio = reloaded.resolve_audio_input(Some("feishu"), None, false).unwrap();
-    assert_eq!(eff_audio.effective.mic_mode, cua_contract::MicMode::Ptt);
+    assert_eq!(eff_audio.effective.mic_mode, kiki_dive_contract::MicMode::Ptt);
     assert_eq!(eff_audio.effective.duplex.echo_tail_ms, 260);
 }
 
@@ -863,7 +861,7 @@ async fn a_missing_key_names_the_setting_and_not_its_key_in_the_file() {
         panic!("expected a report, got {answer:?}");
     };
     assert_eq!(
-        deskdive::daemon::ConfigApplyReport::sentence(&report.failed),
+        kiki_dive_runtime::daemon::ConfigApplyReport::sentence(&report.failed),
         "语音识别：服务「cloud」没有可用的密钥"
     );
 }
@@ -873,8 +871,8 @@ const CLOUD_SPEECH: &str = "version = 1\n[routing]\nspeech = \"cloud\"\n[provide
 #[cfg(feature = "voice-hub")]
 #[tokio::test]
 async fn local_recognition_does_not_miss_the_key_of_the_service_it_replaces() {
-    use cua_contract::voice_hub::{VoiceBinding, VoiceHostKind, VoiceScope, VoiceSlot};
-    let mut voice = deskdive::config::VoiceConfig::default();
+    use kiki_dive_contract::voice_hub::{VoiceBinding, VoiceHostKind, VoiceScope, VoiceSlot};
+    let mut voice = kiki_dive_runtime::config::VoiceConfig::default();
     voice.set_desired_binding(
         VoiceScope::All,
         VoiceSlot::Asr,
@@ -883,7 +881,7 @@ async fn local_recognition_does_not_miss_the_key_of_the_service_it_replaces() {
         },
     );
     let dir = tempfile::tempdir().unwrap();
-    let runtime = deskdive::models::voice::VoiceRuntime::new_with_power(
+    let runtime = kiki_dive_runtime::models::voice::VoiceRuntime::new_with_power(
         dir.path().to_owned(),
         &voice,
         VoiceHostKind::Embedded,

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     ArchiveKind, Artifact, CatalogEntryKind, InputCapability, LayoutEntry, ModelCapabilities,
     ModelCatalogEntry, ModelPackageSpec, Origin, OutputCapability,
 };

@@ -1,4 +1,4 @@
-use deskdive::config::DefaultEngine;
+use kiki_dive_runtime::config::DefaultEngine;
 use kiki_desktop_core::{
     assistant_power::{AssistantEngineKind, default_engine_from_config},
     capsule::layout::CapsuleState,

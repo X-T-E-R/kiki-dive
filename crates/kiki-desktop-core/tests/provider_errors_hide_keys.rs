@@ -17,7 +17,7 @@ use std::{
 };
 
 use common::save_app_config_core;
-use deskdive::config::{AppConfig, CredentialsStore, EnvFileStore, SecretValue};
+use kiki_dive_runtime::config::{AppConfig, CredentialsStore, EnvFileStore, SecretValue};
 use kiki_desktop_core::{
     DESKTOP_LOG_MAX_BYTES,
     assistant_power::AssistantPowerState,
@@ -359,7 +359,7 @@ async fn run_implied_key(logs: &Logs, case: Case) {
         "version = 1\nlocal_only = false\n\n[control]\ndefault_engine = \"chat\"\n\n[routing]\nspeech = \"disabled\"\nbrain = \"deepseek\"\n\n[providers.deepseek]\nkind = \"deepseek\"\nendpoint = \"http://deepseek.invalid\"\nmodel = \"deepseek-chat\"\n{SILENT}"
     ))
     .expect("config");
-    let brain = rust_cua::brain_run::BrainConfig::from_app(&config).expect("route");
+    let brain = kiki_dive_cli::brain_run::BrainConfig::from_app(&config).expect("route");
     let credential = &brain.plan.brain_route().expect("a brain route").credential;
     assert!(
         matches!(credential, cua_brain::catalog::CredentialRef::EnvVar(name) if name.as_str() == case.credential),
@@ -377,7 +377,7 @@ async fn run_implied_key(logs: &Logs, case: Case) {
     logs.check(&case, &receipt);
     // Local `redact_text` is a verbatim passthrough stub per personal-assistant diagnostics policy.
     assert_eq!(
-        rust_cua::redact::redact_text(&format!("non-http detail {sentinel}")),
+        kiki_dive_cli::redact::redact_text(&format!("non-http detail {sentinel}")),
         format!("non-http detail {sentinel}")
     );
 }

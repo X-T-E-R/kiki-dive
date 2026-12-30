@@ -19,7 +19,7 @@ use std::sync::{Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cua_contract::voice_hub::{LayoutEntry, PackageRef};
+use kiki_dive_contract::voice_hub::{LayoutEntry, PackageRef};
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -1155,7 +1155,7 @@ pub(crate) fn locate_server_exe(
         return Ok(found);
     }
     Err(ModelError::Unavailable(format!(
-        "audio.cpp server executable not found; install the audio.cpp runtime package, place {} next to deskdive, or set {AUDIOCPP_SERVER_EXE_ENV}",
+        "audio.cpp server executable not found; install the audio.cpp runtime package, place {} next to the Kiki Dive executable, or set {AUDIOCPP_SERVER_EXE_ENV}",
         server_exe_file_names().join(" / ")
     )))
 }
@@ -1180,7 +1180,7 @@ fn is_server_exe_file(path: &Path) -> bool {
             })
 }
 
-pub(crate) fn find_server_in_receipt(receipt: &cua_contract::voice_hub::InstalledPackageReceipt) -> Option<PathBuf> {
+pub(crate) fn find_server_in_receipt(receipt: &kiki_dive_contract::voice_hub::InstalledPackageReceipt) -> Option<PathBuf> {
     for role in [
         "server",
         "audiocpp_server",

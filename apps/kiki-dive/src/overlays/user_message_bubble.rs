@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cua_contract::UserMessageItem;
+use kiki_dive_contract::UserMessageItem;
 use kiki_desktop_core::{
     assistant_power::{AssistantPhase, AssistantPowerState},
     capsule::layout::{COLLAPSED_VISIBLE_SIZE, CapsuleState, ORB_VISIBLE_SIZE, SHADOW_PAD},

@@ -1,6 +1,6 @@
 # Benchmarks and Verified Platform Boundaries
 
-All measurements below come from real builds and isolated verification runs completed for `v0.4.0` and `v0.4.1` in December 2026. Known limitations and unverified paths are listed directly alongside passing numbers.
+> **Historical baseline note**: The measurements below come from real builds and isolated verification runs completed on the upstream DeskDive `v0.4.0` / `v0.4.1` fork base in December 2026 (prior to splitting `X-T-E-R/divekit` and adding `kiki-dive-cli` / `apps/kiki-dive`). Current post-split builds (`kikidive` CLI and `kiki-dive` desktop app) bundle additional multi-device, voice, and UI components and have different binary footprints. Known limitations and unverified paths are listed directly alongside passing numbers.
 
 ## Release binary sizes (`v0.4.1`, fat-LTO stripped)
 
@@ -76,4 +76,4 @@ Four operating systems and multiple compositors exceed what a small set of test 
 - Hosted SystemOne endpoints rejecting image payloads in tested wire formats.
 - Physical USB HID latency measurements on macOS and Windows (automated suites used injected OS events where noted).
 
-Issues and PRs with `deskdive doctor --json` output are welcome to help cover these cases in upcoming `v0.4.x` releases.
+Issues and PRs with `kikidive doctor --no-hud --json` output are welcome to help cover these cases.

@@ -6,7 +6,7 @@
 //! Coordinates in `computer_call` actions are screenshot frame pixels and are
 //! mapped through [`CoordMapper::frame_pixel_to_source_norm`].
 
-use cua_contract::{
+use divekit_contract::{
     CoreAction, CoordMapper, MouseButton, ObservationMeta, Target,
 };
 use serde_json::{Value, json};

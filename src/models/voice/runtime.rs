@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     CustomProviderKind, DaemonVoiceApplyPayload, DaemonVoiceSelfTestPayload, MicRoute,
     PackageRef, SelectVoiceResult, SelectVoiceStatus, SetVoiceResidencyRequest,
     SetVoiceResidencyResult, VoiceBinding, VoiceDefinitionKind, VoiceError, VoiceHostCapabilities,
@@ -315,6 +315,31 @@ impl EngineUnload {
     }
 }
 
+/// Lightweight activation check run on cold-On and Off->On transitions (ZERO ONNX loading).
+/// Ensures a pre-existing legacy/incompatible Sherpa TTS package on disk is never falsely
+/// promoted to `Active`, while preserving the user's saved `desired` binding and disk files.
+fn check_slot_activation_compatibility(
+    config_dir: &Path,
+    slot: VoiceSlot,
+    binding: &VoiceBinding,
+) -> Result<(), VoiceError> {
+    if slot != VoiceSlot::Tts {
+        return Ok(());
+    }
+    let VoiceBinding::Package {
+        package, options, ..
+    } = binding
+    else {
+        return Ok(());
+    };
+    let receipt = load_receipt(config_dir, package)?;
+    if receipt.engine != "sherpa" {
+        return Ok(());
+    }
+    super::sherpa_tts::validate_tts_recipe_for_selection(&receipt, options)?;
+    Ok(())
+}
+
 /// Unique per-config-dir lazy voice runtime shared across daemon IPC, `RoutePlan` ASR binding,
 /// `build_tts_backend`, and silent self-testing.
 pub struct VoiceRuntime {
@@ -356,12 +381,15 @@ impl VoiceRuntime {
                 } else {
                     None
                 };
-                let (active, phase) = if initial_power_on && !matches!(desired, VoiceBinding::Disabled)
-                {
-                    (desired.clone(), VoiceSlotPhase::Active)
-                } else {
-                    (VoiceBinding::Disabled, VoiceSlotPhase::Unloaded)
-                };
+                let (active, phase, error) =
+                    if initial_power_on && !matches!(desired, VoiceBinding::Disabled) {
+                        match check_slot_activation_compatibility(&config_dir, slot, &desired) {
+                            Ok(()) => (desired.clone(), VoiceSlotPhase::Active, None),
+                            Err(err) => (VoiceBinding::Disabled, VoiceSlotPhase::Error, Some(err)),
+                        }
+                    } else {
+                        (VoiceBinding::Disabled, VoiceSlotPhase::Unloaded, None)
+                    };
                 slots.insert(
                     SlotKey { scope, slot },
                     SlotEntry {
@@ -376,7 +404,7 @@ impl VoiceRuntime {
                             device: None,
                             idle_unload_secs,
                             mic_route,
-                            error: None,
+                            error,
                         },
                         active_leases: 0,
                         last_lease_returned: None,
@@ -723,8 +751,22 @@ impl VoiceRuntime {
                     if entry.pause == SlotPause::None
                         && !matches!(entry.state.desired, VoiceBinding::Disabled)
                     {
-                        entry.state.active = entry.state.desired.clone();
-                        entry.state.phase = VoiceSlotPhase::Active;
+                        match check_slot_activation_compatibility(
+                            &self.config_dir,
+                            entry.state.slot,
+                            &entry.state.desired,
+                        ) {
+                            Ok(()) => {
+                                entry.state.active = entry.state.desired.clone();
+                                entry.state.phase = VoiceSlotPhase::Active;
+                                entry.state.error = None;
+                            }
+                            Err(err) => {
+                                entry.state.active = VoiceBinding::Disabled;
+                                entry.state.phase = VoiceSlotPhase::Error;
+                                entry.state.error = Some(err);
+                            }
+                        }
                     }
                 }
             }
@@ -1056,8 +1098,15 @@ impl VoiceRuntime {
                         ));
                     }
                 }
-                // Verify all declared layout files exist and are non-empty.
+                // Verify all declared layout files exist and are non-empty. Historical `espeak*`
+                // directory roles on pre-existing Sherpa receipts are no longer runtime
+                // dependencies and must not break Kokoro/MeloTTS if cleaned up on disk.
                 for role in receipt.layout.keys() {
+                    if receipt.engine == "sherpa"
+                        && role.to_ascii_lowercase().contains("espeak")
+                    {
+                        continue;
+                    }
                     let files = resolve_layout_files(&receipt, role);
                     if files.is_empty() {
                         return Err(VoiceError::new(
@@ -1097,6 +1146,16 @@ impl VoiceRuntime {
                         }
                     }
                 }
+                let sherpa_tts_recipe = if receipt.engine == "sherpa" && slot == VoiceSlot::Tts {
+                    // Reject unsupported recipes (e.g. legacy espeak-only Piper without lexicon)
+                    // even when assistant power is Off so the UI never marks them fake-usable, and
+                    // reuse the resolved recipe below when power_on == true.
+                    Some(super::sherpa_tts::validate_tts_recipe_for_selection(
+                        &receipt, options,
+                    )?)
+                } else {
+                    None
+                };
                 if receipt.engine == "audio_cpp" {
                     let rt_ref = runtime.as_ref().or(receipt.runtime_ref.as_ref());
                     if let Some(rt) = rt_ref {
@@ -1165,8 +1224,8 @@ impl VoiceRuntime {
                         }
                         "sherpa" => {
                             let _trial_leases = self.acquire_package_leases(&all_refs)?;
-                            if slot == VoiceSlot::Tts {
-                                super::sherpa_tts::trial_load_package(&receipt, options)?;
+                            if let Some(recipe) = sherpa_tts_recipe.as_ref() {
+                                super::sherpa_tts::trial_load_recipe(&receipt.package.id, recipe)?;
                             } else {
                                 super::sherpa_asr::trial_load_package(
                                     &self.config_dir,

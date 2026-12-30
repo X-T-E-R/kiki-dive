@@ -1,6 +1,7 @@
 use std::io::Write;
 
-use cua_contract::{FeedbackAnchor, KeystrokeAnimation, KeystrokeMode, RuntimeEvent, RuntimeEventPayload};
+use divekit_contract::{FeedbackAnchor, KeystrokeAnimation, KeystrokeMode};
+use kiki_dive_contract::{RuntimeEvent, RuntimeEventPayload};
 use serde_json::{Value, json};
 
 use super::*;
@@ -430,7 +431,7 @@ async fn events_arrive_from_a_service_that_starts_later() {
     let mut events = follow_events(&app, vec![RuntimeEventTopic::Hotkey], Vec::new());
     // Long enough to find nobody there.
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let service = deskdive::daemon::spawn_ipc_server(endpoint, daemon.server.clone()).unwrap();
+    let service = kiki_dive_runtime::daemon::spawn_ipc_server(endpoint, daemon.server.clone()).unwrap();
 
     let hub = daemon
         .server

@@ -1,6 +1,6 @@
 //! The floating assistant: whether it shows, its folded form and its place.
 
-use deskdive::config::CapsuleStyle;
+use kiki_dive_runtime::config::CapsuleStyle;
 use kiki_desktop_core::{capsule::layout::HorizontalAnchor, commands};
 use nsh_core::prelude::*;
 

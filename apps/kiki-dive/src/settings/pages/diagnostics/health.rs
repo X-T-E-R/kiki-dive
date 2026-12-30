@@ -1,7 +1,7 @@
 //! What the running service can do: the shortcuts, listening, and drawing on the
 //! screen.
 
-use deskdive::control::{
+use kiki_dive_runtime::control::{
     HotkeyMonitorFault, HotkeyMonitorHealth, HotkeyMonitorState, SpeechListenFault,
     SpeechListenState, SpeechListenStatus,
 };
@@ -161,7 +161,7 @@ pub fn rows(parts: Memo<Vec<Row>>) -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
-    use deskdive::control::HudCapabilities;
+    use kiki_dive_runtime::control::HudCapabilities;
 
     use super::*;
 

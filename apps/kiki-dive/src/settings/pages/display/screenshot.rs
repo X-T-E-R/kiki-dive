@@ -1,12 +1,13 @@
 //! 发送截图: how the pictures sent to a model are made, for all tasks or for
 //! 通用对话 alone. SkyDive is sent a video.
 
+use kiki_dive_contract::ByokVisionDefaults;
 use std::time::Duration;
 
-use cua_contract::settings::{
+use divekit_contract::settings::{
     EffectiveMediaConfig, JpegSubsampling, MediaPatch, PngCompression, ResizeFilter,
 };
-use deskdive::config::AppConfig;
+use kiki_dive_runtime::config::AppConfig;
 use kiki_desktop_core::commands::{self, SettingsEngine};
 use nsh_core::prelude::*;
 use serde::{Serialize, de::DeserializeOwned};
@@ -64,14 +65,14 @@ fn effective(c: &AppConfig, scope: Scope) -> EffectiveMediaConfig {
 fn has_own(c: &AppConfig) -> bool {
     c.channels
         .get(CHAT)
-        .is_some_and(|channel| channel.media != MediaPatch::default())
+        .is_some_and(|channel| channel.device.media != MediaPatch::default())
         || c.ui.media_transform.channel_overrides.contains_key(CHAT)
 }
 
 fn patch(c: &mut AppConfig, scope: Scope) -> &mut MediaPatch {
     match scope.channel() {
         None => &mut c.media,
-        Some(name) => &mut c.channels.entry(name.to_owned()).or_default().media,
+        Some(name) => &mut c.channels.entry(name.to_owned()).or_default().device.media,
     }
 }
 
@@ -79,7 +80,7 @@ fn patch(c: &mut AppConfig, scope: Scope) -> &mut MediaPatch {
 fn drop_own(c: &mut AppConfig) {
     c.ui.media_transform.channel_overrides.remove(CHAT);
     if let Some(channel) = c.channels.get_mut(CHAT) {
-        channel.media = MediaPatch::default();
+        channel.device.media = MediaPatch::default();
         if *channel == Default::default() {
             c.channels.remove(CHAT);
         }

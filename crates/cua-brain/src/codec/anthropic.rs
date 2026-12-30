@@ -9,7 +9,7 @@
 //! a same-frame HD crop while later coordinates stay in the original display
 //! frame (the caller keeps the original display view geometry for decoding).
 
-use cua_contract::{CoreAction, CoordMapper, MouseButton, ObservationMeta, Rect, Target};
+use divekit_contract::{CoreAction, CoordMapper, MouseButton, ObservationMeta, Rect, Target};
 use serde_json::{Value, json};
 
 use super::{
@@ -320,7 +320,7 @@ pub fn decode_call(tool_name: &str, args: &Value, view: &ObservationMeta) -> Res
                 Target::Point(
                     mapper
                         .norm1000_to_source_norm(500.0, 500.0)
-                        .unwrap_or(cua_contract::NormPoint { x: 0.5, y: 0.5 }),
+                        .unwrap_or(divekit_contract::NormPoint { x: 0.5, y: 0.5 }),
                 )
             });
             Ok(DecodedIntent::Desktop(vec![CoreAction::Scroll { target, delta }]))

@@ -14,19 +14,34 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::time::{Duration, Instant};
 use uuid::Uuid;
 
+pub(super) enum CoreLeaseDomain {
+    Owned(DomainGrantGuard),
+    // The Operator owns the RAII guard; Core only observes its lifetime.
+    Operator(divekit_contract::ArbiterCancelToken),
+}
+
+impl CoreLeaseDomain {
+    pub(super) fn valid_for_peer(&self, peer_pid: Option<u32>) -> bool {
+        match self {
+            Self::Owned(_) => true,
+            Self::Operator(token) => peer_pid == Some(std::process::id()) && !token.is_cancelled(),
+        }
+    }
+}
+
 pub(super) struct DomainGrantGuard {
     grant_id: Option<u64>,
     holder_id: String,
-    write_domains: Vec<cua_contract::PhysicalDomainKey>,
-    arbiter: Arc<dyn cua_contract::DomainArbiter>,
+    write_domains: Vec<divekit_contract::PhysicalDomainKey>,
+    arbiter: Arc<divekit_contract::UnifiedDomainArbiter>,
 }
 
 impl DomainGrantGuard {
     pub(super) fn new(
         grant_id: u64,
         holder_id: impl Into<String>,
-        write_domains: Vec<cua_contract::PhysicalDomainKey>,
-        arbiter: Arc<dyn cua_contract::DomainArbiter>,
+        write_domains: Vec<divekit_contract::PhysicalDomainKey>,
+        arbiter: Arc<divekit_contract::UnifiedDomainArbiter>,
     ) -> Self {
         Self {
             grant_id: Some(grant_id),
@@ -36,9 +51,21 @@ impl DomainGrantGuard {
         }
     }
 
+    pub(super) fn borrow_for_operator(
+        &self,
+        owner: &str,
+        domains: &[divekit_contract::PhysicalDomainKey],
+    ) -> Option<divekit_contract::ArbiterCancelToken> {
+        if self.holder_id != owner {
+            return None;
+        }
+        let (id, _, cancel) = self.arbiter.active_grant_for_owner(owner, domains).ok()??;
+        (Some(id) == self.grant_id).then_some(cancel)
+    }
+
     pub(super) fn touches_domains(
         &self,
-        domains: &[cua_contract::PhysicalDomainKey],
+        domains: &[divekit_contract::PhysicalDomainKey],
         emergency_stop: bool,
     ) -> bool {
         emergency_stop || self.write_domains.iter().any(|d| domains.contains(d))
@@ -71,7 +98,7 @@ impl Drop for DomainGrantGuard {
 
 pub(super) struct DomainQuarantineGuard {
     quarantine_id: Option<u64>,
-    arbiter: Arc<dyn cua_contract::DomainArbiter>,
+    arbiter: Arc<divekit_contract::UnifiedDomainArbiter>,
 }
 
 impl Drop for DomainQuarantineGuard {
@@ -127,12 +154,12 @@ pub(super) struct LaunchingOperatorJob {
 
 pub(super) enum LaunchDomains {
     /// First resolution has no physical identity yet. Match intervening revocations once known.
-    Resolving(HashMap<cua_contract::PhysicalDomainKey, OperatorCancelReason>),
-    Queued(Vec<(cua_contract::PhysicalDomainKey, u64)>),
+    Resolving(HashMap<divekit_contract::PhysicalDomainKey, OperatorCancelReason>),
+    Queued(Vec<(divekit_contract::PhysicalDomainKey, u64)>),
 }
 
 impl LaunchDomains {
-    fn revoke(&mut self, domains: &[cua_contract::PhysicalDomainKey], reason: OperatorCancelReason) -> bool {
+    fn revoke(&mut self, domains: &[divekit_contract::PhysicalDomainKey], reason: OperatorCancelReason) -> bool {
         match self {
             Self::Queued(epochs) => epochs.iter().any(|(key, _)| domains.contains(key)),
             Self::Resolving(revoked) => {
@@ -147,7 +174,7 @@ impl LaunchDomains {
 
 /// Concurrent Operator task table (identity & session routing only).
 /// Physical write exclusivity and unconfirmed-cleanup quarantine live solely
-/// in the shared [`cua_contract::DomainArbiter`].
+/// in the shared [`divekit_contract::DomainArbiter`].
 #[derive(Default)]
 pub(super) struct OperatorJobs {
     pub active: HashMap<JobRef, ActiveOperatorJob>,
@@ -382,8 +409,8 @@ impl DaemonServer {
         let domain_receipt = self
             .try_acquire_domain_with_reclaim(
                 &uplink_holder,
-                &[cua_contract::DomainReservation::write(
-                    cua_contract::PhysicalDomainKey::Local,
+                &[divekit_contract::DomainReservation::write(
+                    divekit_contract::PhysicalDomainKey::Local,
                 )],
             )
             .await
@@ -391,7 +418,7 @@ impl DaemonServer {
         let domain_guard = DomainGrantGuard::new(
             domain_receipt.grant_id,
             uplink_holder,
-            vec![cua_contract::PhysicalDomainKey::Local],
+            vec![divekit_contract::PhysicalDomainKey::Local],
             Arc::clone(&self.0.domain_arbiter),
         );
         if !matches!(
@@ -759,13 +786,13 @@ impl DaemonServer {
     }
 
     /// Non-blocking domain revocation handler invoked when the shared
-    /// [`cua_contract::DomainArbiter`] signals human takeover or emergency stop.
+    /// [`divekit_contract::DomainArbiter`] signals human takeover or emergency stop.
     ///
     /// Cancels all matching active Operator jobs, active Uplink jobs on Local,
     /// and matching Core IPC leases immediately without waiting for slow model exit.
     pub(super) async fn cancel_revoked_domains_nonblocking(
         &self,
-        event: cua_contract::DomainRevocationEvent,
+        event: divekit_contract::DomainRevocationEvent,
     ) {
         let reason = if event.emergency_stop {
             OperatorCancelReason::EmergencyStop
@@ -775,7 +802,7 @@ impl DaemonServer {
         let affects_local = event.emergency_stop
             || event
                 .domains
-                .contains(&cua_contract::PhysicalDomainKey::Local);
+                .contains(&divekit_contract::PhysicalDomainKey::Local);
 
         // 1. Revoke matching Core IPC domain guards immediately.
         {
@@ -784,7 +811,13 @@ impl DaemonServer {
                 .core_lease_domains
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            core_guards.retain(|_, guard| !guard.touches_domains(&event.domains, event.emergency_stop));
+            core_guards.retain(|_, domain| match domain {
+                CoreLeaseDomain::Owned(guard) => {
+                    !guard.touches_domains(&event.domains, event.emergency_stop)
+                }
+                // The exact grant's on_cancel callback also releases the inner Core lease.
+                CoreLeaseDomain::Operator(_) => true,
+            });
         }
 
         // 2. Cancel active Uplink job and any in-flight local desktop command (D1)
@@ -1416,7 +1449,7 @@ impl DaemonServer {
             let why = "它不能由助手代为允许；需要时切换到「逐步确认」再试";
             return self.refuse(adapter, request, why).await;
         };
-        let step = cua_contract::sanitize_preserving_whitespace(&request.title, true);
+        let step = kiki_dive_contract::sanitize_preserving_whitespace(&request.title, true);
         tracing::warn!(agent, step, option = option_id, "Allowed a step of an agent without asking");
         settle(adapter, &request, AgentPermissionDecision::Allow { option_id }).await;
     }
@@ -1427,7 +1460,7 @@ impl DaemonServer {
             "" => "未说明的步骤",
             title => title,
         };
-        let message = cua_contract::sanitize_preserving_whitespace(&format!("未执行「{step}」：{why}"), true);
+        let message = kiki_dive_contract::sanitize_preserving_whitespace(&format!("未执行「{step}」：{why}"), true);
         self.record_progress(request.job_ref, message);
         settle(adapter, &request, AgentPermissionDecision::Cancelled).await;
     }
@@ -2846,7 +2879,7 @@ mod tests {
         runner: Option<Arc<dyn OperatorRunner>>,
     ) -> (
         tempfile::TempDir,
-        Arc<cua_contract::UnifiedDomainArbiter>,
+        Arc<divekit_contract::UnifiedDomainArbiter>,
         Arc<FakeDesktop>,
         DaemonServer,
     ) {
@@ -2869,7 +2902,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let arbiter = Arc::new(cua_contract::UnifiedDomainArbiter::new());
+        let arbiter = Arc::new(divekit_contract::UnifiedDomainArbiter::new());
         let mut server = DaemonServer::new_with_options(
             control,
             overlay,
@@ -2882,7 +2915,7 @@ mod tests {
             Some(desktop),
         )
         .unwrap()
-        .with_domain_arbiter(Arc::clone(&arbiter) as Arc<dyn cua_contract::DomainArbiter>);
+        .with_domain_arbiter(Arc::clone(&arbiter));
         if let Some(runner) = runner {
             server = server.with_operator(runner);
         }
@@ -2894,7 +2927,7 @@ mod tests {
         runner: Option<Arc<dyn OperatorRunner>>,
     ) -> (
         tempfile::TempDir,
-        Arc<cua_contract::UnifiedDomainArbiter>,
+        Arc<divekit_contract::UnifiedDomainArbiter>,
         DaemonServer,
     ) {
         let (dir, arbiter, _desktop, server) =
@@ -3089,9 +3122,9 @@ mod tests {
 
         // Human takeover on Local (which is ONLY an Observe/read tile) MUST NOT cancel the task!
         let _ = arbiter.engage_takeover(
-            &[cua_contract::PhysicalDomainKey::Local],
-            cua_contract::ActorOrigin::Human,
-            cua_contract::ControlKind::ManualLock,
+            &[divekit_contract::PhysicalDomainKey::Local],
+            divekit_contract::ActorOrigin::Human,
+            divekit_contract::ControlKind::ManualLock,
             "human",
             Some("using desktop".into()),
         );
@@ -3104,9 +3137,9 @@ mod tests {
 
         // Taking over the actual WRITE domain (phone:W1) MUST cancel the task!
         let _ = arbiter.engage_takeover(
-            &[cua_contract::PhysicalDomainKey::Phone("W1".into())],
-            cua_contract::ActorOrigin::Human,
-            cua_contract::ControlKind::ManualLock,
+            &[divekit_contract::PhysicalDomainKey::Phone("W1".into())],
+            divekit_contract::ActorOrigin::Human,
+            divekit_contract::ControlKind::ManualLock,
             "human",
             Some("touching phone".into()),
         );
@@ -3120,7 +3153,7 @@ mod tests {
 
     #[tokio::test]
     async fn f5_background_strict_accepts_wait_only_and_denies_foreground_input() {
-        use cua_contract::{
+        use divekit_contract::{
             ClientIdentity, CoexistencePolicy, CoreAction, CoreIpcRequest, CoreIpcResponse,
             Envelope, InputDomain, IpcErrorCode, MouseButton, NormPoint, OperationMode, StepOutcome, Target,
         };
@@ -3181,7 +3214,7 @@ mod tests {
 
     #[tokio::test]
     async fn r7_01_local_resume_keeps_global_emergency_latched_until_explicit_clear() {
-        use cua_contract::{
+        use divekit_contract::{
             ActorOrigin, ControlHolder, ControlKind, CoreIpcRequest, CoreIpcResponse, DomainArbiter,
             DomainReservation, PhysicalDomainKey,
         };
@@ -3229,7 +3262,7 @@ mod tests {
 
     #[tokio::test]
     async fn d1_manual_lock_and_estop_and_busy_write_block_ipc_submit() {
-        use cua_contract::DomainArbiter as _;
+        use divekit_contract::DomainArbiter as _;
         let (_dir, arbiter, fake_desktop, server) =
             operator_test_server_with_arbiter_and_desktop(None).await;
         let obs = server
@@ -3259,9 +3292,9 @@ mod tests {
         // 1. Human ManualLock on Local in DomainArbiter -> IpcRequest::Submit MUST be rejected Blocked(Paused) with 0 actions!
         arbiter
             .engage_takeover(
-                &[cua_contract::PhysicalDomainKey::Local],
-                cua_contract::ActorOrigin::Human,
-                cua_contract::ControlKind::ManualLock,
+                &[divekit_contract::PhysicalDomainKey::Local],
+                divekit_contract::ActorOrigin::Human,
+                divekit_contract::ControlKind::ManualLock,
                 "human",
                 Some("manual lock".into()),
             )
@@ -3285,8 +3318,8 @@ mod tests {
         // 2. Release ManualLock, engage EmergencyStop -> MUST be rejected Blocked(Terminated) with 0 actions!
         arbiter
             .release_takeover(
-                &[cua_contract::PhysicalDomainKey::Local],
-                cua_contract::ActorOrigin::Human,
+                &[divekit_contract::PhysicalDomainKey::Local],
+                divekit_contract::ActorOrigin::Human,
                 None,
             )
             .unwrap();
@@ -3307,15 +3340,15 @@ mod tests {
             "D1: EmergencyStop must deliver 0 primitives to FakeDesktop"
         );
         arbiter
-            .clear_emergency_stop(cua_contract::ActorOrigin::Human)
+            .clear_emergency_stop(divekit_contract::ActorOrigin::Human)
             .unwrap();
 
         // 3. Another active write holder on Local -> MUST return Busy with 0 actions!
         let grant = arbiter
             .try_acquire(
                 "other:writer",
-                &[cua_contract::DomainReservation::write(
-                    cua_contract::PhysicalDomainKey::Local,
+                &[divekit_contract::DomainReservation::write(
+                    divekit_contract::PhysicalDomainKey::Local,
                 )],
             )
             .unwrap();
@@ -4244,7 +4277,7 @@ mod tests {
             let mwr = Arc::clone(&mcp_write_runs_r);
             let mrr = Arc::clone(&mcp_readonly_runs_r);
             let or = Arc::clone(&observe_runs_r);
-            // Authoritative tracker (like OperatorActionDeliveryTracker in apps/rust-cua)
+            // Authoritative tracker (like OperatorActionDeliveryTracker in apps/kiki-dive-cli)
             // — note ZERO `trace_sink` events are emitted, proving SkyDive actions are preserved
             // straight from `ctx.delivery_snapshot` without any trace-log inference!
             let live_deliveries: Arc<
@@ -4860,17 +4893,17 @@ mod tests {
         // Human takes over phone:E2 and hands it back -> phone:E2 control epoch advances!
         arbiter
             .engage_takeover(
-                &[cua_contract::PhysicalDomainKey::Phone("E2".into())],
-                cua_contract::ActorOrigin::Human,
-                cua_contract::ControlKind::ManualLock,
+                &[divekit_contract::PhysicalDomainKey::Phone("E2".into())],
+                divekit_contract::ActorOrigin::Human,
+                divekit_contract::ControlKind::ManualLock,
                 "human",
                 Some("brief touch".into()),
             )
             .unwrap();
         arbiter
             .release_takeover(
-                &[cua_contract::PhysicalDomainKey::Phone("E2".into())],
-                cua_contract::ActorOrigin::Human,
+                &[divekit_contract::PhysicalDomainKey::Phone("E2".into())],
+                divekit_contract::ActorOrigin::Human,
                 None,
             )
             .unwrap();
@@ -4910,9 +4943,9 @@ mod tests {
         };
         arbiter
             .engage_takeover(
-                &[cua_contract::PhysicalDomainKey::Phone("P2".into())],
-                cua_contract::ActorOrigin::Human,
-                cua_contract::ControlKind::ManualLock,
+                &[divekit_contract::PhysicalDomainKey::Phone("P2".into())],
+                divekit_contract::ActorOrigin::Human,
+                divekit_contract::ControlKind::ManualLock,
                 "human",
                 Some("takeover".into()),
             )
@@ -4931,8 +4964,8 @@ mod tests {
         );
         arbiter
             .release_takeover(
-                &[cua_contract::PhysicalDomainKey::Phone("P2".into())],
-                cua_contract::ActorOrigin::Human,
+                &[divekit_contract::PhysicalDomainKey::Phone("P2".into())],
+                divekit_contract::ActorOrigin::Human,
                 None,
             )
             .unwrap();
@@ -5775,7 +5808,7 @@ mod tests {
 
     #[tokio::test]
     async fn d5_remote_alias_queue_uses_resolved_route_for_epoch_reservation_and_cancel() {
-        use cua_contract::{ActorOrigin, ControlKind, DomainArbiter, PhysicalDomainKey};
+        use divekit_contract::{ActorOrigin, ControlKind, DomainArbiter, PhysicalDomainKey};
         const TILE: &str = "remote:vnc:work-alias";
         const ENDPOINT: &str = "vnc:127.0.0.1:5901";
         struct RouteRunner {
@@ -6139,17 +6172,17 @@ mod tests {
         // Take over and release real Phone("B_PHONE") while queued!
         arbiter
             .engage_takeover(
-                &[cua_contract::PhysicalDomainKey::Phone("B_PHONE".into())],
-                cua_contract::ActorOrigin::Human,
-                cua_contract::ControlKind::ManualLock,
+                &[divekit_contract::PhysicalDomainKey::Phone("B_PHONE".into())],
+                divekit_contract::ActorOrigin::Human,
+                divekit_contract::ControlKind::ManualLock,
                 "human",
                 Some("touching B_PHONE".into()),
             )
             .unwrap();
         arbiter
             .release_takeover(
-                &[cua_contract::PhysicalDomainKey::Phone("B_PHONE".into())],
-                cua_contract::ActorOrigin::Human,
+                &[divekit_contract::PhysicalDomainKey::Phone("B_PHONE".into())],
+                divekit_contract::ActorOrigin::Human,
                 None,
             )
             .unwrap();

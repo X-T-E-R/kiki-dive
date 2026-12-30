@@ -70,14 +70,14 @@ impl Feedback {
     pub(super) fn all_released(&self) {
         let keys = std::mem::take(&mut *self.shown_keys.lock().unwrap_or_else(|e| e.into_inner()));
         for key in keys {
-            self.runtime_event(None, cua_contract::RuntimeEventPayload::KeyUp { key });
+            self.runtime_event(None, kiki_dive_contract::RuntimeEventPayload::KeyUp { key });
         }
     }
 
     pub(super) fn waiting(&self, wait: Duration, reason: Option<&str>) {
         self.runtime_event(
             None,
-            cua_contract::RuntimeEventPayload::Wait {
+            kiki_dive_contract::RuntimeEventPayload::Wait {
                 duration_ms: u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
                 elapsed_ms: 0,
                 reason: reason.map(str::to_owned),
@@ -89,7 +89,7 @@ impl Feedback {
     pub(super) fn wait_over(&self) {
         self.runtime_event(
             None,
-            cua_contract::RuntimeEventPayload::Wait {
+            kiki_dive_contract::RuntimeEventPayload::Wait {
                 duration_ms: 0,
                 elapsed_ms: 0,
                 reason: None,
@@ -104,13 +104,13 @@ impl Feedback {
             return;
         };
         let kind = if roi.is_some() {
-            cua_contract::ObserveKind::Zoom
+            divekit_contract::ObserveKind::Zoom
         } else {
-            cua_contract::ObserveKind::Frame
+            divekit_contract::ObserveKind::Frame
         };
         self.runtime_event(
             monitor_at(&frame.monitors, (area.x, area.y)),
-            cua_contract::RuntimeEventPayload::Observe {
+            kiki_dive_contract::RuntimeEventPayload::Observe {
                 kind,
                 roi_norm: Some(rect_in_workspace(area, workspace)),
             },
@@ -128,7 +128,7 @@ impl Feedback {
         let draw = |monitor, command| {
             self.runtime_event(
                 monitor,
-                cua_contract::RuntimeEventPayload::AnnotationDraw { command },
+                kiki_dive_contract::RuntimeEventPayload::AnnotationDraw { command },
             );
         };
         if shapes.is_empty() {
@@ -196,18 +196,18 @@ impl Feedback {
     pub(super) fn runtime_event(
         &self,
         monitor_id: Option<String>,
-        payload: cua_contract::RuntimeEventPayload,
+        payload: kiki_dive_contract::RuntimeEventPayload,
     ) {
         if self.token.is_cancelled() {
             return;
         }
         match &payload {
-            cua_contract::RuntimeEventPayload::KeyDown { key, .. } if !self.key_shown(key) => self
+            kiki_dive_contract::RuntimeEventPayload::KeyDown { key, .. } if !self.key_shown(key) => self
                 .shown_keys
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(key.clone()),
-            cua_contract::RuntimeEventPayload::KeyUp { key } => self
+            kiki_dive_contract::RuntimeEventPayload::KeyUp { key } => self
                 .shown_keys
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -226,7 +226,7 @@ impl Feedback {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
                 .unwrap_or(0);
-            cua_contract::RuntimeEvent {
+            kiki_dive_contract::RuntimeEvent {
                 seq,
                 ts_ms,
                 session_id: self.session_id.clone(),
@@ -241,7 +241,7 @@ impl Feedback {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
                 .unwrap_or(0);
-            cua_contract::RuntimeEvent {
+            kiki_dive_contract::RuntimeEvent {
                 seq,
                 ts_ms,
                 session_id: self.session_id.clone(),
@@ -315,13 +315,13 @@ fn monitor_at(monitors: &[crate::desktop::MonitorInfo], at: (i32, i32)) -> Optio
         .map(|monitor| monitor.id.clone())
 }
 
-pub(super) fn rect_in_workspace(area: Rect, workspace: Rect) -> cua_contract::NormRect {
+pub(super) fn rect_in_workspace(area: Rect, workspace: Rect) -> divekit_contract::NormRect {
     let share = |offset: i64, extent: u32| {
         (offset as f64 / f64::from(extent.max(1))).clamp(0.0, 1.0)
     };
     let x = share(i64::from(area.x) - i64::from(workspace.x), workspace.width);
     let y = share(i64::from(area.y) - i64::from(workspace.y), workspace.height);
-    cua_contract::NormRect {
+    divekit_contract::NormRect {
         x,
         y,
         width: share(i64::from(area.width), workspace.width).min(1.0 - x),
@@ -504,7 +504,7 @@ impl ActionFeedback {
         Option<Rect>,
         Vec<crate::desktop::MonitorInfo>,
         Option<HudCueKind>,
-        Option<(Option<String>, cua_contract::RuntimeEventPayload)>,
+        Option<(Option<String>, kiki_dive_contract::RuntimeEventPayload)>,
     ) {
         let mut state = self.state.lock().unwrap();
         let (bounds, monitors) = state.frame_geometry(id);
@@ -527,7 +527,7 @@ impl ActionFeedback {
         };
         self.cues.send(HudCueKind::Phase(phase));
         let mut impact = None;
-        let mut runtime_impact: Option<(Option<String>, cua_contract::RuntimeEventPayload)> = None;
+        let mut runtime_impact: Option<(Option<String>, kiki_dive_contract::RuntimeEventPayload)> = None;
         match primitive {
             Primitive::Click { point, .. } => {
                 pointer.at = pixel(*point);
@@ -562,15 +562,15 @@ impl ActionFeedback {
                     let (ws_norm, mon_id) = to_ws(at);
                     pointer.norm = Some(ws_norm);
                     let semantic = if state.drag && pointer.pressed.is_some() {
-                        cua_contract::CursorSemantic::Grabbing
+                        divekit_contract::CursorSemantic::Grabbing
                     } else {
-                        cua_contract::CursorSemantic::Arrow
+                        divekit_contract::CursorSemantic::Arrow
                     };
                     // Emit final Move feedback upon verified receipt (below) while live
                     // glide samples stream via `with_motion_feedback`.
                     runtime_impact = Some((
                         mon_id,
-                        cua_contract::RuntimeEventPayload::PointerMove {
+                        kiki_dive_contract::RuntimeEventPayload::PointerMove {
                             point: ws_norm,
                             vx: 0.0,
                             vy: 0.0,
@@ -622,7 +622,7 @@ impl ActionFeedback {
                         let mon_id = pointer.at.and_then(|px| to_ws(px).1);
                         runtime_impact = Some((
                             mon_id,
-                            cua_contract::RuntimeEventPayload::Hotkey {
+                            kiki_dive_contract::RuntimeEventPayload::Hotkey {
                                 chord: chord.clone(),
                                 repeat: 1,
                                 anchor_norm: pointer.norm,
@@ -641,7 +641,7 @@ impl ActionFeedback {
                     let mon_id = pointer.at.and_then(|px| to_ws(px).1);
                     runtime_impact = Some((
                         mon_id,
-                        cua_contract::RuntimeEventPayload::KeyDown {
+                        kiki_dive_contract::RuntimeEventPayload::KeyDown {
                             key: key.clone(),
                             repeat: 1,
                             app_name,
@@ -660,7 +660,7 @@ impl ActionFeedback {
                     let mon_id = pointer.at.and_then(|px| to_ws(px).1);
                     runtime_impact = Some((
                         mon_id,
-                        cua_contract::RuntimeEventPayload::KeyUp { key: key.clone() },
+                        kiki_dive_contract::RuntimeEventPayload::KeyUp { key: key.clone() },
                     ));
                 }
             }
@@ -672,7 +672,7 @@ impl ActionFeedback {
                 let mon_id = pointer.at.and_then(|px| to_ws(px).1);
                 runtime_impact = Some((
                     mon_id,
-                    cua_contract::sanitize_text_event(
+                    kiki_dive_contract::sanitize_text_event(
                         text,
                         is_password,
                         true,
@@ -688,7 +688,7 @@ impl ActionFeedback {
                     pointer.norm = Some(ws_norm);
                     runtime_impact = Some((
                         mon_id,
-                        cua_contract::RuntimeEventPayload::Scroll {
+                        kiki_dive_contract::RuntimeEventPayload::Scroll {
                             point: ws_norm,
                             delta_x: 0,
                             delta_y: *delta,
@@ -805,10 +805,10 @@ impl DesktopBackend for ActionFeedback {
                         driver_cues.remember_pointer(norm, mon.clone());
                         driver_cues.runtime_event(
                             mon,
-                            cua_contract::RuntimeEventPayload::PointerButton {
+                            kiki_dive_contract::RuntimeEventPayload::PointerButton {
                                 point: norm,
                                 button,
-                                phase: cua_contract::PointerButtonPhase::Click,
+                                phase: divekit_contract::PointerButtonPhase::Click,
                                 count: 1,
                             },
                         );
@@ -831,13 +831,13 @@ impl DesktopBackend for ActionFeedback {
                         };
                         driver_cues.runtime_event(
                             mon,
-                            cua_contract::RuntimeEventPayload::PointerButton {
+                            kiki_dive_contract::RuntimeEventPayload::PointerButton {
                                 point: norm,
                                 button,
                                 phase: if pressed {
-                                    cua_contract::PointerButtonPhase::Down
+                                    divekit_contract::PointerButtonPhase::Down
                                 } else {
-                                    cua_contract::PointerButtonPhase::Up
+                                    divekit_contract::PointerButtonPhase::Up
                                 },
                                 count: 1,
                             },
@@ -849,11 +849,11 @@ impl DesktopBackend for ActionFeedback {
                         *drag_origin.lock().unwrap_or_else(|e| e.into_inner()) = Some(norm);
                         driver_cues.runtime_event(
                             mon,
-                            cua_contract::RuntimeEventPayload::PointerDrag {
+                            kiki_dive_contract::RuntimeEventPayload::PointerDrag {
                                 from: norm,
                                 to: norm,
                                 button,
-                                phase: cua_contract::DragPhase::Start,
+                                phase: divekit_contract::DragPhase::Start,
                             },
                         );
                     }
@@ -866,11 +866,11 @@ impl DesktopBackend for ActionFeedback {
                             .unwrap_or(norm);
                         driver_cues.runtime_event(
                             mon,
-                            cua_contract::RuntimeEventPayload::PointerDrag {
+                            kiki_dive_contract::RuntimeEventPayload::PointerDrag {
                                 from,
                                 to: norm,
                                 button,
-                                phase: cua_contract::DragPhase::Move,
+                                phase: divekit_contract::DragPhase::Move,
                             },
                         );
                     }
@@ -884,18 +884,24 @@ impl DesktopBackend for ActionFeedback {
                             .unwrap_or(norm);
                         driver_cues.runtime_event(
                             mon,
-                            cua_contract::RuntimeEventPayload::PointerDrag {
+                            kiki_dive_contract::RuntimeEventPayload::PointerDrag {
                                 from,
                                 to: norm,
                                 button,
-                                phase: cua_contract::DragPhase::End,
+                                phase: divekit_contract::DragPhase::End,
                             },
                         );
                     }
                 },
                 action,
             );
-            let receipt = if !glide {
+            let receipt = if sampled {
+                <dyn DesktopBackend>::with_motion_feedback(
+                    |_| crate::models::motor::telemetry::record_first_motion(),
+                    action_with_driver_events,
+                )
+                .await?
+            } else if !glide {
                 action_with_driver_events.await?
             } else {
                 let cues = self.cues.clone();
@@ -903,6 +909,7 @@ impl DesktopBackend for ActionFeedback {
                 let motion_monitors = monitors.clone();
                 <dyn DesktopBackend>::with_motion_feedback(
                     move |at| {
+                        crate::models::motor::telemetry::record_first_motion();
                         if emit_legacy_trail {
                             cues.send(HudCueKind::Pointer { at });
                         }
@@ -910,11 +917,11 @@ impl DesktopBackend for ActionFeedback {
                         cues.remember_pointer(norm, mon.clone());
                         cues.runtime_event(
                             mon,
-                            cua_contract::RuntimeEventPayload::PointerMove {
+                            kiki_dive_contract::RuntimeEventPayload::PointerMove {
                                 point: norm,
                                 vx: 0.0,
                                 vy: 0.0,
-                                semantic: cua_contract::CursorSemantic::Arrow,
+                                semantic: divekit_contract::CursorSemantic::Arrow,
                             },
                         );
                     },
@@ -983,10 +990,10 @@ impl DesktopBackend for ActionFeedback {
                 if !after.buttons.contains(&button) {
                     cues.runtime_event(
                         last_mon.clone(),
-                        cua_contract::RuntimeEventPayload::PointerButton {
+                        kiki_dive_contract::RuntimeEventPayload::PointerButton {
                             point: last_norm,
                             button,
-                            phase: cua_contract::PointerButtonPhase::Up,
+                            phase: divekit_contract::PointerButtonPhase::Up,
                             count: 1,
                         },
                     );
@@ -1000,7 +1007,7 @@ impl DesktopBackend for ActionFeedback {
                     if !suppress_secret {
                         cues.runtime_event(
                             last_mon.clone(),
-                            cua_contract::RuntimeEventPayload::KeyUp { key },
+                            kiki_dive_contract::RuntimeEventPayload::KeyUp { key },
                         );
                     }
                 }
@@ -1030,11 +1037,11 @@ impl DesktopBackend for ActionFeedback {
         self.desktop.supports_background_input()
     }
 
-    fn held_inputs(&self) -> cua_contract::HeldInputs {
+    fn held_inputs(&self) -> divekit_contract::HeldInputs {
         self.desktop.held_inputs()
     }
 
-    fn source_frame_pool(&self) -> Option<Arc<crate::frame::SharedSourceFramePool>> {
+    fn source_frame_pool(&self) -> Option<Arc<divekit_frame::SharedSourceFramePool>> {
         self.desktop.source_frame_pool()
     }
 
@@ -1114,11 +1121,11 @@ mod tests {
     #[derive(Default)]
     struct RecordingOverlay {
         slot: crate::overlay::PresentationSlot,
-        events: Mutex<Vec<cua_contract::RuntimeEvent>>,
+        events: Mutex<Vec<kiki_dive_contract::RuntimeEvent>>,
     }
 
     impl RecordingOverlay {
-        fn take_events(&self) -> Vec<cua_contract::RuntimeEvent> {
+        fn take_events(&self) -> Vec<kiki_dive_contract::RuntimeEvent> {
             std::mem::take(&mut *self.events.lock().unwrap())
         }
     }
@@ -1128,7 +1135,7 @@ mod tests {
             &self.slot
         }
 
-        fn runtime_event(&self, event: cua_contract::RuntimeEvent) {
+        fn runtime_event(&self, event: kiki_dive_contract::RuntimeEvent) {
             self.events.lock().unwrap().push(event);
         }
 
@@ -1189,7 +1196,7 @@ mod tests {
 
     #[tokio::test]
     async fn key_shown_before_a_password_field_took_focus_is_still_released() {
-        use cua_contract::RuntimeEventPayload::{KeyDown, KeyUp};
+        use kiki_dive_contract::RuntimeEventPayload::{KeyDown, KeyUp};
         let fake = Arc::new(FakeDesktop::default());
         let overlay = Arc::new(RecordingOverlay::default());
         let wrapped = make_feedback_desktop(fake.clone(), overlay.clone(), "keys");
@@ -1221,7 +1228,7 @@ mod tests {
 
     #[test]
     fn annotations_and_views_are_placed_on_the_whole_workspace() {
-        use cua_contract::RuntimeEventPayload::{AnnotationDraw, Observe};
+        use kiki_dive_contract::RuntimeEventPayload::{AnnotationDraw, Observe};
         let overlay = Arc::new(RecordingOverlay::default());
         let cues = Feedback {
             session_id: "s".into(),
@@ -1345,7 +1352,7 @@ mod tests {
         let events = overlay.take_events();
         assert_eq!(events[0].session_id, "sess-h01");
         match &events[0].payload {
-            cua_contract::RuntimeEventPayload::Text {
+            kiki_dive_contract::RuntimeEventPayload::Text {
                 char_count,
                 masked,
                 preview,
@@ -1362,14 +1369,14 @@ mod tests {
         assert!(
             events.iter().all(|e| !matches!(
                 &e.payload,
-                cua_contract::RuntimeEventPayload::Hotkey { chord, .. } if chord == &vec!["s".to_owned()]
+                kiki_dive_contract::RuntimeEventPayload::Hotkey { chord, .. } if chord == &vec!["s".to_owned()]
             )),
             "plain single-char key must not be emitted in password field: {events:?}"
         );
         assert!(
             events.iter().any(|e| matches!(
                 &e.payload,
-                cua_contract::RuntimeEventPayload::Hotkey { chord, .. } if chord == &vec!["Ctrl".to_owned(), "a".to_owned()]
+                kiki_dive_contract::RuntimeEventPayload::Hotkey { chord, .. } if chord == &vec!["Ctrl".to_owned(), "a".to_owned()]
             )),
             "Ctrl+a command shortcut still emits: {events:?}"
         );
@@ -1378,15 +1385,15 @@ mod tests {
         #[cfg(feature = "byok")]
         {
             let mut engine = cua_hud_overlay::HudOverlayEngine::new(
-                cua_contract::InputFeedbackConfig::default(),
+                divekit_contract::InputFeedbackConfig::default(),
             );
             engine.ingest_event(
-                &cua_contract::RuntimeEvent {
+                &kiki_dive_contract::RuntimeEvent {
                     seq: 1,
                     ts_ms: 100,
                     session_id: "sess-h01".into(),
                     monitor_id: None,
-                    payload: cua_contract::RuntimeEventPayload::Hotkey {
+                    payload: kiki_dive_contract::RuntimeEventPayload::Hotkey {
                         chord: vec!["Ctrl".into(), "N".into()],
                         repeat: 1,
                         anchor_norm: None,
@@ -1417,7 +1424,7 @@ mod tests {
         let events = overlay.take_events();
         assert!(matches!(
             &events[0].payload,
-            cua_contract::RuntimeEventPayload::Text {
+            kiki_dive_contract::RuntimeEventPayload::Text {
                 char_count: 16,
                 masked: true,
                 preview: None,
@@ -1449,7 +1456,7 @@ mod tests {
             .unwrap();
         let events = overlay.take_events();
         match &events[0].payload {
-            cua_contract::RuntimeEventPayload::Text {
+            kiki_dive_contract::RuntimeEventPayload::Text {
                 char_count,
                 masked,
                 preview,
@@ -1492,8 +1499,8 @@ mod tests {
             .filter(|e| {
                 matches!(
                     e.payload,
-                    cua_contract::RuntimeEventPayload::PointerButton {
-                        phase: cua_contract::PointerButtonPhase::Click,
+                    kiki_dive_contract::RuntimeEventPayload::PointerButton {
+                        phase: divekit_contract::PointerButtonPhase::Click,
                         ..
                     }
                 )
@@ -1519,18 +1526,18 @@ mod tests {
             .take_events()
             .into_iter()
             .filter_map(|e| match e.payload {
-                cua_contract::RuntimeEventPayload::PointerDrag { phase, .. } => Some(phase),
+                kiki_dive_contract::RuntimeEventPayload::PointerDrag { phase, .. } => Some(phase),
                 _ => None,
             })
             .collect();
         assert_eq!(
             drag_phases.first().copied(),
-            Some(cua_contract::DragPhase::Start)
+            Some(divekit_contract::DragPhase::Start)
         );
-        assert!(drag_phases.contains(&cua_contract::DragPhase::Move));
+        assert!(drag_phases.contains(&divekit_contract::DragPhase::Move));
         assert_eq!(
             drag_phases.last().copied(),
-            Some(cua_contract::DragPhase::End)
+            Some(divekit_contract::DragPhase::End)
         );
 
         // 3. Cross-request unpositioned Release on a fresh wrapper (`pointer.norm == None`)
@@ -1562,15 +1569,15 @@ mod tests {
             .take_events()
             .into_iter()
             .filter_map(|e| match e.payload {
-                cua_contract::RuntimeEventPayload::PointerButton { phase, .. } => Some(phase),
+                kiki_dive_contract::RuntimeEventPayload::PointerButton { phase, .. } => Some(phase),
                 _ => None,
             })
             .collect();
         assert_eq!(
             btn_phases,
             vec![
-                cua_contract::PointerButtonPhase::Down,
-                cua_contract::PointerButtonPhase::Up
+                divekit_contract::PointerButtonPhase::Down,
+                divekit_contract::PointerButtonPhase::Up
             ]
         );
 
@@ -1598,15 +1605,15 @@ mod tests {
         let cleanup_events = fresh_overlay.take_events();
         assert!(cleanup_events.iter().any(|e| matches!(
             e.payload,
-            cua_contract::RuntimeEventPayload::PointerButton {
+            kiki_dive_contract::RuntimeEventPayload::PointerButton {
                 button: MouseButton::Right,
-                phase: cua_contract::PointerButtonPhase::Up,
+                phase: divekit_contract::PointerButtonPhase::Up,
                 ..
             }
         )));
         assert!(cleanup_events.iter().any(|e| matches!(
             &e.payload,
-            cua_contract::RuntimeEventPayload::KeyUp { key } if key.eq_ignore_ascii_case("ctrl")
+            kiki_dive_contract::RuntimeEventPayload::KeyUp { key } if key.eq_ignore_ascii_case("ctrl")
         )));
     }
 
@@ -1671,15 +1678,15 @@ mod tests {
             .find(|e| {
                 matches!(
                     e.payload,
-                    cua_contract::RuntimeEventPayload::PointerButton {
-                        phase: cua_contract::PointerButtonPhase::Click,
+                    kiki_dive_contract::RuntimeEventPayload::PointerButton {
+                        phase: divekit_contract::PointerButtonPhase::Click,
                         ..
                     }
                 )
             })
             .expect("must emit Click event");
         assert_eq!(click_ev.monitor_id.as_deref(), Some("mon-right"));
-        if let cua_contract::RuntimeEventPayload::PointerButton { point, .. } = click_ev.payload {
+        if let kiki_dive_contract::RuntimeEventPayload::PointerButton { point, .. } = click_ev.payload {
             // Workspace spans [-1920, 1920) -> width = 3840.
             // Closed-endpoint map back to canvas local pixel x: point.x * (3840 - 1) must be 1920 (±0.5px)!
             let canvas_x = point.x * 3839.0;
@@ -1758,7 +1765,7 @@ mod tests {
         // without UTF-8 slicing panic (0 px), while `notepad.exe` renders symmetrically (> 500 px).
         #[cfg(feature = "byok")]
         {
-            let mut cfg = cua_contract::InputFeedbackConfig::default();
+            let mut cfg = divekit_contract::InputFeedbackConfig::default();
             cfg.muted_apps.push("微信".into());
             assert!(cfg.is_app_muted(Some("1Password.exe")));
             assert!(cfg.is_app_muted(Some("1password.EXE")));
@@ -1769,12 +1776,12 @@ mod tests {
             for muted_app in ["1Password.exe", "微信.exe"] {
                 let mut engine = cua_hud_overlay::HudOverlayEngine::new(cfg.clone());
                 engine.ingest_event(
-                    &cua_contract::RuntimeEvent {
+                    &kiki_dive_contract::RuntimeEvent {
                         seq: 1,
                         ts_ms: 100,
                         session_id: "s-exe".into(),
                         monitor_id: None,
-                        payload: cua_contract::RuntimeEventPayload::Hotkey {
+                        payload: kiki_dive_contract::RuntimeEventPayload::Hotkey {
                             chord: vec!["Ctrl".into(), "N".into()],
                             repeat: 1,
                             anchor_norm: None,
@@ -1797,12 +1804,12 @@ mod tests {
             // Symmetric positive check at the exact same observer for an unmuted app (`notepad.exe`).
             let mut pos_engine = cua_hud_overlay::HudOverlayEngine::new(cfg);
             pos_engine.ingest_event(
-                &cua_contract::RuntimeEvent {
+                &kiki_dive_contract::RuntimeEvent {
                     seq: 1,
                     ts_ms: 100,
                     session_id: "s-exe-pos".into(),
                     monitor_id: None,
-                    payload: cua_contract::RuntimeEventPayload::Hotkey {
+                    payload: kiki_dive_contract::RuntimeEventPayload::Hotkey {
                         chord: vec!["Ctrl".into(), "N".into()],
                         repeat: 1,
                         anchor_norm: None,
@@ -1826,7 +1833,7 @@ mod tests {
     async fn r2_h06_partial_release_all_emits_only_released_diff_with_real_point() {
         struct PartialReleaseDesktop {
             inner: FakeDesktop,
-            held: Mutex<cua_contract::HeldInputs>,
+            held: Mutex<divekit_contract::HeldInputs>,
         }
         impl DesktopBackend for PartialReleaseDesktop {
             fn observe(
@@ -1846,7 +1853,7 @@ mod tests {
             fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
                 self.inner.events()
             }
-            fn held_inputs(&self) -> cua_contract::HeldInputs {
+            fn held_inputs(&self) -> divekit_contract::HeldInputs {
                 self.held.lock().unwrap().clone()
             }
             fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
@@ -1861,7 +1868,7 @@ mod tests {
 
         let desktop = Arc::new(PartialReleaseDesktop {
             inner: FakeDesktop::default(),
-            held: Mutex::new(cua_contract::HeldInputs {
+            held: Mutex::new(divekit_contract::HeldInputs {
                 buttons: vec![MouseButton::Left, MouseButton::Right],
                 keys: vec!["Ctrl".into()],
             }),
@@ -1888,10 +1895,10 @@ mod tests {
         let ups: Vec<_> = evs
             .iter()
             .filter_map(|e| match e.payload {
-                cua_contract::RuntimeEventPayload::PointerButton {
+                kiki_dive_contract::RuntimeEventPayload::PointerButton {
                     point,
                     button,
-                    phase: cua_contract::PointerButtonPhase::Up,
+                    phase: divekit_contract::PointerButtonPhase::Up,
                     ..
                 } => Some((button, point)),
                 _ => None,
@@ -1936,8 +1943,8 @@ mod tests {
             .expect("observe");
         let lease = control
             .acquire_lease(
-                cua_contract::ClientIdentity::new("r2-h06-test", cua_contract::GrantOwner::Cli, None),
-                cua_contract::InputDomain::local_desktop(),
+                divekit_contract::ClientIdentity::new("r2-h06-test", divekit_contract::GrantOwner::Cli, None),
+                divekit_contract::InputDomain::local_desktop(),
                 Some(Duration::from_secs(30)),
             )
             .await
@@ -1949,7 +1956,7 @@ mod tests {
         let res1 = control
             .submit_core_with_lease(
                 lease.clone(),
-                cua_contract::Envelope {
+                divekit_contract::Envelope {
                     session_id: s1.session_id.clone(),
                     generation_id: s1.generation_id,
                     scene_revision: s1.scene_revision,
@@ -1957,9 +1964,9 @@ mod tests {
                     seq: s1.next_seq,
                     command_id: "r2-h06-down".into(),
                 },
-                cua_contract::CoreAction::Batch {
-                    steps: vec![cua_contract::CoreAction::MouseDown {
-                        target: Some(cua_contract::Target::Point(NormPoint { x: 0.6, y: 0.4 })),
+                divekit_contract::CoreAction::Batch {
+                    steps: vec![divekit_contract::CoreAction::MouseDown {
+                        target: Some(divekit_contract::Target::Point(NormPoint { x: 0.6, y: 0.4 })),
                         button: MouseButton::Left,
                     }],
                 },
@@ -1974,7 +1981,7 @@ mod tests {
         let res2 = control
             .submit_core_with_lease(
                 lease,
-                cua_contract::Envelope {
+                divekit_contract::Envelope {
                     session_id: s2.session_id.clone(),
                     generation_id: s2.generation_id,
                     scene_revision: s2.scene_revision,
@@ -1982,8 +1989,8 @@ mod tests {
                     seq: s2.next_seq,
                     command_id: "r2-h06-release".into(),
                 },
-                cua_contract::CoreAction::Batch {
-                    steps: vec![cua_contract::CoreAction::ReleaseAll],
+                divekit_contract::CoreAction::Batch {
+                    steps: vec![divekit_contract::CoreAction::ReleaseAll],
                 },
             )
             .await
@@ -1998,8 +2005,8 @@ mod tests {
         let down = events.iter().find(|e| {
             matches!(
                 e.payload,
-                cua_contract::RuntimeEventPayload::PointerButton {
-                    phase: cua_contract::PointerButtonPhase::Down,
+                kiki_dive_contract::RuntimeEventPayload::PointerButton {
+                    phase: divekit_contract::PointerButtonPhase::Down,
                     button: MouseButton::Left,
                     ..
                 }
@@ -2008,8 +2015,8 @@ mod tests {
         let up = events.iter().find(|e| {
             matches!(
                 e.payload,
-                cua_contract::RuntimeEventPayload::PointerButton {
-                    phase: cua_contract::PointerButtonPhase::Up,
+                kiki_dive_contract::RuntimeEventPayload::PointerButton {
+                    phase: divekit_contract::PointerButtonPhase::Up,
                     button: MouseButton::Left,
                     ..
                 }
@@ -2019,8 +2026,8 @@ mod tests {
         let up = up.expect("expected Up event on hub after cross-request ReleaseAll");
         let (down_pt, up_pt) = match (&down.payload, &up.payload) {
             (
-                cua_contract::RuntimeEventPayload::PointerButton { point: dp, .. },
-                cua_contract::RuntimeEventPayload::PointerButton { point: up_p, .. },
+                kiki_dive_contract::RuntimeEventPayload::PointerButton { point: dp, .. },
+                kiki_dive_contract::RuntimeEventPayload::PointerButton { point: up_p, .. },
             ) => (*dp, *up_p),
             _ => unreachable!(),
         };
@@ -2176,8 +2183,8 @@ mod tests {
             assert_eq!(ev.session_id, "sess-headless-h10");
             if matches!(
                 ev.payload,
-                cua_contract::RuntimeEventPayload::PointerButton {
-                    phase: cua_contract::PointerButtonPhase::Click,
+                kiki_dive_contract::RuntimeEventPayload::PointerButton {
+                    phase: divekit_contract::PointerButtonPhase::Click,
                     ..
                 }
             ) {

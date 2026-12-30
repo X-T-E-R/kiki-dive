@@ -332,7 +332,7 @@ fn start_on(builder: Builder<'static>) -> Arc<dyn TrayHost> {
         _shutdown: shutdown,
     });
     let _ = std::thread::Builder::new()
-        .name("deskdive-tray".into())
+        .name("kiki-dive-tray".into())
         .spawn(move || {
             let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()

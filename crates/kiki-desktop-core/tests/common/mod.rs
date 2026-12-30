@@ -2,11 +2,11 @@
 
 use std::{path::Path, sync::Arc};
 
-use deskdive::{
+use kiki_dive_runtime::{
     audio::AudioBackend, config::AppConfig, daemon::DaemonServer, desktop::FakeDesktop, overlay::HudOptions,
 };
 use kiki_desktop_core::commands::{DesktopAppState, DesktopConfigSnapshot, change_config_core, change_config_impl};
-use rust_cua::resident_daemon::{Backends, launch_resident_daemon_with_backends};
+use kiki_dive_cli::resident_daemon::{Backends, launch_resident_daemon_with_backends};
 
 /// The service as the app (`embedded`) or the command line runs it, on a pretend
 /// desktop and without windows.
@@ -21,7 +21,7 @@ pub async fn launch_daemon(
         cfg.clone(),
         HudOptions::default(),
         Some(config_dir.to_path_buf()),
-        config_dir.join(deskdive::config::PRIMARY_CONFIG_FILE_NAME),
+        config_dir.join(kiki_dive_runtime::config::PRIMARY_CONFIG_FILE_NAME),
         true,
         embedded,
         Backends {

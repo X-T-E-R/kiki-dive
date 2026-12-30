@@ -9,7 +9,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use cua_browser::{EgoRunner, build_eval_expr};
-use cua_contract::ExecutionEpoch;
+use divekit_contract::ExecutionEpoch;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -43,7 +43,7 @@ fn eval_expr_scopes_console_lead_in_inside_lexical_block() {
     assert!(expr.ends_with("} void 0;"), "unexpected suffix: {expr}");
 }
 
-fn parse_marked_json(receipt: &cua_contract::BrowserReceipt, marker: &str) -> Value {
+fn parse_marked_json(receipt: &divekit_contract::BrowserReceipt, marker: &str) -> Value {
     for text in [&receipt.stdout, &receipt.stderr] {
         for line in text.lines() {
             let trimmed = line.trim();
@@ -63,11 +63,11 @@ fn parse_marked_json(receipt: &cua_contract::BrowserReceipt, marker: &str) -> Va
     );
 }
 
-fn combined_output(receipt: &cua_contract::BrowserReceipt) -> String {
+fn combined_output(receipt: &divekit_contract::BrowserReceipt) -> String {
     format!("{}{}", receipt.stdout, receipt.stderr)
 }
 
-fn assert_clean_success(receipt: &cua_contract::BrowserReceipt, label: &str) {
+fn assert_clean_success(receipt: &divekit_contract::BrowserReceipt, label: &str) {
     let combined = combined_output(receipt);
     assert!(
         receipt.ok && !receipt.cancelled && !receipt.timed_out && receipt.error.is_none(),

@@ -6,8 +6,8 @@ use cua_brain::{
     key_ref::{KeyRef, KeyRefStore, SecretValue as KeyRefSecretValue},
     skydive::cpr_http::{CprClientConfig, CprError, CprHttpClient, SkydiveMediaMode as CprMediaMode},
 };
-use cua_contract::mask_secret_last4;
-use deskdive::config::{AppConfig, EnvFileStore, SkydiveAccessMethod, SkydiveMediaMode};
+use kiki_dive_contract::mask_secret_last4;
+use kiki_dive_runtime::config::{AppConfig, EnvFileStore, SkydiveAccessMethod, SkydiveMediaMode};
 use serde::{Deserialize, Serialize};
 
 use super::{

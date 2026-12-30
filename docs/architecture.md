@@ -1,85 +1,73 @@
 # Architecture and Extension Guide
 
-DeskDive `v0.4.0` organizes the codebase into clear, decoupled layers so new models, desktop environments, and agent integrations plug into existing interfaces instead of patching across unrelated modules.
+Kiki Dive uses a two-repository architecture that cleanly separates the reusable open-source Computer Use action layer ([`X-T-E-R/divekit`](https://github.com/X-T-E-R/divekit)) from the personal assistant product workspace (`X-T-E-R/kiki-dive`).
 
 ## System overview
 
 ```mermaid
 flowchart TB
-  subgraph L1["1. Entry Points"]
-    UI["deskdive ui\n(Wizard + 4-view TUI)"]
-    CLI["18 CLI commands\n(--json)"]
-    MCP["deskdive mcp / connect\n(Claude Code, Codex, OpenCode, Cursor)"]
-    ACP["Local ACP uplinks\n(qwen, gemini, codex-acp, claude-agent-acp)"]
-    HUD["Native HUD & Tray\n(Pill, Companion, Confirm cards)"]
-    APP["Kiki Dive desktop app\n(apps/kiki-dive on crates/kiki-desktop-core)"]
+  subgraph P["Product Repository (X-T-E-R/kiki-dive)"]
+    subgraph L1["1. Entry Points"]
+      CLI["apps/kiki-dive-cli (kikidive)\nAtomic CLI, Daemon, Operator v2, SkyDive, MCP"]
+      APP["apps/kiki-dive (kiki-dive)\nNative Shell Desktop App + Floating Capsule"]
+      SHIM["tools/kikidive-shim\nDesktop-bundle CLI launcher"]
+      PLUG["integrations/kiki-dive\nKiki 6-tool Plugin"]
+    end
+
+    subgraph L2["2. Product Backend & Runtime"]
+      CORE["crates/kiki-desktop-core\nUI-agnostic state, settings, sessions, voice catalog"]
+      RT["kiki-dive-runtime (src/)\nResident daemon, HUD, tray, audio, recording, RMCP, ACP"]
+      BRAIN["crates/cua-brain\nTurnEngine boundary, SkyDive WebRTC, OAuth\n(optional engine-zenpi -> zenpi-embedded)"]
+      TGT["crates/cua-targets & cua-browser\nCatalog projection, Ego browser, v1 compat bus"]
+      ASR["workers/voice-transcribe\nSeparate transcribe.cpp ASR worker process"]
+    end
   end
 
-  subgraph L2["2. Resident Daemon & Local Control"]
-    IPC["Local IPC v2\n(0700 Unix socket / SID-locked Named Pipe)"]
-    CLAIM["Single-writer DesktopClaim\n(runtime.lock)"]
-    OWNER["Owner / Authority / Gate / Motion\n(Takeover pause, Confirm, Calm 300 ms)"]
+  subgraph S["Action Layer SDK Repository (X-T-E-R/divekit, MIT OR Apache-2.0)"]
+    DEV["divekit-devices / divekit-core / divekit-tools\nMulti-device runtime, single-target kernel, 4-tool schema"]
+    DRV["divekit-desktop / divekit-devices-android / divekit-devices-remote\nWin32, macOS, X11, Wayland, ADB/scrcpy v4, UU, PVE/VNC, V42"]
+    BASE["divekit-contract / divekit-screen-wire / divekit-frame / divekit-local-ipc / divekit-a11y\nCoords, arbiter, dive.screen.v2, frame pool, local IPC, xa11y"]
   end
 
-  subgraph L3["3. Five-Role Inference Catalog"]
-    CAT["Catalog & RoutePlan\n(version = 1 TOML, 0600 credentials)"]
-    ROLES["Speech | Brain (required) | Decide | Motor | Verify"]
-    EX["Bounded HTTP & Realtime WebSocket exchanges"]
-  end
-
-  subgraph L4["4. Four Unified Desktop Backends"]
-    X11["Linux X11\n(MIT-SHM, XTest, XI2)"]
-    WL["Linux Wayland\n(ScreenShot2 / Portal, layer-shell)"]
-    MAC["macOS\n(ScreenCaptureKit, CGEvent, AppKit)"]
-    WIN["Windows\n(Win32, layered HUD, tray recovery)"]
-  end
-
-  L1 --> IPC
-  IPC --> CLAIM --> OWNER
-  OWNER --> CAT --> ROLES --> EX
-  OWNER --> L4
-  HUD --> OWNER
+  APP --> CORE --> CLI
+  CLI --> RT
+  CLI --> BRAIN
+  CLI --> TGT
+  CLI --> DEV
+  CORE --> ASR
+  RT --> BASE
+  RT --> DRV
+  DEV --> DRV --> BASE
 ```
 
 ## Module structure
 
-In `v0.3`, a single interactive loop mixed display calls, model turns, overlays, and terminal output. Adding Wayland, Windows HiDPI, macOS `ScreenCaptureKit`, a resident daemon, and a terminal console onto that loop would have tightly coupled platform fixes across unrelated files.
+1. **Pure open-source action layer ([`X-T-E-R/divekit`](https://github.com/X-T-E-R/divekit))**
+   Lives in its own clean-history repository (`MIT OR Apache-2.0` for original code). Provides `divekit-contract`, `divekit-screen-wire`, `divekit-a11y` (with `xa11y-*`), `divekit-frame`, `divekit-local-ipc`, `divekit-desktop`, `divekit-core`, `divekit-tools`, `divekit-devices`, `divekit-devices-remote`, `divekit-devices-android`, `divekit-bridge`, `bindings/` (C ABI / UniFFI), and `integrations/kiki-cua/`.
+2. **Product runtime (`kiki-dive-runtime`, root `src/`)**
+   Hosts the single-writer resident daemon (`src/daemon/`), E1/product IPC orchestration, click-through HUD (`src/overlay/`), system tray (`src/tray/`), audio/voice hub (`src/audio/`, `src/models/voice/` — Sherpa-ONNX 2.0.4 lexicon/FST + `audio.cpp`, with GPL `piper-phonemize` removed), optional local screen recording (`src/recording/`), RMCP server (`src/mcp.rs`), local ACP uplinks (`src/daemon/acp.rs`), and 5-role model routing (`src/models/`).
+3. **Product contracts, brain, and targets (`crates/`)**
+   - `crates/kiki-dive-contract`: product delivery, voice hub, transcribe wire, and combined config/event DTOs layered over `divekit-contract`.
+   - `crates/cua-brain`: neutral `TurnEngine`, read-only `SessionJournalReader`, PKCE OAuth, and SkyDive WebRTC client. The short-term embedded BYOK engine (`crates/zenpi-embedded`, `LicenseRef-MITNC-1.0`) is gated behind the single `engine-zenpi` feature switch so it can be omitted (`--no-default-features`) or replaced with an MIT Rust engine without rewriting callers.
+   - `crates/cua-browser` & `crates/cua-targets`: software capability layer (Ego browser, external MCP) and device/provider catalog projection.
+   - `crates/kiki-desktop-core`: UI-toolkit-free desktop backend (settings persistence, assistant lifecycle, voice model catalog/importer, session trace, plugins).
+4. **Delivery entrypoints (`apps/`, `tools/`, `workers/`)**
+   - `apps/kiki-dive-cli`: builds the sole standalone CLI binary `kikidive` (`targets`, `observe`, `act`, `windows`, `operator`, `skydive`, `daemon`, `mcp`, `doctor`, `history`, `bench`, etc.).
+   - `apps/kiki-dive`: single-core native desktop app built on vendored Native Shell (`vendor/nsh`, Apache-2.0); also serves `--cli` mode when invoked by the desktop-bundle launcher `tools/kikidive-shim`. See [desktop-app.md](architecture/desktop-app.md).
+   - `workers/voice-transcribe`: independent Cargo workspace (`MIT`) running `transcribe.cpp` ASR in a separate process.
 
-`v0.4.0` separates responsibilities into explicit contracts:
+## Where to extend Kiki Dive
 
-1. **Entry points (`src/cli/`, `src/tui/`, `src/mcp.rs`, `src/connect/`, `src/overlay/`, `src/tray/`)**
-   All user-facing surfaces talk to the same daemon IPC or direct control interfaces. The Kiki Dive desktop app is one of them: a native UI (`apps/kiki-dive`) over a backend without a UI framework (`crates/kiki-desktop-core`), described in [desktop-app.md](architecture/desktop-app.md). The TUI never duplicates safety logic, and `deskdive connect` edits only DeskDive's own MCP entry inside supported host configurations.
-2. **Resident daemon and local IPC (`src/daemon/`, `src/host/`)**
-   A single background process owns active desktop sessions under an exclusive lock (`DesktopClaim`). Local IPC runs over a `0700` Unix domain socket (falling back cleanly to `$XDG_RUNTIME_DIR` or `/tmp/deskdive-<uid>-<hash>` when `$HOME` exceeds `SUN_LEN`) or a current-SID-restricted Windows Named Pipe. Local ACP agent jobs (`src/daemon/acp.rs`, `src/daemon/uplink.rs`) run through this same layer so their permission requests follow the execution mode: allowed at once by default, shown on the native desktop card under `step_confirm`.
-3. **Single-writer control and safety gate (`src/control/`)**
-   `Owner`, `Authority`, `Gate`, and `Motion` apply the execution mode (`standard` runs everything directly; `step_confirm`, `dry_run` and `guide` are opt-in), the optional takeover pause (`auto_yield`), instant stop, and the `Calm` `300 ms` pre-click guard. Under `step_confirm`, external MCP calls and synthetic inputs cannot approve a card.
-4. **Five-role inference router (`src/models/`, `src/config/`)**
-   `Catalog` resolves provider definitions and role bindings from `deskdive.toml` (`version = 1`) into a unified `RoutePlan` across bounded HTTP and realtime WebSocket exchanges (`src/models/exchange/`). Generic endpoints never silently substitute stale default model IDs.
-5. **Four unified desktop backends (`src/desktop/`)**
-   `driver.rs` defines the shared capture, input, monitor, and window contract implemented by `x11/`, `wayland.rs` + `kwin.rs`, `macos/`, and `win32/`. Each backend reports supported capabilities explicitly; when a native Wayland compositor cannot verify physical input origin, confirmation cards return `Unavailable`.
-6. **Private state and telemetry (`src/config/memory.rs`, `src/telemetry/`)**
-   Secrets stay in the environment or owner-only credential store (`0600`), memory rejects secret-like lines and scopes symlink checks to DeskDive's own config/memory boundaries, and token/latency ledgers power `deskdive usage` and `deskdive history`.
-
-## Where to extend DeskDive
-
-| Task | Primary files |
+| Task | Primary location |
 | --- | --- |
-| Add or fix a model provider protocol | `src/models/catalog.rs`, `src/models/brain/`, `src/models/exchange/` |
-| Add a local decision or verify backend | `src/models/decider/`, `src/models/verify/`, `engine/vlx/` |
-| Add a motor or grounding adapter | `src/models/motor/`, `engine/dexter/`, `engine/grounder/` |
-| Fix Linux X11 capture, input, or overlay | `src/desktop/x11/`, `src/overlay/x11.rs` |
-| Fix Linux Wayland compositors (KWin, Sway, Hyprland, GNOME) | `src/desktop/wayland.rs`, `src/desktop/kwin.rs`, `src/overlay/wayland/` |
-| Fix macOS capture, input, tray, or safe-area HUD | `src/desktop/macos/`, `src/overlay/macos/`, `src/tray/macos.rs` |
-| Fix Windows capture, input, DPI, HUD, or tray | `src/desktop/win32/`, `src/overlay/win32.rs`, `src/tray/win32.rs` |
-| Adjust safety gate, takeover, or pacing rules | `src/control/owner.rs`, `src/control/gate.rs`, `src/control/motion.rs` |
-| Add a CLI subcommand or TUI view | `src/cli/`, `src/tui/` |
-| Change the desktop app's windows, settings pages or tray | `apps/kiki-dive/src/` |
-| Change what the desktop app does (state, polling, saving, sessions) | `crates/kiki-desktop-core/src/` |
-| Add or adjust a coding agent host in `connect` | `src/connect/mod.rs` |
-| Update 6-locale UI copy | `src/i18n/catalog.rs` |
+| Desktop capture/input, AX, frame pool, local IPC, or device adapters (local/Android/UU/RFB/V42) | Separate `X-T-E-R/divekit` repository (`crates/divekit-*`) |
+| Add or fix a model provider protocol or voice backend | `src/models/catalog.rs`, `src/models/brain/`, `src/models/voice/` |
+| Swap or extend the BYOK turn engine or SkyDive client | `crates/cua-brain/src/{turn_engine.rs,zenpi_bridge.rs,skydive/}` |
+| Add a local decision, motor, or grounding experimental server | `engine/vlx/`, `engine/dexter/`, `engine/grounder/` |
+| Adjust overlay HUD, tray, or product safety-gate/owner rules | `src/overlay/`, `src/tray/`, `src/control/` |
+| Add or update a `kikidive` CLI subcommand, Operator v2, or MCP entry | `apps/kiki-dive-cli/src/`, `src/daemon/`, `src/mcp.rs` |
+| Change the desktop app's windows, capsule, or settings UI | `apps/kiki-dive/src/` |
+| Change desktop backend state, settings saving, voice catalog, or sessions | `crates/kiki-desktop-core/src/` |
+| Update 7-locale UI copy | `src/i18n/catalog.rs` |
 
-## Post-v0.4.0 maintenance notes
-
-- After `v0.4.0` lands on `main`, development returns to open PR intake and regular `v0.4.x` releases to absorb queued and new community PRs faster.
-- Planned internal cleanup for `v0.4.x` includes splitting `src/desktop/wayland.rs`, trimming `Overlay` trait defaults, and moving shared value types into a neutral module without changing public CLI or config contracts.
-- Compatibility across four operating systems and multiple compositors may still have uncovered edge cases. Issues and PRs with `deskdive doctor --json` output are welcome.
+Issues and PRs with `kikidive doctor --no-hud --json` output are welcome.

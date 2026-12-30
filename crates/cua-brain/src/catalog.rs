@@ -1351,7 +1351,7 @@ fn resolve_tariff(engine: EnginePresetId, model: Option<&str>, disclosure: Discl
 }
 
 /// Borrowed routing view accepted by [`RoutePlan::resolve_borrowed`] so host
-/// configs (such as `deskdive::config::AppConfig`) resolve routes directly
+/// configs (such as `kiki_dive_runtime::config::AppConfig`) resolve routes directly
 /// without duplicating or projecting provider structs.
 #[derive(Clone, Copy, Debug)]
 pub struct BorrowedRoutingConfig<'a> {

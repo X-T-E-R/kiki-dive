@@ -1,20 +1,20 @@
-//! Sherpa-ONNX 2.0.4 offline TTS adapter (MeloTTS / Kokoro v1.1-zh / Piper, Wave 3-A2).
+//! Sherpa-ONNX 2.0.4 offline TTS adapter (MeloTTS / Kokoro v1.1-zh / lexicon Piper, Wave 3-A2).
 //!
-//! Design anchors: `DESIGN_LOCAL_VOICE_HUB_63A.md` §1.5, §5.2.
+//! Design anchors: `DESIGN_LOCAL_VOICE_HUB_63A.md` §1.5, §5.2; `research-piper-replacement.md`.
 //!
 //! Core invariants owned here:
 //! - Recipe mapping is pure layout/option driven: MeloTTS (VITS + single lexicon file),
-//!   Kokoro v1.1-zh (kokoro model + voices + comma-separated lexicon list), Piper (VITS
-//!   model + tokens + espeak-ng-data). Rule FSTs are joined into the comma-separated form
-//!   the sherpa-onnx C API expects.
+//!   Kokoro v1.1-zh (kokoro model + voices + comma-separated lexicon list), and lexicon-backed
+//!   Piper (VITS model + tokens + single lexicon file + optional rule FSTs). Rule FSTs are
+//!   joined into the comma-separated form the sherpa-onnx C API expects.
 //! - Sherpa-onnx 2.0.4 validates `OfflineTtsVitsModelConfig::lexicon` as one existing file
-//!   path (`MeloTtsLexicon` opens a single file), while `OfflineTtsKokoroModelConfig::lexicon`
-//!   is a comma-separated list of lexicon files. MeloTTS therefore resolves exactly one
-//!   lexicon and rejects ambiguous multi-lexicon layouts unless option `lexicon` chooses one.
-//! - Piper text is phonemized through the bundled `piper_phonemize_sys` espeak-ng library
-//!   (initialized from the package's `espeak-ng-data` directory) and passed to sherpa as
-//!   `GenerationConfig::phoneme_codepoints`, because sherpa-onnx 2.x ignores `data_dir`
-//!   for VITS models and has no built-in Piper espeak frontend.
+//!   path, while `OfflineTtsKokoroModelConfig::lexicon` is a comma-separated list of lexicon
+//!   files. Both MeloTTS and lexicon-backed Piper therefore resolve exactly one lexicon and
+//!   reject ambiguous multi-lexicon layouts unless option `lexicon` chooses one.
+//! - Zero-GPL runtime: `piper-phonemize-sys` / `espeak-ng` is not linked or invoked. Legacy
+//!   espeak-only Piper packages (such as 2023 `zh_CN-huayan-medium` without a lexicon) are
+//!   never silently fed incompatible tokens; they surface a clear migration error while
+//!   preserving existing files, settings, and ASR.
 //! - Synthesis runs on a dedicated owning worker thread that holds the `OfflineTts` native
 //!   object and is cached in `VoiceRuntime::cached_workers` keyed by package canonical key +
 //!   engine options, so consecutive opens reuse the loaded model. `PackageLeaseLock` read
@@ -31,14 +31,15 @@
 //!   on the returned stream; dropping the stream cancels the in-flight synthesis job while
 //!   the cached worker stays reusable until it is unloaded.
 
-use std::collections::BTreeMap;
-use std::ffi::CString;
+use std::collections::{BTreeMap, HashSet};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     InstalledPackageReceipt, LayoutEntry, PackageRef, PcmSampleFormat, VoiceScope, VoiceSlot,
 };
 use futures::{StreamExt, stream};
@@ -63,31 +64,23 @@ use super::sherpa_asr::{
 const MODEL_ROLES: &[&str] = &["model", "onnx", "weights"];
 const TOKENS_ROLES: &[&str] = &["tokens", "tokenizer"];
 const VOICES_ROLES: &[&str] = &["voices", "voices_bin", "voice_bank", "voice"];
-const ESPEAK_ROLES: &[&str] = &[
-    "espeak_ng_data",
-    "espeak-ng-data",
-    "espeak_ng",
-    "espeak",
-    "espeak_data",
-];
 
 /// Supported sherpa-onnx TTS recipe families.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TtsRecipeKind {
-    /// MeloTTS / VITS multilingual (model + tokens + lexicon(s) + rule FSTs).
+    /// MeloTTS / VITS multilingual (model + tokens + single lexicon + optional rule FSTs).
     MeloVits,
-    /// Kokoro v1.1-zh (kokoro model + voices + tokens + lexicon(s) + rule FSTs).
+    /// Kokoro v1.1-zh (kokoro model + voices + tokens + lexicon(s) + optional rule FSTs).
     Kokoro,
-    /// Piper VITS (model + tokens + espeak-ng-data for phonemization).
+    /// Lexicon-backed Piper VITS (model + tokens + single lexicon + optional rule FSTs).
     Piper,
 }
 
-/// Fully resolved offline TTS recipe plus the file list and Piper phonemizer inputs.
+/// Fully resolved offline TTS recipe plus the required on-disk model file list.
 #[derive(Clone, Debug)]
 pub struct TtsRecipe {
     pub kind: TtsRecipeKind,
     pub config: OfflineTtsConfig,
-    pub espeak_ng_data_dir: Option<PathBuf>,
     pub lang_hint: Option<String>,
     pub rule_fsts: Vec<PathBuf>,
     /// `(label, path)` for every model file that must exist on disk before engine creation.
@@ -344,20 +337,28 @@ fn infer_recipe_kind(
     if has_any(VOICES_ROLES) {
         return Ok(TtsRecipeKind::Kokoro);
     }
-    if has_any(ESPEAK_ROLES)
-        || receipt
-            .layout
-            .keys()
-            .any(|key| key.to_ascii_lowercase().contains("espeak"))
-    {
-        return Ok(TtsRecipeKind::Piper);
-    }
-    // model+tokens with only lexicon files is the MeloVITS shape. Piper without an
-    // espeak-ng-data hint stays ambiguous, so ask for an explicit recipe instead of guessing.
     let has_model = has_any(MODEL_ROLES);
     let has_tokens = has_any(TOKENS_ROLES);
-    if has_model && has_tokens && !collect_lexicons(receipt).is_empty() {
-        return Ok(TtsRecipeKind::MeloVits);
+    let has_lexicon = !collect_lexicons(receipt).is_empty();
+    let has_onnx_json_config = receipt
+        .layout
+        .get("config")
+        .is_some_and(|entry| {
+            entry_paths(receipt, entry, false).iter().any(|path| {
+                path.to_string_lossy()
+                    .to_ascii_lowercase()
+                    .ends_with(".onnx.json")
+            })
+        });
+    if has_model && has_tokens && has_lexicon {
+        return Ok(if has_onnx_json_config {
+            TtsRecipeKind::Piper
+        } else {
+            TtsRecipeKind::MeloVits
+        });
+    }
+    if has_model && has_tokens && (has_legacy_espeak_artifacts(receipt) || has_onnx_json_config) {
+        return Ok(TtsRecipeKind::Piper);
     }
     Err(ModelError::Config(format!(
         "cannot infer sherpa TTS recipe for package '{}': set option 'recipe' (melo/vits, kokoro, or piper); layout roles [{}]",
@@ -366,55 +367,157 @@ fn infer_recipe_kind(
     )))
 }
 
-fn resolve_piper_espeak_dir(
-    receipt: &InstalledPackageReceipt,
-    options: &BTreeMap<String, Value>,
-    context: &str,
-) -> Result<PathBuf, ModelError> {
-    let check_dir = |path: PathBuf| -> Result<PathBuf, ModelError> {
-        if path.is_dir() {
-            Ok(path)
-        } else {
-            Err(ModelError::Unavailable(format!(
-                "{context}: espeak-ng-data directory not found at {}",
-                path.display()
-            )))
-        }
-    };
-    if let Some(raw) = opt_string(
-        options,
-        &["espeakNgData", "espeak_ng_data", "espeakNgDataDir", "espeak_data_dir"],
-    )? {
-        if !raw.trim().is_empty() {
-            let path = resolve_package_relative(receipt, raw.trim())?;
-            return check_dir(path);
-        }
+fn has_legacy_espeak_artifacts(receipt: &InstalledPackageReceipt) -> bool {
+    if receipt
+        .layout
+        .keys()
+        .any(|key| key.to_ascii_lowercase().contains("espeak"))
+    {
+        return true;
     }
-    if let Some((_, path)) = pick_layout_path(receipt, ESPEAK_ROLES) {
-        return check_dir(path);
-    }
-    for (key, entry) in &receipt.layout {
-        if !key.to_ascii_lowercase().contains("espeak") {
-            continue;
-        }
-        let paths = entry_paths(receipt, entry, false);
-        if let Some(path) = paths.into_iter().next() {
-            return check_dir(path);
-        }
-    }
-    for name in ["espeak-ng-data", "espeak-ng", "espeak_ng_data", "espeak"] {
-        let candidate = Path::new(&receipt.root_path).join(name);
-        if candidate.is_dir() {
-            return Ok(candidate);
-        }
-    }
-    Err(ModelError::Unavailable(format!(
-        "{context}: piper TTS requires an espeak-ng-data directory (layout role espeak_ng_data or <root>/espeak-ng-data)"
-    )))
+    ["espeak-ng-data", "espeak-ng", "espeak_ng_data", "espeak"]
+        .iter()
+        .any(|name| Path::new(&receipt.root_path).join(name).is_dir())
 }
 
-/// Resolve a full TTS recipe (config, required on-disk files, Piper phonemizer directory and
-/// language hint) from an installed package receipt.
+fn find_piper_config_json(
+    receipt: &InstalledPackageReceipt,
+    model_path: &Path,
+) -> Option<PathBuf> {
+    // Always bind the final selected weight to its own `<model>.onnx.json` sidecar first so a
+    // multi-weight directory or stale layout `config` slot can never mask the chosen model's
+    // metadata with another sibling weight's sidecar.
+    let sidecar = PathBuf::from(format!("{}.json", model_path.display()));
+    if sidecar.is_file() {
+        return Some(sidecar);
+    }
+    if let Some(entry) = receipt.layout.get("config") {
+        for path in entry_paths(receipt, entry, false) {
+            let lower = path.to_string_lossy().to_ascii_lowercase();
+            if path.is_file() && lower.ends_with(".onnx.json") {
+                let raw = path.to_string_lossy();
+                let sibling_model = raw
+                    .strip_suffix(".json")
+                    .or_else(|| raw.strip_suffix(".JSON"))
+                    .map(PathBuf::from);
+                if sibling_model
+                    .as_deref()
+                    .is_some_and(|sibling| sibling != model_path && sibling.is_file())
+                {
+                    continue;
+                }
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+/// Guard against force-feeding a pinyin lexicon into a 2023 espeak-only Chinese Piper model
+/// (such as `zh_CN-huayan-medium`, whose `.onnx.json` declares `phoneme_type: "espeak"` with
+/// Mandarin/Cantonese espeak IPA tokens rather than pinyin).
+pub fn check_legacy_chinese_espeak_sidecar(
+    config_path: &Path,
+    context: &str,
+) -> Result<(), ModelError> {
+    let Ok(raw) = std::fs::read_to_string(config_path) else {
+        return Ok(());
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+        return Ok(());
+    };
+    let phoneme_type = parsed
+        .get("phoneme_type")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if !phoneme_type.eq_ignore_ascii_case("espeak") {
+        return Ok(());
+    }
+    let voice = parsed
+        .get("espeak")
+        .and_then(|espeak| espeak.get("voice"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let is_chinese_espeak = voice == "cmn"
+        || voice.starts_with("cmn-")
+        || voice.starts_with("cmn_")
+        || voice == "zh"
+        || voice.starts_with("zh-")
+        || voice.starts_with("zh_")
+        || voice == "yue"
+        || voice.starts_with("yue-")
+        || voice.starts_with("yue_");
+    if is_chinese_espeak {
+        return Err(ModelError::Unavailable(format!(
+            "{context}: legacy Chinese espeak Piper model (phoneme_type=espeak, voice='{voice}') cannot use a pinyin lexicon because espeak-ng / piper-phonemize was removed; existing files and settings are preserved — please switch to a lexicon-backed Piper model (for example zh_CN-chaowen-medium), Kokoro v1.1-zh, or MeloTTS"
+        )));
+    }
+    Ok(())
+}
+
+fn reject_incompatible_legacy_piper_metadata(
+    receipt: &InstalledPackageReceipt,
+    model_path: &Path,
+    context: &str,
+) -> Result<(), ModelError> {
+    let Some(config_path) = find_piper_config_json(receipt, model_path) else {
+        return Ok(());
+    };
+    check_legacy_chinese_espeak_sidecar(&config_path, context)
+}
+
+fn resolve_single_vits_lexicon(
+    receipt: &InstalledPackageReceipt,
+    options: &BTreeMap<String, Value>,
+    kind: TtsRecipeKind,
+    context: &str,
+) -> Result<PathBuf, ModelError> {
+    let lexicons = match option_lexicons(receipt, options)? {
+        Some(list) => list,
+        None => collect_lexicons(receipt),
+    };
+    match lexicons.len() {
+        0 => match kind {
+            TtsRecipeKind::Piper => {
+                if has_legacy_espeak_artifacts(receipt) {
+                    Err(ModelError::Unavailable(format!(
+                        "{context}: legacy espeak-ng Piper package has no lexicon and is no longer supported (espeak-ng / piper-phonemize removed); existing files and settings are preserved — please migrate to a lexicon-backed Piper model (for example zh_CN-chaowen-medium), Kokoro v1.1-zh, or MeloTTS"
+                    )))
+                } else {
+                    Err(ModelError::Unavailable(format!(
+                        "{context}: Piper TTS requires a lexicon file (layout role 'lexicon' or option 'lexicon'); espeak-ng phonemization was removed — please switch to a lexicon-backed Piper model (for example zh_CN-chaowen-medium), Kokoro v1.1-zh, or MeloTTS"
+                    )))
+                }
+            }
+            _ => Err(ModelError::Config(format!(
+                "{context}: MeloTTS recipe requires a lexicon (layout role 'lexicon' or option 'lexicon')"
+            ))),
+        },
+        1 => Ok(lexicons[0].clone()),
+        count => {
+            let family = if kind == TtsRecipeKind::Piper {
+                "VITS/Piper"
+            } else {
+                "VITS/MeloTTS"
+            };
+            Err(ModelError::Config(format!(
+                "{context}: {family} accepts a single lexicon file path but package '{}' provides {count} lexicons ({}); set option 'lexicon' to choose one",
+                receipt.package.id,
+                lexicons
+                    .iter()
+                    .map(|path| path_string(path))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )))
+        }
+    }
+}
+
+/// Resolve a full TTS recipe (config, required on-disk files, and language hint) from an
+/// installed package receipt.
 pub fn resolve_tts_recipe(
     receipt: &InstalledPackageReceipt,
     options: &BTreeMap<String, Value>,
@@ -455,38 +558,19 @@ pub fn resolve_tts_recipe(
         .unwrap_or_else(|| "cpu".to_owned());
     let debug = opt_bool(options, &["debug"])?.unwrap_or(false);
 
-    let mut espeak_ng_data_dir = None;
-    let mut lang_hint = opt_string(options, &["lang", "language"])?
+    let lang_hint = opt_string(options, &["lang", "language"])?
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty());
 
     let config = match kind {
-        TtsRecipeKind::MeloVits => {
-            // VITS validates `lexicon` as one existing file path, so MeloTTS resolves
-            // exactly one lexicon (layout role or explicit `lexicon` option).
-            let lexicons = match option_lexicons(receipt, options)? {
-                Some(list) => list,
-                None => collect_lexicons(receipt),
-            };
-            let lexicon_path = match lexicons.len() {
-                0 => {
-                    return Err(ModelError::Config(format!(
-                        "{context}: MeloTTS recipe requires a lexicon (layout role 'lexicon' or option 'lexicon')"
-                    )));
-                }
-                1 => lexicons[0].clone(),
-                count => {
-                    return Err(ModelError::Config(format!(
-                        "{context}: VITS/MeloTTS accepts a single lexicon file path but package '{}' provides {count} lexicons ({}); set option 'lexicon' to choose one",
-                        receipt.package.id,
-                        lexicons
-                            .iter()
-                            .map(|path| path_string(path))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )));
-                }
-            };
+        TtsRecipeKind::MeloVits | TtsRecipeKind::Piper => {
+            // Validate sidecar metadata for ALL VITS recipes (including explicit `recipe=vits` or
+            // `recipe=melo` overrides) so a legacy Chinese espeak Piper model cannot bypass the
+            // migration boundary by changing the recipe alias.
+            reject_incompatible_legacy_piper_metadata(receipt, &model, &context)?;
+            // Sherpa-onnx 2.0.4 validates `OfflineTtsVitsModelConfig::lexicon` as one existing
+            // file path, so both MeloTTS and lexicon-backed Piper resolve exactly one lexicon.
+            let lexicon_path = resolve_single_vits_lexicon(receipt, options, kind, &context)?;
             required_files.push(("lexicon".to_owned(), lexicon_path.clone()));
             let lexicon = path_string(&lexicon_path);
             let noise_scale = parse_positive_finite(
@@ -571,41 +655,10 @@ pub fn resolve_tts_recipe(
                 ..Default::default()
             }
         }
-        TtsRecipeKind::Piper => {
-            let espeak_dir = resolve_piper_espeak_dir(receipt, options, &context)?;
-            let length_scale = parse_positive_finite(
-                opt_f64(options, &["lengthScale", "length_scale"])?.unwrap_or(1.0),
-                "lengthScale",
-                &context,
-            )?;
-            espeak_ng_data_dir = Some(espeak_dir);
-            OfflineTtsConfig {
-                model: OfflineTtsModelConfig {
-                    vits: OfflineTtsVitsModelConfig {
-                        model: Some(path_string(&model)),
-                        lexicon: None,
-                        tokens: Some(path_string(&tokens)),
-                        data_dir: None,
-                        length_scale,
-                        ..Default::default()
-                    },
-                    num_threads,
-                    debug,
-                    provider: Some(provider),
-                    ..Default::default()
-                },
-                rule_fsts: rule_fsts_value,
-                ..Default::default()
-            }
-        }
     };
-    if kind != TtsRecipeKind::Piper {
-        lang_hint = lang_hint.filter(|value| !value.is_empty());
-    }
     Ok(TtsRecipe {
         kind,
         config,
-        espeak_ng_data_dir,
         lang_hint,
         rule_fsts,
         required_files,
@@ -618,6 +671,389 @@ pub fn build_offline_tts_config(
     options: &BTreeMap<String, Value>,
 ) -> Result<OfflineTtsConfig, ModelError> {
     Ok(resolve_tts_recipe(receipt, options)?.config)
+}
+
+/// Lightweight selection/activation validator shared by the live daemon (`VoiceRuntime`),
+/// no-daemon desktop selection, and local importer so every entry point uses the exact same
+/// package-level compatibility decision with zero ONNX loading.
+pub fn validate_tts_recipe_for_selection(
+    receipt: &InstalledPackageReceipt,
+    options: &BTreeMap<String, Value>,
+) -> Result<TtsRecipe, kiki_dive_contract::voice_hub::VoiceError> {
+    resolve_tts_recipe(receipt, options).map_err(|err| {
+        let code = match err {
+            ModelError::Unavailable(_) => "unsupported_package",
+            _ => "corrupt_package",
+        };
+        kiki_dive_contract::voice_hub::VoiceError::new(code, "select", err.to_string(), false)
+    })
+}
+
+// ───────────────────────────── Lexicon-driven English OOV fallback ─────────────────────────────
+
+/// Load lowercase ASCII words present in the recipe's configured lexicon file(s).
+/// Returns an empty set when the lexicon files do not exist (e.g. unit-test stubs) or contain
+/// no ASCII entries, in which case OOV rewriting stays a no-op.
+pub fn load_ascii_lexicon_words(lexicon_paths: &[PathBuf]) -> HashSet<String> {
+    let mut words = HashSet::new();
+    for path in lexicon_paths {
+        let Ok(file) = File::open(path) else {
+            continue;
+        };
+        let reader = BufReader::new(file);
+        for line in reader.lines().map_while(Result::ok) {
+            let Some(word) = line.split_whitespace().next() else {
+                continue;
+            };
+            if word.is_ascii() && word.chars().any(|c| c.is_ascii_alphabetic()) {
+                words.insert(word.to_ascii_lowercase());
+            }
+        }
+    }
+    words
+}
+
+fn recipe_lexicon_paths(recipe: &TtsRecipe) -> Vec<PathBuf> {
+    let raw = match recipe.kind {
+        TtsRecipeKind::Kokoro => recipe.config.model.kokoro.lexicon.as_deref(),
+        TtsRecipeKind::MeloVits | TtsRecipeKind::Piper => {
+            recipe.config.model.vits.lexicon.as_deref()
+        }
+    };
+    raw.map(|value| {
+        value
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(PathBuf::from)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// Split an ASCII identifier into CamelCase / acronym / letter-digit segments:
+/// `RustCUA` -> `["Rust", "CUA"]`, `macOS` -> `["mac", "OS"]`, `Win32` -> `["Win", "32"]`,
+/// `XMLHttp` -> `["XML", "Http"]`.
+fn split_identifier_segments(token: &str) -> Vec<&str> {
+    let bytes = token.as_bytes();
+    if bytes.len() <= 1 {
+        return vec![token];
+    }
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    for i in 1..bytes.len() {
+        let prev = bytes[i - 1];
+        let curr = bytes[i];
+        let next = bytes.get(i + 1).copied();
+        let lower_to_upper = prev.is_ascii_lowercase() && curr.is_ascii_uppercase();
+        let acronym_to_word = prev.is_ascii_uppercase()
+            && curr.is_ascii_uppercase()
+            && next.is_some_and(|n| n.is_ascii_lowercase());
+        let alpha_digit_boundary = (prev.is_ascii_alphabetic() && curr.is_ascii_digit())
+            || (prev.is_ascii_digit() && curr.is_ascii_alphabetic());
+        if lower_to_upper || acronym_to_word || alpha_digit_boundary {
+            parts.push(&token[start..i]);
+            start = i;
+        }
+    }
+    parts.push(&token[start..]);
+    parts
+}
+
+/// Phonetic respellings for common OOV technical/product terms, always checked against `vocab`
+/// before use so only tokens actually present in the active lexicon are emitted.
+fn builtin_tech_respelling(lower: &str) -> Option<&'static [&'static str]> {
+    Some(match lower {
+        "kiki" => &["key", "key"],
+        "onnx" => &["on", "ex"],
+        "json" => &["jay", "son"],
+        "yaml" => &["yam", "el"],
+        "toml" => &["tom", "el"],
+        "macos" => &["mac", "o", "s"],
+        "oauth" => &["o", "auth"],
+        "github" => &["git", "hub"],
+        "openai" => &["open", "a", "i"],
+        "deepseek" => &["deep", "seek"],
+        "chatgpt" => &["chat", "g", "p", "t"],
+        "cuda" => &["coo", "dah"],
+        "ffmpeg" => &["f", "f", "em", "peg"],
+        "deskdive" => &["desk", "dive"],
+        "kikidive" => &["key", "key", "dive"],
+        _ => return None,
+    })
+}
+
+/// Map a simple open CV syllable to a verified English lexicon word so unseen pronounceable
+/// names (e.g. `Kiki`, `Kiro`, `Bambu`, `Melo`) sound natural instead of being skipped or spelled.
+fn cv_syllable_word(syllable: &str) -> Option<&'static str> {
+    Some(match syllable {
+        "ba" => "bah",
+        "be" => "bay",
+        "bi" => "bee",
+        "bo" => "bow",
+        "bu" => "boo",
+        "ca" | "ka" => "kah",
+        "ce" | "se" => "say",
+        "ci" | "si" => "see",
+        "co" | "ko" => "co",
+        "cu" | "ku" => "coo",
+        "da" => "dah",
+        "de" => "day",
+        "di" => "dee",
+        "do" => "doe",
+        "du" => "due",
+        "fa" => "fah",
+        "fe" => "fay",
+        "fi" => "fee",
+        "fo" => "foe",
+        "fu" => "foo",
+        "ga" => "gah",
+        "ge" => "gay",
+        "gi" => "gee",
+        "go" => "go",
+        "gu" => "goo",
+        "ha" => "ha",
+        "he" => "hey",
+        "hi" => "he",
+        "ho" => "hoe",
+        "hu" => "who",
+        "ja" => "jah",
+        "je" => "jay",
+        "ji" => "gee",
+        "jo" => "joe",
+        "ju" => "jew",
+        "ke" => "kay",
+        "ki" => "key",
+        "la" => "la",
+        "le" => "lay",
+        "li" => "lee",
+        "lo" => "low",
+        "lu" => "loo",
+        "ma" => "ma",
+        "me" => "may",
+        "mi" => "me",
+        "mo" => "mow",
+        "mu" => "moo",
+        "na" => "nah",
+        "ne" => "nay",
+        "ni" => "knee",
+        "no" => "no",
+        "nu" => "new",
+        "pa" => "pah",
+        "pe" => "pay",
+        "pi" => "pea",
+        "po" => "poe",
+        "pu" => "poo",
+        "ra" => "rah",
+        "re" => "ray",
+        "ri" => "ree",
+        "ro" => "row",
+        "ru" => "roo",
+        "sa" => "sah",
+        "so" => "so",
+        "su" => "sue",
+        "ta" => "tah",
+        "te" => "tay",
+        "ti" => "tea",
+        "to" => "toe",
+        "tu" => "too",
+        "va" => "vah",
+        "ve" => "vay",
+        "vi" => "vee",
+        "vo" => "voe",
+        "vu" => "voo",
+        "wa" => "wah",
+        "we" => "we",
+        "wi" => "we",
+        "wo" => "woe",
+        "wu" => "woo",
+        "ya" => "yah",
+        "ye" => "yea",
+        "yi" => "ye",
+        "yo" => "yo",
+        "yu" => "you",
+        "za" => "zah",
+        "ze" => "zay",
+        "zi" => "zee",
+        "zo" => "zoe",
+        "zu" => "zoo",
+        "sha" => "shah",
+        "she" => "she",
+        "shi" => "she",
+        "sho" => "show",
+        "shu" => "shoe",
+        "cha" => "chah",
+        "che" => "chay",
+        "chi" => "chee",
+        "cho" => "cho",
+        "chu" => "chew",
+        _ => return None,
+    })
+}
+
+fn try_cv_syllables(lower: &str, vocab: &HashSet<String>) -> Option<Vec<String>> {
+    if lower.len() < 3 || !lower.bytes().all(|b| b.is_ascii_lowercase()) {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut rest = lower;
+    while !rest.is_empty() {
+        let matched = [3usize, 2]
+            .into_iter()
+            .filter(|&len| len <= rest.len())
+            .find_map(|len| {
+                let candidate = &rest[..len];
+                let mapped = cv_syllable_word(candidate)?;
+                vocab.contains(mapped).then_some((len, mapped))
+            });
+        let (len, mapped) = matched?;
+        out.push(mapped.to_owned());
+        rest = &rest[len..];
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn try_compound_vocab_split(lower: &str, vocab: &HashSet<String>) -> Option<Vec<String>> {
+    if lower.len() < 4 || !lower.bytes().all(|b| b.is_ascii_lowercase()) {
+        return None;
+    }
+    let mut best: Option<(usize, Vec<String>)> = None;
+    for split in 2..=(lower.len() - 2) {
+        let (left, right) = lower.split_at(split);
+        let left_tokens: Option<Vec<String>> = if vocab.contains(left) {
+            Some(vec![left.to_owned()])
+        } else {
+            builtin_tech_respelling(left)
+                .filter(|words| words.iter().all(|w| vocab.contains(*w)))
+                .map(|words| words.iter().map(|w| (*w).to_owned()).collect())
+        };
+        let Some(mut pieces) = left_tokens else {
+            continue;
+        };
+        let right_tokens: Option<Vec<String>> = if vocab.contains(right) {
+            Some(vec![right.to_owned()])
+        } else {
+            builtin_tech_respelling(right)
+                .filter(|words| words.iter().all(|w| vocab.contains(*w)))
+                .map(|words| words.iter().map(|w| (*w).to_owned()).collect())
+        };
+        let Some(right_pieces) = right_tokens else {
+            continue;
+        };
+        pieces.extend(right_pieces);
+        let score = split.min(lower.len() - split);
+        if best.as_ref().is_none_or(|(best_score, _)| score > *best_score) {
+            best = Some((score, pieces));
+        }
+    }
+    best.map(|(_, pieces)| pieces)
+}
+
+fn spell_ascii_letters(token: &str, vocab: &HashSet<String>) -> Option<Vec<String>> {
+    let mut letters = Vec::with_capacity(token.len());
+    for ch in token.chars() {
+        if ch.is_ascii_alphabetic() {
+            let lower = ch.to_ascii_lowercase();
+            // In Kokoro English lexicons, bare `a` is unstressed (`A`) and easily swallowed before
+            // vowels (e.g. `C U A and`), whereas `eh` carries primary stress (`ˈ A`, /eɪ/).
+            if lower == 'a' && vocab.contains("eh") {
+                letters.push("eh".to_owned());
+                continue;
+            }
+            let key = lower.to_string();
+            if !vocab.contains(&key) {
+                return None;
+            }
+            letters.push(ch.to_ascii_uppercase().to_string());
+        } else if ch.is_ascii_digit() {
+            letters.push(ch.to_string());
+        }
+    }
+    (!letters.is_empty()).then_some(letters)
+}
+
+fn resolve_oov_segment(segment: &str, vocab: &HashSet<String>) -> Vec<String> {
+    if segment.is_empty() || segment.bytes().all(|b| b.is_ascii_digit()) {
+        return vec![segment.to_owned()];
+    }
+    let lower = segment.to_ascii_lowercase();
+    if vocab.contains(&lower) {
+        return vec![segment.to_owned()];
+    }
+    if let Some(respelling) = builtin_tech_respelling(&lower)
+        && respelling.iter().all(|w| vocab.contains(*w))
+    {
+        return respelling.iter().map(|w| (*w).to_owned()).collect();
+    }
+    let is_all_caps = segment.len() >= 2
+        && segment.bytes().all(|b| b.is_ascii_uppercase());
+    if is_all_caps {
+        if let Some(spelled) = spell_ascii_letters(segment, vocab) {
+            return spelled;
+        }
+    }
+    if let Some(parts) = try_compound_vocab_split(&lower, vocab) {
+        return parts;
+    }
+    if let Some(syllables) = try_cv_syllables(&lower, vocab) {
+        return syllables;
+    }
+    if let Some(spelled) = spell_ascii_letters(segment, vocab) {
+        return spelled;
+    }
+    vec![segment.to_owned()]
+}
+
+/// Rewrite only out-of-vocabulary English tokens into speakable in-lexicon segments before
+/// invoking lexicon-based `sherpa-onnx` TTS (Kokoro / VITS). All CJK text, punctuation,
+/// whitespace, and in-lexicon English words are preserved verbatim.
+pub fn rewrite_oov_english_words(sentence: &str, vocab: &HashSet<String>) -> String {
+    if vocab.is_empty() || !sentence.chars().any(|c| c.is_ascii_alphabetic()) {
+        return sentence.to_owned();
+    }
+    let mut out = String::with_capacity(sentence.len() + 16);
+    let mut chars = sentence.char_indices().peekable();
+    while let Some((start, ch)) = chars.next() {
+        if !ch.is_ascii_alphabetic() {
+            out.push(ch);
+            continue;
+        }
+        let mut end = start + ch.len_utf8();
+        while let Some(&(idx, next)) = chars.peek() {
+            if next.is_ascii_alphanumeric() || next == '\'' {
+                end = idx + next.len_utf8();
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        let word = &sentence[start..end];
+        let lower = word.to_ascii_lowercase();
+        if vocab.contains(&lower) {
+            out.push_str(word);
+            continue;
+        }
+        if let Some(base) = word.strip_suffix("'s").or_else(|| word.strip_suffix("'S"))
+            && !base.is_empty()
+        {
+            let mut pieces = Vec::new();
+            for seg in split_identifier_segments(base) {
+                pieces.extend(resolve_oov_segment(seg, vocab));
+            }
+            if vocab.contains("s") {
+                pieces.push("s".to_owned());
+            }
+            out.push_str(&pieces.join(" "));
+            continue;
+        }
+        let segments = split_identifier_segments(word);
+        let mut pieces = Vec::new();
+        for seg in segments {
+            pieces.extend(resolve_oov_segment(seg, vocab));
+        }
+        out.push_str(&pieces.join(" "));
+    }
+    out
 }
 
 /// Maximum number of 24 kHz output samples permitted by the synthesis profile.
@@ -693,175 +1129,6 @@ pub fn split_short_sentences(text: &str) -> Vec<String> {
         }
     }
     sentences
-}
-
-// ───────────────────────────── Piper phonemizer ─────────────────────────────
-
-static PIPER_INIT_LOCK: Mutex<()> = Mutex::new(());
-static PIPER_INITIALIZED: AtomicBool = AtomicBool::new(false);
-static PIPER_SAMPLE_RATE: AtomicI32 = AtomicI32::new(0);
-
-/// Map common language tags to the espeak-ng voice names accepted by the bundled piper
-/// phonemizer. Probed against the shipped `piper_phonemize_core.dll` + `espeak-ng-data`:
-/// `en-us`, `en-US`, `cmn`, `yue`, `ja`, `de`, `ru` succeed while `zh`, `zh_CN`, `zh-CN`,
-/// `en_US` return NULL. Chinese tags therefore map to `cmn` (Mandarin) / `yue` (Cantonese)
-/// and underscore region tags normalize to the hyphen form espeak-ng expects.
-pub fn normalize_piper_lang(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let lower = trimmed.to_ascii_lowercase().replace('_', "-");
-    match lower.as_str() {
-        "zh" | "zh-cn" | "zh-hans" | "zh-hans-cn" | "cmn" | "cmn-hans" => "cmn".to_owned(),
-        "zh-tw" | "zh-hk" | "zh-mo" | "zh-hant" | "yue" | "yue-hk" => "yue".to_owned(),
-        _ => {
-            if lower == trimmed.to_ascii_lowercase() {
-                trimmed.to_owned()
-            } else {
-                lower
-            }
-        }
-    }
-}
-
-/// Thin safe wrapper over the `piper_phonemize_sys` espeak-ng phonemizer bundled with
-/// sherpa-onnx's piper-phonemize native library.
-pub struct PiperPhonemizer {
-    lang: String,
-}
-
-impl PiperPhonemizer {
-    pub fn new(lang: impl Into<String>) -> Self {
-        Self {
-            lang: normalize_piper_lang(&lang.into()),
-        }
-    }
-
-    pub fn lang(&self) -> &str {
-        &self.lang
-    }
-
-    /// Initialize espeak-ng from an extracted `espeak-ng-data` directory. Idempotent per
-    /// process; returns the espeak sample rate reported by the native library.
-    pub fn initialize(data_dir: &Path) -> Result<i32, ModelError> {
-        if !data_dir.is_dir() {
-            return Err(ModelError::Unavailable(format!(
-                "piper espeak-ng-data directory not found at {}",
-                data_dir.display()
-            )));
-        }
-        let dir_string = data_dir.to_string_lossy().into_owned();
-        let c_dir = CString::new(dir_string.clone()).map_err(|_| {
-            ModelError::Config(format!(
-                "espeak-ng-data path contains an interior NUL byte: {dir_string}"
-            ))
-        })?;
-        let _guard = PIPER_INIT_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if PIPER_INITIALIZED.load(Ordering::SeqCst) {
-            return Ok(PIPER_SAMPLE_RATE.load(Ordering::SeqCst));
-        }
-        // SAFETY: `c_dir` is a live NUL-terminated C string for the duration of the call.
-        let rate = unsafe { piper_phonemize_sys::PiperPhonemizeInitialize(c_dir.as_ptr()) };
-        if rate < 0 {
-            return Err(ModelError::Unavailable(format!(
-                "piper espeak-ng initialization failed for data directory {dir_string}"
-            )));
-        }
-        PIPER_SAMPLE_RATE.store(rate, Ordering::SeqCst);
-        PIPER_INITIALIZED.store(true, Ordering::SeqCst);
-        Ok(rate)
-    }
-
-    pub fn is_initialized() -> bool {
-        PIPER_INITIALIZED.load(Ordering::SeqCst)
-    }
-
-    /// Phonemize `text` with the configured espeak language/voice (for example `en-us` or
-    /// `zh`). Returns Unicode code points per sentence as expected by
-    /// `GenerationConfig::phoneme_codepoints`.
-    pub fn phonemize(&self, text: &str) -> Result<Vec<Vec<i32>>, ModelError> {
-        let text = text.trim();
-        if text.is_empty() {
-            return Ok(Vec::new());
-        }
-        if !Self::is_initialized() {
-            return Err(ModelError::Unavailable(
-                "piper phonemizer is not initialized (espeak-ng-data missing)".into(),
-            ));
-        }
-        let lang = self.lang.trim();
-        if lang.is_empty() {
-            return Err(ModelError::Config(
-                "piper phonemizer requires a non-empty espeak language/voice (for example en-us or zh)"
-                    .into(),
-            ));
-        }
-        let c_text = CString::new(text).map_err(|_| {
-            ModelError::Config("piper phonemize text contains an interior NUL byte".into())
-        })?;
-        let c_lang = CString::new(lang).map_err(|_| {
-            ModelError::Config("piper phonemizer language contains an interior NUL byte".into())
-        })?;
-        // SAFETY: both pointers are live NUL-terminated C strings for the call; the returned
-        // handle is owned by `PhonemizeResultGuard` and destroyed exactly once.
-        let raw = unsafe { piper_phonemize_sys::PiperPhonemizeText(c_text.as_ptr(), c_lang.as_ptr()) };
-        if raw.is_null() {
-            return Err(ModelError::Protocol(format!(
-                "piper phonemize returned null for language '{lang}' (espeak voice unavailable; for Mandarin use lang 'cmn')"
-            )));
-        }
-        let guard = PhonemizeResultGuard(raw);
-        // SAFETY: `guard.0` is a live non-null result handle.
-        let sentence_count =
-            unsafe { piper_phonemize_sys::PiperPhonemizeResultGetNumSentences(guard.0) };
-        if sentence_count <= 0 {
-            return Err(ModelError::Protocol(format!(
-                "piper phonemize produced no sentences for language '{lang}'"
-            )));
-        }
-        let mut sentences = Vec::with_capacity(sentence_count as usize);
-        for sentence_id in 0..sentence_count {
-            // SAFETY: `sentence_id` is within [0, sentence_count) of the live handle.
-            let count = unsafe {
-                piper_phonemize_sys::PiperPhonemizeResultGetNumPhonemes(guard.0, sentence_id)
-            };
-            if count <= 0 {
-                continue;
-            }
-            // SAFETY: for a valid sentence with count > 0 the handle exposes `count` code points.
-            let ptr = unsafe {
-                piper_phonemize_sys::PiperPhonemizeResultGetPhonemes(guard.0, sentence_id)
-            };
-            if ptr.is_null() {
-                continue;
-            }
-            // SAFETY: non-null pointer to `count` i32 code points owned by the result handle.
-            let slice = unsafe { std::slice::from_raw_parts(ptr, count as usize) };
-            sentences.push(slice.to_vec());
-        }
-        if sentences.is_empty() {
-            return Err(ModelError::Protocol(format!(
-                "piper phonemize produced no phonemes for language '{lang}'"
-            )));
-        }
-        Ok(sentences)
-    }
-}
-
-struct PhonemizeResultGuard(*const piper_phonemize_sys::PiperPhonemizeResult);
-
-impl Drop for PhonemizeResultGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: the handle came from `PiperPhonemizeText` and is destroyed once here.
-            unsafe {
-                piper_phonemize_sys::PiperPhonemizeDestroyResult(self.0 as *mut _);
-            }
-        }
-    }
 }
 
 // ───────────────────────────── Streaming synthesis worker ─────────────────────────────
@@ -1201,10 +1468,6 @@ const TTS_FINGERPRINT_OPTION_KEYS: &[&str] = &[
     "lexicon",
     "lexiconPath",
     "lexicon_path",
-    "espeakNgData",
-    "espeak_ng_data",
-    "espeakNgDataDir",
-    "espeak_data_dir",
     "noiseScale",
     "noise_scale",
     "noiseScaleW",
@@ -1237,13 +1500,13 @@ fn tts_package_refs(receipt: &InstalledPackageReceipt) -> Vec<PackageRef> {
 struct TtsJobParams {
     package_id: String,
     sentences: Vec<String>,
-    options: BTreeMap<String, Value>,
     speed: f32,
     silence_scale: f32,
     preferred_sid: Option<i32>,
     profile_voice: String,
     probed_voices: Option<Vec<String>>,
     limit: Option<usize>,
+    oov_fallback: bool,
 }
 
 struct TtsJob {
@@ -1352,6 +1615,7 @@ fn spawn_tts_worker(
                     return;
                 }
             };
+            let ascii_vocab = load_ascii_lexicon_words(&recipe_lexicon_paths(&recipe));
             while let Ok(job) = jobs_rx.recv() {
                 if shutting_down_thread.load(Ordering::SeqCst) {
                     drop(job);
@@ -1370,7 +1634,7 @@ fn spawn_tts_worker(
                 let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let _guard = guard;
                     engine_probe::record_job();
-                    run_tts_job(&mut *backend, &recipe, &params, &tx, &cancel);
+                    run_tts_job(&mut *backend, &params, &ascii_vocab, &tx, &cancel);
                 }))
                 .is_err();
                 *active_cancel_thread
@@ -1411,8 +1675,8 @@ fn spawn_tts_worker(
 
 fn run_tts_job(
     backend: &mut dyn TtsBackend,
-    recipe: &TtsRecipe,
     params: &TtsJobParams,
+    ascii_vocab: &HashSet<String>,
     tx: &mpsc::UnboundedSender<Result<Pcm, ModelError>>,
     cancel: &CancellationToken,
 ) {
@@ -1441,51 +1705,6 @@ fn run_tts_job(
         }
     };
 
-    let phonemizer = if recipe.kind == TtsRecipeKind::Piper {
-        let Some(data_dir) = recipe.espeak_ng_data_dir.clone() else {
-            let _ = tx.send(Err(ModelError::Unavailable(format!(
-                "sherpa Piper TTS package '{package_id}' has no espeak-ng-data directory"
-            ))));
-            return;
-        };
-        if !PiperPhonemizer::is_initialized()
-            && let Err(error) = PiperPhonemizer::initialize(&data_dir)
-        {
-            let _ = tx.send(Err(error));
-            return;
-        }
-        let option_lang = match opt_string(&params.options, &["lang", "language"]) {
-            Ok(value) => value
-                .map(|lang| lang.trim().to_owned())
-                .filter(|lang| !lang.is_empty()),
-            Err(error) => {
-                let _ = tx.send(Err(error));
-                return;
-            }
-        };
-        let model_lang = {
-            let reported = backend.lang();
-            let trimmed = reported.trim().to_owned();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed)
-            }
-        };
-        let lang = option_lang
-            .or_else(|| recipe.lang_hint.clone())
-            .or(model_lang);
-        let Some(lang) = lang else {
-            let _ = tx.send(Err(ModelError::Config(format!(
-                "sherpa Piper TTS package '{package_id}' needs an espeak language/voice: set option 'lang' (for example en-us or zh)"
-            ))));
-            return;
-        };
-        Some(PiperPhonemizer::new(lang))
-    } else {
-        None
-    };
-
     let normalizer = match super::audio_norm::StreamingPcmNormalizer::new(
         sample_rate as u32,
         1,
@@ -1510,26 +1729,12 @@ fn run_tts_job(
             return;
         }
         let callbacks_before = lock_state(&state).callback_calls;
-        let mut generation = GenerationConfig {
+        let generation = GenerationConfig {
             sid,
             speed: params.speed,
             silence_scale: params.silence_scale,
             ..Default::default()
         };
-        let call_text: String;
-        if let Some(phonemizer) = phonemizer.as_ref() {
-            let codepoints = match phonemizer.phonemize(sentence) {
-                Ok(codepoints) => codepoints,
-                Err(error) => {
-                    let _ = tx.send(Err(error));
-                    return;
-                }
-            };
-            generation.phoneme_codepoints = Some(codepoints);
-            call_text = String::new();
-        } else {
-            call_text = sentence.clone();
-        }
 
         let callback_state = Arc::clone(&state);
         let callback_cancel = cancel.clone();
@@ -1550,7 +1755,12 @@ fn run_tts_job(
             emit_samples(&mut guard, &chunk, &callback_tx)
         };
 
-        let generated = backend.generate(&call_text, &generation, Box::new(callback));
+        let speak_text = if params.oov_fallback && !ascii_vocab.is_empty() {
+            rewrite_oov_english_words(sentence, ascii_vocab)
+        } else {
+            sentence.clone()
+        };
+        let generated = backend.generate(&speak_text, &generation, Box::new(callback));
 
         let callbacks_after = lock_state(&state).callback_calls;
         if callbacks_after == callbacks_before
@@ -1588,19 +1798,16 @@ fn run_tts_job(
     }
 }
 
-/// Real trial-load for Sherpa TTS packages when assistant power is On (`B0-3`):
+/// Real trial-load for an already-resolved Sherpa TTS recipe when assistant power is On (`B0-3`):
 /// constructs the native Sherpa TTS backend and immediately drops it without touching
 /// `cached_workers` or disrupting any currently active binding.
-pub(crate) fn trial_load_package(
-    receipt: &InstalledPackageReceipt,
-    options: &BTreeMap<String, Value>,
-) -> Result<(), cua_contract::voice_hub::VoiceError> {
-    let recipe = resolve_tts_recipe(receipt, options).map_err(|err| {
-        cua_contract::voice_hub::VoiceError::new("corrupt_package", "select", err.to_string(), false)
-    })?;
+pub(crate) fn trial_load_recipe(
+    package_id: &str,
+    recipe: &TtsRecipe,
+) -> Result<(), kiki_dive_contract::voice_hub::VoiceError> {
     for (label, path) in &recipe.required_files {
         if !path.is_file() {
-            return Err(cua_contract::voice_hub::VoiceError::new(
+            return Err(kiki_dive_contract::voice_hub::VoiceError::new(
                 "missing_files",
                 "select",
                 format!("sherpa TTS model file missing ({label}): {}", path.display()),
@@ -1608,11 +1815,11 @@ pub(crate) fn trial_load_package(
             ));
         }
     }
-    let backend = create_tts_backend(&receipt.package.id, &recipe).map_err(|err| {
-        cua_contract::voice_hub::VoiceError::new(
+    let backend = create_tts_backend(package_id, recipe).map_err(|err| {
+        kiki_dive_contract::voice_hub::VoiceError::new(
             "load_failed",
             "select",
-            format!("sherpa TTS package '{}' failed trial load: {err}", receipt.package.id),
+            format!("sherpa TTS package '{package_id}' failed trial load: {err}"),
             false,
         )
     })?;
@@ -1936,17 +2143,22 @@ pub(crate) fn open_sherpa_tts_with_mode(
     let ctx_cancel = ctx.cancellation_token.clone();
     let deadline = ctx.deadline;
     let (tx, rx) = mpsc::unbounded_channel::<Result<Pcm, ModelError>>();
+    let oov_fallback = match opt_bool(&options, &["oovFallback", "oov_fallback"]) {
+        Ok(Some(value)) => value,
+        Ok(None) => true,
+        Err(error) => return error_stream(error),
+    };
     let fingerprint = tts_fingerprint(&receipt, &options);
     let params = TtsJobParams {
         package_id,
         sentences,
-        options,
         speed,
         silence_scale,
         preferred_sid,
         profile_voice,
         probed_voices,
         limit,
+        oov_fallback,
     };
     let driver_cancel = cancel.clone();
     tokio::spawn(async move {

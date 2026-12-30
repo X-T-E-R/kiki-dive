@@ -4,7 +4,7 @@
 //! toggle_row("appearance-trail", "移动轨迹", setting!(ui.feedback.pointer_trail))
 //! ```
 
-use deskdive::config::AppConfig;
+use kiki_dive_runtime::config::AppConfig;
 use nsh_core::prelude::*;
 use serde::{Serialize, de::DeserializeOwned};
 

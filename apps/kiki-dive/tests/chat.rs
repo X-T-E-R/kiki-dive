@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use deskdive::config::{AppConfig, DefaultEngine, ProviderConfig};
+use kiki_dive_runtime::config::{AppConfig, DefaultEngine, ProviderConfig};
 use kiki_desktop_core::commands;
 use kiki_dive::nav::Page;
 use support::{Running, settings_at};
@@ -405,7 +405,7 @@ fn removing_a_service_in_use_says_what_ends_with_it() -> Result<(), String> {
     // Every other setting still saves.
     on.ui.press("role:button[外观与提示]")?;
     on.ui.press("深色")?;
-    on.wait_saved("the dark theme", |c| c.ui.theme == deskdive::config::UiTheme::Dark);
+    on.wait_saved("the dark theme", |c| c.ui.theme == kiki_dive_runtime::config::UiTheme::Dark);
     Ok(())
 }
 
@@ -512,7 +512,7 @@ fn a_model_written_into_the_route_shows_and_goes() -> Result<(), String> {
     on.ui.wait_for("text:首选模型实际使用 other")?;
     on.ui.press("role:button[改用 m-1]")?;
     on.wait_saved("the service's own model", |c| {
-        c.routing.brain == deskdive::config::RoleRoute::Named("one".to_owned())
+        c.routing.brain == kiki_dive_runtime::config::RoleRoute::Named("one".to_owned())
     });
     Ok(())
 }

@@ -1,17 +1,19 @@
 //! Which voice engine is used, and whether it stays loaded.
 
-use cua_contract::{
+use kiki_dive_contract::{
     TtsBackendKind,
     voice_hub::{
-        DaemonVoiceApplyPayload, MicRoute, SelectVoiceModelRequest, SelectVoiceResult,
-        SelectVoiceStatus, SetVoiceResidencyRequest, SetVoiceResidencyResult, VoiceBinding,
-        VoiceDefinitionKind, VoiceError, VoiceResidencyAction, VoiceScope, VoiceSlot,
-        VoiceSlotPhase, VoiceSlotState,
+        CatalogEntryKind, DaemonVoiceApplyPayload, InstalledPackageReceipt, MicRoute,
+        SelectVoiceModelRequest, SelectVoiceResult, SelectVoiceStatus, SetVoiceResidencyRequest,
+        SetVoiceResidencyResult, VoiceBinding, VoiceDefinitionKind, VoiceError,
+        VoiceResidencyAction, VoiceScope, VoiceSlot, VoiceSlotPhase, VoiceSlotState,
     },
 };
 #[cfg(feature = "voice-hub")]
-use deskdive::models::voice::{VoiceDefinitionStore, receipts::load_receipt};
-use deskdive::{
+use kiki_dive_runtime::models::voice::{
+    VoiceDefinitionStore, receipts::load_receipt, sherpa_tts::validate_tts_recipe_for_selection,
+};
+use kiki_dive_runtime::{
     config::{AppConfig, RoleRoute, VoiceConfig},
     daemon::{DaemonIpc, IpcRequest, IpcResponse, LocalIpcClient},
 };
@@ -89,14 +91,43 @@ pub(super) fn sync_config_routes_for_voice_binding(
     }
 }
 
+/// Lightweight package-level compatibility check for desktop UI lists/cards (ZERO ONNX loading).
+/// Returns a human-readable migration/unavailability reason when the installed package cannot be
+/// activated on this runtime (e.g. a legacy espeak-only Piper package without a lexicon).
+#[cfg(feature = "voice-hub")]
+pub fn package_usability_error(receipt: &InstalledPackageReceipt) -> Option<String> {
+    if receipt.engine == "sherpa" && receipt.kind == CatalogEntryKind::Tts {
+        return validate_tts_recipe_for_selection(receipt, &std::collections::BTreeMap::new())
+            .err()
+            .map(|err| err.message);
+    }
+    None
+}
+
+#[cfg(not(feature = "voice-hub"))]
+pub fn package_usability_error(_receipt: &InstalledPackageReceipt) -> Option<String> {
+    None
+}
+
 #[cfg(feature = "voice-hub")]
 pub(super) fn validate_candidate_binding_on_disk(
     state: &DesktopAppState,
     binding: &VoiceBinding,
 ) -> Result<(), VoiceError> {
+    validate_candidate_binding_on_disk_for_slot(state, None, binding)
+}
+
+#[cfg(feature = "voice-hub")]
+fn validate_candidate_binding_on_disk_for_slot(
+    state: &DesktopAppState,
+    slot: Option<VoiceSlot>,
+    binding: &VoiceBinding,
+) -> Result<(), VoiceError> {
     match binding {
         VoiceBinding::Package {
-            package, runtime, ..
+            package,
+            runtime,
+            options,
         } => {
             let receipt = load_receipt(&state.config_dir, package).map_err(|err| {
                 VoiceError::new("not_found", "select", err.message, false).with_field("binding")
@@ -117,6 +148,36 @@ pub(super) fn validate_candidate_binding_on_disk(
                     false,
                 )
                 .with_field("runtime"));
+            }
+            let is_tts = slot == Some(VoiceSlot::Tts) || receipt.kind == CatalogEntryKind::Tts;
+            if receipt.engine == "sherpa" && is_tts {
+                let recipe = validate_tts_recipe_for_selection(&receipt, options)?;
+                for (label, path) in &recipe.required_files {
+                    let meta = std::fs::metadata(path).map_err(|_| {
+                        VoiceError::new(
+                            "missing_files",
+                            "select",
+                            format!(
+                                "package {} missing file for role '{label}': {}",
+                                package.id,
+                                path.display()
+                            ),
+                            false,
+                        )
+                    })?;
+                    if meta.is_file() && meta.len() == 0 {
+                        return Err(VoiceError::new(
+                            "corrupt_package",
+                            "select",
+                            format!(
+                                "package {} has empty file for role '{label}': {}",
+                                package.id,
+                                path.display()
+                            ),
+                            false,
+                        ));
+                    }
+                }
             }
             Ok(())
         }
@@ -292,7 +353,7 @@ pub(super) async fn select_locked(
         ));
     }
 
-    validate_candidate_binding_on_disk(state, &request.binding)?;
+    validate_candidate_binding_on_disk_for_slot(state, Some(request.slot), &request.binding)?;
 
     let prev_binding = prev_cfg.voice.desired_binding(request.scope, request.slot);
     let prev_mic_route = request

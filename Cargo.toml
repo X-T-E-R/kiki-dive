@@ -1,31 +1,31 @@
 [workspace]
 members = [
-    "crates/cua-contract",
-    "crates/cua-screen-wire",
-    "crates/cua-devices",
-    "crates/cua-a11y",
-    "crates/cua-a11y/xa11y-core",
-    "crates/cua-a11y/xa11y-windows",
-    "crates/cua-a11y/xa11y-macos",
-    "crates/cua-a11y/xa11y-linux",
-    "crates/cua-kiki-bridge",
+    "crates/kiki-dive-contract",
     "crates/cua-browser",
     "crates/cua-brain",
     "crates/cua-targets",
-    "crates/cua-devices-remote",
-    "crates/cua-devices-android",
     "crates/kiki-desktop-core",
     "crates/zenpi-embedded",
     "crates/cua-hud-overlay",
     "apps/kiki-dive",
-    "apps/rust-cua",
-    "tools/cua-testkit",
+    "apps/kiki-dive-cli",
     "tools/kikidive-shim",
 ]
 # The root package is a member on its own. Listing "." here would make every nested
 # path an explicit member and defeat `exclude` for vendor/nsh, a workspace of its own.
 exclude = ["workers/cua-perception", "vendor/crossterm", "vendor/nsh"]
 resolver = "2"
+
+[workspace.dependencies]
+divekit-contract = { git = "https://github.com/X-T-E-R/divekit", rev = "c6c83bfb6c9e8960477cb541b677f6527726f4f1", default-features = false }
+divekit-frame = { git = "https://github.com/X-T-E-R/divekit", rev = "c6c83bfb6c9e8960477cb541b677f6527726f4f1", default-features = false }
+divekit-local-ipc = { git = "https://github.com/X-T-E-R/divekit", rev = "c6c83bfb6c9e8960477cb541b677f6527726f4f1", default-features = false }
+divekit-desktop = { git = "https://github.com/X-T-E-R/divekit", rev = "c6c83bfb6c9e8960477cb541b677f6527726f4f1", default-features = false }
+divekit-tools = { git = "https://github.com/X-T-E-R/divekit", rev = "c6c83bfb6c9e8960477cb541b677f6527726f4f1", default-features = false }
+divekit-devices = { git = "https://github.com/X-T-E-R/divekit", rev = "c6c83bfb6c9e8960477cb541b677f6527726f4f1", default-features = false }
+divekit-devices-remote = { git = "https://github.com/X-T-E-R/divekit", rev = "c6c83bfb6c9e8960477cb541b677f6527726f4f1", default-features = false }
+divekit-devices-android = { git = "https://github.com/X-T-E-R/divekit", rev = "c6c83bfb6c9e8960477cb541b677f6527726f4f1", default-features = false }
+kiki-dive-contract = { path = "crates/kiki-dive-contract", default-features = false }
 
 [workspace.lints.rust]
 # Safer unsafe (donors/IronRDP/Cargo.toml:50-55)
@@ -64,29 +64,20 @@ duration_suboptimal_units = "allow"
 manual_is_multiple_of = "allow"
 
 [package]
-name = "deskdive"
+name = "kiki-dive-runtime"
 version = "0.4.1"
 edition = "2024"
 rust-version = "1.89"
-description = "Native Rust real-time voice and vision desktop control agent"
-repository = "https://github.com/lymvista/DeskDive"
-homepage = "https://lymvista.github.io/DeskDive/"
+description = "Kiki Dive desktop assistant runtime, model orchestration and daemon"
+repository = "https://github.com/X-T-E-R/kiki-dive"
+homepage = "https://github.com/X-T-E-R/kiki-dive#readme"
 license = "MIT OR Apache-2.0"
-
-[[test]]
-name = "mcp_queue_stop"
-path = "tests/wu-1.2/mcp_queue_stop.rs"
-
-[[test]]
-name = "wu21_same_frame_pool"
-path = "tests/wu-2.1/v1_same_frame_pool.rs"
 
 [features]
 default = ["byok", "audio", "recording", "i18n", "tray", "ego-service", "rmcp"]
 voice-hub = [
     "byok",
     "audio",
-    "dep:piper-phonemize-sys",
     "dep:sha2",
     "dep:sherpa-onnx",
     "dep:tempfile",
@@ -95,7 +86,10 @@ voice-hub = [
 ]
 ego-service = ["dep:cua-browser"]
 byok = [
-    "cua-contract/delivery",
+    "kiki-dive-contract/delivery",
+    "divekit-desktop/desktop-direct",
+    "divekit-local-ipc/desktop-direct",
+    "dep:divekit-tools",
     "dep:clap",
     "dep:cosmic-text",
     "dep:csv",
@@ -118,39 +112,37 @@ byok = [
 ]
 audio = ["dep:cpal"]
 winrt-tts = ["dep:windows"]
-wic-jpeg = ["dep:windows"]
+wic-jpeg = ["divekit-desktop/wic-jpeg"]
 recording = []
 i18n = ["dep:sys-locale"]
 tray = ["dep:zbus", "zbus?/service"]
 rmcp = ["dep:rmcp", "byok"]
 wayland = [
+    "divekit-desktop/wayland",
     "dep:bitflags",
-    "dep:reis",
     "dep:wayland-backend",
     "dep:wayland-client",
     "dep:wayland-protocols",
     "dep:wayland-scanner",
-    "dep:zbus",
 ]
 
 [dependencies]
 base64 = "0.23"
 clap = { version = "4", features = ["derive"], optional = true }
 cosmic-text = { version = "0.19", optional = true }
-crossterm = { version = "0.29", default-features = false, features = ["events", "windows"], optional = true }
 csv = { version = "1", optional = true }
-cua-a11y = { path = "crates/cua-a11y" }
 cua-brain = { path = "crates/cua-brain", default-features = false, optional = true }
 cua-browser = { path = "crates/cua-browser", optional = true }
-cua-contract = { path = "crates/cua-contract" }
+divekit-contract.workspace = true
+divekit-desktop = { workspace = true, features = ["win32-overlay"] }
+divekit-frame.workspace = true
+divekit-local-ipc.workspace = true
+divekit-tools = { workspace = true, optional = true }
+kiki-dive-contract = { workspace = true, features = ["product"] }
 cua-hud-overlay = { path = "crates/cua-hud-overlay", optional = true }
-fast_image_resize = { version = "6.2", features = ["only_u8x4", "rayon"] }
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 hound = { version = "3.5", optional = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-jpeg-encoder = { version = "0.7", features = ["simd"] }
-piper-phonemize-sys = { version = "1.6.1", default-features = false, features = ["shared"], optional = true }
-ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29"], optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "json", "stream", "socks"], optional = true }
 rmcp = { version = "3.5.1", optional = true, features = ["transport-io"] }
 rmp-serde = "1"
@@ -172,7 +164,6 @@ tokio-util = { version = "0.7", features = ["rt"] }
 toml = { version = "1", optional = true }
 toml_edit = { version = "0.25", optional = true }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "smallvec", "tracing-log"] }
 unicode-segmentation = { version = "1.14", optional = true }
 unicode-width = { version = "0.2.3", optional = true }
 url = "2"
@@ -184,12 +175,11 @@ libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 bitflags = { version = "2", optional = true }
-reis = { version = "0.7.1", optional = true, features = ["tokio"] }
-tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 wayland-backend = { version = "0.3", optional = true }
 wayland-client = { version = "0.31", optional = true }
 wayland-protocols = { version = "0.32", optional = true, features = ["client", "unstable"] }
 wayland-scanner = { version = "0.31", optional = true }
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 x11rb = { version = "0.14", default-features = false, features = ["randr", "render", "shape", "xfixes", "xinput", "xtest", "xkb", "composite", "shm", "image"] }
 zbus = { version = "6.6", optional = true, default-features = false, features = ["tokio"] }
 
@@ -202,13 +192,6 @@ windows = { version = "0.101", optional = true, features = [
     "Media_Core",
     "Media_SpeechSynthesis",
     "Storage_Streams",
-    "Win32_Foundation",
-    "Win32_Graphics_Imaging",
-    "Win32_System_Com",
-    "Win32_System_Com_StructuredStorage",
-    "Win32_System_Memory",
-    "Win32_System_Ole",
-    "Win32_System_Variant",
 ] }
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
@@ -217,11 +200,15 @@ core-graphics = "0.25"
 foreign-types = "0.5"
 
 [dev-dependencies]
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "smallvec", "tracing-log"] }
+fast_image_resize = { version = "6.2", features = ["only_u8x4", "rayon"] }
+divekit-desktop = { workspace = true, features = ["e1-server"] }
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "macros", "net", "time", "test-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 
 [build-dependencies]
+serde_json = "1"
 cc = "1.14"
 
 [profile.dev.package."*"]
@@ -260,4 +247,4 @@ opt-level = 3
 # crossterm 0.29.0 plus `event::reset_event_reader`, which the embedded agent runtime
 # calls on Unix. Without it the desktop app does not compile on macOS.
 crossterm = { path = "vendor/crossterm" }
-webrtc-sctp = { path = "apps/rust-cua/vendor/webrtc-sctp" }
+webrtc-sctp = { path = "apps/kiki-dive-cli/vendor/webrtc-sctp" }

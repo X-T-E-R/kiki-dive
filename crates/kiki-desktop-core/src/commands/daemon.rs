@@ -2,8 +2,8 @@
 
 use std::{path::Path, time::Duration};
 
-use cua_contract::{CoreIpcRequest, CoreIpcResponse, SessionState};
-use deskdive::{
+use divekit_contract::{CoreIpcRequest, CoreIpcResponse, SessionState};
+use kiki_dive_runtime::{
     config::{AppConfig, DefaultEngine},
     daemon::{
         DaemonIpc,
@@ -463,8 +463,8 @@ async fn query_hud_status(ipc_endpoint: &Path) -> Option<HudStatus> {
 mod tests {
     use std::sync::atomic::Ordering;
 
-    use cua_contract::{DeliveryMode, TtsBackendKind};
-    use deskdive::config::{CredentialsStore, EnvFileStore, SecretValue};
+    use kiki_dive_contract::{DeliveryMode, TtsBackendKind};
+    use kiki_dive_runtime::config::{CredentialsStore, EnvFileStore, SecretValue};
 
     use super::*;
     use crate::commands::{build_config_snapshot, dispatch_e1_stop, start_assistant_session, trigger_estop};
@@ -515,7 +515,7 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.skydive.reasoning_effort = "high".to_owned();
         cfg.delivery.mode = Some(DeliveryMode::AsyncTextFirst);
-        cfg.delivery.tts = Some(cua_contract::TtsPatch {
+        cfg.delivery.tts = Some(kiki_dive_contract::TtsPatch {
             backend: Some(TtsBackendKind::Winrt),
             ..Default::default()
         });
@@ -523,7 +523,7 @@ mod tests {
         #[cfg(target_os = "windows")]
         {
             assert!(
-                deskdive::models::tts::WinRtTts::is_supported_in_build(),
+                kiki_dive_runtime::models::tts::WinRtTts::is_supported_in_build(),
                 "Windows desktop build must enable winrt-tts feature"
             );
             let saved = save_app_config_core(&state, &cfg).expect("save config with winrt tts");
@@ -547,7 +547,7 @@ mod tests {
         assert!(snap.skydive_status.configured);
         assert_eq!(
             snap.winrt_tts_supported,
-            deskdive::models::tts::WinRtTts::is_supported_in_build()
+            kiki_dive_runtime::models::tts::WinRtTts::is_supported_in_build()
         );
         #[cfg(target_os = "windows")]
         assert!(

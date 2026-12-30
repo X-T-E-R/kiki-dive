@@ -22,12 +22,12 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use cua_contract::transcribe_wire::{
+use kiki_dive_contract::transcribe_wire::{
     DeviceSelector, TranscribeBackend, TranscribeCommitPolicy, TranscribeDiarize, TranscribeItn,
     TranscribeLoadedInfo, TranscribePnc, TranscribeRunOptions, TranscribeStreamOptions, TranscribeStyle, TranscribeTask,
     TranscribeTimestampKind,
 };
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     InstalledPackageReceipt, PackageRef, VoiceBinding, VoiceError, VoiceScope, VoiceSlot,
 };
 use futures::{StreamExt, stream};

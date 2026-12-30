@@ -11,7 +11,8 @@ use std::{
     time::{Duration, Instant as WallInstant},
 };
 
-use deskdive::{
+use divekit_frame::{FrameGate, RoiComparison};
+use kiki_dive_runtime::{
     audio::{AudioBackend, MockAudio, PlaybackPosition},
     config::{MemoryProfileId, MemoryStore, UplinkKind},
     control::{
@@ -21,7 +22,6 @@ use deskdive::{
     },
     daemon::{AgentPermissionDecision, AgentPermissionRequest, JobRef, acp::AcpPreset},
     desktop::{FakeDesktop, InputKind, MouseButton, NormPoint, Observation, Rect, WindowInfo},
-    frame::{FrameGate, RoiComparison},
     models::{
         AddressabilityVerdict, Brain, BrainEvent, BrainInput, Ctx, Input, LocalDecider,
         ModelBundle, ModelCapabilities, ModelError, NoopDecider, Output, Pcm, PlaybackPrecision,
@@ -775,7 +775,7 @@ struct MeteredBrain {
 
 impl Brain for MeteredBrain {
     fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
-        deskdive::models::Brain::open(&*self.harness, ctx, input)
+        kiki_dive_runtime::models::Brain::open(&*self.harness, ctx, input)
     }
 
     fn usage(&self) -> Usage {
@@ -1046,7 +1046,7 @@ async fn q3_tier1_acp_5agent_presets_and_permission_isolation() {
     // 3. Stdio JSON-RPC ACP handshake + prompt serialization check (Unix fixture).
     #[cfg(unix)]
     let acp_stdio_ok = {
-        use deskdive::{
+        use kiki_dive_runtime::{
             config::UplinkConfig,
             daemon::uplink::{UplinkEvent, from_config},
         };

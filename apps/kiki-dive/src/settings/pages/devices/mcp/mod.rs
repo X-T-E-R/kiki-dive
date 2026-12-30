@@ -6,7 +6,7 @@ mod form;
 mod keys;
 
 use connection::{Connection, notices};
-use deskdive::config::{AppConfig, McpServerEntryConfig, McpTransportKind};
+use kiki_dive_runtime::config::{AppConfig, McpServerEntryConfig, McpTransportKind};
 use form::Form;
 use keys::{token, variables};
 use kiki_desktop_core::commands;

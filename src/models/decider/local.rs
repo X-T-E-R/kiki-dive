@@ -1,4 +1,4 @@
-use crate::frame::FrameSignature;
+use divekit_frame::FrameSignature;
 
 use futures::future::ready;
 

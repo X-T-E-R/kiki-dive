@@ -3,8 +3,8 @@
 
 use std::{path::Path, sync::Arc, time::Duration};
 
-use cua_contract::voice_hub::{VoiceHostKind, VoiceScope};
-use deskdive::{
+use kiki_dive_contract::voice_hub::{VoiceHostKind, VoiceScope};
+use kiki_dive_runtime::{
     audio::{AudioBackend, AudioDuplexGate},
     config::{AppConfig, CredentialsStore, EnvFileStore},
     control::{ControlConfig, ControlHandle, ControlRuntime},
@@ -22,7 +22,7 @@ pub async fn launch_embedded_daemon(
     root: &Path,
     audio: Arc<dyn AudioBackend>,
 ) -> DaemonServer {
-    let config_path = root.join(deskdive::config::PRIMARY_CONFIG_FILE_NAME);
+    let config_path = root.join(kiki_dive_runtime::config::PRIMARY_CONFIG_FILE_NAME);
     let store = EnvFileStore::for_config_dir(root);
     if app.active_provider("brain", &app.routing.brain).is_ok_and(|provider| {
         provider.is_some_and(|p| matches!(store.resolve(&p), Err(ModelError::MissingEnv { .. })))
@@ -41,7 +41,7 @@ pub async fn launch_embedded_daemon(
     let mut models = plan
         .bind(&app, &store, Some(meter.clone()))
         .expect("bind models");
-    if matches!(plan.speech, deskdive::models::SpeechPlan::VoiceHub) {
+    if matches!(plan.speech, kiki_dive_runtime::models::SpeechPlan::VoiceHub) {
         models.speech = voice.speech_adapter(VoiceScope::All);
     }
     let gate = AudioDuplexGate::new();
@@ -77,7 +77,7 @@ pub async fn launch_embedded_daemon(
         .resolve_delivery(None, None, false)
         .expect("delivery")
         .effective;
-    let (synthesizer, request) = deskdive::models::tts::build_tts_backend_with_voice_runtime(
+    let (synthesizer, request) = kiki_dive_runtime::models::tts::build_tts_backend_with_voice_runtime(
         &app,
         &store,
         &effective,

@@ -1,4 +1,4 @@
-use deskdive::daemon::*;
+use kiki_dive_runtime::daemon::*;
 #[tokio::test]
 async fn a_late_release_cannot_displace_the_controller_after_pause_and_resume() {
     let dir = tempfile::tempdir().unwrap();
@@ -26,7 +26,7 @@ async fn a_late_release_cannot_displace_the_controller_after_pause_and_resume() 
     let action = IpcRequest::Submit {
         envelope: support::envelope(&control.status().await.unwrap()),
         owner: Some(GrantOwner::Mcp),
-        update: deskdive::control::Update::Ready(deskdive::control::Action::Text("draft".into())),
+        update: kiki_dive_runtime::control::Update::Ready(kiki_dive_runtime::control::Action::Text("draft".into())),
     };
     assert_eq!(
         server.request(action.clone()).await,
@@ -37,7 +37,7 @@ async fn a_late_release_cannot_displace_the_controller_after_pause_and_resume() 
     control.release_grant(second.id).await.unwrap();
     assert!(matches!(
         server.request(action).await,
-        IpcResponse::Submitted(deskdive::host::SubmissionOutcome::Applied { .. })
+        IpcResponse::Submitted(kiki_dive_runtime::host::SubmissionOutcome::Applied { .. })
     ));
 }
 
@@ -65,7 +65,7 @@ mod uplink_tests {
     #[cfg(unix)]
     pub(super) mod wire {
         use super::*;
-        use deskdive::{
+        use kiki_dive_runtime::{
             control::CommandOutcome,
             daemon::{AgentPermissionDecision as Decision, JobRef, UplinkAdaptor, UplinkEvent},
         };
@@ -162,7 +162,7 @@ assert start["threadId"]=="thread" and start["input"][0]["text"]=="go"
 
         #[tokio::test]
         async fn codex_steers_the_active_turn_and_ignores_other_turns() {
-            let preset = deskdive::daemon::local_stream::codex_app_server();
+            let preset = kiki_dive_runtime::daemon::local_stream::codex_app_server();
             assert_eq!(preset.argv, ["app-server"]);
             assert!(!preset.enabled);
             let (_dir, agent) = agent(
@@ -382,7 +382,7 @@ rpc(id=again["id"],result={"stopReason":"end_turn"})
         }
     }
 
-    use deskdive::{
+    use kiki_dive_runtime::{
         config::{UplinkConfig, UplinkKind},
         daemon::{acp::AcpPreset, uplink::from_config},
     };
@@ -425,7 +425,7 @@ rpc(id=again["id"],result={"stopReason":"end_turn"})
     }
 }
 
-use deskdive::{
+use kiki_dive_runtime::{
     config::{AppConfig, persist::save_runtime_settings},
     control::{ActionPacing, ExecutionMode},
 };
@@ -456,7 +456,7 @@ fn save_preserves_comments_provider_references_and_broken_entries() {
         text.contains("sk-abcdefghijklmnopqrstuvwxyz123456"),
         "a broken provider neither blocks other settings nor gets rewritten"
     );
-    let loaded = deskdive::config::load_app_config_lenient(&path).unwrap();
+    let loaded = kiki_dive_runtime::config::load_app_config_lenient(&path).unwrap();
     assert_eq!(loaded.config.control.pacing, ActionPacing::Calm);
     assert!(!loaded.config.providers.contains_key("shared"));
     assert!(!format!("{:?}", loaded.invalid_fields).contains("sk-abc"));
@@ -464,7 +464,7 @@ fn save_preserves_comments_provider_references_and_broken_entries() {
 
 #[path = "control_support.rs"]
 pub mod support;
-use deskdive::{
+use kiki_dive_runtime::{
     config::RecordingSettings,
     overlay::{FakeOverlay, panel::PanelAction},
     recording::{FakeRecordingBackend, RecordingController, RecordingState},
@@ -495,7 +495,7 @@ fn recorder(dir: &std::path::Path, backend: FakeRecordingBackend) -> RecordingCo
     )
 }
 
-use deskdive::{
+use kiki_dive_runtime::{
     overlay::panel::QuickPanel,
     tray::{TrayAvailability, TrayHost},
 };
@@ -542,7 +542,7 @@ async fn recording_notifications_reuse_the_panel_until_a_settings_change() {
         let mut expected = panels.borrow_and_update().clone();
         assert!(expected.recording.include_hud);
         // A fresh skin scan would see the new pack on the next watch notification.
-        let skin = deskdive::config::default_config_dir()
+        let skin = kiki_dive_runtime::config::default_config_dir()
             .unwrap()
             .join("skins/testpack");
         std::fs::create_dir_all(&skin).unwrap();
@@ -614,7 +614,7 @@ async fn recording_ipc_and_panel_share_one_optional_controller() {
 
 #[tokio::test]
 async fn recording_requests_pick_up_saved_preferences_without_restarting() {
-    use deskdive::config::persist::save_recording_settings;
+    use kiki_dive_runtime::config::persist::save_recording_settings;
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
@@ -673,7 +673,7 @@ async fn recording_requests_pick_up_saved_preferences_without_restarting() {
 
 #[tokio::test]
 async fn shutdown_revokes_control_and_releases_inputs_before_recording_finishes() {
-    use deskdive::control::SessionState;
+    use kiki_dive_runtime::control::SessionState;
     use std::time::Duration;
     let dir = tempfile::tempdir().unwrap();
     let io = Arc::new(support::Harness::default());
@@ -762,7 +762,7 @@ async fn default_ipc_socket_serves_short_and_long_homes() {
     fs::create_dir(&public).unwrap();
     fs::set_permissions(&public, fs::Permissions::from_mode(0o777)).unwrap();
 
-    let socket = PathBuf::from(deskdive::config::HOME_DIR_NAME).join("run/deskdive.sock");
+    let socket = PathBuf::from(kiki_dive_runtime::config::HOME_DIR_NAME).join("run/deskdive.sock");
     let preferred = long.join(&socket);
     let hash = xxhash_rust::xxh3::xxh3_64(preferred.as_os_str().as_encoded_bytes());
     let uid = short.metadata().unwrap().uid();
@@ -833,7 +833,7 @@ async fn private_socket_recovers_dead_instance_and_shuts_down() {
     assert_eq!(instance.pid, std::process::id());
     assert_eq!(
         instance.protocol_version,
-        deskdive::host::IPC_PROTOCOL_VERSION
+        kiki_dive_runtime::host::IPC_PROTOCOL_VERSION
     );
     assert_eq!(
         client.request(IpcRequest::Shutdown).await.unwrap(),
@@ -866,8 +866,8 @@ async fn settings_are_versioned_and_only_panel_can_relax_mode() {
         server.request(patch(ExecutionMode::Standard)).await,
         IpcResponse::Error { .. }
     ));
-    let runtime = deskdive::config::default_config_dir().unwrap().join("run");
-    let other = deskdive::control::DesktopClaim::try_acquire(&runtime).unwrap();
+    let runtime = kiki_dive_runtime::config::default_config_dir().unwrap().join("run");
+    let other = kiki_dive_runtime::control::DesktopClaim::try_acquire(&runtime).unwrap();
     assert!(
         matches!(server.panel_action(PanelAction::SetMode(ExecutionMode::Standard)).await,
         IpcResponse::Error { code, .. } if code == "busy")
@@ -880,7 +880,7 @@ async fn settings_are_versioned_and_only_panel_can_relax_mode() {
             .await,
         IpcResponse::Settings(_)
     ));
-    assert!(deskdive::control::DesktopClaim::try_acquire(&runtime).is_err());
+    assert!(kiki_dive_runtime::control::DesktopClaim::try_acquire(&runtime).is_err());
     assert_eq!(changes.borrow().revision, 2);
     assert_eq!(
         AppConfig::from_file(dir.path().join("config.toml"))
@@ -910,7 +910,7 @@ async fn memory_is_scoped_private_and_rejects_sensitive_lines() {
         panic!()
     };
     assert_eq!(entries, ["Use large text"]);
-    let path = deskdive::config::default_config_dir()
+    let path = kiki_dive_runtime::config::default_config_dir()
         .unwrap()
         .join("memory/default.md");
     assert!(!dir.path().join("memory").exists());
@@ -943,7 +943,7 @@ async fn memory_is_scoped_private_and_rejects_sensitive_lines() {
         server
             .request(IpcRequest::MemoryForget {
                 profile: None,
-                revision: Some(deskdive::config::MemoryRevision(revision.0 + 1)),
+                revision: Some(kiki_dive_runtime::config::MemoryRevision(revision.0 + 1)),
                 index: 0,
             })
             .await,
@@ -999,7 +999,7 @@ async fn stricter_mode_interrupts_a_turn_even_after_client_disconnect() {
         .await;
     assert_eq!(
         control.status().await.unwrap().state,
-        deskdive::control::SessionState::Paused
+        kiki_dive_runtime::control::SessionState::Paused
     );
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         while server
@@ -1031,7 +1031,7 @@ async fn stricter_mode_interrupts_a_turn_even_after_client_disconnect() {
 #[cfg(unix)]
 #[tokio::test]
 async fn only_the_active_agent_card_can_authorize_a_job() {
-    use deskdive::{
+    use kiki_dive_runtime::{
         config::{UplinkConfig, UplinkKind},
         control::SessionResetOutcome,
         overlay::{Overlay, OverlayEvent, TrustedPresentation},
@@ -1055,7 +1055,7 @@ rpc(id=again["id"],result={{"stopReason":"end_turn"}})
         "version=1\n[routing]\nbrain='primary'\n[providers.primary]\nkind='ollama'\nmodel='qwen-local'\n",
     )
     .unwrap();
-    config.control.execution_mode = deskdive::control::ExecutionMode::StepConfirm;
+    config.control.execution_mode = kiki_dive_runtime::control::ExecutionMode::StepConfirm;
     config.uplinks.insert(
         "agent".into(),
         UplinkConfig {
@@ -1066,13 +1066,13 @@ rpc(id=again["id"],result={{"stopReason":"end_turn"}})
         },
     );
     let overlay = Arc::new(FakeOverlay::new());
-    let desktop = Arc::new(deskdive::desktop::FakeDesktop::new());
-    let control = deskdive::control::start_control(
+    let desktop = Arc::new(divekit_desktop::desktop::FakeDesktop::new());
+    let control = kiki_dive_runtime::control::start_control(
         support::config(),
         desktop.clone(),
         overlay.clone(),
         None,
-        deskdive::models::routing::build_models(&Default::default()).unwrap(),
+        kiki_dive_runtime::models::routing::build_models(&Default::default()).unwrap(),
     )
     .await
     .unwrap();
@@ -1119,7 +1119,7 @@ rpc(id=again["id"],result={{"stopReason":"end_turn"}})
                 delivery: SteerDelivery::Queued
             })
         );
-        desktop.inject_physical(deskdive::desktop::InputKind::Motion { dx: 90., dy: 30. });
+        desktop.inject_physical(divekit_desktop::desktop::InputKind::Motion { dx: 90., dy: 30. });
         assert_eq!(
             server.control().status().await.unwrap().grant_owner,
             Some(GrantOwner::Uplink)
@@ -1188,11 +1188,11 @@ rpc(id=again["id"],result={{"stopReason":"end_turn"}})
 /// answers and what its job reported. `choose` answers the cards.
 #[cfg(unix)]
 async fn codex_turn(
-    mode: deskdive::control::ExecutionMode,
+    mode: kiki_dive_runtime::control::ExecutionMode,
     steps: serde_json::Value,
-    mut choose: impl FnMut(&deskdive::daemon::AgentPermissionRequest) -> AgentPermissionDecision,
+    mut choose: impl FnMut(&kiki_dive_runtime::daemon::AgentPermissionRequest) -> AgentPermissionDecision,
 ) -> (Vec<serde_json::Value>, Vec<String>) {
-    use deskdive::{
+    use kiki_dive_runtime::{
         config::{UplinkConfig, UplinkKind},
         overlay::{Overlay, OverlayEvent, TrustedPresentation},
     };
@@ -1379,7 +1379,7 @@ async fn codex_steps_wait_for_the_card_when_each_step_is_confirmed() {
 
 #[tokio::test]
 async fn toggle_mute_silences_and_restores_microphone_state() {
-    use deskdive::control::SessionState;
+    use kiki_dive_runtime::control::SessionState;
     let dir = tempfile::tempdir().unwrap();
     let mut harness = support::Harness::default();
     harness.capabilities.speech_input = true;
@@ -1410,7 +1410,7 @@ async fn toggle_mute_silences_and_restores_microphone_state() {
 
 #[tokio::test]
 async fn mcp_over_ipc_respects_shared_grant_and_readonly_resume() {
-    use deskdive::control::SessionState;
+    use kiki_dive_runtime::control::SessionState;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     struct ServerIpc(DaemonServer);
     impl DaemonIpc for ServerIpc {
@@ -1428,7 +1428,7 @@ async fn mcp_over_ipc_respects_shared_grant_and_readonly_resume() {
     let (srv_r, srv_w) = tokio::io::split(server_io);
     let (cli_r, mut cli_w) = tokio::io::split(client_io);
     let ipc: Arc<dyn DaemonIpc> = Arc::new(ServerIpc(server.clone()));
-    let mcp_task = tokio::spawn(deskdive::mcp::serve_rw_over_ipc(
+    let mcp_task = tokio::spawn(kiki_dive_runtime::mcp::serve_rw_over_ipc(
         ipc,
         BufReader::new(srv_r),
         srv_w,
@@ -1537,14 +1537,14 @@ async fn mcp_over_ipc_respects_shared_grant_and_readonly_resume() {
 
 #[tokio::test]
 async fn priced_turns_persist_individual_costs_and_replayable_click_history() {
-    use deskdive::control::{Action, CommandOrigin, ControlHandle, ControlRuntime, Update};
-    use deskdive::desktop::{MouseButton, NormPoint};
-    use deskdive::models::brain::Usage;
-    use deskdive::models::{
+    use kiki_dive_runtime::control::{Action, CommandOrigin, ControlHandle, ControlRuntime, Update};
+    use divekit_desktop::desktop::{MouseButton, NormPoint};
+    use kiki_dive_runtime::models::brain::Usage;
+    use kiki_dive_runtime::models::{
         Brain, BrainEvent, BrainInput, Ctx, Input, Output, Target,
         routing::{RoutingConfig, build_models},
     };
-    use deskdive::telemetry::{
+    use kiki_dive_runtime::telemetry::{
         TelemetrySink,
         history::{HistoryAction, HistoryDescriptor},
         quote_micro_usd,
@@ -1649,7 +1649,7 @@ async fn priced_turns_persist_individual_costs_and_replayable_click_history() {
             ..Default::default()
         };
         tx.unbounded_send(BrainEvent::Update {
-            envelope: deskdive::control::Envelope {
+            envelope: kiki_dive_runtime::control::Envelope {
                 session_id: ctx.session_id,
                 generation_id: ctx.generation_id,
                 scene_revision: status.scene_revision,
@@ -1732,7 +1732,7 @@ async fn priced_turns_persist_individual_costs_and_replayable_click_history() {
 
 #[tokio::test]
 async fn observe_and_submit_share_the_daemon_session() {
-    use deskdive::control::{Action, Update};
+    use kiki_dive_runtime::control::{Action, Update};
     let dir = tempfile::tempdir().unwrap();
     let server = resident(dir.path()).await;
     let IpcResponse::Observation {
@@ -1770,8 +1770,8 @@ async fn observe_and_submit_share_the_daemon_session() {
     server.control().release_grant(grant.id).await.unwrap();
     assert!(matches!(
         server.request(action).await,
-        IpcResponse::Submitted(deskdive::host::SubmissionOutcome::Applied {
-            verification: deskdive::host::Assessment::NotRequested,
+        IpcResponse::Submitted(kiki_dive_runtime::host::SubmissionOutcome::Applied {
+            verification: kiki_dive_runtime::host::Assessment::NotRequested,
             ..
         })
     ));
@@ -1780,7 +1780,7 @@ async fn observe_and_submit_share_the_daemon_session() {
 #[cfg(unix)]
 #[tokio::test]
 async fn shutdown_drains_active_agent_before_returning() {
-    use deskdive::config::{UplinkConfig, UplinkKind};
+    use kiki_dive_runtime::config::{UplinkConfig, UplinkKind};
     let (dir, _) = uplink_tests::wire::agent(
         UplinkKind::LocalStream,
         r#"
@@ -1895,7 +1895,7 @@ async fn ipc_rejects_forged_requests_and_oversized_frames_before_dispatch() {
 
 #[tokio::test]
 async fn dry_run_submit_over_daemon_ipc_preserves_planned_outcome_for_mcp() {
-    use deskdive::control::ExecutionMode;
+    use kiki_dive_runtime::control::ExecutionMode;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     struct ServerIpc(DaemonServer);
     impl DaemonIpc for ServerIpc {
@@ -1928,7 +1928,7 @@ async fn dry_run_submit_over_daemon_ipc_preserves_planned_outcome_for_mcp() {
     let (srv_r, srv_w) = tokio::io::split(server_io);
     let (cli_r, mut cli_w) = tokio::io::split(client_io);
     let ipc: Arc<dyn DaemonIpc> = Arc::new(ServerIpc(server));
-    let mcp_task = tokio::spawn(deskdive::mcp::serve_rw_over_ipc(
+    let mcp_task = tokio::spawn(kiki_dive_runtime::mcp::serve_rw_over_ipc(
         ipc,
         BufReader::new(srv_r),
         srv_w,
@@ -1989,7 +1989,7 @@ async fn dry_run_submit_over_daemon_ipc_preserves_planned_outcome_for_mcp() {
 #[cfg(unix)]
 #[tokio::test]
 async fn ipc_v2_rejects_v1_mutations_and_keeps_status_compatible() {
-    use deskdive::{daemon::ipc::IpcWireRequest, i18n::Locale};
+    use kiki_dive_runtime::{daemon::ipc::IpcWireRequest, i18n::Locale};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let dir = tempfile::tempdir().unwrap();
     let endpoint = dir.path().join("run/daemon.sock");
@@ -2052,7 +2052,7 @@ async fn ipc_v2_rejects_v1_mutations_and_keeps_status_compatible() {
 #[cfg(unix)]
 #[tokio::test]
 async fn status_falls_back_once_when_an_older_v2_daemon_closes_the_stream() {
-    use deskdive::daemon::ipc::IpcWireRequest;
+    use kiki_dive_runtime::daemon::ipc::IpcWireRequest;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let dir = tempfile::tempdir().unwrap();
@@ -2095,14 +2095,14 @@ async fn ipc_prompt_does_not_auto_resume_paused_or_terminated_sessions() {
     assert!(matches!(reply, IpcResponse::Error { ref code, .. } if code == "blocked"));
     assert_eq!(
         server.control().status().await.unwrap().state,
-        deskdive::control::SessionState::Paused
+        kiki_dive_runtime::control::SessionState::Paused
     );
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn a_step_in_question_is_refused_without_a_surface_or_when_the_user_steps_in() {
-    use deskdive::{
+    use kiki_dive_runtime::{
         config::{UplinkConfig, UplinkKind},
         desktop::InputKind,
         overlay::{NoopOverlay, Overlay},
@@ -2127,7 +2127,7 @@ rpc(id=req["id"],result={{"stopReason":"cancelled"}})
         );
         let script = dir.path().join("stdio fixture.py");
         let mut app = AppConfig::default();
-        app.control.execution_mode = deskdive::control::ExecutionMode::StepConfirm;
+        app.control.execution_mode = kiki_dive_runtime::control::ExecutionMode::StepConfirm;
         app.control.coexistence.auto_yield = true;
         app.uplinks.insert(
             "agent".into(),
@@ -2138,13 +2138,13 @@ rpc(id=req["id"],result={{"stopReason":"cancelled"}})
                 argv: vec![script.display().to_string()],
             },
         );
-        let desktop = Arc::new(deskdive::desktop::FakeDesktop::new());
-        let control = deskdive::control::start_control(
+        let desktop = Arc::new(divekit_desktop::desktop::FakeDesktop::new());
+        let control = kiki_dive_runtime::control::start_control(
             support::yielding_config(),
             desktop.clone(),
             Arc::new(FakeOverlay::new()),
             None,
-            deskdive::models::routing::build_models(&Default::default()).unwrap(),
+            kiki_dive_runtime::models::routing::build_models(&Default::default()).unwrap(),
         )
         .await
         .unwrap();
@@ -2215,7 +2215,7 @@ rpc(id=req["id"],result={{"stopReason":"cancelled"}})
 
 #[tokio::test]
 async fn listening_replays_only_the_requested_timestamp_on_the_canvas() {
-    use deskdive::{
+    use kiki_dive_runtime::{
         control::SessionState,
         overlay::{Overlay, OverlayError, OverlayEvent, PresentationSlot, Scene},
         telemetry::{
@@ -2318,7 +2318,7 @@ async fn listening_replays_only_the_requested_timestamp_on_the_canvas() {
 #[cfg(unix)]
 #[tokio::test]
 async fn ipc_steer_and_progress_keep_the_latest_64_entries_and_one_live_panel_line() {
-    use deskdive::config::{UplinkConfig, UplinkKind};
+    use kiki_dive_runtime::config::{UplinkConfig, UplinkKind};
     let (dir, _) = uplink_tests::wire::agent(
         UplinkKind::LocalStream,
         r#"
@@ -2463,7 +2463,7 @@ send(type="finished",job_ref=job,outcome="completed")
 
 mod passive_watch {
     use super::*;
-    use deskdive::{
+    use kiki_dive_runtime::{
         daemon::watch::Watcher,
         desktop::{DesktopBackend, FakeDesktop, MonitorInfo, Rect},
         models::{decider::Decision, *},
@@ -2565,7 +2565,7 @@ mod passive_watch {
             let decider = Arc::new(Conditions::default());
             let (tx, panels) = watch::channel(QuickPanel::default());
             let plan = RoutePlan::resolve(&app, &Catalog::builtin()).unwrap();
-            let control = deskdive::control::start_control(
+            let control = kiki_dive_runtime::control::start_control(
                 support::config(),
                 desktop.clone(),
                 overlay.clone(),
@@ -2659,7 +2659,7 @@ mod passive_watch {
         assert!(status.watch.last_match_ms.is_some());
         assert_eq!(
             status.session.state,
-            deskdive::control::SessionState::Paused
+            kiki_dive_runtime::control::SessionState::Paused
         );
         assert_eq!(f.desktop.observation_metadata().len(), 1);
         assert_eq!(
@@ -2776,7 +2776,7 @@ mod passive_watch {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_timed_out_steer_reports_uncertain_delivery_and_closes_the_partial_stream() {
-    use deskdive::config::{UplinkConfig, UplinkKind};
+    use kiki_dive_runtime::config::{UplinkConfig, UplinkKind};
     use std::time::Duration;
     let (dir, _) = uplink_tests::wire::agent(
         UplinkKind::LocalStream,
@@ -2851,7 +2851,7 @@ time.sleep(30)
 
 #[tokio::test]
 async fn status_reports_live_voice_device_recovery_and_degraded_states() {
-    use deskdive::audio::{AudioBackend, AudioError, MockAudio, Pcm, VoiceDeviceState};
+    use kiki_dive_runtime::audio::{AudioBackend, AudioError, MockAudio, Pcm, VoiceDeviceState};
     use futures::{future::BoxFuture, stream::BoxStream};
     use std::sync::Mutex;
 
@@ -2910,8 +2910,8 @@ async fn status_reports_live_voice_device_recovery_and_degraded_states() {
 
 mod hot_apply {
     use super::*;
-    use cua_contract::InputFeedbackConfig;
-    use deskdive::{
+    use divekit_contract::InputFeedbackConfig;
+    use kiki_dive_runtime::{
         config::{HudAnchor, SkinId},
         overlay::{HudContext, Overlay, OverlayError, OverlayEvent, PresentationSlot, Scene},
     };
@@ -2969,7 +2969,7 @@ mod hot_apply {
             Self::start_with(source, Arc::new(support::Harness::default()).start().await)
         }
 
-        fn start_with(source: &str, control: deskdive::control::ControlHandle) -> Self {
+        fn start_with(source: &str, control: kiki_dive_runtime::control::ControlHandle) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("config.toml");
             std::fs::write(&path, source).unwrap();
@@ -3024,15 +3024,15 @@ mod hot_apply {
     impl Served {
         async fn start(source: &str) -> Self {
             let harness = Arc::new(support::Harness::default());
-            let mut models = deskdive::models::routing::build_models(&Default::default()).unwrap();
+            let mut models = kiki_dive_runtime::models::routing::build_models(&Default::default()).unwrap();
             models.speech = harness.clone();
-            let control = deskdive::control::ControlHandle::start_with_runtime(
+            let control = kiki_dive_runtime::control::ControlHandle::start_with_runtime(
                 support::config(),
                 harness.clone(),
                 harness,
                 None,
                 models,
-                deskdive::control::ControlRuntime {
+                kiki_dive_runtime::control::ControlRuntime {
                     event_hub: Some(Default::default()),
                     ..Default::default()
                 },
@@ -3054,7 +3054,7 @@ mod hot_apply {
         }
 
         /// An overlay that draws `draws`, until the result is dropped.
-        async fn overlay(&self, draws: &[&str]) -> tokio::sync::mpsc::Receiver<cua_contract::RuntimeEvent> {
+        async fn overlay(&self, draws: &[&str]) -> tokio::sync::mpsc::Receiver<kiki_dive_contract::RuntimeEvent> {
             let draws = draws.iter().map(ToString::to_string).collect();
             self.client
                 .subscribe_events_drawing(String::new(), Vec::new(), draws)
@@ -3107,8 +3107,8 @@ mod hot_apply {
             return;
         }
         let fx = Fixture::start("version = 1\n[control]\nexecution_mode = \"guide\"\n").await;
-        let runtime = deskdive::config::default_config_dir().unwrap().join("run");
-        let other = deskdive::control::DesktopClaim::try_acquire(&runtime).unwrap();
+        let runtime = kiki_dive_runtime::config::default_config_dir().unwrap().join("run");
+        let other = kiki_dive_runtime::control::DesktopClaim::try_acquire(&runtime).unwrap();
         fx.save("version = 1\n[control]\nexecution_mode = \"standard\"\npacing = \"calm\"\n");
 
         let report = fx.apply().await;
@@ -3121,7 +3121,7 @@ mod hot_apply {
         assert_eq!(fx.apply().await, ConfigApplyReport::default());
         assert_eq!(fx.server.settings().borrow().mode, ExecutionMode::Standard);
         assert!(
-            deskdive::control::DesktopClaim::try_acquire(&runtime).is_err(),
+            kiki_dive_runtime::control::DesktopClaim::try_acquire(&runtime).is_err(),
             "the daemon owns the desktop it may now touch"
         );
     }

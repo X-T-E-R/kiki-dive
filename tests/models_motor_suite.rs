@@ -2,7 +2,7 @@
 mod fixture;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use deskdive::{
+use kiki_dive_runtime::{
     desktop::{MouseButton, NormPoint, Observation, PointerState, Rect},
     models::{ModelError, Motor, MotorEvent, MotorGoal, MotorStatus, Target, motor},
 };
@@ -1188,7 +1188,7 @@ async fn grounding_reserves_only_cache_misses_and_respects_cancellation_budget()
             .try_collect::<Vec<_>>()
     };
     run("Save", context.clone()).await.unwrap();
-    context.budget = Some(deskdive::models::BudgetGuard::new(|| true));
+    context.budget = Some(kiki_dive_runtime::models::BudgetGuard::new(|| true));
     run("Save", context.clone()).await.unwrap();
     assert!(matches!(
         run("Print", context).await,

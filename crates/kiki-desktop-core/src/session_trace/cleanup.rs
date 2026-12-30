@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use cua_brain::zenpi_bridge::zenpi::session::SessionStore;
+use cua_brain::session_history::SessionJournalReader;
 
 use super::{
     DeleteSessionReceipt, SessionCleanupReport, SessionListItem, SessionRetentionPolicyDto,
@@ -137,7 +137,7 @@ fn remove_session_files(run_dir: &Path, journal: &Path, session_id: &str) -> Res
         }
     }
     fs::remove_file(&journal).map_err(|err| format!("无法删除会话文件：{err}"))?;
-    let lock_path = SessionStore::writer_lock_path(&journal);
+    let lock_path = SessionJournalReader::writer_lock_path(&journal);
     if lock_path.exists() {
         let _ = fs::remove_file(&lock_path);
     }
@@ -189,7 +189,7 @@ struct CleanupCandidate {
 fn cleanup_candidate(run_dir: &Path, path: PathBuf, summary: SessionListItem) -> CleanupCandidate {
     let file_bytes = |path: &Path| fs::metadata(path).map_or(0, |meta| meta.len());
     let mut footprint_bytes =
-        file_bytes(&path).saturating_add(file_bytes(&SessionStore::writer_lock_path(&path)));
+        file_bytes(&path).saturating_add(file_bytes(&SessionJournalReader::writer_lock_path(&path)));
     if is_skydive_session_file(&path) {
         footprint_bytes =
             footprint_bytes.saturating_add(file_bytes(&skydive_manifest_path(&path)));
@@ -249,7 +249,7 @@ fn is_candidate_protected_by_pointer(
 /// can still be continued, pinned and archived ones, and ones that cannot be read.
 pub fn run_session_cleanup_in_dir(
     run_dir: &Path,
-    policy: &deskdive::config::SessionRetentionPolicy,
+    policy: &kiki_dive_runtime::config::SessionRetentionPolicy,
     active_session_id: Option<&str>,
     dry_run: bool,
 ) -> Result<SessionCleanupReport, String> {
@@ -496,19 +496,24 @@ async fn clean_up(
 
 #[cfg(test)]
 mod tests {
-    use cua_brain::zenpi_bridge::zenpi::core::{Turn, TurnRole};
-
     use super::*;
     use crate::{
         assistant_power::{AssistantEngineKind, EngineLog},
-        session_trace::{load_active_conversation_pointer, save_active_conversation_pointer},
+        session_trace::{
+            list_agent_sessions_in_dir, load_active_conversation_pointer,
+            save_active_conversation_pointer,
+        },
     };
 
-    /// A session log called `name`, by the id in it.
-    fn log(run_dir: &Path, name: &str) -> String {
-        let mut log = SessionStore::open(run_dir.join(name)).expect("open");
-        log.append_turn(Turn::new("u1", TurnRole::User, "hello")).expect("append");
-        log.session_id().to_owned()
+    const REAL_ZENPI_FIXTURE: &str =
+        include_str!("../../../cua-brain/fixtures/real_zenpi_session.jsonl");
+    const FIXTURE_SESSION_ID: &str = "session-zenpi-w4z-fixture";
+
+    /// Write a real Zenpi v1 session fixture with a distinct `session_id` into `run_dir`.
+    fn write_zenpi_fixture(run_dir: &Path, file_name: &str, session_id: &str) -> String {
+        let body = REAL_ZENPI_FIXTURE.replace(FIXTURE_SESSION_ID, session_id);
+        std::fs::write(run_dir.join(file_name), body).expect("write zenpi fixture");
+        session_id.to_owned()
     }
 
     /// After a restart the pointer on disk is all there is to go by.
@@ -518,8 +523,12 @@ mod tests {
         const LEFT: &str = "brain-session-left.jsonl";
         let dir = tempfile::tempdir().expect("tempdir");
         let run_dir = dir.path();
-        let (used, left) = (log(run_dir, USED), log(run_dir, LEFT));
-        let mut pointer = ActiveConversationPointer::new(uuid::Uuid::new_v4().to_string(), AssistantEngineKind::Chat);
+        let used = write_zenpi_fixture(run_dir, USED, "session-used-w4z");
+        let left = write_zenpi_fixture(run_dir, LEFT, "session-left-w4z");
+        let mut pointer = ActiveConversationPointer::new(
+            uuid::Uuid::new_v4().to_string(),
+            AssistantEngineKind::Chat,
+        );
         pointer.log_rel_path = Some(USED.to_owned());
         pointer.header_session_id = Some(used);
         pointer.other = Some(EngineLog {
@@ -532,7 +541,53 @@ mod tests {
         delete_agent_session_in_dir(run_dir, &left).expect("delete");
 
         pointer.other = None;
-        assert_eq!(load_active_conversation_pointer(run_dir), Some(pointer.clone()));
+        assert_eq!(
+            load_active_conversation_pointer(run_dir),
+            Some(pointer.clone())
+        );
         assert_eq!(get_in_memory_active_pointer(run_dir), Some(Some(pointer)));
+    }
+
+    /// Real Zenpi-format session history must list cleanly and support selective
+    /// deletion/cleanup both with and without `engine-zenpi`.
+    #[test]
+    fn real_zenpi_fixture_lists_and_selectively_cleans_in_both_feature_modes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let run_dir = dir.path();
+        let keep_id = write_zenpi_fixture(
+            run_dir,
+            "brain-session-keep.jsonl",
+            "session-zenpi-keep-01",
+        );
+        let drop_id = write_zenpi_fixture(
+            run_dir,
+            "brain-session-drop.jsonl",
+            "session-zenpi-drop-02",
+        );
+
+        let listed = list_agent_sessions_in_dir(run_dir, None, None).expect("list sessions");
+        assert_eq!(listed.sessions.len(), 2);
+        for item in &listed.sessions {
+            assert_eq!(item.status, SessionStatus::Completed, "item={item:?}");
+            assert_eq!(item.read_error, None, "item={item:?}");
+            assert_eq!(item.turn_count, 1, "item={item:?}");
+            assert!(
+                item.title.contains("Check desktop status"),
+                "unexpected title: {}",
+                item.title
+            );
+        }
+
+        // Selective deletion removes only `drop_id` and preserves `keep_id`.
+        delete_agent_session_in_dir(run_dir, &drop_id).expect("delete drop session");
+        assert!(!run_dir.join("brain-session-drop.jsonl").exists());
+        assert!(run_dir.join("brain-session-keep.jsonl").exists());
+
+        let after_delete =
+            list_agent_sessions_in_dir(run_dir, None, None).expect("list after delete");
+        assert_eq!(after_delete.sessions.len(), 1);
+        assert_eq!(after_delete.sessions[0].session_id, keep_id);
+        assert_eq!(after_delete.sessions[0].status, SessionStatus::Completed);
+        assert_eq!(after_delete.sessions[0].read_error, None);
     }
 }

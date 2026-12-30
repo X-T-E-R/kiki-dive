@@ -1,7 +1,7 @@
 //! Commands for the local voice engine and the model download center.
 //!
 //! All command names, request/response shapes, and event names conform strictly to
-//! `cua_contract::voice_hub` and `contracts/wave3_voice_hub_contract.md`.
+//! `kiki_dive_contract::voice_hub` and `contracts/wave3_voice_hub_contract.md`.
 
 mod definitions;
 mod live;
@@ -20,12 +20,12 @@ pub use source::*;
 
 use std::time::Duration;
 
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     VoiceBinding, VoiceHostCapabilities, VoiceHostKind, VoiceInventoryChangedEvent,
     VoiceOperation, VoiceOperationEvent, VoiceScope, VoiceSlot, VoiceSlotPhase, VoiceSlotState,
     VoiceState,
 };
-use deskdive::{
+use kiki_dive_runtime::{
     config::VoiceConfig,
     daemon::{DaemonIpc, IpcRequest, IpcResponse, LocalIpcClient},
 };
@@ -88,8 +88,8 @@ pub fn emit_runtime_state(app: Option<&DesktopApp>, voice_state: &VoiceState) {
 }
 
 #[cfg(not(feature = "voice-hub"))]
-fn voice_hub_unsupported() -> cua_contract::voice_hub::VoiceError {
-    cua_contract::voice_hub::VoiceError::new(
+fn voice_hub_unsupported() -> kiki_dive_contract::voice_hub::VoiceError {
+    kiki_dive_contract::voice_hub::VoiceError::new(
         "unsupported_host",
         "capabilities",
         "当前构建未编入 voice-hub 本地语音特性。",
@@ -101,7 +101,7 @@ fn voice_hub_unsupported() -> cua_contract::voice_hub::VoiceError {
 fn offline_capabilities(state: &DesktopAppState) -> VoiceHostCapabilities {
     #[cfg(feature = "voice-hub")]
     {
-        deskdive::models::voice::probe_host_capabilities(
+        kiki_dive_runtime::models::voice::probe_host_capabilities(
             &state.config_dir,
             VoiceHostKind::Embedded,
         )

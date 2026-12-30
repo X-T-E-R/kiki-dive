@@ -11,7 +11,8 @@ workspace = true
 
 [dependencies]
 cosmic-text = "0.19"
-cua-contract = { path = "../cua-contract" }
+divekit-contract.workspace = true
+kiki-dive-contract = { workspace = true, features = ["delivery"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

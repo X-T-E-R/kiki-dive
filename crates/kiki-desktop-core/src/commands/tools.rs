@@ -3,10 +3,10 @@
 
 use std::{path::Path, time::Duration};
 
-use cua_contract::{CoreIpcRequest, CoreIpcResponse, DesktopDirectCapabilities};
+use divekit_contract::{CoreIpcRequest, CoreIpcResponse, DesktopDirectCapabilities};
 use cua_targets::McpConnectionReport;
-use deskdive::daemon::ipc::CoreLocalIpcClient;
-use rust_cua::{
+use kiki_dive_runtime::daemon::ipc::CoreLocalIpcClient;
+use kiki_dive_cli::{
     capability_report::{ToolCapabilityFacts, ToolCapabilityReport, tool_capability_reports},
     mcp_runtime,
     settings_applicability::{self, SettingApplicability},
@@ -124,8 +124,8 @@ async fn desktop_capabilities(ipc_endpoint: &Path) -> Option<DesktopDirectCapabi
 #[cfg(test)]
 mod tests {
     use cua_targets::McpConnectionState;
-    use deskdive::config::AppConfig;
-    use rust_cua::settings_applicability::Applicability;
+    use kiki_dive_runtime::config::AppConfig;
+    use kiki_dive_cli::settings_applicability::Applicability;
 
     use super::*;
     use crate::{
@@ -225,7 +225,7 @@ mod tests {
         assert!(unused.reason.is_some());
 
         std::fs::write(
-            dir.path().join(deskdive::config::PRIMARY_CONFIG_FILE_NAME),
+            dir.path().join(kiki_dive_runtime::config::PRIMARY_CONFIG_FILE_NAME),
             "not toml [",
         )
         .expect("break it");

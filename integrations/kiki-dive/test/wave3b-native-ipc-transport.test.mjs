@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { getEventListeners } from 'node:events';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { mkdtemp, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import net from 'node:net';
@@ -46,9 +46,9 @@ import { createInputRouter } from '../preview/input-router.mjs';
 import { createScreenSession } from '../preview/screen-session.mjs';
 import { bytesToHex, hexToBytes } from '../preview/wire-v2.mjs';
 
+import { sdkRoot as REPO_ROOT, RUST_FIXTURES_DIR, ensureRealRustHarness } from './rust-sdk.mjs';
+
 const PLUGIN_ROOT = fileURLToPath(new URL('../', import.meta.url));
-const REPO_ROOT = process.env.KIKI_DIVE_TEST_RUST_ROOT || path.resolve(PLUGIN_ROOT, '../..');
-const RUST_FIXTURES_DIR = path.resolve(REPO_ROOT, 'crates/cua-devices/fixtures');
 const RUST_GOLDEN_HEADER_HEX = '4b44020300030020000000070000000300000400000000000000000000bc614e';
 
 // Valid 1x1 PNG bytes for fault-injection frame payloads
@@ -57,398 +57,12 @@ const PNG_1X1_BYTES = Buffer.from(
   'base64',
 );
 
-// Real Rust cross-process harness source compiled out-of-tree against this worktree's
-// `crates/cua-devices` + `deskdive::desktop::FakeDesktop` (zero modifications inside repo).
-const RUST_HARNESS_RS = String.raw`
-use cua_devices::*;
-use deskdive::desktop::{FakeDesktop, FocusCandidate, MonitorInfo, Rect};
-use std::io::{self, BufRead, Read, Write};
-use std::path::PathBuf;
-use std::sync::Arc;
-use tokio_util::sync::CancellationToken;
-
-#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let mode = args.get(1).expect("mode or endpoint arg required");
-
-    if mode == "read" {
-        let mut buf = Vec::new();
-        io::stdin().read_to_end(&mut buf).unwrap();
-        match rmp_serde::from_slice::<DeviceIpcWireRequest>(&buf) {
-            Ok(w) => println!("{}", serde_json::to_string(&w).unwrap()),
-            Err(e) => println!("{}", serde_json::json!({ "error": e.to_string() })),
-        }
-        return;
-    }
-
-    if mode == "scalar" {
-        let mut buf = Vec::new();
-        io::stdin().read_to_end(&mut buf).unwrap();
-        let v = rmp_serde::from_slice::<(u64, i64, f32, Vec<i32>, Option<String>, String)>(&buf).unwrap();
-        assert_eq!(
-            v,
-            (
-                u64::MAX,
-                i64::MIN,
-                1.5f32,
-                vec![-2147483648, 0, 2147483647],
-                None,
-                "跨端".to_string()
-            )
-        );
-        io::stdout().write_all(&rmp_serde::to_vec_named(&v).unwrap()).unwrap();
-        return;
-    }
-
-    if mode == "bounds" {
-        let mut buf = Vec::new();
-        io::stdin().read_to_end(&mut buf).unwrap();
-        let v = rmp_serde::from_slice::<(Vec<u64>, Vec<i64>)>(&buf).unwrap();
-        assert_eq!(
-            v.0,
-            vec![
-                4_294_967_296u64,
-                9_007_199_254_740_991u64,
-                9_007_199_254_740_992u64,
-                u64::MAX,
-            ]
-        );
-        assert_eq!(
-            v.1,
-            vec![
-                -2_147_483_649i64,
-                -9_007_199_254_740_991i64,
-                -9_007_199_254_740_992i64,
-                i64::MIN,
-            ]
-        );
-        io::stdout().write_all(&rmp_serde::to_vec_named(&v).unwrap()).unwrap();
-        return;
-    }
-
-    if mode == "scalar_f64" {
-        let mut buf = Vec::new();
-        io::stdin().read_to_end(&mut buf).unwrap();
-        let v = rmp_serde::from_slice::<f64>(&buf).unwrap();
-        assert!(
-            v == 0.0 && v.is_sign_negative(),
-            "expected -0.0, got {v}"
-        );
-        io::stdout().write_all(&rmp_serde::to_vec_named(&v).unwrap()).unwrap();
-        return;
-    }
-
-    let endpoint = PathBuf::from(mode);
-    let host_token = args.get(2).cloned().unwrap_or_else(|| "isolated-test-token".to_string());
-    let two_monitors = args.get(3).map(|s| s == "two").unwrap_or(false);
-
-    let fake = if two_monitors {
-        Arc::new(
-            FakeDesktop::with_monitors(vec![
-                MonitorInfo {
-                    id: "primary".into(),
-                    bounds: Rect { x: 0, y: 0, width: 1280, height: 720 },
-                    scale_factor: 1.0,
-                    primary: true,
-                    work_area: None,
-                },
-                MonitorInfo {
-                    id: "secondary".into(),
-                    bounds: Rect { x: 1280, y: 0, width: 800, height: 600 },
-                    scale_factor: 1.0,
-                    primary: false,
-                    work_area: None,
-                },
-            ])
-            .unwrap(),
-        )
-    } else {
-        Arc::new(FakeDesktop::new())
-    };
-    fake.set_windows(Some(vec![FocusCandidate {
-        id: "0x1234".into(),
-        title: "DemoWin".into(),
-        app: Some("demo.exe".into()),
-        class: None,
-    }]));
-
-    let rt = DeviceRuntime::new_in_memory();
-    rt.register_adapter(Arc::new(LocalDesktopAdapter::new(Arc::clone(&fake) as _)));
-    rt.refresh_all(CancellationToken::new()).await;
-
-    let cancel = CancellationToken::new();
-    let svc = DeviceIpcServer::new(endpoint, Arc::clone(&rt), cancel.clone())
-        .with_host_control_token(host_token);
-    let task = svc.spawn().unwrap();
-
-    let snap0 = rt.snapshot(&CatalogScope::default());
-    let binding0 = rt.current_binding("local:primary").unwrap();
-    println!(
-        "{}",
-        serde_json::json!({
-            "ready": true,
-            "pid": std::process::id(),
-            "runtime_instance": snap0.runtime_instance.to_string(),
-            "binding": binding0,
-            "targets": snap0.records.iter().map(|r| r.key.clone()).collect::<Vec<_>>()
-        })
-    );
-    io::stdout().flush().unwrap();
-
-    let stdin = io::stdin();
-    for line in stdin.lock().lines() {
-        let cmd = match line {
-            Ok(l) => l.trim().to_string(),
-            Err(_) => break,
-        };
-        match cmd.as_str() {
-            "state" => {
-                let snap = rt.snapshot(&CatalogScope::default());
-                let primary_rec = snap.records.iter().find(|r| r.key == "local:primary");
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "n": fake.recorded().len(),
-                        "calls": fake.recorded(),
-                        "held_buttons": fake.held_buttons(),
-                        "held_keys": fake.held_keys(),
-                        "subscribers_primary": rt.screen_hub().subscriber_count("local:primary"),
-                        "subscribers_mon1": rt.screen_hub().subscriber_count("local:monitor-1"),
-                        "obs_primary": rt.latest_writer_observation_id("local:primary"),
-                        "latched": rt.arbiter().is_emergency_latched(),
-                        "has_active_gesture": rt.arbiter().has_active_human_gesture(&PhysicalDomainKey::Local),
-                        "selected": snap.selected,
-                        "control_primary": primary_rec.map(|r| &r.control)
-                    })
-                );
-                io::stdout().flush().unwrap();
-            }
-            "soft_takeover" => {
-                let _ = rt
-                    .takeover(
-                        "local:primary",
-                        ActorOrigin::Human,
-                        ControlKind::Soft,
-                        "human",
-                        Some("human_soft_move".to_string()),
-                    )
-                    .await
-                    .unwrap();
-                println!("{}", serde_json::json!({ "ok": true, "cmd": "soft_takeover" }));
-                io::stdout().flush().unwrap();
-            }
-            "manual_lock" => {
-                let _ = rt
-                    .takeover(
-                        "local:primary",
-                        ActorOrigin::Human,
-                        ControlKind::ManualLock,
-                        "human",
-                        Some("human_manual_lock".to_string()),
-                    )
-                    .await
-                    .unwrap();
-                println!("{}", serde_json::json!({ "ok": true, "cmd": "manual_lock" }));
-                io::stdout().flush().unwrap();
-            }
-            "enable_last_actor_wins" => {
-                let st = rt.set_control_policy(
-                    "local:primary",
-                    ControlPolicy {
-                        auto_yield: false,
-                        deadband_px: 48,
-                        last_actor_wins: true,
-                    },
-                );
-                println!("{}", serde_json::json!({ "ok": true, "cmd": "enable_last_actor_wins", "control": st }));
-                io::stdout().flush().unwrap();
-            }
-            "release_takeover" => {
-                let _ = rt
-                    .release_takeover("local:primary", ActorOrigin::Human, None)
-                    .await
-                    .unwrap();
-                println!("{}", serde_json::json!({ "ok": true, "cmd": "release_takeover" }));
-                io::stdout().flush().unwrap();
-            }
-            "estop" => {
-                let _ = rt.emergency_stop("external_estop").await;
-                println!("{}", serde_json::json!({ "ok": true, "cmd": "estop" }));
-                io::stdout().flush().unwrap();
-            }
-            "unlatch" => {
-                let _ = rt.clear_emergency_stop(ActorOrigin::Human).unwrap();
-                println!("{}", serde_json::json!({ "ok": true, "cmd": "unlatch" }));
-                io::stdout().flush().unwrap();
-            }
-            "preset_policy" => {
-                let st = rt.set_control_policy(
-                    "local:primary",
-                    ControlPolicy {
-                        auto_yield: true,
-                        deadband_px: 81,
-                        last_actor_wins: false,
-                    },
-                );
-                println!("{}", serde_json::json!({ "ok": true, "cmd": "preset_policy", "control": st }));
-                io::stdout().flush().unwrap();
-            }
-            other if other.starts_with("consume_cred ") => {
-                let rest = other.trim_start_matches("consume_cred ").trim();
-                let (cred_ref, expected) = rest.split_once(' ').unwrap_or((rest, ""));
-                match rt.consume_credential_ref(cred_ref) {
-                    Ok(secret) => {
-                        println!(
-                            "{}",
-                            serde_json::json!({
-                                "ok": true,
-                                "cmd": "consume_cred",
-                                "matched": secret.as_str() == expected,
-                                "len": secret.len()
-                            })
-                        );
-                    }
-                    Err(e) => {
-                        println!(
-                            "{}",
-                            serde_json::json!({
-                                "ok": false,
-                                "cmd": "consume_cred",
-                                "code": e.code(),
-                                "message": e.to_string()
-                            })
-                        );
-                    }
-                }
-                io::stdout().flush().unwrap();
-            }
-            "quit" | "" => break,
-            _ => break,
-        }
-    }
-
-    cancel.cancel();
-    let _ = task.await;
-}
-`;
-
-let cachedHarnessBin = null;
-
-function ensureRealRustHarness() {
-  if (cachedHarnessBin && existsSync(cachedHarnessBin)) {
-    return cachedHarnessBin;
-  }
-  const hasher = createHash('sha256')
-    .update(RUST_HARNESS_RS)
-    .update(REPO_ROOT);
-  for (const rel of [
-    'Cargo.lock',
-    'crates/cua-contract/src/arbiter.rs',
-    'crates/cua-devices/Cargo.toml',
-    'crates/cua-devices/src/credentials.rs',
-    'crates/cua-devices/src/ipc.rs',
-    'crates/cua-devices/src/runtime.rs',
-    'crates/cua-devices/src/model.rs',
-    'crates/cua-devices/src/adapter.rs',
-    'crates/cua-devices/src/adapters/mod.rs',
-    'crates/cua-devices/src/stream.rs',
-    'src/frame.rs',
-  ]) {
-    const abs = path.join(REPO_ROOT, rel);
-    if (existsSync(abs)) {
-      hasher.update(rel).update(readFileSync(abs));
-    }
-  }
-  const hash = hasher.digest('hex').slice(0, 16);
-
-  const cacheDir = path.join(os.tmpdir(), `kiki-dive-w3b-rust-harness-${hash}`);
-  const targetDir = path.join(os.tmpdir(), 'kiki-dive-w3b-rust-target');
-  mkdirSync(cacheDir, { recursive: true });
-  mkdirSync(targetDir, { recursive: true });
-
-  const binPath = path.join(cacheDir, process.platform === 'win32' ? 'harness.exe' : 'harness');
-  if (existsSync(binPath)) {
-    cachedHarnessBin = binPath;
-    return binPath;
-  }
-
-  const srcPath = path.join(cacheDir, 'harness.rs');
-  writeFileSync(srcPath, RUST_HARNESS_RS, 'utf8');
-
-  const env = {
-    ...process.env,
-    CARGO_TARGET_DIR: targetDir,
-  };
-  const cargoOut = execFileSync(
-    'cargo',
-    ['build', '--locked', '--offline', '-p', 'cua-devices', '--message-format=json'],
-    {
-      cwd: REPO_ROOT,
-      env,
-      windowsHide: true,
-      encoding: 'utf8',
-      maxBuffer: 32 * 1024 * 1024,
-    },
-  );
-
-  const wanted = new Set([
-    'cua_devices',
-    'cua_contract',
-    'deskdive',
-    'cua_screen_wire',
-    'rmp_serde',
-    'serde',
-    'serde_json',
-    'uuid',
-    'tokio',
-    'tokio_util',
-    'futures',
-  ]);
-  const externs = new Map();
-  const depDirs = new Set();
-
-  for (const line of cargoOut.split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    let row;
-    try {
-      row = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    if (!Array.isArray(row.filenames) || row.filenames.length === 0) continue;
-    const f = row.filenames[0];
-    depDirs.add(path.dirname(f));
-    const name = row.target?.name;
-    if (name && wanted.has(name) && f.endsWith('.rlib')) {
-      externs.set(name, f);
-    }
-  }
-
-  const rustcArgs = ['--edition=2024', srcPath, '-o', binPath];
-  for (const [name, file] of externs.entries()) {
-    rustcArgs.push('--extern', `${name}=${file}`);
-  }
-  for (const dir of depDirs) {
-    rustcArgs.push('-L', `dependency=${dir}`);
-  }
-  execFileSync('rustc', rustcArgs, {
-    cwd: REPO_ROOT,
-    env,
-    windowsHide: true,
-    encoding: 'utf8',
-  });
-
-  cachedHarnessBin = binPath;
-  return binPath;
-}
-
 function makeUniqueEndpoint(tmpDir, label = 'ipc') {
   const id = randomUUID().slice(0, 12);
   if (process.platform === 'win32') {
     return `\\\\.\\pipe\\kiki-dive-w3b-${label}-${id}`;
   }
-  return path.join(tmpDir, `kiki-dive-w3b-${label}-${id}.sock`);
+  return path.join('/tmp', `w3b-${id}.sock`);
 }
 
 async function writeRuntimeDiscoveryFile(runtimeFile, {
@@ -526,20 +140,18 @@ async function startRealRustDeviceServer({ endpoint, hostToken = 'isolated-host-
     async close() {
       if (closed) return;
       closed = true;
-      try { child.stdin.write('quit\n'); } catch {}
-      try { child.stdin.end(); } catch {}
-      await new Promise((resolve) => {
-        const timer = setTimeout(() => {
-          try { child.kill(); } catch {}
-          resolve();
-        }, 3000);
-        timer.unref?.();
-        child.once('exit', () => {
-          clearTimeout(timer);
-          resolve();
+      if (child.exitCode === null && child.signalCode === null) {
+        await new Promise((resolve) => {
+          const timer = setTimeout(() => child.kill(), 3000);
+          child.once('exit', () => {
+            clearTimeout(timer);
+            resolve();
+          });
+          child.stdin.end('quit\n');
         });
-      });
+      }
       rl.close();
+      assert.equal(child.exitCode, 0, `Rust server ${boot.pid} exited abnormally: ${stderr}`);
     },
   };
 }
@@ -878,8 +490,12 @@ test('W3B-02: verbatim entry.mjs against REAL Rust DeviceIpcServer (B01 cold+hot
   const rust1 = await startRealRustDeviceServer({ endpoint: ep1Direct, hostToken: tok1, twoMonitors: true });
   t.after(async () => { await rust1.close(); });
   const observedClientWireReqs = [];
+  const frameTimes = new WeakMap();
   const ep1Tap = await startTransparentPipeProxy(ep1, ep1Direct, {
-    onClientFrame(wireReq) { observedClientWireReqs.push(wireReq); },
+    onClientFrame(wireReq) {
+      frameTimes.set(wireReq, performance.now());
+      observedClientWireReqs.push(wireReq);
+    },
   });
   t.after(async () => { await ep1Tap.close(); });
   await writeRuntimeDiscoveryFile(runtimeFile, {
@@ -1132,12 +748,14 @@ test('W3B-02: verbatim entry.mjs against REAL Rust DeviceIpcServer (B01 cold+hot
     targetId: 'local:primary',
     coordinateMode: 'normalized_1000',
     zoom: { x: 100, y: 100, width: 200, height: 200 },
+    includeAccessibility: true,
   }, {});
   assert.notEqual(zoomObsTool.isError, true);
   const zoomTextPart = Array.isArray(zoomObsTool.output)
     ? zoomObsTool.output.find((p) => p && p.type === 'text')?.text
     : zoomObsTool.output;
   const zoomMeta = JSON.parse(zoomTextPart);
+  assert.equal(zoomMeta.accessibility.status, 'unavailable');
   assert.ok(zoomMeta.cropBounds, 'Zoom observe MUST return non-null cropBounds');
   assert.equal(zoomMeta.cropBounds.x, 128);
   assert.equal(zoomMeta.cropBounds.y, 72);
@@ -1171,10 +789,26 @@ test('W3B-02: verbatim entry.mjs against REAL Rust DeviceIpcServer (B01 cold+hot
   const lastCalls = afterZoomClick.calls.slice(beforeStale);
   const clickCall = lastCalls.find((c) => c && c.click && c.click.point);
   assert.ok(clickCall, `Expected Rust FakeDesktop to record click at (0.2, 0.2), got: ${JSON.stringify(lastCalls)}`);
-  assert.ok(
-    Math.abs(clickCall.click.point.x - 0.2) < 1e-4 && Math.abs(clickCall.click.point.y - 0.2) < 1e-4,
-    `Expected full-screen (0.2, 0.2) for zoomRelative center of (100,100,200,200), got: ${JSON.stringify(clickCall)}`,
-  );
+  const wireAction = () => observedClientWireReqs.findLast((w) => w.request?.op === 'act').request.envelope;
+  assert.equal(wireAction().coordinate_mode, 'normalized1000');
+  assert.deepEqual([wireAction().steps[0].x, wireAction().steps[0].y], [500, 500]);
+  assert.deepEqual(wireAction().frame_ref.transform.crop_bounds, zoomMeta.cropBounds);
+  const physical = (pt) => [Math.round(pt.x * 1279), Math.round(pt.y * 719)];
+  assert.deepEqual(physical(clickCall.click.point), [256, 144]);
+  for (const [coordinateMode, zoomRelative, x, y, expected] of [
+    ['target_pixels', true, 255, 143, [383, 215]],
+    ['target_pixels', false, 255, 143, [255, 143]],
+    ['normalized_1000', false, 1000, 1000, [1279, 719]],
+    ['normalized_01', true, 1, 1, [383, 215]],
+  ]) {
+    const result = await tools.get('dive_act')({
+      targetId: 'local:primary', screenshotId: capturedShotId, coordinateMode, zoomRelative,
+      actions: [{ kind: 'move', x, y }], observeAfter: false,
+    }, {});
+    assert.notEqual(result.isError, true, JSON.stringify(result.output));
+    assert.deepEqual([wireAction().steps[0].x, wireAction().steps[0].y], [x, y]);
+    assert.deepEqual(physical((await rust1.state()).calls.at(-1).move.point), expected);
+  }
 
   // B07-R2: 1280x720 ROI (128,72,768,432) delivered as 320x180 -> image_pixels default scroll MUST land at (0.4, 0.4), NOT (0.7, 0.7)!
   const scaledZoomObs = await tools.get('dive_observe')({
@@ -1190,6 +824,7 @@ test('W3B-02: verbatim entry.mjs against REAL Rust DeviceIpcServer (B01 cold+hot
       ? scaledZoomObs.output.find((p) => p && p.type === 'text')?.text
       : scaledZoomObs.output,
   );
+  assert.equal(scaledZoomMeta.accessibility.status, 'not_requested');
   assert.equal(scaledZoomMeta.imageSize.width, 320);
   assert.equal(scaledZoomMeta.imageSize.height, 180);
   const beforeImgScroll = (await rust1.state()).n;
@@ -1205,10 +840,22 @@ test('W3B-02: verbatim entry.mjs against REAL Rust DeviceIpcServer (B01 cold+hot
   const scrollCall = scrollCalls.find((c) => c && c.scroll && (c.scroll.target || c.scroll.point));
   const scrollPt = scrollCall?.scroll?.target || scrollCall?.scroll?.point;
   assert.ok(scrollPt, `Expected scroll call in Rust calls: ${JSON.stringify(scrollCalls)}`);
-  assert.ok(
-    Math.abs(scrollPt.x - 0.4) < 0.005 && Math.abs(scrollPt.y - 0.4) < 0.005,
-    `Expected image_pixels default scroll at (0.4, 0.4), got: ${JSON.stringify(scrollCall)}`,
-  );
+  assert.equal(wireAction().coordinate_mode, 'image_pixels');
+  assert.deepEqual([wireAction().steps[0].x, wireAction().steps[0].y], [159.5, 89.5]);
+  assert.deepEqual(physical(scrollPt), [512, 288]);
+  const endpoint = await tools.get('dive_act')({
+    targetId: 'local:primary', coordinateMode: 'image_pixels', zoomRelative: true,
+    actions: [{ kind: 'click', x: 319, y: 179 }], observeAfter: false,
+  }, {});
+  assert.notEqual(endpoint.isError, true, JSON.stringify(endpoint.output));
+  assert.deepEqual(physical((await rust1.state()).calls.at(-1).click.point), [895, 503]);
+  const beforeRejected = (await rust1.state()).n;
+  const outside = await tools.get('dive_act')({
+    targetId: 'local:primary', coordinateMode: 'image_pixels', zoomRelative: true,
+    actions: [{ kind: 'move', x: 0, y: 0 }, { kind: 'click', x: 320, y: 179 }], observeAfter: false,
+  }, {});
+  assert.equal(outside.isError, true);
+  assert.equal((await rust1.state()).n, beforeRejected);
 
   // B07-R3: Non-relative (zoomRelative: false) image_pixels single click(160,90) AND mixed batch [click(160,90), default scroll]
   // MUST BOTH land on (0.4, 0.4) with ZERO drift (never shift to 0.125, 0.125)!
@@ -1531,27 +1178,36 @@ test('W3B-02: verbatim entry.mjs against REAL Rust DeviceIpcServer (B01 cold+hot
   assert.equal((await rust1.state()).control_primary.holder, 'free');
 
   // B11: omitted settleMs defaults to 180ms for mutating writes, 0ms for explicit settleMs:0 & passive local wait; obs counter strictly +1!
+  // Measure the inter-request gap on the wire, excluding PNG encoding and delivery
+  // of the second response (a debug SDK build can take longer than the settle delay).
+  function settleGap(since) {
+    const requests = observedClientWireReqs.slice(since);
+    const act = requests.find((wire) => wire.request.op === 'act');
+    const observe = requests.find((wire) => wire.request.op === 'observe');
+    assert.ok(act && observe && requests.indexOf(act) < requests.indexOf(observe));
+    return frameTimes.get(observe) - frameTimes.get(act);
+  }
   const obsBeforeOmitted = (await rust1.state()).obs_primary;
-  const tOmittedStart = Date.now();
+  const omittedStart = observedClientWireReqs.length;
   const actOmittedSettle = await tools.get('dive_act')({
     targetId: 'local:primary',
     actions: [{ kind: 'click', x: 500, y: 500 }],
     observeAfter: true,
   }, {});
-  const omittedElapsed = Date.now() - tOmittedStart;
+  const omittedElapsed = settleGap(omittedStart);
   assert.notEqual(actOmittedSettle.isError, true, actOmittedSettle.isError ? actOmittedSettle.output : undefined);
   assert.ok(omittedElapsed >= 150, `Omitted settleMs on mutating write MUST default to ~180ms, actual=${omittedElapsed}ms`);
   assert.equal((await rust1.state()).obs_primary - obsBeforeOmitted, 1, 'Omitted settleMs observeAfter MUST capture exactly +1 frame');
 
   const obsBeforeZero = (await rust1.state()).obs_primary;
-  const tZeroStart = Date.now();
+  const zeroStart = observedClientWireReqs.length;
   const actZeroSettle = await tools.get('dive_act')({
     targetId: 'local:primary',
     actions: [{ kind: 'click', x: 500, y: 500 }],
     observeAfter: true,
     settleMs: 0,
   }, {});
-  const zeroElapsed = Date.now() - tZeroStart;
+  const zeroElapsed = settleGap(zeroStart);
   assert.notEqual(actZeroSettle.isError, true);
   assert.ok(zeroElapsed < 140, `Explicit settleMs:0 MUST NOT wait 180ms, actual=${zeroElapsed}ms`);
   assert.equal((await rust1.state()).obs_primary - obsBeforeZero, 1, 'Explicit settleMs:0 observeAfter MUST capture exactly +1 frame');
@@ -1893,7 +1549,7 @@ test('W3B-03: B02 transient disconnect never falls back to legacy driver while R
     },
   }, {
     kikiHome: tmpDir,
-    settings: { cliBinaryPath: path.join(tmpDir, 'nonexistent-rust-cua-bin') },
+    settings: { cliBinaryPath: path.join(tmpDir, 'nonexistent-kikidive-bin') },
   });
   assert.equal(legacyProviderRequests, 0, 'Online Rust Operator pre-check MUST make 0 requests to legacy provider-bus');
   const remoteRunBody = JSON.parse(remoteRun.output);
@@ -1923,7 +1579,7 @@ test('W3B-03: B02 transient disconnect never falls back to legacy driver while R
   });
   const localRunCtx = {
     kikiHome: tmpDir,
-    settings: { cliBinaryPath: path.join(tmpDir, 'nonexistent-rust-cua-bin') },
+    settings: { cliBinaryPath: path.join(tmpDir, 'nonexistent-kikidive-bin') },
   };
 
   await rust.cmd('enable_last_actor_wins');
@@ -1975,7 +1631,7 @@ test('W3B-03: B02 transient disconnect never falls back to legacy driver while R
     },
   }, {
     kikiHome: tmpDir,
-    settings: { cliBinaryPath: path.join(tmpDir, 'nonexistent-rust-cua-bin') },
+    settings: { cliBinaryPath: path.join(tmpDir, 'nonexistent-kikidive-bin') },
   });
   assert.equal(legacyProviderRequests, 0, `D4 Anti-Slop: mounted offline DeviceRuntime MUST NOT query legacy kiki.cua.provider.v1 (requests=${legacyProviderRequests})`);
   assert.equal(offlineRemoteRun.isError, true);

@@ -7,11 +7,8 @@
 use std::{path::Path, time::Duration};
 
 use cosmic_text::{Attrs, Buffer, Color as TextColor, Family, FontSystem, Metrics, Shaping, SwashCache, Weight};
-use cua_contract::{
-    CursorSemantic, DragPhase, FeedbackAnchor, InputFeedbackConfig, InputFeedbackOverrides,
-    LayeredConfigResolver, MouseButton, NormPoint, NormRect, OverlaySessionState,
-    PointerButtonPhase, RuntimeEvent, RuntimeEventPayload,
-};
+use divekit_contract::{CursorSemantic, DragPhase, FeedbackAnchor, InputFeedbackConfig, InputFeedbackOverrides, LayeredConfigResolver, MouseButton, NormPoint, NormRect, OverlaySessionState, PointerButtonPhase};
+use kiki_dive_contract::{RuntimeEvent, RuntimeEventPayload};
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, Path as SkiaPath, PathBuilder, Pixmap, Rect,
     Stroke, Transform,
@@ -228,8 +225,8 @@ impl HudOverlayEngine {
             && self.request_override.as_ref().and_then(|r| r.hold_ms).is_none()
         {
             cfg.hold_ms = hold.clamp(
-                cua_contract::MIN_FEEDBACK_HOLD_MS,
-                cua_contract::MAX_FEEDBACK_HOLD_MS,
+                divekit_contract::MIN_FEEDBACK_HOLD_MS,
+                divekit_contract::MAX_FEEDBACK_HOLD_MS,
             );
         }
         if cfg.reduced_motion {
@@ -925,7 +922,7 @@ impl HudOverlayEngine {
                     damage.push_bounds(min_x - 4.0, min_y - 4.0, max_x + 4.0, max_y + 4.0, pm_w, pm_h);
                 }
             }
-            if cfg.pointer_cursor && cfg.cursor_style != cua_contract::CursorStyle::RippleOnly {
+            if cfg.pointer_cursor && cfg.cursor_style != divekit_contract::CursorStyle::RippleOnly {
                 let pad = cursor_size_px * 1.6 + 8.0;
                 damage.push_bounds(
                     self.cursor.x - pad,

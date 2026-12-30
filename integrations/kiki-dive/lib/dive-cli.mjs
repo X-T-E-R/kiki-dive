@@ -114,7 +114,7 @@ function platformBinaryNames(hostPlatform) {
 }
 
 /**
- * Probe for the kikidive / rust-cua standalone CLI binary in strict priority order:
+ * Probe for the kikidive standalone CLI binary in strict priority order:
  * 1) explicit cliBinaryPath setting
  * 2) env.KIKI_DIVE_CLI_BIN / env.RUSTCUA_CLI_BIN
  * 3) PATH directories
@@ -342,7 +342,7 @@ export async function ensureDiveDaemonStarted({
     return {
       ok: false,
       code: 'cli_binary_not_found',
-      message: 'Kiki Dive CLI binary (kikidive / rust-cua) is not installed; cannot auto-start resident daemon. Install kikidive into PATH or ~/.kikidive/bin and run `kikidive daemon start --json`.',
+      message: 'Kiki Dive CLI binary (kikidive) is not installed; cannot auto-start resident daemon. Install kikidive into PATH or ~/.kikidive/bin and run `kikidive daemon start --json`.',
       searchedCandidates: probe.searched,
     };
   }
@@ -954,7 +954,7 @@ export async function runDiveCli({
   });
 
   if (!probe.found) {
-    const msg = 'Kiki Dive CLI binary (kikidive / rust-cua) is not installed on this machine. The kiki-dive plugin ships with Kiki, while the standalone autonomous engine binary must be downloaded separately. Set cliBinaryPath in plugin settings, set KIKI_DIVE_CLI_BIN, or place kikidive / rust-cua in PATH or ~/.kikidive/bin. You can still use dive_observe and dive_act directly right now.';
+    const msg = 'Kiki Dive CLI binary (kikidive) is not installed on this machine. The kiki-dive plugin ships with Kiki, while the standalone autonomous engine binary must be downloaded separately. Set cliBinaryPath in plugin settings, set KIKI_DIVE_CLI_BIN, or place kikidive in PATH or ~/.kikidive/bin. You can still use dive_observe and dive_act directly right now.';
     return {
       ok: false,
       code: 'cli_binary_not_found',
@@ -1603,7 +1603,7 @@ function makeOperatorV2UnsupportedError({ detail = '', fallbackTaskId = '', fall
   return {
     ok: false,
     error: 'operator_v2_unsupported',
-    detail: detail || 'Connected kikidive / rust-cua binary or resident daemon does not support Operator protocol v2. Upgrade kikidive / rust-cua; legacy prompt fallback is disabled.',
+    detail: detail || 'Connected kikidive binary or resident daemon does not support Operator protocol v2. Upgrade kikidive; legacy prompt fallback is disabled.',
     admitted: false,
     ...(isUuidString(fallbackTaskId) ? { task_id: fallbackTaskId.trim() } : {}),
     ...(isUuidString(fallbackSubmissionId) ? { submission_id: fallbackSubmissionId.trim() } : {}),
@@ -1614,7 +1614,7 @@ function makeOperatorMissingBinaryError(fallbackTaskId = '') {
   return {
     ok: false,
     error: 'cli_binary_not_found',
-    detail: 'Kiki Dive CLI binary (kikidive / rust-cua) is not installed on this machine. Set cliBinaryPath in plugin settings, set KIKI_DIVE_CLI_BIN, or place kikidive / rust-cua in PATH or ~/.kikidive/bin.',
+    detail: 'Kiki Dive CLI binary (kikidive) is not installed on this machine. Set cliBinaryPath in plugin settings, set KIKI_DIVE_CLI_BIN, or place kikidive in PATH or ~/.kikidive/bin.',
     ...(isUuidString(fallbackTaskId) ? { task_id: fallbackTaskId.trim() } : {}),
   };
 }
@@ -1911,7 +1911,7 @@ async function execOperatorV2ViaMcp({
           requestError: {
             ok: false,
             error: 'service_unavailable',
-            detail: redactOperatorDiagnosticText(err.message || `Persistent rust-cua MCP boot timed out before dispatching ${toolName}.`),
+            detail: redactOperatorDiagnosticText(err.message || `Persistent kikidive MCP boot timed out before dispatching ${toolName}.`),
             admitted: false,
             ...(isUuidString(fallbackTaskId) ? { task_id: fallbackTaskId.trim() } : {}),
             ...(isUuidString(fallbackSubmissionId) ? { submission_id: fallbackSubmissionId.trim() } : {}),
@@ -1986,7 +1986,7 @@ async function execOperatorV2ViaMcp({
         }
         const detail = errCode === 'operator_unavailable'
           ? `Connected resident host${hostHint} does not advertise Operator protocol (${toolName}: ${msg}). Upgrade and restart the running host (desktop GUI / CLI daemon) so both use the same version.`
-          : `Connected kikidive / rust-cua MCP server${hostHint} does not expose ${toolName} (${msg}). Upgrade and restart kikidive / rust-cua; legacy prompt fallback is disabled.`;
+          : `Connected kikidive MCP server${hostHint} does not expose ${toolName} (${msg}). Upgrade and restart kikidive; legacy prompt fallback is disabled.`;
         return {
           ok: false,
           preAdmissionFailure: true,
@@ -2047,7 +2047,7 @@ async function execOperatorV2ViaMcp({
       };
     }
 
-    const detail = redactOperatorDiagnosticText(err?.message || 'Persistent rust-cua MCP connection disconnected.');
+    const detail = redactOperatorDiagnosticText(err?.message || 'Persistent kikidive MCP connection disconnected.');
     if (isWriteOp && err?.written) {
       // Never blindly re-send an uncertain mutating request; surface uncertain admission status so caller checks status.
       return {
@@ -2119,7 +2119,7 @@ async function execOperatorV2ViaMcp({
     requestError: {
       ok: false,
       error: 'invalid_cli_output',
-      detail: 'Persistent rust-cua MCP server returned an invalid Operator v2 JSON payload.',
+      detail: 'Persistent kikidive MCP server returned an invalid Operator v2 JSON payload.',
       ...(isUuidString(fallbackTaskId) ? { task_id: fallbackTaskId.trim() } : {}),
       ...(isUuidString(fallbackSubmissionId) ? { submission_id: fallbackSubmissionId.trim() } : {}),
     },
@@ -2397,7 +2397,7 @@ function execOperatorSingleJson({
             exitCode,
             preAdmissionFailure: true,
             requestError: makeOperatorV2UnsupportedError({
-              detail: `Connected kikidive / rust-cua binary does not support Operator protocol v2 (${redactedStderr}). Upgrade kikidive / rust-cua; legacy prompt fallback is disabled.`,
+              detail: `Connected kikidive binary does not support Operator protocol v2 (${redactedStderr}). Upgrade kikidive; legacy prompt fallback is disabled.`,
               fallbackTaskId,
               fallbackSubmissionId,
             }),

@@ -1,7 +1,7 @@
 //! 浏览器与工作区: the browser the assistant drives, and what the conversation
 //! may do on this machine.
 
-use deskdive::config::AppConfig;
+use kiki_dive_runtime::config::AppConfig;
 use nsh_core::prelude::*;
 
 use super::{Around, model, part};

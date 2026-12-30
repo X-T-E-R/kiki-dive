@@ -11,8 +11,8 @@ use std::{
     time::Duration,
 };
 
-use cua_contract::InputFeedbackConfig;
-use deskdive::config::{CapsuleAnchor, CapsuleStyle};
+use divekit_contract::InputFeedbackConfig;
+use kiki_dive_runtime::config::{CapsuleAnchor, CapsuleStyle};
 use kiki_desktop_core::{
     CapsulePlacement, PluginOverlaySpec, SettingsTarget, WindowHost,
     capsule::layout::{CapsuleState, MonitorWorkArea, PhysicalRect},

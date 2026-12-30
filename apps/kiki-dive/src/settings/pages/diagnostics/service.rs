@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use deskdive::control::ExecutionMode;
+use kiki_dive_runtime::control::ExecutionMode;
 use kiki_desktop_core::commands::{self, DaemonLifecycleDto, DaemonLifecycleState};
 use nsh_core::prelude::*;
 

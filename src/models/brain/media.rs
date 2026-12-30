@@ -1,13 +1,13 @@
 use std::sync::Arc;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use cua_contract::{JpegSubsampling, ResizeFilter};
+use divekit_contract::{JpegSubsampling, ResizeFilter};
 use image::RgbaImage;
 use serde_json::Value;
 
+use divekit_frame::{encode_jpeg_rgba, resize_rgba};
 use crate::{
     control::ResultMsg,
-    frame::{encode_jpeg_rgba, resize_rgba},
     models::ModelError,
 };
 

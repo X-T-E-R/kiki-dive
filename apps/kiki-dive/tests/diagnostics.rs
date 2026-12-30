@@ -5,7 +5,7 @@ mod support;
 
 use std::{path::PathBuf, sync::{Arc, Once}, time::Duration};
 
-use deskdive::{
+use kiki_dive_runtime::{
     config::{AppConfig, EnvFileStore},
     control::{
         ControlConfig, ControlHandle, ControlRuntime, HotkeyMonitorFault, HotkeyMonitorState,
@@ -142,7 +142,7 @@ impl Elsewhere {
             .unwrap();
         let config = AppConfig::default();
         let keys = EnvFileStore::new(dir.path().join("env"));
-        let models = deskdive::models::routing::build_models_for_app(&config, &keys).unwrap();
+        let models = kiki_dive_runtime::models::routing::build_models_for_app(&config, &keys).unwrap();
         let desktop: Arc<dyn DesktopBackend> = Arc::new(FakeDesktop::new());
         let overlay: Arc<dyn Overlay> = Arc::new(NoopOverlay::new());
         let server = runtime.block_on(async {

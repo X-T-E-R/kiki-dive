@@ -5,14 +5,14 @@ mod support;
 
 use std::{sync::Arc, time::Duration};
 
-use cua_contract::{
+use divekit_contract::{
     ExecutionMode, MonitorInfo, Rect,
     settings::{JpegSubsampling, MediaPatch, PngCompression},
 };
-use deskdive::{
+use divekit_desktop::{CoreDaemonServer, spawn_core_ipc_server};
+use kiki_dive_runtime::{
     config::{SkydiveDisplayScope, SkydiveDisplayStrategy, SkydiveVideoQualityPolicy},
     control::core_runtime::{CoreControlConfig, CoreControlHandle},
-    daemon::{CoreDaemonServer, spawn_core_ipc_server},
     desktop::FakeDesktop,
 };
 use kiki_dive::nav::Page;
@@ -275,7 +275,7 @@ fn pictures_are_set_for_all_or_for_one() -> Result<(), String> {
     on.ui.press("高压缩")?;
     on.wait_saved("for one", |c| {
         c.channels.get("byok").is_some_and(|own| {
-            own.media.png_compression == Some(PngCompression::Best)
+            own.device.media.png_compression == Some(PngCompression::Best)
         }) && c.media.format.is_none()
     });
     on.ui.wait_for("已单独设置")?;
@@ -307,7 +307,7 @@ fn the_defaults_are_for_every_task() -> Result<(), String> {
         c.media == MediaPatch::default()
             && c.channels
                 .get("byok")
-                .is_none_or(|own| own.media == MediaPatch::default())
+                .is_none_or(|own| own.device.media == MediaPatch::default())
     });
     on.ui.press("仅通用对话")?;
     on.ui.wait_for("沿用通用设置")?;

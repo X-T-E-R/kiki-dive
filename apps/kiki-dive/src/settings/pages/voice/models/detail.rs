@@ -3,12 +3,12 @@
 
 use std::sync::Arc;
 
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     CatalogEntryKind, DownloadPlanResult, InstalledPackageReceipt, LocalImportHandling, ModelCatalogEntry,
     ModelPackageSpec, Origin, PackageOwnership, PackageRef, PlanVoiceDownloadRequest, TestVoiceModelRequest,
     VerificationLevel, VoiceSlot,
 };
-use deskdive::config::VoiceConfig;
+use kiki_dive_runtime::config::VoiceConfig;
 use nsh_core::prelude::*;
 use serde_json::Value;
 
@@ -243,7 +243,7 @@ fn options(
             voice.picks.with(|picks| picks.contains_key(p))
                 && matches!(
                     voice.bound(slot),
-                    cua_contract::voice_hub::VoiceBinding::Package { package, .. } if package == *p
+                    kiki_dive_contract::voice_hub::VoiceBinding::Package { package, .. } if package == *p
                 )
         })
     });
@@ -371,7 +371,7 @@ fn options(
                             };
                             voice.select_then(
                                 slot,
-                                cua_contract::voice_hub::VoiceBinding::Package {
+                                kiki_dive_contract::voice_hub::VoiceBinding::Package {
                                     package,
                                     runtime: setup.runtime,
                                     options: setup.options,
@@ -990,12 +990,20 @@ pub fn imported(voice: Voice, receipt: ReadSignal<InstalledPackageReceipt>) -> i
     let open = signal(false);
     let some = computed(move || Some(receipt.get()));
     let lost = computed(move || receipt.with(|r| r.needs_relocate));
+    let incompatible = computed(move || {
+        receipt.with(|r| kiki_desktop_core::voice_commands::package_usability_error(r))
+    });
     let used = computed(move || {
+        if incompatible.with(Option::is_some) {
+            return None;
+        }
         slot.and_then(|slot| package.with(|p| work::used(&voice.bound(slot), voice.slot_state(slot).as_ref(), p)))
     });
     let ready = computed(move || {
-        slot.and_then(|slot| package.with(|p| voice.setup(slot, p)))
-            .is_none_or(|s| s.runtime_ready)
+        incompatible.with(Option::is_none)
+            && slot
+                .and_then(|slot| package.with(|p| voice.setup(slot, p)))
+                .is_none_or(|s| s.runtime_ready)
     });
     cell()
         .child(
@@ -1024,7 +1032,11 @@ pub fn imported(voice: Voice, receipt: ReadSignal<InstalledPackageReceipt>) -> i
                                 )
                                 .child(when(lost, || badge().label("需重新定位").tone(Tone::Warn)))
                                 .child(when(
-                                    move || !ready.get(),
+                                    move || incompatible.with(Option::is_some),
+                                    || badge().label("需迁移").tone(Tone::Warn),
+                                ))
+                                .child(when(
+                                    move || !ready.get() && incompatible.with(Option::is_none),
                                     || badge().label("缺运行时").tone(Tone::Warn),
                                 ))
                                 .child(when(
@@ -1051,6 +1063,7 @@ pub fn imported(voice: Voice, receipt: ReadSignal<InstalledPackageReceipt>) -> i
                             package
                                 .with(|p| voice.browser.failures.with(|f| f.get(p).cloned()))
                                 .or_else(|| receipt.with(|r| voice.cannot_run(&r.engine)))
+                                .or_else(|| incompatible.get().map(Into::into))
                         })),
                 )
                 .child(

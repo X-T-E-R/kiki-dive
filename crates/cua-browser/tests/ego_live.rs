@@ -7,7 +7,7 @@
 use std::time::{Duration, Instant};
 
 use cua_browser::EgoRunner;
-use cua_contract::ExecutionEpoch;
+use divekit_contract::ExecutionEpoch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 

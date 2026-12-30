@@ -1,7 +1,7 @@
 #[path = "control_support.rs"]
 pub mod support;
 
-use deskdive::{
+use kiki_dive_runtime::{
     control::*,
     desktop::*,
     models::*,
@@ -543,7 +543,7 @@ async fn invalid_steps_are_rejected_before_desktop_work() {
 
 #[tokio::test(start_paused = true)]
 async fn unverified_and_stale_clicks_preserve_the_prompt_and_allow_an_immediate_answer() {
-    use deskdive::overlay::ReviewActivation;
+    use kiki_dive_runtime::overlay::ReviewActivation;
 
     let io = Arc::new(Harness::default());
     let control = io.start_confirming().await;

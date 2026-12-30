@@ -1,6 +1,6 @@
 //! The forms of a script and of a web service.
 
-use cua_contract::voice_hub::{HttpTlsMode, VoiceSlot};
+use kiki_dive_contract::voice_hub::{HttpTlsMode, VoiceSlot};
 use nsh_core::prelude::*;
 
 use super::{
@@ -115,7 +115,7 @@ pub fn script(editor: Editor) -> impl IntoElement {
                     move || {
                         editor
                             .draft
-                            .with(|d| d.script.audio.format != cua_contract::voice_hub::ScriptAudioFormat::Wav)
+                            .with(|d| d.script.audio.format != kiki_dive_contract::voice_hub::ScriptAudioFormat::Wav)
                     },
                     move || {
                         pcm(
@@ -177,7 +177,7 @@ fn pcm(
     set_rate: Set<u32>,
     channels: Of<Option<u16>>,
     set_channels: Set<u16>,
-    format: super::fields::Part<Option<cua_contract::voice_hub::PcmSampleFormat>>,
+    format: super::fields::Part<Option<kiki_dive_contract::voice_hub::PcmSampleFormat>>,
 ) -> impl IntoElement {
     use super::super::service::labelled;
     use crate::ui::number_field;
@@ -312,7 +312,7 @@ fn response(editor: Editor) -> impl IntoElement {
     let compressed = computed(move || {
         editor
             .draft
-            .with(|d| d.http.audio.format == cua_contract::voice_hub::ScriptAudioFormat::Wav)
+            .with(|d| d.http.audio.format == kiki_dive_contract::voice_hub::ScriptAudioFormat::Wav)
     });
     let sound = move || {
         form()

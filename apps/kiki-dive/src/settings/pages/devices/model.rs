@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use deskdive::config::{McpServerEntryConfig, TargetDeviceConfig, TargetDeviceKind};
+use kiki_dive_runtime::config::{McpServerEntryConfig, TargetDeviceConfig, TargetDeviceKind};
 use kiki_desktop_core::commands::{
     DeviceReadiness, DeviceReport, McpConnectionReport, McpConnectionState, McpToolNoticeKind,
     TargetCapabilities, TargetKind,

@@ -1,6 +1,6 @@
 //! Where hints go, how large they are and how often they are drawn.
 
-use cua_contract::settings::RefreshMode;
+use divekit_contract::settings::RefreshMode;
 use nsh_core::prelude::*;
 
 use crate::{

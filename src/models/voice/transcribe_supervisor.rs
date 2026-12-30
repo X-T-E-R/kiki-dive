@@ -3,7 +3,7 @@
 //! Ported from Handy (`donors/Handy/src-tauri/src/engine_supervisor/supervisor.rs`,
 //! author: cjpais, v0.10.3 / snapshot `da0efb5`, MIT license), adapted to Kiki Dive:
 //! - The parent NEVER links `transcribe-cpp-sys`; it speaks the shared plain-data
-//!   wire protocol in `cua_contract::transcribe_wire`.
+//!   wire protocol in `kiki_dive_contract::transcribe_wire`.
 //! - The worker executable is the standalone `voice-transcribe.exe` (resolved from an
 //!   explicit path, `KIKI_VOICE_TRANSCRIBE_EXE`, or the packaged/dev release layout).
 //! - Subprocesses are spawned through [`SupervisedStdChild`] so Windows gets
@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cua_contract::transcribe_wire::{
+use kiki_dive_contract::transcribe_wire::{
     DeviceSelector, TRANSCRIBE_CPU_ONLY_FLAG, TRANSCRIBE_LOG_LEVEL_ENV, TRANSCRIBE_LOG_LINE_PREFIX,
     TRANSCRIBE_WIRE_PROTOCOL_VERSION, TRANSCRIBE_WORKER_FLAG, TranscribeBackend,
     TranscribeDeviceInfo, TranscribeLoadedInfo, TranscribeRunOptions, TranscribeStreamOptions,

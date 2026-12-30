@@ -13,32 +13,32 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use cua_contract::TtsBackendKind;
-use cua_contract::voice_hub::{
+use kiki_dive_contract::TtsBackendKind;
+use kiki_dive_contract::voice_hub::{
     CatalogEntryKind, CustomProviderKind, DaemonVoiceSelfTestPayload, HttpBodySpec, HttpHeader,
     HttpResponseSpec, HttpSpec, HttpTlsSpec, InstalledPackageReceipt, LayoutEntry, PackageOwnership,
     PackageRef, PcmSampleFormat, ScriptAudioFormat, ScriptAudioVia, ScriptInputMode, ScriptLaunch,
     ScriptOutputSpec, ScriptSpec, VerificationLevel, VoiceDefinitionKind, VoiceHostKind,
     VoiceProviderDefinition, VoiceScope, VoiceSlot,
 };
-use deskdive::config::{MemoryConfig, VoiceConfig};
-use deskdive::control::{ControlConfig, ExecutionMode};
-use deskdive::models::tts::TtsSynthesisRequest;
-use deskdive::models::voice::VoiceDefinitionStore;
-use deskdive::models::voice::VoiceRuntime;
-use deskdive::models::voice::audio_norm::{
+use kiki_dive_runtime::config::{MemoryConfig, VoiceConfig};
+use kiki_dive_runtime::control::{ControlConfig, ExecutionMode};
+use kiki_dive_runtime::models::tts::TtsSynthesisRequest;
+use kiki_dive_runtime::models::voice::VoiceDefinitionStore;
+use kiki_dive_runtime::models::voice::VoiceRuntime;
+use kiki_dive_runtime::models::voice::audio_norm::{
     BUILTIN_ASR_EXPECTED_KEYWORDS, builtin_asr_probe_pcm_16k, encode_pcm16_wav,
 };
-use deskdive::models::voice::receipts::{PackageLeaseLock, write_receipt_atomic};
-use deskdive::models::voice::custom_http::{
+use kiki_dive_runtime::models::voice::receipts::{PackageLeaseLock, write_receipt_atomic};
+use kiki_dive_runtime::models::voice::custom_http::{
     open_http_asr, open_http_tts, open_http_tts_stream, run_http_asr_once,
 };
-use deskdive::models::voice::custom_script::{
+use kiki_dive_runtime::models::voice::custom_script::{
     open_script_asr, open_script_tts, open_script_tts_stream, run_script_asr_once,
 };
-use deskdive::models::voice::self_test::{execute_daemon_self_test, execute_draft_self_test};
-use deskdive::models::speech::open_controlled;
-use deskdive::models::{Ctx, Input, ModelError, Output, Pcm, Speech, SpeechEvent};
+use kiki_dive_runtime::models::voice::self_test::{execute_daemon_self_test, execute_draft_self_test};
+use kiki_dive_runtime::models::speech::open_controlled;
+use kiki_dive_runtime::models::{Ctx, Input, ModelError, Output, Pcm, Speech, SpeechEvent};
 use futures::{StreamExt, stream};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -3773,7 +3773,7 @@ async fn wake_words_work_with_custom_asr_on_this_machine() {
 
 #[tokio::test]
 async fn selecting_remote_custom_asr_with_wake_words_on_is_refused_with_the_reason() {
-    use cua_contract::voice_hub::{DaemonVoiceApplyPayload, SelectVoiceStatus, VoiceBinding};
+    use kiki_dive_contract::voice_hub::{DaemonVoiceApplyPayload, SelectVoiceStatus, VoiceBinding};
     let dir = tempfile::tempdir().expect("tempdir");
     let server = start_server(Arc::new(|_, _, _| Box::pin(async {}))).await;
     let store = VoiceDefinitionStore::for_config_dir(dir.path());

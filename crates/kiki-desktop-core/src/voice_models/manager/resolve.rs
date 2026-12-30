@@ -2,13 +2,13 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     ArchiveKind, Artifact, CatalogEntryKind, InputCapability, LayoutEntry, ModelCapabilities,
     ModelCatalogEntry, ModelPackageSpec, Origin, OutputCapability, ResolveVoiceSourceRequest,
     ResolveVoiceSourceResult, ResolvedSourceFile, VoiceDefinitionKind, VoiceError,
     VoiceSourceDefinition,
 };
-use deskdive::models::voice::definitions::VoiceDefinitionStore;
+use kiki_dive_runtime::models::voice::definitions::VoiceDefinitionStore;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 

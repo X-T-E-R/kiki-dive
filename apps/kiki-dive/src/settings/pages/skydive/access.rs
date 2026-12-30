@@ -1,6 +1,6 @@
 //! How SkyDive reaches its service, and what is known of that connection.
 
-use deskdive::config::SkydiveAccessMethod;
+use kiki_dive_runtime::config::SkydiveAccessMethod;
 use kiki_desktop_core::{commands::SettingsEngine, skydive_oauth::ServiceAccess};
 use nsh_core::prelude::*;
 

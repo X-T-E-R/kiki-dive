@@ -37,7 +37,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     InstalledPackageReceipt, PackageRef, PcmSampleFormat, VoiceScope, VoiceSlot,
 };
 use futures::StreamExt;
@@ -255,11 +255,11 @@ pub fn detect_audiocpp_family(
     );
     for entry in receipt.layout.values() {
         match entry {
-            cua_contract::voice_hub::LayoutEntry::Single(rel) => {
+            kiki_dive_contract::voice_hub::LayoutEntry::Single(rel) => {
                 hint.push(' ');
                 hint.push_str(rel);
             }
-            cua_contract::voice_hub::LayoutEntry::Multiple(list) => {
+            kiki_dive_contract::voice_hub::LayoutEntry::Multiple(list) => {
                 for rel in list {
                     hint.push(' ');
                     hint.push_str(rel);
@@ -339,11 +339,11 @@ fn receipt_hint(receipt: &InstalledPackageReceipt) -> String {
     );
     for entry in receipt.layout.values() {
         match entry {
-            cua_contract::voice_hub::LayoutEntry::Single(rel) => {
+            kiki_dive_contract::voice_hub::LayoutEntry::Single(rel) => {
                 hint.push(' ');
                 hint.push_str(rel);
             }
-            cua_contract::voice_hub::LayoutEntry::Multiple(list) => {
+            kiki_dive_contract::voice_hub::LayoutEntry::Multiple(list) => {
                 for rel in list {
                     hint.push(' ');
                     hint.push_str(rel);
@@ -1606,9 +1606,9 @@ pub(crate) fn trial_load_package(
     model_leases: Vec<super::receipts::PackageLeaseLock>,
     runtime_leases: Vec<super::receipts::PackageLeaseLock>,
     cancel: &tokio_util::sync::CancellationToken,
-) -> Result<(), cua_contract::voice_hub::VoiceError> {
+) -> Result<(), kiki_dive_contract::voice_hub::VoiceError> {
     if cancel.is_cancelled() {
-        return Err(cua_contract::voice_hub::VoiceError::new(
+        return Err(kiki_dive_contract::voice_hub::VoiceError::new(
             "cancelled",
             "select",
             "audio.cpp trial load was cancelled",
@@ -1617,13 +1617,13 @@ pub(crate) fn trial_load_package(
     }
     let effective = merged_options(receipt, options);
     let family = detect_audiocpp_family(receipt, &effective).map_err(|err| {
-        cua_contract::voice_hub::VoiceError::new("corrupt_package", "select", err.to_string(), false)
+        kiki_dive_contract::voice_hub::VoiceError::new("corrupt_package", "select", err.to_string(), false)
     })?;
     let mode = resolve_audiocpp_mode(&family, &effective, receipt).map_err(|err| {
-        cua_contract::voice_hub::VoiceError::new("corrupt_package", "select", err.to_string(), false)
+        kiki_dive_contract::voice_hub::VoiceError::new("corrupt_package", "select", err.to_string(), false)
     })?;
     let model_path = resolve_audiocpp_model_path(receipt).map_err(|err| {
-        cua_contract::voice_hub::VoiceError::new("missing_files", "select", err.to_string(), false)
+        kiki_dive_contract::voice_hub::VoiceError::new("missing_files", "select", err.to_string(), false)
     })?;
     let mut spec = parse_launch_spec(
         config_dir,
@@ -1635,7 +1635,7 @@ pub(crate) fn trial_load_package(
         model_path,
     )
     .map_err(|err| {
-        cua_contract::voice_hub::VoiceError::new("corrupt_package", "select", err.to_string(), false)
+        kiki_dive_contract::voice_hub::VoiceError::new("corrupt_package", "select", err.to_string(), false)
     })?;
     spec.lazy_load = false;
     let config_dir = config_dir.to_path_buf();
@@ -1667,23 +1667,23 @@ pub(crate) fn trial_load_package(
             res
         })
         .map_err(|err| {
-            cua_contract::voice_hub::VoiceError::new("load_failed", "select", err.to_string(), false)
+            kiki_dive_contract::voice_hub::VoiceError::new("load_failed", "select", err.to_string(), false)
         })?;
     match join.join() {
         Ok(Ok(())) => Ok(()),
-        Ok(Err((true, reason))) => Err(cua_contract::voice_hub::VoiceError::new(
+        Ok(Err((true, reason))) => Err(kiki_dive_contract::voice_hub::VoiceError::new(
             "cancelled",
             "select",
             reason,
             true,
         )),
-        Ok(Err((false, reason))) => Err(cua_contract::voice_hub::VoiceError::new(
+        Ok(Err((false, reason))) => Err(kiki_dive_contract::voice_hub::VoiceError::new(
             "load_failed",
             "select",
             format!("audio.cpp package '{pkg_id}' failed trial load: {reason}"),
             false,
         )),
-        Err(_) => Err(cua_contract::voice_hub::VoiceError::new(
+        Err(_) => Err(kiki_dive_contract::voice_hub::VoiceError::new(
             "load_failed",
             "select",
             format!("audio.cpp trial load thread panicked for '{pkg_id}'"),

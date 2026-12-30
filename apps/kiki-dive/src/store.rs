@@ -7,11 +7,11 @@ use std::{
     sync::Arc,
 };
 
-use cua_contract::{
+use kiki_dive_contract::{
     RuntimeEvent, UserMessageWindow,
     voice_hub::{DownloadJob, VoiceOperationEvent, VoiceState},
 };
-use deskdive::config::{AppConfig, InvalidField};
+use kiki_dive_runtime::config::{AppConfig, InvalidField};
 use kiki_desktop_core::{
     DesktopApp, DesktopEvent, Received, SettingsTarget,
     assistant_power::AssistantSnapshot,

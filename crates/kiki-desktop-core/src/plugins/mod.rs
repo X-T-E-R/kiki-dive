@@ -17,10 +17,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use cua_contract::{
-    InputFeedbackConfig, PluginManifest, PluginSettingField, PluginSettings, PluginSlot, RuntimeEventTopic,
-    effective_native_feedback,
-};
+use divekit_contract::InputFeedbackConfig;
+use kiki_dive_contract::{PluginManifest, PluginSettingField, PluginSettings, PluginSlot, RuntimeEventTopic, effective_native_feedback};
 use cua_hud_overlay::UiPackLoader;
 use tempfile::TempDir;
 

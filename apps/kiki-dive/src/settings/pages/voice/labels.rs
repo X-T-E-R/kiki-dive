@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     CatalogEntryKind, CleanupItemKind, DeleteOutcome, DeleteVoiceModelResult, DownloadJob, DownloadJobPhase,
     InputCapability, InstalledPackageReceipt, ModelCatalogEntry, ModelPackageSpec, OutputCapability, PackageRef,
     VoiceBinding, VoiceInventory, VoiceSlotPhase, VoiceSlotState,

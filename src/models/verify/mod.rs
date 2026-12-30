@@ -8,9 +8,9 @@ use super::{
     Check, Ctx, Decider, ModelError, OsPredicate, ProfileConfig, Verdict, Verify, decider,
     motor::cancellable,
 };
+use divekit_frame::{FrameGate, RoiComparison};
 use crate::{
     desktop::Rect,
-    frame::{FrameGate, RoiComparison},
 };
 
 mod visual;

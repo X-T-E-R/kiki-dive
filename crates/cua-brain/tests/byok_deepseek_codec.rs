@@ -8,7 +8,7 @@ use cua_brain::codec::{
     decode_native_desktop_observe, decode_native_direct_call, is_native_desktop_tool,
     native_desktop_declarations,
 };
-use cua_contract::{
+use divekit_contract::{
     BatchCleanup, CoreAction, DesktopDirect, DesktopDirectCapabilities, DesktopDirectOutcome,
     DirectActionError, DirectEvidenceItem, DirectWindowInfo, ExecutionEpoch, HeldInputs, ImageFormat,
     MAX_BATCH_STEPS, MouseButton, NormPoint, ObservationMeta, Rect, ServiceCapabilities, SettleOutcome,

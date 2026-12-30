@@ -110,7 +110,7 @@ impl Host for LocalHost {
             let encodes = self.jpeg_encodes.clone();
             tokio::task::spawn_blocking(move || {
                 let (cropped, token) = if let Some(r) = roi {
-                    if let Ok(zoom) = crate::frame::crop_observation_hd(&obs, r, request.max_size, 0) {
+                    if let Ok(zoom) = divekit_frame::crop_observation_hd(&obs, r, request.max_size, 0) {
                         let tok = ObserveToken::from_zoom_crop(&obs, request, &zoom);
                         (Some(zoom.image), tok)
                     } else {
@@ -222,10 +222,10 @@ fn encode(
     encodes: &AtomicU64,
 ) -> Result<HostObservation, HostError> {
     encodes.fetch_add(1, Ordering::Relaxed);
-    let image = crate::frame::encode_jpeg_rgba(
+    let image = divekit_frame::encode_jpeg_rgba(
         cropped.as_ref().unwrap_or(&obs.frame),
-        cua_contract::DEFAULT_JPEG_QUALITY,
-        cua_contract::JpegSubsampling::S444,
+        divekit_contract::DEFAULT_JPEG_QUALITY,
+        divekit_contract::JpegSubsampling::S444,
     )
     .map_err(HostError::Unavailable)?;
     Ok(HostObservation {

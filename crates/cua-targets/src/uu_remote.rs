@@ -42,15 +42,15 @@ pub const DEFAULT_LEASE_TTL_MS: u64 = 35_000;
 pub const DEFAULT_BUS_HEALTH_TIMEOUT_MS: u64 = 1_500;
 /// Default timeout for bus target/observe/act requests.
 pub const DEFAULT_BUS_REQUEST_TIMEOUT_MS: u64 = 15_000;
-/// Default timeout for `uuyc-cli` list/status queries (sourced from `cua-devices-remote`).
+/// Default timeout for `uuyc-cli` list/status queries (sourced from `divekit-devices-remote`).
 pub const DEFAULT_UUYC_QUERY_TIMEOUT_MS: u64 =
-    cua_devices_remote::uu::cli::DEFAULT_QUERY_TIMEOUT.as_millis() as u64;
-/// Default timeout for `uuyc-cli` connect operations (sourced from `cua-devices-remote`).
+    divekit_devices_remote::uu::cli::DEFAULT_QUERY_TIMEOUT.as_millis() as u64;
+/// Default timeout for `uuyc-cli` connect operations (sourced from `divekit-devices-remote`).
 pub const DEFAULT_UUYC_ACTION_TIMEOUT_MS: u64 =
-    cua_devices_remote::uu::cli::DEFAULT_CONNECT_TIMEOUT.as_millis() as u64;
-/// Default timeout for `uuyc-cli` disconnect operations (sourced from `cua-devices-remote`).
+    divekit_devices_remote::uu::cli::DEFAULT_CONNECT_TIMEOUT.as_millis() as u64;
+/// Default timeout for `uuyc-cli` disconnect operations (sourced from `divekit-devices-remote`).
 pub const DEFAULT_UUYC_DISCONNECT_TIMEOUT_MS: u64 =
-    cua_devices_remote::uu::cli::DEFAULT_DISCONNECT_TIMEOUT.as_millis() as u64;
+    divekit_devices_remote::uu::cli::DEFAULT_DISCONNECT_TIMEOUT.as_millis() as u64;
 
 /// Additional canonical tool names exported by [`UuRemoteFleetRunner`].
 pub const REMOTE_TARGETS_TOOL: &str = "remote_targets";
@@ -58,10 +58,10 @@ pub const REMOTE_TAKEOVER_TOOL: &str = "remote_takeover";
 
 const MIN_AUTH_TOKEN_LEN: usize = 16;
 
-/// Returns the current UNIX epoch timestamp in milliseconds via [`cua_contract::now_unix_ms`].
+/// Returns the current UNIX epoch timestamp in milliseconds via [`divekit_contract::now_unix_ms`].
 #[must_use]
 pub fn now_unix_ms() -> u64 {
-    cua_contract::now_unix_ms()
+    divekit_contract::now_unix_ms()
 }
 
 /// Resolves the `kiki.cua.provider.v1` lease directory using the exact priority
@@ -932,43 +932,57 @@ pub async fn discover_healthy_providers(
     health_timeout: Duration,
     cancel: CancellationToken,
 ) -> Vec<Arc<UuRemoteBusClient>> {
-    let leases = scan_provider_leases(bus_dir, now_unix_ms());
-    let mut healthy = Vec::new();
-    for lease in leases {
-        if cancel.is_cancelled() {
-            break;
-        }
-        let Ok(client) = UuRemoteBusClient::from_lease(lease) else {
-            continue;
-        };
-        let probe = tokio::time::timeout(health_timeout, client.health(cancel.clone())).await;
-        match probe {
-            Ok(Ok(status)) if status.ok && status.provider_id == client.lease().provider_id => {
-                healthy.push(Arc::new(client));
-            }
-            Ok(Ok(status)) => {
-                tracing::debug!(
-                    expected = %client.lease().provider_id,
-                    actual = %status.provider_id,
-                    "ignoring provider lease with mismatched health providerId"
-                );
-            }
-            Ok(Err(err)) => {
-                tracing::debug!(
-                    provider = %client.lease().provider_id,
-                    %err,
-                    "provider /v1/health probe failed"
-                );
-            }
-            Err(_) => {
-                tracing::debug!(
-                    provider = %client.lease().provider_id,
-                    "provider /v1/health probe timed out"
-                );
-            }
-        }
+    if cancel.is_cancelled() {
+        return Vec::new();
     }
-    healthy
+    let leases = scan_provider_leases(bus_dir, now_unix_ms());
+    let probes = leases
+        .into_iter()
+        .filter_map(|lease| UuRemoteBusClient::from_lease(lease).ok())
+        .map(|client| {
+            let cancel = cancel.clone();
+            async move {
+                if cancel.is_cancelled() {
+                    return None;
+                }
+                let probe = tokio::time::timeout(health_timeout, client.health(cancel)).await;
+                match probe {
+                    Ok(Ok(status))
+                        if status.ok && status.provider_id == client.lease().provider_id =>
+                    {
+                        Some(Arc::new(client))
+                    }
+                    Ok(Ok(status)) => {
+                        tracing::debug!(
+                            expected = %client.lease().provider_id,
+                            actual = %status.provider_id,
+                            "ignoring provider lease with mismatched health providerId"
+                        );
+                        None
+                    }
+                    Ok(Err(err)) => {
+                        tracing::debug!(
+                            provider = %client.lease().provider_id,
+                            %err,
+                            "provider /v1/health probe failed"
+                        );
+                        None
+                    }
+                    Err(_) => {
+                        tracing::debug!(
+                            provider = %client.lease().provider_id,
+                            "provider /v1/health probe timed out"
+                        );
+                        None
+                    }
+                }
+            }
+        });
+    futures::future::join_all(probes)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /// Convenience wrapper discovering live providers from the default environment/home bus dir.
@@ -1298,87 +1312,42 @@ impl UuRemoteFleetRunner {
             target_id: "remote:default".to_owned(),
         })
     }
+
+    /// Executes an already-validated [`RemoteTargetAction`] on a v1 provider without
+    /// reparsing the JSON arguments.
+    pub async fn execute_parsed_action(
+        &self,
+        target_id: Option<&str>,
+        action: RemoteTargetAction,
+        cancel: CancellationToken,
+    ) -> Result<Value, TargetError> {
+        if self.observe_only {
+            return Err(TargetError::Unauthorized {
+                target_id: self
+                    .pinned_target_id
+                    .clone()
+                    .unwrap_or_else(|| "remote".to_owned()),
+                reason: "remote_action is disabled in observe-only mode".to_owned(),
+            });
+        }
+        let (client, record) = self.resolve_target(target_id, cancel.clone()).await?;
+        let provider_name = record
+            .transport
+            .clone()
+            .or(record.provider.clone())
+            .unwrap_or_else(|| client.lease().provider_id.clone());
+        let guarded = GuardedRemoteTarget::new(Arc::new(UuRemoteBusTarget::new(
+            client,
+            record.id,
+            provider_name,
+        )));
+        guarded.execute_action(action, cancel).await
+    }
 }
 
 impl TargetToolRunner for UuRemoteFleetRunner {
     fn descriptors(&self) -> Vec<TargetToolDescriptor> {
-        let mut action_properties = crate::remote::remote_action_properties();
-        action_properties.insert(
-            "target_id".to_owned(),
-            json!({ "type": "string", "description": "Optional remote session id." }),
-        );
-        let mut tools = vec![
-            TargetToolDescriptor {
-                name: REMOTE_TARGETS_TOOL.to_owned(),
-                description: "List live remote computer sessions (UU Remote, Proxmox VM, VNC) published on the local kiki.cua.provider.v1 bus.".to_owned(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": {},
-                    "additionalProperties": false
-                }),
-                read_only: true,
-                target_kind: TargetKind::RemoteDesktop,
-            },
-            TargetToolDescriptor {
-                name: REMOTE_INSPECT_TOOL.to_owned(),
-                description: "Inspect live online, human-takeover, or offline state of a remote computer target.".to_owned(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "target_id": { "type": "string", "description": "Optional remote session id (e.g. uu:<hwnd>, pve:<host>:<vmid>, vnc:<host>:<port>)." }
-                    },
-                    "additionalProperties": false
-                }),
-                read_only: true,
-                target_kind: TargetKind::RemoteDesktop,
-            },
-            TargetToolDescriptor {
-                name: REMOTE_OBSERVE_TOOL.to_owned(),
-                description: "Capture a screenshot observation from a remote computer session without sending input.".to_owned(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "target_id": { "type": "string", "description": "Optional remote session id." }
-                    },
-                    "additionalProperties": false
-                }),
-                read_only: true,
-                target_kind: TargetKind::RemoteDesktop,
-            },
-        ];
-        if !self.observe_only {
-            tools.push(TargetToolDescriptor {
-                name: REMOTE_ACTION_TOOL.to_owned(),
-                description: "Execute a control action on a remote computer session. Fails closed on human takeover or offline state without falling back to local desktop.".to_owned(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": action_properties,
-                    "required": ["action"],
-                    "additionalProperties": false
-                }),
-                read_only: false,
-                target_kind: TargetKind::RemoteDesktop,
-            });
-        }
-        if self.expose_takeover {
-            tools.push(TargetToolDescriptor {
-                name: REMOTE_TAKEOVER_TOOL.to_owned(),
-                description: "Hand a remote computer session over to the person using it. Only that person can end the takeover.".to_owned(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "target_id": { "type": "string", "description": "Remote session id." },
-                        "active": { "type": "boolean", "enum": [true], "description": "Always true: hand control to the person." },
-                        "reason": { "type": "string", "description": "Optional takeover reason." }
-                    },
-                    "required": ["target_id", "active"],
-                    "additionalProperties": false
-                }),
-                read_only: false,
-                target_kind: TargetKind::RemoteDesktop,
-            });
-        }
-        tools
+        crate::remote::remote_tool_descriptors(self.observe_only, self.expose_takeover)
     }
 
     fn invoke<'a>(
@@ -1442,31 +1411,8 @@ impl TargetToolRunner for UuRemoteFleetRunner {
                         .await
                 }
                 REMOTE_ACTION_TOOL => {
-                    if self.observe_only {
-                        return Err(TargetError::Unauthorized {
-                            target_id: self
-                                .pinned_target_id
-                                .clone()
-                                .unwrap_or_else(|| "remote".to_owned()),
-                            reason: "remote_action is disabled in observe-only mode".to_owned(),
-                        });
-                    }
-                    let target_id = obj.get("target_id").and_then(Value::as_str);
-                    let (client, record) = self.resolve_target(target_id, cancel.clone()).await?;
-                    let provider_name = record
-                        .transport
-                        .clone()
-                        .or(record.provider.clone())
-                        .unwrap_or_else(|| client.lease().provider_id.clone());
-                    let guarded = GuardedRemoteTarget::new(Arc::new(UuRemoteBusTarget::new(
-                        client,
-                        record.id,
-                        provider_name,
-                    )));
-                    let mut forwarded = obj.clone();
-                    forwarded.remove("target_id");
-                    guarded
-                        .invoke(REMOTE_ACTION_TOOL, Value::Object(forwarded), cancel)
+                    let (target_id, action) = crate::remote::parse_remote_action_with_target(obj)?;
+                    self.execute_parsed_action(target_id.as_deref(), action, cancel)
                         .await
                 }
                 REMOTE_TAKEOVER_TOOL => {
@@ -1530,15 +1476,17 @@ impl TargetToolRunner for UuRemoteFleetRunner {
 }
 
 // ---------------------------------------------------------------------------
-// Native `uuyc-cli` thin delegation to `cua_devices_remote::uu::cli`
+// Native `uuyc-cli` thin delegation to `divekit_devices_remote::uu::cli`
 // ---------------------------------------------------------------------------
 
-pub use cua_devices_remote::uu::cli::{
-    UuycCliDiscovery, UuycCommandOutput, UuycDeviceRecord, discover_uuyc_cli, strip_utf8_bom,
+pub use divekit_devices_remote::RemoteDriverError;
+pub use divekit_devices_remote::uu::cli::{
+    SystemUuycCliExecutor, UuycCliDiscovery, UuycCliExecutor, UuycCommandOutput, UuycDeviceRecord,
+    discover_uuyc_cli, strip_utf8_bom,
 };
 
-fn map_remote_driver_error(err: cua_devices_remote::RemoteDriverError) -> TargetError {
-    use cua_devices_remote::RemoteDriverError as R;
+fn map_remote_driver_error(err: RemoteDriverError) -> TargetError {
+    use RemoteDriverError as R;
     match err {
         R::InvalidArguments(msg) => TargetError::InvalidArguments(msg),
         R::NotFound(program) => TargetError::NotStarted {
@@ -1569,118 +1517,19 @@ fn map_remote_driver_error(err: cua_devices_remote::RemoteDriverError) -> Target
     }
 }
 
-fn map_target_error_to_remote(err: TargetError) -> cua_devices_remote::RemoteDriverError {
-    use cua_devices_remote::RemoteDriverError as R;
-    match err {
-        TargetError::InvalidArguments(msg) => R::InvalidArguments(msg),
-        TargetError::NotStarted {
-            program,
-            missing,
-            reason,
-        } => {
-            if missing {
-                R::NotFound(program)
-            } else {
-                R::Transport(format!("failed to spawn {program}: {reason}"))
-            }
-        }
-        TargetError::HumanTakeover { target_id } => R::HumanTakeoverActive {
-            target_id,
-            external: false,
-            reason: "human takeover active".to_owned(),
-        },
-        TargetError::Unauthorized { target_id, reason } => R::AuthRequired {
-            target_id,
-            message: reason,
-        },
-        TargetError::Offline { target_id, reason } => R::TargetStopped { target_id, reason },
-        TargetError::Cancelled { operation } => R::Cancelled { operation },
-        TargetError::Timeout {
-            operation,
-            timeout_ms,
-        } => R::Timeout {
-            operation,
-            timeout_ms,
-        },
-        TargetError::Protocol(msg) => R::Protocol(msg),
-        TargetError::Transport(msg) => R::Transport(msg),
-        TargetError::ExecutionFailed(msg) => R::ExecutionFailed(msg),
-        other => R::ExecutionFailed(other.to_string()),
-    }
-}
-
-/// Validates a `uuyc-cli` device ID via `cua_devices_remote::uu::cli::validate_uuyc_device_id`.
+/// Validates a `uuyc-cli` device ID via `divekit_devices_remote::uu::cli::validate_uuyc_device_id`.
 pub fn validate_uuyc_device_id(device_id: &str) -> Result<String, TargetError> {
-    cua_devices_remote::uu::cli::validate_uuyc_device_id(device_id)
+    divekit_devices_remote::uu::cli::validate_uuyc_device_id(device_id)
         .map_err(map_remote_driver_error)
 }
 
-/// Parses JSON output from `uuyc-cli` via `cua_devices_remote::uu::cli::parse_uuyc_json_output`.
+/// Parses JSON output from `uuyc-cli` via `divekit_devices_remote::uu::cli::parse_uuyc_json_output`.
 pub fn parse_uuyc_json_output(stdout: &str) -> Result<Value, TargetError> {
-    cua_devices_remote::uu::cli::parse_uuyc_json_output(stdout).map_err(map_remote_driver_error)
-}
-
-/// Testable command execution boundary for `uuyc-cli` using argument arrays.
-pub trait UuycCliExecutor: Send + Sync {
-    fn run_uuyc<'a>(
-        &'a self,
-        cli_path: &'a Path,
-        args: &'a [String],
-        timeout: Duration,
-        cancel: CancellationToken,
-    ) -> BoxFuture<'a, Result<UuycCommandOutput, TargetError>>;
-}
-
-/// Real `uuyc-cli` process executor thin-delegating to
-/// [`cua_devices_remote::uu::cli::SystemUuycCliExecutor`].
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SystemUuycCliExecutor;
-
-impl UuycCliExecutor for SystemUuycCliExecutor {
-    fn run_uuyc<'a>(
-        &'a self,
-        cli_path: &'a Path,
-        args: &'a [String],
-        timeout: Duration,
-        cancel: CancellationToken,
-    ) -> BoxFuture<'a, Result<UuycCommandOutput, TargetError>> {
-        Box::pin(async move {
-            cua_devices_remote::uu::cli::UuycCliExecutor::run_uuyc(
-                &cua_devices_remote::uu::cli::SystemUuycCliExecutor,
-                cli_path,
-                args,
-                timeout,
-                cancel,
-            )
-            .await
-            .map_err(map_remote_driver_error)
-        })
-    }
-}
-
-struct RemoteExecutorBridge<'a, E: UuycCliExecutor>(&'a E);
-
-impl<E: UuycCliExecutor> cua_devices_remote::uu::cli::UuycCliExecutor
-    for RemoteExecutorBridge<'_, E>
-{
-    fn run_uuyc<'a>(
-        &'a self,
-        cli_path: &'a Path,
-        args: &'a [String],
-        timeout: Duration,
-        cancel: CancellationToken,
-    ) -> BoxFuture<'a, Result<UuycCommandOutput, cua_devices_remote::RemoteDriverError>> {
-        Box::pin(async move {
-            self.0
-                .run_uuyc(cli_path, args, timeout, cancel)
-                .await
-                .map_err(map_target_error_to_remote)
-        })
-    }
+    divekit_devices_remote::uu::cli::parse_uuyc_json_output(stdout).map_err(map_remote_driver_error)
 }
 
 fn uuyc_disconnect_snapshot_to_value(
-    snapshot: cua_devices_remote::uu::cli::UuycDeviceStatusSnapshot,
+    snapshot: divekit_devices_remote::uu::cli::UuycDeviceStatusSnapshot,
 ) -> Result<Value, TargetError> {
     let disconnected = !snapshot.status_unavailable && !snapshot.connected;
     let failure_reason = if snapshot.status_unavailable {
@@ -1709,15 +1558,15 @@ fn uuyc_disconnect_snapshot_to_value(
     Ok(val)
 }
 
-/// Lists paired UU Remote devices via [`cua_devices_remote::uu::cli::list_uuyc_devices_with_executor`].
+/// Lists paired UU Remote devices via [`divekit_devices_remote::uu::cli::list_uuyc_devices_with_executor`].
 pub async fn list_uuyc_devices_with_executor<E: UuycCliExecutor>(
     executor: &E,
     cli_path: &Path,
     timeout: Duration,
     cancel: CancellationToken,
 ) -> Result<Vec<UuycDeviceRecord>, TargetError> {
-    cua_devices_remote::uu::cli::list_uuyc_devices_with_executor(
-        &RemoteExecutorBridge(executor),
+    divekit_devices_remote::uu::cli::list_uuyc_devices_with_executor(
+        executor,
         cli_path,
         timeout,
         cancel,
@@ -1726,19 +1575,19 @@ pub async fn list_uuyc_devices_with_executor<E: UuycCliExecutor>(
     .map_err(map_remote_driver_error)
 }
 
-/// Lists paired UU Remote devices via [`cua_devices_remote::uu::cli::list_uuyc_devices`].
+/// Lists paired UU Remote devices via [`divekit_devices_remote::uu::cli::list_uuyc_devices`].
 pub async fn list_uuyc_devices(
     cli_path: &Path,
     timeout: Duration,
     cancel: CancellationToken,
 ) -> Result<Vec<UuycDeviceRecord>, TargetError> {
-    cua_devices_remote::uu::cli::list_uuyc_devices(cli_path, timeout, cancel)
+    divekit_devices_remote::uu::cli::list_uuyc_devices(cli_path, timeout, cancel)
         .await
         .map_err(map_remote_driver_error)
 }
 
 /// Connects to one specific paired UU Remote device via
-/// [`cua_devices_remote::uu::cli::connect_uuyc_device_with_executor`].
+/// [`divekit_devices_remote::uu::cli::connect_uuyc_device_with_executor`].
 pub async fn connect_uuyc_device_with_executor<E: UuycCliExecutor>(
     executor: &E,
     cli_path: &Path,
@@ -1746,8 +1595,8 @@ pub async fn connect_uuyc_device_with_executor<E: UuycCliExecutor>(
     timeout: Duration,
     cancel: CancellationToken,
 ) -> Result<Value, TargetError> {
-    cua_devices_remote::uu::cli::connect_uuyc_device_with_executor(
-        &RemoteExecutorBridge(executor),
+    divekit_devices_remote::uu::cli::connect_uuyc_device_with_executor(
+        executor,
         cli_path,
         device_id,
         timeout,
@@ -1758,20 +1607,20 @@ pub async fn connect_uuyc_device_with_executor<E: UuycCliExecutor>(
 }
 
 /// Connects to one specific paired UU Remote device via
-/// [`cua_devices_remote::uu::cli::connect_uuyc_device`].
+/// [`divekit_devices_remote::uu::cli::connect_uuyc_device`].
 pub async fn connect_uuyc_device(
     cli_path: &Path,
     device_id: &str,
     timeout: Duration,
     cancel: CancellationToken,
 ) -> Result<Value, TargetError> {
-    cua_devices_remote::uu::cli::connect_uuyc_device(cli_path, device_id, timeout, cancel)
+    divekit_devices_remote::uu::cli::connect_uuyc_device(cli_path, device_id, timeout, cancel)
         .await
         .map_err(map_remote_driver_error)
 }
 
 /// Disconnects one specific paired UU Remote device via
-/// [`cua_devices_remote::uu::cli::disconnect_uuyc_device_with_executor`].
+/// [`divekit_devices_remote::uu::cli::disconnect_uuyc_device_with_executor`].
 ///
 /// Hard safety invariant: NEVER runs `device disconnect` without a validated
 /// positional `device_id`, because omitting it disconnects all active sessions.
@@ -1782,8 +1631,8 @@ pub async fn disconnect_uuyc_device_with_executor<E: UuycCliExecutor>(
     timeout: Duration,
     cancel: CancellationToken,
 ) -> Result<Value, TargetError> {
-    let snapshot = cua_devices_remote::uu::cli::disconnect_uuyc_device_with_executor(
-        &RemoteExecutorBridge(executor),
+    let snapshot = divekit_devices_remote::uu::cli::disconnect_uuyc_device_with_executor(
+        executor,
         cli_path,
         device_id,
         timeout,
@@ -1795,7 +1644,7 @@ pub async fn disconnect_uuyc_device_with_executor<E: UuycCliExecutor>(
 }
 
 /// Disconnects one specific paired UU Remote device via
-/// [`cua_devices_remote::uu::cli::disconnect_uuyc_device`].
+/// [`divekit_devices_remote::uu::cli::disconnect_uuyc_device`].
 pub async fn disconnect_uuyc_device(
     cli_path: &Path,
     device_id: &str,
@@ -1803,7 +1652,7 @@ pub async fn disconnect_uuyc_device(
     cancel: CancellationToken,
 ) -> Result<Value, TargetError> {
     let snapshot =
-        cua_devices_remote::uu::cli::disconnect_uuyc_device(cli_path, device_id, timeout, cancel)
+        divekit_devices_remote::uu::cli::disconnect_uuyc_device(cli_path, device_id, timeout, cancel)
             .await
             .map_err(map_remote_driver_error)?;
     uuyc_disconnect_snapshot_to_value(snapshot)
@@ -1828,7 +1677,7 @@ mod convergence_tests {
             args: &'a [String],
             _timeout: Duration,
             _cancel: CancellationToken,
-        ) -> BoxFuture<'a, Result<UuycCommandOutput, TargetError>> {
+        ) -> BoxFuture<'a, Result<UuycCommandOutput, RemoteDriverError>> {
             let owned = args.to_vec();
             self.calls.lock().unwrap().push(owned.clone());
             let connect_ok_false = self.connect_ok_false;
@@ -1899,7 +1748,7 @@ mod convergence_tests {
             args: &'a [String],
             _timeout: Duration,
             _cancel: CancellationToken,
-        ) -> BoxFuture<'a, Result<UuycCommandOutput, TargetError>> {
+        ) -> BoxFuture<'a, Result<UuycCommandOutput, RemoteDriverError>> {
             let owned = args.to_vec();
             self.calls.lock().unwrap().push(owned.clone());
             let (status_code, stdout, stderr) = match owned.get(1).map(String::as_str) {
@@ -1942,33 +1791,33 @@ mod convergence_tests {
 
     #[tokio::test]
     async fn d02_discovery_list_connect_disconnect_delegate_to_cua_devices_remote_cli() {
-        // Compile-time / TypeId proof that DTOs are re-exported directly from cua_devices_remote::uu::cli.
+        // Compile-time / TypeId proof that DTOs are re-exported directly from divekit_devices_remote::uu::cli.
         assert_eq!(
             TypeId::of::<UuycCliDiscovery>(),
-            TypeId::of::<cua_devices_remote::uu::cli::UuycCliDiscovery>()
+            TypeId::of::<divekit_devices_remote::uu::cli::UuycCliDiscovery>()
         );
         assert_eq!(
             TypeId::of::<UuycDeviceRecord>(),
-            TypeId::of::<cua_devices_remote::uu::cli::UuycDeviceRecord>()
+            TypeId::of::<divekit_devices_remote::uu::cli::UuycDeviceRecord>()
         );
         assert_eq!(
             TypeId::of::<UuycCommandOutput>(),
-            TypeId::of::<cua_devices_remote::uu::cli::UuycCommandOutput>()
+            TypeId::of::<divekit_devices_remote::uu::cli::UuycCommandOutput>()
         );
 
-        // Discovery delegates directly to cua_devices_remote::uu::cli::discover_uuyc_cli.
+        // Discovery delegates directly to divekit_devices_remote::uu::cli::discover_uuyc_cli.
         let dir = tempfile::tempdir().expect("tempdir");
         let fake_cli = dir.path().join("uuyc-cli.exe");
         std::fs::write(&fake_cli, b"stub").expect("write stub cli");
         assert_eq!(
             discover_uuyc_cli(Some(&fake_cli), None),
-            cua_devices_remote::uu::cli::discover_uuyc_cli(Some(&fake_cli), None)
+            divekit_devices_remote::uu::cli::discover_uuyc_cli(Some(&fake_cli), None)
         );
         let missing = discover_uuyc_cli(Some(&dir.path().join("nope.exe")), None);
         assert!(!missing.available);
         assert_eq!(missing.source, "settings.cliPath_missing");
 
-        // List: `deviceName` + `isOnline` + `isControlling` are canonical cua_devices_remote::uu::cli fields.
+        // List: `deviceName` + `isOnline` + `isControlling` are canonical divekit_devices_remote::uu::cli fields.
         let exec = RecordingUuycExecutor {
             calls: Mutex::new(Vec::new()),
             connect_ok_false: false,
@@ -1987,7 +1836,7 @@ mod convergence_tests {
         assert!(devices[0].online);
         assert!(devices[0].connected);
 
-        // Connect: ok=true succeeds, and ok=false with exit 0 is rejected by cua_devices_remote::uu::cli.
+        // Connect: ok=true succeeds, and ok=false with exit 0 is rejected by divekit_devices_remote::uu::cli.
         let conn = connect_uuyc_device_with_executor(
             &exec,
             &fake_cli,
@@ -2011,13 +1860,13 @@ mod convergence_tests {
             CancellationToken::new(),
         )
         .await
-        .expect_err("ok=false exit-0 payload must be rejected by cua_devices_remote::uu::cli");
+        .expect_err("ok=false exit-0 payload must be rejected by divekit_devices_remote::uu::cli");
         assert!(
             matches!(err, TargetError::ExecutionFailed(ref msg) if msg.contains("target busy")),
             "unexpected error: {err:?}"
         );
 
-        // Disconnect: delegates to cua_devices_remote::uu::cli which executes `device disconnect`
+        // Disconnect: delegates to divekit_devices_remote::uu::cli which executes `device disconnect`
         // followed by authoritative post-disconnect `device status --json` readback.
         exec.calls.lock().unwrap().clear();
         let disc = disconnect_uuyc_device_with_executor(
@@ -2048,7 +1897,7 @@ mod convergence_tests {
                     "--json".to_owned()
                 ],
             ],
-            "disconnect must route through cua_devices_remote::uu::cli disconnect + status readback"
+            "disconnect must route through divekit_devices_remote::uu::cli disconnect + status readback"
         );
     }
 

@@ -2,8 +2,8 @@
 
 use std::time::Duration;
 
-use cua_contract::{CoreIpcRequest, CoreIpcResponse, MonitorInfo};
-use deskdive::{
+use divekit_contract::{CoreIpcRequest, CoreIpcResponse, MonitorInfo};
+use kiki_dive_runtime::{
     audio::{AudioDeviceDirection, list_audio_devices as list_system_audio_devices},
     daemon::ipc::CoreLocalIpcClient,
     desktop::platform_desktop,
@@ -136,8 +136,8 @@ pub fn collect_audio_device_inventory() -> AudioDeviceInventoryDto {
 }
 
 fn build_audio_devices_dto(
-    inputs: &[deskdive::audio::AudioDeviceInfo],
-    outputs: &[deskdive::audio::AudioDeviceInfo],
+    inputs: &[kiki_dive_runtime::audio::AudioDeviceInfo],
+    outputs: &[kiki_dive_runtime::audio::AudioDeviceInfo],
 ) -> Vec<AudioDeviceDto> {
     let mut devices = Vec::new();
     if !inputs.is_empty() || !outputs.is_empty() {

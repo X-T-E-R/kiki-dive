@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use deskdive::{
+use kiki_dive_runtime::{
     control::{Action, Envelope, ResultMsg, Update},
     desktop::{Observation, Rect},
     models::{
@@ -296,7 +296,7 @@ async fn transcription_still_retries_when_the_stream_rejection_contains_json() {
 
 #[tokio::test]
 async fn responses_charges_reported_usage_before_retry_or_premature_end() {
-    use deskdive::models::BudgetGuard;
+    use kiki_dive_runtime::models::BudgetGuard;
     let usage = json!({"input_tokens":7,"output_tokens":5});
     for (tail, retryable) in [
         (
@@ -682,10 +682,10 @@ async fn tool_calls_are_ordered_reconciled_once_and_followed_by_the_latest_scree
             frame(43, 20, 10),
             BrainInput::ToolResult {
                 command_id: "c".into(),
-                result: ResultMsg::Block(deskdive::control::BlockOutcome::Aborted {
+                result: ResultMsg::Block(kiki_dive_runtime::control::BlockOutcome::Aborted {
                     completed_steps: 1,
                     planned_steps: 0,
-                    state: deskdive::control::SessionState::Paused,
+                    state: kiki_dive_runtime::control::SessionState::Paused,
                     reason: "cancelled".into(),
                 }),
             },
@@ -842,15 +842,15 @@ data: {"type":"response.completed"}
         [
             BrainEvent::TextDelta(" ↑".into()),
             BrainEvent::EpochStarted {
-                connection_id: deskdive::models::ConnectionId(1),
+                connection_id: kiki_dive_runtime::models::ConnectionId(1),
                 prompt_epoch: brain::history::EpochId(1)
             },
             BrainEvent::FrameDelivery {
                 epoch: brain::PromptEpoch {
-                    connection_id: deskdive::models::ConnectionId(1),
+                    connection_id: kiki_dive_runtime::models::ConnectionId(1),
                     prompt_epoch: brain::history::EpochId(1)
                 },
-                delivery: deskdive::frame::FrameDelivery::Sent(4)
+                delivery: kiki_dive_runtime::frame::FrameDelivery::Sent(4)
             },
             BrainEvent::Finished
         ]
@@ -1141,7 +1141,7 @@ async fn responses_rate_limit_stops_after_three_attempts() {
 async fn responses_replaces_the_live_frame_and_retires_the_session() {
     let listener = bind().await;
     let mut profile = profile(&listener);
-    profile.cache = Some(deskdive::config::ProviderCacheConfig {
+    profile.cache = Some(kiki_dive_runtime::config::ProviderCacheConfig {
         prompt_cache_key: Some("stable".into()),
         ..Default::default()
     });
@@ -1160,7 +1160,7 @@ async fn responses_replaces_the_live_frame_and_retires_the_session() {
             brain.retire_session("desk").await;
         }
         let mut ctx = context();
-        ctx.execution_mode = deskdive::control::ExecutionMode::Guide;
+        ctx.execution_mode = kiki_dive_runtime::control::ExecutionMode::Guide;
         let items = [
             frame(id, id as u32 + 4, 4),
             BrainInput::Text(format!("request {id}")),

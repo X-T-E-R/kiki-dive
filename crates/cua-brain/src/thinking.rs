@@ -22,8 +22,8 @@ use serde::{Deserialize, Serialize};
 use crate::catalog::{ResolvedRoute, WireProtocol};
 use crate::routing::normalize_reasoning_effort;
 
-/// Single-source policy mode re-exported from [`cua_contract`].
-pub use cua_contract::ThinkingPolicyMode;
+/// Single-source policy mode re-exported from [`divekit_contract`].
+pub use kiki_dive_contract::ThinkingPolicyMode;
 
 /// Configurable parameters for [`AdaptiveThinkingController`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -374,55 +374,13 @@ impl AdaptiveThinkingState {
 }
 
 /// Returns `false` only when the route's model is explicitly catalogued in the
-/// embedded `zenpi` model registry as non-reasoning (`capabilities.reasoning ==
+/// compiled turn-engine model registry as non-reasoning (`capabilities.reasoning ==
 /// false` and empty `reasoning_levels`). Unknown/custom models remain eligible.
 #[must_use]
 pub fn route_supports_reasoning(route: &ResolvedRoute) -> bool {
     #[cfg(feature = "zenpi")]
     {
-        let Some(model) = route
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|model| !model.is_empty())
-        else {
-            return true;
-        };
-        let registry = zenpi::providers::registry::ModelRegistry::default();
-        let preferred_provider = match route.protocol {
-            WireProtocol::OpenAiChat
-            | WireProtocol::OpenAiResponses
-            | WireProtocol::OllamaChat => Some("openai"),
-            WireProtocol::AnthropicMessages => Some("anthropic"),
-            WireProtocol::GeminiHttp => Some("google"),
-            _ => None,
-        };
-        let mut descriptor = preferred_provider.and_then(|provider| {
-            registry
-                .list(provider)
-                .into_iter()
-                .find(|descriptor| descriptor.id == model)
-        });
-        if descriptor.is_none() {
-            // Custom endpoint/provider names: match the exact model id across
-            // all catalogued providers before treating the model as unknown.
-            for provider in ["openai", "anthropic", "google", "deepseek", "openai-codex"] {
-                if let Some(found) = registry
-                    .list(provider)
-                    .into_iter()
-                    .find(|descriptor| descriptor.id == model)
-                {
-                    descriptor = Some(found);
-                    break;
-                }
-            }
-        }
-        match descriptor {
-            Some(descriptor) => {
-                descriptor.capabilities.reasoning || !descriptor.reasoning_levels.is_empty()
-            }
-            None => true,
-        }
+        crate::zenpi_bridge::zenpi_route_supports_reasoning(route)
     }
     #[cfg(not(feature = "zenpi"))]
     {
@@ -448,12 +406,9 @@ fn sanitize_nonzero_effort(raw: &str, fallback: &str) -> String {
 }
 
 fn resolve_locked_wire_effort(route: &ResolvedRoute) -> Option<String> {
-    #[cfg(feature = "zenpi")]
-    {
-        if let Some(wire_api) = wire_api_for_protocol(route.protocol) {
-            let model = route.model.as_deref().unwrap_or_default();
-            return crate::zenpi_bridge::resolve_zenpi_reasoning_effort(route, wire_api, model);
-        }
+    if crate::turn_engine::is_protocol_supported(route.protocol) {
+        let model = route.model.as_deref().unwrap_or_default();
+        return crate::turn_engine::resolve_route_reasoning_effort(route, model);
     }
     if route.thinking == Some(false) {
         return Some("none".to_owned());
@@ -473,28 +428,24 @@ fn resolve_locked_wire_effort(route: &ResolvedRoute) -> Option<String> {
 #[must_use]
 pub fn resolve_adaptive_nonzero_wire_effort(route: &ResolvedRoute, requested: &str) -> String {
     let safe_requested = sanitize_nonzero_effort(requested, "low");
-    #[cfg(feature = "zenpi")]
-    {
-        if let Some(wire_api) = wire_api_for_protocol(route.protocol) {
-            let model = route.model.as_deref().unwrap_or_default();
-            let mut probe = route.clone();
-            probe.thinking = Some(true);
-            probe.reasoning_effort = Some(safe_requested.clone());
+    if crate::turn_engine::is_protocol_supported(route.protocol) {
+        let model = route.model.as_deref().unwrap_or_default();
+        let mut probe = route.clone();
+        probe.thinking = Some(true);
+        probe.reasoning_effort = Some(safe_requested.clone());
+        if let Some(resolved) = crate::turn_engine::resolve_route_reasoning_effort(&probe, model)
+            && !is_disabled_effort(&resolved)
+        {
+            return resolved;
+        }
+        // Fallback to the lowest non-zero tier supported by the catalog/wire.
+        for fallback in ["low", "minimal", "medium", "high"] {
+            probe.reasoning_effort = Some(fallback.to_owned());
             if let Some(resolved) =
-                crate::zenpi_bridge::resolve_zenpi_reasoning_effort(&probe, wire_api, model)
+                crate::turn_engine::resolve_route_reasoning_effort(&probe, model)
                 && !is_disabled_effort(&resolved)
             {
                 return resolved;
-            }
-            // Fallback to the lowest non-zero tier supported by the catalog/wire.
-            for fallback in ["low", "minimal", "medium", "high"] {
-                probe.reasoning_effort = Some(fallback.to_owned());
-                if let Some(resolved) =
-                    crate::zenpi_bridge::resolve_zenpi_reasoning_effort(&probe, wire_api, model)
-                    && !is_disabled_effort(&resolved)
-                {
-                    return resolved;
-                }
             }
         }
     }
@@ -518,21 +469,6 @@ pub fn resolve_adaptive_nonzero_wire_effort(route: &ResolvedRoute, requested: &s
         return "low".to_owned();
     }
     safe_requested
-}
-
-#[cfg(feature = "zenpi")]
-const fn wire_api_for_protocol(
-    protocol: WireProtocol,
-) -> Option<zenpi::backend::OpenAiWireApi> {
-    match protocol {
-        WireProtocol::OpenAiChat | WireProtocol::OllamaChat => {
-            Some(zenpi::backend::OpenAiWireApi::ChatCompletions)
-        }
-        WireProtocol::OpenAiResponses => Some(zenpi::backend::OpenAiWireApi::Responses),
-        WireProtocol::AnthropicMessages => Some(zenpi::backend::OpenAiWireApi::AnthropicMessages),
-        WireProtocol::GeminiHttp => Some(zenpi::backend::OpenAiWireApi::GoogleGenerativeAi),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

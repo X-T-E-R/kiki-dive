@@ -5,7 +5,7 @@
 
 use std::{collections::BTreeMap, fs, path::Path};
 
-use cua_contract::{
+use kiki_dive_contract::{
     TtsBackendKind, TtsProfileConfig,
     delivery::TtsPatch,
     voice_hub::{
@@ -18,7 +18,7 @@ use cua_contract::{
         VoiceScope, VoiceSlot, VoiceSlotPhase,
     },
 };
-use deskdive::{
+use kiki_dive_runtime::{
     config::{AppConfig, ProviderConfig, SpeechEotConfig},
     models::{tts::WinRtTts, voice::receipts::write_receipt_atomic},
 };
@@ -631,4 +631,348 @@ async fn wake_words_allow_remote_speech_eot_and_still_reject_blank_words() {
     set_wake_words(&desk.app, true, vec![" ".to_owned()])
         .await
         .expect_err("nothing to listen for");
+}
+
+#[tokio::test]
+async fn split_lexicon_no_daemon_rejects_legacy_huayan_preserves_config_and_allows_kokoro() {
+    use kiki_dive_contract::voice_hub::{LayoutEntry, VoiceHostKind};
+    use kiki_dive_runtime::models::voice::runtime::VoiceRuntime;
+    use kiki_desktop_core::voice_commands::{
+        package_usability_error, set_speech_output_source_impl,
+    };
+
+    // Seed real on-disk config with Chat = SystemVoice and NO running daemon.
+    let mut seed = AppConfig::default();
+    seed.voice.set_desired_binding(
+        VoiceScope::Chat,
+        VoiceSlot::Tts,
+        VoiceBinding::SystemVoice { voice: None },
+    );
+    let desk = Desk::new(&seed);
+    let config_dir = desk.dir.path().to_path_buf();
+
+    // Write pre-existing legacy espeak-only `huayan` package & receipt on disk.
+    let huayan_dir = config_dir.join("voice/packages/legacy-huayan");
+    fs::create_dir_all(huayan_dir.join("espeak-ng-data")).unwrap();
+    fs::write(huayan_dir.join("zh_CN-huayan-medium.onnx"), b"legacy-weights").unwrap();
+    fs::write(
+        huayan_dir.join("zh_CN-huayan-medium.onnx.json"),
+        br#"{"phoneme_type":"espeak","espeak":{"voice":"cmn"}}"#,
+    )
+    .unwrap();
+    fs::write(huayan_dir.join("tokens.txt"), b"a 1\n").unwrap();
+    fs::write(huayan_dir.join("espeak-ng-data/phontab"), b"legacy-espeak").unwrap();
+    let huayan_pkg = PackageRef {
+        id: "sherpa:piper-zh_CN-huayan-medium".to_owned(),
+        revision: "vits-piper-zh_CN-huayan-medium".to_owned(),
+        package_key: "default".to_owned(),
+        target: HOST_TARGET.to_owned(),
+    };
+    let huayan_receipt = InstalledPackageReceipt {
+        package: huayan_pkg.clone(),
+        engine: "sherpa".to_owned(),
+        kind: CatalogEntryKind::Tts,
+        name: "Piper 中文 huayan-medium".to_owned(),
+        ownership: PackageOwnership::Managed,
+        verification_level: VerificationLevel::UpstreamDigest,
+        installed_at_ms: 0,
+        root_path: huayan_dir.to_string_lossy().into_owned(),
+        total_bytes: 32,
+        expanded_bytes: 32,
+        files: Vec::new(),
+        layout: BTreeMap::from([
+            ("model".to_owned(), LayoutEntry::Single("zh_CN-huayan-medium.onnx".into())),
+            ("config".to_owned(), LayoutEntry::Single("zh_CN-huayan-medium.onnx.json".into())),
+            ("tokens".to_owned(), LayoutEntry::Single("tokens.txt".into())),
+            ("espeak".to_owned(), LayoutEntry::Single("espeak-ng-data".into())),
+        ]),
+        dependencies: Vec::new(),
+        runtime_ref: None,
+        missing_runtime: false,
+        source_summary: None,
+        needs_relocate: false,
+        pending_cleanup: false,
+        probed_capabilities: None,
+    };
+    write_receipt_atomic(&config_dir, &huayan_receipt).unwrap();
+    assert!(
+        package_usability_error(&huayan_receipt).is_some(),
+        "UI package usability check must flag legacy huayan"
+    );
+
+    // 1. Selecting legacy `huayan` through the real desktop no-daemon entry point MUST fail
+    //    without bumping revision or clearing Chat's SystemVoice binding!
+    let huayan_binding = VoiceBinding::Package {
+        package: huayan_pkg.clone(),
+        runtime: None,
+        options: BTreeMap::new(),
+    };
+    let err = set_speech_output_source_impl(
+        &desk.app,
+        None,
+        SpeechOutputSource::VoiceHub {
+            binding: huayan_binding.clone(),
+        },
+    )
+    .await
+    .expect_err("no-daemon desktop selection must reject legacy espeak-only huayan");
+    assert_eq!(err.code, "unsupported_package");
+
+    // Reopen fresh DesktopAppState from disk to verify nothing was overwritten.
+    let mut reopened_state = DesktopAppState::with_config_dir(config_dir.clone());
+    reopened_state.auto_spawn_embedded_daemon = false;
+    let (reread, _, load_err) = reopened_state.load_config_checked();
+    assert_eq!(load_err, None);
+    assert_eq!(reread.voice.selection_revision, 0);
+    assert_eq!(
+        reread.voice.desired_binding(VoiceScope::All, VoiceSlot::Tts),
+        VoiceBinding::Disabled
+    );
+    assert_eq!(
+        reread.voice.desired_binding(VoiceScope::Chat, VoiceSlot::Tts),
+        VoiceBinding::SystemVoice { voice: None },
+        "failed selection must not clear other scopes"
+    );
+
+    // 2. Pre-upgrade disk config that already points at `huayan` stays readable, allows unrelated
+    //    settings edits, and NEVER reports `Active` on cold-On or Off->On restart.
+    change_config_core(&desk.app, |cfg| {
+        cfg.voice
+            .set_desired_binding(VoiceScope::All, VoiceSlot::Tts, huayan_binding.clone());
+        Ok(())
+    })
+    .unwrap();
+    set_wake_words(&desk.app, true, vec!["小基".to_owned()])
+        .await
+        .expect("unrelated settings edit must still succeed with legacy huayan on disk");
+    let persisted = desk.cfg();
+    assert_eq!(
+        persisted.voice.desired_binding(VoiceScope::All, VoiceSlot::Tts),
+        huayan_binding
+    );
+    let rt = VoiceRuntime::new_with_power(
+        config_dir.clone(),
+        &persisted.voice,
+        VoiceHostKind::Embedded,
+        true,
+    );
+    let cold_tts = rt
+        .snapshot()
+        .bindings
+        .into_iter()
+        .find(|s| s.scope == VoiceScope::All && s.slot == VoiceSlot::Tts)
+        .unwrap();
+    assert_eq!(cold_tts.active, VoiceBinding::Disabled);
+    assert_eq!(cold_tts.phase, VoiceSlotPhase::Error);
+    assert_eq!(
+        cold_tts.error.as_ref().map(|e| e.code.as_str()),
+        Some("unsupported_package")
+    );
+    rt.set_power_state(false, 2);
+    let back_on = rt.set_power_state(true, 3);
+    let on_tts = back_on
+        .bindings
+        .into_iter()
+        .find(|s| s.scope == VoiceScope::All && s.slot == VoiceSlot::Tts)
+        .unwrap();
+    assert_eq!(on_tts.active, VoiceBinding::Disabled);
+    assert_eq!(on_tts.phase, VoiceSlotPhase::Error);
+    rt.set_power_state(false, 4);
+
+    // 3. Valid Kokoro FP32 package on disk selects cleanly with no daemon, persists revision,
+    //    and activates cleanly on cold-On.
+    let kokoro_dir = config_dir.join("voice/packages/kokoro-fp32");
+    fs::create_dir_all(&kokoro_dir).unwrap();
+    for f in ["model.onnx", "voices.bin", "tokens.txt", "lexicon-zh.txt", "lexicon-us-en.txt"] {
+        fs::write(kokoro_dir.join(f), b"stub-kokoro").unwrap();
+    }
+    let kokoro_pkg = PackageRef {
+        id: "sherpa:kokoro-multi-lang-v1_1".to_owned(),
+        revision: "v1.1".to_owned(),
+        package_key: "fp32".to_owned(),
+        target: HOST_TARGET.to_owned(),
+    };
+    let kokoro_receipt = InstalledPackageReceipt {
+        package: kokoro_pkg.clone(),
+        engine: "sherpa".to_owned(),
+        kind: CatalogEntryKind::Tts,
+        name: "Kokoro 多语种 v1.1".to_owned(),
+        ownership: PackageOwnership::Managed,
+        verification_level: VerificationLevel::UpstreamDigest,
+        installed_at_ms: 0,
+        root_path: kokoro_dir.to_string_lossy().into_owned(),
+        total_bytes: 55,
+        expanded_bytes: 55,
+        files: Vec::new(),
+        layout: BTreeMap::from([
+            ("model".to_owned(), LayoutEntry::Single("model.onnx".into())),
+            ("voices".to_owned(), LayoutEntry::Single("voices.bin".into())),
+            ("tokens".to_owned(), LayoutEntry::Single("tokens.txt".into())),
+            ("lexicon_zh".to_owned(), LayoutEntry::Single("lexicon-zh.txt".into())),
+            ("lexicon_en_us".to_owned(), LayoutEntry::Single("lexicon-us-en.txt".into())),
+        ]),
+        dependencies: Vec::new(),
+        runtime_ref: None,
+        missing_runtime: false,
+        source_summary: None,
+        needs_relocate: false,
+        pending_cleanup: false,
+        probed_capabilities: None,
+    };
+    write_receipt_atomic(&config_dir, &kokoro_receipt).unwrap();
+    assert_eq!(package_usability_error(&kokoro_receipt), None);
+
+    let kokoro_binding = VoiceBinding::Package {
+        package: kokoro_pkg,
+        runtime: None,
+        options: BTreeMap::new(),
+    };
+    let not_applied = set_speech_output_source_impl(
+        &desk.app,
+        None,
+        SpeechOutputSource::VoiceHub {
+            binding: kokoro_binding.clone(),
+        },
+    )
+    .await
+    .expect("valid Kokoro FP32 must select cleanly");
+    assert!(not_applied.is_empty());
+    let after = desk.cfg();
+    assert_eq!(after.voice.selection_revision, 1);
+    assert_eq!(
+        after.voice.desired_binding(VoiceScope::All, VoiceSlot::Tts),
+        kokoro_binding
+    );
+    let rt_ok = VoiceRuntime::new_with_power(
+        config_dir.clone(),
+        &after.voice,
+        VoiceHostKind::Embedded,
+        true,
+    );
+    let ok_tts = rt_ok
+        .snapshot()
+        .bindings
+        .into_iter()
+        .find(|s| s.scope == VoiceScope::All && s.slot == VoiceSlot::Tts)
+        .unwrap();
+    assert_eq!(ok_tts.active, kokoro_binding);
+    assert_eq!(ok_tts.phase, VoiceSlotPhase::Active);
+    assert_eq!(ok_tts.error, None);
+    rt_ok.set_power_state(false, 2);
+
+    // 4. R2 T1 closure: if a persisted package directory is moved/relocated away, neither cold-On
+    //    nor Off->On may report Active — both report missing_files while keeping desired & other
+    //    scopes intact; restoring the directory allows Off->On to re-evaluate cleanly.
+    let relocated_dir = config_dir.join("voice/packages/kokoro-fp32-moved");
+    fs::rename(&kokoro_dir, &relocated_dir).unwrap();
+    let rt_missing = VoiceRuntime::new_with_power(
+        config_dir.clone(),
+        &after.voice,
+        VoiceHostKind::Embedded,
+        true,
+    );
+    let missing_snap = rt_missing.snapshot();
+    let missing_tts = missing_snap
+        .bindings
+        .iter()
+        .find(|s| s.scope == VoiceScope::All && s.slot == VoiceSlot::Tts)
+        .unwrap();
+    assert_eq!(missing_tts.desired, kokoro_binding);
+    assert_eq!(missing_tts.active, VoiceBinding::Disabled);
+    assert_eq!(missing_tts.phase, VoiceSlotPhase::Error);
+    assert_eq!(
+        missing_tts.error.as_ref().map(|e| e.code.as_str()),
+        Some("missing_files")
+    );
+
+    rt_missing.set_power_state(false, 2);
+    let still_missing = rt_missing.set_power_state(true, 3);
+    let still_missing_tts = still_missing
+        .bindings
+        .iter()
+        .find(|s| s.scope == VoiceScope::All && s.slot == VoiceSlot::Tts)
+        .unwrap();
+    assert_eq!(still_missing_tts.active, VoiceBinding::Disabled);
+    assert_eq!(still_missing_tts.phase, VoiceSlotPhase::Error);
+    assert_eq!(
+        still_missing_tts.error.as_ref().map(|e| e.code.as_str()),
+        Some("missing_files")
+    );
+
+    // Restoring the directory and toggling Off->On re-activates cleanly.
+    fs::rename(&relocated_dir, &kokoro_dir).unwrap();
+    rt_missing.set_power_state(false, 4);
+    let restored = rt_missing.set_power_state(true, 5);
+    let restored_tts = restored
+        .bindings
+        .iter()
+        .find(|s| s.scope == VoiceScope::All && s.slot == VoiceSlot::Tts)
+        .unwrap();
+    assert_eq!(restored_tts.active, kokoro_binding);
+    assert_eq!(restored_tts.phase, VoiceSlotPhase::Active);
+    assert_eq!(restored_tts.error, None);
+    rt_missing.set_power_state(false, 6);
+
+    // Same check for a legacy `huayan` package whose directory was moved away: must report
+    // missing_files (never Active) while absent without clobbering unrelated Chat scope, and
+    // report unsupported_package once restored.
+    let huayan_moved = config_dir.join("voice/packages/huayan-moved");
+    fs::rename(&huayan_dir, &huayan_moved).unwrap();
+    let rt_huayan_missing = VoiceRuntime::new_with_power(
+        config_dir.clone(),
+        &persisted.voice,
+        VoiceHostKind::Embedded,
+        true,
+    );
+    let hm_snap = rt_huayan_missing.snapshot();
+    let hm_tts = hm_snap
+        .bindings
+        .iter()
+        .find(|s| s.scope == VoiceScope::All && s.slot == VoiceSlot::Tts)
+        .unwrap();
+    assert_eq!(hm_tts.desired, huayan_binding);
+    assert_eq!(hm_tts.active, VoiceBinding::Disabled);
+    assert_eq!(hm_tts.phase, VoiceSlotPhase::Error);
+    assert_eq!(
+        hm_tts.error.as_ref().map(|e| e.code.as_str()),
+        Some("missing_files")
+    );
+    let hm_chat = hm_snap
+        .bindings
+        .iter()
+        .find(|s| s.scope == VoiceScope::Chat && s.slot == VoiceSlot::Tts)
+        .unwrap();
+    assert_eq!(
+        hm_chat.active,
+        VoiceBinding::SystemVoice { voice: None },
+        "missing All TTS dir must not clobber unrelated Chat scope"
+    );
+    rt_huayan_missing.set_power_state(false, 2);
+    let hm_on = rt_huayan_missing.set_power_state(true, 3);
+    let hm_on_tts = hm_on
+        .bindings
+        .into_iter()
+        .find(|s| s.scope == VoiceScope::All && s.slot == VoiceSlot::Tts)
+        .unwrap();
+    assert_eq!(hm_on_tts.active, VoiceBinding::Disabled);
+    assert_eq!(hm_on_tts.phase, VoiceSlotPhase::Error);
+    assert_eq!(
+        hm_on_tts.error.as_ref().map(|e| e.code.as_str()),
+        Some("missing_files")
+    );
+    fs::rename(&huayan_moved, &huayan_dir).unwrap();
+    rt_huayan_missing.set_power_state(false, 4);
+    let hm_restored = rt_huayan_missing.set_power_state(true, 5);
+    let hm_restored_tts = hm_restored
+        .bindings
+        .into_iter()
+        .find(|s| s.scope == VoiceScope::All && s.slot == VoiceSlot::Tts)
+        .unwrap();
+    assert_eq!(hm_restored_tts.active, VoiceBinding::Disabled);
+    assert_eq!(hm_restored_tts.phase, VoiceSlotPhase::Error);
+    assert_eq!(
+        hm_restored_tts.error.as_ref().map(|e| e.code.as_str()),
+        Some("unsupported_package")
+    );
+    rt_huayan_missing.set_power_state(false, 6);
 }

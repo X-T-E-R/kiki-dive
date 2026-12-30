@@ -1,13 +1,13 @@
 //! Voice model packages: catalogue, download, import, deletion.
 
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     CancelVoiceDownloadRequest, CleanupVoiceModelsRequest, CleanupVoiceModelsResult, DeleteOutcome,
     DeleteVoiceModelRequest, DeleteVoiceModelResult, DownloadJob, DownloadPlanResult,
     DownloadVoiceModelRequest, ImportLocalReceipt, ImportLocalVoiceModelRequest, ModelCatalogEntry,
     PackageRef, PlanVoiceDownloadRequest, ResolveVoiceSourceRequest, ResolveVoiceSourceResult,
     VoiceBinding, VoiceError, VoiceInventory, VoiceScope, VoiceSlot,
 };
-use deskdive::config::VoiceConfig;
+use kiki_dive_runtime::config::VoiceConfig;
 
 use super::{
     emit_inventory_changed, fetch_voice_state,

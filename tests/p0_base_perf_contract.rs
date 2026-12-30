@@ -8,24 +8,24 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cua_contract::{
+use divekit_contract::{
     AxNodeSummary, AxStatus, AxSummary, CaptureRequest, ClientIdentity, CoexistencePolicy,
     CoreAction, CoreIpcRequest, CoreIpcResponse, Envelope, GrantOwner, ImageFormat, InputDomain,
     JpegSubsampling, ObserveViewRequest, PngCompression, PngFilter, Rect, ResizeFilter,
     SessionState, StepOutcome,
 };
-use deskdive::{
+use divekit_frame::{
+        SharedSourceFramePool, encode_jpeg_rgba, encode_png_rgba, render_view_raster_with_filter,
+        resize_rgba, sampled_pixel_hash,
+    };
+use divekit_desktop::CoreDaemonServer;
+use kiki_dive_runtime::{
     control::{
         CoreControlConfig, CoreControlError, CoreControlHandle, CoreResultMsg, ExecutionMode,
     },
-    daemon::CoreDaemonServer,
     desktop::{
         Capabilities, DesktopBackend, DesktopError, FakeDesktop, InputEvent, Observation,
         Primitive, Receipt, StagedObservation,
-    },
-    frame::{
-        SharedSourceFramePool, encode_jpeg_rgba, encode_png_rgba, render_view_raster_with_filter,
-        resize_rgba, sampled_pixel_hash,
     },
 };
 use futures::{future::BoxFuture, stream::BoxStream};
@@ -43,7 +43,7 @@ struct InstrumentedDesktop {
     ax_calls: Arc<AtomicUsize>,
     observed_ax_depth: Arc<AtomicU32>,
     observed_ax_nodes: Arc<AtomicU32>,
-    observed_ax_config: Arc<Mutex<Option<cua_contract::EffectiveA11yConfig>>>,
+    observed_ax_config: Arc<Mutex<Option<divekit_contract::EffectiveA11yConfig>>>,
     stale_first_ax: bool,
     staged_started: Arc<tokio::sync::Notify>,
     release_staged: Arc<Mutex<Option<tokio::sync::Notify>>>,
@@ -93,7 +93,7 @@ impl DesktopBackend for InstrumentedDesktop {
         self.inner.observe_passive(request)
     }
 
-    fn display_topology(&self) -> BoxFuture<'_, Result<cua_contract::DisplayTopology, DesktopError>> {
+    fn display_topology(&self) -> BoxFuture<'_, Result<divekit_contract::DisplayTopology, DesktopError>> {
         self.inner.display_topology()
     }
 
@@ -123,7 +123,7 @@ impl DesktopBackend for InstrumentedDesktop {
     fn commit_staged(&self, staged: StagedObservation) -> Result<Observation, DesktopError> {
         let mut obs = self.inner.commit_staged(staged)?;
         if obs.active_window.is_none() {
-            obs.active_window = Some(cua_contract::WindowInfo {
+            obs.active_window = Some(divekit_contract::WindowInfo {
                 id: "0x0000000000001234".into(),
                 title: "TestWindow".into(),
                 app: Some("test.exe".into()),
@@ -212,7 +212,7 @@ impl DesktopBackend for InstrumentedDesktop {
     fn accessibility_summary_with_config(
         &self,
         window_id: Option<&str>,
-        config: cua_contract::EffectiveA11yConfig,
+        config: divekit_contract::EffectiveA11yConfig,
     ) -> BoxFuture<'_, AxSummary> {
         *self.observed_ax_config.lock().unwrap() = Some(config);
         self.accessibility_summary_bounded(window_id, config.max_nodes, Some(config.max_depth))
@@ -307,9 +307,9 @@ fn p0_3_msgpack_serde_bytes_wire_compact_and_legacy_seq_compatible() {
             observation_id: u64,
             bounds: Rect,
             image: Vec<u8>,
-            monitors: Vec<cua_contract::MonitorInfo>,
-            active_window: Option<cua_contract::WindowInfo>,
-            pointer: Option<cua_contract::PointerState>,
+            monitors: Vec<divekit_contract::MonitorInfo>,
+            active_window: Option<divekit_contract::WindowInfo>,
+            pointer: Option<divekit_contract::PointerState>,
         },
     }
     let legacy = LegacyResp::Observation {
@@ -815,7 +815,7 @@ async fn bp_l2_invalid_max_size_rejected_before_capture_without_mutating_owner_p
 #[cfg(feature = "byok")]
 #[tokio::test]
 async fn bp_s1_app_config_flows_to_observed_media_and_a11y_budget() {
-    let app = deskdive::config::AppConfig::from_toml_str(
+    let app = kiki_dive_runtime::config::AppConfig::from_toml_str(
         r#"
         version = 1
         [routing]
@@ -852,7 +852,7 @@ async fn bp_s1_app_config_flows_to_observed_media_and_a11y_budget() {
     // Feed resolved config into a real CoreControlHandle::observe_view over a 3840x2160 frame.
     let dir = tempfile::tempdir().unwrap();
     let frame_4k = RgbaImage::from_pixel(3840, 2160, Rgba([40, 90, 160, 255]));
-    let fake = FakeDesktop::with_monitors(vec![cua_contract::MonitorInfo {
+    let fake = FakeDesktop::with_monitors(vec![divekit_contract::MonitorInfo {
         id: "primary".into(),
         bounds: Rect {
             x: 0,
@@ -913,7 +913,7 @@ async fn bp_s1_app_config_flows_to_observed_media_and_a11y_budget() {
 #[cfg(feature = "byok")]
 #[test]
 fn bp_s1_explicit_global_max_edge_1920_takes_effect_while_omitted_stays_unbounded() {
-    let legacy = deskdive::config::AppConfig::from_toml_str("version = 1\n[routing]\n")
+    let legacy = kiki_dive_runtime::config::AppConfig::from_toml_str("version = 1\n[routing]\n")
         .expect("parse legacy config without ui.media_transform");
     let legacy_media = legacy.resolve_media(Some("byok"), None, None).unwrap();
     assert_eq!(legacy_media.max_edge, None);
@@ -928,12 +928,12 @@ fn bp_s1_explicit_global_max_edge_1920_takes_effect_while_omitted_stays_unbounde
         let toml = format!(
             "version = 1\n[routing]\n[ui.media_transform]\nmax_edge_px = {edge}\n"
         );
-        let app = deskdive::config::AppConfig::from_toml_str(&toml)
+        let app = kiki_dive_runtime::config::AppConfig::from_toml_str(&toml)
             .expect("parse config with explicit ui.media_transform.max_edge_px");
         let media = app.resolve_media(Some("byok"), None, None).unwrap();
         assert_eq!(media.max_edge, Some(edge));
         assert_eq!(media.max_size(), Some((edge, edge)));
-        let (rendered, _) = deskdive::frame::render_view_raster_with_filter(
+        let (rendered, _) = divekit_frame::render_view_raster_with_filter(
             &full_6400,
             Rect {
                 x: 0,
@@ -957,7 +957,7 @@ fn bp_s1_explicit_global_max_edge_1920_takes_effect_while_omitted_stays_unbounde
 #[cfg(feature = "byok")]
 #[test]
 fn bp_l4_jpeg_quality_100_validates_resolves_and_encodes_cleanly() {
-    let app = deskdive::config::AppConfig::from_toml_str(
+    let app = kiki_dive_runtime::config::AppConfig::from_toml_str(
         r#"
         version = 1
         [routing]
@@ -982,7 +982,7 @@ fn bp_l4_jpeg_quality_100_validates_resolves_and_encodes_cleanly() {
         ])
     });
     for q in [1u8, 96u8, 98u8, 100u8] {
-        let bytes = deskdive::frame::encode_jpeg_rgba(&frame, q, media.jpeg_subsampling)
+        let bytes = divekit_frame::encode_jpeg_rgba(&frame, q, media.jpeg_subsampling)
             .expect("encode_jpeg_rgba must succeed across 1..=100");
         assert!(bytes.starts_with(&[0xFF, 0xD8, 0xFF]), "q={q} must emit valid JPEG");
         let decoded = image::load_from_memory(&bytes).expect("decode JPEG");
@@ -1026,12 +1026,12 @@ fn bp_s4_fir_rayon_matches_scalar_reference_for_opaque_and_alpha() {
     unsafe { scalar_resizer.set_cpu_extensions(CpuExtensions::None) };
 
     for (src, crop, dst_w, dst_h, use_alpha) in cases {
-        let actual = deskdive::frame::resize_rgba_cropped(
+        let actual = divekit_frame::resize_rgba_cropped(
             src,
             crop,
             dst_w,
             dst_h,
-            cua_contract::ResizeFilter::FastBilinear,
+            divekit_contract::ResizeFilter::FastBilinear,
         )
         .expect("resize_rgba_cropped");
 

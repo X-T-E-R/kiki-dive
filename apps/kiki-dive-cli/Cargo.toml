@@ -1,0 +1,67 @@
+[package]
+name = "kiki-dive-cli"
+version = "0.6.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Kiki Dive standalone CLI (run/daemon/mcp/history/doctor/bench/skydive/console)"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "kikidive"
+path = "src/bin/kikidive.rs"
+
+[features]
+default = ["voice-hub", "engine-zenpi"]
+voice-hub = ["kiki-dive-runtime/voice-hub"]
+engine-zenpi = ["cua-brain/zenpi"]
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
+base64 = "0.23"
+clap = { version = "4", features = ["derive"] }
+cua-brain = { path = "../../crates/cua-brain", features = ["skydive-client"] }
+cua-browser = { path = "../../crates/cua-browser" }
+divekit-contract.workspace = true
+divekit-desktop.workspace = true
+divekit-frame.workspace = true
+kiki-dive-contract = { workspace = true, features = ["delivery"] }
+divekit-devices = { workspace = true, features = ["all-devices"] }
+divekit-devices-android = { workspace = true, features = ["adb", "scrcpy-v4"] }
+divekit-devices-remote.workspace = true
+cua-targets = { path = "../../crates/cua-targets" }
+kiki-dive-runtime = { path = "../..", default-features = false, features = ["byok", "audio", "recording", "i18n", "tray", "ego-service", "rmcp"] }
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+openh264 = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "process", "io-std", "io-util", "net", "signal", "fs"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "smallvec", "tracing-log"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+yuv = "0.8"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+kiki-dive-runtime = { path = "../..", default-features = false, features = ["winrt-tts"] }
+fast_image_resize = "6.2"
+kikidive-shim = { path = "../../tools/kikidive-shim" }
+windows-capture = "2.0"
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+divekit-desktop = { workspace = true, features = ["e1-server"] }
+divekit-local-ipc.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "test-util"] }
+tokio-tungstenite = "0.30"
+
+[lints]
+workspace = true

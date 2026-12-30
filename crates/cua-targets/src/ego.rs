@@ -11,7 +11,7 @@ use cua_brain::browser_tools::{
     ego_run_schema, ego_status_schema, parse_ego_tool_call,
 };
 use cua_browser::{EgoRunner, EgoStatus};
-use cua_contract::{
+use divekit_contract::{
     BROWSER_DEFAULT_TIMEOUT_MS, BROWSER_MAX_TIMEOUT_MS, BROWSER_MIN_TIMEOUT_MS, BrowserCall,
     BrowserReceipt, BrowserRequest, ClientIdentity, ExecutionEpoch, GrantOwner,
 };

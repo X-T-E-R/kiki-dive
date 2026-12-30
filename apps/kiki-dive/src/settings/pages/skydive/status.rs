@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use deskdive::config::{SkydiveAccessMethod, SkydiveMediaMode};
+use kiki_dive_runtime::config::{SkydiveAccessMethod, SkydiveMediaMode};
 use kiki_desktop_core::{
     commands::{
         self, DesktopConfigSnapshot, SkydivePrimaryDotReceipt, SkydiveUsageReceipt,

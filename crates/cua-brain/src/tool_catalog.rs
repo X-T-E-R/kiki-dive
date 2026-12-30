@@ -7,7 +7,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use cua_contract::{ArtifactKind, DeliverySeverity, EffectiveDelivery, ExecutionEpoch};
+use divekit_contract::ExecutionEpoch;
+use kiki_dive_contract::{ArtifactKind, DeliverySeverity, EffectiveDelivery};
 use futures::future::BoxFuture;
 use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize};

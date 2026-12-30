@@ -13,7 +13,7 @@ use axum::{Json, Router};
 use cua_targets::{
     CUA_PROVIDER_PROTOCOL, CuaProviderLease, GuardedRemoteTarget, REMOTE_ACTION_TOOL,
     REMOTE_INSPECT_TOOL, REMOTE_OBSERVE_TOOL, REMOTE_TAKEOVER_TOOL, REMOTE_TARGETS_TOOL,
-    RemoteTargetAction, TargetDeviceState, TargetError, TargetToolRunner, UU_PROVIDER_ID,
+    RemoteTargetAction, TargetDeviceState, TargetToolRunner, UU_PROVIDER_ID,
     UuActRequest, UuObserveRequest, UuRemoteBusClient, UuRemoteBusTarget, UuRemoteFleetRunner,
     UuTakeoverRequest, UuycCliExecutor, UuycCommandOutput, connect_uuyc_device_with_executor,
     disconnect_uuyc_device_with_executor, discover_healthy_providers,
@@ -622,7 +622,7 @@ impl UuycCliExecutor for MockUuycExecutor {
         args: &'a [String],
         _timeout: Duration,
         _cancel: CancellationToken,
-    ) -> BoxFuture<'a, Result<UuycCommandOutput, TargetError>> {
+    ) -> BoxFuture<'a, Result<UuycCommandOutput, cua_targets::RemoteDriverError>> {
         let args_owned = args.to_vec();
         self.calls.lock().unwrap().push(args_owned.clone());
         Box::pin(async move {

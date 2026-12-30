@@ -1,7 +1,7 @@
 //! The screens: where they stand, which are shared, and which one is the main
 //! view.
 
-use deskdive::config::AppConfig;
+use kiki_dive_runtime::config::AppConfig;
 use nsh_core::prelude::*;
 
 use super::found::{Found, Monitor};

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     CatalogEntryKind, ImportLocalReceipt, ImportLocalVoiceModelRequest, LayoutEntry, LocalImportHandling,
     MappingSlotPrompt,
 };

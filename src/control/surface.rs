@@ -4,7 +4,7 @@
 //! Nothing here is reachable from the core (bridge/MCP) request set: a caller
 //! that asks for an action must not be able to approve it.
 
-use cua_contract::CoreAction;
+use divekit_contract::CoreAction;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

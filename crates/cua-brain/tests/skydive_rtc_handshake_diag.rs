@@ -30,7 +30,7 @@ use cua_brain::skydive::transport::{
     normalize_inbound_event_type, open_transport, summarize_sdp_candidates,
 };
 use cua_brain::skydive::{BootstrapRequest, SkydiveClient, SkydiveError};
-use cua_contract::{CoreAction, ExecutionEpoch, Rect};
+use divekit_contract::{CoreAction, ExecutionEpoch, Rect};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::{TcpListener, UdpSocket};

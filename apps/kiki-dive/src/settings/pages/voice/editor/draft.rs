@@ -5,7 +5,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     CustomProviderKind, HttpBodySpec, HttpHeader, HttpResponseSpec, HttpSpec, HttpTlsMode, HttpTlsSpec,
     PcmSampleFormat, ScriptAudioFormat, ScriptAudioVia, ScriptInputMode, ScriptLaunch, ScriptOutputSpec, ScriptSpec,
     VoiceProviderDefinition, VoiceSlot,

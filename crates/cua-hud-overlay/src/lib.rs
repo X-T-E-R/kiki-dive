@@ -1,13 +1,13 @@
 //! Pure Rust adaptive native runtime feedback HUD (`cua-hud-overlay`).
 //!
-//! Strictly Form B only — NEVER depended on by Form A (`cua-kiki-bridge` or
-//! `deskdive --no-default-features`).
+//! Strictly Form B only — NEVER depended on by Form A (`divekit-bridge` or
+//! `kiki-dive-runtime --no-default-features`).
 //!
 //! Refresh policy:
 //! - Idle (no active animations): **0 Hz** on-demand dirty frames (zero redraws).
 //! - Active animations: **`RefreshMode::Auto`** follows the target monitor's
 //!   real refresh rate / OS VSync (`DwmFlush` on Windows), with optional
-//!   **`RefreshMode::Fixed { hz }`** override through [`cua_contract::LayeredConfigResolver`].
+//!   **`RefreshMode::Fixed { hz }`** override through [`divekit_contract::LayeredConfigResolver`].
 
 pub mod cursor;
 pub mod edge_glow;

@@ -648,7 +648,7 @@ pub struct RtcTransportConfig {
     /// `worker_args`.
     pub worker_binary: Option<PathBuf>,
     /// Extra arguments appended to the worker command line (for example
-    /// `__skydive-rtc-worker` for the `rust-cua` single binary).
+    /// `__skydive-rtc-worker` for the `kikidive` single binary).
     pub worker_args: Vec<String>,
     pub video_bitrate_bps: u32,
     pub video_max_fps: f64,

@@ -2,7 +2,7 @@
 
 #[test]
 fn black_wayland_frame_does_not_blame_xwayland() {
-    use deskdive::desktop::wayland::WaylandDesktop;
+    use divekit_desktop::desktop::wayland::WaylandDesktop;
     let mut image = image::RgbaImage::from_pixel(8, 8, image::Rgba([0, 0, 0, 255]));
     let hint = WaylandDesktop::blank_capture_diagnostic(&image).unwrap();
     assert!(hint.contains("monitor") && !hint.contains("XWayland"));

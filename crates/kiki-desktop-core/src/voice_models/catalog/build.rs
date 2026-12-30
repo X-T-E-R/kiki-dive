@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use cua_contract::voice_hub::{ArchiveKind, Artifact, LayoutEntry, ModelPackageSpec, Origin};
+use kiki_dive_contract::voice_hub::{ArchiveKind, Artifact, LayoutEntry, ModelPackageSpec, Origin};
 use serde_json::{Value, json};
 
 /// GitHub release repository for Sherpa-ONNX model archives.

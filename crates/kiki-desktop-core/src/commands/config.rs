@@ -6,8 +6,8 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
-use cua_contract::InputFeedbackConfig;
-use deskdive::{
+use divekit_contract::InputFeedbackConfig;
+use kiki_dive_runtime::{
     config::{
         AppConfig, DEFAULT_AUTO_COMPACT_TOKENS, InvalidField, LoadedConfig, PRIMARY_CONFIG_FILE_NAME, RoleRoute,
         load_app_config_lenient,
@@ -39,7 +39,7 @@ use crate::{
 pub(super) const CONFIG_FILE_NAME: &str = PRIMARY_CONFIG_FILE_NAME;
 
 /// Default token budget for `[chat].auto_compact_tokens` (`63A §2.5`: 250k default, `0` = disabled),
-/// unified with the single source of truth `deskdive::config::DEFAULT_AUTO_COMPACT_TOKENS`.
+/// unified with the single source of truth `kiki_dive_runtime::config::DEFAULT_AUTO_COMPACT_TOKENS`.
 pub const DEFAULT_CHAT_AUTO_COMPACT_TOKENS: u64 = DEFAULT_AUTO_COMPACT_TOKENS;
 
 fn default_chat_auto_compact_tokens() -> u64 {
@@ -225,7 +225,7 @@ fn add_what_only_runs(state: &DesktopAppState, snapshot: &mut DesktopConfigSnaps
     status.oauth_service = known_service_access(state, status.oauth_service.take());
 }
 
-/// Reads `[chat].auto_compact_tokens` via the single-source `deskdive::config::persist` helper
+/// Reads `[chat].auto_compact_tokens` via the single-source `kiki_dive_runtime::config::persist` helper
 /// and returns `(effective_value, optional_field_error)` so invalid disk values report locally
 /// on ChatPage without poisoning unrelated tabs or overwriting disk values with defaults (`C01`).
 pub fn read_chat_auto_compact_tokens_state_from_dir(config_dir: &Path) -> (u64, Option<String>) {
@@ -244,7 +244,7 @@ pub fn read_chat_auto_compact_tokens_from_dir(config_dir: &Path) -> u64 {
 }
 
 /// Losslessly writes `[chat].auto_compact_tokens` (`0` = disabled, any non-negative integer)
-/// to `config.toml` via the shared `deskdive::config::persist::save_chat_auto_compact_tokens`
+/// to `config.toml` via the shared `kiki_dive_runtime::config::persist::save_chat_auto_compact_tokens`
 /// atomic primitive (file lock + `toml_edit::DocumentMut` + atomic replace), preserving comments,
 /// inline tables, and all unrelated configuration tabs (seeding from legacy `deskdive.toml`
 /// on first write), and refusing to clobber corrupt TOML (`C01`).
@@ -282,7 +282,7 @@ fn build_config_snapshot_parts(config_dir: &Path, config_path: &Path) -> Result<
         skydive_status,
         effective_native_feedback,
         detected_monitor_hz: cua_hud_overlay::detect_primary_monitor_hz(),
-        winrt_tts_supported: deskdive::models::tts::WinRtTts::is_supported_in_build(),
+        winrt_tts_supported: kiki_dive_runtime::models::tts::WinRtTts::is_supported_in_build(),
         legacy_config_fallback,
         config_read_error: config_load_error.clone(),
         config_load_error,
@@ -392,7 +392,7 @@ fn try_change_config(
         let ptt = |cfg: &AppConfig| {
             cfg.resolve_audio_input(None, None, false)
                 .ok()
-                .and_then(|r| deskdive::control::normalize_hotkey_chord(&r.effective.ptt_shortcut))
+                .and_then(|r| kiki_dive_runtime::control::normalize_hotkey_chord(&r.effective.ptt_shortcut))
         };
         ptt_binding_changed = ptt(&previous) != ptt(cfg);
         Ok(edited)

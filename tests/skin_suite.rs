@@ -1,4 +1,4 @@
-use deskdive::overlay::companion::{
+use kiki_dive_runtime::overlay::companion::{
     CompanionState::*, SkinCatalog, SkinFrame, SkinId, SkinLoadOutcome,
 };
 use image::{Rgba, RgbaImage};
@@ -54,7 +54,7 @@ fn overlay_skin_decodes_premultiplied_looping_frames_and_falls_back_per_state() 
 
 #[test]
 fn overlay_skin_worker_coalesces_100_switches_and_discards_unread_results() {
-    use deskdive::overlay::companion::SkinWorker;
+    use kiki_dive_runtime::overlay::companion::SkinWorker;
     use std::{sync::mpsc, thread, time::Duration};
 
     let (root, catalog, id) = fixture("[states]\nidle='idle.png'");
@@ -276,7 +276,7 @@ fn overlay_skin_discovery_scans_at_most_64_local_packs_plus_builtin() {
 
 #[test]
 fn unreadable_skin_directory_preserves_the_request_and_offers_builtin_art() {
-    use deskdive::overlay::companion::SkinWorker;
+    use kiki_dive_runtime::overlay::companion::SkinWorker;
     use std::{sync::mpsc, time::Duration};
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("skins"), b"").unwrap();
@@ -295,7 +295,7 @@ fn unreadable_skin_directory_preserves_the_request_and_offers_builtin_art() {
 
 #[tokio::test(start_paused = true)]
 async fn paused_mark_covers_a_static_first_png_frame_at_each_inward_edge() {
-    use deskdive::{
+    use kiki_dive_runtime::{
         config::{HudAnchor::*, HudStyle},
         desktop::Rect,
         overlay::{FakeOverlay, HudContext, Overlay, PillState, Scene},

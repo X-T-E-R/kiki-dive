@@ -19,9 +19,7 @@ pub mod watch;
 
 pub use crate::control::GrantOwner;
 pub use crate::host::IPC_PROTOCOL_VERSION;
-pub use ipc::{
-    CoreDaemonServer, CoreLocalIpcClient, default_ipc_endpoint, spawn_core_ipc_server,
-};
+pub use ipc::{CoreLocalIpcClient, default_ipc_endpoint};
 #[cfg(feature = "byok")]
 pub use ipc::{DaemonIpc, IpcRequest, IpcResponse, LocalIpcClient, spawn_ipc_server};
 pub use lifecycle::InstanceMetadata;

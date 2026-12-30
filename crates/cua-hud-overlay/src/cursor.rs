@@ -6,7 +6,7 @@
 //! combined with the 14 semantic cursor roles from
 //! `donors/cua/libs/cua-driver/rust/crates/cursor-overlay`.
 
-use cua_contract::{CursorSemantic, CursorStyle};
+use divekit_contract::{CursorSemantic, CursorStyle};
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform,
 };

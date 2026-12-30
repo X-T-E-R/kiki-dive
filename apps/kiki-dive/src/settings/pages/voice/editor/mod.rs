@@ -4,7 +4,7 @@ pub(super) mod draft;
 pub(super) mod fields;
 mod forms;
 
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     CustomProviderKind, GetVoiceDefinitionRequest, RemoveVoiceDefinitionRequest, SaveVoiceDefinitionRequest,
     TestCustomVoiceProviderRequest, VoiceBinding, VoiceDefinitionKind, VoiceSlot,
 };

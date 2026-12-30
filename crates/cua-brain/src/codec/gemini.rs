@@ -7,7 +7,7 @@
 //! `navigate` is routed to the Ego browser runtime as a `BrowserRequest::Run`
 //! script because the browser environment is driven by `ego_run`.
 
-use cua_contract::{CoreAction, CoordMapper, MouseButton, ObservationMeta, NormPoint, Target};
+use divekit_contract::{CoreAction, CoordMapper, MouseButton, ObservationMeta, NormPoint, Target};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -298,7 +298,7 @@ pub fn decode_call(
             let raw = required_string(object, "url", &context)?;
             let url = validate_navigate_url(&raw)?;
             let _ = optional_string(object, "intent", &context)?;
-            Ok(DecodedIntent::Browser(cua_contract::BrowserRequest::Run {
+            Ok(DecodedIntent::Browser(divekit_contract::BrowserRequest::Run {
                 script: ego_navigate_script(&url, goal_space_name),
                 timeout_ms: None,
             }))

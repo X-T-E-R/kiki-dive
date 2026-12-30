@@ -1143,7 +1143,7 @@ fn error_data_from_json(value: Value) -> ErrorData {
 impl ServerHandler for DeskdiveMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("deskdive", env!("CARGO_PKG_VERSION")))
+            .with_server_info(Implementation::new("kikidive", env!("CARGO_PKG_VERSION")))
             .with_instructions(SERVER_INSTRUCTIONS)
     }
 
@@ -1941,7 +1941,7 @@ mod tests {
         assert_eq!(initialized["id"], json!(1), "{initialized}");
         assert_eq!(
             initialized["result"]["serverInfo"]["name"],
-            json!("deskdive"),
+            json!("kikidive"),
             "{initialized}"
         );
         assert_eq!(
@@ -1981,10 +1981,10 @@ mod tests {
     impl DelayedObserveHost {
         fn new(delays_ms: Vec<u64>) -> Self {
             let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([20, 40, 60, 255]));
-            let valid_jpeg = crate::frame::encode_jpeg_rgba(
+            let valid_jpeg = divekit_frame::encode_jpeg_rgba(
                 &img,
                 85,
-                cua_contract::JpegSubsampling::S444,
+                divekit_contract::JpegSubsampling::S444,
             )
             .expect("test jpeg");
             Self {

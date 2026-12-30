@@ -4,16 +4,16 @@ Kiki Dive's desktop app is one process: a UI on [Native Shell](../../vendor/nsh)
 (real AppKit and Win32 windows, no WebView), the backend it drives, and the
 resident daemon the backend runs inside the same process.
 
-```
-apps/kiki-dive                the UI                 what is shown, what was pressed
+```text
+apps/kiki-dive                the UI                 what is shown, what was pressed (on vendor/nsh)
   └─ crates/kiki-desktop-core the desktop backend    settings, assistant, voice, sessions, plugins
-       ├─ apps/rust-cua       conversation engines   SkyDive, bring-your-own-key chat
-       ├─ deskdive (src/)     the resident daemon    control, HUD, hotkeys, audio, IPC
-       └─ workers/voice-transcribe                   a separate process: whisper.cpp-family models
+       ├─ apps/kiki-dive-cli  CLI & orchestration    SkyDive, Operator v2, BYOK chat (single bin: kikidive)
+       ├─ kiki-dive-runtime   the resident daemon    control, HUD, hotkeys, audio, recording, IPC (src/)
+       ├─ workers/voice-transcribe                   separate process: transcribe.cpp ASR worker (MIT)
+       └─ X-T-E-R/divekit (external repo, MIT OR Apache-2.0) divekit-desktop, divekit-devices, divekit-frame, divekit-local-ipc
 ```
 
-Dependencies point down only. `cua-kiki-bridge` and `deskdive` build without any
-of the two upper layers (`cargo tree` shows no `nsh`).
+Dependencies point down only. `kiki-dive-runtime`, `apps/kiki-dive-cli`, and the standalone `X-T-E-R/divekit` action layer build without the GUI shell (`cargo tree` shows no `nsh`). In desktop packages, `tools/kikidive-shim` is bundled alongside `kiki-dive` as `kikidive` to forward CLI invocations to `kiki-dive --cli` without shipping a second copy of the full runtime.
 
 ## Who owns what
 
@@ -76,7 +76,7 @@ scales. Elsewhere it is placed in points.
 
 Windows itself keeps the floating windows out of every screenshot; where it
 refuses, the settings say so. On macOS the app hands their numbers to the capture
-in its own process (`deskdive::desktop::KeptOut`): a service that runs outside the
+in its own process (`cua_desktop::desktop::KeptOut`, re-exported via `kiki_dive_runtime::desktop::KeptOut`): a service that runs outside the
 app does not know them, and shows them.
 
 `RUSTCUA_UI_CAPTURABLE=1` leaves the floating windows in screenshots, for tests

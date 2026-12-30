@@ -3,8 +3,9 @@
 
 use std::{io, path::PathBuf, sync::Arc, time::Duration};
 
-use cua_contract::{RuntimeEvent, RuntimeEventPayload, RuntimeEventTopic, SessionState};
-use deskdive::{
+use divekit_contract::SessionState;
+use kiki_dive_contract::{RuntimeEvent, RuntimeEventPayload, RuntimeEventTopic};
+use kiki_dive_runtime::{
     audio::AudioDuplexTelemetry,
     control::{ControlSurfaceState, GlobalHotkeyEvent},
     daemon::{
@@ -192,7 +193,7 @@ async fn telemetry(service: Service) -> Option<BoxStream<'static, Option<AudioDu
 }
 
 #[cfg(feature = "voice-hub")]
-async fn voice_state(service: Service) -> Option<BoxStream<'static, cua_contract::voice_hub::VoiceState>> {
+async fn voice_state(service: Service) -> Option<BoxStream<'static, kiki_dive_contract::voice_hub::VoiceState>> {
     match service {
         Service::Embedded(server) => {
             let runtime = server.voice_runtime()?.clone();
@@ -318,9 +319,9 @@ async fn apply_feed(app: &DesktopApp, item: Feed) {
 /// Syncs the authoritative resident `DeviceRuntime` local domain lock (`ManualLock`) and L3
 /// `EmergencyStop` state into `app.assistant_power` so the capsule reflects real lock/estop
 /// state even when the assistant is powered off (H4).
-fn sync_resident_authority_into_app(app: &DesktopApp, snapshot: &rust_cua::cua_devices::SnapshotResponse) {
+fn sync_resident_authority_into_app(app: &DesktopApp, snapshot: &divekit_devices::SnapshotResponse) {
     let estop_latched = snapshot.emergency_latched;
-    let human_manual_lock = rust_cua::resident_daemon::local_manual_lock(snapshot);
+    let human_manual_lock = kiki_dive_cli::resident_daemon::local_manual_lock(snapshot);
     let cur = app.assistant_power.snapshot();
 
     if estop_latched {
@@ -346,10 +347,10 @@ fn sync_resident_authority_into_app(app: &DesktopApp, snapshot: &rust_cua::cua_d
     }
 }
 
-async fn authority_stream(app: DesktopApp) -> Option<BoxStream<'static, rust_cua::cua_devices::SnapshotResponse>> {
-    use rust_cua::cua_devices::{CatalogScope, WatchEvent};
+async fn authority_stream(app: DesktopApp) -> Option<BoxStream<'static, divekit_devices::SnapshotResponse>> {
+    use divekit_devices::{CatalogScope, WatchEvent};
     let scope = CatalogScope::default();
-    if let Some(rt) = rust_cua::resident_daemon::shared_device_runtime_for_config(Some(&app.config_path())) {
+    if let Some(rt) = kiki_dive_cli::resident_daemon::shared_device_runtime_for_config(Some(&app.config_path())) {
         let first = rt.snapshot(&scope);
         let watcher = rt.watch(first.rev, &scope);
         *app.device_authority.lock().unwrap() = None;
@@ -362,7 +363,7 @@ async fn authority_stream(app: DesktopApp) -> Option<BoxStream<'static, rust_cua
         });
         return Some(stream::once(std::future::ready(first)).chain(changes).boxed());
     }
-    let client = rust_cua::cua_cli::connect_resident_ui(&app.ipc_endpoint).await?;
+    let client = kiki_dive_cli::cua_cli::connect_resident_ui(&app.ipc_endpoint).await?;
     let first = client.snapshot(scope.clone()).await.ok()?;
     let id = first.runtime_instance;
     let events = client.watch(first.rev, scope).await.ok()?;
@@ -578,7 +579,8 @@ mod tests {
 
     #[tokio::test]
     async fn w3c_external_authority_watches_alt_t_and_unlocks_when_off() {
-        use rust_cua::{cua_devices::*, resident_daemon::*};
+        use divekit_devices::*;
+        use kiki_dive_cli::resident_daemon::*;
         let dir = tempfile::tempdir().unwrap();
         let (app, _) = test_app(dir.path());
         let (server, mounted) = launch_resident_with_host(
@@ -589,8 +591,8 @@ mod tests {
             true,
             false,
             Backends {
-                desktop: Some(Arc::new(deskdive::desktop::FakeDesktop::new())),
-                audio: Some(Arc::new(deskdive::audio::MockAudio::default())),
+                desktop: Some(Arc::new(divekit_desktop::desktop::FakeDesktop::new())),
+                audio: Some(Arc::new(kiki_dive_runtime::audio::MockAudio::default())),
                 ..Default::default()
             },
             &app.ipc_endpoint,
@@ -708,7 +710,7 @@ mod tests {
                 "s",
                 None,
                 RuntimeEventPayload::SessionState {
-                    state: cua_contract::OverlaySessionState::Stopped,
+                    state: divekit_contract::OverlaySessionState::Stopped,
                     reason: None,
                 },
             );
@@ -748,7 +750,7 @@ mod tests {
                 call_key: call_key.to_owned(),
                 text: text.to_owned(),
                 continue_work,
-                severity: cua_contract::DeliverySeverity::Normal,
+                severity: kiki_dive_contract::DeliverySeverity::Normal,
             })
             .await
             .expect("ipc submit");

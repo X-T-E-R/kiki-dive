@@ -1,7 +1,7 @@
 //! 按模型分配权限: which engine may use which tool; and the local programs that
 //! work along, as they are configured.
 
-use deskdive::config::UplinkConfig;
+use kiki_dive_runtime::config::UplinkConfig;
 use kiki_desktop_core::commands::{CapabilityLayer, ToolCapabilityReport};
 use nsh_core::prelude::*;
 

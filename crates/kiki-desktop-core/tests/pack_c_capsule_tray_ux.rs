@@ -6,7 +6,7 @@ mod common;
 use std::fs;
 
 use common::{launch_daemon, save_app_config_and_notify, save_app_config_core};
-use deskdive::{
+use kiki_dive_runtime::{
     config::{AppConfig, SessionRetentionPolicy},
     daemon::ipc::spawn_ipc_server,
 };
@@ -88,9 +88,8 @@ system_prompt = "keep concise"
 
 #[test]
 fn session_trace_cleanup_protects_stopped_resumable_conversation_by_header_id_and_media() {
-    use cua_brain::zenpi_bridge::zenpi::{
-        core::{Turn, TurnRole},
-        session::SessionStore,
+    use cua_brain::session_history::{
+        JournalTurn as Turn, JournalTurnRole as TurnRole, SessionJournalWriter as SessionStore,
     };
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -189,7 +188,7 @@ async fn stop_restart_resumes_work_session_id_and_new_session_rotates_without_de
     let cfg_dir = tmp.path().to_path_buf();
     let cfg_path = cfg_dir.join("config.toml");
     let mut cfg = AppConfig::default();
-    cfg.routing.speech = deskdive::config::RoleRoute::Named("disabled".to_owned());
+    cfg.routing.speech = kiki_dive_runtime::config::RoleRoute::Named("disabled".to_owned());
     fs::write(&cfg_path, toml::to_string_pretty(&cfg).unwrap()).expect("write cfg");
 
     let state = DesktopAppState::with_config_dir(cfg_dir.clone());
@@ -416,7 +415,7 @@ async fn c02_c04_disk_error_unconfirmed_off_estop_during_teardown_and_tray_delta
     let tmp = tempfile::tempdir().expect("tempdir");
     let cfg_dir = tmp.path().to_path_buf();
     let mut cfg = AppConfig::default();
-    cfg.routing.speech = deskdive::config::RoleRoute::Named("disabled".to_owned());
+    cfg.routing.speech = kiki_dive_runtime::config::RoleRoute::Named("disabled".to_owned());
     fs::write(cfg_dir.join("config.toml"), toml::to_string_pretty(&cfg).unwrap()).unwrap();
 
     // 1. C02: Disk write failure (blocking `<config_dir>/run` with a regular file) MUST return
@@ -533,9 +532,8 @@ async fn c02_c04_disk_error_unconfirmed_off_estop_during_teardown_and_tray_delta
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r2_c04_estop_verify_requires_real_e1_queued_start_aborts_and_c03_memory_protection() {
-    use cua_brain::zenpi_bridge::zenpi::{
-        core::{Turn, TurnRole},
-        session::SessionStore,
+    use cua_brain::session_history::{
+        JournalTurn as Turn, JournalTurnRole as TurnRole, SessionJournalWriter as SessionStore,
     };
     use kiki_desktop_core::{
         commands::verify_assistant_state_impl,
@@ -545,7 +543,7 @@ async fn r2_c04_estop_verify_requires_real_e1_queued_start_aborts_and_c03_memory
     let tmp = tempfile::tempdir().expect("tempdir");
     let cfg_dir = tmp.path().to_path_buf();
     let mut cfg = AppConfig::default();
-    cfg.routing.speech = deskdive::config::RoleRoute::Named("disabled".to_owned());
+    cfg.routing.speech = kiki_dive_runtime::config::RoleRoute::Named("disabled".to_owned());
     let cfg_path = cfg_dir.join("config.toml");
     fs::write(&cfg_path, toml::to_string_pretty(&cfg).unwrap()).unwrap();
 
@@ -694,7 +692,7 @@ async fn r2_c04_estop_verify_requires_real_e1_queued_start_aborts_and_c03_memory
 
 #[test]
 fn wire_four_packs_live_auto_compact_hot_update_and_persist_single_source_isolation() {
-    use deskdive::config::{
+    use kiki_dive_runtime::config::{
         DEFAULT_AUTO_COMPACT_TOKENS,
         persist::{read_chat_auto_compact_tokens_state, save_chat_auto_compact_tokens},
     };
@@ -825,8 +823,8 @@ fn wire_four_packs_live_auto_compact_hot_update_and_persist_single_source_isolat
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn w01_live_daemon_reload_isolates_invalid_chat_auto_compact_and_preserves_comments() {
-    use cua_contract::{DeliveryMode, TtsBackendKind};
-    use deskdive::{
+    use kiki_dive_contract::{DeliveryMode, TtsBackendKind};
+    use kiki_dive_runtime::{
         config::persist::read_chat_auto_compact_tokens_state,
         daemon::{
             DaemonIpc,
@@ -867,7 +865,7 @@ auto_compact_tokens = -1 # 行尾注释不动
     let mut updated = state.load_config();
     updated.ui.hotkeys.summon = "Ctrl+Alt+K".to_owned();
     updated.delivery.mode = Some(DeliveryMode::AsyncTextFirst);
-    updated.delivery.tts = Some(cua_contract::delivery::TtsPatch {
+    updated.delivery.tts = Some(kiki_dive_contract::delivery::TtsPatch {
         backend: Some(TtsBackendKind::Disabled),
         ..Default::default()
     });

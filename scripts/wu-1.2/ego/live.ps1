@@ -35,8 +35,12 @@ try {
 
     if ($IncludeSdkAndFormA) {
         Write-Host "[live.ps1] Running Form A isolation and MCP/SDK gates..."
-        & cargo test -p cua-kiki-bridge --no-default-features --locked
-        if ($LASTEXITCODE -ne 0) { throw "cua-kiki-bridge tests failed" }
+        $metadata = & cargo metadata --locked --format-version 1 | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0) { throw 'Failed to resolve SDK' }
+        $manifest = ($metadata.packages | Where-Object name -eq 'divekit-devices').manifest_path
+        $sdk = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $manifest))
+        & cargo test --manifest-path (Join-Path $sdk 'Cargo.toml') -p divekit-bridge --no-default-features --locked
+        if ($LASTEXITCODE -ne 0) { throw "divekit-bridge tests failed" }
 
         & cargo test --locked --lib mcp
         if ($LASTEXITCODE -ne 0) { throw "mcp lib tests failed" }
@@ -45,7 +49,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "mcp integration tests failed" }
 
         $env:CUA_REQUIRE_C_COMPILER = "1"
-        & cargo test --manifest-path sdk/Cargo.toml --workspace
+        & cargo test --manifest-path (Join-Path $sdk 'bindings/Cargo.toml') --locked --workspace
         if ($LASTEXITCODE -ne 0) { throw "sdk workspace tests failed" }
     }
 

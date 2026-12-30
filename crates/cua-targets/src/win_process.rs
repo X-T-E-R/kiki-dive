@@ -1,7 +1,7 @@
 //! Windows process-tree supervision via Win32 Job Objects and `CREATE_NO_WINDOW`.
 //!
 //! Canonical process-tree supervision primitive aligned across `cua-targets`,
-//! `cua-devices-android`, and `zenpi-embedded` so disconnected, timed-out, or
+//! `divekit-devices-android`, and `zenpi-embedded` so disconnected, timed-out, or
 //! cancelled child processes never flash console windows and deterministically
 //! terminate their entire descendant tree without zombies.
 

@@ -1,3 +1,6 @@
+import { SDK_DEVICE_FOUR_TOOLS_BASE } from './sdk-device-tools.generated.mjs';
+export { SDK_DEVICE_FOUR_TOOLS_BASE };
+
 export const COORDINATE_MODES = ['normalized_1000', 'normalized_01', 'target_pixels', 'image_pixels'];
 export const OPERATION_MODES = ['preferred', 'background_strict', 'foreground', 'isolated'];
 export const DRIVER_BACKENDS = ['auto', 'rust-bridge', 'legacy'];
@@ -950,39 +953,39 @@ export const DIVE_SETTINGS_SCHEMA = {
       driverBackend: {
         type: 'string',
         title: 'Local driver backend',
-        description: 'Local desktop driver binding: auto (prefers installed cua-kiki-bridge with built-in platform fallback), rust-bridge (require cua-kiki-bridge), or legacy.',
+        description: 'Local desktop driver binding: auto (prefers installed divekit-bridge or legacy cua-kiki-bridge with built-in platform fallback), rust-bridge (require divekit-bridge), or legacy.',
         enum: DRIVER_BACKENDS,
         default: 'auto',
         localizations: {
           'zh-CN': {
             title: '本机驱动后端',
-            description: '本机桌面驱动策略：auto（优先探测已安装的 cua-kiki-bridge，未安装时平滑回退内置平台驱动）、rust-bridge（强制直连 Rust 底座）或 legacy。',
+            description: '本机桌面驱动策略：auto（优先探测已安装的 divekit-bridge 或旧版 cua-kiki-bridge，未安装时平滑回退内置平台驱动）、rust-bridge（强制直连 Rust 底座）或 legacy。',
           },
         },
       },
       bridgeBinaryPath: {
         type: 'string',
-        title: 'cua-kiki-bridge binary path',
-        description: 'Optional explicit path to the cua-kiki-bridge executable (advanced; auto-detected from PATH, ~/.kikidive/bin, or ~/.cargo/bin when empty).',
+        title: 'divekit-bridge binary path',
+        description: 'Optional explicit path to the divekit-bridge (or legacy cua-kiki-bridge) executable (advanced; auto-detected from DIVEKIT_BRIDGE_BIN, PATH, ~/.kikidive/bin, or ~/.cargo/bin when empty).',
         default: '',
         advanced: true,
         localizations: {
           'zh-CN': {
-            title: 'cua-kiki-bridge 可执行文件路径',
-            description: '可选的 cua-kiki-bridge 二进制路径（留空时自动探测 PATH、~/.kikidive/bin 与 ~/.cargo/bin）。',
+            title: 'divekit-bridge 可执行文件路径',
+            description: '可选的 divekit-bridge（或旧版 cua-kiki-bridge）二进制路径（留空时自动探测 DIVEKIT_BRIDGE_BIN、PATH、~/.kikidive/bin 与 ~/.cargo/bin）。',
           },
         },
       },
       cliBinaryPath: {
         type: 'string',
-        title: 'kikidive / rust-cua CLI binary path',
-        description: 'Optional explicit path to the kikidive or rust-cua executable used by dive_run (advanced; auto-detected from PATH or ~/.kikidive/bin when empty).',
+        title: 'kikidive CLI binary path',
+        description: 'Optional explicit path to the kikidive executable used by dive_run (advanced; auto-detected from PATH or ~/.kikidive/bin when empty).',
         default: '',
         advanced: true,
         localizations: {
           'zh-CN': {
-            title: 'kikidive / rust-cua CLI 路径',
-            description: '可选的 kikidive 或 rust-cua 二进制路径，供 dive_run 长链路视觉任务调用（留空时自动探测 PATH 与 ~/.kikidive/bin）。',
+            title: 'kikidive CLI 路径',
+            description: '可选的 kikidive 二进制路径，供 dive_run 长链路视觉任务调用（留空时自动探测 PATH 与 ~/.kikidive/bin）。',
           },
         },
       },
@@ -1119,254 +1122,152 @@ export function normalizeDiveSettings(raw = {}) {
   };
 }
 
-export const DIVE_TARGET_ACTIONS = [
-  'list',
-  'refresh',
-  'select',
-  'takeover',
-  'pair',
-  'connect',
-  'disconnect',
-  'reconnect',
-  'forget',
-  'bind',
-  'open_client',
-];
-
-export const DIVE_ACT_KINDS = [
-  'click',
-  'move',
-  'mouse_down',
-  'mouse_up',
-  'drag',
-  'scroll',
-  'type',
-  'key',
-  'hold_key',
-  'wait',
-  'clipboard_get',
-  'clipboard_set',
-  'long_press',
-  'wake',
-  'sleep',
-  'ime',
-  'launch',
-  'open_url',
-  'shell',
-  'rotate',
-  'shade',
-  'appearance',
-];
-
-export const DIVE_WINDOW_ACTIONS = ['list', 'focus', 'restore', 'rescue'];
-
-const coordinateModeProperty = {
-  type: 'string',
-  enum: COORDINATE_MODES,
-  default: 'normalized_1000',
-  description: 'Coordinate space: normalized_1000 (default), normalized_01, target_pixels, or image_pixels.',
-};
-
-const actionItemSchema = {
-  type: 'object',
-  properties: {
-    kind: {
-      type: 'string',
-      enum: DIVE_ACT_KINDS,
-      description: 'Action kind (double-click: count=2; right-click: button="right"; phone/device via value/box/argv).',
+/**
+ * Explicit, auditable Kiki Dive host overrides layered on top of `SDK_DEVICE_FOUR_TOOLS_BASE`
+ * (generated directly from locked `divekit/crates/divekit-devices/fixtures/compact_six_tools_schema.json[0..4]`
+ * via `scripts/sync-manifest.mjs`).
+ * Every structural divergence from `divekit-tools` MUST be declared here so no silent drift occurs:
+ * - `concurrencySafe: true` on `dive_targets`, `dive_act`, `dive_windows` for Kiki harness scheduling.
+ * - `dive_observe.maxHeight` omits SDK `default: 900` so omitted `maxHeight` preserves native aspect ratio.
+ * - Host-specific guidance descriptions kept within the 15,600 B manifest tool-schema budget.
+ */
+export const HOST_DEVICE_TOOL_OVERRIDES = Object.freeze({
+  dive_targets: {
+    concurrencySafe: true,
+    description: 'Snapshot, refresh, select, manage device lifecycle (pair/connect/disconnect/reconnect/forget/bind/open_client), or toggle takeover across local displays/windows, Android phones, and remote desktops (uu-device:*, uu:*, pve:*, vnc:*, v42:*). Selected targetId persists and never silently falls back to local:primary when offline.',
+    properties: {
+      action: {
+        description: 'list returns L0 snapshot; refresh probes sources; select persists targetId; lifecycle ops manage connections; takeover pauses or releases agent pause.',
+      },
+      targetId: {
+        description: 'Canonical target key (local:primary, local:monitor-N, local:window:<hwnd>, phone:<serial>, uu-device:<id>, uu:<hwnd>, pve:<ssh>:<vmid>, vnc:<host>:<port>, v42:<computer>:desktop).',
+      },
+      reason: {
+        description: 'Short note recorded with takeover or lifecycle calls.',
+      },
     },
-    x: { type: 'number' },
-    y: { type: 'number' },
-    startX: { type: 'number' },
-    startY: { type: 'number' },
-    endX: { type: 'number' },
-    endY: { type: 'number' },
-    box: {
-      type: 'array',
-      items: { type: 'number' },
-      minItems: 4,
-      maxItems: 4,
-      description: '[x, y, width, height] in coordinateMode.',
-    },
-    button: { type: 'string', enum: ['left', 'right', 'middle'] },
-    count: { type: 'integer', minimum: 1 },
-    modifiers: { type: 'array', items: { type: 'string' } },
-    deltaX: { type: 'number' },
-    deltaY: { type: 'number' },
-    text: { type: 'string' },
-    submit: { type: 'boolean' },
-    mode: { type: 'string', enum: ['auto', 'unicode', 'clipboard'] },
-    key: { type: 'string' },
-    keys: { type: 'array', items: { type: 'string' } },
-    durationMs: { type: 'integer', minimum: 0 },
-    value: { type: 'string' },
-    argv: { type: 'array', minItems: 1, items: { type: 'string' } },
-    root: { type: 'boolean' },
-    raw: { type: 'boolean' },
-    label: { type: 'string' },
   },
-  required: ['kind'],
-  additionalProperties: false,
-};
+  dive_observe: {
+    description: 'Capture a single frame, pointer/foreground/power metadata, screenshotId geometry guard, and optional bounded accessibility controls from the selected or specified target, with optional native zoom crop and grid/som overlay.',
+    properties: {
+      maxWidth: { deleteDescription: true },
+      maxHeight: {
+        deleteDefault: true,
+        description: 'Optional maximum capture height in pixels; 0 or omitted preserves native height without forcing downscale.',
+      },
+      zoom: {
+        description: 'Native crop region in coordinateMode before downscaling.',
+      },
+      coordinateMode: {
+        description: 'Coordinate space: normalized_1000 (default), normalized_01, target_pixels, or image_pixels.',
+      },
+      includeAccessibility: {
+        description: 'Explicitly request bounded accessibility controls (never enabled implicitly; forbidden on Tier S vision-only targets).',
+      },
+    },
+  },
+  dive_act: {
+    concurrencySafe: true,
+    description: 'Execute 1..128 ordered deterministic micro-actions on one bound device target under physical input-domain arbitration, screenshotId geometry guard, and optional post-action observation.',
+    properties: {
+      targetId: {
+        description: 'Optional canonical target key; defaults to selected target.',
+      },
+      coordinateMode: {
+        description: 'Coordinate space: normalized_1000 (default), normalized_01, target_pixels, or image_pixels.',
+      },
+      zoomRelative: {
+        description: 'Map coordinates relative to the most recent zoomed dive_observe cropBounds.',
+      },
+      screenshotId: {
+        description: 'Geometry guard matching latest observationId/screenshotId; rejects with stale_observation on mismatch.',
+      },
+      observationId: {
+        description: 'Alias for screenshotId geometry guard.',
+      },
+      actions: {
+        description: 'Ordered batch of 1..128 deterministic actions.',
+        itemProperties: {
+          kind: {
+            description: 'Action kind (double-click: count=2; right-click: button="right"; phone/device via value/box/argv).',
+          },
+        },
+      },
+      observeAfter: {
+        description: 'Capture post-action frame after settleMs.',
+      },
+      settleMs: {
+        description: 'Delay (ms) before post-action observation (0 for passive local batches; 180 default for mutating/remote).',
+      },
+      overrideHumanTakeover: {
+        description: 'When omitted or true on Android, may reclaim soft touch takeover; explicit false yields. Never overrides manual locks or emergency stop.',
+      },
+    },
+  },
+  dive_windows: {
+    concurrencySafe: true,
+    description: 'List visible desktop windows or focus, restore, or rescue a specific local, UU, or V42 desktop window (optionally pinning local:window:<hwnd>).',
+    properties: {
+      action: {
+        description: 'Window operation: list, focus, restore, or rescue (off-screen recovery).',
+      },
+      targetId: {
+        description: 'Optional remote desktop target key (uu-device:*, uu:*, v42:*).',
+      },
+      hwnd: {
+        description: 'Target window handle for focus/restore/rescue.',
+      },
+      windowId: {
+        description: 'Alias for hwnd / cross-platform window identifier.',
+      },
+      query: {
+        description: 'Case-insensitive substring filter on title or process name.',
+      },
+      pinTarget: {
+        description: 'Pin local:window:<hwnd> into dive_targets.',
+      },
+    },
+  },
+});
+
+export function buildHostDeviceTools(
+  baseTools = SDK_DEVICE_FOUR_TOOLS_BASE,
+  overrides = HOST_DEVICE_TOOL_OVERRIDES,
+) {
+  return baseTools.map((rawTool) => {
+    const tool = structuredClone(rawTool);
+    const ov = overrides?.[tool.name];
+    if (!ov) return tool;
+    if (typeof ov.description === 'string') tool.description = ov.description;
+    if (ov.concurrencySafe !== undefined) tool.concurrencySafe = ov.concurrencySafe;
+    if (ov.properties && tool.parameters?.properties) {
+      for (const [propName, propOv] of Object.entries(ov.properties)) {
+        const target = tool.parameters.properties[propName];
+        if (!target) continue;
+        if (propOv.deleteDefault) delete target.default;
+        if (propOv.deleteDescription) delete target.description;
+        if (typeof propOv.description === 'string') target.description = propOv.description;
+        if (propOv.itemProperties && target.items?.properties) {
+          for (const [itemKey, itemOv] of Object.entries(propOv.itemProperties)) {
+            const itemTarget = target.items.properties[itemKey];
+            if (!itemTarget) continue;
+            if (typeof itemOv.description === 'string') itemTarget.description = itemOv.description;
+          }
+        }
+      }
+    }
+    return tool;
+  });
+}
+
+const HOST_DEVICE_TOOLS = buildHostDeviceTools(SDK_DEVICE_FOUR_TOOLS_BASE, HOST_DEVICE_TOOL_OVERRIDES);
+
+export const DIVE_TARGET_ACTIONS = [...SDK_DEVICE_FOUR_TOOLS_BASE[0].parameters.properties.action.enum];
+export const DIVE_ACT_KINDS = [...SDK_DEVICE_FOUR_TOOLS_BASE[2].parameters.properties.actions.items.properties.kind.enum];
+export const DIVE_WINDOW_ACTIONS = [...SDK_DEVICE_FOUR_TOOLS_BASE[3].parameters.properties.action.enum];
 
 export const definitions = [
-  {
-    schemaVersion: 1,
-    name: 'dive_targets',
-    description: 'Snapshot, refresh, select, manage device lifecycle (pair/connect/disconnect/reconnect/forget/bind/open_client), or toggle takeover across local displays/windows, Android phones, and remote desktops (uu-device:*, uu:*, pve:*, vnc:*, v42:*). Selected targetId persists and never silently falls back to local:primary when offline.',
-    parameters: {
-      type: 'object',
-      properties: {
-        action: {
-          type: 'string',
-          enum: DIVE_TARGET_ACTIONS,
-          default: 'list',
-          description: 'list returns L0 snapshot; refresh probes sources; select persists targetId; lifecycle ops manage connections; takeover pauses or releases agent pause.',
-        },
-        targetId: {
-          type: 'string',
-          description: 'Canonical target key (local:primary, local:monitor-N, local:window:<hwnd>, phone:<serial>, uu-device:<id>, uu:<hwnd>, pve:<ssh>:<vmid>, vnc:<host>:<port>, v42:<computer>:desktop).',
-        },
-        takeoverActive: {
-          type: 'boolean',
-          description: 'For takeover: true sets agent pause; false releases agent pause (human locks release from Dive Preview).',
-        },
-        reason: { type: 'string', description: 'Short note recorded with takeover or lifecycle calls.' },
-        address: { type: 'string', description: 'Endpoint address for wireless pair/connect.' },
-        sshHost: { type: 'string', description: 'SSH host alias for tunneled VNC routes.' },
-        credentialRef: { type: 'string', description: 'One-time host-issued reference for transient credentials (never raw secrets).' },
-        sessionId: { type: 'string', description: 'Enumerated live window/session instance reference for bind.' },
-        requestId: { type: 'string', description: 'Caller idempotency call ID for deduplication.' },
-      },
-      required: [],
-      additionalProperties: false,
-    },
-    accesses: [{ kind: 'all' }],
-    concurrencySafe: true,
-    disclosure: 'inline',
-  },
-  {
-    schemaVersion: 1,
-    name: 'dive_observe',
-    description: 'Capture a single frame, pointer/foreground/power metadata, screenshotId geometry guard, and optional bounded accessibility controls from the selected or specified target, with optional native zoom crop and grid/som overlay.',
-    parameters: {
-      type: 'object',
-      properties: {
-        targetId: { type: 'string', description: 'Optional canonical target key; defaults to selected target.' },
-        maxWidth: { type: 'integer', minimum: 0, default: 1280 },
-        maxHeight: { type: 'integer', minimum: 0, description: 'Optional maximum capture height in pixels; 0 or omitted preserves native height without forcing downscale.' },
-        zoom: {
-          type: 'object',
-          description: 'Native crop region in coordinateMode before downscaling.',
-          properties: {
-            x: { type: 'number' },
-            y: { type: 'number' },
-            width: { type: 'number' },
-            height: { type: 'number' },
-          },
-          required: ['x', 'y', 'width', 'height'],
-          additionalProperties: false,
-        },
-        coordinateMode: coordinateModeProperty,
-        overlay: { type: 'string', enum: ['none', 'grid', 'som'], default: 'none' },
-        includeAccessibility: {
-          type: 'boolean',
-          default: false,
-          description: 'Explicitly request bounded accessibility controls (never enabled implicitly; forbidden on Tier S vision-only targets).',
-        },
-        format: { type: 'string', enum: ['png', 'jpeg'] },
-        quality: { type: 'integer', minimum: 1, maximum: 100 },
-        maxAccessibilityNodes: { type: 'integer', minimum: 1 },
-        maxAccessibilityDepth: { type: 'integer', minimum: 1 },
-      },
-      required: [],
-      additionalProperties: false,
-    },
-    accesses: [{ kind: 'all' }],
-    concurrencySafe: true,
-    disclosure: 'inline',
-  },
-  {
-    schemaVersion: 1,
-    name: 'dive_act',
-    description: 'Execute 1..128 ordered deterministic micro-actions on one bound device target under physical input-domain arbitration, screenshotId geometry guard, and optional post-action observation.',
-    parameters: {
-      type: 'object',
-      properties: {
-        targetId: { type: 'string', description: 'Optional canonical target key; defaults to selected target.' },
-        coordinateMode: coordinateModeProperty,
-        zoomRelative: {
-          type: 'boolean',
-          default: false,
-          description: 'Map coordinates relative to the most recent zoomed dive_observe cropBounds.',
-        },
-        screenshotId: {
-          anyOf: [{ type: 'string' }, { type: 'integer' }],
-          description: 'Geometry guard matching latest observationId/screenshotId; rejects with stale_observation on mismatch.',
-        },
-        observationId: {
-          anyOf: [{ type: 'integer' }, { type: 'string' }],
-          description: 'Alias for screenshotId geometry guard.',
-        },
-        actions: {
-          type: 'array',
-          minItems: 1,
-          maxItems: 128,
-          items: actionItemSchema,
-          description: 'Ordered batch of 1..128 deterministic actions.',
-        },
-        observeAfter: {
-          type: 'boolean',
-          default: true,
-          description: 'Capture post-action frame after settleMs.',
-        },
-        settleMs: {
-          type: 'integer',
-          minimum: 0,
-          description: 'Delay (ms) before post-action observation (0 for passive local batches; 180 default for mutating/remote).',
-        },
-        overrideHumanTakeover: {
-          type: 'boolean',
-          description: 'When omitted or true on Android, may reclaim soft touch takeover; explicit false yields. Never overrides manual locks or emergency stop.',
-        },
-        requestId: {
-          type: 'string',
-          description: 'Caller idempotency call ID; prevents replay of unknown/executed writes.',
-        },
-      },
-      required: ['actions'],
-      additionalProperties: false,
-    },
-    accesses: [{ kind: 'all' }],
-    concurrencySafe: true,
-    disclosure: 'inline',
-  },
-  {
-    schemaVersion: 1,
-    name: 'dive_windows',
-    description: 'List visible desktop windows or focus, restore, or rescue a specific local, UU, or V42 desktop window (optionally pinning local:window:<hwnd>).',
-    parameters: {
-      type: 'object',
-      properties: {
-        action: {
-          type: 'string',
-          enum: DIVE_WINDOW_ACTIONS,
-          default: 'list',
-          description: 'Window operation: list, focus, restore, or rescue (off-screen recovery).',
-        },
-        targetId: { type: 'string', description: 'Optional remote desktop target key (uu-device:*, uu:*, v42:*).' },
-        hwnd: { type: 'string', description: 'Target window handle for focus/restore/rescue.' },
-        windowId: { type: 'string', description: 'Alias for hwnd / cross-platform window identifier.' },
-        query: { type: 'string', description: 'Case-insensitive substring filter on title or process name.' },
-        pinTarget: { type: 'boolean', default: false, description: 'Pin local:window:<hwnd> into dive_targets.' },
-      },
-      required: [],
-      additionalProperties: false,
-    },
-    accesses: [{ kind: 'all' }],
-    concurrencySafe: true,
-    disclosure: 'deferred',
-  },
+  ...HOST_DEVICE_TOOLS,
   {
     schemaVersion: 1,
     name: 'dive_run',

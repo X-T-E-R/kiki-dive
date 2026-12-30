@@ -64,7 +64,7 @@ pub struct StoredQueuedTurn {
     pub created_at_ms: u64,
     pub frozen: bool,
     /// Write domain control epochs captured at enqueue time (H2).
-    pub write_domain_epochs: Vec<(cua_contract::PhysicalDomainKey, u64)>,
+    pub write_domain_epochs: Vec<(divekit_contract::PhysicalDomainKey, u64)>,
 }
 
 /// Stored turn record used to serve `status`, `wait`, and `handoff_from` across restarts.
@@ -1473,7 +1473,7 @@ impl OperatorStore {
         task_id: Uuid,
         submission_id: Uuid,
         contract: &OperatorTaskContract,
-        write_domain_epochs: &[(cua_contract::PhysicalDomainKey, u64)],
+        write_domain_epochs: &[(divekit_contract::PhysicalDomainKey, u64)],
     ) -> Result<usize, OperatorStoreError> {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn
@@ -1541,7 +1541,7 @@ impl OperatorStore {
         fingerprint: &str,
         contract: &OperatorTaskContract,
         resources: &[ResourceReservation],
-        write_domain_epochs: &[(cua_contract::PhysicalDomainKey, u64)],
+        write_domain_epochs: &[(divekit_contract::PhysicalDomainKey, u64)],
     ) -> Result<EnqueueOutcome, OperatorStoreError> {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn
@@ -2515,7 +2515,7 @@ impl OperatorStore {
             )
         })?;
         let delivered = if reg.redact_text {
-            cua_contract::sanitize_preserving_whitespace(
+            kiki_dive_contract::sanitize_preserving_whitespace(
                 &String::from_utf8_lossy(&raw_bytes),
                 true,
             )

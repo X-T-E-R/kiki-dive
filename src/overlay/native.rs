@@ -144,13 +144,13 @@ type Request = (Command, Reply);
 
 struct PreviewRequest {
     engine: cua_hud_overlay::HudOverlayEngine,
-    config: Option<cua_contract::InputFeedbackConfig>,
-    shown: oneshot::Sender<cua_contract::InputFeedbackConfig>,
+    config: Option<divekit_contract::InputFeedbackConfig>,
+    shown: oneshot::Sender<divekit_contract::InputFeedbackConfig>,
 }
 
 /// Look changes, applied in order by the HUD thread that owns the engine.
 enum FeedbackPatch {
-    Config(cua_contract::InputFeedbackConfig),
+    Config(divekit_contract::InputFeedbackConfig),
     Scene(Option<String>),
     UiPack(Option<cua_hud_overlay::UiPackStyle>),
 }
@@ -233,7 +233,7 @@ struct Shared {
     minimum_generation: Arc<AtomicU64>,
     feedback: Arc<Mutex<FeedbackInbox>>,
     trail: Arc<Mutex<MotionTrail>>,
-    runtime_events: Arc<Mutex<std::collections::VecDeque<cua_contract::RuntimeEvent>>>,
+    runtime_events: Arc<Mutex<std::collections::VecDeque<kiki_dive_contract::RuntimeEvent>>>,
     feedback_patches: Arc<Mutex<Vec<FeedbackPatch>>>,
     annotations_disabled: Arc<std::sync::atomic::AtomicBool>,
     diagnostics: Arc<Mutex<Option<(f32, CaptureStrategy)>>>,
@@ -506,7 +506,7 @@ impl NativeOverlay {
         let events = Events::default();
         let sink = events.clone();
         let worker = thread::Builder::new()
-            .name("deskdive-overlay".into())
+            .name("kiki-dive-overlay".into())
             .spawn(move || {
                 let windows = match create() {
                     Ok(w) => w,
@@ -897,7 +897,7 @@ impl Overlay for NativeOverlay {
     fn uses_unified_feedback(&self) -> bool {
         true
     }
-    fn runtime_event(&self, event: cua_contract::RuntimeEvent) {
+    fn runtime_event(&self, event: kiki_dive_contract::RuntimeEvent) {
         {
             let mut queue = self
                 .shared
@@ -908,7 +908,7 @@ impl Overlay for NativeOverlay {
                 // Coalesce/drop oldest transient PointerMove first so discrete
                 // release/state events are never evicted under burst load.
                 if let Some(idx) = queue.iter().position(|e| {
-                    matches!(e.payload, cua_contract::RuntimeEventPayload::PointerMove { .. })
+                    matches!(e.payload, kiki_dive_contract::RuntimeEventPayload::PointerMove { .. })
                 }) {
                     queue.remove(idx);
                 } else {
@@ -919,7 +919,7 @@ impl Overlay for NativeOverlay {
         }
         self.wake();
     }
-    fn set_feedback_config(&self, config: cua_contract::InputFeedbackConfig) {
+    fn set_feedback_config(&self, config: divekit_contract::InputFeedbackConfig) {
         {
             let mut trail = self.shared.trail.lock().unwrap_or_else(|p| p.into_inner());
             trail.enable(config.pointer_trail);
@@ -951,8 +951,8 @@ impl Overlay for NativeOverlay {
     }
     fn begin_feedback_preview(
         &self,
-        config: Option<cua_contract::InputFeedbackConfig>,
-    ) -> BoxFuture<'_, ResultOf<cua_contract::InputFeedbackConfig>> {
+        config: Option<divekit_contract::InputFeedbackConfig>,
+    ) -> BoxFuture<'_, ResultOf<divekit_contract::InputFeedbackConfig>> {
         Box::pin(async move {
             // Loading fonts would stall the HUD thread.
             let engine = tokio::task::spawn_blocking(|| {
@@ -1557,7 +1557,7 @@ impl<S: Surfaces> Hud<S> {
                 if self.options.feedback_only
                     || !matches!(
                         ev.payload,
-                        cua_contract::RuntimeEventPayload::AnnotationDraw { .. }
+                        kiki_dive_contract::RuntimeEventPayload::AnnotationDraw { .. }
                     )
                 {
                     self.session_engine().ingest_event(&ev, w, h);

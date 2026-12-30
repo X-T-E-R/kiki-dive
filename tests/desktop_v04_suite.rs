@@ -1,4 +1,4 @@
-use deskdive::desktop::*;
+use divekit_desktop::desktop::*;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 

@@ -6,8 +6,8 @@ use cua_brain::{
     catalog::CredentialRef,
     key_ref::{KeyRef, SecretSource},
 };
-use cua_contract::mask_secret_last4;
-use deskdive::{
+use kiki_dive_contract::mask_secret_last4;
+use kiki_dive_runtime::{
     config::{
         AppConfig, CredentialsStore, DefaultEngine, EnvFileStore, ProviderConfig, RoleRoute, SkydiveAccessMethod,
         effective_model_id, lenient::human_rule,
@@ -581,8 +581,8 @@ pub async fn remove_provider(
 
 #[cfg(test)]
 mod tests {
-    use cua_contract::TtsProfileConfig;
-    use deskdive::config::SecretValue;
+    use kiki_dive_contract::TtsProfileConfig;
+    use kiki_dive_runtime::config::SecretValue;
     use futures::FutureExt;
 
     use super::*;

@@ -7,7 +7,7 @@ use std::{
 };
 
 use cua_brain::{
-    skydive::recorder::SessionRecorder, zenpi_bridge::zenpi::session::SessionStore,
+    session_history::SessionJournalReader, skydive::recorder::SessionRecorder,
 };
 
 use super::{
@@ -186,7 +186,7 @@ pub(super) fn is_being_written(path: &Path, session_id: &str) -> bool {
     if is_skydive_session_file(path) {
         SessionRecorder::is_active_skydive_writer(path)
     } else {
-        SessionStore::is_active_writer(path, session_id)
+        SessionJournalReader::is_active_writer(path, session_id)
     }
 }
 

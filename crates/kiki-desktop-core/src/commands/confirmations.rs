@@ -3,8 +3,8 @@
 
 use std::sync::PoisonError;
 
-use cua_contract::{CoreAction, Target};
-use deskdive::{
+use divekit_contract::{CoreAction, Target};
+use kiki_dive_runtime::{
     control::{ControlSurfaceState, HotkeyMonitorHealth, HudCapabilities, PendingApproval, SpeechListenStatus},
     daemon::ipc::{DaemonIpc, IpcRequest, IpcResponse, LocalIpcClient},
     overlay::ReviewAction,
@@ -237,7 +237,7 @@ impl DesktopAppState {
 
 #[cfg(test)]
 mod tests {
-    use deskdive::{
+    use kiki_dive_runtime::{
         control::{ExecutionMode, HotkeyMonitorState},
         daemon::RuntimeSettingsPatch,
         desktop::MouseButton,
@@ -366,8 +366,8 @@ mod tests {
 
     #[test]
     fn a_question_is_in_the_users_words() {
-        use cua_contract::{DesktopDirect, NormPoint, WindowStateAction};
-        use deskdive::control::desktop_ops::direct_review_details;
+        use divekit_contract::{DesktopDirect, NormPoint, WindowStateAction};
+        use kiki_dive_runtime::control::desktop_ops::direct_review_details;
 
         let asked = |action, effect: Option<&str>, steps| {
             PendingConfirmation::from(&PendingApproval {
@@ -442,7 +442,7 @@ mod tests {
 
     #[test]
     fn why_no_shortcut_works_is_in_the_users_words() {
-        use deskdive::desktop::DesktopError;
+        use divekit_desktop::desktop::DesktopError;
 
         let told = |error: &DesktopError| {
             let mut surface = ControlSurfaceState::default();

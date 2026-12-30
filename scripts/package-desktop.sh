@@ -36,14 +36,8 @@ app="$PWD/dist/Kiki Dive.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS/assets" "$app/Contents/Frameworks" "$app/Contents/Resources"
 cp "$target/$dir/kiki-dive" "$worker_target/$dir/voice-transcribe" "$app/Contents/MacOS/"
-# R7-01: Bundle verified scrcpy-server v4.0 JAR at <exe_dir>/assets/scrcpy-server-v4.0.jar
-scrcpy_jar="crates/cua-devices-android/assets/scrcpy-server-v4.0.jar"
-[ -f "$scrcpy_jar" ] || { echo "Missing required $scrcpy_jar" >&2; exit 1; }
-cp "$scrcpy_jar" "$app/Contents/MacOS/assets/scrcpy-server-v4.0.jar"
-if [ -f "crates/cua-devices-android/assets/scrcpy-server-LICENSE" ]; then
-  cp "crates/cua-devices-android/assets/scrcpy-server-LICENSE" "$app/Contents/MacOS/assets/scrcpy-server-LICENSE"
-  cp "crates/cua-devices-android/assets/scrcpy-server-LICENSE" "$app/Contents/Resources/scrcpy-server-LICENSE"
-fi
+python3 scripts/stage-scrcpy.py "$app/Contents/MacOS/assets"
+cp "$app/Contents/MacOS/assets/scrcpy-server-LICENSE" "$app/Contents/Resources/"
 cp LICENSE-MIT LICENSE-APACHE NOTICE "$app/Contents/Resources/"
 cp -R THIRD_PARTY_LICENSES "$app/Contents/Resources/"
 

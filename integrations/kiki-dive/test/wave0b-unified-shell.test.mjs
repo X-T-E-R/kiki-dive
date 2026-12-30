@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import diagnosticsChannel from 'node:diagnostics_channel';
-import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -78,11 +77,10 @@ import {
   isEpochCurrent,
 } from '../preview/wire-v2.mjs';
 
+import { RUST_FIXTURES_DIR, ensureRealRustHarness } from './rust-sdk.mjs';
+import { encodeMsgPack } from '../lib/device-ipc-transport.mjs';
+
 const PLUGIN_ROOT = fileURLToPath(new URL('../', import.meta.url));
-const LOCAL_RUST_FIXTURES_DIR = path.resolve(PLUGIN_ROOT, '../../crates/cua-devices/fixtures');
-const RUST_FIXTURES_DIR = existsSync(LOCAL_RUST_FIXTURES_DIR)
-  ? LOCAL_RUST_FIXTURES_DIR
-  : path.resolve(PLUGIN_ROOT, '../../../wu-wave0-rust/crates/cua-devices/fixtures');
 
 // Exact Wave 0 Rust compiled golden 32B Big-Endian header (screen_v2_header_32b.json)
 const RUST_GOLDEN_HEADER_HEX = '4b44020300030020000000070000000300000400000000000000000000bc614e';
@@ -178,7 +176,7 @@ async function startLoopbackProviderServer({ busDir, providerId, targets, onAct,
 
 test('Anti-Slop & Bundle Purity: zero MockHarnessTransport/KapWS in production panel.html, zero duplicate adapter domain table, scripts --check pass', async () => {
   for (const script of ['scripts/sync-manifest.mjs', 'scripts/build-panel.mjs']) {
-    const res = spawnSync(process.execPath, [path.join(PLUGIN_ROOT, script), '--check'], { encoding: 'utf8' });
+    const res = spawnSync(process.execPath, [path.join(PLUGIN_ROOT, script), '--check'], { encoding: 'utf8', windowsHide: true });
     assert.equal(res.status, 0, `${script} --check failed: ${res.stderr}`);
   }
 
@@ -221,8 +219,7 @@ test('W0B-01: thin device-runtime-adapter matches Rust ipc.rs/model.rs/stream.rs
     await entryMod.getDeviceRuntimeAdapter().configure({ transport: null, hostToken: null });
     await entryMod.deactivate().catch(() => {});
   });
-  // Verify Rust golden fixtures directly when wu-wave0-rust worktree is present
-  if (existsSync(RUST_FIXTURES_DIR)) {
+  {
     const screenHdr = JSON.parse(await readFile(path.join(RUST_FIXTURES_DIR, 'screen_v2_header_32b.json'), 'utf8'));
     assert.equal(screenHdr.hex, RUST_GOLDEN_HEADER_HEX);
 
@@ -271,31 +268,20 @@ test('W0B-01: thin device-runtime-adapter matches Rust ipc.rs/model.rs/stream.rs
   }
 
   // Verify wire envelope shapes match crates/cua-devices/src/ipc.rs exactly
-  const handshakeFixture = existsSync(path.join(RUST_FIXTURES_DIR, 'handshake_ack.json'))
-    ? JSON.parse(await readFile(path.join(RUST_FIXTURES_DIR, 'handshake_ack.json'), 'utf8'))
-    : {
-        protocol_version: 1,
-        runtime_instance: '11111111-2222-4333-8444-555555555555',
-        pid: 4242,
-        capabilities: [
-          'catalog.snapshot.l0',
-          'catalog.watch.v1',
-          'lifecycle.v1',
-          'arbiter.physical_domains.v1',
-          'control.takeover.v1',
-          'control.emergency_stop.v1',
-          'observe.passive_isolated.v1',
-          'screen.dive_screen_v2',
-          'local.desktop.v1',
-          'local.desktop.input.v1',
-        ],
-      };
+  const handshakeFixture = JSON.parse(await readFile(path.join(RUST_FIXTURES_DIR, 'handshake_ack.json'), 'utf8'));
+  const harness = ensureRealRustHarness();
   const sentEnvelopes = [];
   const rustTransport = {
     async exchange(envelope) {
       sentEnvelopes.push(structuredClone(envelope));
       const { op } = envelope.request;
       if (op === 'handshake') {
+        const decoded = JSON.parse(execFileSync(harness, ['read'], {
+          input: encodeMsgPack(envelope), windowsHide: true, encoding: 'utf8',
+        }));
+        assert.equal(decoded.request.op, 'handshake');
+        assert.equal(decoded.request.client_name, envelope.request.client_name);
+        assert.equal(decoded.protocol_version, handshakeFixture.protocol_version);
         return {
           type: 'handshake_ack',
           payload: handshakeFixture,
@@ -770,7 +756,7 @@ test('W0B-05: real child_process zero-spawn on cold E5/E12/list (with symmetric 
   try {
     const svc = createDiveService({
       env: { ...process.env, KIKI_CUA_BUS_DIR: busDir },
-      operatorBinaryPath: 'rust-cua-nonexistent-cold-test.exe',
+      operatorBinaryPath: 'kikidive-nonexistent-cold-test.exe',
     });
     t.after(async () => { await svc.dispose().catch(() => {}); });
     const slots = createDiveSlotHandlers(svc);

@@ -25,10 +25,8 @@ use cua_brain::catalog::{
     AcceptedDelivery, DeliveryPort, InvocationScope, SendArtifactArgs, SendUserMessageArgs,
     ToolError,
 };
-use cua_contract::{
-    BacklogPolicy, DeliveryMode, DeliverySeverity, EffectiveDelivery, ExecutionEpoch,
-    TtsBackendKind, UserMessageItem, UserMessageWindow, sanitize_preserving_whitespace,
-};
+use divekit_contract::ExecutionEpoch;
+use kiki_dive_contract::{BacklogPolicy, DeliveryMode, DeliverySeverity, EffectiveDelivery, TtsBackendKind, UserMessageItem, UserMessageWindow, sanitize_preserving_whitespace};
 use futures::{StreamExt, future::BoxFuture};
 use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
@@ -496,8 +494,8 @@ impl UserMessageDeliveryService {
             let _ = self.event_hub.publish(
                 "host",
                 None,
-                cua_contract::RuntimeEventPayload::SessionState {
-                    state: cua_contract::OverlaySessionState::Stopped,
+                kiki_dive_contract::RuntimeEventPayload::SessionState {
+                    state: divekit_contract::OverlaySessionState::Stopped,
                     reason: Some("host_emergency_stop".into()),
                 },
             );
@@ -781,10 +779,10 @@ impl UserMessageDeliveryService {
                 DeliverySubmitPayload::Artifact(args) => {
                     args.validate(cfg.max_text_bytes, cfg.max_artifact_bytes)?;
                     let kind_tag = match args.kind {
-                        cua_contract::ArtifactKind::Code => b"code".as_slice(),
-                        cua_contract::ArtifactKind::Markdown => b"markdown".as_slice(),
-                        cua_contract::ArtifactKind::Diff => b"diff".as_slice(),
-                        cua_contract::ArtifactKind::Table => b"table".as_slice(),
+                        kiki_dive_contract::ArtifactKind::Code => b"code".as_slice(),
+                        kiki_dive_contract::ArtifactKind::Markdown => b"markdown".as_slice(),
+                        kiki_dive_contract::ArtifactKind::Diff => b"diff".as_slice(),
+                        kiki_dive_contract::ArtifactKind::Table => b"table".as_slice(),
                     };
                     let fp = payload_fingerprint(&[
                         b"artifact",
@@ -1671,7 +1669,7 @@ impl UserMessageDeliveryService {
         // Honor `start_deadline_ms == 0` / VoiceHub custom profiles with no implicit 120s cutoff;
         // cancellation and explicit per-provider timeouts remain authoritative.
         let ctx_deadline_secs = if entry_start_deadline_ms == 0
-            || frozen_tts_req.backend == cua_contract::TtsBackendKind::VoiceHub
+            || frozen_tts_req.backend == kiki_dive_contract::TtsBackendKind::VoiceHub
         {
             u64::from(u32::MAX)
         } else {
@@ -2551,7 +2549,7 @@ impl UserMessageDeliveryService {
             self.event_hub.publish(
                 sid,
                 None,
-                cua_contract::RuntimeEventPayload::DeliveryAudio {
+                kiki_dive_contract::RuntimeEventPayload::DeliveryAudio {
                     entry_id,
                     reason: reason.as_str().to_owned(),
                 },

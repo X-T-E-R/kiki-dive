@@ -31,9 +31,6 @@ use uuid::Uuid;
 
 use super::protocol::wall_ntp_ms;
 
-/// Legacy constant retained for API compatibility.
-pub const REDACTED: &str = "[REDACTED]";
-
 /// Session metadata persisted in `manifest.json`.
 ///
 /// Ported from `OpenDive/src/core/recorder.rs` `SessionMeta` (MIT) and adapted
@@ -54,24 +51,6 @@ pub struct SessionMeta {
     pub screen_width: i32,
     pub screen_height: i32,
     pub session_id: Option<String>,
-}
-
-/// Lossless passthrough retained for API compatibility.
-///
-/// Per `AGENTS.md`, local diagnostics, traces, URLs, and error messages must
-/// not undergo mechanical regex/pattern redaction or truncation.
-#[must_use]
-pub fn redact_string(input: &str, _secrets: &[String]) -> String {
-    input.to_owned()
-}
-
-/// Lossless passthrough retained for API compatibility.
-///
-/// Per `AGENTS.md`, local trace/manifest JSON payloads are written verbatim
-/// without mechanical key-fragment wiping.
-#[must_use]
-pub fn redact_value(value: &Value, _secrets: &[String]) -> Value {
-    value.clone()
 }
 
 enum RecMsg {
@@ -229,7 +208,7 @@ impl SessionRecorder {
     pub fn start_trace_file(
         trace_path: &Path,
         meta: SessionMeta,
-        secrets: Vec<String>,
+        _secrets: Vec<String>,
     ) -> Result<Arc<Self>, String> {
         let parent = trace_path
             .parent()
@@ -254,7 +233,6 @@ impl SessionRecorder {
             manifest_path,
             events_file_name,
             meta,
-            secrets,
             started_unix_ms,
         )
     }
@@ -264,7 +242,7 @@ impl SessionRecorder {
     pub fn start_bundle(
         base_dir: &Path,
         meta: SessionMeta,
-        secrets: Vec<String>,
+        _secrets: Vec<String>,
     ) -> Result<Arc<Self>, String> {
         let started_unix_ms = now_unix_ms();
         let stamp = format_utc_stamp(started_unix_ms / 1000);
@@ -284,7 +262,6 @@ impl SessionRecorder {
             manifest_path,
             "events.jsonl".to_owned(),
             meta,
-            secrets,
             started_unix_ms,
         )
     }
@@ -294,7 +271,6 @@ impl SessionRecorder {
         manifest_path: PathBuf,
         events_file_name: String,
         meta: SessionMeta,
-        _secrets: Vec<String>,
         started_unix_ms: u64,
     ) -> Result<Arc<Self>, String> {
         let started_ntp_ms = wall_ntp_ms();
@@ -868,31 +844,6 @@ mod tests {
     }
 
     #[test]
-    fn redact_string_and_value_preserve_diagnostics_verbatim() {
-        let long_error = format!(
-            "错误路径 C:\\用户\\测试\\诊断.log URL=https://api.example.test/v1/query?account_id=acct_9f2c8b1e4a7d6c5b3a2f1e0d&code=123456 {}",
-            "x".repeat(540)
-        );
-        assert_eq!(redact_string(&long_error, &["ignored-secret".to_owned()]), long_error);
-        let upstream_json = r#"{"error":{"code":"upstream_failed","message":"完整中文报错与长ID acct_9f2c8b1e4a7d6c5b3a2f1e0d","token_usage":{"input_tokens":120}}}"#;
-        assert_eq!(redact_string(upstream_json, &[]), upstream_json);
-
-        let value = json!({
-            "endpoint": "https://cpr.example.test/v1?region=cn&trace_id=tr_1234567890abcdef12345678",
-            "path": "C:\\项目\\截图\\桌面.png",
-            "detail": long_error,
-            "nested": {
-                "account_id": "acct_9f2c8b1e4a7d6c5b3a2f1e0d",
-                "otp_like_order_no": "123456",
-                "usage": { "input_tokens": 120, "output_tokens": 30 },
-                "flag": true,
-                "empty": null
-            }
-        });
-        assert_eq!(redact_value(&value, &[]), value);
-    }
-
-    #[test]
     fn recorder_full_lifecycle_bundle_and_trace_file() {
         // 1. Session bundle (`session_<UTC>_<8hex>/events.jsonl` + manifest.json).
         let base = tempdir().expect("tempdir");
@@ -1079,8 +1030,8 @@ mod tests {
 
         let trace_text = fs::read_to_string(&trace_path).expect("read trace");
         let manifest_text = fs::read_to_string(rec.manifest_path()).expect("read manifest");
-        assert!(!trace_text.contains(REDACTED), "trace must not redact: {trace_text}");
-        assert!(!manifest_text.contains(REDACTED), "manifest must not redact: {manifest_text}");
+        assert!(!trace_text.contains("[REDACTED]"), "trace must not redact: {trace_text}");
+        assert!(!manifest_text.contains("[REDACTED]"), "manifest must not redact: {manifest_text}");
         let manifest: Value = serde_json::from_str(&manifest_text).expect("valid manifest JSON");
         assert_eq!(manifest["meta"]["endpoint"], full_endpoint);
         assert_eq!(manifest["meta"]["prompt"], format!("打开中文目录并核对 {long_error}"));

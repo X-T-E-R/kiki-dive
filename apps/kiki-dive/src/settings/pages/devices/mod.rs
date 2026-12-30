@@ -9,7 +9,7 @@ mod tools;
 
 use std::rc::Rc;
 
-use deskdive::config::TargetsSettings;
+use kiki_dive_runtime::config::TargetsSettings;
 use kiki_desktop_core::{
     DesktopEvent, DesktopEvents, Received,
     commands::{self, LiveDevicesProbeDto, McpConnectionReport, ToolCapabilityReport},

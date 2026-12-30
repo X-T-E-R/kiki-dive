@@ -32,7 +32,7 @@ pub use handy::{HANDY_CATALOG_REVISION, HANDY_MIRROR};
 use std::{collections::BTreeMap, sync::Mutex};
 
 use audiocpp::{ac_runtime_entry, ac_tts_entries};
-use cua_contract::voice_hub::{ModelCatalogEntry, ModelPackageSpec, PackageRef};
+use kiki_dive_contract::voice_hub::{ModelCatalogEntry, ModelPackageSpec, PackageRef};
 use handy::handy_entries;
 use sherpa::sherpa_entries;
 

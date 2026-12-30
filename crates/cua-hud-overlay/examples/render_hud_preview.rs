@@ -7,10 +7,8 @@
 
 use std::path::PathBuf;
 
-use cua_contract::{
-    CursorSemantic, DragPhase, InputFeedbackConfig, MouseButton, NormPoint, NormRect, ObserveKind,
-    OverlaySessionState, PointerButtonPhase, RuntimeEvent, RuntimeEventPayload,
-};
+use divekit_contract::{CursorSemantic, DragPhase, InputFeedbackConfig, MouseButton, NormPoint, NormRect, ObserveKind, OverlaySessionState, PointerButtonPhase};
+use kiki_dive_contract::{RuntimeEvent, RuntimeEventPayload};
 use cua_hud_overlay::{HudOverlayEngine, save_pixmap_png};
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
@@ -270,7 +268,7 @@ fn main() {
     let out_dir = std::env::args()
         .nth(1)
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("C:/Programs/AI/RustCUA/evidence/stage3-ui"));
+        .unwrap_or_else(|| PathBuf::from("target/hud-preview"));
     std::fs::create_dir_all(&out_dir).expect("create evidence dir");
 
     let (w, h) = (1280u32, 720u32);

@@ -2,7 +2,7 @@
 
 use std::sync::PoisonError;
 
-use deskdive::config::AppConfig;
+use kiki_dive_runtime::config::AppConfig;
 use serde_json::{Map, Value};
 
 use super::DesktopAppState;
@@ -105,7 +105,7 @@ impl DesktopAppState {
 
 #[cfg(test)]
 mod tests {
-    use deskdive::config::{ProviderConfig, UiTheme};
+    use kiki_dive_runtime::config::{ProviderConfig, UiTheme};
 
     use super::*;
 

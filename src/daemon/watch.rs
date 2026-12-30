@@ -2,11 +2,11 @@
 
 use std::{sync::Arc, time::Duration};
 
+use divekit_frame::FrameGate;
 use crate::{
     config::{AppConfig, WatchConfig},
     control::{ControlConfig, ExecutionMode},
     desktop::{CaptureRequest, DesktopBackend, Observation},
-    frame::FrameGate,
     models::{
         ConditionInput, ConditionVerdict, Ctx, Decider, DecisionPlan, DisclosureTier,
         ResolvedRoute, SessionMeter, Tariff,

@@ -14,8 +14,8 @@ defaults:
     shell: bash
 
 jobs:
-  form-a:
-    name: CI / Form A
+  contracts:
+    name: CI / Product contracts
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -23,13 +23,12 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo check -p cua-kiki-bridge --no-default-features --locked
-      - run: cargo test -p cua-contract --locked
-      - run: cargo test -p cua-kiki-bridge --no-default-features --locked
+      - run: cargo test -p kiki-dive-contract --locked
+      - run: cargo check --locked -p kiki-dive-cli --bin kikidive
       - name: No desktop UI below the desktop app
         run: |
-          for package in cua-kiki-bridge deskdive kiki-desktop-core; do
-            if cargo tree --locked -p "$package" -e normal --prefix none | grep -E '^(nsh|kiki-dive)'; then
+          for package in kiki-dive-runtime kiki-dive-cli kiki-desktop-core; do
+            if cargo tree --locked -p "$package" -e normal --prefix none | grep -E '^(nsh-|kiki-dive )'; then
               echo "$package depends on the UI" >&2
               exit 1
             fi

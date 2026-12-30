@@ -10,7 +10,7 @@ mod roles;
 mod service;
 mod services;
 
-use deskdive::config::{DefaultEngine, ProviderConfig};
+use kiki_dive_runtime::config::{DefaultEngine, ProviderConfig};
 use kiki_desktop_core::{
     DesktopApp,
     commands::ProviderUse,

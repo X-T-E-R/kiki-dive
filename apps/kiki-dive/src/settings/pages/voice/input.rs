@@ -1,11 +1,11 @@
 //! 输入与唤醒: what recognizes speech, the microphone, and the words that wake
 //! the assistant.
 
-use cua_contract::{
+use kiki_dive_contract::{
     DuplexMode, EffectiveAudioInput, MAX_OPUS_BITRATE_BPS, MIN_OPUS_BITRATE_BPS, MicMode,
     voice_hub::{MicRoute, PackageRef, VoiceBinding, VoiceSlot},
 };
-use deskdive::{config::AppConfig, models::CapabilityRole};
+use kiki_dive_runtime::{config::AppConfig, models::CapabilityRole};
 use kiki_desktop_core::voice_commands::{self, SpeechInputSource, SpeechTiming};
 use nsh_core::prelude::*;
 

@@ -1,4 +1,4 @@
-pub use cua_contract::atomic_file;
+pub use divekit_contract::atomic_file;
 #[cfg(all(feature = "audio", feature = "byok"))]
 pub mod audio;
 #[cfg(feature = "byok")]
@@ -11,7 +11,7 @@ pub mod control;
 pub mod daemon;
 #[cfg(feature = "byok")]
 pub mod delivery;
-pub mod desktop;
+pub use divekit_desktop::desktop;
 #[cfg(all(feature = "byok", feature = "i18n"))]
 pub mod diagnostics;
 pub mod frame;
@@ -27,7 +27,7 @@ pub mod overlay;
 #[cfg(all(feature = "recording", feature = "audio", feature = "byok"))]
 pub mod recording;
 #[cfg(target_os = "linux")]
-pub mod session;
+pub use divekit_desktop::session;
 #[cfg(feature = "byok")]
 pub mod telemetry;
 #[cfg(feature = "byok")]

@@ -134,7 +134,7 @@ pub async fn test_assist_impl(
     };
     let store = desktop_key_store(&state.config_dir);
     let joined = tokio::task::spawn_blocking(move || {
-        cua_brain::zenpi_bridge::run_vision_assist_turn(
+        cua_brain::turn_engine::run_vision_assist_turn(
             &route,
             &store,
             LocalModePolicy::AllowCloud,
@@ -185,7 +185,7 @@ fn sanitize_sample_name(sample_name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use deskdive::config::AppConfig;
+    use kiki_dive_runtime::config::AppConfig;
 
     use super::*;
     use crate::commands::save_secret_impl;

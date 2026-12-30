@@ -11,13 +11,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cua_contract::{
+use divekit_contract::{
     CaptureRequest, ClientIdentity, ControlStatus, CoreAction, CoreIpcRequest, CoreIpcResponse,
     Envelope, GrantOwner, InputDomain, IpcErrorCode, LeaseToken, MouseButton, NormPoint, SessionState, Target,
 };
-use deskdive::{
+use divekit_desktop::{CoreDaemonServer, spawn_core_ipc_server};
+use kiki_dive_runtime::{
     control::{CoreControlConfig, CoreControlHandle},
-    daemon::{CoreDaemonServer, CoreLocalIpcClient, spawn_core_ipc_server},
+    daemon::CoreLocalIpcClient,
     desktop::{
         Capabilities, DesktopBackend, DesktopError, FakeDesktop, InputEvent, InputKind, Observation, Primitive,
         Receipt,
@@ -98,7 +99,7 @@ impl DesktopBackend for GatedReleaseDesktop {
         &self,
         observation_id: u64,
         primitive: Primitive,
-        pacing: deskdive::control::ActionPacing,
+        pacing: kiki_dive_runtime::control::ActionPacing,
         token: CancellationToken,
     ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
         self.inner.apply_paced(observation_id, primitive, pacing, token)
@@ -129,7 +130,7 @@ impl DesktopBackend for GatedReleaseDesktop {
         self.inner.capabilities()
     }
 
-    fn held_inputs(&self) -> cua_contract::HeldInputs {
+    fn held_inputs(&self) -> divekit_contract::HeldInputs {
         self.inner.held_inputs()
     }
 }
@@ -239,7 +240,7 @@ async fn start_form_a() -> ScenarioServer {
 
 #[cfg(feature = "byok")]
 async fn start_form_b() -> ScenarioServer {
-    use deskdive::{
+    use kiki_dive_runtime::{
         config::AppConfig,
         control::{ControlConfig, ControlHandle, ControlRuntime, desktop_ops::DesktopDirectHostMode},
         daemon::{DaemonServer, spawn_ipc_server},

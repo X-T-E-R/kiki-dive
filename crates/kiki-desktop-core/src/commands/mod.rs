@@ -41,7 +41,7 @@ pub use cua_targets::{
     DeviceReadiness, DeviceReport, McpConnectionReport, McpConnectionState, McpToolNotice,
     McpToolNoticeKind, TargetCapabilities, TargetKind,
 };
-pub use rust_cua::{
+pub use kiki_dive_cli::{
     capability_report::{CapabilityLayer, ToolCapabilityReport},
     settings_applicability::{Applicability, SettingApplicability, SettingsEngine},
 };

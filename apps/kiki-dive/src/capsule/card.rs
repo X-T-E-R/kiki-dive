@@ -1,6 +1,6 @@
 //! The task card: say what to do, see what is going on, take over.
 
-use deskdive::config::CapsuleStyle;
+use kiki_dive_runtime::config::CapsuleStyle;
 use kiki_desktop_core::{
     assistant_power::AssistantEngineKind,
     capsule::{

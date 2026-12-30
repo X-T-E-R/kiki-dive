@@ -7,14 +7,17 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use cua_contract::{
+use divekit_contract::{
     CaptureRequest, ClientIdentity, CoreAction, CoreIpcRequest, CoreIpcResponse,
     CursorCompositionMode, DesktopDirect, DesktopDirectCapabilities, DesktopDirectResponse,
     Envelope, ExecutionMode, GrantOwner, ImageFormat, IpcErrorCode, LeaseToken, MouseButton,
     NormPoint, ObserveViewRequest, Rect, SettleOutcome, StepOutcome, Target, WindowInfo,
     WindowStateAction,
 };
-use deskdive::{
+use divekit_frame::{
+        FrameSignature, RoiComparison, compare_roi_pixels, frame_signature_luma_mad,
+    };
+use kiki_dive_runtime::{
     config::AppConfig,
     control::{
         ControlConfig, ControlHandle, ControlRuntime, ControlStatus,
@@ -27,9 +30,6 @@ use deskdive::{
     desktop::{
         DesktopBackend, FakeDesktop, FocusCandidate, MonitorInfo,
         focus::{map_fractional_bounds, monitor_fractional_bounds},
-    },
-    frame::{
-        FrameSignature, RoiComparison, compare_roi_pixels, frame_signature_luma_mad,
     },
     models::routing::build_models,
     overlay::{
@@ -280,7 +280,7 @@ fn fractional_bounds_cover_negative_origin_and_validate_inputs() {
 mod win32_helpers {
     use super::*;
 
-    use deskdive::desktop::win32::{
+    use divekit_desktop::desktop::win32::{
         a11y_host::{
             ElementLookup, ExecutionScope, SNAPSHOT_HISTORY_LIMIT, SnapshotHandleStore,
             direct_outcome_for_focus, direct_outcome_for_set, format_snapshot_token,
@@ -552,7 +552,7 @@ mod win32_helpers {
 
     #[test]
     fn window_filter_and_state_labels_classify_windows_honestly() {
-        use deskdive::desktop::win32::{WindowFilterInput, window_state_label};
+        use divekit_desktop::desktop::win32::{WindowFilterInput, window_state_label};
         let ordinary = WindowFilterInput {
             visible: true,
             minimized: false,
@@ -593,7 +593,7 @@ mod win32_helpers {
         let scope = ExecutionScope {
             session_id: "s1".into(),
             generation_id: 1,
-            execution_epoch: cua_contract::ExecutionEpoch(1),
+            execution_epoch: divekit_contract::ExecutionEpoch(1),
             observation_id: Some(10),
         };
         let mut store = SnapshotHandleStore::new();
@@ -615,7 +615,7 @@ mod win32_helpers {
             ),
             (
                 ExecutionScope {
-                    execution_epoch: cua_contract::ExecutionEpoch(2),
+                    execution_epoch: divekit_contract::ExecutionEpoch(2),
                     ..scope.clone()
                 },
                 "epoch_changed",
@@ -759,7 +759,7 @@ async fn acquire_lease(server: &DaemonServer) -> LeaseToken {
     let response = server
         .core_request(CoreIpcRequest::AcquireLease {
             holder: ClientIdentity::new("e1-test", GrantOwner::Cli, Some(4242)),
-            domain: cua_contract::InputDomain::local_desktop(),
+            domain: divekit_contract::InputDomain::local_desktop(),
             ttl_ms: None,
         })
         .await;
@@ -798,7 +798,7 @@ async fn send_direct(
         .await
 }
 
-fn expect_outcome(response: CoreIpcResponse) -> cua_contract::DesktopDirectOutcome {
+fn expect_outcome(response: CoreIpcResponse) -> divekit_contract::DesktopDirectOutcome {
     match response {
         CoreIpcResponse::DesktopDirect(DesktopDirectResponse::Outcome(outcome)) => outcome,
         other => panic!("expected DesktopDirect::Outcome, got {other:?}"),
@@ -1222,7 +1222,7 @@ async fn wait_settle_reports_same_frame_roi_full_and_window_diffs_separately() {
 
     // 2. Window-only change (A192): pixels identical, active window switches.
     let before_win = control.observe(CaptureRequest::default()).await.unwrap();
-    fake.set_active_window(Some(cua_contract::WindowInfo {
+    fake.set_active_window(Some(divekit_contract::WindowInfo {
         id: "win-ps".into(),
         title: "Adobe Photoshop".into(),
         app: Some("Photoshop.exe".into()),
@@ -1352,7 +1352,7 @@ async fn wait_for_review_prompt(overlay: &FakeOverlay) -> (u64, u64) {
     panic!("review prompt did not appear: {:?}", overlay.presentation());
 }
 
-async fn wait_for_state(server: &DaemonServer, expected: cua_contract::SessionState) {
+async fn wait_for_state(server: &DaemonServer, expected: divekit_contract::SessionState) {
     for _ in 0..300 {
         if status(server).await.state == expected {
             return;
@@ -1523,7 +1523,7 @@ async fn step_confirm_refuses_when_overlay_cannot_confirm_and_replays_refusal() 
         Some("confirmation_required")
     );
     let after = status(&server).await;
-    assert_eq!(after.state, cua_contract::SessionState::Ready);
+    assert_eq!(after.state, divekit_contract::SessionState::Ready);
     assert_eq!(after.next_seq, st.next_seq + 1);
     let listed = expect_outcome(
         send_direct(&server, None, None, DesktopDirect::ListWindows { query: None }).await,
@@ -1574,7 +1574,7 @@ async fn step_confirm_approval_executes_once_and_cancel_does_not_execute() {
     let (review_id, presentation_id) = wait_for_review_prompt(&overlay).await;
     assert_eq!(
         status(&server).await.state,
-        cua_contract::SessionState::Reviewing
+        divekit_contract::SessionState::Reviewing
     );
     tokio::time::sleep(Duration::from_millis(50)).await;
     overlay.emit(OverlayEvent::ConfirmClicked(ReviewActivation {
@@ -1593,7 +1593,7 @@ async fn step_confirm_approval_executes_once_and_cancel_does_not_execute() {
     assert_eq!(approved.effect, "confirmed");
     assert_eq!(approved.previous_id.as_deref(), Some("0x100"));
     assert_eq!(approved.window.as_ref().map(|w| w.id.as_str()), Some("0x200"));
-    assert_eq!(status(&server).await.state, cua_contract::SessionState::Ready);
+    assert_eq!(status(&server).await.state, divekit_contract::SessionState::Ready);
     let active = control
         .observe(CaptureRequest::default())
         .await
@@ -1725,10 +1725,10 @@ async fn cancel_active_preempts_inflight_batch_releases_held_inputs_with_positiv
     let click_before = fake
         .recorded()
         .iter()
-        .filter(|primitive| matches!(primitive, cua_contract::Primitive::Click { .. }))
+        .filter(|primitive| matches!(primitive, divekit_contract::Primitive::Click { .. }))
         .count();
     assert!(click_before >= 1, "positive control click was not dispatched");
-    wait_for_state(&server, cua_contract::SessionState::Ready).await;
+    wait_for_state(&server, divekit_contract::SessionState::Ready).await;
 
     // Cancel mid-batch on the same MouseDown + WaitMs + Click + MouseUp sequence.
     let obs = control.observe(CaptureRequest::default()).await.unwrap();
@@ -1812,10 +1812,10 @@ async fn cancel_active_preempts_inflight_batch_releases_held_inputs_with_positiv
     let click_after = fake
         .recorded()
         .iter()
-        .filter(|primitive| matches!(primitive, cua_contract::Primitive::Click { .. }))
+        .filter(|primitive| matches!(primitive, divekit_contract::Primitive::Click { .. }))
         .count();
     assert_eq!(click_after, click_before, "click after cancellation must not land");
-    wait_for_state(&server, cua_contract::SessionState::Ready).await;
+    wait_for_state(&server, divekit_contract::SessionState::Ready).await;
 }
 
 #[tokio::test]
@@ -1895,7 +1895,7 @@ async fn d09_leaseless_cancel_cannot_preempt_active_holder_and_same_session_with
                 .all(|item| item.outcome == StepOutcome::Executed),
             "foreign lease-less cancel must not interrupt session A: {a_receipt:?}"
         );
-        wait_for_state(&server, cua_contract::SessionState::Ready).await;
+        wait_for_state(&server, divekit_contract::SessionState::Ready).await;
     }
 
     // Part 2 (StepConfirm mode): pending direct action cannot be cancelled by a foreign
@@ -1978,7 +1978,7 @@ async fn d09_leaseless_cancel_cannot_preempt_active_holder_and_same_session_with
         Some("0x100"),
         "stale approval after withdrawal must execute zero actions"
     );
-    wait_for_state(&server, cua_contract::SessionState::Ready).await;
+    wait_for_state(&server, divekit_contract::SessionState::Ready).await;
 
     // Session A can immediately continue with a new direct action and confirm it.
     let st2 = status(&server).await;

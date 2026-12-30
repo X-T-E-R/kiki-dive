@@ -1,5 +1,5 @@
-use cua_contract::RefreshMode;
-use deskdive::config::{SkydiveAccessMethod, SkydiveMediaMode, UiTheme};
+use divekit_contract::RefreshMode;
+use kiki_dive_runtime::config::{SkydiveAccessMethod, SkydiveMediaMode, UiTheme};
 
 use super::*;
 use crate::commands::{reveal_secret_impl, save_secret_impl, toggle_plugin};
@@ -72,7 +72,7 @@ fn config_toml_unified_and_legacy_deskdive_toml_lossless_migration_roundtrip() {
     );
     assert_eq!(snap_before.config.ui.skydive_gateway.media_mode, SkydiveMediaMode::Direct);
     let (reread, reread_source, reread_legacy) =
-        deskdive::config::load_readable_config_from_path(&state.config_path())
+        kiki_dive_runtime::config::load_readable_config_from_path(&state.config_path())
             .expect("runtime path reread")
             .expect("must resolve legacy fallback");
     assert!(reread_legacy);
@@ -492,8 +492,8 @@ async fn resetting_the_screenshot_settings_also_resets_what_outranks_them() {
     change_config(&app, |cfg| {
         cfg.media.jpeg_quality = Some(40);
         cfg.ui.media_transform.jpeg_quality = 40;
-        let mut channel = cua_contract::ChannelDeliveryOverride::default();
-        channel.media.jpeg_quality = Some(30);
+        let mut channel = kiki_dive_contract::ChannelDeliveryOverride::default();
+        channel.device.media.jpeg_quality = Some(30);
         cfg.channels.insert("byok".to_owned(), channel);
         Ok(())
     })
@@ -504,7 +504,7 @@ async fn resetting_the_screenshot_settings_also_resets_what_outranks_them() {
 
     let fresh = AppConfig::default();
     assert_eq!(reset.media, fresh.media);
-    assert_eq!(reset.channels["byok"].media, fresh.media);
+    assert_eq!(reset.channels["byok"].device.media, fresh.media);
     assert_eq!(reset.ui.media_transform, fresh.ui.media_transform);
 }
 
@@ -548,7 +548,7 @@ async fn a_change_that_could_not_be_written_can_be_saved_later() {
 
 #[tokio::test]
 async fn a_running_skydive_session_draws_as_the_new_settings_say() {
-    use deskdive::{
+    use kiki_dive_runtime::{
         config::HudAnchor,
         overlay::{BoxFuture, BoxStream, NoopOverlay, Overlay, OverlayError, OverlayEvent, PresentationSlot, Scene},
     };
@@ -753,7 +753,7 @@ async fn concurrent_first_writes_from_legacy_deskdive_toml_preserve_both_edits()
     use std::sync::Barrier;
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let legacy_path = dir.path().join(deskdive::config::LEGACY_CONFIG_FILE_NAME);
+    let legacy_path = dir.path().join(kiki_dive_runtime::config::LEGACY_CONFIG_FILE_NAME);
     let legacy_raw = concat!(
         "# legacy concurrent seed\n",
         "version = 1\n",
@@ -804,7 +804,7 @@ async fn concurrent_first_writes_from_legacy_deskdive_toml_preserve_both_edits()
     assert!(raw.contains("# legacy concurrent seed"), "{raw}");
     assert!(raw.contains("custom_note = \"keep\""), "{raw}");
 
-    let reloaded = deskdive::config::load_app_config_lenient(&config_path).expect("reload");
+    let reloaded = kiki_dive_runtime::config::load_app_config_lenient(&config_path).expect("reload");
     assert!(reloaded.invalid_fields.is_empty(), "{:?}", reloaded.invalid_fields);
     assert_eq!(
         reloaded.config.control.coexistence.deadband_px, 77,
@@ -819,7 +819,7 @@ async fn concurrent_first_writes_from_legacy_deskdive_toml_preserve_both_edits()
 #[tokio::test]
 async fn deleting_imported_phone_with_address_removes_it_cleanly_without_leaving_stale_table() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let config_path = dir.path().join(deskdive::config::PRIMARY_CONFIG_FILE_NAME);
+    let config_path = dir.path().join(kiki_dive_runtime::config::PRIMARY_CONFIG_FILE_NAME);
     fs::write(
         &config_path,
         concat!(
@@ -884,8 +884,8 @@ async fn explicit_reset_of_corrupt_utf8_gbk_and_utf16_legacy_deskdive_toml_creat
 
     for (label, raw_bytes) in cases {
         let dir = tempfile::tempdir().expect("tempdir");
-        let legacy_path = dir.path().join(deskdive::config::LEGACY_CONFIG_FILE_NAME);
-        let config_path = dir.path().join(deskdive::config::PRIMARY_CONFIG_FILE_NAME);
+        let legacy_path = dir.path().join(kiki_dive_runtime::config::LEGACY_CONFIG_FILE_NAME);
+        let config_path = dir.path().join(kiki_dive_runtime::config::PRIMARY_CONFIG_FILE_NAME);
         fs::write(&legacy_path, &raw_bytes).expect("seed corrupt legacy");
 
         let (app, _) = test_app(dir.path());
@@ -936,7 +936,7 @@ async fn explicit_reset_of_corrupt_utf8_gbk_and_utf16_legacy_deskdive_toml_creat
 #[tokio::test]
 async fn change_config_deleting_last_valid_mcp_server_preserves_broken_sibling_and_error() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let config_path = dir.path().join(deskdive::config::PRIMARY_CONFIG_FILE_NAME);
+    let config_path = dir.path().join(kiki_dive_runtime::config::PRIMARY_CONFIG_FILE_NAME);
     fs::write(
         &config_path,
         concat!(
@@ -986,7 +986,7 @@ async fn change_config_deleting_last_valid_mcp_server_preserves_broken_sibling_a
 #[tokio::test]
 async fn uncompiled_tts_backend_and_unrelated_broken_fields_do_not_block_saving_skydive() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let config_path = dir.path().join(deskdive::config::PRIMARY_CONFIG_FILE_NAME);
+    let config_path = dir.path().join(kiki_dive_runtime::config::PRIMARY_CONFIG_FILE_NAME);
     // Page B has an uncompiled TTS backend + an unrelated broken field (`routing.brain = "ghost"`).
     fs::write(
         &config_path,

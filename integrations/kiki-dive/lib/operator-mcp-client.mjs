@@ -176,7 +176,7 @@ function createOperatorMcpConnection({
 
   function writeLine(payload) {
     if (!child || !child.stdin || child.stdin.destroyed || child.exitCode !== null || child.killed) {
-      const err = new Error('Persistent rust-cua MCP stdin is not writable.');
+      const err = new Error('Persistent kikidive MCP stdin is not writable.');
       err.code = 'mcp_disconnected';
       throw err;
     }
@@ -301,7 +301,7 @@ function createOperatorMcpConnection({
       try {
         const line = JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n';
         if (!proc || !proc.stdin || proc.stdin.destroyed || proc.exitCode !== null || proc.killed) {
-          throw Object.assign(new Error('Persistent rust-cua MCP stdin is closed.'), { code: 'mcp_disconnected' });
+          throw Object.assign(new Error('Persistent kikidive MCP stdin is closed.'), { code: 'mcp_disconnected' });
         }
         proc.stdin.write(line, 'utf8');
         entry.written = true;
@@ -319,7 +319,7 @@ function createOperatorMcpConnection({
 
   async function ensureReady() {
     if (disposed) {
-      throw Object.assign(new Error('Persistent rust-cua MCP client has been disposed.'), {
+      throw Object.assign(new Error('Persistent kikidive MCP client has been disposed.'), {
         code: 'mcp_disposed',
         preStartFailure: true,
       });
@@ -428,14 +428,14 @@ function createOperatorMcpConnection({
       });
 
       proc.once('error', (err) => {
-        handleDisconnect(`Persistent rust-cua MCP process error: ${err?.message || String(err)}`, {
+        handleDisconnect(`Persistent kikidive MCP process error: ${err?.message || String(err)}`, {
           spawnError: err,
         });
       });
 
       proc.once('exit', (exitCode, exitSignal) => {
         handleDisconnect(
-          `Persistent rust-cua MCP process exited (code=${String(exitCode)}, signal=${String(exitSignal)})`,
+          `Persistent kikidive MCP process exited (code=${String(exitCode)}, signal=${String(exitSignal)})`,
           { exitCode, exitSignal },
         );
       });
@@ -468,7 +468,7 @@ function createOperatorMcpConnection({
           rl = null;
         }
         try { proc.stdin?.end?.(); } catch {}
-        // Only gently stop the wedged rust-cua mcp child itself; never tree-kill a shared daemon.
+        // Only gently stop the wedged kikidive mcp child itself; never tree-kill a shared daemon.
         try { proc.kill(); } catch {}
         destroyStreams(proc, lineReader);
         if (initErr && typeof initErr === 'object') {
@@ -517,7 +517,7 @@ function createOperatorMcpConnection({
     rl = null;
 
     failAllPending((entry) => {
-      const err = new Error(`Persistent rust-cua MCP client closed (${reason}).`);
+      const err = new Error(`Persistent kikidive MCP client closed (${reason}).`);
       err.code = 'mcp_disconnected';
       err.disconnected = true;
       err.written = Boolean(entry.isToolCall && entry.written);

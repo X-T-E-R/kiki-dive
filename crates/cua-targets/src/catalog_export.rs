@@ -89,7 +89,7 @@ impl TargetToolDescriptor {
     }
 
     /// Exports canonical `{ name, description, parameters }` shape consumed by
-    /// `DiveToolCatalog` and `zenpi_bridge::CatalogToolSpec::from_catalog_declaration`.
+    /// `DiveToolCatalog` and `cua_brain::turn_engine::CatalogToolSpec::from_catalog_declaration`.
     ///
     /// Preserves all valid JSON Schema fields without stripping `title` or
     /// business properties such as `properties.title` / `properties.enum`.

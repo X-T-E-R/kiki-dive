@@ -13,12 +13,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     CatalogEntryKind, CustomProviderKind, DaemonVoiceSelfTestPayload, InstalledPackageReceipt,
     VoiceDefinitionKind, VoiceError, VoiceProviderDefinition, VoiceScope, VoiceSlot,
     VoiceTestReceipt,
 };
-use cua_contract::TtsBackendKind;
+use kiki_dive_contract::TtsBackendKind;
 use futures::{StreamExt, stream};
 use tokio_util::sync::CancellationToken;
 
@@ -536,7 +536,7 @@ async fn run_package_asr(
     let scope = runtime.resolve_slot_scope(VoiceScope::All, payload.slot);
     let is_active_pkg = matches!(
         runtime.effective_binding(scope, payload.slot),
-        cua_contract::voice_hub::VoiceBinding::Package { ref package, .. }
+        kiki_dive_contract::voice_hub::VoiceBinding::Package { ref package, .. }
             if package == &receipt.package
     );
     let ephemeral = !runtime.is_powered_on() || !is_active_pkg;
@@ -663,7 +663,7 @@ async fn run_package_tts(
     let scope = runtime.resolve_slot_scope(VoiceScope::All, payload.slot);
     let is_active_pkg = matches!(
         runtime.effective_binding(scope, payload.slot),
-        cua_contract::voice_hub::VoiceBinding::Package { ref package, .. }
+        kiki_dive_contract::voice_hub::VoiceBinding::Package { ref package, .. }
             if package == &receipt.package
     );
     let ephemeral = !runtime.is_powered_on() || !is_active_pkg;

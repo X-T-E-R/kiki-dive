@@ -116,17 +116,11 @@ else
     fi
     (
         cd "$stage/src"
-        CARGO_TARGET_DIR="$stage/target" cargo build --release --locked -p rust-cua --bin kikidive
+        CARGO_TARGET_DIR="$stage/target" cargo build --release --locked -p kiki-dive-cli --bin kikidive
     )
     src_dir="$stage/target/release"
     exe_src="$src_dir/kikidive"
-    if [ -f "$stage/src/crates/cua-devices-android/assets/scrcpy-server-v4.0.jar" ]; then
-        mkdir -p "$src_dir/assets"
-        cp "$stage/src/crates/cua-devices-android/assets/scrcpy-server-v4.0.jar" "$src_dir/assets/"
-        if [ -f "$stage/src/crates/cua-devices-android/assets/scrcpy-server-LICENSE" ]; then
-            cp "$stage/src/crates/cua-devices-android/assets/scrcpy-server-LICENSE" "$src_dir/assets/"
-        fi
-    fi
+    python3 "$stage/src/scripts/stage-scrcpy.py" "$src_dir/assets"
 fi
 
 [ -s "$exe_src" ] || fail 'The built or downloaded executable is empty.'

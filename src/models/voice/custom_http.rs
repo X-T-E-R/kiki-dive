@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     HttpBodySpec, HttpResponseSpec, HttpSpec, HttpTlsMode, PcmSampleFormat, ScriptAudioFormat,
 };
 use futures::StreamExt;

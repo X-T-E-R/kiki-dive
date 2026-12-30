@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-use cua_contract::{
+use divekit_contract::{
     BROWSER_DEFAULT_TIMEOUT_MS, BROWSER_MAX_TIMEOUT_MS, BROWSER_MIN_TIMEOUT_MS, BrowserCall, BrowserReceipt,
     BrowserRequest, ExecutionEpoch,
 };

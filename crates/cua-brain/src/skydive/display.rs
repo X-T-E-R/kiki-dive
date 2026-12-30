@@ -17,7 +17,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use cua_contract::{ContentRect, MonitorInfo, Rect};
+use divekit_contract::{ContentRect, MonitorInfo, Rect};
 use fast_image_resize::{
     FilterType as FirFilterType, PixelType as FirPixelType, ResizeAlg as FirResizeAlg,
     ResizeOptions as FirResizeOptions, Resizer as FirResizer,

@@ -1,11 +1,11 @@
 //! Shared HTTP and image handling for the two visual model roles.
 use base64::{Engine, engine::general_purpose::STANDARD};
-use cua_contract::{PngCompression, PngFilter, ResizeFilter};
+use divekit_contract::{PngCompression, PngFilter, ResizeFilter};
 use image::RgbaImage;
 use serde_json::{Value, json};
 
+use divekit_frame::{encode_png_rgba, fit_rgba_inside};
 use crate::{
-    frame::{encode_png_rgba, fit_rgba_inside},
     models::{
         ModelError, ProfileConfig,
         brain::{

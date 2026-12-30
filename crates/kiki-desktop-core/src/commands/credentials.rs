@@ -7,8 +7,8 @@ use cua_brain::{
     key_ref::{EnvAndFileKeyStore, KeyRefStore, SecretSource, contains_secret_literal},
     routing::BrainError,
 };
-use cua_contract::mask_secret_last4;
-use deskdive::config::{AppConfig, CredentialsStore, EnvFileStore, KeyRef, SecretValue, legacy_env_fallback_path};
+use kiki_dive_contract::mask_secret_last4;
+use kiki_dive_runtime::config::{AppConfig, CredentialsStore, EnvFileStore, KeyRef, SecretValue, legacy_env_fallback_path};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -264,7 +264,7 @@ pub fn save_secret_impl(
     store
         .store(&key_name, &SecretValue::new(trimmed))
         .map_err(|_| "保存密钥失败，请检查本机凭据目录权限。".to_owned())?;
-    rust_cua::redact::register_redacted_secret(trimmed);
+    kiki_dive_cli::redact::register_redacted_secret(trimmed);
     Ok(SaveSecretReceipt {
         masked_last4: mask_secret_last4(trimmed),
         source: "stored".to_owned(),
@@ -692,8 +692,8 @@ fn validate_credential_key_name(name: &str) -> Result<String, String> {
 mod tests {
     use std::fs;
 
-    use cua_contract::TtsProfileConfig;
-    use deskdive::config::{McpServerEntryConfig, ProviderConfig};
+    use kiki_dive_contract::TtsProfileConfig;
+    use kiki_dive_runtime::config::{McpServerEntryConfig, ProviderConfig};
 
     use super::*;
     use crate::{

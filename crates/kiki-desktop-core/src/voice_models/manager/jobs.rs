@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     CancelVoiceDownloadRequest, DownloadJob, DownloadJobPhase, DownloadVoiceModelRequest,
     InstalledPackageReceipt, PackageRef, VoiceError, VoiceInventoryChangedEvent,
 };
-use deskdive::models::voice::receipts::{VoiceStoragePaths, load_receipt};
+use kiki_dive_runtime::models::voice::receipts::{VoiceStoragePaths, load_receipt};
 
 use super::{JobsState, VoiceModelManager, short_id};
 use super::plan::{ResolvedDep, planned_totals};

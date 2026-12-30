@@ -1,5 +1,5 @@
-use deskdive::i18n::{I18nCatalog, Locale, MsgKey};
-use deskdive::{
+use kiki_dive_runtime::i18n::{I18nCatalog, Locale, MsgKey};
+use kiki_dive_runtime::{
     models::brain::Usage,
     telemetry::{
         HistoryRecord, JsonlLedger, TelemetryEvent, TelemetrySink, UsageRecord, quote_micro_usd,
@@ -65,7 +65,7 @@ fn os_tags_and_catalog_cover_all_locales() {
 #[test]
 fn shaped_prompts_resize_and_wrap_without_losing_text() {
     use cosmic_text::{FontSystem, fontdb};
-    use deskdive::i18n::{measure_button_size, measure_width, wrap_text};
+    use kiki_dive_runtime::i18n::{measure_button_size, measure_width, wrap_text};
     let mut font_sets = vec![
         FontSystem::new(),
         FontSystem::new_with_locale_and_db("en".into(), fontdb::Database::new()),
@@ -111,7 +111,7 @@ fn shaped_prompts_resize_and_wrap_without_losing_text() {
 
 #[test]
 fn prices_respect_cache_modalities_and_unknown_routes() {
-    use deskdive::telemetry::pricing::format_cost;
+    use kiki_dive_runtime::telemetry::pricing::format_cost;
     let usage = Usage {
         input_tokens: 1000,
         cached_input_tokens: 400,

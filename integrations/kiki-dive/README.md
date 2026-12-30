@@ -4,9 +4,9 @@ Next-generation desktop and cross-device control plugin bundled with Kiki, paire
 
 ## Device runtime and read-only discovery
 
-`kiki-dive` sends input, window changes and takeover commands only through the Rust `cua-devices` runtime. When the runtime is unavailable or explicitly detached, these commands and the panel state request return `device_runtime_unavailable`. Directory reads and passive observations remain available during migration.
+`kiki-dive` sends input, window changes and takeover commands only through the Rust `divekit-devices` runtime. When the runtime is unavailable or explicitly detached, these commands and the panel state request return `device_runtime_unavailable`. Directory reads and passive observations remain available during migration.
 
-- **`cua-kiki-bridge`** (optional): High-DPI native Rust capture for the read-only fallback. In default `driverBackend: "auto"` mode, `kiki-dive` automatically probes `bridgeBinaryPath`, `KIKI_DIVE_BRIDGE_BIN` / `RUSTCUA_KIKI_BRIDGE_BIN`, `PATH`, `~/.kikidive/bin`, and `~/.cargo/bin`, falling back smoothly to the built-in platform driver when not yet installed.
+- **`divekit-bridge`** (optional, backward-compatible with legacy `cua-kiki-bridge`): High-DPI native Rust capture for the read-only fallback. In default `driverBackend: "auto"` mode, `kiki-dive` automatically probes `bridgeBinaryPath`, `DIVEKIT_BRIDGE_BIN` / `KIKI_DIVE_BRIDGE_BIN` / `RUSTCUA_KIKI_BRIDGE_BIN`, `PATH`, `~/.kikidive/bin`, and `~/.cargo/bin`, falling back smoothly to the built-in platform driver when not yet installed.
 - **`kikidive` / `rust-cua`** (optional): Autonomous visual desktop task runner invoked by `dive_run`, reading SkyDive relay or BYOK model routes from `~/.kikidive/`.
 
 ## Capabilities

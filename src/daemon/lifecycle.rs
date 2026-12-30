@@ -1,4 +1,4 @@
-pub use cua_contract::InstanceMetadata;
+pub use divekit_contract::InstanceMetadata;
 
 #[cfg(feature = "byok")]
 mod byok_lifecycle {
@@ -126,16 +126,16 @@ pub struct DaemonStatus {
     /// Canonical config file path currently owned by this daemon instance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_path: Option<String>,
-    /// Versioned `cua-devices` sub-endpoint address hosted by this same owner process.
+    /// Versioned `divekit-devices` sub-endpoint address hosted by this same owner process.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_ipc_endpoint: Option<String>,
-    /// Protocol version advertised by the mounted `cua-devices` sub-endpoint.
+    /// Protocol version advertised by the mounted `divekit-devices` sub-endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_protocol_version: Option<u32>,
-    /// Capabilities advertised by the mounted `cua-devices` sub-endpoint.
+    /// Capabilities advertised by the mounted `divekit-devices` sub-endpoint.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub device_capabilities: Vec<String>,
-    /// Stable runtime instance UUID shared between Form B daemon and `cua-devices`.
+    /// Stable runtime instance UUID shared between Form B daemon and `divekit-devices`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_instance_id: Option<String>,
     /// Host process role serving this resident daemon (e.g. `"desktop_gui"` or `"cli_daemon"`).
@@ -160,7 +160,7 @@ pub struct HostIdentityInfo {
     pub build_version: Option<String>,
 }
 
-/// Metadata describing a mounted `cua-devices` sub-endpoint hosted inside the
+/// Metadata describing a mounted `divekit-devices` sub-endpoint hosted inside the
 /// same owner process as [`crate::daemon::DaemonServer`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceIpcAdvertisedInfo {
@@ -184,7 +184,7 @@ impl ConfigApplyIssue {
     pub fn new(field: impl Into<String>, reason: impl std::fmt::Display) -> Self {
         Self {
             field: field.into(),
-            reason: cua_contract::sanitize_preserving_whitespace(&reason.to_string(), true),
+            reason: kiki_dive_contract::sanitize_preserving_whitespace(&reason.to_string(), true),
         }
     }
 

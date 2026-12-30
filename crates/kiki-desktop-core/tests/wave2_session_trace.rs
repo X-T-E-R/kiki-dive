@@ -13,13 +13,14 @@ use std::{
 };
 
 use cua_brain::{
-    skydive::{SessionMeta, SessionRecorder, protocol::NTP_UNIX_OFFSET_MS, protocol::build_input_text_append_json},
-    zenpi_bridge::zenpi::{
-        core::{Turn, TurnRole},
-        session::{InterruptedOperation, OperationKind, OperationOutcome, SessionStore},
+    session_history::{
+        JournalOperation as InterruptedOperation, JournalOperationKind as OperationKind,
+        JournalOperationOutcome as OperationOutcome, JournalTurn as Turn,
+        JournalTurnRole as TurnRole, SessionJournalWriter as SessionStore,
     },
+    skydive::{SessionMeta, SessionRecorder, protocol::NTP_UNIX_OFFSET_MS, protocol::build_input_text_append_json},
 };
-use deskdive::config::SessionRetentionPolicy;
+use kiki_dive_runtime::config::SessionRetentionPolicy;
 use kiki_desktop_core::{
     commands::DesktopAppState,
     host::{DesktopApp, DesktopEvent, DesktopEvents, Received},

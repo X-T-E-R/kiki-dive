@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
-use deskdive::{
+use kiki_dive_runtime::{
     config::{KeyRef, ProviderConfigExt},
     desktop::{NormPoint, Observation, Rect},
     models::{
@@ -155,8 +155,8 @@ async fn serve(listener: &TcpListener, role: &str, key: &str, reply: &str) -> Va
 
 #[test]
 fn local_engines_keep_their_endpoint_and_credentials_across_protocols() {
-    use deskdive::config::{CredentialsStore, EnvFileStore, ProviderConfig, SecretSource};
-    use deskdive::models::{CapabilityRole, Catalog, CredentialRef, Tariff};
+    use kiki_dive_runtime::config::{CredentialsStore, EnvFileStore, ProviderConfig, SecretSource};
+    use kiki_dive_runtime::models::{CapabilityRole, Catalog, CredentialRef, Tariff};
     let dir = tempfile::tempdir().unwrap();
     let store = EnvFileStore::new(dir.path().join("env"));
     for (kind, endpoint) in [
@@ -434,11 +434,11 @@ async fn file_loading_redaction_and_process_precedence() {
         let directory = home.path().join(".config/deskdive");
         std::fs::create_dir_all(&directory).unwrap();
         let env_file = directory.join("env");
-        let store = deskdive::config::EnvFileStore::new(&env_file);
-        deskdive::config::CredentialsStore::store(
+        let store = kiki_dive_runtime::config::EnvFileStore::new(&env_file);
+        kiki_dive_runtime::config::CredentialsStore::store(
             &store,
             "FILE_KEY",
-            &deskdive::config::SecretValue::new("seed"),
+            &kiki_dive_runtime::config::SecretValue::new("seed"),
         )
         .unwrap();
         std::fs::write(
@@ -613,7 +613,7 @@ async fn aggregate_http_streams_non_tool_events_and_emergencies_before_close() {
         );
     }
     // Keep the response open with no turn marker after either control.
-    use deskdive::control::{Action, Update};
+    use kiki_dive_runtime::control::{Action, Update};
     for emergency in [
         Update::Ready(Action::Stop),
         Update::Cancelled("abort".into()),
@@ -631,7 +631,7 @@ async fn aggregate_http_streams_non_tool_events_and_emergencies_before_close() {
     }
 }
 
-fn grounded_gateway(endpoint: &str) -> Arc<dyn deskdive::models::Brain> {
+fn grounded_gateway(endpoint: &str) -> Arc<dyn kiki_dive_runtime::models::Brain> {
     let source = gateway_config(endpoint, "CARGO_PKG_NAME")
         .replace("motor = \"gateway\"", "motor = \"vision\"");
     let routes = RoutingConfig::from_toml_str(&format!("{source}\n[profiles.vision]\nadapter='openai-grounding'\nmodel='fixture'\nendpoint='http://127.0.0.1:1'")).unwrap();
@@ -749,7 +749,7 @@ async fn aggregate_grounded_batches_validate_every_call_before_the_first_event()
 
 #[tokio::test]
 async fn aggregate_http_rejection_keeps_trailing_controls_and_discards_ordinary_records() {
-    use deskdive::control::{Action, Update};
+    use kiki_dive_runtime::control::{Action, Update};
     use serde_json::json;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -861,7 +861,7 @@ async fn aggregate_websocket_suppresses_only_the_rejected_turns_trailing_finish(
 
 #[tokio::test]
 async fn aggregate_live_target_mismatch_stops_after_two_corrections() {
-    use deskdive::control::{Action, Update};
+    use kiki_dive_runtime::control::{Action, Update};
     use serde_json::json;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("ws://{}/v1", listener.local_addr().unwrap());
@@ -1322,13 +1322,13 @@ height = 3
 async fn equivalent_live_routes_share_the_probed_endpoint_and_normalized_model() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let home = tempfile::tempdir().unwrap();
-    let store = deskdive::config::EnvFileStore::new(home.path().join("env"));
+    let store = kiki_dive_runtime::config::EnvFileStore::new(home.path().join("env"));
     let endpoint = format!("ws://{}/proxy/", listener.local_addr().unwrap());
     for (brain, model) in [
         (r#"{ provider = "live", model = "models/voice" }"#, "voice"),
         (r#""live""#, "gemini-4-live"),
     ] {
-        let app = deskdive::config::AppConfig::from_toml_str(&format!(r#"
+        let app = kiki_dive_runtime::config::AppConfig::from_toml_str(&format!(r#"
             version = 1
             [routing]
             speech = {{ provider = "mic", model = "{model}" }}
@@ -1342,7 +1342,7 @@ async fn equivalent_live_routes_share_the_probed_endpoint_and_normalized_model()
             endpoint = "{endpoint}ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
             api_key_env = "CARGO_PKG_NAME"
         "#)).unwrap();
-        let bundle = deskdive::models::routing::build_models_for_app(&app, &store).unwrap();
+        let bundle = kiki_dive_runtime::models::routing::build_models_for_app(&app, &store).unwrap();
         let probe = app.providers["live"].profile().probe_url().unwrap();
         assert_eq!(
             probe.path(),
@@ -1435,29 +1435,29 @@ async fn shared_live_profile_sends_mic_pcm_to_one_duplex_brain() {
 
 #[test]
 fn example_profiles_resolve_offline_without_provider_credentials() {
-    let example = deskdive::config::AppConfig::from_file("config.example.toml").unwrap();
+    let example = kiki_dive_runtime::config::AppConfig::from_file("config.example.toml").unwrap();
     assert_eq!(example.version, Some(1));
     assert_eq!(
         example.routing.brain,
-        deskdive::config::RoleRoute::WithModel {
+        kiki_dive_runtime::config::RoleRoute::WithModel {
             provider: "shared".into(),
             model: "deepseek-chat".into(),
         }
     );
     assert_eq!(
         example.routing.verify,
-        deskdive::config::RoleRoute::WithModel {
+        kiki_dive_runtime::config::RoleRoute::WithModel {
             provider: "shared".into(),
             model: "deepseek-reasoner".into(),
         }
     );
     assert_eq!(
         example.routing.decide,
-        deskdive::config::RoleRoute::Named("local".into())
+        kiki_dive_runtime::config::RoleRoute::Named("local".into())
     );
     assert_eq!(
         example.routing.motor,
-        deskdive::config::RoleRoute::Named("direct".into())
+        kiki_dive_runtime::config::RoleRoute::Named("direct".into())
     );
     assert_eq!(
         example.providers["shared"]
@@ -1558,7 +1558,7 @@ fn example_profiles_resolve_offline_without_provider_credentials() {
         ("disabled", "disabled", "direct", "os_then_vlx"),
         ("router", "router", "router", "router"),
     ] {
-        config.routing = deskdive::models::Routes {
+        config.routing = kiki_dive_runtime::models::Routes {
             speech: speech.into(),
             brain: brain.into(),
             motor: motor.into(),
@@ -1605,7 +1605,7 @@ async fn target_guidance_follows_the_selected_motor() {
         ("standalone", "only with a grounding model"),
     ] {
         let brain = if motor == "standalone" {
-            deskdive::models::brain::build(&config.profiles["chat"], None).unwrap()
+            kiki_dive_runtime::models::brain::build(&config.profiles["chat"], None).unwrap()
         } else {
             config.routing.motor = motor.into();
             build_models(&config).unwrap().brain
@@ -1646,8 +1646,8 @@ async fn app_config_vision_tool_guards_and_no_midstream_text_replay() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
     let temp = tempfile::tempdir().unwrap();
-    let store = deskdive::config::EnvFileStore::new(temp.path().join("env"));
-    let app = deskdive::config::AppConfig::from_toml_str(&format!(
+    let store = kiki_dive_runtime::config::EnvFileStore::new(temp.path().join("env"));
+    let app = kiki_dive_runtime::config::AppConfig::from_toml_str(&format!(
         r#"
         version = 1
         [routing]
@@ -1669,7 +1669,7 @@ async fn app_config_vision_tool_guards_and_no_midstream_text_replay() {
     "#
     ))
     .unwrap();
-    let brain = deskdive::models::routing::build_models_for_app(&app, &store)
+    let brain = kiki_dive_runtime::models::routing::build_models_for_app(&app, &store)
         .unwrap()
         .brain;
 
@@ -1803,7 +1803,7 @@ async fn app_config_vision_tool_guards_and_no_midstream_text_replay() {
 
 #[tokio::test]
 async fn app_memory_does_not_override_a_disabled_default_session() {
-    use deskdive::{
+    use kiki_dive_runtime::{
         config::{AppConfig, EnvFileStore, EpochSnapshot, MemoryRevision, MemorySnapshot},
         models::{
             ConnectionId,
@@ -1863,7 +1863,7 @@ async fn app_memory_does_not_override_a_disabled_default_session() {
 #[tokio::test]
 async fn app_routes_qwen_with_cached_profile_and_guide_policy() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let app = deskdive::config::AppConfig::from_toml_str(&format!(
+    let app = kiki_dive_runtime::config::AppConfig::from_toml_str(&format!(
         r#"
         version=1
         [routing]
@@ -1887,8 +1887,8 @@ async fn app_routes_qwen_with_cached_profile_and_guide_policy() {
     let profile = app.providers["omni"].profile();
     assert_eq!(profile.cache.as_ref().unwrap().id_slot, Some(7));
     let home = tempfile::tempdir().unwrap();
-    let store = deskdive::config::EnvFileStore::new(home.path().join("env"));
-    let bundle = deskdive::models::routing::build_models_for_app(&app, &store).unwrap();
+    let store = kiki_dive_runtime::config::EnvFileStore::new(home.path().join("env"));
+    let bundle = kiki_dive_runtime::models::routing::build_models_for_app(&app, &store).unwrap();
     let caps = bundle.capabilities;
     assert!(caps.brain_audio_input && caps.brain_audio_output && caps.brain_video);
     let mut qwen_ctx = ctx();
@@ -1920,10 +1920,10 @@ async fn app_routes_qwen_with_cached_profile_and_guide_policy() {
 
 #[test]
 fn qwen_probe_uses_the_selected_regional_workspace_and_model() {
-    let provider = deskdive::config::ProviderConfig {
+    let provider = kiki_dive_runtime::config::ProviderConfig {
         kind: "qwen-omni-realtime".into(),
         model: Some("qwen3.8-omni-flash-realtime".into()),
-        region: Some(deskdive::config::QwenRegion::Singapore),
+        region: Some(kiki_dive_runtime::config::QwenRegion::Singapore),
         workspace_id: Some("ws-42".into()),
         ..Default::default()
     };
@@ -1939,8 +1939,8 @@ fn qwen_probe_uses_the_selected_regional_workspace_and_model() {
 async fn qwen_auth_requires_session_updated_even_after_session_created() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let home = tempfile::tempdir().unwrap();
-    let store = deskdive::config::EnvFileStore::new(home.path().join("env"));
-    let provider = deskdive::config::ProviderConfig {
+    let store = kiki_dive_runtime::config::EnvFileStore::new(home.path().join("env"));
+    let provider = kiki_dive_runtime::config::ProviderConfig {
         kind: "qwen-omni-realtime".into(),
         endpoint: Some(format!("ws://{}", listener.local_addr().unwrap())),
         api_key_env: Some(KeyRef::new("CARGO_PKG_NAME").unwrap()),
@@ -1957,14 +1957,14 @@ async fn qwen_auth_requires_session_updated_even_after_session_created() {
     };
     let ((), authenticated) = tokio::join!(
         serve,
-        deskdive::models::routing::authenticate_realtime(&provider, &store)
+        kiki_dive_runtime::models::routing::authenticate_realtime(&provider, &store)
     );
     assert!(!authenticated);
 }
 
 #[tokio::test]
 async fn aggregate_usage_stops_a_paid_http_correction_at_the_ceiling() {
-    use deskdive::models::BudgetGuard;
+    use kiki_dive_runtime::models::BudgetGuard;
     use serde_json::json;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1992,7 +1992,7 @@ async fn aggregate_usage_stops_a_paid_http_correction_at_the_ceiling() {
 
 #[tokio::test]
 async fn local_decider_distinguishes_instructions_and_requires_the_configured_wake_word() {
-    use deskdive::models::{AddressabilityVerdict::*, Decider, LocalDecider};
+    use kiki_dive_runtime::models::{AddressabilityVerdict::*, Decider, LocalDecider};
     let local = LocalDecider::default();
     for (phrase, expected) in [
         ("Please open Settings", Command),
@@ -2023,7 +2023,7 @@ async fn local_decider_distinguishes_instructions_and_requires_the_configured_wa
 
 #[tokio::test]
 async fn local_decider_requires_clear_visual_and_label_evidence() {
-    use deskdive::models::{Decider, LocalDecider, RerankInput, RerankVerdict, VerifyFramesInput};
+    use kiki_dive_runtime::models::{Decider, LocalDecider, RerankInput, RerankVerdict, VerifyFramesInput};
     let local = LocalDecider::default();
     for (shade, expected) in [(0, 0), (30, 1), (255, 2)] {
         let input = VerifyFramesInput {
@@ -2057,7 +2057,7 @@ async fn local_decider_requires_clear_visual_and_label_evidence() {
 
 #[tokio::test]
 async fn app_decider_composes_local_with_keyless_sglang_and_legacy_stays_inert() {
-    use deskdive::{
+    use kiki_dive_runtime::{
         config::{AppConfig, EnvFileStore},
         models::{AddressabilityVerdict::*, routing::build_models_for_app},
     };
@@ -2131,7 +2131,7 @@ verify="short"
 
 #[tokio::test]
 async fn decider_ranks_specific_labels() {
-    use deskdive::models::{Decider, LocalDecider, RerankInput, RerankVerdict};
+    use kiki_dive_runtime::models::{Decider, LocalDecider, RerankInput, RerankVerdict};
     let d = LocalDecider::default();
     for (labels, expected) in [
         (["Close", "Save"], RerankVerdict::Selected { index: 1 }),
@@ -2171,9 +2171,9 @@ model="local"
 
 fn metered_routes(
     endpoint: &str,
-    meter: deskdive::models::SessionMeter,
-) -> deskdive::models::ModelBundle {
-    use deskdive::{
+    meter: kiki_dive_runtime::models::SessionMeter,
+) -> kiki_dive_runtime::models::ModelBundle {
+    use kiki_dive_runtime::{
         config::{AppConfig, EnvFileStore},
         models::{Catalog, RoutePlan},
     };
@@ -2206,7 +2206,7 @@ fn metered_routes(
 
 #[tokio::test]
 async fn matching_decide_and_verify_reuse_one_connection_with_distinct_usage_roles() {
-    use deskdive::models::{AddressabilityVerdict, CapabilityRole, SessionMeter};
+    use kiki_dive_runtime::models::{AddressabilityVerdict, CapabilityRole, SessionMeter};
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     let meter = SessionMeter::new(None)
@@ -2264,7 +2264,7 @@ async fn matching_decide_and_verify_reuse_one_connection_with_distinct_usage_rol
 
 #[tokio::test]
 async fn owner_honors_brain_provider_timeout_beyond_the_global_deadline() {
-    use deskdive::{
+    use kiki_dive_runtime::{
         config::{AppConfig, EnvFileStore},
         control::{CommandOrigin, CommandOutcome, start_control},
         desktop::FakeDesktop,
@@ -2317,7 +2317,7 @@ async fn owner_honors_brain_provider_timeout_beyond_the_global_deadline() {
 
 #[test]
 fn wake_enabled_eot_accepts_only_loopback_hosts() {
-    use deskdive::config::AppConfig;
+    use kiki_dive_runtime::config::AppConfig;
     let parse = |host: &str, wake: bool| {
         AppConfig::from_toml_str(&format!(
             r#"
@@ -2343,12 +2343,12 @@ fn wake_enabled_eot_accepts_only_loopback_hosts() {
 
 #[tokio::test]
 async fn every_role_settles_into_the_same_session_and_none_is_held_back() {
-    use deskdive::models::{AddressabilityVerdict, SessionMeter};
+    use kiki_dive_runtime::models::{AddressabilityVerdict, SessionMeter};
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let meter = SessionMeter::new(Some(25));
     let dir = tempfile::tempdir().unwrap();
-    let ledger = Arc::new(deskdive::telemetry::JsonlLedger::new(dir.path().into()).unwrap());
-    meter.set_usage_sink(deskdive::telemetry::usage::auxiliary_usage_sink(
+    let ledger = Arc::new(kiki_dive_runtime::telemetry::JsonlLedger::new(dir.path().into()).unwrap());
+    meter.set_usage_sink(kiki_dive_runtime::telemetry::usage::auxiliary_usage_sink(
         ledger.clone(),
     ));
     let bundle = metered_routes(
@@ -2447,7 +2447,7 @@ async fn every_role_settles_into_the_same_session_and_none_is_held_back() {
 
 #[tokio::test]
 async fn concurrent_paid_attempts_all_run_and_all_settle() {
-    use deskdive::models::SessionMeter;
+    use kiki_dive_runtime::models::SessionMeter;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let meter = SessionMeter::new(Some(5));
     let bundle = metered_routes(
@@ -2484,7 +2484,7 @@ async fn concurrent_paid_attempts_all_run_and_all_settle() {
 
 #[tokio::test]
 async fn unpriced_remote_calls_go_out_and_are_marked_unknown_with_or_without_a_limit() {
-    use deskdive::{
+    use kiki_dive_runtime::{
         config::{AppConfig, EnvFileStore},
         models::{Catalog, RoutePlan, SessionMeter},
     };
@@ -2535,7 +2535,7 @@ async fn unpriced_remote_calls_go_out_and_are_marked_unknown_with_or_without_a_l
 
 #[tokio::test]
 async fn aggregate_rechecks_guide_after_a_mode_switch_even_for_raw_blocks() {
-    use deskdive::{
+    use kiki_dive_runtime::{
         config::{AppConfig, EnvFileStore},
         control::ExecutionMode,
         models::routing::build_models_for_app,
@@ -2598,39 +2598,39 @@ async fn aggregate_rechecks_guide_after_a_mode_switch_even_for_raw_blocks() {
 
 #[test]
 fn fixed_endpoint_defaults_match_catalog_and_pricing() {
-    let catalog = deskdive::models::Catalog::builtin();
-    let ds = deskdive::config::ProviderConfig {
+    let catalog = kiki_dive_runtime::models::Catalog::builtin();
+    let ds = kiki_dive_runtime::config::ProviderConfig {
         kind: "deepseek-chat".into(),
         ..Default::default()
     };
     assert_eq!(catalog.effective_model(&ds), Some("deepseek-chat"));
-    let ds_plain = deskdive::config::ProviderConfig {
+    let ds_plain = kiki_dive_runtime::config::ProviderConfig {
         kind: "deepseek".into(),
         ..Default::default()
     };
     assert_eq!(catalog.effective_model(&ds_plain), Some("deepseek-chat"));
-    let gemini = deskdive::config::ProviderConfig {
+    let gemini = kiki_dive_runtime::config::ProviderConfig {
         kind: "gemini-live".into(),
         ..Default::default()
     };
     assert_eq!(catalog.effective_model(&gemini), Some("gemini-4-live"));
-    let qwen = deskdive::config::ProviderConfig {
+    let qwen = kiki_dive_runtime::config::ProviderConfig {
         kind: "qwen-omni-realtime".into(),
         workspace_id: Some("ws-1".into()),
         ..Default::default()
     };
     let qwen_model = catalog.effective_model(&qwen).unwrap();
     assert_eq!(qwen_model, "qwen3.8-omni-flash-realtime");
-    let usage = deskdive::models::brain::Usage {
+    let usage = kiki_dive_runtime::models::brain::Usage {
         input_tokens: 1000,
         output_tokens: 500,
         ..Default::default()
     };
     assert!(
-        deskdive::telemetry::quote_micro_usd("qwen-omni-realtime", qwen_model, &usage).is_some()
+        kiki_dive_runtime::telemetry::quote_micro_usd("qwen-omni-realtime", qwen_model, &usage).is_some()
     );
-    assert!(deskdive::telemetry::quote_micro_usd("deepseek", "deepseek-chat", &usage).is_some());
-    let profile = deskdive::models::ProfileConfig {
+    assert!(kiki_dive_runtime::telemetry::quote_micro_usd("deepseek", "deepseek-chat", &usage).is_some());
+    let profile = kiki_dive_runtime::models::ProfileConfig {
         adapter: "qwen-omni-realtime".into(),
         model: None,
         endpoint: Some("wss://example.invalid".into()),
@@ -2642,8 +2642,8 @@ fn fixed_endpoint_defaults_match_catalog_and_pricing() {
         vision_max_edge: None,
     };
     assert!(
-        deskdive::models::routing::build_models(&deskdive::models::RoutingConfig {
-            routing: deskdive::models::Routes {
+        kiki_dive_runtime::models::routing::build_models(&kiki_dive_runtime::models::RoutingConfig {
+            routing: kiki_dive_runtime::models::Routes {
                 speech: "passthrough".into(),
                 brain: "qwen".into(),
                 motor: "direct".into(),
@@ -2654,19 +2654,19 @@ fn fixed_endpoint_defaults_match_catalog_and_pricing() {
         })
         .is_ok()
     );
-    let qwen_ws = deskdive::models::routing::build_models_for_app(
-        &deskdive::config::AppConfig::from_toml_str(
+    let qwen_ws = kiki_dive_runtime::models::routing::build_models_for_app(
+        &kiki_dive_runtime::config::AppConfig::from_toml_str(
             "version=1\n[routing]\nspeech='passthrough'\nbrain='qwen'\n[providers.qwen]\nkind='qwen-omni-realtime'\nendpoint='wss://example.invalid'\napi_key_env='CARGO_PKG_NAME'\n",
         )
         .unwrap(),
-        &deskdive::config::EnvFileStore::new(tempfile::tempdir().unwrap().path().join("env")),
+        &kiki_dive_runtime::config::EnvFileStore::new(tempfile::tempdir().unwrap().path().join("env")),
     );
     assert!(qwen_ws.is_ok(), "{:?}", qwen_ws.err());
 }
 
 #[test]
 fn auxiliary_ledger_keeps_unknown_prices_distinct_from_free_routes() {
-    use deskdive::{
+    use kiki_dive_runtime::{
         config::ProviderConfig,
         models::{CapabilityRole, Catalog, SessionMeter, brain::Usage},
         telemetry::{JsonlLedger, usage::auxiliary_usage_sink},
@@ -2712,7 +2712,7 @@ fn auxiliary_ledger_keeps_unknown_prices_distinct_from_free_routes() {
 
 #[tokio::test]
 async fn paid_speech_waits_for_commit_and_applies_the_resolved_upload_deadline() {
-    use deskdive::{
+    use kiki_dive_runtime::{
         config::{AppConfig, EnvFileStore},
         models::{Catalog, RoutePlan, speech},
     };
@@ -2786,7 +2786,7 @@ async fn paid_speech_waits_for_commit_and_applies_the_resolved_upload_deadline()
 
 #[tokio::test]
 async fn shared_gateway_settles_the_role_of_each_operation() {
-    use deskdive::{
+    use kiki_dive_runtime::{
         config::{AppConfig, EnvFileStore},
         models::{CapabilityRole, Catalog, RoutePlan, SessionMeter},
     };

@@ -1,6 +1,6 @@
 //! The form that adds a server.
 
-use deskdive::config::{McpServerEntryConfig, McpTransportKind};
+use kiki_dive_runtime::config::{McpServerEntryConfig, McpTransportKind};
 use kiki_desktop_core::commands;
 use nsh_core::prelude::*;
 

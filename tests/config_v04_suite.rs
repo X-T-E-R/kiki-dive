@@ -1,4 +1,4 @@
-use deskdive::{
+use kiki_dive_runtime::{
     config::{
         AppConfig, CredentialsStore, EnvFileStore, KeyRef, ProviderConfig, SecretSource,
         SecretValue, legacy::to_routing_config,
@@ -123,7 +123,7 @@ fn legacy_file_round_trips_without_an_edit() {
     );
     assert_eq!(
         resolved.timeout,
-        deskdive::control::ControlConfig::default().model_timeout
+        kiki_dive_runtime::control::ControlConfig::default().model_timeout
     );
     assert_eq!(resolved.source, SecretSource::EnvVar);
     assert_eq!(fs::read_to_string(file).unwrap(), LEGACY);

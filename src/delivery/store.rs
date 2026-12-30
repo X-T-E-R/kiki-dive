@@ -13,7 +13,7 @@ use std::{
     thread,
 };
 
-use cua_contract::{
+use kiki_dive_contract::{
     ArtifactKind, DeliverySeverity, UserMessageItem, UserMessageWindow,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -236,7 +236,7 @@ impl DeliveryStore {
         let (tx, rx) = mpsc::sync_channel::<StoreCommand>(capacity);
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), StoreError>>(1);
         thread::Builder::new()
-            .name("deskdive-delivery-store".into())
+            .name("kiki-dive-delivery-store".into())
             .spawn(move || {
                 let conn = match open_connection(&target) {
                     Ok(c) => {

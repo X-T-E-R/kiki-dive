@@ -12,7 +12,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use cua_contract::{
+use divekit_contract::{
     BatchReceipt, ClientIdentity, CoexistencePolicy, CoreAction, Envelope, ExecutionMode,
     GrantOwner, InputDomain, MonitorInfo, MouseButton, NormPoint, OperationMode, Primitive, Rect,
     StepOutcome, Target,
@@ -153,11 +153,11 @@ impl DesktopBackend for BatchProbeDesktop {
         self.background_input
     }
 
-    fn held_inputs(&self) -> cua_contract::HeldInputs {
+    fn held_inputs(&self) -> divekit_contract::HeldInputs {
         self.inner.held_inputs()
     }
 
-    fn source_frame_pool(&self) -> Option<Arc<crate::frame::SharedSourceFramePool>> {
+    fn source_frame_pool(&self) -> Option<Arc<divekit_frame::SharedSourceFramePool>> {
         self.inner.source_frame_pool()
     }
 }

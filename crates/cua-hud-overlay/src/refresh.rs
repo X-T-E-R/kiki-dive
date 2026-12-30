@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use cua_contract::{MAX_FIXED_REFRESH_HZ, MIN_FIXED_REFRESH_HZ, RefreshMode};
+use divekit_contract::{MAX_FIXED_REFRESH_HZ, MIN_FIXED_REFRESH_HZ, RefreshMode};
 
 /// Concrete pacing decision returned by [`RefreshScheduler::next_pacing`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

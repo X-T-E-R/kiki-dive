@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use deskdive::config::AppConfig;
+use kiki_dive_runtime::config::AppConfig;
 use kiki_desktop_core::{DesktopApp, commands::DesktopAppState};
 use kiki_dive::{Backend, nav::Page, settings, store::Store};
 use nsh_core::{

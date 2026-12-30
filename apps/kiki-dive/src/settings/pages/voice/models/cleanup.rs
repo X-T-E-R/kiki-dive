@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     CleanupCandidateItem, CleanupItemKind, CleanupVoiceModelsRequest, CleanupVoiceModelsResult,
 };
 use nsh_core::prelude::*;

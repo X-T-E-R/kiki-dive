@@ -106,7 +106,7 @@ pub fn microphone_button(on: Capsule, named: bool) -> nsh_base::ButtonElement {
     icon_button(
         32.0,
         move || {
-            if mode.get() == cua_contract::MicMode::Off {
+            if mode.get() == kiki_dive_contract::MicMode::Off {
                 Icon::MicOff
             } else {
                 Icon::Mic

@@ -1,6 +1,6 @@
 //! Shared narrow boundaries between `cua-brain`, `E1` control, overlays, and secret storage.
 
-use cua_contract::{BatchReceipt, ExecutionEpoch, StepOutcome, StepReceipt};
+use divekit_contract::{BatchReceipt, ExecutionEpoch, StepOutcome, StepReceipt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 

@@ -1,6 +1,6 @@
 //! The form that adds a service, and the one that changes one.
 
-use deskdive::config::ProviderConfig;
+use kiki_dive_runtime::config::ProviderConfig;
 use kiki_desktop_core::{
     DesktopApp,
     commands::{self, ConfigChangeReceipt, ModelProbe},

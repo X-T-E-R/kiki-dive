@@ -5,12 +5,12 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     CleanupCandidateItem, CleanupItemKind, CleanupVoiceModelsRequest, CleanupVoiceModelsResult,
     DeleteOutcome, DeleteVoiceModelRequest, DeleteVoiceModelResult, InstalledPackageReceipt,
     PackageOwnership, PackageRef, VoiceError,
 };
-use deskdive::models::voice::receipts::{
+use kiki_dive_runtime::models::voice::receipts::{
     PackageLeaseLock, VoiceStoragePaths, list_installed_receipts, write_receipt_atomic,
 };
 

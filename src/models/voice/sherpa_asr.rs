@@ -47,7 +47,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     InputCapability, InstalledPackageReceipt, LayoutEntry, PackageRef, VoiceBinding, VoiceScope,
     VoiceSlot,
 };
@@ -2521,32 +2521,32 @@ pub(crate) fn trial_load_package(
     config_dir: &Path,
     receipt: &InstalledPackageReceipt,
     options: &BTreeMap<String, Value>,
-) -> Result<(), cua_contract::voice_hub::VoiceError> {
+) -> Result<(), kiki_dive_contract::voice_hub::VoiceError> {
     let family = infer_asr_family(receipt, options).map_err(|err| {
-        cua_contract::voice_hub::VoiceError::new("corrupt_package", "select", err.to_string(), false)
+        kiki_dive_contract::voice_hub::VoiceError::new("corrupt_package", "select", err.to_string(), false)
     })?;
     let (online_config, offline_config) = if family.is_online() {
         let config = build_online_recognizer_config(receipt, options).map_err(|err| {
-            cua_contract::voice_hub::VoiceError::new("corrupt_package", "select", err.to_string(), false)
+            kiki_dive_contract::voice_hub::VoiceError::new("corrupt_package", "select", err.to_string(), false)
         })?;
         validate_online_config_files(&config).map_err(|err| {
-            cua_contract::voice_hub::VoiceError::new("missing_files", "select", err.to_string(), false)
+            kiki_dive_contract::voice_hub::VoiceError::new("missing_files", "select", err.to_string(), false)
         })?;
         (Some(config), None)
     } else {
         let config = build_offline_recognizer_config(receipt, options).map_err(|err| {
-            cua_contract::voice_hub::VoiceError::new("corrupt_package", "select", err.to_string(), false)
+            kiki_dive_contract::voice_hub::VoiceError::new("corrupt_package", "select", err.to_string(), false)
         })?;
         validate_offline_config_files(&config).map_err(|err| {
-            cua_contract::voice_hub::VoiceError::new("missing_files", "select", err.to_string(), false)
+            kiki_dive_contract::voice_hub::VoiceError::new("missing_files", "select", err.to_string(), false)
         })?;
         (None, Some(Arc::new(config)))
     };
     let silero_path = resolve_silero_vad_path(receipt, config_dir).map_err(|err| {
-        cua_contract::voice_hub::VoiceError::new("missing_files", "select", err.to_string(), false)
+        kiki_dive_contract::voice_hub::VoiceError::new("missing_files", "select", err.to_string(), false)
     })?;
     let tuning = VadTuning::for_capture(0, 0, options).map_err(|err| {
-        cua_contract::voice_hub::VoiceError::new("corrupt_package", "select", err.to_string(), false)
+        kiki_dive_contract::voice_hub::VoiceError::new("corrupt_package", "select", err.to_string(), false)
     })?;
     let vad_config = build_vad_config(&silero_path, &tuning);
     let init = AsrEngineInit {
@@ -2557,7 +2557,7 @@ pub(crate) fn trial_load_package(
         vad_config,
     };
     let backend = create_asr_backend(&init).map_err(|err| {
-        cua_contract::voice_hub::VoiceError::new(
+        kiki_dive_contract::voice_hub::VoiceError::new(
             "load_failed",
             "select",
             format!("sherpa ASR package '{}' failed trial load: {err}", receipt.package.id),

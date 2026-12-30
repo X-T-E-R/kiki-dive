@@ -1,81 +1,60 @@
-# CLI, TUI Console, MCP, and Local ACP Guide
+# CLI, MCP, Operator, and Local ACP Guide
 
-DeskDive `v0.4.1` gives you three interchangeable ways to work: an interactive terminal console (`deskdive ui`), 19 scriptable CLI subcommands (all supporting `--json`), and native MCP / local ACP integrations.
+Kiki Dive ships a single standalone CLI binary (`kikidive`, built from `apps/kiki-dive-cli`) alongside the native desktop application (`kiki-dive`, built from `apps/kiki-dive`). In desktop packages, `tools/kikidive-shim` is placed beside `kiki-dive` as `kikidive` and forwards CLI commands to `kiki-dive --cli`.
 
-## 1. Terminal console (`deskdive ui`)
+> See [`skills/kiki-dive/SKILL.md`](../skills/kiki-dive/SKILL.md) for agent-ready recipes covering atomic actions, Operator v2, SkyDive, MCP, and troubleshooting.
 
-Run `deskdive ui` in any terminal (works locally and over SSH):
+## 1. CLI command overview (`kikidive`)
 
-- **First-run wizard** (when no `deskdive.toml` exists yet):
-  1. Choose interface language (auto-selects from your system locale across 7 languages, including Russian).
-  2. Pick a model provider preset, select an auto-detected local ACP CLI tool, or skip for later.
-  3. Choose execution mode (`Standard` runs everything directly; `Step confirm` and `Dry run` are opt-in) and pacing.
-- **Four console views** (switch with `1`–`4` or `Tab`, exit with `q`):
-  - **`1 Live`**: Resident daemon status, `[s] Start daemon`, active route, execution defaults, local recording toggle (`v`), and most recent run.
-  - **`2 Models`**: Manage named providers, assign the 5 roles (`Brain`, `Decide`, `Motor`, `Verify`, `Speech`), set credentials, and test reachability. When a shared provider omits a provider-level `model`, the detail pane displays `Model override`.
-  - **`3 Activity`**: Recent 7-day execution history (`u` opens usage and estimated cost).
-  - **`4 System`**: Persistent preferences (language, desktop HUD style/anchor/skin, execution mode, pacing, recording settings), memory browser (`g`), diagnostics (`h`), and session reset (`x`).
-
-![DeskDive v0.4 terminal console Models view](../assets/deskdive-tui-models.png)
-
-## 2. Full CLI reference (19 commands)
-
-Every command accepts `--json` for scripting and agent callers, plus `--config <TOML>`, `--locale`, `--hud-style`, `--hud-anchor`, `--hud-scale`, `--skin`, and `--session <wayland|x11>`.
+Every scriptable subcommand supports `--json` and honors `--config <TOML>` (default `~/.kikidive/config.toml`, with read-only fallback from legacy `deskdive.toml`).
 
 | Group | Commands | Purpose |
 | --- | --- | --- |
-| **Console & interactive** | `deskdive ui`<br>`deskdive run [--prompt TEXT] [--text-only] [--headless]` | Open the terminal console or start a direct voice/text session. |
-| **Daemon, session & recording** | `deskdive daemon start\|stop\|status\|run\|logs`<br>`deskdive session status\|pause\|resume\|stop\|reset`<br>`deskdive record start\|status\|stop` | Manage the single-writer background service, inspect or control the live session, or toggle default-off local screen recording. |
-| **Config & models** | `deskdive config show\|migrate`<br>`deskdive provider list\|add\|edit\|remove\|route\|test`<br>`deskdive credential list\|set\|remove` | Inspect/migrate `deskdive.toml`, wire named providers to roles, test reachability without leaking secrets, and store keys privately via stdin. |
-| **Host integration & MCP** | `deskdive connect <claude-code\|codex\|opencode\|cursor>`<br>`deskdive disconnect <host>`<br>`deskdive mcp [--headless] [--print-config]` | Register/remove DeskDive cleanly in coding agent configs, or serve the 6 desktop tools over JSON-RPC stdio. |
-| **Local ACP uplinks** | `deskdive uplink list\|prompt\|cancel\|steer\|progress` | List auto-detected local ACP CLI agents, send jobs, steer active jobs, inspect cursor-based progress, or cancel running work. |
-| **Memory & diagnostics** | `deskdive memory list\|add\|forget\|edit\|reload`<br>`deskdive self-check`<br>`deskdive doctor [--all-routes] [--auth]` | Manage private persistent memory, test local capture/HUD/input monitoring, and check environment health. |
-| **Records & benchmarks** | `deskdive usage [--days N]`<br>`deskdive history [--days N]`<br>`deskdive bench --output <DIR> [--gui]`<br>`deskdive register [--overwrite]` | Summarize token usage and cost, list recorded runs, benchmark capture/models, or register KWin Wayland desktop authorization. |
-
-> **Note**: Changing and persisting UI/pacing preferences (`locale`, `hud_style`, `hud_anchor`, `skin`, `execution_mode`, `pacing`) is currently done in `deskdive ui` (`4 System`) or by editing `deskdive.toml`. CLI flags apply per invocation.
+| **Targets & atomic control (0–1000 coords)** | `kikidive targets list\|select\|takeover`<br>`kikidive windows list\|focus\|restore`<br>`kikidive observe --target <ID>`<br>`kikidive act --target <ID> ...` | Inspect displays, local windows, physical Android phones (`phone:<serial>`), and native remote desktops (`uu:*`, `pve:*`, `vnc:*`, `v42:*`), capture screenshots with optional native zoom/grid/a11y, and execute 1–128 ordered steps. |
+| **Operator v2 delegation** | `kikidive operator discover\|run\|control\|list\|status\|steer\|cancel` | Delegate bounded GUI tasks (`observe`, `read_only`, `execute`) to BYOK or SkyDive with machine-checkable criteria and artifacts. |
+| **Live SkyDive sessions** | `kikidive skydive status\|connect\|usage\|tbo\|feedback\|replay` | Connect real-time multi-surface video + full-duplex voice sessions. Note: `kikidive skydive replay` re-executes live desktop input unless `--dry-run` is passed. |
+| **Daemon, session, estop & recording** | `kikidive daemon start\|stop\|status\|run\|logs`<br>`kikidive session status\|pause\|resume\|stop\|reset`<br>`kikidive estop status\|clear`<br>`kikidive record start\|status\|stop` | Manage the single-writer resident daemon, inspect/control sessions, clear latched global emergency stop, or toggle human-initiated local MP4 recording. |
+| **BYOK run, config & models** | `kikidive run [--prompt TEXT] [--text-only] [--headless]`<br>`kikidive config show\|migrate`<br>`kikidive provider list\|add\|edit\|remove\|route\|test`<br>`kikidive credential list\|set\|remove` | Run direct BYOK turns, inspect/migrate `config.toml`, wire named providers to roles, and store API keys privately via stdin (`~/.kikidive/env`). |
+| **MCP & local ACP uplinks** | `kikidive mcp [--headless] [--no-auto-launch] [--print-config --client <claude\|codex\|cursor\|generic>]`<br>`kikidive uplink list\|prompt\|cancel\|steer\|progress` | Print or serve the stdio MCP server, or dispatch local ACP CLI agent jobs (`codex-acp`, `claude-agent-acp`, `qwen --acp`, `gemini --acp`, `qodercli --acp`). |
+| **Diagnostics, history & benchmarks** | `kikidive doctor [--no-hud] [--all-routes] [--json]`<br>`kikidive history` · `kikidive usage` · `kikidive bench` | Check daemon/IPC readiness, local display, Android ADB + bundled `scrcpy-server` v4.0, and configured routes. |
 
 ### Common CLI examples
 
 ```sh
-# Check host readiness in JSON
-deskdive doctor --json
+# Check host readiness without opening HUD windows
+kikidive doctor --no-hud --json
 
-# Add an OpenAI-compatible provider (explicit --model required) and route brain to it
-deskdive provider add local_vllm --kind openai-compat --endpoint http://127.0.0.1:8000/v1 --model my-model
-deskdive provider route brain local_vllm
+# List online targets and capture the primary display
+kikidive targets list --json
+kikidive observe --target local:primary --json
 
 # Store a secret via stdin without placing it in shell argv
-printf '%s\n' "$MY_API_KEY" | deskdive credential set work
+printf '%s\n' "$MY_API_KEY" | kikidive credential set work
 
-# Register DeskDive inside Claude Code without touching other settings
-deskdive connect claude-code
-
-# Preview v0.3 -> v0.4 config migration before applying
-deskdive config migrate
+# Print stdio MCP launcher config for Claude Code, Codex, Cursor, or generic clients
+kikidive mcp --print-config --client claude
 ```
 
-## 3. What local ACP uplinks are (`deskdive uplink`)
+## 2. Native desktop app (`kiki-dive`)
 
-**ACP (Agent Client Protocol)** lets DeskDive talk to local command-line agents over stdin/stdout JSON-RPC without asking you to configure a separate API key.
+For graphical settings, floating capsule controls, system tray, voice model management, and session traces, launch the native desktop app (`apps/kiki-dive`):
 
-During first-run setup, DeskDive checks `PATH` for five supported local CLIs:
-- `codex-acp`
-- `claude-agent-acp`
-- `qwen` (invoked with `--acp`)
-- `gemini` (invoked with `--acp`)
-- `qodercli` (invoked with `--acp`)
+```sh
+cargo run -p kiki-dive
+```
 
-If any are found, DeskDive lists them dynamically under setup step 2 (machines without them do not see those entries). Choosing one adds an `[uplinks.<name>]` entry so you can dispatch jobs via `deskdive uplink prompt` while permission requests route through DeskDive's native desktop approval card.
+See [docs/architecture/desktop-app.md](architecture/desktop-app.md) and [docs/configuration.md](configuration.md) for settings persistence and desktop packaging.
 
-## 4. MCP desktop tools (`deskdive mcp`)
+## 3. MCP desktop & Operator tools (`kikidive mcp`)
 
 | Tool | Purpose |
 | --- | --- |
-| `desktop_observe` | Capture a HUD-excluded screenshot and display geometry (`monitor_id`, `max_size` optional). |
-| `desktop_act` | Submit one pointer/key/wait action or semantic update (`envelope` fences stale coordinates). |
-| `overlay_annotate` | Draw click-through highlights (`circle`, `box`, `arrow`, `label`) or clear with an empty list. |
-| `session_status` | Read current state (`Active`, `Paused`, `Reviewing`, etc.) and revision counters. |
-| `session_resume` | Resume a paused or stopped session explicitly. |
-| `session_stop` | Halt automation, release held inputs, and flush pending audio immediately. |
+| `desktop_observe` | Capture a HUD-excluded screenshot and display geometry (`monitor_id`, `max_size`, `roi`, `since_observation_id`). |
+| `desktop_act` | Submit one pointer/key/wait action or semantic update using 0–1 full-source coordinates and the returned `envelope`. |
+| `overlay_annotate` | Draw click-through highlights (`circle`, `box`, `arrow`, `label`) or clear with `shapes: []`. |
+| `session_status` | Read current session state and revision counters. |
+| `session_resume` | Check/resume control state explicitly. |
+| `session_stop` | Stop local automation and release held inputs immediately. |
+| `operator_run` / `operator_control` | Conditionally exposed when the resident advertises Operator v2 (`discover`, `run`, `status`, `wait`, `artifact`, `cancel`). |
 
-Pass `--headless` to keep desktop tools available without rendering the floating HUD pill.
+Pass `--headless` to suppress the floating HUD on auto-launch, or `--no-auto-launch` to require an already-running resident.

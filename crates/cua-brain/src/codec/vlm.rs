@@ -8,7 +8,7 @@
 //! `[0, 1000]`; there is no `1024x768` fallback and no clamping of out-of-range
 //! points. `Finished` stops any remaining decoded actions in the same reply.
 
-use cua_contract::{CoreAction, CoordMapper, MouseButton, NormPoint, ObservationMeta, Target};
+use divekit_contract::{CoreAction, CoordMapper, MouseButton, NormPoint, ObservationMeta, Target};
 use serde_json::{Value, json};
 
 use super::{

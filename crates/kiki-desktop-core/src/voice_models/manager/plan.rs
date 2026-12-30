@@ -3,11 +3,11 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     CatalogEntryKind, DownloadPlanResult, ModelCatalogEntry, ModelPackageSpec, PackageRef,
     PlanVoiceDownloadRequest, PlannedArtifactItem, VoiceError,
 };
-use deskdive::models::voice::receipts::load_receipt;
+use kiki_dive_runtime::models::voice::receipts::load_receipt;
 
 use super::VoiceModelManager;
 

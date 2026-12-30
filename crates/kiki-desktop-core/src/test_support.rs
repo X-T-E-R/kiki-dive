@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use deskdive::config::{AppConfig, EnvFileStore};
+use kiki_dive_runtime::config::{AppConfig, EnvFileStore};
 
 use crate::{
     capsule::layout::{MonitorWorkArea, PhysicalRect},
@@ -288,11 +288,11 @@ pub(crate) fn read_http_request(stream: &mut std::net::TcpStream) -> String {
 }
 
 /// What the chat engine sends back for a turn it finished.
-pub(crate) fn chat_result(summary: &str) -> rust_cua::brain_run::BrainRunResult {
-    use rust_cua::replay::{B1_EVIDENCE_SCHEMA_VERSION, B1ModelRoute, B1TaskEvidence};
+pub(crate) fn chat_result(summary: &str) -> kiki_dive_cli::brain_run::BrainRunResult {
+    use kiki_dive_cli::replay::{B1_EVIDENCE_SCHEMA_VERSION, B1ModelRoute, B1TaskEvidence};
     let id = uuid::Uuid::new_v4();
     let (provider, model) = ("openai".to_owned(), "gpt-test".to_owned());
-    rust_cua::brain_run::BrainRunResult {
+    kiki_dive_cli::brain_run::BrainRunResult {
         task_id: id,
         session_id: id,
         route: "primary".to_owned(),
@@ -332,7 +332,7 @@ pub(crate) fn chat_result(summary: &str) -> rust_cua::brain_run::BrainRunResult 
 /// Real resident `DaemonServer` bound to an isolated IPC endpoint + temp config dir.
 pub(crate) struct TestDaemon {
     pub(crate) endpoint: PathBuf,
-    pub(crate) server: deskdive::daemon::DaemonServer,
+    pub(crate) server: kiki_dive_runtime::daemon::DaemonServer,
     handle: tokio::task::JoinHandle<std::io::Result<()>>,
     _dir: tempfile::TempDir,
 }
@@ -349,12 +349,12 @@ impl TestDaemon {
         let cfg = AppConfig::default();
         save_config_to_dir(&config_dir, &cfg).expect("seed daemon config");
         let server = simulated_service(
-            config_dir.join(deskdive::config::PRIMARY_CONFIG_FILE_NAME),
+            config_dir.join(kiki_dive_runtime::config::PRIMARY_CONFIG_FILE_NAME),
             cfg,
             with_delivery,
         )
         .await;
-        let handle = deskdive::daemon::spawn_ipc_server(endpoint.clone(), server.clone()).expect("spawn ipc server");
+        let handle = kiki_dive_runtime::daemon::spawn_ipc_server(endpoint.clone(), server.clone()).expect("spawn ipc server");
         Self {
             endpoint,
             server,
@@ -378,8 +378,8 @@ pub(crate) async fn simulated_service(
     config_path: PathBuf,
     cfg: AppConfig,
     with_delivery: bool,
-) -> deskdive::daemon::DaemonServer {
-    use deskdive::{
+) -> kiki_dive_runtime::daemon::DaemonServer {
+    use kiki_dive_runtime::{
         audio::AudioDuplexGate,
         control::{ControlConfig, ControlHandle, ControlRuntime},
         daemon::DaemonServer,
@@ -391,7 +391,7 @@ pub(crate) async fn simulated_service(
     };
     let dir = config_path.parent().expect("config dir").to_owned();
     let env_store = EnvFileStore::new(dir.join("env"));
-    let models = deskdive::models::routing::build_models_for_app(&cfg, &env_store).expect("server model bundle");
+    let models = kiki_dive_runtime::models::routing::build_models_for_app(&cfg, &env_store).expect("server model bundle");
     let desktop: Arc<dyn DesktopBackend> = Arc::new(FakeDesktop::new());
     let overlay: Arc<dyn Overlay> = Arc::new(NoopOverlay::new());
     let control = ControlHandle::start_with_runtime(

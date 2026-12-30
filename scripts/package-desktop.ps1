@@ -12,6 +12,8 @@ param(
     [string]$Out = '',
     # Ships an existing build instead of building one.
     [switch]$NoBuild,
+    # Stage only the SDK assets, without compiling or touching existing binaries.
+    [switch]$AssetsOnly,
     [string]$Profile = 'release'
 )
 $ErrorActionPreference = 'Stop'
@@ -21,6 +23,15 @@ $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path 
 $workerDir = Join-Path $repo 'workers\voice-transcribe'
 $workerTarget = Join-Path $target 'voice-transcribe'
 $profileDir = if ($Profile -eq 'dev') { 'debug' } else { $Profile }
+
+function Copy-ScrcpyAssets([string]$Destination) {
+    & python (Join-Path $PSScriptRoot 'stage-scrcpy.py') $Destination
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to verify and stage the locked Android server.' }
+}
+if ($AssetsOnly) {
+    Copy-ScrcpyAssets (Join-Path $Out 'assets')
+    return
+}
 
 function Invoke-Cargo([string[]]$Arguments) {
     # PowerShell 5.1 takes a native program's stderr for errors.
@@ -59,7 +70,7 @@ Copy-Item (Join-Path $built 'kiki-dive.exe') $stage
 Copy-Item (Join-Path $built 'kikidive-shim.exe') (Join-Path $stage 'kikidive.exe')
 # Loaded at process start: without any of them the app does not open.
 foreach ($library in 'onnxruntime.dll', 'onnxruntime_providers_shared.dll', 'sherpa-onnx-c-api.dll',
-    'sherpa-onnx-cxx-api.dll', 'piper_phonemize_core.dll', 'piper_phonemize_cxx_api.dll') {
+    'sherpa-onnx-cxx-api.dll') {
     Copy-Item (Join-Path $built $library) $stage
 }
 $worker = Join-Path $workerTarget $profileDir
@@ -84,19 +95,7 @@ if ($openmp) { Copy-Item (Join-Path $openmp.FullName '*.dll') (Join-Path $stage 
 foreach ($notice in 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE', 'THIRD_PARTY_LICENSES') {
     Copy-Item -Recurse (Join-Path $repo $notice) $stage
 }
-# R7-01: Bundle verified scrcpy-server v4.0 JAR at <exe_dir>\assets\scrcpy-server-v4.0.jar
-# so clean desktop installs resolve native Android streaming directly.
-$scrcpyJar = Join-Path $repo 'crates\cua-devices-android\assets\scrcpy-server-v4.0.jar'
-if (-not (Test-Path -LiteralPath $scrcpyJar)) {
-    throw "Missing required Android scrcpy asset: $scrcpyJar"
-}
-$assetsStage = Join-Path $stage 'assets'
-New-Item -ItemType Directory -Force -Path $assetsStage | Out-Null
-Copy-Item -LiteralPath $scrcpyJar -Destination (Join-Path $assetsStage 'scrcpy-server-v4.0.jar') -Force
-$scrcpyLicense = Join-Path $repo 'crates\cua-devices-android\assets\scrcpy-server-LICENSE'
-if (Test-Path -LiteralPath $scrcpyLicense) {
-    Copy-Item -LiteralPath $scrcpyLicense -Destination (Join-Path $assetsStage 'scrcpy-server-LICENSE') -Force
-}
+Copy-ScrcpyAssets (Join-Path $stage 'assets')
 $zip = "$stage.zip"
 if (Test-Path $zip) { Remove-Item -Force $zip }
 Compress-Archive -Path $stage -DestinationPath $zip

@@ -336,7 +336,7 @@ fn build_handoff_summary(
         }
     }
     let raw = lines.join("\n");
-    cua_contract::sanitize_preserving_whitespace(&raw, true)
+    kiki_dive_contract::sanitize_preserving_whitespace(&raw, true)
 }
 
 fn build_session_continuation_summary(sess: &StoredSessionRecord) -> Option<String> {
@@ -373,7 +373,7 @@ fn build_session_continuation_summary(sess: &StoredSessionRecord) -> Option<Stri
         }
     }
     let raw = parts.join("\n");
-    Some(cua_contract::sanitize_preserving_whitespace(&raw, true))
+    Some(kiki_dive_contract::sanitize_preserving_whitespace(&raw, true))
 }
 
 fn build_journal_resume(
@@ -678,15 +678,15 @@ impl DaemonServer {
         }
 
         // 2. Single authoritative atomic all-or-nothing physical resource arbitration
-        // through the shared `DomainArbiter` (covering Core, Uplink, Operators, and cua-devices).
-        let domain_reservations: Vec<cua_contract::DomainReservation> = resolved_resources
+        // through the shared `DomainArbiter` (covering Core, Uplink, Operators, and divekit-devices).
+        let domain_reservations: Vec<divekit_contract::DomainReservation> = resolved_resources
             .iter()
             .map(ResourceReservation::to_domain_reservation)
             .collect();
         let holder_id = format!("operator:{}", task_id.0);
-        let write_domains: Vec<cua_contract::PhysicalDomainKey> = domain_reservations
+        let write_domains: Vec<divekit_contract::PhysicalDomainKey> = domain_reservations
             .iter()
-            .filter(|r| r.access == cua_contract::DomainAccess::Write)
+            .filter(|r| r.access == divekit_contract::DomainAccess::Write)
             .map(|r| r.key.clone())
             .collect();
         // A directory key can still resolve to a different physical route on the second lookup.
@@ -2364,7 +2364,7 @@ impl DaemonServer {
             let next_contract = resolved.contract;
             let resolved_resources = normalize_resource_reservations(resolved.resources);
             let queued_task_id = req.task_id.unwrap_or_else(Uuid::new_v4);
-            let write_domain_epochs: Vec<(cua_contract::PhysicalDomainKey, u64)> =
+            let write_domain_epochs: Vec<(divekit_contract::PhysicalDomainKey, u64)> =
                 resolved_resources
                     .iter()
                     .filter(|r| r.access == ResourceAccess::Write)

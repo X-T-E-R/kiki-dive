@@ -23,7 +23,7 @@ use cua_brain::{
     },
     routing::{AppConfig, BrainError, CuaDialect},
 };
-use cua_contract::{
+use divekit_contract::{
     BrowserRequest, CoreAction, ExecutionEpoch, ImageFormat, MouseButton, NormPoint, ObservationMeta, Rect,
     ServiceCapabilities, Target, ViewGeometry,
 };
@@ -171,7 +171,7 @@ fn secret_value_and_leak_scanner_never_expose_planted_sentinels() {
         .scan_history_json(&history)
         .expect_err("history leak must be flagged");
     assert_eq!(history_leak.surface, LeakSurface::HistoryJson);
-    let argv = vec!["rust-cua".to_owned(), format!("--api-key={sentinel}")];
+    let argv = vec!["kikidive".to_owned(), format!("--api-key={sentinel}")];
     let argv_leak = scanner.scan_argv(&argv).expect_err("argv leak must be flagged");
     assert_eq!(argv_leak.surface, LeakSurface::Argv);
     let diag_leak = scanner
@@ -192,7 +192,7 @@ fn secret_value_and_leak_scanner_never_expose_planted_sentinels() {
             .is_ok()
     );
     assert!(scanner.scan_diagnostic("all systems nominal").is_ok());
-    assert!(scanner.scan_argv(&["rust-cua".into(), "doctor".into()]).is_ok());
+    assert!(scanner.scan_argv(&["kikidive".into(), "doctor".into()]).is_ok());
 }
 
 #[test]
@@ -510,7 +510,7 @@ fn observation_meta(width: u32, height: u32, pointer: Option<NormPoint>) -> Obse
         format: ImageFormat::Jpeg,
         monitors: Vec::new(),
         active_window: None,
-        pointer: pointer.map(|point| cua_contract::PointerState {
+        pointer: pointer.map(|point| divekit_contract::PointerState {
             point,
             left: false,
             right: false,
@@ -2772,7 +2772,7 @@ fn gemini_navigate_and_cleanup_scripts_isolate_goal_space_by_exact_name() {
     );
     assert!(nav.contains("await page.goto(url);"), "{nav}");
     assert!(!nav.contains("ownership === \"agent\""), "{nav}");
-    assert!(!nav.contains("rust-cua-browser"), "{nav}");
+    assert!(!nav.contains("kikidive-browser"), "{nav}");
     assert!(!nav.contains("goal-two"), "{nav}");
     assert_eq!(script_goal_space_name(&nav), "goal-one");
 
@@ -2781,7 +2781,7 @@ fn gemini_navigate_and_cleanup_scripts_isolate_goal_space_by_exact_name() {
     assert!(clean.contains("space.name === goalSpaceName"), "{clean}");
     assert!(clean.contains("await task.finish({ keep: [] });"), "{clean}");
     assert!(!clean.contains("ownership === \"agent\""), "{clean}");
-    assert!(!clean.contains("rust-cua-browser"), "{clean}");
+    assert!(!clean.contains("kikidive-browser"), "{clean}");
     assert!(!clean.contains("goal-two"), "{clean}");
     assert_eq!(script_goal_space_name(&clean), "goal-one");
 }

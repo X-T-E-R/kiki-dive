@@ -1,6 +1,6 @@
 //! What is done to a package, and what there is to do next.
 
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     CancelVoiceDownloadRequest, CatalogEntryKind, DeleteOutcome, DeleteVoiceModelRequest, DownloadJob,
     DownloadJobPhase, DownloadVoiceModelRequest, PackageRef, VoiceBinding, VoiceInventory, VoiceSlot, VoiceSlotPhase,
     VoiceSlotState,

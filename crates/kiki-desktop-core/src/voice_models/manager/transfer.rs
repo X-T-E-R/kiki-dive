@@ -5,12 +5,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     ArchiveKind, Artifact, DownloadJobPhase, InstalledFileRecord, InstalledPackageReceipt,
     LayoutEntry, ModelCatalogEntry, Origin, PackageOwnership, PackageRef, VerificationLevel,
     VoiceError,
 };
-use deskdive::models::voice::receipts::{VoiceStoragePaths, load_receipt, write_receipt_atomic};
+use kiki_dive_runtime::models::voice::receipts::{VoiceStoragePaths, load_receipt, write_receipt_atomic};
 
 use super::{VoiceModelManager, now_ms, short_id};
 use super::endpoint::{DownloadTargetKind, SourceOverride, sanitize_url_for_summary};

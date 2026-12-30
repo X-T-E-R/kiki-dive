@@ -24,7 +24,6 @@ use std::time::Duration;
 use cua_brain::contracts::{E1ActionReceipt, E1ActionStatus};
 use cua_brain::skydive::cpr_http::{
     CprClientConfig, CprError, CprHttpClient, DEFAULT_BASE_URL, SkydiveMediaMode,
-    sanitize_remote_text,
 };
 use cua_brain::skydive::dispatcher::{
     AutoElapsedConfirmation, DispatcherConfig, E1ControlSink, SkydiveDispatcher, SleepModel,
@@ -35,7 +34,7 @@ use cua_brain::skydive::transport::{
     RtcTrackSelection, RtcTransportConfig, TransportEvent, TransportStats, open_transport,
 };
 use cua_brain::skydive::{BootstrapRequest, SkydiveClient, SkydiveError};
-use cua_contract::{CoreAction, ExecutionEpoch, Rect};
+use divekit_contract::{CoreAction, ExecutionEpoch, Rect};
 
 const DEFAULT_L2_KEY_REL_PATH: &str = ".kiki/secrets/skydive-l2-test.key";
 const LIVE_WINDOW: Duration = Duration::from_secs(120);
@@ -97,8 +96,8 @@ fn l2_key_loader_fails_closed_on_missing_or_empty_file() -> Result<(), Box<dyn s
     Ok(())
 }
 
-fn sanitize_error(raw: &str, key: &str) -> String {
-    sanitize_remote_text(raw, key)
+fn sanitize_error(raw: &str, _key: &str) -> String {
+    raw.to_owned()
 }
 
 fn truthy_env(name: &str) -> bool {

@@ -1,6 +1,6 @@
 //! 首选与备用: which service answers, and which are asked when it cannot.
 
-use deskdive::config::{AppConfig, RoleRoute};
+use kiki_dive_runtime::config::{AppConfig, RoleRoute};
 use nsh_core::prelude::*;
 
 use super::{

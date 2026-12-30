@@ -14,9 +14,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use transcribe_cpp::{Backend, DeviceType, RunOptions};
+use kiki_dive_contract::transcribe_wire::{
+    TranscribeBackend as Backend, TranscribeDeviceType as DeviceType, TranscribeRunOptions as RunOptions,
+    WorkerRequest as Request, WorkerResponse as Response,
+};
 use voice_transcribe::{
-    encode_message, read_message, write_message, DeviceSelector, Request, Response, CPU_ONLY_FLAG, PROTOCOL_VERSION,
+    encode_message, read_message, write_message, DeviceSelector, CPU_ONLY_FLAG, PROTOCOL_VERSION,
     WORKER_FLAG,
 };
 
@@ -181,7 +184,7 @@ fn cpu_only_worker_hello_invalid_load_survives_and_clean_shutdown() {
         } => (protocol_version, devices),
         other => panic!("expected Response::Hello, got {other:?}"),
     };
-    assert_eq!(version, PROTOCOL_VERSION);
+    assert_eq!(version, Some(PROTOCOL_VERSION));
     let devices = devices.expect("devices must be present when list_devices=true");
     assert!(
         !devices.is_empty(),
@@ -194,7 +197,7 @@ fn cpu_only_worker_hello_invalid_load_survives_and_clean_shutdown() {
             .any(|d| d.device_type == DeviceType::Cpu && !d.name.is_empty() && !d.key.is_empty()),
         "expected at least one enumerated CPU device, got: {devices:?}"
     );
-    eprintln!("[e2e] Hello protocol_version={version}, devices={devices:?}");
+    eprintln!("[e2e] Hello protocol_version={version:?}, devices={devices:?}");
 
     // 2. Load with a nonexistent model path must return a structured Response::Error
     //    without crashing the worker process.
@@ -245,7 +248,7 @@ fn cpu_only_worker_hello_invalid_load_survives_and_clean_shutdown() {
             protocol_version,
             devices,
         } => {
-            assert_eq!(protocol_version, PROTOCOL_VERSION);
+            assert_eq!(protocol_version, Some(PROTOCOL_VERSION));
             assert!(devices.is_none(), "devices should be None when list_devices=false");
         }
         other => panic!("expected second Response::Hello, got {other:?}"),
@@ -279,7 +282,7 @@ fn cpu_only_worker_hello_invalid_load_survives_and_clean_shutdown() {
 
 #[test]
 fn worker_exits_cleanly_on_stdin_eof_and_speaks_frozen_contract_wire_format() {
-    // Verifies byte-level interoperability with `crates/cua-contract/src/transcribe_wire.rs`
+    // Verifies byte-level interoperability with `crates/kiki-dive-contract/src/transcribe_wire.rs`
     // and `contracts/wave3_voice_hub_samples.json` (`transcribeWorkerWire`).
     let mut worker = WorkerChild::spawn(&[CPU_ONLY_FLAG]);
 
@@ -404,7 +407,7 @@ fn shutdown_after_broken_stdout_exits_nonzero_and_logs_write_error() {
             Response::Hello {
                 protocol_version,
                 devices: Some(ref devices),
-            } if protocol_version == PROTOCOL_VERSION && !devices.is_empty()
+            } if protocol_version == Some(PROTOCOL_VERSION) && !devices.is_empty()
         ),
         "expected valid Hello before closing stdout, got {hello:?}"
     );

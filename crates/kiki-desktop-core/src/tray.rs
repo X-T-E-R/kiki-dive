@@ -346,7 +346,7 @@ mod tests {
 
     #[test]
     fn tray_menu_has_exact_seven_items_and_dynamic_labels_for_all_states() {
-        let mut snap = AssistantSnapshot::initial_off(AssistantEngineKind::Chat, cua_contract::MicMode::Ptt);
+        let mut snap = AssistantSnapshot::initial_off(AssistantEngineKind::Chat, kiki_dive_contract::MicMode::Ptt);
 
         // 1. Off + visible
         let off_vis = build_tray_menu_spec(&snap, true);
@@ -405,7 +405,7 @@ mod tests {
 
     #[test]
     fn a_failed_start_shows_why_on_the_tray() {
-        let mut snap = AssistantSnapshot::initial_off(AssistantEngineKind::Chat, cua_contract::MicMode::Off);
+        let mut snap = AssistantSnapshot::initial_off(AssistantEngineKind::Chat, kiki_dive_contract::MicMode::Off);
         assert_eq!(classify_tray_visual(&snap), TrayVisualState::Off);
         snap.error = Some("SkyDive 握手失败".to_owned());
         let tray = derive_tray(&snap, DaemonLifecycleState::Ready, true, false);
@@ -415,7 +415,7 @@ mod tests {
 
     #[test]
     fn a_service_that_comes_back_by_itself_is_no_alarm() {
-        let snap = AssistantSnapshot::initial_off(AssistantEngineKind::Chat, cua_contract::MicMode::Off);
+        let snap = AssistantSnapshot::initial_off(AssistantEngineKind::Chat, kiki_dive_contract::MicMode::Off);
         let shown = |lifecycle| {
             let tray = derive_tray(&snap, lifecycle, true, false);
             (tray.visual, tray.tooltip)

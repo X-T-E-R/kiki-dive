@@ -12,10 +12,8 @@
 
 use std::collections::BTreeMap;
 
-use cua_contract::{
-    InputFeedbackConfig, KeystrokeAnimation, PluginManifest, PluginSettingField, PluginSettingType, PluginSlot,
-    PluginTier, RuntimeEvent, RuntimeEventPayload, RuntimeEventTopic,
-};
+use divekit_contract::{InputFeedbackConfig, KeystrokeAnimation};
+use kiki_dive_contract::{PluginManifest, PluginSettingField, PluginSettingType, PluginSlot, PluginTier, RuntimeEvent, RuntimeEventPayload, RuntimeEventTopic};
 pub use cua_hud_overlay::is_modifier_key;
 use cua_hud_overlay::{KeystrokeHud, PillKind};
 use serde::{Deserialize, Deserializer};

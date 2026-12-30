@@ -6,7 +6,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     CancelVoiceOperationRequest, GetVoiceOperationRequest, VoiceOperation, VoiceOperationEvent, VoiceOperationPhase,
     VoiceTestReceipt,
 };
@@ -329,7 +329,7 @@ pub fn result(voice: Voice, key: impl Fn() -> SharedString + 'static) -> impl In
 
 #[cfg(test)]
 mod tests {
-    use cua_contract::voice_hub::{VoiceOperationKind, VoiceSlot};
+    use kiki_dive_contract::voice_hub::{VoiceOperationKind, VoiceSlot};
 
     use super::*;
 

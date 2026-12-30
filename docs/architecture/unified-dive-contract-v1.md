@@ -1,20 +1,21 @@
-# Unified Dive Contract v1 (`cua-devices`)
+# Unified Dive Contract v1 (`divekit-devices`)
 
-**Status:** Wave 0 Canonical Specification · Aligned 1:1 with compiled `crates/cua-contract`, `crates/cua-devices`, and Form B `apps/rust-cua`.
+**Status:** Canonical Specification · Post-split two-repository layout (`X-T-E-R/divekit` holds `crates/divekit-contract`, `crates/divekit-screen-wire`, `crates/divekit-core`, `crates/divekit-tools`, `crates/divekit-devices*`, and `crates/divekit-bridge`; `X-T-E-R/kiki-dive` holds `kiki-dive-runtime`, `apps/kiki-dive-cli` -> `kikidive`, `crates/cua-targets`, and `integrations/kiki-dive`).
 
-This contract freezes the pure Rust, model-free device SDK (`cua-devices`), its four Kiki/Dive semantic surfaces, physical input-domain arbitration, `dive.screen.v2` binary framing, versioned local sub-endpoint IPC, and compact 6-tool projection for both TypeScript Kiki (`integrations/kiki-dive/`) and future native Rust Kiki hosts.
+This contract freezes the pure Rust, model-free device SDK (`divekit-devices` in `X-T-E-R/divekit`), its four Kiki/Dive semantic surfaces, physical input-domain arbitration, `dive.screen.v2` binary framing, versioned local sub-endpoint IPC, and compact 4-device-tool / 6-plugin-tool projection for both TypeScript Kiki (`integrations/kiki-dive/`) and native Rust Kiki hosts.
 
 ## 1. Crate & Dependency Boundaries
 
 ```text
-Form A (unchanged):  kiki-cua -> cua-kiki-bridge -> deskdive(--no-default-features) -> cua-contract
-Pure Device SDK:     Rust Kiki / consumer -> cua-devices -> deskdive(default-features=false, optional wic-jpeg) + cua-contract
-Form B Assembly:     rust-cua -> cua-devices + cua-targets + deskdive(Form B features)
+Form A (in divekit):     integrations/kiki-cua -> divekit-bridge -> divekit-desktop + divekit-local-ipc + divekit-frame + divekit-contract
+Embedded Core (divekit): Companion host -> divekit-core(--no-default-features) [+ pixels, divekit-tools]
+Pure Device SDK:         Rust Kiki / consumer -> divekit-devices(default-features=false, features=["ipc","tools"])
+Product Assembly:        apps/kiki-dive-cli (kikidive) -> kiki-dive-runtime + cua-brain + cua-targets + divekit/divekit-devices[all-devices]
 ```
 
-- **Hard Purity Invariant (`cua-devices`)**: `cargo tree -e features -p cua-devices` MUST contain zero references to `cua-brain`, `cua-browser`, `rmcp`, `tauri`, `nsh`, `reqwest`, `rusqlite`, or legacy `kiki.cua.provider.v1` HTTP bus code.
-- **Zero Cycle Invariant**: `deskdive` NEVER depends on `cua-devices`. Shared physical arbitration primitives (`PhysicalDomainKey`, `DomainAccess`, `DomainReservation`, `DomainConflict`, `DomainRevocationEvent`, `DomainArbiter`) live in `cua-contract::arbiter`. Low-level same-user local IPC transport (`LocalListener`, `connect`, bounded u32 BE MessagePack framing) is exposed unconditionally from `deskdive::daemon::ipc::local_transport`.
-- **Form A Zero-Pollution Invariant**: `CoreIpcRequest` is unchanged; `cua-kiki-bridge --no-default-features` and `deskdive --no-default-features` remain strictly desktop-only.
+- **Hard Purity Invariant (`divekit-devices` in `X-T-E-R/divekit`)**: `cargo tree -e features -p divekit-devices` MUST contain zero references to `kiki-dive-runtime`, `cua-brain`, `cua-browser`, `zenpi-embedded`, `rmcp`, `nsh`, `reqwest`, `rusqlite`, `sherpa-onnx`, or legacy `kiki.cua.provider.v1` HTTP bus code.
+- **Zero Cycle Invariant**: `divekit-desktop` and `kiki-dive-runtime` NEVER depend on `divekit-devices`. Shared physical arbitration primitives (`PhysicalDomainKey`, `DomainAccess`, `DomainReservation`, `DomainConflict`, `DomainRevocationEvent`, `DomainArbiter`) live in `divekit-contract::arbiter`. Low-level same-user local IPC transport (`LocalListener`, `connect`, bounded u32 BE MessagePack framing) lives in `divekit-local-ipc`.
+- **Form A Zero-Pollution Invariant**: `CoreIpcRequest` is unchanged; `divekit-bridge --no-default-features` in `X-T-E-R/divekit` remains strictly desktop-only.
 
 ## 2. Canonical Target Identity & Physical Input-Domain Arbitration
 
@@ -33,7 +34,7 @@ Form B Assembly:     rust-cua -> cua-devices + cua-targets + deskdive(Form B fea
 
 - **Atomic All-or-Nothing Multi-Domain Locking**: Reservations are normalized into a sorted `BTreeMap<PhysicalDomainKey, DomainAccess>` (upgrading `PassiveRead` -> `Write` if any request writes the same key). If any requested `Write` key conflicts with an active write, quarantined write, active human takeover lock, or latched emergency stop, **zero** keys are acquired.
 - **UU Win32 Foreground Rule**: Because UU Remote Win32 foreground input shares the local physical cursor/keyboard, every write to `uu-device:*` / `uu:*` atomically acquires BOTH `Remote(...)` AND `Local`.
-- **Single Arbiter Across Form B & `cua-devices`**: `apps/rust-cua/src/resident_daemon.rs` constructs one `UnifiedDomainArbiter` and one `DeviceRuntime` sharing the daemon's `runtime_instance` (`Uuid`) and `DesktopBackend` / `DesktopClaim`. `DaemonServer::with_domain_arbiter` injects that exact arbiter into Form B Core IPC (`AcquireLease`, `ReleaseLease`, `Submit`, mutating `DesktopDirect`), Operator v2 (`operator_v2.rs`), Uplink (`jobs.rs`), and window actions. Direct Rust callers, `DeviceIpcClient` callers, Core MCP callers, and Form B Operator tasks compete on the exact same physical write lock.
+- **Single Arbiter Across Product Runtime & `divekit-devices`**: `apps/kiki-dive-cli/src/resident_daemon.rs` constructs one `UnifiedDomainArbiter` and one `DeviceRuntime` sharing the daemon's `runtime_instance` (`Uuid`) and `DesktopBackend` / `DesktopClaim`. `DaemonServer::with_domain_arbiter` injects that exact arbiter into Core IPC (`AcquireLease`, `ReleaseLease`, `Submit`, mutating `DesktopDirect`), Operator v2 (`operator_v2.rs`), Uplink (`jobs.rs`), and window actions. Direct Rust callers, `DeviceIpcClient` callers, Core MCP callers, and Operator tasks compete on the exact same physical write lock.
 - **Atomic Write-Point Fence & Per-Owner Input Ownership**: `LocalDesktopAdapter::execute_steps` verifies `WriteFence { owner_id, lease_id, lease_epoch, domains, arbiter }` atomically inside `input_lock` before every OS input dispatch, tracks held buttons/keys per owner, and flushes only the releasing owner's inputs on `release_lease` so a stale `MouseUp`/`KeyUp` or delayed release never disturbs a newer owner's held gesture.
 
 ### 2.2 Takeover State Machine & Emergency Stop
@@ -98,7 +99,7 @@ Form B Assembly:     rust-cua -> cua-devices + cua-targets + deskdive(Form B fea
 
 ### Surface 4 — Optional Operator & Persistence Port
 - Form B Operator continues on `DaemonServer` sharing the exact `DomainArbiter` and advertising the mounted `device_ipc_endpoint`, `device_protocol_version`, `device_capabilities`, and `runtime_instance_id` on `DaemonStatus`.
-- `DeviceStore` persists ONLY non-secret device configs (`[targets.devices]` in `deskdive.toml` via atomic `toml_edit` write preserving unrelated sections) plus lightweight runtime state (`selected_by_scope` + persistent `ManualLock`). Passwords, pairing codes, RFB tickets, bus tokens, live generations, and frames are rejected by `validate_non_secret_saved_device`.
+- `DeviceStore` persists ONLY non-secret device configs (`[targets.devices]` in `~/.kikidive/config.toml` via atomic `toml_edit` write preserving unrelated sections, with read-only fallback from legacy `deskdive.toml`) plus lightweight runtime state (`selected_by_scope` + persistent `ManualLock`). Passwords, pairing codes, RFB tickets, bus tokens, live generations, and frames are rejected by `validate_non_secret_saved_device`.
 
 ## 4. Versioned Device Sub-Endpoint IPC (`DEVICE_IPC_PROTOCOL_VERSION = 1`)
 
@@ -109,9 +110,9 @@ Form B Assembly:     rust-cua -> cua-devices + cua-targets + deskdive(Form B fea
 - Missing required capability on `Handshake` returns `DeviceIpcResponse::Error(DeviceError::UnsupportedCapability { capability })`.
 - Streaming operations (`Watch`, `SubscribeScreen`) hold a dedicated IPC connection pushing `WatchEvent` or `WireScreenStreamFrame` (`Ready`, raw 32-byte BE `dive.screen.v2` `Media`, `Meta`, `Lost`, `Takeover`, `Closed`), monitoring peer EOF so client disconnect immediately cancels waiters / closes subscriptions.
 
-## 5. Golden Fixtures (`crates/cua-devices/fixtures/`)
+## 5. Golden Fixtures (`divekit/crates/divekit-devices/fixtures/`)
 
-All golden JSON & binary artifacts are generated from real runtime/IPC/schema execution and verified by `crates/cua-devices/tests/runtime_contract.rs` and `apps/rust-cua/tests/wave0_shared_authority.rs`:
+All golden JSON & binary artifacts live in `divekit/crates/divekit-devices/fixtures/` and are verified by `divekit-devices/tests/runtime_contract.rs` (in `X-T-E-R/divekit`) and `tests/tool_projection.rs` + `apps/kiki-dive-cli/tests/wave0_shared_authority.rs` (in `X-T-E-R/kiki-dive`):
 
 - `handshake_ack.json` & `error_protocol_version_mismatch.json` (real `DeviceIpcServer`/`DeviceIpcClient`)
 - `snapshot_l0.json` & `watch_events.json` (real `DeviceRuntime` transitions)
@@ -119,4 +120,4 @@ All golden JSON & binary artifacts are generated from real runtime/IPC/schema ex
 - `action_receipts.json` (`not_dispatched_stale_observation`, `not_dispatched_epoch_revoked`, `executed_with_evidence`, `unknown_after_dispatch`)
 - `control_transitions.json` (`takeover_manual_lock`, `emergency_stop_latched`)
 - `screen_v2_header_32b.json` (hex + decoded struct for the 32-byte Big-Endian header)
-- `compact_six_tools_schema.json` (pure 4-device tools composed live with `deskdive::daemon::operator_{run,control}_tool_schema()`, 3 inline + 3 deferred, <= 16 KiB)
+- `compact_six_tools_schema.json` (pure 4-device tools from `divekit-tools` composed live with `kiki_dive_runtime::daemon::operator_{run,control}_tool_schema()`, 3 inline + 3 deferred, <= 16 KiB)

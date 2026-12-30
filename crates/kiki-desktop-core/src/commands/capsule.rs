@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use deskdive::config::{CapsuleAnchor, CapsuleStyle, UiSettings};
+use kiki_dive_runtime::config::{CapsuleAnchor, CapsuleStyle, UiSettings};
 
 use super::{DesktopAppState, change_config_core};
 use crate::{
@@ -212,7 +212,7 @@ pub async fn open_settings(
 
 #[cfg(test)]
 mod tests {
-    use deskdive::config::CapsulePosition;
+    use kiki_dive_runtime::config::CapsulePosition;
 
     use super::*;
     use crate::test_support::test_app;

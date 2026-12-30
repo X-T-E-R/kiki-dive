@@ -43,7 +43,7 @@ pub const HOST_DELIVERY_DISABLED_ENV: &str = "ZENPI_HOST_DELIVERY_DISABLED";
 
 /// Process-wide policy controlling how `dag_spawn` locates its headless worker
 /// executable. Standalone `zenpi` defaults to `CurrentExe`; embedded hosts such
-/// as `rust-cua.exe` call [`set_embedded_spawn_policy`] so `dag_spawn` never
+/// as `kikidive.exe` call [`set_embedded_spawn_policy`] so `dag_spawn` never
 /// accidentally launches the host GUI/daemon binary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DagSpawnPolicy {

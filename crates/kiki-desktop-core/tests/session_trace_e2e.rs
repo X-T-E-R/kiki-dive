@@ -14,7 +14,7 @@ use std::{
 };
 
 use base64::Engine as _;
-use deskdive::{
+use kiki_dive_runtime::{
     audio::AudioDuplexGate,
     config::{AppConfig as DeskAppConfig, EnvFileStore},
     control::{ControlConfig, ControlHandle, ControlRuntime},
@@ -37,7 +37,7 @@ use kiki_desktop_core::{
         rename_agent_session_in_dir, set_agent_session_archived_in_dir, set_agent_session_pinned_in_dir,
     },
 };
-use rust_cua::brain_run::{BrainConfig, ChatSessionHooks, execute_prompt_with_telemetry};
+use kiki_dive_cli::brain_run::{BrainConfig, ChatSessionHooks, execute_prompt_with_telemetry};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -162,7 +162,7 @@ impl LocalDaemonGuard {
     async fn start(app: &DeskAppConfig, desktop: Arc<dyn DesktopBackend>) -> Self {
         let env_dir = tempfile::tempdir().expect("env dir");
         let store = EnvFileStore::new(env_dir.path());
-        let models = deskdive::models::routing::build_models_for_app(app, &store)
+        let models = kiki_dive_runtime::models::routing::build_models_for_app(app, &store)
             .expect("build server models");
         let overlay: Arc<dyn Overlay> = Arc::new(NoopOverlay::new());
         let control = ControlHandle::start_with_runtime(
@@ -722,8 +722,10 @@ system_prompt = "你正在运行可观测端到端验证测试。"
             "rename_agent_session": renamed,
             "delete_agent_session": del,
         });
-        let contract_dir = Path::new(r"C:\Programs\AI\RustCUA\contracts");
-        std::fs::create_dir_all(contract_dir).expect("create contracts dir");
+        let contract_dir = std::env::var_os("KIKIDIVE_CONTRACTS_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("kiki-dive-contracts"));
+        std::fs::create_dir_all(&contract_dir).expect("create contracts dir");
         std::fs::write(
             contract_dir.join("session_trace_samples.json"),
             serde_json::to_string_pretty(&samples).expect("pretty samples json"),
@@ -845,7 +847,7 @@ fn compat_parse_all_real_historical_sessions_readonly() {
         parsed_count += 1;
 
         // F4 exact check: compute ground-truth finished - started per operation_id via native SessionStore
-        let store = cua_brain::zenpi_bridge::zenpi::session::SessionStore::open_existing(
+        let store = cua_brain::session_history::SessionJournalReader::open_existing(
             real_run_dir.join(&item.file_name),
         )
         .expect("open real historical session via zenpi");
@@ -963,7 +965,7 @@ fn compat_parse_all_real_historical_sessions_readonly() {
 
 #[test]
 fn s0_1_plain_jsonl_with_matching_prefix_is_never_listed_or_deleted() {
-    use cua_brain::zenpi_bridge::zenpi::session::SessionStore;
+    use cua_brain::session_history::SessionJournalWriter as SessionStore;
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let run_dir = tmp.path();
@@ -1036,9 +1038,10 @@ fn s0_2_read_media_uses_image_crate_for_png_and_jpeg_dimensions() {
 
 #[test]
 fn f1_active_writer_status_and_delete_protection_preserve_live_session() {
-    use cua_brain::zenpi_bridge::zenpi::{
-        core::{Turn, TurnRole},
-        session::{InterruptedOperation, OperationKind, OperationOutcome, SessionStore},
+    use cua_brain::session_history::{
+        JournalOperation as InterruptedOperation, JournalOperationKind as OperationKind,
+        JournalOperationOutcome as OperationOutcome, JournalTurn as Turn,
+        JournalTurnRole as TurnRole, SessionJournalWriter as SessionStore,
     };
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1114,7 +1117,7 @@ fn f1_active_writer_status_and_delete_protection_preserve_live_session() {
 
 #[test]
 fn f2_concurrent_sidecar_mutations_zero_loss_corrupt_guard_and_missing_rejected() {
-    use cua_brain::zenpi_bridge::zenpi::session::SessionStore;
+    use cua_brain::session_history::SessionJournalWriter as SessionStore;
     use std::sync::Arc;
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1199,9 +1202,8 @@ fn f2_concurrent_sidecar_mutations_zero_loss_corrupt_guard_and_missing_rejected(
 
 #[test]
 fn f5_reused_call_id_across_turns_attaches_each_frame_to_its_own_turn() {
-    use cua_brain::zenpi_bridge::zenpi::{
-        core::{Turn, TurnRole},
-        session::SessionStore,
+    use cua_brain::session_history::{
+        JournalTurn as Turn, JournalTurnRole as TurnRole, SessionJournalWriter as SessionStore,
     };
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1315,9 +1317,10 @@ fn f5_reused_call_id_across_turns_attaches_each_frame_to_its_own_turn() {
 
 #[test]
 fn f1_same_process_dual_writers_shared_lock_and_lock_cleanup() {
-    use cua_brain::zenpi_bridge::zenpi::{
-        core::{Turn, TurnRole},
-        session::{InterruptedOperation, OperationKind, OperationOutcome, SessionStore},
+    use cua_brain::session_history::{
+        JournalOperation as InterruptedOperation, JournalOperationKind as OperationKind,
+        JournalOperationOutcome as OperationOutcome, JournalTurn as Turn,
+        JournalTurnRole as TurnRole, SessionJournalWriter as SessionStore,
     };
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1384,9 +1387,10 @@ fn f1_same_process_dual_writers_shared_lock_and_lock_cleanup() {
 #[test]
 #[ignore]
 fn f1_cross_process_writer_child() {
-    use cua_brain::zenpi_bridge::zenpi::{
-        core::{Turn, TurnRole},
-        session::{InterruptedOperation, OperationKind, OperationOutcome, SessionStore},
+    use cua_brain::session_history::{
+        JournalOperation as InterruptedOperation, JournalOperationKind as OperationKind,
+        JournalOperationOutcome as OperationOutcome, JournalTurn as Turn,
+        JournalTurnRole as TurnRole, SessionJournalWriter as SessionStore,
     };
     use std::io::{BufRead, Write};
 
@@ -1430,7 +1434,7 @@ fn f1_cross_process_writer_child() {
 
 #[test]
 fn f1_cross_process_active_writer_status_and_delete_protection() {
-    use cua_brain::zenpi_bridge::zenpi::session::SessionStore;
+    use cua_brain::session_history::SessionJournalWriter as SessionStore;
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Command, Stdio};
 
@@ -1532,9 +1536,8 @@ fn f1_cross_process_active_writer_status_and_delete_protection() {
 
 #[test]
 fn f2_delete_rejects_corrupt_sidecar_before_touching_media_or_journal() {
-    use cua_brain::zenpi_bridge::zenpi::{
-        core::{Turn, TurnRole},
-        session::SessionStore,
+    use cua_brain::session_history::{
+        JournalTurn as Turn, JournalTurnRole as TurnRole, SessionJournalWriter as SessionStore,
     };
 
     let tmp = tempfile::tempdir().expect("tempdir");

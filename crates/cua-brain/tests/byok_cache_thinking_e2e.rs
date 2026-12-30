@@ -26,14 +26,15 @@ use cua_brain::thinking::{
     is_disabled_effort, resolve_adaptive_nonzero_wire_effort, route_supports_reasoning,
 };
 use cua_brain::zenpi_bridge::{
-    BackendRequestOverrides, MeteredVisionBackend, PendingVisionFrame, RequestRecord,
-    RequestTiming, TurnTimingSummary, VisionFrameSlot, VisionHistoryHysteresisPolicy,
-    build_zenpi_openai_backend_with_overrides, build_zenpi_openai_backend_with_thinking,
-    extract_request_record, latest_request_record_from_turns, summarize_request_timing,
+    BackendRequestOverrides, MeteredVisionBackend, PendingVisionFrame, TurnTimingSummary,
+    VisionFrameSlot, VisionHistoryHysteresisPolicy, build_zenpi_openai_backend_with_overrides,
+    build_zenpi_openai_backend_with_thinking, extract_request_record,
+    latest_request_record_from_turns, summarize_request_timing,
 };
 use serde_json::{Map, Value, json};
 use zenpi::backend::{Backend, CompletionRequest, RequestControl, RequestPurpose, RequestScope};
 use zenpi::core::{Turn, TurnRole};
+use zenpi::trajectory::{RequestRecord, RequestTiming};
 
 fn read_http_body(stream: &mut TcpStream) -> Value {
     let mut reader = BufReader::new(stream.try_clone().unwrap());

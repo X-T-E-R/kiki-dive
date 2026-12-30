@@ -5,7 +5,7 @@
 //! whole-body `wav` validation, and rejects JSON error bodies, empty streams,
 //! trailing odd PCM bytes, and oversize payloads.
 
-use cua_contract::TtsResponseFormat;
+use kiki_dive_contract::TtsResponseFormat;
 use futures::StreamExt;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use serde_json::json;
@@ -286,7 +286,7 @@ async fn run_request(
 mod tests {
     use super::*;
     use crate::models::tts::Synthesize;
-    use cua_contract::TtsBackendKind;
+    use kiki_dive_contract::TtsBackendKind;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio_util::sync::CancellationToken;

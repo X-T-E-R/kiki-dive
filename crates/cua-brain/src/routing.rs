@@ -7,7 +7,7 @@
 
 use std::{collections::BTreeMap, fs, path::Path, time::Duration};
 
-use cua_contract::Rect;
+use divekit_contract::Rect;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
@@ -721,9 +721,9 @@ fn credential_present_any_store(key_ref: &KeyRef) -> bool {
         .unwrap_or(false)
 }
 
-/// Default private credential file location (`~/.config/rust-cua/keys.env`).
+/// Default private credential file location (`~/.config/kikidive/keys.env`).
 pub fn key_ref_store_path() -> Option<std::path::PathBuf> {
-    std::env::home_dir().map(|home| home.join(".config").join("rust-cua").join("keys.env"))
+    std::env::home_dir().map(|home| home.join(".config").join("kikidive").join("keys.env"))
 }
 
 /// Resolve a credential reference against the default environment and file store.

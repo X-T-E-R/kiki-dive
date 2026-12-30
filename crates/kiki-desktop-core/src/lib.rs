@@ -153,7 +153,7 @@ pub fn init_desktop_logging(config_dir: &Path) -> PathBuf {
 pub fn run_as_worker(args: &[String]) -> Option<std::process::ExitCode> {
     if !args
         .get(1)
-        .is_some_and(|arg| rust_cua::skydive_cli::is_worker_bootstrap_arg(arg))
+        .is_some_and(|arg| kiki_dive_cli::skydive_cli::is_worker_bootstrap_arg(arg))
     {
         return None;
     }
@@ -163,7 +163,7 @@ pub fn run_as_worker(args: &[String]) -> Option<std::process::ExitCode> {
         .map_err(|err| err.to_string())
         .and_then(|runtime| {
             runtime
-                .block_on(rust_cua::skydive_cli::run_worker_main(&args[1..]))
+                .block_on(kiki_dive_cli::skydive_cli::run_worker_main(&args[1..]))
                 .map_err(|err| err.to_string())
         });
     Some(match worked {

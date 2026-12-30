@@ -2,7 +2,7 @@
 
 use std::fs;
 
-use deskdive::config::{SkydiveAccessMethod, SkydiveMediaMode};
+use kiki_dive_runtime::config::{SkydiveAccessMethod, SkydiveMediaMode};
 use serde::{Deserialize, Serialize};
 
 use super::{CONFIG_FILE_NAME, DesktopAppState, unix_millis, utc_now_iso8601};
@@ -435,7 +435,7 @@ pub async fn open_desktop_log_dir(state: &DesktopAppState) -> Result<(), String>
 mod tests {
     use std::path::PathBuf;
 
-    use deskdive::config::AppConfig;
+    use kiki_dive_runtime::config::AppConfig;
 
     use super::*;
     use crate::commands::save_secret_impl;

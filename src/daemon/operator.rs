@@ -1,6 +1,6 @@
 //! Kiki Dive Operator v1 protocol contracts, validation, JSON Schemas, and daemon runner boundary.
 //!
-//! Strictly gated behind `#[cfg(feature = "byok")]` so Form A (`deskdive --no-default-features`)
+//! Strictly gated behind `#[cfg(feature = "byok")]` so Form A (`kiki-dive-runtime --no-default-features`)
 //! carries zero Operator, model, or multi-surface protocol surface.
 
 use std::{
@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use cua_contract::strip_prefix_ascii_ci;
+use divekit_contract::strip_prefix_ascii_ci;
 use futures::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,34 @@ use crate::{
     config::AppConfig,
     daemon::{JobRef, SteerDelivery},
 };
+
+/// Compose the full 6-tool Kiki Dive manifest projection by combining the 4 pure
+/// device tools with caller-supplied authoritative Operator `parameters` schemas.
+#[must_use]
+pub fn compose_six_tool_projection(
+    operator_run_parameters: Value,
+    operator_control_parameters: Value,
+) -> Value {
+    let dive_run = json!({
+        "schemaVersion": 1,
+        "name": "dive_run",
+        "description": "Run or continue a bounded autonomous Operator task sharing the same physical device write arbiter.",
+        "parameters": operator_run_parameters,
+        "accesses": [{ "kind": "all" }],
+        "disclosure": "deferred"
+    });
+    let dive_control = json!({
+        "schemaVersion": 1,
+        "name": "dive_control",
+        "description": "Discover capabilities and topic docs (summary|models|targets|tools|schema), or inspect/wait/cancel Operator tasks and read chunked artifacts.",
+        "parameters": operator_control_parameters,
+        "accesses": [{ "kind": "all" }],
+        "disclosure": "deferred"
+    });
+    let mut projection = divekit_tools::compact_device_four_tool_projection();
+    projection.as_array_mut().expect("compact device tools are an array").extend([dive_run, dive_control]);
+    projection
+}
 
 /// Operator protocol version advertised in `DaemonStatus.operator_version`.
 /// Kept at `1` so existing v1 clients performing exact `== Some(1)` checks stay compatible;
@@ -351,6 +379,15 @@ pub enum OperatorResourceKey {
 }
 
 impl OperatorResourceKey {
+    /// The discovery group `browser` and the Ego tool IDs share one authority.
+    #[must_use]
+    pub fn for_browser_tool(tool: &str) -> Option<Self> {
+        match tool.trim().to_ascii_lowercase().as_str() {
+            "browser" | "ego" | "ego_browser" => Some(Self::EgoShared),
+            other => other.strip_prefix("ego:").map(|space| Self::EgoSpace(space.to_owned())),
+        }
+    }
+
     #[must_use]
     pub fn display_label(&self) -> String {
         match self {
@@ -364,26 +401,26 @@ impl OperatorResourceKey {
     }
 
     #[must_use]
-    pub fn to_physical_domain_key(&self) -> cua_contract::PhysicalDomainKey {
+    pub fn to_physical_domain_key(&self) -> divekit_contract::PhysicalDomainKey {
         match self {
-            Self::Local => cua_contract::PhysicalDomainKey::Local,
-            Self::Phone(serial) => cua_contract::PhysicalDomainKey::Phone(serial.clone()),
-            Self::Remote(id) => cua_contract::PhysicalDomainKey::Remote(id.clone()),
+            Self::Local => divekit_contract::PhysicalDomainKey::Local,
+            Self::Phone(serial) => divekit_contract::PhysicalDomainKey::Phone(serial.clone()),
+            Self::Remote(id) => divekit_contract::PhysicalDomainKey::Remote(id.clone()),
             Self::EgoSpace(space) => {
-                cua_contract::PhysicalDomainKey::Opaque(format!("ego:{space}"))
+                divekit_contract::PhysicalDomainKey::Opaque(format!("ego:{space}"))
             }
-            Self::EgoShared => cua_contract::PhysicalDomainKey::Opaque("ego:shared".to_owned()),
-            Self::Custom(id) => cua_contract::PhysicalDomainKey::Opaque(id.clone()),
+            Self::EgoShared => divekit_contract::PhysicalDomainKey::Opaque("ego:shared".to_owned()),
+            Self::Custom(id) => divekit_contract::PhysicalDomainKey::Opaque(id.clone()),
         }
     }
 
     #[must_use]
-    pub fn from_physical_domain_key(key: &cua_contract::PhysicalDomainKey) -> Self {
+    pub fn from_physical_domain_key(key: &divekit_contract::PhysicalDomainKey) -> Self {
         match key {
-            cua_contract::PhysicalDomainKey::Local => Self::Local,
-            cua_contract::PhysicalDomainKey::Phone(serial) => Self::Phone(serial.clone()),
-            cua_contract::PhysicalDomainKey::Remote(id) => Self::Remote(id.clone()),
-            cua_contract::PhysicalDomainKey::Opaque(id) => {
+            divekit_contract::PhysicalDomainKey::Local => Self::Local,
+            divekit_contract::PhysicalDomainKey::Phone(serial) => Self::Phone(serial.clone()),
+            divekit_contract::PhysicalDomainKey::Remote(id) => Self::Remote(id.clone()),
+            divekit_contract::PhysicalDomainKey::Opaque(id) => {
                 if id == "ego:shared" {
                     Self::EgoShared
                 } else if let Some(space) = id.strip_prefix("ego:") {
@@ -406,7 +443,7 @@ pub enum ResourceAccess {
     PassiveRead,
 }
 
-impl From<ResourceAccess> for cua_contract::DomainAccess {
+impl From<ResourceAccess> for divekit_contract::DomainAccess {
     fn from(value: ResourceAccess) -> Self {
         match value {
             ResourceAccess::Write => Self::Write,
@@ -423,8 +460,8 @@ pub struct ResourceReservation {
 
 impl ResourceReservation {
     #[must_use]
-    pub fn to_domain_reservation(&self) -> cua_contract::DomainReservation {
-        cua_contract::DomainReservation {
+    pub fn to_domain_reservation(&self) -> divekit_contract::DomainReservation {
+        divekit_contract::DomainReservation {
             key: self.key.to_physical_domain_key(),
             access: self.access.into(),
         }
@@ -446,10 +483,10 @@ pub fn canonical_resource_key_for_ref(raw: &str) -> OperatorResourceKey {
 
 /// Normalize any target or surface reference into ALL physical [`OperatorResourceKey`]s
 /// required for atomic write arbitration (delegating directly to
-/// [`cua_contract::canonical_domains_for_target`]).
+/// [`divekit_contract::canonical_domains_for_target`]).
 #[must_use]
 pub fn canonical_resource_keys_for_ref(raw: &str) -> Vec<OperatorResourceKey> {
-    cua_contract::canonical_domains_for_target(raw)
+    divekit_contract::canonical_domains_for_target(raw)
         .iter()
         .map(OperatorResourceKey::from_physical_domain_key)
         .collect()
@@ -1046,27 +1083,13 @@ impl OperatorTaskContract {
         }
         if let Some(tools) = &self.tools {
             for tool in tools {
-                let lower = tool.trim().to_ascii_lowercase();
-                if lower == "ego" || lower == "ego_browser" {
+                if let Some(key) = OperatorResourceKey::for_browser_tool(tool) {
                     let access = if allow_passive_share && self.mode == OperatorMode::Observe {
                         ResourceAccess::PassiveRead
                     } else {
                         ResourceAccess::Write
                     };
-                    raw.push(ResourceReservation {
-                        key: OperatorResourceKey::EgoShared,
-                        access,
-                    });
-                } else if let Some(space) = lower.strip_prefix("ego:") {
-                    let access = if allow_passive_share && self.mode == OperatorMode::Observe {
-                        ResourceAccess::PassiveRead
-                    } else {
-                        ResourceAccess::Write
-                    };
-                    raw.push(ResourceReservation {
-                        key: OperatorResourceKey::EgoSpace(space.to_owned()),
-                        access,
-                    });
+                    raw.push(ResourceReservation { key, access });
                 }
             }
         }
@@ -2646,7 +2669,7 @@ pub struct OperatorPreparedRun {
     pub effective_timeout_ms: Option<u64>,
 }
 
-/// Narrow execution hook injected into [`crate::daemon::DaemonServer`] by Form B (`apps/rust-cua`).
+/// Narrow execution hook injected into [`crate::daemon::DaemonServer`] by Form B (`apps/kiki-dive-cli`).
 pub trait OperatorRunner: Send + Sync {
     /// Resolve dynamic target aliases (such as `phone:auto` -> concrete online serial)
     /// outside the daemon concurrency lock before atomic multi-resource reservation.

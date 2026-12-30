@@ -1190,6 +1190,16 @@ impl Surfaces for Windows {
     }
 
     fn set_visibility_hook(&mut self, hook: HideHook) -> Result<(), OverlayError> {
+        #[cfg(test)]
+        {
+            *capture_tests::LAST_HUD.lock().unwrap() = Some(capture_tests::HudWindows {
+                canvas: self.canvas.window,
+                pill: self.pill.window,
+                panel: Some(self.panel.window),
+                composited: self.compositor,
+                hook: hook.clone(),
+            });
+        }
         self.registration = Some(HudRegistration::new(
             self.screen,
             self.root,
@@ -1480,6 +1490,9 @@ impl Windows {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod capture_tests;
 
 #[cfg(test)]
 mod tests {

@@ -13,11 +13,11 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use cua_contract::{ExecutionMode, MonitorInfo, Rect};
-use deskdive::{
+use divekit_contract::{ExecutionMode, MonitorInfo, Rect};
+use divekit_desktop::{CoreDaemonServer, spawn_core_ipc_server};
+use kiki_dive_runtime::{
     config::{SkydiveAccessMethod, SkydiveCursorSpeed, SkydiveMediaMode},
     control::core_runtime::{CoreControlConfig, CoreControlHandle},
-    daemon::{CoreDaemonServer, spawn_core_ipc_server},
     desktop::FakeDesktop,
 };
 use kiki_desktop_core::{

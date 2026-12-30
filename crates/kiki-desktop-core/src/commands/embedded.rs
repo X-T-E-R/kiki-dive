@@ -2,7 +2,7 @@
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use deskdive::{
+use kiki_dive_runtime::{
     control::ControlError,
     daemon::{
         DaemonIpc, DaemonServer,
@@ -11,7 +11,7 @@ use deskdive::{
     desktop::{DesktopBackend, DesktopError, FakeDesktop},
     overlay::HudOptions,
 };
-use rust_cua::{
+use kiki_dive_cli::{
     resident_daemon::{Backends, MountedDeviceIpc, launch_resident_with_host, spawn_resident_ipc_servers},
 };
 use tokio_util::sync::CancellationToken;
@@ -273,7 +273,7 @@ impl DesktopAppState {
         )
         .await
         .map_err(|err| StartFailure::new(&*err))?;
-        server.set_host_identity(rust_cua::resident_daemon::host_identity_with_version(
+        server.set_host_identity(kiki_dive_cli::resident_daemon::host_identity_with_version(
             "desktop_gui",
             env!("CARGO_PKG_VERSION"),
         ));
@@ -368,8 +368,8 @@ impl DesktopAppState {
 mod tests {
     use std::sync::atomic::Ordering::SeqCst;
 
-    use cua_contract::MicMode;
-    use deskdive::{
+    use kiki_dive_contract::MicMode;
+    use kiki_dive_runtime::{
         audio::AudioDuplexGate,
         daemon::ipc::{IpcRequest, IpcResponse},
     };
@@ -461,35 +461,35 @@ mod tests {
         // and external-style audio gate mute/PTT synchronization.
         let clear_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         struct CountingCanvasOverlay {
-            inner: deskdive::overlay::NoopOverlay,
+            inner: kiki_dive_runtime::overlay::NoopOverlay,
             clears: Arc<std::sync::atomic::AtomicUsize>,
         }
-        impl deskdive::overlay::Overlay for CountingCanvasOverlay {
-            fn presentation_slot(&self) -> &deskdive::overlay::PresentationSlot {
+        impl kiki_dive_runtime::overlay::Overlay for CountingCanvasOverlay {
+            fn presentation_slot(&self) -> &kiki_dive_runtime::overlay::PresentationSlot {
                 self.inner.presentation_slot()
             }
             fn present(
                 &self,
-                scene: deskdive::overlay::Scene,
-            ) -> deskdive::overlay::BoxFuture<'_, Result<(), deskdive::overlay::OverlayError>> {
+                scene: kiki_dive_runtime::overlay::Scene,
+            ) -> kiki_dive_runtime::overlay::BoxFuture<'_, Result<(), kiki_dive_runtime::overlay::OverlayError>> {
                 self.inner.present(scene)
             }
             fn events(
                 &self,
-            ) -> deskdive::overlay::BoxStream<
+            ) -> kiki_dive_runtime::overlay::BoxStream<
                 'static,
-                Result<deskdive::overlay::OverlayEvent, deskdive::overlay::OverlayError>,
+                Result<kiki_dive_runtime::overlay::OverlayEvent, kiki_dive_runtime::overlay::OverlayError>,
             > {
                 self.inner.events()
             }
             fn hide_for_capture(
                 &self,
-            ) -> deskdive::overlay::BoxFuture<'_, Result<(), deskdive::overlay::OverlayError>> {
+            ) -> kiki_dive_runtime::overlay::BoxFuture<'_, Result<(), kiki_dive_runtime::overlay::OverlayError>> {
                 self.inner.hide_for_capture()
             }
             fn restore_after_capture(
                 &self,
-            ) -> deskdive::overlay::BoxFuture<'_, Result<(), deskdive::overlay::OverlayError>> {
+            ) -> kiki_dive_runtime::overlay::BoxFuture<'_, Result<(), kiki_dive_runtime::overlay::OverlayError>> {
                 self.inner.restore_after_capture()
             }
             fn supports_skydive_canvas(&self) -> bool {
@@ -497,7 +497,7 @@ mod tests {
             }
             fn clear_skydive_canvas(
                 &self,
-            ) -> deskdive::overlay::BoxFuture<'_, Result<(), deskdive::overlay::OverlayError>> {
+            ) -> kiki_dive_runtime::overlay::BoxFuture<'_, Result<(), kiki_dive_runtime::overlay::OverlayError>> {
                 let c = Arc::clone(&self.clears);
                 Box::pin(async move {
                     c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -505,8 +505,8 @@ mod tests {
                 })
             }
         }
-        let live_overlay: Arc<dyn deskdive::overlay::Overlay> = Arc::new(CountingCanvasOverlay {
-            inner: deskdive::overlay::NoopOverlay::default(),
+        let live_overlay: Arc<dyn kiki_dive_runtime::overlay::Overlay> = Arc::new(CountingCanvasOverlay {
+            inner: kiki_dive_runtime::overlay::NoopOverlay::default(),
             clears: Arc::clone(&clear_count),
         });
         let ext_gate = AudioDuplexGate::new();
@@ -728,7 +728,7 @@ mod tests {
         assert!(started, "first ensure must spawn embedded daemon");
 
         // Independent external client verifies Status advertises Operator v2, host metadata,
-        // and the live cua-devices sub-endpoint.
+        // and the live divekit-devices sub-endpoint.
         let main_client = LocalIpcClient::new(state.ipc_endpoint.clone()).with_timeout(Duration::from_secs(3));
         let status = match main_client.request(IpcRequest::Status).await.expect("status ipc") {
             IpcResponse::Status(s) => s,
@@ -747,7 +747,7 @@ mod tests {
         assert_eq!(
             status.build_version.as_deref(),
             Some(env!("CARGO_PKG_VERSION")),
-            "desktop GUI embedded daemon must advertise desktop host version (0.6.0), not rust-cua crate version"
+            "desktop GUI embedded daemon must advertise desktop host version (0.6.0), not kikidive crate version"
         );
         assert_eq!(status.build_version.as_deref(), Some("0.6.0"));
         let device_ep = status
@@ -757,7 +757,7 @@ mod tests {
         assert!(!device_ep.is_empty());
         assert_eq!(
             status.device_protocol_version,
-            Some(rust_cua::cua_devices::DEVICE_IPC_PROTOCOL_VERSION)
+            Some(divekit_devices::DEVICE_IPC_PROTOCOL_VERSION)
         );
 
         let runtime_file = tmp.path().join("run").join("device-ipc.runtime.json");
@@ -767,15 +767,15 @@ mod tests {
         );
 
         // Connect an independent DeviceIpcClient to the advertised sub-endpoint, handshake, and fetch snapshot.
-        let device_client = rust_cua::cua_devices::DeviceIpcClient::new(PathBuf::from(&device_ep))
+        let device_client = divekit_devices::DeviceIpcClient::new(PathBuf::from(&device_ep))
             .with_timeout(Duration::from_secs(3));
         let ack = device_client
             .handshake("kiki-desktop-core-embedded-test", Vec::new())
             .await
             .expect("device IPC handshake must succeed");
-        assert_eq!(ack.protocol_version, rust_cua::cua_devices::DEVICE_IPC_PROTOCOL_VERSION);
+        assert_eq!(ack.protocol_version, divekit_devices::DEVICE_IPC_PROTOCOL_VERSION);
         let snap = device_client
-            .snapshot(rust_cua::cua_devices::CatalogScope::default())
+            .snapshot(divekit_devices::CatalogScope::default())
             .await
             .expect("device IPC snapshot must succeed");
         assert!(

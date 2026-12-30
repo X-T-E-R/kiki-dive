@@ -18,7 +18,7 @@ use std::{
 };
 
 use common::run_alone;
-use cua_contract::{
+use kiki_dive_contract::{
     TtsBackendKind,
     voice_hub::{
         CancelVoiceOperationRequest, CustomProviderKind, GetVoiceDefinitionRequest,
@@ -31,7 +31,7 @@ use cua_contract::{
     },
 };
 use daemon::launch_embedded_daemon;
-use deskdive::{
+use kiki_dive_runtime::{
     audio::{AudioBackend, AudioError},
     config::AppConfig,
     daemon::{IpcRequest, IpcResponse, LocalIpcClient, ipc::spawn_ipc_server},
@@ -74,7 +74,7 @@ async fn poll_operation_terminal(
     state: &DesktopAppState,
     operation_id: &str,
     max_wait: Duration,
-) -> cua_contract::voice_hub::VoiceOperation {
+) -> kiki_dive_contract::voice_hub::VoiceOperation {
     let deadline = Instant::now() + max_wait;
     loop {
         let op = get_voice_operation_impl(
@@ -409,7 +409,7 @@ with wave.open(out, 'wb') as w:
     let started = test_custom_voice_provider_impl(
         &state,
         None,
-        cua_contract::voice_hub::TestCustomVoiceProviderRequest {
+        kiki_dive_contract::voice_hub::TestCustomVoiceProviderRequest {
             request_id: "draft-req-1".to_owned(),
             slot: VoiceSlot::Tts,
             draft: Some(draft),
@@ -456,7 +456,7 @@ with wave.open(out, 'wb') as w:
     let slow_op = test_custom_voice_provider_impl(
         &state,
         None,
-        cua_contract::voice_hub::TestCustomVoiceProviderRequest {
+        kiki_dive_contract::voice_hub::TestCustomVoiceProviderRequest {
             request_id: "draft-req-slow".to_owned(),
             slot: VoiceSlot::Asr,
             draft: Some(slow_draft),
@@ -508,7 +508,7 @@ async fn live_daemon_ipc_voice_apply_residency_event_stream_and_saved_profile_se
     // not until then.
     let ipc = LocalIpcClient::new(state.ipc_endpoint.clone()).with_timeout(Duration::from_secs(5));
     let capabilities = async || {
-        match deskdive::daemon::DaemonIpc::request(&ipc, IpcRequest::VoiceInspect)
+        match kiki_dive_runtime::daemon::DaemonIpc::request(&ipc, IpcRequest::VoiceInspect)
             .await
             .expect("VoiceInspect IPC")
         {
@@ -638,7 +638,7 @@ async fn live_daemon_ipc_voice_apply_residency_event_stream_and_saved_profile_se
     let test_op = test_custom_voice_provider_impl(
         &state,
         None,
-        cua_contract::voice_hub::TestCustomVoiceProviderRequest {
+        kiki_dive_contract::voice_hub::TestCustomVoiceProviderRequest {
             request_id: "ipc-self-test-1".to_owned(),
             slot: VoiceSlot::Asr,
             draft: None,
@@ -849,8 +849,8 @@ async fn r2_b0_4_b5_4_b5_2_cross_page_save_distinct_ids_and_voicehub_zero_timeou
 
 #[tokio::test]
 async fn r2_b0_1_b0_2_b0_3_b5_1_skydive_routing_single_owner_sanitized_broadcast_and_unload() {
-    use deskdive::audio::AudioDuplexGate;
-    use deskdive::models::voice::{VoiceRuntime, receipts::write_receipt_atomic};
+    use kiki_dive_runtime::audio::AudioDuplexGate;
+    use kiki_dive_runtime::models::voice::{VoiceRuntime, receipts::write_receipt_atomic};
     use kiki_desktop_core::{
         commands::{ActiveEngineChannel, ActiveEngineSession},
         voice_commands::fetch_voice_state,
@@ -991,7 +991,7 @@ async fn r2_b0_1_b0_2_b0_3_b5_1_skydive_routing_single_owner_sanitized_broadcast
     let op = test_custom_voice_provider_impl(
         &state,
         None,
-        cua_contract::voice_hub::TestCustomVoiceProviderRequest {
+        kiki_dive_contract::voice_hub::TestCustomVoiceProviderRequest {
             request_id: "req-b51-401".to_owned(),
             slot: VoiceSlot::Asr,
             draft: Some(draft_401),
@@ -1029,7 +1029,7 @@ async fn r2_b0_1_b0_2_b0_3_b5_1_skydive_routing_single_owner_sanitized_broadcast
     );
 
     // 3. B0-3: Authoritative initial power On, stale revision conflict, corrupt package revert.
-    let mut cfg = deskdive::config::VoiceConfig::default();
+    let mut cfg = kiki_dive_runtime::config::VoiceConfig::default();
     cfg.selection_revision = 5;
     let rt_on = VoiceRuntime::new_with_power(
         tmp.path().to_path_buf(),
@@ -1042,7 +1042,7 @@ async fn r2_b0_1_b0_2_b0_3_b5_1_skydive_routing_single_owner_sanitized_broadcast
 
     // Stale selectionRevision < 5 must return selection_conflict.
     let stale_err = rt_on
-        .apply_selection(cua_contract::voice_hub::DaemonVoiceApplyPayload {
+        .apply_selection(kiki_dive_contract::voice_hub::DaemonVoiceApplyPayload {
             config_dir_id: "test".to_owned(),
             session_epoch: 1,
             selection_revision: 3,
@@ -1057,7 +1057,7 @@ async fn r2_b0_1_b0_2_b0_3_b5_1_skydive_routing_single_owner_sanitized_broadcast
 
     // Make the engine's own voice active first, then attempt corrupt ONNX package while On -> Reverted!
     let ok_sel = rt_on
-        .apply_selection(cua_contract::voice_hub::DaemonVoiceApplyPayload {
+        .apply_selection(kiki_dive_contract::voice_hub::DaemonVoiceApplyPayload {
             config_dir_id: "test".to_owned(),
             session_epoch: 1,
             selection_revision: 6,
@@ -1074,7 +1074,7 @@ async fn r2_b0_1_b0_2_b0_3_b5_1_skydive_routing_single_owner_sanitized_broadcast
     std::fs::create_dir_all(&corrupt_dir).unwrap();
     std::fs::write(corrupt_dir.join("model.onnx"), b"NOT_A_VALID_ONNX_FILE_AT_ALL").unwrap();
     std::fs::write(corrupt_dir.join("tokens.txt"), b"a 1\n").unwrap();
-    let corrupt_pkg = cua_contract::voice_hub::PackageRef {
+    let corrupt_pkg = kiki_dive_contract::voice_hub::PackageRef {
         id: "corrupt-tts".to_owned(),
         revision: "v1".to_owned(),
         package_key: "default".to_owned(),
@@ -1083,21 +1083,21 @@ async fn r2_b0_1_b0_2_b0_3_b5_1_skydive_routing_single_owner_sanitized_broadcast
     let mut layout = BTreeMap::new();
     layout.insert(
         "model".to_owned(),
-        cua_contract::voice_hub::LayoutEntry::Single("model.onnx".to_owned()),
+        kiki_dive_contract::voice_hub::LayoutEntry::Single("model.onnx".to_owned()),
     );
     layout.insert(
         "tokens".to_owned(),
-        cua_contract::voice_hub::LayoutEntry::Single("tokens.txt".to_owned()),
+        kiki_dive_contract::voice_hub::LayoutEntry::Single("tokens.txt".to_owned()),
     );
     write_receipt_atomic(
         tmp.path(),
-        &cua_contract::voice_hub::InstalledPackageReceipt {
+        &kiki_dive_contract::voice_hub::InstalledPackageReceipt {
             package: corrupt_pkg.clone(),
             engine: "sherpa".to_owned(),
-            kind: cua_contract::voice_hub::CatalogEntryKind::Tts,
+            kind: kiki_dive_contract::voice_hub::CatalogEntryKind::Tts,
             name: "Corrupt TTS".to_owned(),
-            ownership: cua_contract::voice_hub::PackageOwnership::Managed,
-            verification_level: cua_contract::voice_hub::VerificationLevel::UpstreamDigest,
+            ownership: kiki_dive_contract::voice_hub::PackageOwnership::Managed,
+            verification_level: kiki_dive_contract::voice_hub::VerificationLevel::UpstreamDigest,
             installed_at_ms: 0,
             root_path: corrupt_dir.to_string_lossy().into_owned(),
             total_bytes: 32,
@@ -1116,7 +1116,7 @@ async fn r2_b0_1_b0_2_b0_3_b5_1_skydive_routing_single_owner_sanitized_broadcast
     .unwrap();
 
     let bad_sel = rt_on
-        .apply_selection(cua_contract::voice_hub::DaemonVoiceApplyPayload {
+        .apply_selection(kiki_dive_contract::voice_hub::DaemonVoiceApplyPayload {
             config_dir_id: "test".to_owned(),
             session_epoch: 1,
             selection_revision: 7,
@@ -1200,7 +1200,7 @@ impl AudioBackend for CountingSpeechAudioBackend {
         use futures::StreamExt as _;
         self.open_count
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let speech = deskdive::models::voice::audio_norm::builtin_asr_probe_pcm_16k();
+        let speech = kiki_dive_runtime::models::voice::audio_norm::builtin_asr_probe_pcm_16k();
         let silence = vec![0i16; 16_000];
         let mut chunks: Vec<Result<Pcm, AudioError>> = speech
             .chunks(320)
@@ -1270,7 +1270,7 @@ async fn b0_1_b0_3_embedded_skydive_hot_switch_provider_a_to_b_and_unload_resume
     });
 
     let mut cfg = AppConfig::default();
-    cfg.audio_input.mic_mode = Some(cua_contract::MicMode::Continuous);
+    cfg.audio_input.mic_mode = Some(kiki_dive_contract::MicMode::Continuous);
     state.save_config(&cfg).expect("save initial config");
     let power = &state.assistant_power;
     power.sync_preferences_from_config(&cfg, false);
@@ -1313,7 +1313,7 @@ async fn b0_1_b0_3_embedded_skydive_hot_switch_provider_a_to_b_and_unload_resume
         .embedded_voice_runtime()
         .expect("embedded voice runtime");
     let gate = state.shared_duplex_gate().expect("shared duplex gate");
-    let session_gate = Arc::new(deskdive::audio::AudioDuplexGate::new());
+    let session_gate = Arc::new(kiki_dive_runtime::audio::AudioDuplexGate::new());
     session_gate.set_authorizations(true, true, false);
     let (sd_tx, _sd_rx) = tokio::sync::mpsc::unbounded_channel();
     {
@@ -1334,11 +1334,11 @@ async fn b0_1_b0_3_embedded_skydive_hot_switch_provider_a_to_b_and_unload_resume
     let mut speech_rx = voice_rt.subscribe_speech_final();
 
     // 1. Power On in SkyDive mode with default EngineAudio: raw mic allowed, controlled listener off.
-    let resp = deskdive::daemon::DaemonIpc::request(
+    let resp = kiki_dive_runtime::daemon::DaemonIpc::request(
         &ipc,
         IpcRequest::SetAssistantPower {
             active: true,
-            mic_mode: Some(cua_contract::MicMode::Continuous),
+            mic_mode: Some(kiki_dive_contract::MicMode::Continuous),
             system_audio: Some(false),
             enable_byok_background: Some(false),
         },
@@ -1364,7 +1364,7 @@ async fn b0_1_b0_3_embedded_skydive_hot_switch_provider_a_to_b_and_unload_resume
             binding: VoiceBinding::Profile {
                 profile_id: "prov-a".to_owned(),
             },
-            mic_route: Some(cua_contract::voice_hub::MicRoute::SpeechText),
+            mic_route: Some(kiki_dive_contract::voice_hub::MicRoute::SpeechText),
             expected_selection_revision: 0,
             request_id: "req-sel-a".to_owned(),
         },
@@ -1403,7 +1403,7 @@ async fn b0_1_b0_3_embedded_skydive_hot_switch_provider_a_to_b_and_unload_resume
             binding: VoiceBinding::Profile {
                 profile_id: "prov-b".to_owned(),
             },
-            mic_route: Some(cua_contract::voice_hub::MicRoute::SpeechText),
+            mic_route: Some(kiki_dive_contract::voice_hub::MicRoute::SpeechText),
             expected_selection_revision: sel_a.selection_revision,
             request_id: "req-sel-b".to_owned(),
         },
@@ -1548,7 +1548,7 @@ async fn b0_1_b0_3_embedded_skydive_hot_switch_provider_a_to_b_and_unload_resume
             scope: VoiceScope::Skydive,
             slot: VoiceSlot::Asr,
             binding: VoiceBinding::NativeEngine,
-            mic_route: Some(cua_contract::voice_hub::MicRoute::EngineAudio),
+            mic_route: Some(kiki_dive_contract::voice_hub::MicRoute::EngineAudio),
             expected_selection_revision: sel_b.selection_revision,
             request_id: "req-sel-native".to_owned(),
         },
@@ -1688,8 +1688,8 @@ async fn b0_1_chat_speech_text_bridge_delivers_once_and_handles_idle_first_turn_
         return run_alone(name, &vars);
     };
     let wake_log_path = PathBuf::from(worker_dir).join("wake_log.txt");
-    use cua_contract::MicMode;
-    use deskdive::config::{ProviderConfig, RoleRoute};
+    use kiki_dive_contract::MicMode;
+    use kiki_dive_runtime::config::{ProviderConfig, RoleRoute};
     use kiki_desktop_core::commands::{
         EmbeddedDaemonHandle, VoiceSpeechBridgeHost, spawn_voice_speech_final_bridge_with_host,
     };
@@ -1858,11 +1858,11 @@ async fn b0_1_chat_speech_text_bridge_delivers_once_and_handles_idle_first_turn_
     //    filtered out (never forwarded); addressed speech ("kiki 打开设置") strips the wake word
     //    and forwards "打开设置".
     let install_wake_pkg = |id: &str, file_name: &str| {
-        use cua_contract::voice_hub::{
+        use kiki_dive_contract::voice_hub::{
             CatalogEntryKind, InstalledPackageReceipt, LayoutEntry, PackageOwnership, PackageRef,
             VerificationLevel,
         };
-        use deskdive::models::voice::receipts::write_receipt_atomic;
+        use kiki_dive_runtime::models::voice::receipts::write_receipt_atomic;
         let pkg_dir = tmp.path().join(id.replace(':', "_"));
         std::fs::create_dir_all(&pkg_dir).unwrap();
         std::fs::write(pkg_dir.join(file_name), b"GGUF_MOCK_WAKE").unwrap();
@@ -1915,7 +1915,7 @@ async fn b0_1_chat_speech_text_bridge_delivers_once_and_handles_idle_first_turn_
                 runtime: None,
                 options: BTreeMap::new(),
             },
-            mic_route: Some(cua_contract::voice_hub::MicRoute::SpeechText),
+            mic_route: Some(kiki_dive_contract::voice_hub::MicRoute::SpeechText),
             expected_selection_revision: 0,
             request_id: "req-chat-unaddressed".to_owned(),
         },
@@ -1928,7 +1928,7 @@ async fn b0_1_chat_speech_text_bridge_delivers_once_and_handles_idle_first_turn_
     let mut wake_rx = voice_rt.subscribe_speech_final();
 
     let ipc = LocalIpcClient::new(state.ipc_endpoint.clone()).with_timeout(Duration::from_secs(5));
-    let resp = deskdive::daemon::DaemonIpc::request(
+    let resp = kiki_dive_runtime::daemon::DaemonIpc::request(
         &ipc,
         IpcRequest::SetAssistantPower {
             active: true,
@@ -1977,7 +1977,7 @@ async fn b0_1_chat_speech_text_bridge_delivers_once_and_handles_idle_first_turn_
                 runtime: None,
                 options: BTreeMap::new(),
             },
-            mic_route: Some(cua_contract::voice_hub::MicRoute::SpeechText),
+            mic_route: Some(kiki_dive_contract::voice_hub::MicRoute::SpeechText),
             expected_selection_revision: sel_unaddressed.selection_revision,
             request_id: "req-chat-addressed".to_owned(),
         },
@@ -2113,8 +2113,8 @@ async fn b0_1_chat_speech_text_bridge_delivers_once_and_handles_idle_first_turn_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn b0_1_chat_speech_text_bridge_coalesces_voice_asr_steer_and_resumes_bound_journal_after_stop() {
-    use cua_contract::MicMode;
-    use deskdive::config::{ProviderConfig, RoleRoute};
+    use kiki_dive_contract::MicMode;
+    use kiki_dive_runtime::config::{ProviderConfig, RoleRoute};
     use kiki_desktop_core::{
         assistant_power::{AssistantEngineKind, AssistantPowerState},
         commands::{
@@ -2620,11 +2620,11 @@ async fn b0_4_unrelated_changes_keep_voice_choice_and_switching_source_takes_eff
             profile_id: "my-tts".to_owned(),
         },
     );
-    seeded.delivery.tts = Some(cua_contract::delivery::TtsPatch {
+    seeded.delivery.tts = Some(kiki_dive_contract::delivery::TtsPatch {
         backend: Some(TtsBackendKind::VoiceHub),
         ..Default::default()
     });
-    seeded.routing.speech = deskdive::config::RoleRoute::Named("voice-hub".to_owned());
+    seeded.routing.speech = kiki_dive_runtime::config::RoleRoute::Named("voice-hub".to_owned());
     state.save_config(&seeded).expect("seed");
 
     // Another page changes its own field: the voice choice stays.
@@ -2645,7 +2645,7 @@ async fn b0_4_unrelated_changes_keep_voice_choice_and_switching_source_takes_eff
     change_config_core(&state, |cfg| {
         cfg.delivery.tts.get_or_insert_with(Default::default).backend =
             Some(TtsBackendKind::Disabled);
-        cfg.routing.speech = deskdive::config::RoleRoute::Named("disabled".to_owned());
+        cfg.routing.speech = kiki_dive_runtime::config::RoleRoute::Named("disabled".to_owned());
         Ok(())
     })
     .expect("turn speech off");
@@ -2678,7 +2678,7 @@ async fn turning_off_the_only_voice_choice_is_saved() {
         VoiceSlot::Tts,
         VoiceBinding::SystemVoice { voice: None },
     );
-    seeded.delivery.tts = Some(cua_contract::delivery::TtsPatch {
+    seeded.delivery.tts = Some(kiki_dive_contract::delivery::TtsPatch {
         backend: Some(TtsBackendKind::Winrt),
         ..Default::default()
     });
@@ -2686,7 +2686,7 @@ async fn turning_off_the_only_voice_choice_is_saved() {
 
     // Without its one binding, [voice] is back at its defaults.
     change_config_core(&state, |cfg| {
-        cfg.voice = deskdive::config::VoiceConfig::default();
+        cfg.voice = kiki_dive_runtime::config::VoiceConfig::default();
         cfg.delivery.tts.get_or_insert_with(Default::default).backend =
             Some(TtsBackendKind::Disabled);
         Ok(())
@@ -2694,7 +2694,7 @@ async fn turning_off_the_only_voice_choice_is_saved() {
     .expect("turn speech off");
 
     let saved = state.load_config_checked().0;
-    assert_eq!(saved.voice, deskdive::config::VoiceConfig::default());
+    assert_eq!(saved.voice, kiki_dive_runtime::config::VoiceConfig::default());
     assert_eq!(
         saved.delivery.tts.and_then(|tts| tts.backend),
         Some(TtsBackendKind::Disabled)
@@ -2706,8 +2706,8 @@ async fn switching_what_hears_the_user_takes_effect_while_listening() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use cua_brain::key_ref::KeyRef;
-    use cua_contract::voice_hub::MicRoute;
-    use deskdive::config::ProviderConfig;
+    use kiki_dive_contract::voice_hub::MicRoute;
+    use kiki_dive_runtime::config::ProviderConfig;
     use kiki_desktop_core::{
         commands::EmbeddedDaemonHandle,
         host::DesktopApp,
@@ -2739,7 +2739,7 @@ async fn switching_what_hears_the_user_takes_effect_while_listening() {
     let mut state = DesktopAppState::with_config_dir(tmp.path().to_path_buf());
     state.auto_spawn_embedded_daemon = false;
     let mut cfg = AppConfig::default();
-    cfg.audio_input.mic_mode = Some(cua_contract::MicMode::Continuous);
+    cfg.audio_input.mic_mode = Some(kiki_dive_contract::MicMode::Continuous);
     cfg.providers.insert(
         "service".to_owned(),
         ProviderConfig {
@@ -2784,7 +2784,7 @@ async fn switching_what_hears_the_user_takes_effect_while_listening() {
     )
     .expect("save provider");
     server
-        .set_assistant_power(true, Some(cua_contract::MicMode::Continuous), Some(false), true)
+        .set_assistant_power(true, Some(kiki_dive_contract::MicMode::Continuous), Some(false), true)
         .await
         .expect("power on");
 
@@ -2874,11 +2874,11 @@ async fn switching_what_hears_the_user_takes_effect_while_listening() {
 
 #[tokio::test]
 async fn b0_3_slow_trial_load_disconnect_cancels_without_late_commit_or_disk_divergence() {
-    use cua_contract::voice_hub::{
+    use kiki_dive_contract::voice_hub::{
         CatalogEntryKind, DaemonVoiceApplyPayload, InstalledPackageReceipt, LayoutEntry,
         PackageOwnership, PackageRef, VerificationLevel,
     };
-    use deskdive::models::voice::receipts::write_receipt_atomic;
+    use kiki_dive_runtime::models::voice::receipts::write_receipt_atomic;
     use kiki_desktop_core::commands::EmbeddedDaemonHandle;
 
     let tmp = TempDir::new().expect("tempdir");
@@ -3122,7 +3122,7 @@ fn main() {
     state_raw.auto_spawn_embedded_daemon = false;
     let state = Arc::new(state_raw);
     let mut cfg = AppConfig::default();
-    cfg.audio_input.mic_mode = Some(cua_contract::MicMode::Continuous);
+    cfg.audio_input.mic_mode = Some(kiki_dive_contract::MicMode::Continuous);
     state.save_config(&cfg).expect("save config");
 
     let mock_cfg_path = runtime_dir.join("mock_ac.cfg");
@@ -3149,11 +3149,11 @@ fn main() {
     }
 
     let ipc = LocalIpcClient::new(state.ipc_endpoint.clone()).with_timeout(Duration::from_secs(5));
-    let on_resp = deskdive::daemon::DaemonIpc::request(
+    let on_resp = kiki_dive_runtime::daemon::DaemonIpc::request(
         &ipc,
         IpcRequest::SetAssistantPower {
             active: true,
-            mic_mode: Some(cua_contract::MicMode::Continuous),
+            mic_mode: Some(kiki_dive_contract::MicMode::Continuous),
             system_audio: Some(false),
             enable_byok_background: Some(false),
         },
@@ -3185,7 +3185,7 @@ fn main() {
     //    well before the 2500ms startup completes.
     let short_ipc =
         LocalIpcClient::new(state.ipc_endpoint.clone()).with_timeout(Duration::from_millis(700));
-    let timed_out = deskdive::daemon::DaemonIpc::request(
+    let timed_out = kiki_dive_runtime::daemon::DaemonIpc::request(
         &short_ipc,
         IpcRequest::VoiceApply(DaemonVoiceApplyPayload {
             config_dir_id: tmp.path().to_string_lossy().into_owned(),
@@ -3215,7 +3215,7 @@ fn main() {
     // Wait past the 2500ms slow server startup window and independently inspect daemon + disk:
     // daemon MUST have cancelled the trial load on disconnect and NEVER late-committed rev+1.
     tokio::time::sleep(Duration::from_millis(3200)).await;
-    let inspected = deskdive::daemon::DaemonIpc::request(&ipc, IpcRequest::VoiceInspect)
+    let inspected = kiki_dive_runtime::daemon::DaemonIpc::request(&ipc, IpcRequest::VoiceInspect)
         .await
         .expect("inspect after slow disconnect");
     let IpcResponse::VoiceState(snapshot) = inspected else {
@@ -3291,16 +3291,16 @@ fn main() {
 
     assert_eq!(
         state.load_config_checked().0.audio_input.mic_mode,
-        Some(cua_contract::MicMode::Continuous)
+        Some(kiki_dive_contract::MicMode::Continuous)
     );
     change_config_core(&state, |cfg| {
-        cfg.audio_input.mic_mode = Some(cua_contract::MicMode::Off);
+        cfg.audio_input.mic_mode = Some(kiki_dive_contract::MicMode::Off);
         Ok(())
     })
     .expect("concurrent mic Off save");
     assert_eq!(
         state.load_config_checked().0.audio_input.mic_mode,
-        Some(cua_contract::MicMode::Off),
+        Some(kiki_dive_contract::MicMode::Off),
         "precondition: concurrent mic Off save persisted to disk during slow trial load"
     );
 
@@ -3327,7 +3327,7 @@ fn main() {
     );
     assert_eq!(
         disk_after_ok.audio_input.mic_mode,
-        Some(cua_contract::MicMode::Off),
+        Some(kiki_dive_contract::MicMode::Off),
         "B0-3: slow trial-load persistence must merge into latest disk config and preserve concurrent mic Off save"
     );
 

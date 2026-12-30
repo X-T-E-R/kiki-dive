@@ -1,6 +1,6 @@
 //! What is wrong, over whatever page is open.
 
-use deskdive::config::InvalidField;
+use kiki_dive_runtime::config::InvalidField;
 use kiki_desktop_core::commands;
 use nsh_core::prelude::*;
 

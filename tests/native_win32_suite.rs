@@ -1,9 +1,9 @@
-use deskdive::{i18n, overlay, tray};
+use kiki_dive_runtime::{i18n, overlay, tray};
 #[path = "../src/tray/win32.rs"]
 pub mod win32;
 use tray::TrayAvailability::{Available, Unavailable};
 
-use deskdive::desktop::{
+use divekit_desktop::desktop::{
     Rect,
     win32_plan::{self, Keys},
 };
@@ -55,7 +55,7 @@ fn rect(x: i32, y: i32, width: u32, height: u32) -> Rect {
 
 #[tokio::test(start_paused = true)]
 async fn cropped_mixed_dpi_actions_land_on_the_observed_monitor_after_sendinput_scaling() {
-    use deskdive::desktop::{
+    use divekit_desktop::desktop::{
         CaptureRequest, DesktopBackend, FakeDesktop, InputKind, MonitorInfo, MouseButton,
         NormPoint, Primitive,
     };
@@ -223,7 +223,7 @@ fn explorer_restart_republishes_registration_and_menu_uses_latest_locale() {
 
 #[test]
 fn tray_recording_entry_tracks_the_acknowledged_snapshot() {
-    use deskdive::recording::RecordingState::*;
+    use kiki_dive_runtime::recording::RecordingState::*;
     use overlay::PanelAction::*;
     let mut panel = overlay::panel::QuickPanel::default();
     panel.settings.locale = i18n::Locale::Ru;

@@ -1,13 +1,13 @@
 //! Native `ego_run` / `ego_status` tool declarations and parsing for Form B.
 //!
-//! The wire protocol lives in `cua_contract::browser` (`BrowserRequest`,
+//! The wire protocol lives in `divekit_contract::browser` (`BrowserRequest`,
 //! `BrowserReceipt`); this module only declares the model-facing JSON schemas
 //! and parses tool arguments into `BrowserRequest`. The real host boundary is
 //! the host tool catalog (`cua_targets::EgoTargetAdapter` projected through
 //! [`crate::zenpi_bridge`] and Skydive). Browser tools are never mixed
 //! into the desktop `CoreAction` vocabulary.
 
-use cua_contract::{BROWSER_MAX_TIMEOUT_MS, BROWSER_MIN_TIMEOUT_MS, BrowserRequest};
+use divekit_contract::{BROWSER_MAX_TIMEOUT_MS, BROWSER_MIN_TIMEOUT_MS, BrowserRequest};
 use serde_json::{Value, json};
 
 /// Tool name for executing an Ego browser script (`ego-browser nodejs`).

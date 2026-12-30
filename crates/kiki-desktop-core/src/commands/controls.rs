@@ -5,8 +5,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use cua_contract::{InputFeedbackConfig, OverlaySessionState};
-use deskdive::daemon::{
+use divekit_contract::{InputFeedbackConfig, OverlaySessionState};
+use kiki_dive_runtime::daemon::{
     DaemonIpc,
     ipc::{IpcRequest, IpcResponse, LocalIpcClient},
 };
@@ -128,7 +128,7 @@ pub async fn set_push_to_talk(state: &DesktopAppState, active: bool) -> ControlR
                 .load_config()
                 .resolve_audio_input(None, None, false)
                 .map(|r| r.effective.duplex.mic_priority_hold_ms)
-                .unwrap_or_else(|_| cua_contract::EffectiveAudioInput::default().duplex.mic_priority_hold_ms);
+                .unwrap_or_else(|_| kiki_dive_contract::EffectiveAudioInput::default().duplex.mic_priority_hold_ms);
             gate.ptt_press(now_ms(), hold_ms);
         } else {
             gate.ptt_release();

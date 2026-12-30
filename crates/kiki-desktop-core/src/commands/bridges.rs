@@ -3,7 +3,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use deskdive::{
+use kiki_dive_runtime::{
     audio::AudioDuplexGate,
     control::GlobalHotkeyEvent,
     daemon::{
@@ -63,7 +63,7 @@ pub(super) fn apply_duplex_telemetry_sample(
     power: &AssistantPowerController,
     app: Option<&DesktopApp>,
     epoch: u64,
-    tel: deskdive::audio::AudioDuplexTelemetry,
+    tel: kiki_dive_runtime::audio::AudioDuplexTelemetry,
     sync_ptt: bool,
 ) {
     apply_duplex_telemetry_fields(power, app, epoch, tel, sync_ptt, true);
@@ -73,7 +73,7 @@ pub(super) fn apply_daemon_chat_telemetry_sample(
     power: &AssistantPowerController,
     app: Option<&DesktopApp>,
     epoch: u64,
-    tel: deskdive::audio::AudioDuplexTelemetry,
+    tel: kiki_dive_runtime::audio::AudioDuplexTelemetry,
 ) {
     apply_duplex_telemetry_fields(power, app, epoch, tel, true, false);
 }
@@ -82,7 +82,7 @@ fn apply_duplex_telemetry_fields(
     power: &AssistantPowerController,
     app: Option<&DesktopApp>,
     epoch: u64,
-    tel: deskdive::audio::AudioDuplexTelemetry,
+    tel: kiki_dive_runtime::audio::AudioDuplexTelemetry,
     sync_ptt: bool,
     sync_engine_speaking: bool,
 ) {
@@ -90,7 +90,7 @@ fn apply_duplex_telemetry_fields(
         let snap = power.snapshot();
         if snap.session_epoch == epoch
             && snap.power == AssistantPowerState::On
-            && snap.mic_mode == cua_contract::MicMode::Ptt
+            && snap.mic_mode == kiki_dive_contract::MicMode::Ptt
             && snap.ptt_pressed != tel.ptt_active
         {
             let ptt_snap = power.set_ptt_pressed(tel.ptt_active);
@@ -169,7 +169,7 @@ impl VoiceSpeechBridgeHost {
                 None,
                 Some(utterance_id.clone()),
                 expected_epoch,
-                rust_cua::brain_run::InputSource::VoiceAsr,
+                kiki_dive_cli::brain_run::InputSource::VoiceAsr,
             )
             .await;
             // A turn shows its own failure. Nobody reads the receipt of one that
@@ -230,7 +230,7 @@ fn bridge_speech_finals(
 
 /// A finished utterance: the service's session, who it is for, its id, the text.
 #[cfg(feature = "voice-hub")]
-type SpeechFinal = (u64, cua_contract::voice_hub::VoiceScope, String, String);
+type SpeechFinal = (u64, kiki_dive_contract::voice_hub::VoiceScope, String, String);
 
 #[cfg(feature = "voice-hub")]
 async fn speech_finals(service: Service) -> Option<BoxStream<'static, SpeechFinal>> {
@@ -285,7 +285,7 @@ pub(super) fn spawn_duplex_telemetry_bridge(
 
 /// What becomes of an utterance given to a running engine.
 enum SpokenAnswer {
-    Chat(oneshot::Receiver<Result<rust_cua::brain_run::BrainRunResult, String>>),
+    Chat(oneshot::Receiver<Result<kiki_dive_cli::brain_run::BrainRunResult, String>>),
     Skydive(oneshot::Receiver<Result<(), String>>),
 }
 
@@ -305,9 +305,9 @@ fn say_to_engine(channel: ActiveEngineChannel, utterance_id: &str, text: &str) -
         }
         ActiveEngineChannel::Chat(tx) => {
             let (reply, answer) = oneshot::channel();
-            tx.send(rust_cua::brain_run::ChatFollowUpRequest::voice_asr(
+            tx.send(kiki_dive_cli::brain_run::ChatFollowUpRequest::voice_asr(
                 text.to_owned(),
-                rust_cua::brain_run::ChatInputMode::Steer,
+                kiki_dive_cli::brain_run::ChatInputMode::Steer,
                 reply,
             ))
             .ok()?;
@@ -337,7 +337,7 @@ impl DesktopAppState {
     pub async fn route_voice_speech_final_async(
         &self,
         daemon_epoch: u64,
-        scope: cua_contract::voice_hub::VoiceScope,
+        scope: kiki_dive_contract::voice_hub::VoiceScope,
         utterance_id: &str,
         text: &str,
     ) -> VoiceSpeechRouteAction {
@@ -348,7 +348,7 @@ impl DesktopAppState {
         &self,
         app: Option<&DesktopApp>,
         daemon_epoch: u64,
-        scope: cua_contract::voice_hub::VoiceScope,
+        scope: kiki_dive_contract::voice_hub::VoiceScope,
         utterance_id: &str,
         text: &str,
     ) -> VoiceSpeechRouteAction {
@@ -363,13 +363,13 @@ impl DesktopAppState {
         let scope_matches = match power_snap.engine {
             AssistantEngineKind::Skydive => matches!(
                 scope,
-                cua_contract::voice_hub::VoiceScope::Skydive
-                    | cua_contract::voice_hub::VoiceScope::All
+                kiki_dive_contract::voice_hub::VoiceScope::Skydive
+                    | kiki_dive_contract::voice_hub::VoiceScope::All
             ),
             AssistantEngineKind::Chat => matches!(
                 scope,
-                cua_contract::voice_hub::VoiceScope::Chat
-                    | cua_contract::voice_hub::VoiceScope::All
+                kiki_dive_contract::voice_hub::VoiceScope::Chat
+                    | kiki_dive_contract::voice_hub::VoiceScope::All
             ),
         };
         if !scope_matches {
@@ -532,7 +532,7 @@ impl DesktopAppState {
 
 #[cfg(test)]
 mod tests {
-    use cua_contract::voice_hub::VoiceScope;
+    use kiki_dive_contract::voice_hub::VoiceScope;
 
     use super::*;
     use crate::{
@@ -546,7 +546,7 @@ mod tests {
         test_support::{eventually, offline_pipe, simulated_service},
     };
     #[cfg(feature = "voice-hub")]
-    use deskdive::config::AppConfig;
+    use kiki_dive_runtime::config::AppConfig;
 
     fn listen_with(app: &DesktopApp, engine: AssistantEngineKind, channel: ActiveEngineChannel) {
         let (epoch, cancel, _) = app.assistant_power.begin_start(engine);
@@ -600,8 +600,8 @@ mod tests {
     #[cfg(feature = "voice-hub")]
     #[tokio::test]
     async fn what_is_said_while_skydive_connects_is_delivered_once_it_is_on() {
-        use cua_contract::voice_hub::VoiceHostKind;
-        use deskdive::models::voice::VoiceRuntime;
+        use kiki_dive_contract::voice_hub::VoiceHostKind;
+        use kiki_dive_runtime::models::voice::VoiceRuntime;
 
         let dir = tempfile::tempdir().expect("tempdir");
         let (app, _) = test_app(dir.path());
@@ -612,7 +612,7 @@ mod tests {
             true,
         );
         let server = simulated_service(
-            dir.path().join(deskdive::config::PRIMARY_CONFIG_FILE_NAME),
+            dir.path().join(kiki_dive_runtime::config::PRIMARY_CONFIG_FILE_NAME),
             AppConfig::default(),
             false,
         )
@@ -623,7 +623,7 @@ mod tests {
             server: server.clone(),
             cancel: server.cancellation_token(),
             ipc_endpoint: endpoint.clone(),
-            join_handle: deskdive::daemon::spawn_ipc_server(endpoint, server.clone()).expect("ipc"),
+            join_handle: kiki_dive_runtime::daemon::spawn_ipc_server(endpoint, server.clone()).expect("ipc"),
         });
         let say = |id: &str, text: &str| {
             voice

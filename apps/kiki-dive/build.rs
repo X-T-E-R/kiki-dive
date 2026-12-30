@@ -9,7 +9,7 @@ fn main() {
         for dir in ["@executable_path", "@executable_path/../Frameworks"] {
             println!("cargo:rustc-link-arg-bins=-Wl,-rpath,{dir}");
         }
-        // `deskdive` uses these, and link arguments of a dependency's build script stay there.
+        // `kiki-dive-runtime` uses these, and link arguments of a dependency's build script stay there.
         // The framework is weak, because macOS 11 does not have it. The runtime library
         // answers `@available`.
         println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit");

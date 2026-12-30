@@ -63,7 +63,7 @@ pub async fn probe_provider_models(state: &DesktopAppState, probe: ModelProbe) -
 
 #[cfg(test)]
 mod tests {
-    use deskdive::config::{AppConfig, CredentialsStore, EnvFileStore, ProviderConfig, SecretValue};
+    use kiki_dive_runtime::config::{AppConfig, CredentialsStore, EnvFileStore, ProviderConfig, SecretValue};
 
     use super::*;
     use crate::{commands::default_key_name, test_support::TestHttpServer};

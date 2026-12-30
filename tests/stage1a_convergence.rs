@@ -12,19 +12,20 @@ use std::{
     time::Duration,
 };
 
-use cua_contract::{
+use divekit_contract::{
     AxNodeSummary, AxStatus, AxSummary, CaptureRequest, ClientIdentity, CoexistencePolicy,
     CoreAction, CoreIpcRequest, CoreIpcResponse, Envelope, ExecutionMode, GrantOwner, ImageFormat,
     InputDomain, IpcErrorCode, MAX_BATCH_STEPS, MonitorInfo, MouseButton, NormPoint,
     ObserveViewRequest, OperationMode, Primitive, Rect, StepOutcome, Target,
 };
-use deskdive::{
+use divekit_frame::SharedSourceFramePool;
+use divekit_desktop::{CoreDaemonServer, spawn_core_ipc_server};
+use kiki_dive_runtime::{
     control::{CoreControlConfig, CoreControlHandle},
-    daemon::{CoreDaemonServer, CoreLocalIpcClient, spawn_core_ipc_server},
+    daemon::CoreLocalIpcClient,
     desktop::{
         Capabilities, DesktopBackend, DesktopError, FakeDesktop, InputEvent, Observation, Receipt,
     },
-    frame::SharedSourceFramePool,
 };
 use futures::{future::BoxFuture, stream::BoxStream};
 use tokio_util::sync::CancellationToken;
@@ -551,7 +552,7 @@ async fn form_a_ipc_observe_view_same_frame_zoom_and_batch_receipt() {
 #[cfg(feature = "byok")]
 #[tokio::test]
 async fn form_b_owner_shares_batch_and_observe_view_semantics() {
-    use deskdive::{
+    use kiki_dive_runtime::{
         control::{ControlConfig, ResultMsg, SessionState, start_control},
         overlay::{FakeOverlay, OverlayEvent, PillState, ReviewActivation},
     };
@@ -567,8 +568,8 @@ async fn form_b_owner_shares_batch_and_observe_view_semantics() {
         ..ControlConfig::default()
     };
     let mut models =
-        deskdive::models::routing::build_models(&Default::default()).expect("default models");
-    models.decider = Arc::new(deskdive::models::decider::LocalDecider::default());
+        kiki_dive_runtime::models::routing::build_models(&Default::default()).expect("default models");
+    models.decider = Arc::new(kiki_dive_runtime::models::decider::LocalDecider::default());
     let overlay = Arc::new(FakeOverlay::new());
     let control = start_control(
         config,
@@ -787,8 +788,8 @@ async fn form_b_owner_shares_batch_and_observe_view_semantics() {
 #[cfg(feature = "byok")]
 #[tokio::test]
 async fn form_b_batch_16_texts_risk_capture_does_not_evict_source_observation() {
-    use cua_contract::WindowInfo;
-    use deskdive::{
+    use divekit_contract::WindowInfo;
+    use kiki_dive_runtime::{
         control::{ControlConfig, ResultMsg, start_control},
         overlay::FakeOverlay,
     };
@@ -816,8 +817,8 @@ async fn form_b_batch_16_texts_risk_capture_does_not_evict_source_observation() 
         ..ControlConfig::default()
     };
     let mut models =
-        deskdive::models::routing::build_models(&Default::default()).expect("default models");
-    models.decider = Arc::new(deskdive::models::decider::LocalDecider::default());
+        kiki_dive_runtime::models::routing::build_models(&Default::default()).expect("default models");
+    models.decider = Arc::new(kiki_dive_runtime::models::decider::LocalDecider::default());
     let control = start_control(
         config,
         desktop.clone(),

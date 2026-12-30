@@ -473,7 +473,7 @@ impl WhamUsageResponse {
     /// Parses a raw JSON body tolerantly (numeric fields accept strings too)
     /// and preserves all parsed string fields verbatim for local diagnostics.
     #[must_use]
-    pub fn from_json(value: &Value, _secret: &str) -> Self {
+    pub fn from_json(value: &Value) -> Self {
         let sidebar_usage_warnings = value
             .get("sidebar_usage_warnings")
             .and_then(Value::as_array)
@@ -871,12 +871,11 @@ async fn read_error_body(mut response: reqwest::Response) -> Result<Vec<u8>, (Ve
 
 fn decode_error_body(
     result: Result<Vec<u8>, (Vec<u8>, String)>,
-    secret: &str,
 ) -> (Option<String>, Option<String>) {
     match result {
-        Ok(body) => parse_error_envelope(&body, secret),
+        Ok(body) => parse_error_envelope(&body),
         Err((partial, read_err)) => {
-            let (code, partial_msg) = parse_error_envelope(&partial, secret);
+            let (code, partial_msg) = parse_error_envelope(&partial);
             let message = match partial_msg {
                 Some(prefix) => format!("{prefix} (failed reading error body: {read_err})"),
                 None => format!("failed reading error body: {read_err}"),
@@ -897,7 +896,7 @@ fn header_string(headers: &reqwest::header::HeaderMap, name: &str) -> Option<Str
 
 /// Extracts `(code, message)` from an OpenAI-style error envelope verbatim
 /// without mechanical redaction or length truncation.
-fn parse_error_envelope(body: &[u8], _secret: &str) -> (Option<String>, Option<String>) {
+fn parse_error_envelope(body: &[u8]) -> (Option<String>, Option<String>) {
     let Ok(value) = serde_json::from_slice::<Value>(body) else {
         let snippet = String::from_utf8_lossy(body);
         let trimmed = snippet.trim();
@@ -933,20 +932,7 @@ fn parse_error_envelope(body: &[u8], _secret: &str) -> (Option<String>, Option<S
     (raw_code, raw_message)
 }
 
-/// Lossless passthrough for local diagnostic text.
-///
-/// Per `AGENTS.md`, upstream error messages, URLs, account IDs, and diagnostic
-/// payloads are preserved verbatim without mechanical token guessing, control
-/// character mangling, or length truncation.
-#[must_use]
-pub fn sanitize_remote_text(raw: &str, _secret: &str) -> String {
-    raw.to_owned()
-}
-
-/// Returns a trimmed non-empty remote error code verbatim without character-set
-/// whitelist filtering or token-shape rejection.
-#[must_use]
-pub fn sanitize_remote_code(raw: &str, _secret: &str) -> Option<String> {
+fn non_empty_trimmed(raw: String) -> Option<String> {
     let trimmed = raw.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
@@ -980,7 +966,7 @@ fn map_signaling_status_with_meta(
         _ => "http_error",
     };
     let code = response_code
-        .and_then(|value| sanitize_remote_code(&value, ""))
+        .and_then(non_empty_trimmed)
         .unwrap_or_else(|| default_code.to_owned());
     let retryable = match status {
         408 | 429 | 504 => true,
@@ -988,7 +974,6 @@ fn map_signaling_status_with_meta(
         _ => false,
     };
     let message = response_message
-        .map(|value| sanitize_remote_text(&value, ""))
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| format!("HTTP {status}"));
     CprError::Http {
@@ -1022,11 +1007,10 @@ fn map_control_status(
         _ => "http_error",
     };
     let code = response_code
-        .and_then(|value| sanitize_remote_code(&value, ""))
+        .and_then(non_empty_trimmed)
         .unwrap_or_else(|| default_code.to_owned());
     let retryable = matches!(status, 408 | 429 | 500..=599);
     let message = response_message
-        .map(|value| sanitize_remote_text(&value, ""))
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| format!("HTTP {status}"));
     CprError::Http {
@@ -1270,7 +1254,6 @@ impl CprHttpClient {
         request_url: String,
     ) -> Result<SignalingAnswer, CprError> {
         let status = response.status().as_u16();
-        let secret = self.config.api_key.expose_secret();
         let echoed_media_mode = header_string(response.headers(), X_CPR_SKYDIVE_MEDIA_MODE_HEADER);
         let cache_expires_at = header_string(response.headers(), OPENAI_CACHE_EXPIRES_AT_HEADER);
         let allow = header_string(response.headers(), "allow");
@@ -1290,10 +1273,7 @@ impl CprHttpClient {
                         endpoint: ENDPOINT_P1,
                         status,
                         code: Some("invalid_signaling_response".to_owned()),
-                        reason: format!(
-                            "failed reading response body: {}",
-                            sanitize_remote_text(&message, secret)
-                        ),
+                        reason: format!("failed reading response body: {message}"),
                     });
                 }
             };
@@ -1314,7 +1294,7 @@ impl CprHttpClient {
             );
         }
 
-        let (code, message) = decode_error_body(read_error_body(response).await, secret);
+        let (code, message) = decode_error_body(read_error_body(response).await);
         Err(map_signaling_status_with_meta(
             status,
             code,
@@ -1340,7 +1320,6 @@ impl CprHttpClient {
             .await?
         };
         let status = response.status().as_u16();
-        let secret = self.config.api_key.expose_secret();
         let allow = header_string(response.headers(), "allow");
         if (200..300).contains(&status) {
             let body = match read_bounded_body(response, MAX_SIGNALING_RESPONSE_BYTES).await {
@@ -1357,10 +1336,7 @@ impl CprHttpClient {
                         endpoint: ENDPOINT_P2,
                         status,
                         code: Some("invalid_primary_dot_response".to_owned()),
-                        reason: format!(
-                            "failed reading response body: {}",
-                            sanitize_remote_text(&message, secret)
-                        ),
+                        reason: format!("failed reading response body: {message}"),
                     });
                 }
             };
@@ -1372,9 +1348,9 @@ impl CprHttpClient {
                     reason: format!("response body is not valid JSON: {err}"),
                 }
             })?;
-            return Ok(parse_primary_dot(&value, secret));
+            return Ok(parse_primary_dot(&value));
         }
-        let (code, message) = decode_error_body(read_error_body(response).await, secret);
+        let (code, message) = decode_error_body(read_error_body(response).await);
         Err(map_control_status(
             ENDPOINT_P2,
             status,
@@ -1457,7 +1433,6 @@ impl CprHttpClient {
             .await?
         };
         let status = response.status().as_u16();
-        let secret = self.config.api_key.expose_secret();
         let allow = header_string(response.headers(), "allow");
         if (200..300).contains(&status) {
             let body = match read_bounded_body(response, MAX_SIGNALING_RESPONSE_BYTES).await {
@@ -1474,10 +1449,7 @@ impl CprHttpClient {
                         endpoint: ENDPOINT_P3,
                         status,
                         code: Some("invalid_wham_usage_response".to_owned()),
-                        reason: format!(
-                            "failed reading response body: {}",
-                            sanitize_remote_text(&message, secret)
-                        ),
+                        reason: format!("failed reading response body: {message}"),
                     });
                 }
             };
@@ -1489,9 +1461,9 @@ impl CprHttpClient {
                     reason: format!("response body is not valid JSON: {err}"),
                 }
             })?;
-            return Ok(WhamUsageResponse::from_json(&value, secret));
+            return Ok(WhamUsageResponse::from_json(&value));
         }
-        let (code, message) = decode_error_body(read_error_body(response).await, secret);
+        let (code, message) = decode_error_body(read_error_body(response).await);
         Err(map_control_status(
             ENDPOINT_P3,
             status,
@@ -1538,7 +1510,6 @@ impl CprHttpClient {
             .await?
         };
         let status = response.status().as_u16();
-        let secret = self.config.api_key.expose_secret();
         let allow = header_string(response.headers(), "allow");
         if (200..300).contains(&status) {
             let body = match read_bounded_body(response, MAX_SIGNALING_RESPONSE_BYTES).await {
@@ -1555,16 +1526,13 @@ impl CprHttpClient {
                         endpoint: ENDPOINT_P4,
                         status,
                         code: Some("invalid_feedback_response".to_owned()),
-                        reason: format!(
-                            "failed reading response body: {}",
-                            sanitize_remote_text(&message, secret)
-                        ),
+                        reason: format!("failed reading response body: {message}"),
                     });
                 }
             };
-            return parse_feedback_receipt(status, &body, secret);
+            return parse_feedback_receipt(status, &body);
         }
-        let (code, message) = decode_error_body(read_error_body(response).await, secret);
+        let (code, message) = decode_error_body(read_error_body(response).await);
         Err(map_control_status(
             ENDPOINT_P4,
             status,
@@ -1812,7 +1780,7 @@ fn parse_signaling_answer(
     })
 }
 
-fn parse_primary_dot(value: &Value, _secret: &str) -> PrimaryDotResponse {
+fn parse_primary_dot(value: &Value) -> PrimaryDotResponse {
     let selection = value.get("selection").unwrap_or(&Value::Null);
     let aeon_id = selection
         .get("aeon_id")
@@ -1837,7 +1805,6 @@ fn parse_primary_dot(value: &Value, _secret: &str) -> PrimaryDotResponse {
 fn parse_feedback_receipt(
     status: u16,
     body: &[u8],
-    _secret: &str,
 ) -> Result<FeedbackReceipt, CprError> {
     let value: Value = serde_json::from_slice(body).map_err(|err| CprError::InvalidResponse {
         endpoint: ENDPOINT_P4,
@@ -1946,17 +1913,17 @@ mod tests {
 
     #[test]
     fn feedback_receipt_accepts_both_official_shapes() {
-        let r2 = parse_feedback_receipt(200, br#"{"status":"submitted"}"#, "")
+        let r2 = parse_feedback_receipt(200, br#"{"status":"submitted"}"#)
             .expect("status shape");
         assert!(r2.submitted);
         assert_eq!(r2.status.as_deref(), Some("submitted"));
 
-        let legacy = parse_feedback_receipt(200, br#"{"submitted":true}"#, "")
+        let legacy = parse_feedback_receipt(200, br#"{"submitted":true}"#)
             .expect("bool shape");
         assert!(legacy.submitted);
         assert_eq!(legacy.status.as_deref(), Some("submitted"));
 
-        let negative = parse_feedback_receipt(200, br#"{"submitted":false}"#, "")
+        let negative = parse_feedback_receipt(200, br#"{"submitted":false}"#)
             .expect("negative");
         assert!(!negative.submitted);
         assert_eq!(negative.status, None);
@@ -1964,7 +1931,6 @@ mod tests {
         let rejected = parse_feedback_receipt(
             200,
             br#"{"status":"rejected: upstream quota exceeded for acct_9f2c8b1e4a7d6c5b3a2f1e0d"}"#,
-            "",
         )
         .expect("rejected status");
         assert!(!rejected.submitted);
@@ -1973,7 +1939,7 @@ mod tests {
             Some("rejected: upstream quota exceeded for acct_9f2c8b1e4a7d6c5b3a2f1e0d")
         );
 
-        assert!(parse_feedback_receipt(200, b"not json", "").is_err());
+        assert!(parse_feedback_receipt(200, b"not json").is_err());
     }
 
     #[test]
@@ -2000,25 +1966,14 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_remote_text_and_envelope_preserve_long_non_ascii_and_json_errors_verbatim() {
+    fn error_envelope_and_wham_preserve_long_non_ascii_and_json_errors_verbatim() {
         let uuid_account = "550e8400-e29b-41d4-a716-446655440000";
         let long_tail = format!(
             "上游 500 报错 路径=C:\\用户\\诊断\\日志.txt URL=https://gateway.example.test/v1/skydive?account_id={uuid_account}&lang=zh-CN {}",
             "z".repeat(560)
         );
-        assert_eq!(sanitize_remote_text(&long_tail, "ignored"), long_tail);
-        assert_eq!(
-            sanitize_remote_code("上游_错误码_500", "ignored").as_deref(),
-            Some("上游_错误码_500")
-        );
-        assert_eq!(
-            sanitize_remote_code(uuid_account, "ignored").as_deref(),
-            Some(uuid_account)
-        );
-        assert_eq!(sanitize_remote_code("   ", "ignored"), None);
-
         // Plain-text upstream error body >500 chars must not be truncated at 300/400 chars.
-        let (code, msg) = parse_error_envelope(long_tail.as_bytes(), "ignored");
+        let (code, msg) = parse_error_envelope(long_tail.as_bytes());
         assert_eq!(code, None);
         assert_eq!(msg.as_deref(), Some(long_tail.as_str()));
 
@@ -2030,19 +1985,16 @@ mod tests {
             }
         })
         .to_string();
-        let (json_code, json_msg) = parse_error_envelope(json_body.as_bytes(), "ignored");
+        let (json_code, json_msg) = parse_error_envelope(json_body.as_bytes());
         assert_eq!(json_code.as_deref(), Some("sess_upstream_500_detail"));
         assert_eq!(json_msg.as_deref(), Some(long_tail.as_str()));
 
         // Wham usage keeps long UUID account_id intact instead of turning it into [REDACTED].
-        let usage = WhamUsageResponse::from_json(
-            &serde_json::json!({
-                "account_id": uuid_account,
-                "user_id": "user_9f2c8b1e4a7d6c5b3a2f1e0d",
-                "rate_limit_warning": long_tail,
-            }),
-            "",
-        );
+        let usage = WhamUsageResponse::from_json(&serde_json::json!({
+            "account_id": uuid_account,
+            "user_id": "user_9f2c8b1e4a7d6c5b3a2f1e0d",
+            "rate_limit_warning": long_tail,
+        }));
         assert_eq!(usage.account_id.as_deref(), Some(uuid_account));
         assert_eq!(usage.user_id.as_deref(), Some("user_9f2c8b1e4a7d6c5b3a2f1e0d"));
         assert_eq!(usage.rate_limit_warning.as_deref(), Some(long_tail.as_str()));
@@ -2068,7 +2020,7 @@ mod tests {
                 "plain_warning"
             ]
         });
-        let parsed = WhamUsageResponse::from_json(&value, "");
+        let parsed = WhamUsageResponse::from_json(&value);
         assert_eq!(parsed.account_id.as_deref(), Some("acct_fake"));
         assert_eq!(parsed.user_id.as_deref(), Some("user_fake"));
         assert_eq!(parsed.rate_limit_reached, Some(true));

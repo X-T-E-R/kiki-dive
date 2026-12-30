@@ -248,7 +248,7 @@ pub enum BrainEvent {
     Finished,
 }
 
-pub use cua_contract::Target;
+pub use divekit_contract::Target;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

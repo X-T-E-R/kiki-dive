@@ -176,7 +176,7 @@ fn one_bad_value_elsewhere_keeps_no_page_from_saving() -> Result<(), String> {
     let mut on = settings_at(Page::Appearance, "[routing]\nbrain = \"gone\"\n");
     on.ui.press("深色")?;
     on.wait_saved("the dark theme", |c| {
-        c.ui.theme == deskdive::config::UiTheme::Dark
+        c.ui.theme == kiki_dive_runtime::config::UiTheme::Dark
     });
     // Nobody changed it: it stays in the file as it was written.
     let saved = std::fs::read_to_string(on.config_path()).unwrap();
@@ -204,7 +204,7 @@ fn a_bad_entry_is_named_and_can_be_set_to_its_default() -> Result<(), String> {
 
 #[test]
 fn a_change_that_could_not_be_written_waits_to_be_saved() -> Result<(), String> {
-    use deskdive::config::UiTheme;
+    use kiki_dive_runtime::config::UiTheme;
 
     const TOLD: &str = "有 1 项修改没能写入配置文件";
     let mut on = settings_at(Page::Appearance, "version = 1\n\n[ui]\ntheme = \"dark\"\n");
@@ -305,7 +305,7 @@ fn an_unreadable_file_is_kept_until_the_user_resets_it() -> Result<(), String> {
     assert_eq!(backups.len(), 1, "the user's file is kept as a backup");
     on.ui.press("浅色")?;
     on.wait_saved("the light theme", |c| {
-        c.ui.theme == deskdive::config::UiTheme::Light
+        c.ui.theme == kiki_dive_runtime::config::UiTheme::Light
     });
 
     // It can happen again.

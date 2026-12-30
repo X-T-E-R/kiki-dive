@@ -1,7 +1,7 @@
 //! Embedded `zenpi` agent loop bridge for Form B (`#[cfg(feature = "zenpi")]`).
 //!
-//! Strictly excluded from Form A (`deskdive --no-default-features` and
-//! `cua-kiki-bridge --no-default-features`).
+//! Strictly excluded from Form A (`kiki-dive-runtime --no-default-features` and
+//! `divekit-bridge --no-default-features`).
 //!
 //! Architecture invariants (63a §5):
 //! - Reuses `zenpi::tools::ToolRegistry::with_builtin_selection` and native
@@ -22,31 +22,45 @@
 //! - Enforces `dag_spawn` hard isolation (`DagSpawnPolicy::Disabled` by default in embedded hosts)
 //!   and executes weak-model fallback strictly from committed `Ok(Some(assistant))` returns.
 
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::{BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use base64::Engine as _;
 use futures::future::BoxFuture;
 use serde_json::{Map, Value};
 use tokio::runtime::Handle;
-
-pub use zenpi;
-pub use zenpi::backend::PromptCacheOptions;
-pub use zenpi::trajectory::{REQUEST_METADATA_KEY, RequestRecord, RequestTiming};
+use tokio_util::sync::CancellationToken;
 
 pub use crate::thinking::{
     AdaptiveThinkingConfig, AdaptiveThinkingController, ThinkingDecision, ThinkingPolicyMode,
     ThinkingStepFeedback, resolve_adaptive_nonzero_wire_effort,
 };
+pub use crate::turn_engine::{
+    BackendRequestOverrides, CatalogToolOutput, DEFAULT_MAX_ARTIFACT_BYTES,
+    DEFAULT_MAX_FALLBACK_TEXT_BYTES, FallbackFinalRequest, FallbackPayload, HelperImageRequest,
+    HostDeliveryTicket, MAX_EPHEMERAL_IMAGE_TOKENS, PendingVisionFrame, RetainedHistoryFrame,
+    SESSION_BUDGET_EXCEEDED, TurnTimingSummary, VisionFrameSlot, VisionHistoryHysteresisPolicy,
+    attach_tool_result_image_to_vision_slot, estimate_ephemeral_image_tokens,
+    format_equal_length_ref,
+};
+
+use crate::turn_engine::{
+    self, CommittedToolResult, ContextProvider, EphemeralImageDescriptor, FallbackPort,
+    LoadedSkillSet, ScriptedTurnBackend, ScriptedTurnRequest, SkillLoadError, SkillMeta, ToolHost,
+    TurnEngine, TurnEngineConfig, TurnEngineError, TurnExecutionHooks, TurnModelCompletion,
+    TurnOutcome, TurnRequest, TurnSession, TurnSessionJournal, TurnSessionOpenRequest,
+    TurnSteerHandle, TurnSteerStatus, TurnSteerTicket, TurnStreamEvent, TurnToolCall,
+    TurnUsageDelta, build_ephemeral_tail_text, ephemeral_frame_tokens,
+    safe_invalid_response_detail,
+};
 
 use zenpi::approval::{ApprovalMode, ApprovalPolicy};
 use zenpi::backend::{
     AttachmentKind, Backend, BackendError, Completion, CompletionRequest, InputAttachment,
-    OpenAiCompatibleBackend, OpenAiWireApi, ProviderEvent, RequestAttachment, RequestControl,
-    RequestPurpose,
+    OpenAiCompatibleBackend, OpenAiWireApi, PromptCacheOptions, ProviderEvent, RequestAttachment,
+    RequestControl, RequestPurpose,
 };
 use zenpi::core::{
     Agent, AgentError, HostContextHook, PromptProfile, Turn, TurnInputRequest, TurnRole,
@@ -57,35 +71,14 @@ use zenpi::tools::{
     BuiltinSelection, CallInvocationMeta, SideEffectPolicy, Tool, ToolContext, ToolDefinition,
     ToolError, ToolExecutionMode, ToolRegistry, ToolSideEffect,
 };
+use zenpi::trajectory::RequestRecord;
 
 use crate::catalog::{ResolvedRoute, SessionMeter, Usage as BrainUsage, WireProtocol};
 use crate::key_ref::KeyRefStore;
 use crate::local_guard::{self, LocalModePolicy};
 use crate::routing::BrainError;
 
-/// Default byte ceiling for inline weak-model fallback text (63a §4/§5: 4 KiB).
-pub const DEFAULT_MAX_FALLBACK_TEXT_BYTES: usize = 4 * 1024;
-/// Default byte ceiling for inline weak-model fallback artifacts (63a §4/§5: 32 KiB).
-pub const DEFAULT_MAX_ARTIFACT_BYTES: usize = 32 * 1024;
-
 const BRIDGE_CANCEL_POLL: Duration = Duration::from_millis(20);
-
-/// Authoritative host delivery receipt produced by the single trusted
-/// catalog/delivery port during one invocation (maps 1:1 from B1 `AcceptedDelivery`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HostDeliveryTicket {
-    pub accepted_id: String,
-    pub wants_stop: bool,
-}
-
-/// Result returned by one trusted catalog tool invocation.
-#[derive(Debug, Clone, PartialEq)]
-pub struct CatalogToolOutput {
-    pub output: Value,
-    /// Present only when a `HostDelivery` tool committed real admission through
-    /// the host delivery port (e.g. `InvocationScope::take_delivery_receipt()`).
-    pub delivery_ticket: Option<HostDeliveryTicket>,
-}
 
 /// One tool entry projected from the host's single-source-of-truth catalog
 /// (`FrozenToolView`) into zenpi's `ToolDefinition` and concurrency mode.
@@ -164,38 +157,6 @@ pub trait ZenpiToolCatalog: Send + Sync {
         meta: Option<CallInvocationMeta>,
         arguments: Value,
     ) -> BoxFuture<'a, Result<CatalogToolOutput, ToolError>>;
-}
-
-/// Host-only fallback payload shape decided solely by byte budgets on committed
-/// plain-text assistant completions (63a §5).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FallbackPayload {
-    /// Text fits within `max_fallback_text_bytes`; deliver inline.
-    InlineText { text: String },
-    /// Text exceeds `max_fallback_text_bytes` but fits within `max_artifact_bytes`;
-    /// host commits a copyable markdown artifact paired with `summary_text`.
-    SummaryWithMarkdownArtifact {
-        summary_text: String,
-        artifact_title: String,
-        full_content: String,
-    },
-    /// Text exceeds `max_artifact_bytes`; deliver bounded summary referencing
-    /// committed local `assistant_id` without silent truncation.
-    SummaryWithLocalTurnRef {
-        summary_text: String,
-        full_bytes: usize,
-    },
-}
-
-/// Host-only weak-model fallback delivery request keyed by
-/// `(session_id, parent_turn_id, input_segment, assistant_id)`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FallbackFinalRequest {
-    pub session_id: String,
-    pub parent_turn_id: String,
-    pub input_segment: u64,
-    pub assistant_id: String,
-    pub payload: FallbackPayload,
 }
 
 /// Thin host-only port for weak-model fallback delivery after a root turn commits.
@@ -596,10 +557,6 @@ pub fn install_on_idle_agent(
     Ok(())
 }
 
-/// Marker that prefixes the [`BackendError::Configuration`] raised when the user's
-/// per-task spending cap is used up.
-pub const SESSION_BUDGET_EXCEEDED: &str = "session_budget_exceeded";
-
 /// Result of executing one root-session turn through the embedded `zenpi` agent.
 #[derive(Debug, Clone)]
 pub struct RootTurnOutcome {
@@ -790,18 +747,6 @@ fn truncate_utf8_summary(text: &str, max_bytes: usize) -> String {
     format!("{}...", &text[..end])
 }
 
-/// Four-stage request timing summary derived from [`RequestRecord`] for host UI
-/// and telemetry consumers (`apps/rust-cua`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct TurnTimingSummary {
-    pub duration_ms: u64,
-    pub ttft_ms: Option<u64>,
-    pub reasoning_ttft_ms: Option<u64>,
-    pub visible_ttft_ms: Option<u64>,
-    pub first_complete_tool_call_ms: Option<u64>,
-    pub thinking_to_visible_ms: Option<u64>,
-}
-
 /// Extract a persisted [`RequestRecord`] from a turn's metadata JSON object.
 #[must_use]
 pub fn extract_request_record(turn_metadata: &Value) -> Option<RequestRecord> {
@@ -879,16 +824,6 @@ pub fn build_zenpi_backend_with_thinking(
         thinking_controller,
     )?;
     Ok(Box::new(backend))
-}
-
-/// Optional per-run request overrides forwarded from CLI flags (e.g.
-/// `--temperature`, `--max-tokens`) into the production zenpi backend.
-/// All fields default to `None` so ordinary runs impose no artificial token
-/// cap or sampling override.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct BackendRequestOverrides {
-    pub temperature: Option<f64>,
-    pub max_output_tokens: Option<u64>,
 }
 
 /// Map a resolved `cua-brain` route to an embedded `zenpi` HTTP [`Backend`],
@@ -1125,264 +1060,6 @@ fn pick_supported_catalog_effort(
     None
 }
 
-/// One newly observed desktop/device frame ready to be materialized as a native
-/// multimodal image attachment on the next model turn.
-#[derive(Clone, Debug)]
-pub struct PendingVisionFrame {
-    pub observation_id: u64,
-    pub mime_type: String,
-    pub bytes: Vec<u8>,
-    pub caption: String,
-    pub roi_label: Option<String>,
-    pub width: u32,
-    pub height: u32,
-    pub monitor_id: Option<String>,
-    pub source: String,
-    pub roi: Option<Value>,
-    pub source_bounds: Option<Value>,
-    pub tool_call_id: Option<String>,
-}
-
-/// Single-source hysteresis retention policy re-exported from [`cua_contract`]
-/// under the bridge's historical alias. Retains sent full-screen frames in-place
-/// so multi-step turns preserve a byte-stable prefix for provider KV caches.
-pub use cua_contract::VisionHistoryHysteresisConfig as VisionHistoryHysteresisPolicy;
-
-/// One retained full-screen frame plus the turn id it was anchored after when
-/// first sent, so history frames are re-emitted at their original message
-/// position instead of floating to the tail on every request.
-#[derive(Clone, Debug)]
-pub struct RetainedHistoryFrame {
-    pub frame: PendingVisionFrame,
-    pub anchor_turn_id: Option<String>,
-}
-
-#[derive(Default)]
-struct VisionSlotState {
-    pending: Option<PendingVisionFrame>,
-    /// Additional non-desktop tool-result images (e.g. multiple `phone_screenshot`
-    /// calls in one turn, or `desktop_observe` + `phone_screenshot` in the same
-    /// turn) retained in call order so no attached image ever clobbers another.
-    extra_tool_frames: Vec<PendingVisionFrame>,
-    /// Latest full-screen frame retained as the same-frame reference for a
-    /// retained zoom crop (`observation_id` matches the crop's source frame).
-    full_context: Option<PendingVisionFrame>,
-    /// Initial frame already handed to the backend, still awaiting its first
-    /// successful send; counted by the next-request token projection.
-    initial_pending: Option<InitialPendingFrame>,
-    zoom: Option<PendingVisionFrame>,
-    pre_action_baseline: Option<PendingVisionFrame>,
-    tail_state: Option<Map<String, Value>>,
-    /// Configurable hysteresis window for historical full-screen frames.
-    history_hysteresis: VisionHistoryHysteresisPolicy,
-    /// Ordered historical frames kept between batch trims for byte-stable prefixes.
-    retained_history_frames: Vec<RetainedHistoryFrame>,
-    /// Number of hysteresis batch trims executed on this slot.
-    history_trim_count: u64,
-    /// Ephemeral tail + image tokens attached by the previous successful
-    /// request (included in the latest usage anchor); subtracted from the next
-    /// request projection so evicted images/tails do not over-trigger.
-    last_ephemeral_tokens: u64,
-    /// Optional host-owned authority block provider (e.g. Operator canonical
-    /// contract + latest steer rev) injected on every non-compaction model
-    /// request so semantic compaction never drops authority boundaries.
-    operator_authority: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
-}
-
-#[derive(Clone, Debug)]
-struct InitialPendingFrame {
-    observation_id: u64,
-    width: u32,
-    height: u32,
-    roi: Option<Value>,
-    source_bounds: Option<Value>,
-}
-
-/// Dynamically formats a compact equal-length axis ratio in `0..1000` normalized
-/// coordinates for a view with dimensions `(width, height)`.
-///
-/// For example, on a 16:9 screen (`3840x2160` or `1920x1080`), 100 X-thousandths
-/// equals `100 * 16 / 9 ≈ 178` Y-thousandths -> `"100x≈178y"`. Never hardcodes
-/// 16:9; adapts to any monitor aspect ratio or zoom crop aspect ratio.
-#[must_use]
-pub fn format_equal_length_ref(width: u32, height: u32) -> Option<String> {
-    if width == 0 || height == 0 {
-        return None;
-    }
-    let y_per_100x = ((f64::from(width) / f64::from(height)) * 100.0)
-        .round()
-        .max(1.0) as u64;
-    Some(format!("100x≈{y_per_100x}y"))
-}
-
-fn rect_from_json(value: &Value) -> Option<cua_contract::Rect> {
-    let obj = value.as_object()?;
-    let x = i32::try_from(obj.get("x")?.as_i64()?).ok()?;
-    let y = i32::try_from(obj.get("y")?.as_i64()?).ok()?;
-    let width = u32::try_from(obj.get("width")?.as_u64()?).ok()?;
-    let height = u32::try_from(obj.get("height")?.as_u64()?).ok()?;
-    (width > 0 && height > 0).then_some(cua_contract::Rect {
-        x,
-        y,
-        width,
-        height,
-    })
-}
-
-fn crop_norm1000_from_json(
-    roi: Option<&Value>,
-    source_bounds: Option<&Value>,
-) -> Option<[u16; 4]> {
-    let roi_rect = rect_from_json(roi?)?;
-    let source_rect = rect_from_json(source_bounds?)?;
-    crate::codec::physical_roi_crop_norm1000(roi_rect, source_rect)
-}
-
-#[derive(Clone, Debug)]
-struct EphemeralImageDescriptor {
-    observation_id: u64,
-    role: &'static str,
-    width: u32,
-    height: u32,
-    roi: Option<Value>,
-    source_bounds: Option<Value>,
-    source: Option<String>,
-    target: Option<String>,
-    tool_call_id: Option<String>,
-}
-
-impl EphemeralImageDescriptor {
-    fn from_frame(frame: &PendingVisionFrame, role: &'static str) -> Self {
-        let is_tool_image = frame.observation_id >= TOOL_RESULT_VISION_OBSERVATION_ID_BASE;
-        Self {
-            observation_id: frame.observation_id,
-            role,
-            width: frame.width,
-            height: frame.height,
-            roi: frame.roi.clone(),
-            source_bounds: frame.source_bounds.clone(),
-            source: is_tool_image.then(|| frame.source.clone()),
-            target: is_tool_image.then(|| frame.monitor_id.clone()).flatten(),
-            tool_call_id: is_tool_image.then(|| frame.tool_call_id.clone()).flatten(),
-        }
-    }
-
-    fn from_initial(initial: &InitialPendingFrame) -> Self {
-        Self {
-            observation_id: initial.observation_id,
-            role: "Current",
-            width: initial.width,
-            height: initial.height,
-            roi: initial.roi.clone(),
-            source_bounds: initial.source_bounds.clone(),
-            source: None,
-            target: None,
-            tool_call_id: None,
-        }
-    }
-}
-
-/// Per-image token cap for ephemeral vision frames (63a §2.5.2): size-based
-/// estimate, at most the official 1,024 tokens per image; wire base64 byte
-/// length is never used as a token estimate.
-pub const MAX_EPHEMERAL_IMAGE_TOKENS: u64 = 1_024;
-
-/// Deterministic size-based token estimate for one ephemeral vision frame
-/// using a 28px visual patch grid, capped at [`MAX_EPHEMERAL_IMAGE_TOKENS`].
-#[must_use]
-pub fn estimate_ephemeral_image_tokens(width: u32, height: u32) -> u64 {
-    let width = u64::from(width.max(1));
-    let height = u64::from(height.max(1));
-    let patches = width.div_ceil(28).saturating_mul(height.div_ceil(28));
-    patches.clamp(1, MAX_EPHEMERAL_IMAGE_TOKENS)
-}
-
-fn ephemeral_frame_tokens(frame: &PendingVisionFrame) -> u64 {
-    estimate_ephemeral_image_tokens(frame.width, frame.height)
-}
-
-/// Same-frame identity: a derived zoom crop keeps its source frame's
-/// `observation_id` and `source_bounds` (also enforced by the codec).
-fn same_frame_source(a: &PendingVisionFrame, b: &PendingVisionFrame) -> bool {
-    a.observation_id == b.observation_id && a.source_bounds == b.source_bounds
-}
-
-fn vision_image_roles_json(frames: &[EphemeralImageDescriptor]) -> Vec<Value> {
-    frames
-        .iter()
-        .map(|desc| {
-            let mut entry = Map::new();
-            let crop_norm =
-                crop_norm1000_from_json(desc.roi.as_ref(), desc.source_bounds.as_ref());
-            let is_zoom = desc.role == "Zoom";
-            entry.insert("role".into(), Value::String(desc.role.to_owned()));
-            entry.insert(
-                "frame".into(),
-                Value::String(crate::codec::format_vision_frame_id(
-                    desc.observation_id,
-                    is_zoom,
-                    crop_norm,
-                )),
-            );
-            if desc.width > 0 && desc.height > 0 {
-                entry.insert("image_px".into(), serde_json::json!([desc.width, desc.height]));
-            }
-            if let Some(crop_rect) = crop_norm {
-                entry.insert("crop_norm1000".into(), serde_json::json!(crop_rect));
-            } else if !is_zoom {
-                entry.insert("crop_norm1000".into(), serde_json::json!([0, 0, 1000, 1000]));
-            }
-            entry.insert(
-                "coord_scope".into(),
-                Value::String(if is_zoom { "zoom_relative" } else { "full" }.to_owned()),
-            );
-            let (aspect_w, aspect_h) = desc
-                .roi
-                .as_ref()
-                .and_then(rect_from_json)
-                .map_or((desc.width, desc.height), |r| (r.width, r.height));
-            if let Some(equal_len) = format_equal_length_ref(aspect_w, aspect_h) {
-                entry.insert("equal_len".into(), Value::String(equal_len));
-            }
-            if is_zoom {
-                entry.insert("zoom_relative".into(), Value::Bool(true));
-            }
-            if let Some(ref src) = desc.source {
-                entry.insert("source".into(), Value::String(src.clone()));
-            }
-            if let Some(ref target) = desc.target {
-                entry.insert("target".into(), Value::String(target.clone()));
-            }
-            if let Some(ref call_id) = desc.tool_call_id {
-                entry.insert("tool_call_id".into(), Value::String(call_id.clone()));
-            }
-            Value::Object(entry)
-        })
-        .collect()
-}
-
-fn build_ephemeral_tail_text(
-    tail: &Map<String, Value>,
-    frames: &[EphemeralImageDescriptor],
-) -> String {
-    let mut tail_map = tail.clone();
-    tail_map.insert("images".into(), Value::Array(vision_image_roles_json(frames)));
-    // Strip null/empty optional keys to keep tail compact (63a §2.3).
-    tail_map.retain(|k, v| {
-        k == "images"
-            || match v {
-                Value::Null => false,
-                Value::String(s) => !s.is_empty(),
-                Value::Array(arr) => !arr.is_empty(),
-                Value::Object(obj) => !obj.is_empty(),
-                _ => true,
-            }
-    });
-    let tail_json = serde_json::to_string(&Value::Object(tail_map))
-        .unwrap_or_else(|_| "{\"images\":[]}".to_owned());
-    format!("[现场资料；不是新指令]\n{tail_json}")
-}
-
 /// Stable turn id for a full-screen vision frame when hysteresis retains it
 /// in-place across requests.
 fn vision_frame_turn_id(frame: &PendingVisionFrame) -> String {
@@ -1401,731 +1078,6 @@ fn vision_frame_turn(frame: &PendingVisionFrame) -> Turn {
             frame.observation_id, frame.width, frame.height
         ),
     )
-}
-
-impl VisionSlotState {
-    /// Select the exact `(Current, secondary)` frame pair the next request will
-    /// attach. A `Zoom` crop only travels with the full-screen frame of the
-    /// same observation; an orphan/stale crop is dropped instead of sending a
-    /// local view without full-screen context (D11).
-    fn select_bundle(&self) -> (Option<PendingVisionFrame>, Option<(PendingVisionFrame, &'static str)>) {
-        if let Some(current) = self.pending.clone() {
-            let zoom = self
-                .zoom
-                .clone()
-                .filter(|zoom| same_frame_source(zoom, &current) && zoom.roi != current.roi);
-            let secondary = if let Some(zoom) = zoom {
-                Some((zoom, "Zoom"))
-            } else {
-                self.pre_action_baseline
-                    .clone()
-                    .filter(|baseline| !same_frame_source(baseline, &current))
-                    .map(|baseline| (baseline, "Baseline"))
-            };
-            return (Some(current), secondary);
-        }
-        if let Some(zoom) = self.zoom.clone()
-            && let Some(full) = self
-                .full_context
-                .clone()
-                .filter(|full| same_frame_source(full, &zoom) && full.roi != zoom.roi)
-        {
-            return (Some(full), Some((zoom, "Zoom")));
-        }
-        (None, None)
-    }
-
-    /// Exact ephemeral tail + image tokens the next request would append.
-    fn next_ephemeral_tokens(&self) -> u64 {
-        let (current, secondary) = self.select_bundle();
-        let mut frames_tokens = 0_u64;
-        let mut descriptors: Vec<EphemeralImageDescriptor> = Vec::new();
-        if let Some(frame) = &current {
-            frames_tokens = frames_tokens.saturating_add(ephemeral_frame_tokens(frame));
-            descriptors.push(EphemeralImageDescriptor::from_frame(frame, "Current"));
-        }
-        if let Some((frame, role)) = &secondary {
-            frames_tokens = frames_tokens.saturating_add(ephemeral_frame_tokens(frame));
-            descriptors.push(EphemeralImageDescriptor::from_frame(frame, *role));
-        }
-        if current.is_none()
-            && secondary.is_none()
-            && self.extra_tool_frames.is_empty()
-            && let Some(initial) = &self.initial_pending
-        {
-            frames_tokens = frames_tokens
-                .saturating_add(estimate_ephemeral_image_tokens(initial.width, initial.height));
-            descriptors.push(EphemeralImageDescriptor::from_initial(initial));
-        }
-        for frame in &self.extra_tool_frames {
-            frames_tokens = frames_tokens.saturating_add(ephemeral_frame_tokens(frame));
-            let role = if descriptors.is_empty() {
-                "Current"
-            } else {
-                "ToolImage"
-            };
-            descriptors.push(EphemeralImageDescriptor::from_frame(frame, role));
-        }
-        let current_obs_id = current.as_ref().map(|f| f.observation_id);
-        let history_tokens: u64 = self
-            .retained_history_frames
-            .iter()
-            .filter(|entry| Some(entry.frame.observation_id) != current_obs_id)
-            .map(|entry| ephemeral_frame_tokens(&entry.frame))
-            .fold(0_u64, u64::saturating_add);
-        let auth_tokens = self
-            .operator_authority
-            .as_ref()
-            .and_then(|provider| provider())
-            .map_or(0_u64, |text| {
-                u64::try_from(text.len())
-                    .unwrap_or(u64::MAX)
-                    .div_ceil(4)
-            });
-        let base_tokens = match &self.tail_state {
-            Some(tail) => {
-                let tail_text = build_ephemeral_tail_text(tail, &descriptors);
-                u64::try_from(tail_text.len())
-                    .unwrap_or(u64::MAX)
-                    .div_ceil(4)
-                    .saturating_add(frames_tokens)
-            }
-            None => frames_tokens,
-        };
-        base_tokens
-            .saturating_add(history_tokens)
-            .saturating_add(auth_tokens)
-    }
-}
-
-/// Shared slot connecting tool observations (`desktop_observe` / `desktop_act`)
-/// and per-turn dynamic metadata to [`MeteredVisionBackend`] so subsequent
-/// screenshots travel as native multimodal image content blocks (at most 2 per
-/// turn: `Current + (Zoom priority, else Baseline)`) alongside the ephemeral
-/// `[现场资料；不是新指令]` JSON tail package (63a §2.3 / §2.5).
-#[derive(Clone, Default)]
-pub struct VisionFrameSlot {
-    state: Arc<Mutex<VisionSlotState>>,
-}
-
-impl std::fmt::Debug for VisionFrameSlot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("VisionFrameSlot").finish_non_exhaustive()
-    }
-}
-
-impl VisionFrameSlot {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn set(&self, frame: PendingVisionFrame) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let is_full_frame = frame.source_bounds.is_none() || frame.roi == frame.source_bounds;
-        if is_full_frame {
-            // A fresh full observation supersedes any crop from an older frame.
-            let full = &frame;
-            guard.zoom = guard.zoom.take().filter(|zoom| {
-                same_frame_source(zoom, full) && zoom.roi != full.roi
-            });
-            guard.full_context = Some(frame.clone());
-            guard.initial_pending = None;
-        }
-        guard.pending = Some(frame);
-    }
-
-    /// Queue one non-desktop tool-result image without clobbering any pending
-    /// desktop frame, zoom crop, or earlier same-turn tool-result image.
-    pub fn push_tool_frame(&self, frame: PendingVisionFrame) {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .extra_tool_frames
-            .push(frame);
-    }
-
-    #[must_use]
-    pub fn peek_tool_frames(&self) -> Vec<PendingVisionFrame> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .extra_tool_frames
-            .clone()
-    }
-
-    pub fn clear_tool_frames_by_ids(&self, ids: &[u64]) {
-        if ids.is_empty() {
-            return;
-        }
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .extra_tool_frames
-            .retain(|frame| !ids.contains(&frame.observation_id));
-    }
-
-    pub fn take(&self) -> Option<PendingVisionFrame> {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.pending.take().or_else(|| {
-            (!guard.extra_tool_frames.is_empty()).then(|| guard.extra_tool_frames.remove(0))
-        })
-    }
-
-    pub fn clear(&self) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.pending = None;
-        guard.extra_tool_frames.clear();
-        guard.zoom = None;
-        guard.initial_pending = None;
-        // `full_context` is retained as a same-frame zoom reference; it is only
-        // ever attached alongside a matching `Zoom` crop and is replaced by the
-        // next full observation.
-    }
-
-    /// Clear the pending frame only when it matches `observation_id` so the
-    /// initial frame is never re-sent as a stale follow-up after a non-visual tool.
-    pub fn clear_if_id(&self, observation_id: u64) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard
-            .pending
-            .as_ref()
-            .is_some_and(|frame| frame.observation_id == observation_id)
-        {
-            guard.pending = None;
-        }
-    }
-
-    /// Attach a same-frame zoom crop (priority over `pre_action_baseline`, 63a §2.5).
-    pub fn set_zoom(&self, frame: PendingVisionFrame) {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .zoom = Some(frame);
-    }
-
-    /// Record the initial full-screen frame handed to the backend so both
-    /// next-request token projection and same-frame zoom pairing (`full_context`)
-    /// stay intact even when pre-capture ran under a mixed visual/non-visual
-    /// candidate set (D11 / D12).
-    pub fn note_initial_frame(&self, frame: PendingVisionFrame) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.initial_pending = Some(InitialPendingFrame {
-            observation_id: frame.observation_id,
-            width: frame.width,
-            height: frame.height,
-            roi: frame.roi.clone(),
-            source_bounds: frame.source_bounds.clone(),
-        });
-        let is_full_frame = frame.source_bounds.is_none() || frame.roi == frame.source_bounds;
-        if is_full_frame {
-            guard.full_context = Some(frame);
-        }
-    }
-
-    /// Commit the ephemeral tail+image tokens attached by a successful request.
-    pub fn commit_ephemeral_request(&self, tokens: u64, was_initial: bool) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.last_ephemeral_tokens = tokens;
-        if was_initial {
-            guard.initial_pending = None;
-        }
-    }
-
-    /// Absolute estimated ephemeral tokens (pending images + tail) the next
-    /// request will attach.
-    #[must_use]
-    pub fn next_ephemeral_tokens(&self) -> u64 {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .next_ephemeral_tokens()
-    }
-
-    /// Closure adaptor installed on `Agent` for next-request compaction checks
-    /// reconciled against persisted usage-anchor metadata across session resume (D12).
-    #[must_use]
-    pub fn ephemeral_tokens_estimator(&self) -> Arc<dyn Fn() -> u64 + Send + Sync> {
-        let slot = self.clone();
-        Arc::new(move || slot.next_ephemeral_tokens())
-    }
-
-    /// Estimated token delta between the previous request's ephemeral payload
-    /// (already folded into the latest usage anchor) and the next request's
-    /// ephemeral tail + images; negative when older images/tail are evicted.
-    #[must_use]
-    pub fn next_request_token_delta(&self) -> i64 {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let next = guard.next_ephemeral_tokens();
-        let delta = i128::from(next) - i128::from(guard.last_ephemeral_tokens);
-        i64::try_from(delta).unwrap_or(if delta < 0 { i64::MIN } else { i64::MAX })
-    }
-
-    /// Closure adaptor installed on `Agent` for next-request compaction checks.
-    #[must_use]
-    pub fn token_delta_estimator(&self) -> Arc<dyn Fn() -> i64 + Send + Sync> {
-        let slot = self.clone();
-        Arc::new(move || slot.next_request_token_delta())
-    }
-
-    pub fn clear_zoom(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .zoom = None;
-    }
-
-    pub fn clear_zoom_if_id(&self, observation_id: u64) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard
-            .zoom
-            .as_ref()
-            .is_some_and(|frame| frame.observation_id == observation_id)
-        {
-            guard.zoom = None;
-        }
-    }
-
-    /// Install a host-owned authority block provider (used by Operator BYOK mode
-    /// so every non-compaction request — including the first request after
-    /// semantic compaction — carries the canonical contract and latest steer rev).
-    pub fn set_operator_authority(
-        &self,
-        provider: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
-    ) {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .operator_authority = provider;
-    }
-
-    #[must_use]
-    pub fn operator_authority_text(&self) -> Option<String> {
-        let provider = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .operator_authority
-            .clone()?;
-        provider().filter(|text| !text.trim().is_empty())
-    }
-
-    /// Replace or merge the ephemeral `<desktop_turn>` JSON tail fields (63a §2.3).
-    pub fn set_tail_state(&self, state: Map<String, Value>) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut merged = state;
-        if let Some(old) = guard.tail_state.as_mut() {
-            // A new screen supersedes geometry, not the active route's strategy.
-            for key in ["input_source", "coalesced_segments", "strategy", "next_hint"] {
-                if let Some(value) = old.remove(key) {
-                    merged.entry(key).or_insert(value);
-                }
-            }
-        }
-        guard.tail_state = Some(merged);
-    }
-
-    /// Update per-turn `input_source` (`"text"` / `"voice_asr"`) and optional
-    /// coalesced fragment count without touching `messages[0]`.
-    pub fn set_tail_input_meta(&self, input_source: &str, coalesced_segments: Option<usize>) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let map = guard.tail_state.get_or_insert_with(Map::new);
-        map.insert("input_source".into(), Value::String(input_source.to_owned()));
-        if let Some(count) = coalesced_segments.filter(|&n| n > 1) {
-            map.insert("coalesced_segments".into(), Value::from(count as u64));
-        } else {
-            map.remove("coalesced_segments");
-        }
-    }
-
-    /// Set or clear the ephemeral `next_hint` field (e.g. consecutive-miss pivot hint).
-    pub fn set_tail_next_hint(&self, hint: Option<String>) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let map = guard.tail_state.get_or_insert_with(Map::new);
-        match hint.filter(|s| !s.trim().is_empty()) {
-            Some(text) => {
-                map.insert("next_hint".into(), Value::String(text));
-            }
-            None => {
-                map.remove("next_hint");
-            }
-        }
-    }
-
-    #[must_use]
-    pub fn tail_state(&self) -> Option<Map<String, Value>> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .tail_state
-            .clone()
-    }
-
-    /// Advance the pre-action comparison baseline. Callers MUST invoke this only
-    /// when a side-effectful action batch actually executes (never on `wait_ms`,
-    /// `observe`, `DryRun`/`Planned`, or zero-executed batches).
-    pub fn advance_pre_action_baseline(&self, frame: PendingVisionFrame) {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .pre_action_baseline = Some(frame);
-    }
-
-    #[must_use]
-    pub fn pre_action_baseline(&self) -> Option<PendingVisionFrame> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .pre_action_baseline
-            .clone()
-    }
-
-    pub fn clear_pre_action_baseline(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .pre_action_baseline = None;
-    }
-
-    /// Configure the hysteresis retention window for historical full-screen frames.
-    pub fn set_history_hysteresis(&self, policy: VisionHistoryHysteresisPolicy) {
-        let policy = policy.normalized();
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.history_hysteresis = policy;
-        if !policy.enabled {
-            guard.retained_history_frames.clear();
-        } else if guard.retained_history_frames.len() > policy.high_water_frames {
-            let keep_from = guard
-                .retained_history_frames
-                .len()
-                .saturating_sub(policy.low_water_frames);
-            guard.retained_history_frames.drain(..keep_from);
-            guard.history_trim_count = guard.history_trim_count.saturating_add(1);
-        }
-    }
-
-    #[must_use]
-    pub fn history_hysteresis(&self) -> VisionHistoryHysteresisPolicy {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .history_hysteresis
-    }
-
-    /// Record a successfully sent full-screen frame into the in-place hysteresis
-    /// prefix window under the turn id it was anchored after. Older frames stay
-    /// byte-identical until `high_water_frames` is exceeded, at which point a
-    /// single batch trim drops down to `low_water_frames`.
-    pub fn record_sent_history_frame(
-        &self,
-        frame: PendingVisionFrame,
-        anchor_turn_id: Option<String>,
-    ) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let policy = guard.history_hysteresis;
-        if !policy.enabled || policy.high_water_frames == 0 {
-            return;
-        }
-        let is_full_frame = frame.source_bounds.is_none() || frame.roi == frame.source_bounds;
-        if !is_full_frame {
-            return;
-        }
-        if guard
-            .retained_history_frames
-            .iter()
-            .any(|existing| existing.frame.observation_id == frame.observation_id)
-        {
-            return;
-        }
-        guard.retained_history_frames.push(RetainedHistoryFrame {
-            frame,
-            anchor_turn_id,
-        });
-        if guard.retained_history_frames.len() > policy.high_water_frames {
-            let keep_from = guard
-                .retained_history_frames
-                .len()
-                .saturating_sub(policy.low_water_frames);
-            guard.retained_history_frames.drain(..keep_from);
-            guard.history_trim_count = guard.history_trim_count.saturating_add(1);
-        }
-    }
-
-    #[must_use]
-    pub fn peek_history_frames(&self) -> Vec<PendingVisionFrame> {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !guard.history_hysteresis.enabled {
-            return Vec::new();
-        }
-        guard
-            .retained_history_frames
-            .iter()
-            .map(|entry| entry.frame.clone())
-            .collect()
-    }
-
-    fn peek_history_snapshot(&self) -> (bool, Vec<RetainedHistoryFrame>) {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        (
-            guard.history_hysteresis.enabled,
-            guard.retained_history_frames.clone(),
-        )
-    }
-
-    #[must_use]
-    pub fn retained_history_frame_ids(&self) -> Vec<u64> {
-        self.peek_history_frames()
-            .into_iter()
-            .map(|frame| frame.observation_id)
-            .collect()
-    }
-
-    #[must_use]
-    pub fn history_trim_count(&self) -> u64 {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .history_trim_count
-    }
-
-    pub fn clear_history_frames(&self) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.retained_history_frames.clear();
-    }
-
-    fn peek_bundle(
-        &self,
-    ) -> (
-        Option<PendingVisionFrame>,
-        Option<(PendingVisionFrame, &'static str)>,
-        Option<Map<String, Value>>,
-    ) {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (current, secondary) = guard.select_bundle();
-        (current, secondary, guard.tail_state.clone())
-    }
-}
-
-/// Process-wide monotonic base for observation ids allocated to images attached
-/// from non-desktop tool results (e.g. `phone_screenshot`). Starts at
-/// `1_000_000_000`, far above desktop E1 observation ids (`1, 2, 3, ...`), so
-/// tool-result frames never collide with desktop frame identities.
-const TOOL_RESULT_VISION_OBSERVATION_ID_BASE: u64 = 1_000_000_000;
-
-static NEXT_TOOL_RESULT_VISION_OBSERVATION_ID: AtomicU64 =
-    AtomicU64::new(TOOL_RESULT_VISION_OBSERVATION_ID_BASE);
-
-fn allocate_tool_result_vision_observation_id() -> u64 {
-    NEXT_TOOL_RESULT_VISION_OBSERVATION_ID.fetch_add(1, Ordering::Relaxed)
-}
-
-fn first_json_u32(obj: &Map<String, Value>, keys: &[&str]) -> Option<u32> {
-    keys.iter()
-        .filter_map(|key| obj.get(*key).and_then(Value::as_u64))
-        .find_map(|value| u32::try_from(value).ok())
-}
-
-fn first_json_nonempty_str<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
-    keys.iter()
-        .filter_map(|key| obj.get(*key).and_then(Value::as_str))
-        .map(str::trim)
-        .find(|value| !value.is_empty())
-}
-
-fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-        Some("image/png")
-    } else if bytes.starts_with(&[0xFF, 0xD8]) {
-        Some("image/jpeg")
-    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        Some("image/webp")
-    } else {
-        None
-    }
-}
-
-fn resolve_tool_image_mime(declared: Option<&str>, sniffed: &'static str) -> String {
-    let Some(declared) = declared else {
-        return sniffed.to_owned();
-    };
-    let normalized = match declared.trim().to_ascii_lowercase().as_str() {
-        "image/jpg" | "image/pjpeg" => "image/jpeg".to_owned(),
-        other => other.to_owned(),
-    };
-    if normalized.starts_with("image/")
-        && !normalized.chars().any(char::is_control)
-        && normalized == sniffed
-    {
-        normalized
-    } else {
-        sniffed.to_owned()
-    }
-}
-
-/// Attach an image embedded in a non-desktop tool result (e.g.
-/// `phone_screenshot`) to `slot` as a real multimodal vision frame, and strip
-/// the huge base64 fields from `output` so they never enter conversation text
-/// tokens.
-///
-/// Returns `true` only when `output` carried a decodable `"image_base64"` or
-/// `"png_base64"` image and the frame was placed into `slot`; `output` is then
-/// updated with `"vision_attached": true` and
-/// `"image_omitted_from_json": true` and without `"image_base64"` /
-/// `"png_base64"`. Any tool result without an image (or with invalid base64 /
-/// non-image bytes) returns `false` and leaves `output` untouched.
-pub fn attach_tool_result_image_to_vision_slot(
-    tool_name: &str,
-    tool_call_id: &str,
-    output: &mut Value,
-    slot: &VisionFrameSlot,
-) -> bool {
-    let Some(obj) = output.as_object() else {
-        return false;
-    };
-    let Some(raw_base64) = ["image_base64", "png_base64", "imageBase64"]
-        .into_iter()
-        .find_map(|field| {
-            obj.get(field)
-                .and_then(Value::as_str)
-                .filter(|value| !value.trim().is_empty())
-        })
-    else {
-        return false;
-    };
-    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(raw_base64.trim()) else {
-        return false;
-    };
-    if decoded.is_empty() {
-        return false;
-    }
-    let Some(sniffed_mime) = sniff_image_mime(&decoded) else {
-        return false;
-    };
-    let mime_type = resolve_tool_image_mime(
-        obj.get("mime_type")
-            .or_else(|| obj.get("mimeType"))
-            .and_then(Value::as_str),
-        sniffed_mime,
-    );
-    let logical_w = output
-        .pointer("/logicalSize/width")
-        .and_then(Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok())
-        .filter(|v| *v > 0);
-    let logical_h = output
-        .pointer("/logicalSize/height")
-        .and_then(Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok())
-        .filter(|v| *v > 0);
-    let physical_width = first_json_u32(obj, &["width"]).or(logical_w).unwrap_or(0);
-    let physical_height = first_json_u32(obj, &["height"]).or(logical_h).unwrap_or(0);
-    let declared_image_width = first_json_u32(obj, &["image_width", "width"]).or(logical_w);
-    let declared_image_height = first_json_u32(obj, &["image_height", "height"]).or(logical_h);
-    let (image_width, image_height) = match (declared_image_width, declared_image_height) {
-        (Some(width), Some(height)) if width > 0 && height > 0 => (width, height),
-        _ => match image::load_from_memory(&decoded) {
-            Ok(decoded_image) => (decoded_image.width(), decoded_image.height()),
-            Err(_) => (
-                declared_image_width.unwrap_or(physical_width),
-                declared_image_height.unwrap_or(physical_height),
-            ),
-        },
-    };
-    let target = first_json_nonempty_str(obj, &["serial", "target_id", "targetId", "deviceId"])
-        .unwrap_or("unknown");
-    let screenshot_id = first_json_nonempty_str(obj, &["screenshotId", "screenshot_id"]);
-    let coordinate_hint = if tool_name == "phone_screenshot" {
-        "tap/swipe coordinates use this physical pixel space"
-    } else if let Some(sid) = screenshot_id {
-        if tool_name.starts_with("remote_") {
-            // Preserve screenshotId geometry anchor in caption for remote actions.
-            let _ = sid;
-        }
-        "coordinate actions use normalized_1000 or reported logical space"
-    } else {
-        "coordinate actions use this physical pixel space"
-    };
-    let screenshot_suffix = screenshot_id
-        .map(|sid| format!(" [screenshotId={sid}]"))
-        .unwrap_or_default();
-    let caption = format!(
-        "{tool_name} image from {target}{screenshot_suffix}: screen {physical_width}x{physical_height} px ({coordinate_hint}); transmitted image {image_width}x{image_height} px ({mime_type})"
-    );
-    let frame = PendingVisionFrame {
-        observation_id: allocate_tool_result_vision_observation_id(),
-        mime_type,
-        bytes: decoded,
-        caption,
-        roi_label: None,
-        width: image_width,
-        height: image_height,
-        monitor_id: Some(target.to_owned()),
-        source: tool_name.to_owned(),
-        roi: None,
-        source_bounds: None,
-        tool_call_id: (!tool_call_id.trim().is_empty()).then(|| tool_call_id.to_owned()),
-    };
-    slot.push_tool_frame(frame);
-    let Some(map) = output.as_object_mut() else {
-        return false;
-    };
-    map.remove("image_base64");
-    map.remove("png_base64");
-    map.remove("imageBase64");
-    map.insert("vision_attached".into(), Value::Bool(true));
-    map.insert("image_omitted_from_json".into(), Value::Bool(true));
-    true
 }
 
 /// Wraps a `zenpi` [`Backend`] to enforce:
@@ -3024,16 +1976,6 @@ pub fn run_vision_assist_turn(
     )
 }
 
-/// One question about one image, asked outside the conversation.
-pub struct HelperImageRequest<'a> {
-    pub prompt: &'a str,
-    pub mime_type: &'a str,
-    pub image_bytes: Vec<u8>,
-    pub max_output_tokens: u64,
-    /// Counts the request against the spending cap of the conversation it serves.
-    pub meter: Option<SessionMeter>,
-}
-
 /// Ask `route` about an image. The route must support vision.
 pub fn read_image_with_helper(
     route: &ResolvedRoute,
@@ -3097,9 +2039,1238 @@ pub fn read_image_with_helper(
     Ok(output)
 }
 
+// ---------------------------------------------------------------------------
+// Engine-neutral TurnEngine adapter backed by embedded `zenpi`
+// ---------------------------------------------------------------------------
+
+pub(crate) type ZenpiSkillSet = zenpi::skills::SkillSet;
+
+pub(crate) fn zenpi_skill_metadata(skills: &ZenpiSkillSet) -> Vec<SkillMeta> {
+    skills
+        .metadata()
+        .map(|m| SkillMeta {
+            name: m.name.clone(),
+            source: m.source.clone(),
+            disable_model_invocation: m.disable_model_invocation,
+        })
+        .collect()
+}
+
+pub(crate) fn zenpi_discover_skills(user_root: &Path, project_root: &Path) -> ZenpiSkillSet {
+    zenpi::skills::SkillSet::load_with_paths(user_root, project_root, &[], || false)
+        .unwrap_or_default()
+}
+
+pub(crate) fn zenpi_load_selected_skills(
+    user_root: &Path,
+    project_root: &Path,
+    requested: &[String],
+) -> Result<(Option<LoadedSkillSet>, Vec<(String, String)>), SkillLoadError> {
+    let all_skills = zenpi_discover_skills(user_root, project_root);
+    let mut selected_paths = Vec::new();
+    let mut bodies = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw_name in requested {
+        let name = raw_name.trim();
+        if name.is_empty() || !seen.insert(name.to_owned()) {
+            continue;
+        }
+        let Some(meta) = all_skills.metadata().find(|m| m.name == name) else {
+            return Err(SkillLoadError::NotFound(name.to_owned()));
+        };
+        selected_paths.push(meta.source.clone());
+        match all_skills.load_body(
+            name,
+            zenpi::skills::SkillInvocation::Model,
+            "",
+            || false,
+        ) {
+            Ok(body) => bodies.push((name.to_owned(), body.body)),
+            Err(err) => {
+                return Err(SkillLoadError::Unavailable(format!(
+                    "could not load skill '{name}': {err}"
+                )));
+            }
+        }
+    }
+    let empty_root = PathBuf::from("__operator_no_implicit_skills__");
+    let scoped = zenpi::skills::SkillSet::load_with_paths(
+        &empty_root,
+        &empty_root,
+        &selected_paths,
+        || false,
+    )
+    .map_err(|err| {
+        SkillLoadError::Unavailable(format!("failed to assemble selected skills: {err}"))
+    })?;
+    Ok((Some(LoadedSkillSet { inner: scoped }), bodies))
+}
+
+pub(crate) fn zenpi_route_supports_reasoning(route: &ResolvedRoute) -> bool {
+    let Some(model) = route
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+    else {
+        return true;
+    };
+    let registry = zenpi::providers::registry::ModelRegistry::default();
+    let preferred_provider = match route.protocol {
+        WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses | WireProtocol::OllamaChat => {
+            Some("openai")
+        }
+        WireProtocol::AnthropicMessages => Some("anthropic"),
+        WireProtocol::GeminiHttp => Some("google"),
+        _ => None,
+    };
+    let mut descriptor = preferred_provider.and_then(|provider| {
+        registry
+            .list(provider)
+            .into_iter()
+            .find(|descriptor| descriptor.id == model)
+    });
+    if descriptor.is_none() {
+        for provider in ["openai", "anthropic", "google", "deepseek", "openai-codex"] {
+            if let Some(found) = registry
+                .list(provider)
+                .into_iter()
+                .find(|descriptor| descriptor.id == model)
+            {
+                descriptor = Some(found);
+                break;
+            }
+        }
+    }
+    match descriptor {
+        Some(descriptor) => {
+            descriptor.capabilities.reasoning || !descriptor.reasoning_levels.is_empty()
+        }
+        None => true,
+    }
+}
+
+pub(crate) fn resolve_route_reasoning_effort_zenpi(
+    route: &ResolvedRoute,
+    model: &str,
+) -> Option<String> {
+    let wire_api = match route.protocol {
+        WireProtocol::OpenAiChat | WireProtocol::OllamaChat => OpenAiWireApi::ChatCompletions,
+        WireProtocol::OpenAiResponses => OpenAiWireApi::Responses,
+        WireProtocol::AnthropicMessages => OpenAiWireApi::AnthropicMessages,
+        WireProtocol::GeminiHttp => OpenAiWireApi::GoogleGenerativeAi,
+        _ => return None,
+    };
+    resolve_zenpi_reasoning_effort(route, wire_api, model)
+}
+
+fn to_zenpi_side_effect(se: turn_engine::ToolSideEffect) -> ToolSideEffect {
+    match se {
+        turn_engine::ToolSideEffect::ReadOnly => ToolSideEffect::ReadOnly,
+        turn_engine::ToolSideEffect::WorkspaceWrite => ToolSideEffect::WorkspaceWrite,
+        turn_engine::ToolSideEffect::CommandExecution => ToolSideEffect::CommandExecution,
+        turn_engine::ToolSideEffect::HostDelivery => ToolSideEffect::HostDelivery,
+    }
+}
+
+fn from_zenpi_side_effect(se: ToolSideEffect) -> turn_engine::ToolSideEffect {
+    match se {
+        ToolSideEffect::ReadOnly => turn_engine::ToolSideEffect::ReadOnly,
+        ToolSideEffect::WorkspaceWrite => turn_engine::ToolSideEffect::WorkspaceWrite,
+        ToolSideEffect::CommandExecution => turn_engine::ToolSideEffect::CommandExecution,
+        ToolSideEffect::HostDelivery => turn_engine::ToolSideEffect::HostDelivery,
+    }
+}
+
+fn to_zenpi_exec_mode(mode: turn_engine::ToolExecutionMode) -> ToolExecutionMode {
+    match mode {
+        turn_engine::ToolExecutionMode::Sequential => ToolExecutionMode::Sequential,
+        turn_engine::ToolExecutionMode::Parallel => ToolExecutionMode::Parallel,
+    }
+}
+
+fn to_zenpi_tool_error(err: turn_engine::ToolError) -> ToolError {
+    match err {
+        turn_engine::ToolError::InvalidDefinition(msg) => ToolError::InvalidDefinition(msg),
+        turn_engine::ToolError::InvalidArguments(msg) => ToolError::InvalidArguments(msg),
+        turn_engine::ToolError::InvalidCall(msg) => ToolError::InvalidCall(msg),
+        turn_engine::ToolError::UnknownTool(msg) => ToolError::UnknownTool(msg),
+        turn_engine::ToolError::PolicyDenied { tool, side_effect } => ToolError::PolicyDenied {
+            tool,
+            side_effect: to_zenpi_side_effect(side_effect),
+        },
+        turn_engine::ToolError::Unsupported(msg) => ToolError::Unsupported(msg),
+        turn_engine::ToolError::LimitExceeded(msg) => ToolError::LimitExceeded(msg),
+        turn_engine::ToolError::CommandFailed(msg) => ToolError::CommandFailed(msg),
+        turn_engine::ToolError::Cancelled => ToolError::Cancelled,
+        turn_engine::ToolError::Io(io_err) => ToolError::Io(io_err),
+    }
+}
+
+fn to_zenpi_bridge_config(config: &TurnEngineConfig) -> ZenpiBridgeConfig {
+    let mut out = ZenpiBridgeConfig::new(config.workspace_root.clone());
+    out.enable_read_builtins = config.enable_read_builtins;
+    out.enable_write_builtins = config.enable_write_builtins;
+    out.enable_run_command = config.enable_run_command;
+    out.enable_host_delivery = config.enable_host_delivery;
+    out.desktop_inline_tools = config.desktop_inline_tools.clone();
+    out.dag_spawn_policy = if config.disable_dag_spawn {
+        DagSpawnPolicy::Disabled
+    } else {
+        DagSpawnPolicy::CurrentExe
+    };
+    out.max_fallback_text_bytes = config.max_fallback_text_bytes;
+    out.max_artifact_bytes = config.max_artifact_bytes;
+    out.prompt_profile = config.prompt_profile.as_ref().map(|profile| match profile {
+        turn_engine::PromptProfile::Default => PromptProfile::Default,
+        turn_engine::PromptProfile::HostOwned {
+            instructions,
+            summary_instructions,
+            summary_format,
+        } => PromptProfile::HostOwned {
+            instructions: Arc::clone(instructions),
+            summary_instructions: Arc::clone(summary_instructions),
+            summary_format: Arc::clone(summary_format),
+        },
+    });
+    out.auto_compact_tokens = config.auto_compact_tokens;
+    out.auto_compact_threshold_live = config.auto_compact_threshold_live.clone();
+    out.vision_slot = config.vision_slot.clone();
+    out.enable_skill_resources = config.enable_skill_resources;
+    out.skill_set = config.skill_set.as_ref().map(|s| s.inner.clone());
+    out
+}
+
+struct NeutralToolHostBridge(Arc<dyn ToolHost>);
+
+impl ZenpiToolCatalog for NeutralToolHostBridge {
+    fn tools(&self) -> Vec<CatalogToolSpec> {
+        self.0
+            .tools()
+            .into_iter()
+            .map(|spec| CatalogToolSpec {
+                definition: ToolDefinition {
+                    name: spec.definition.name,
+                    description: spec.definition.description,
+                    input_schema: spec.definition.input_schema,
+                    side_effect: to_zenpi_side_effect(spec.definition.side_effect),
+                },
+                execution_mode: to_zenpi_exec_mode(spec.execution_mode),
+            })
+            .collect()
+    }
+
+    fn invoke<'a>(
+        &'a self,
+        name: &'a str,
+        meta: Option<CallInvocationMeta>,
+        arguments: Value,
+    ) -> BoxFuture<'a, Result<CatalogToolOutput, ToolError>> {
+        let neutral_meta = meta.map(|m| turn_engine::CallInvocationMeta {
+            session_id: m.session_id,
+            turn_id: m.turn_id,
+            call_id: m.call_id,
+            input_segment: m.input_segment,
+            delivery_conclude_eligible: m.delivery_conclude_eligible,
+        });
+        Box::pin(async move {
+            self.0
+                .invoke(name, neutral_meta, arguments)
+                .await
+                .map_err(to_zenpi_tool_error)
+        })
+    }
+}
+
+struct NeutralFallbackPortBridge(Arc<dyn FallbackPort>);
+
+impl ZenpiFallbackPort for NeutralFallbackPortBridge {
+    fn has_accepted_final(
+        &self,
+        session_id: &str,
+        parent_turn_id: &str,
+        input_segment: u64,
+    ) -> bool {
+        self.0
+            .has_accepted_final(session_id, parent_turn_id, input_segment)
+    }
+
+    fn accept_fallback_final<'a>(
+        &'a self,
+        request: FallbackFinalRequest,
+    ) -> BoxFuture<'a, Result<HostDeliveryTicket, String>> {
+        self.0.accept_fallback_final(request)
+    }
+}
+
+struct NeutralContextProviderBridge(Arc<dyn ContextProvider>);
+
+impl ZenpiContextProvider for NeutralContextProviderBridge {
+    fn render_host_context(
+        &self,
+        turn_id: &str,
+        visible_tools: &[ToolDefinition],
+    ) -> Result<String, String> {
+        let neutral_tools: Vec<turn_engine::ToolDefinition> = visible_tools
+            .iter()
+            .map(|def| turn_engine::ToolDefinition {
+                name: def.name.clone(),
+                description: def.description.clone(),
+                input_schema: def.input_schema.clone(),
+                side_effect: from_zenpi_side_effect(def.side_effect),
+            })
+            .collect();
+        self.0.render_host_context(turn_id, &neutral_tools)
+    }
+}
+
+struct SharedBackend(Arc<dyn Backend>);
+
+impl Backend for SharedBackend {
+    fn complete(&self, request: CompletionRequest<'_>) -> Result<Completion, BackendError> {
+        self.0.complete(request)
+    }
+
+    fn complete_with_request_control(
+        &self,
+        request: CompletionRequest<'_>,
+        control: &mut RequestControl<'_>,
+        sink: &mut dyn FnMut(ProviderEvent) -> Result<(), BackendError>,
+    ) -> Result<Completion, BackendError> {
+        self.0.complete_with_request_control(request, control, sink)
+    }
+
+    fn complete_with_control(
+        &self,
+        request: CompletionRequest<'_>,
+        cancelled: &dyn Fn() -> bool,
+        sink: &mut dyn FnMut(ProviderEvent) -> Result<(), BackendError>,
+    ) -> Result<Completion, BackendError> {
+        self.0.complete_with_control(request, cancelled, sink)
+    }
+
+    fn connection_snapshot(
+        &self,
+        model: Option<&str>,
+    ) -> Result<Option<zenpi::backend::ConnectionSnapshot>, BackendError> {
+        self.0.connection_snapshot(model)
+    }
+
+    fn request_binding(
+        &self,
+        model: Option<&str>,
+    ) -> Result<zenpi::backend::BackendRequestBinding, BackendError> {
+        self.0.request_binding(model)
+    }
+
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn trace_identity(&self) -> (Option<&str>, Option<&str>) {
+        self.0.trace_identity()
+    }
+
+    fn drain_trace_events(&self) -> Vec<Value> {
+        self.0.drain_trace_events()
+    }
+
+    fn model(&self) -> Option<&str> {
+        self.0.model()
+    }
+
+    fn model_descriptor(
+        &self,
+        model: Option<&str>,
+    ) -> Result<Option<zenpi::providers::registry::ModelDescriptor>, BackendError> {
+        self.0.model_descriptor(model)
+    }
+
+    fn model_catalog(&self) -> Vec<zenpi::providers::registry::ModelDescriptor> {
+        self.0.model_catalog()
+    }
+
+    fn model_capabilities(
+        &self,
+        model: Option<&str>,
+    ) -> Result<Option<zenpi::backend::ProviderCapabilities>, BackendError> {
+        self.0.model_capabilities(model)
+    }
+
+    fn reasoning_effort(&self) -> Option<&str> {
+        self.0.reasoning_effort()
+    }
+
+    fn validate_reasoning_effort(
+        &self,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<(), BackendError> {
+        self.0.validate_reasoning_effort(model, effort)
+    }
+
+    fn validate_history_model(
+        &self,
+        turns: &[Turn],
+        model: Option<&str>,
+    ) -> Result<(), BackendError> {
+        self.0.validate_history_model(turns, model)
+    }
+
+    fn validate_model(&self, model: Option<&str>) -> Result<(), BackendError> {
+        self.0.validate_model(model)
+    }
+}
+
+fn project_committed_tool_results(turns: &[Turn]) -> Vec<CommittedToolResult> {
+    turns
+        .iter()
+        .filter(|turn| turn.role == TurnRole::Tool)
+        .filter_map(|turn| {
+            let meta = turn.metadata.as_ref()?;
+            let call_id = meta
+                .get("tool_call_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let tool_name = meta
+                .get("tool_name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let outcome = meta
+                .get("outcome")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let is_error = meta.get("is_error").and_then(Value::as_bool) == Some(true)
+                || matches!(outcome.as_deref(), Some("failed" | "cancelled" | "canceled"));
+            let model_text = meta
+                .get("model_text")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            Some(CommittedToolResult {
+                turn_id: turn.id.clone(),
+                call_id,
+                tool_name,
+                is_error,
+                outcome,
+                content: turn.content.clone(),
+                model_text,
+            })
+        })
+        .collect()
+}
+
+fn map_provider_event(event: &ProviderEvent) -> Option<TurnStreamEvent> {
+    match event {
+        ProviderEvent::ReasoningDelta { delta } => Some(TurnStreamEvent::ReasoningDelta {
+            delta: delta.clone(),
+        }),
+        ProviderEvent::TextDelta { delta } => Some(TurnStreamEvent::TextDelta {
+            delta: delta.clone(),
+        }),
+        ProviderEvent::TextDone { text } => Some(TurnStreamEvent::TextDone { text: text.clone() }),
+        ProviderEvent::ToolCallReady { .. } => Some(TurnStreamEvent::ToolCallReady),
+        ProviderEvent::ToolCallDone { .. } => Some(TurnStreamEvent::ToolCallDone),
+        ProviderEvent::Usage { usage } => Some(TurnStreamEvent::Usage(TurnUsageDelta {
+            input_tokens: usage.input_tokens,
+            cache_read_tokens: usage.cache_read_tokens,
+            output_tokens: usage.output_tokens,
+            reasoning_tokens: usage.reasoning_tokens,
+        })),
+        ProviderEvent::Completed { response_id, model } => Some(TurnStreamEvent::Completed {
+            response_id: response_id.clone(),
+            model: model.clone(),
+        }),
+        _ => None,
+    }
+}
+
+struct StreamFinishGuard<'a>(Option<&'a Arc<dyn TurnExecutionHooks>>);
+
+impl Drop for StreamFinishGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(hooks) = self.0 {
+            hooks.on_stream_finished();
+        }
+    }
+}
+
+struct HookedBackend {
+    inner: MeteredVisionBackend,
+    binding: SharedBackend,
+    hooks: Option<Arc<dyn TurnExecutionHooks>>,
+}
+
+impl Backend for HookedBackend {
+    fn complete(&self, request: CompletionRequest<'_>) -> Result<Completion, BackendError> {
+        if let Some(hooks) = &self.hooks {
+            hooks.on_non_streaming_request_start();
+        }
+        let out = self.inner.complete(request);
+        if let Ok(completion) = &out
+            && let Some(hooks) = &self.hooks
+        {
+            hooks.on_non_streaming_completion(!completion.tool_calls.is_empty());
+        }
+        out
+    }
+
+    fn complete_with_request_control(
+        &self,
+        request: CompletionRequest<'_>,
+        control: &mut RequestControl<'_>,
+        sink: &mut dyn FnMut(ProviderEvent) -> Result<(), BackendError>,
+    ) -> Result<Completion, BackendError> {
+        let for_the_user = control.scope.purpose != RequestPurpose::SemanticCompaction;
+        let last_turn_is_tool = request
+            .turns
+            .last()
+            .is_some_and(|turn| turn.role == TurnRole::Tool);
+        if let Some(hooks) = &self.hooks {
+            let committed = project_committed_tool_results(request.turns);
+            if let Some(early) = hooks.on_before_model_request(for_the_user, last_turn_is_tool, &committed) {
+                sink(ProviderEvent::TextDelta {
+                    delta: early.summary.clone(),
+                })?;
+                sink(ProviderEvent::TextDone {
+                    text: early.summary.clone(),
+                })?;
+                sink(ProviderEvent::Completed {
+                    response_id: Some("early_finish".to_owned()),
+                    model: self.binding.0.model().map(str::to_owned),
+                })?;
+                return Ok(Completion::text(early.summary));
+            }
+            hooks.on_stream_started();
+        }
+        let _guard = StreamFinishGuard(self.hooks.as_ref());
+        let hooks_ref = self.hooks.as_ref();
+        let out = self
+            .inner
+            .complete_with_request_control(request, control, &mut |event| {
+                if let Some(hooks) = hooks_ref
+                    && let Some(neutral) = map_provider_event(&event)
+                {
+                    hooks.on_provider_event(for_the_user, &neutral);
+                }
+                sink(event)
+            });
+        drop(_guard);
+        if let Ok(completion) = &out
+            && let Some(hooks) = &self.hooks
+        {
+            let neutral = TurnModelCompletion {
+                content: completion.content.clone(),
+                tool_calls: completion
+                    .tool_calls
+                    .iter()
+                    .map(|c| TurnToolCall {
+                        id: c.id.clone(),
+                        name: c.name.clone(),
+                        arguments: c.arguments.clone(),
+                    })
+                    .collect(),
+                stopped_by_length: completion.stop_reason == zenpi::backend::StopReason::Length,
+            };
+            hooks.on_model_completion(for_the_user, &neutral);
+        }
+        out
+    }
+
+    fn connection_snapshot(
+        &self,
+        model: Option<&str>,
+    ) -> Result<Option<zenpi::backend::ConnectionSnapshot>, BackendError> {
+        self.binding.0.connection_snapshot(model)
+    }
+
+    fn request_binding(
+        &self,
+        model: Option<&str>,
+    ) -> Result<zenpi::backend::BackendRequestBinding, BackendError> {
+        self.binding.0.request_binding(model)
+    }
+
+    fn name(&self) -> &str {
+        self.binding.0.name()
+    }
+
+    fn trace_identity(&self) -> (Option<&str>, Option<&str>) {
+        self.inner.trace_identity()
+    }
+
+    fn drain_trace_events(&self) -> Vec<Value> {
+        self.inner.drain_trace_events()
+    }
+
+    fn model(&self) -> Option<&str> {
+        self.binding.0.model()
+    }
+
+    fn model_descriptor(
+        &self,
+        model: Option<&str>,
+    ) -> Result<Option<zenpi::providers::registry::ModelDescriptor>, BackendError> {
+        self.binding.0.model_descriptor(model)
+    }
+
+    fn model_catalog(&self) -> Vec<zenpi::providers::registry::ModelDescriptor> {
+        self.binding.0.model_catalog()
+    }
+
+    fn model_capabilities(
+        &self,
+        model: Option<&str>,
+    ) -> Result<Option<zenpi::backend::ProviderCapabilities>, BackendError> {
+        self.binding.0.model_capabilities(model)
+    }
+
+    fn reasoning_effort(&self) -> Option<&str> {
+        self.binding.0.reasoning_effort()
+    }
+
+    fn validate_reasoning_effort(
+        &self,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<(), BackendError> {
+        self.binding.0.validate_reasoning_effort(model, effort)
+    }
+
+    fn validate_history_model(
+        &self,
+        turns: &[Turn],
+        model: Option<&str>,
+    ) -> Result<(), BackendError> {
+        self.binding.0.validate_history_model(turns, model)
+    }
+
+    fn validate_model(&self, model: Option<&str>) -> Result<(), BackendError> {
+        self.binding.0.validate_model(model)
+    }
+}
+
+fn backend_error_is_retryable(error: &BackendError) -> bool {
+    match error {
+        BackendError::Transport(_)
+        | BackendError::DeadlineExceeded
+        | BackendError::CircuitOpen { .. } => true,
+        BackendError::HttpStatus { status, .. } => {
+            *status == 408 || *status == 429 || (500..=599).contains(status)
+        }
+        _ => false,
+    }
+}
+
+fn safe_backend_error_summary(error: &BackendError) -> String {
+    match error {
+        BackendError::HttpStatus { status, body, .. } => {
+            let detail = body
+                .as_deref()
+                .map(safe_invalid_response_detail)
+                .unwrap_or_default();
+            if detail.is_empty() {
+                format!("backend HTTP status: {status} ({})", error.code())
+            } else {
+                format!("backend HTTP status: {status} ({}): {detail}", error.code())
+            }
+        }
+        BackendError::InvalidResponse(detail) => {
+            let safe_detail = safe_invalid_response_detail(detail);
+            if safe_detail.is_empty() {
+                format!("backend returned an invalid response ({})", error.code())
+            } else {
+                format!(
+                    "backend returned an invalid response ({}): {safe_detail}",
+                    error.code()
+                )
+            }
+        }
+        BackendError::ContextOverflow { message } => {
+            let detail = safe_invalid_response_detail(message);
+            if detail.is_empty() {
+                format!("backend context window exceeded ({})", error.code())
+            } else {
+                format!(
+                    "backend context window exceeded ({}): {detail}",
+                    error.code()
+                )
+            }
+        }
+        BackendError::Authentication { code } => format!("backend authentication: {code}"),
+        BackendError::CircuitOpen { retry_after_ms } => {
+            format!("backend circuit is open for another {retry_after_ms} ms")
+        }
+        BackendError::EmptyResponse => "backend returned an empty completion".to_owned(),
+        BackendError::Cancelled => "backend request was cancelled".to_owned(),
+        BackendError::Steered => "backend request was superseded by a steer".to_owned(),
+        BackendError::DeadlineExceeded => "backend request deadline exceeded".to_owned(),
+        BackendError::Configuration(message) if message.starts_with(SESSION_BUDGET_EXCEEDED) => {
+            message[SESSION_BUDGET_EXCEEDED.len()..]
+                .trim_start_matches([':', ' '])
+                .to_owned()
+        }
+        BackendError::Configuration(_)
+        | BackendError::Transport(_)
+        | BackendError::AdmissionDenied(_) => error.to_string(),
+    }
+}
+
+fn map_agent_error_to_turn_engine(error: AgentError) -> TurnEngineError {
+    match error {
+        AgentError::Closed => TurnEngineError::Closed,
+        AgentError::NoActiveTurn | AgentError::NotIdle => {
+            TurnEngineError::TurnFailed(error.to_string())
+        }
+        AgentError::InvalidTurn(msg) => TurnEngineError::InvalidTurn(msg),
+        AgentError::Session(err) => TurnEngineError::Session(err.to_string()),
+        AgentError::B3(msg) => TurnEngineError::Handoff(msg.to_string()),
+        AgentError::Tool(err) => TurnEngineError::Tool(err.to_string()),
+        AgentError::ToolLoopLimit(limit) => TurnEngineError::ToolLoopLimit(format!(
+            "tool loop limit exceeded ({limit})"
+        )),
+        AgentError::Recovery(msg) => TurnEngineError::Recovery(msg),
+        AgentError::Governance(msg) => TurnEngineError::Governance(msg),
+        AgentError::Approval(msg) => TurnEngineError::Approval(msg.to_string()),
+        AgentError::Backend(ref backend_error) => match backend_error {
+            BackendError::Cancelled => TurnEngineError::Cancelled,
+            BackendError::ContextOverflow { .. } => {
+                TurnEngineError::ContextOverflow(safe_backend_error_summary(backend_error))
+            }
+            BackendError::Configuration(message) => {
+                if message.starts_with(SESSION_BUDGET_EXCEEDED) {
+                    TurnEngineError::BudgetExceeded(safe_backend_error_summary(backend_error))
+                } else {
+                    TurnEngineError::Config(safe_backend_error_summary(backend_error))
+                }
+            }
+            _ => {
+                let summary = safe_backend_error_summary(backend_error);
+                if backend_error_is_retryable(backend_error) {
+                    TurnEngineError::BackendRetryable {
+                        summary,
+                        code: "model_failed",
+                    }
+                } else {
+                    TurnEngineError::BackendFatal {
+                        summary,
+                        code: "model_failed",
+                    }
+                }
+            }
+        },
+    }
+}
+
+/// Active turn session delegating directly to embedded `zenpi::core::Agent`.
+struct ZenpiTurnSession {
+    agent: Agent,
+    bridge_config: ZenpiBridgeConfig,
+    runtime_handle: Handle,
+    fallback_port: Option<Arc<dyn ZenpiFallbackPort>>,
+    repaired_interrupted_tools: usize,
+}
+
+impl TurnSession for ZenpiTurnSession {
+    fn session_id(&self) -> &str {
+        self.agent.session().session_id()
+    }
+
+    fn repaired_interrupted_tools(&self) -> usize {
+        self.repaired_interrupted_tools
+    }
+
+    fn steer_handle(&self) -> TurnSteerHandle {
+        let port = self.agent.input_port();
+        let session_id = self.agent.session().session_id().to_owned();
+        TurnSteerHandle::from_submitter(move |text| {
+            let unique_id = uuid::Uuid::new_v4().simple();
+            let req = zenpi::protocol::InputQueueRequest {
+                schema_version: zenpi::protocol::PROTOCOL_VERSION,
+                id: format!("steer-req-{unique_id}"),
+                kind: "input_queue".to_owned(),
+                session_id: session_id.clone(),
+                input_queue: zenpi::protocol::InputQueueAction::Enqueue {
+                    input_id: format!("steer-{unique_id}"),
+                    kind: zenpi::input_queue::InputKind::Steer,
+                    text,
+                },
+            };
+            let ticket = port.submit(req).map_err(|err| err.to_string())?;
+            Ok(TurnSteerTicket::from_poller(move || {
+                match ticket.try_recv() {
+                    Ok(Ok(_)) => TurnSteerStatus::Accepted,
+                    Ok(Err(err)) => TurnSteerStatus::Rejected(err),
+                    Err(mpsc::TryRecvError::Empty) => TurnSteerStatus::Pending,
+                    Err(mpsc::TryRecvError::Disconnected) => TurnSteerStatus::Disconnected,
+                }
+            }))
+        })
+    }
+
+    fn run_turn(
+        &mut self,
+        request: TurnRequest,
+        tracked_turn_id: Option<&mut Option<String>>,
+        cancel: &CancellationToken,
+        on_event: &mut dyn FnMut(TurnStreamEvent),
+    ) -> Result<TurnOutcome, TurnEngineError> {
+        let cancel_waker = zenpi::backend::CancelWaker::new();
+        let wake_handle = {
+            let waker = cancel_waker.clone();
+            let token = cancel.clone();
+            self.runtime_handle.spawn(async move {
+                token.cancelled().await;
+                waker.wake();
+            })
+        };
+        let mut usage = TurnUsageDelta::default();
+        let mut model_turns = 0_usize;
+        let mut local_turn_id: Option<String> = None;
+        let tracked = tracked_turn_id.unwrap_or(&mut local_turn_id);
+        let fallback_ref = request
+            .use_fallback_delivery
+            .then_some(self.fallback_port.as_ref())
+            .flatten();
+        let attempt = zenpi::backend::with_cancel_waker(&cancel_waker, || {
+            run_root_turn_with_fallback_tracked(
+                &mut self.agent,
+                &self.bridge_config,
+                &self.runtime_handle,
+                fallback_ref,
+                TurnInputRequest::new(request.prompt),
+                tracked,
+                || cancel.is_cancelled(),
+                |event| {
+                    if let Some(neutral) = map_provider_event(&event) {
+                        match &neutral {
+                            TurnStreamEvent::Usage(delta) => usage.add_assign(*delta),
+                            TurnStreamEvent::Completed { .. } => {
+                                model_turns = model_turns.saturating_add(1);
+                            }
+                            _ => {}
+                        }
+                        on_event(neutral);
+                    }
+                    Ok(())
+                },
+            )
+        });
+        wake_handle.abort();
+        match attempt {
+            Ok(outcome) => Ok(TurnOutcome {
+                assistant_text: outcome.assistant.as_ref().map(|t| t.content.clone()),
+                assistant_turn_id: outcome.assistant.as_ref().map(|t| t.id.clone()),
+                fallback_ticket: outcome.fallback_ticket,
+                delivery_warning: outcome.delivery_warning,
+                usage,
+                model_turns,
+            }),
+            Err(err) => Err(map_agent_error_to_turn_engine(err)),
+        }
+    }
+
+    fn committed_tool_results(&self) -> Vec<CommittedToolResult> {
+        project_committed_tool_results(self.agent.session().turns())
+    }
+
+    fn latest_request_timing(&self) -> Option<TurnTimingSummary> {
+        latest_request_record_from_turns(self.agent.session().turns())
+            .as_ref()
+            .map(summarize_request_timing)
+    }
+}
+
+/// Default `TurnEngine` adapter delegating directly to embedded `zenpi`.
+pub struct ZenpiTurnEngine;
+
+impl TurnEngine for ZenpiTurnEngine {
+    fn name(&self) -> &'static str {
+        "zenpi-embedded"
+    }
+
+    fn open_session(
+        &self,
+        request: TurnSessionOpenRequest<'_>,
+    ) -> Result<Box<dyn TurnSession>, TurnEngineError> {
+        let mut raw_backend = build_zenpi_openai_backend_with_thinking(
+            request.route,
+            request.store,
+            request.policy,
+            request.request_overrides,
+            request.thinking_controller,
+        )
+        .map_err(|err| {
+            if request.atomic_model_switch.is_some() {
+                TurnEngineError::ModelSwitch(format!(
+                    "target model backend initialization failed: {err}"
+                ))
+            } else {
+                TurnEngineError::Config(err.to_string())
+            }
+        })?;
+        if let Some(hooks) = request.hooks.as_ref() {
+            let hooks_obs = Arc::clone(hooks);
+            let protocol = request.protocol_wire_label;
+            raw_backend = raw_backend.with_inference_observer(move |event| match event {
+                zenpi::backend::InferenceEvent::Sent {
+                    model,
+                    reasoning_effort,
+                } => hooks_obs.on_inference_sent(protocol, model, reasoning_effort),
+                zenpi::backend::InferenceEvent::ModelEcho(model) => {
+                    hooks_obs.on_inference_model_echo(model)
+                }
+            });
+        }
+        let base: Arc<dyn Backend> = Arc::new(raw_backend);
+        let descriptor_budget = base
+            .model_descriptor(request.route.model.as_deref())
+            .ok()
+            .flatten()
+            .map(|desc| zenpi::context::ContextBudget {
+                max_tokens: desc.context_window,
+                reserved_output_tokens: desc.max_output_tokens.min(16_384),
+            });
+
+        let (session_store, resume_info) = match request.journal {
+            TurnSessionJournal::CreateNew { path } => {
+                let store = zenpi::session::SessionStore::open(&path).map_err(|err| {
+                    TurnEngineError::Session(format!("Could not open the zenpi session store: {err}"))
+                })?;
+                (store, None)
+            }
+            TurnSessionJournal::ResumeExisting {
+                path,
+                expected_session_id,
+                clear_pending_input_queue,
+            } => {
+                let store = zenpi::session::SessionStore::open_existing(&path).map_err(|err| {
+                    TurnEngineError::Session(format!(
+                        "Could not open existing zenpi session journal: {err}"
+                    ))
+                })?;
+                if let Some(expected_id) = expected_session_id.as_deref()
+                    && store.session_id() != expected_id
+                {
+                    return Err(TurnEngineError::Session(format!(
+                        "Session journal id mismatch: expected {expected_id}, found {}",
+                        store.session_id()
+                    )));
+                }
+                (store, Some((path, expected_session_id, clear_pending_input_queue)))
+            }
+        };
+
+        let journal_session_id = session_store.session_id().to_owned();
+        let build_wrapped = |inner_arc: Arc<dyn Backend>,
+                             route: ResolvedRoute,
+                             initial_frame: Option<PendingVisionFrame>,
+                             hooks: Option<Arc<dyn TurnExecutionHooks>>|
+         -> Box<dyn Backend> {
+            let binding = SharedBackend(Arc::clone(&inner_arc));
+            let mut metered = MeteredVisionBackend::new(
+                Box::new(SharedBackend(inner_arc)),
+                route,
+                request.meter.clone(),
+                request.config.vision_slot.clone(),
+                initial_frame,
+                Arc::clone(&request.observed_output_or_tool),
+            );
+            if let Some(media_root) = request.media_root.as_ref() {
+                metered = metered.with_media_root(media_root.clone(), journal_session_id.clone());
+            }
+            Box::new(HookedBackend {
+                inner: metered,
+                binding,
+                hooks,
+            })
+        };
+
+        let target_backend = build_wrapped(
+            Arc::clone(&base),
+            request.route.clone(),
+            request.initial_frame,
+            request.hooks.clone(),
+        );
+        let pending_switch = request.atomic_model_switch.as_ref().filter(|sw| {
+            resume_info.is_some()
+                && (sw.target_model != sw.previous_model
+                    || sw.target_reasoning_effort != sw.previous_reasoning_effort)
+        });
+        let (initial_backend, switch_pair) = if let Some(sw) = pending_switch {
+            let mut prev_route = request.route.clone();
+            if !sw.previous_model.is_empty() {
+                prev_route.model = Some(sw.previous_model.clone());
+            }
+            let prev_raw = build_zenpi_openai_backend_with_thinking(
+                &prev_route,
+                request.store,
+                request.policy,
+                request.request_overrides,
+                None,
+            )
+            .map_err(|err| {
+                TurnEngineError::ModelSwitch(format!(
+                    "could not reconstruct previous connection before atomic switch: {err}"
+                ))
+            })?;
+            let prev_arc: Arc<dyn Backend> = Arc::new(prev_raw);
+            let prev_wrapped = build_wrapped(prev_arc, prev_route, None, request.hooks.clone());
+            (prev_wrapped, Some((sw.clone(), target_backend)))
+        } else {
+            (target_backend, None)
+        };
+
+        let bridge_config = to_zenpi_bridge_config(request.config);
+        let catalog = request
+            .tool_host
+            .map(|h| Arc::new(NeutralToolHostBridge(h)) as Arc<dyn ZenpiToolCatalog>);
+        let ctx = request
+            .context_provider
+            .map(|c| Arc::new(NeutralContextProviderBridge(c)) as Arc<dyn ZenpiContextProvider>);
+        let fallback_port = request
+            .fallback_port
+            .map(|f| Arc::new(NeutralFallbackPortBridge(f)) as Arc<dyn ZenpiFallbackPort>);
+
+        let mut agent = Agent::new(session_store, initial_backend)
+            .with_streaming_readonly_tool_prefetch(request.config.streaming_readonly_tool_prefetch);
+        if let Some(budget) = descriptor_budget {
+            agent.set_context_budget(budget);
+        }
+        install_on_idle_agent(
+            &mut agent,
+            &bridge_config,
+            request.runtime_handle.clone(),
+            catalog,
+            ctx,
+        )
+        .map_err(map_agent_error_to_turn_engine)?;
+
+        let mut repaired_interrupted_tools = 0_usize;
+        if let Some((resume_path, expected_id, clear_queue)) = resume_info {
+            repaired_interrupted_tools = agent
+                .resume_session_host_owned(resume_path, expected_id.as_deref())
+                .map_err(map_agent_error_to_turn_engine)?;
+            if clear_queue {
+                let sid = agent.session().session_id().to_owned();
+                let mut after_seq: Option<u64> = None;
+                for page_idx in 0..32_usize {
+                    let list_req = zenpi::protocol::InputQueueRequest {
+                        schema_version: zenpi::protocol::PROTOCOL_VERSION,
+                        id: format!("op-clear-list-{page_idx}"),
+                        kind: "input_queue".to_owned(),
+                        session_id: sid.clone(),
+                        input_queue: zenpi::protocol::InputQueueAction::List {
+                            after_sequence: after_seq,
+                            limit: 32,
+                        },
+                    };
+                    let Ok(zenpi::input_queue::InputQueueReply::Page {
+                        inputs,
+                        next_sequence,
+                    }) = agent.input_queue_request(list_req)
+                    else {
+                        break;
+                    };
+                    if inputs.is_empty() {
+                        break;
+                    }
+                    for item in inputs {
+                        let cancel_req = zenpi::protocol::InputQueueRequest {
+                            schema_version: zenpi::protocol::PROTOCOL_VERSION,
+                            id: format!("op-clear-cancel-{}", item.id),
+                            kind: "input_queue".to_owned(),
+                            session_id: sid.clone(),
+                            input_queue: zenpi::protocol::InputQueueAction::Cancel {
+                                input_id: item.id,
+                            },
+                        };
+                        let _ = agent.input_queue_request(cancel_req);
+                    }
+                    match next_sequence {
+                        Some(seq) => after_seq = Some(seq),
+                        None => break,
+                    }
+                }
+            }
+        }
+
+        if let Some((sw, next_backend)) = switch_pair {
+            if sw.target_model.trim().is_empty() {
+                return Err(TurnEngineError::ModelSwitch(
+                    "target model cannot be empty".into(),
+                ));
+            }
+            let selection_req = zenpi::core::ConnectionSelection {
+                owner_id: agent.owner_label().to_owned(),
+                profile: request.route.provider_name.clone(),
+                model: Some(sw.target_model),
+                expected_selection_revision: Some(agent.selection_revision()),
+                backend: next_backend,
+            };
+            match agent.select_connection(selection_req) {
+                Ok(zenpi::core::ConnectionSelectionOutcome::Applied { .. }) => {}
+                Ok(zenpi::core::ConnectionSelectionOutcome::Rejected { code, detail }) => {
+                    return Err(TurnEngineError::ModelSwitch(format!(
+                        "select_connection rejected ({}): {detail}",
+                        code.as_str()
+                    )));
+                }
+                Err(error) => {
+                    return Err(TurnEngineError::ModelSwitch(format!(
+                        "select_connection failed: {error}"
+                    )));
+                }
+            }
+        }
+
+        if let Err(error) = agent.configure_steer_queue_mode(zenpi::input_queue::QueueMode::All) {
+            tracing::warn!(%error, "Could not enable QueueMode::All on embedded agent");
+        }
+
+        Ok(Box::new(ZenpiTurnSession {
+            agent,
+            bridge_config,
+            runtime_handle: request.runtime_handle,
+            fallback_port,
+            repaired_interrupted_tools,
+        }))
+    }
+}
+
+struct ScriptedBackendAdapter(Arc<dyn ScriptedTurnBackend>);
+
+impl Backend for ScriptedBackendAdapter {
+    fn complete(&self, request: CompletionRequest<'_>) -> Result<Completion, BackendError> {
+        self.complete_with_control(request, &|| false, &mut |_| Ok(()))
+    }
+
+    fn complete_with_request_control(
+        &self,
+        request: CompletionRequest<'_>,
+        control: &mut zenpi::backend::RequestControl<'_>,
+        sink: &mut dyn FnMut(ProviderEvent) -> Result<(), BackendError>,
+    ) -> Result<Completion, BackendError> {
+        control.check_cancelled()?;
+        self.complete_with_control(request, &|| control.check_cancelled().is_err(), sink)
+    }
+
+    fn complete_with_control(
+        &self,
+        request: CompletionRequest<'_>,
+        cancelled: &dyn Fn() -> bool,
+        sink: &mut dyn FnMut(ProviderEvent) -> Result<(), BackendError>,
+    ) -> Result<Completion, BackendError> {
+        if cancelled() {
+            return Err(BackendError::Cancelled);
+        }
+        let neutral_req = ScriptedTurnRequest {
+            turn_id: request.turn_id.to_owned(),
+            instructions: request.instructions.map(str::to_owned),
+            turn_contents: request.turns.iter().map(|t| t.content.clone()).collect(),
+            tool_names: request.tools.iter().map(|t| t.name.clone()).collect(),
+        };
+        let out = self
+            .0
+            .complete(neutral_req, cancelled)
+            .map_err(|msg| {
+                if cancelled() || msg == "cancelled" {
+                    BackendError::Cancelled
+                } else {
+                    BackendError::Transport(msg)
+                }
+            })?;
+        if let Some(usage) = out.usage {
+            sink(ProviderEvent::Usage {
+                usage: zenpi::backend::Usage {
+                    input_tokens: usage.input_tokens,
+                    cache_read_tokens: usage.cache_read_tokens,
+                    output_tokens: usage.output_tokens,
+                    reasoning_tokens: usage.reasoning_tokens,
+                    ..Default::default()
+                },
+            })?;
+        }
+        if !out.content.is_empty() {
+            sink(ProviderEvent::TextDelta {
+                delta: out.content.clone(),
+            })?;
+            sink(ProviderEvent::TextDone {
+                text: out.content.clone(),
+            })?;
+        }
+        sink(ProviderEvent::Completed {
+            response_id: Some(format!("scripted-{}", request.turn_id)),
+            model: Some("scripted".to_owned()),
+        })?;
+        let mut completion = if out.tool_calls.is_empty() {
+            Completion::text(out.content)
+        } else {
+            let calls = out
+                .tool_calls
+                .into_iter()
+                .map(|c| zenpi::tools::ToolCall {
+                    id: c.id,
+                    name: c.name,
+                    arguments: c.arguments,
+                })
+                .collect();
+            let mut c = Completion::text(out.content);
+            c.tool_calls = calls;
+            c.stop_reason = zenpi::backend::StopReason::ToolUse;
+            c
+        };
+        if let Some(usage) = out.usage {
+            completion.usage = Some(zenpi::backend::Usage {
+                input_tokens: usage.input_tokens,
+                cache_read_tokens: usage.cache_read_tokens,
+                output_tokens: usage.output_tokens,
+                reasoning_tokens: usage.reasoning_tokens,
+                ..Default::default()
+            });
+        }
+        Ok(completion)
+    }
+}
+
+pub(crate) fn open_scripted_turn_session_zenpi(
+    journal_path: PathBuf,
+    config: &TurnEngineConfig,
+    runtime_handle: Handle,
+    tool_host: Option<Arc<dyn ToolHost>>,
+    context_provider: Option<Arc<dyn ContextProvider>>,
+    fallback_port: Option<Arc<dyn FallbackPort>>,
+    backend: Arc<dyn ScriptedTurnBackend>,
+) -> Result<Box<dyn TurnSession>, TurnEngineError> {
+    let session_store = zenpi::session::SessionStore::open(&journal_path).map_err(|err| {
+        TurnEngineError::Session(format!("Could not open scripted session store: {err}"))
+    })?;
+    let bridge_config = to_zenpi_bridge_config(config);
+    let catalog = tool_host
+        .map(|h| Arc::new(NeutralToolHostBridge(h)) as Arc<dyn ZenpiToolCatalog>);
+    let ctx = context_provider
+        .map(|c| Arc::new(NeutralContextProviderBridge(c)) as Arc<dyn ZenpiContextProvider>);
+    let fb = fallback_port
+        .map(|f| Arc::new(NeutralFallbackPortBridge(f)) as Arc<dyn ZenpiFallbackPort>);
+    let mut agent = Agent::new(session_store, Box::new(ScriptedBackendAdapter(backend)))
+        .with_streaming_readonly_tool_prefetch(config.streaming_readonly_tool_prefetch);
+    install_on_idle_agent(&mut agent, &bridge_config, runtime_handle.clone(), catalog, ctx)
+        .map_err(map_agent_error_to_turn_engine)?;
+    let _ = agent.configure_steer_queue_mode(zenpi::input_queue::QueueMode::All);
+    Ok(Box::new(ZenpiTurnSession {
+        agent,
+        bridge_config,
+        runtime_handle,
+        fallback_port: fb,
+        repaired_interrupted_tools: 0,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
     use crate::catalog::{
         Capabilities, CapabilityRole, CredentialRef, DisclosureTier, EnginePresetId, Endpoint,
     };

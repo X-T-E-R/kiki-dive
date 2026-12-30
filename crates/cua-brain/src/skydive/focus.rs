@@ -21,7 +21,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use cua_contract::{ContentRect, CoordMapper, Rect};
+use divekit_contract::{ContentRect, CoordMapper, Rect};
 use image::{Rgba, RgbaImage, imageops::FilterType};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -811,7 +811,7 @@ impl LetterboxLayout {
         &self,
         source_bounds: Rect,
         window_bounds: Rect,
-    ) -> Result<CoordMapper, cua_contract::ContractError> {
+    ) -> Result<CoordMapper, divekit_contract::ContractError> {
         CoordMapper::new(
             source_bounds,
             window_bounds,

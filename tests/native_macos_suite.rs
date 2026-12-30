@@ -1,4 +1,4 @@
-use deskdive::desktop::Rect;
+use divekit_desktop::desktop::Rect;
 #[path = "../src/overlay/macos/viewport.rs"]
 mod viewport;
 use viewport::clamp_viewport;
@@ -43,8 +43,7 @@ fn viewport_edges_are_half_open() {
     assert_eq!(clamp_viewport(edge, edge), Some((edge, r(0, 0, 1, 1))));
 }
 
-#[path = "../src/desktop/macos/protected.rs"]
-mod protected;
+include!(concat!(env!("OUT_DIR"), "/macos_tests.rs"));
 #[test]
 fn password_focus_is_only_reported_when_it_is_known() {
     use protected::{UnknownFocus, ax_attribute, password_focus as check};
@@ -69,8 +68,6 @@ fn password_focus_is_only_reported_when_it_is_known() {
         assert_eq!(check(false, role, invalid), None);
     }
 }
-#[path = "../src/desktop/macos/filter.rs"]
-mod filter;
 #[test]
 fn filters_survive_only_unchanged_or_shrinking_visibility() {
     use filter::FilterCacheState;
@@ -167,12 +164,12 @@ fn damage_across_displays_maps_both_source_and_destination() {
 mod tray_macos;
 
 #[cfg(not(target_os = "macos"))]
-use deskdive::overlay;
+use kiki_dive_runtime::overlay;
 
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn status_item_keeps_distinct_recording_tags_when_the_menu_refreshes() {
-    use deskdive::{
+    use kiki_dive_runtime::{
         i18n::{I18nCatalog, Locale, MsgKey},
         recording::RecordingState,
     };

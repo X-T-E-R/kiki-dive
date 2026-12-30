@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use cua_contract::ExecutionEpoch;
+use divekit_contract::ExecutionEpoch;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 

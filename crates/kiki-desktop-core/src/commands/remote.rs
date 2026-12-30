@@ -1,13 +1,10 @@
 //! Other devices the assistant can work on.
 
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{path::PathBuf, time::Duration};
 
-use cua_targets::{AndroidPhoneAdapter, DeviceProbe, DeviceReport, Probe, TargetError};
-use deskdive::config::TargetsSettings;
-use rust_cua::capability_report::device_reports;
+use cua_targets::{DeviceProbe, DeviceReport, Probe, TargetError};
+use kiki_dive_runtime::config::TargetsSettings;
+use kiki_dive_cli::capability_report::device_reports;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -96,11 +93,10 @@ fn live_devices(
 }
 
 pub(super) async fn probe_targets(targets: &TargetsSettings) -> CrossTargetsProbeDto {
-    let bus_dir = cua_targets::resolve_cua_provider_bus_dir();
-    let (browser, found, uu_remote) = tokio::join!(
+    let (browser, found, cli) = tokio::join!(
         probe_browser(),
         device_reports(targets, PROBE_TIMEOUT),
-        probe_uu_remote_from_dir(bus_dir.as_deref())
+        tokio::task::spawn_blocking(|| cua_targets::discover_uuyc_cli(None, None)),
     );
     let (ego_available, ego_cli_version, ego_detail) = match browser {
         Ok(version) => (true, version, None),
@@ -113,27 +109,11 @@ pub(super) async fn probe_targets(targets: &TargetsSettings) -> CrossTargetsProb
         devices: found.devices,
         android_error: found.phones_error,
         uu_remote: UuRemoteProbeDto {
+            bus_connected: found.v1_bus_connected,
+            provider_name: found.v1_provider_name,
+            cli_available: cli.is_ok_and(|cli| cli.available),
             devices_error: found.paired_computers_error,
-            ..uu_remote
         },
-    }
-}
-
-async fn probe_uu_remote_from_dir(bus_dir: Option<&Path>) -> UuRemoteProbeDto {
-    let providers = match bus_dir {
-        Some(dir) => cua_targets::discover_healthy_providers(dir, PROBE_TIMEOUT, CancellationToken::new()).await,
-        None => Vec::new(),
-    };
-    let primary = providers
-        .iter()
-        .find(|provider| provider.lease().provider_id == cua_targets::UU_PROVIDER_ID)
-        .or(providers.first());
-    let cli = tokio::task::spawn_blocking(|| cua_targets::discover_uuyc_cli(None, None)).await;
-    UuRemoteProbeDto {
-        bus_connected: primary.is_some(),
-        provider_name: primary.map(|provider| provider.lease().display_name.clone()),
-        cli_available: cli.is_ok_and(|cli| cli.available),
-        devices_error: None,
     }
 }
 
@@ -166,8 +146,13 @@ pub async fn connect_wireless_phone(address: &str) -> Result<DeviceReport, Strin
     if !cua_targets::is_wireless_address(address) {
         return Err(NOT_AN_ADDRESS.to_owned());
     }
-    let adapter = AndroidPhoneAdapter::discover().ok_or(NO_ADB)?;
-    let connected = adapter.connect_wireless(address, CancellationToken::new()).await;
+    let connected = cua_targets::connect_wireless_phone_via_sdk(
+        address,
+        PROBE_TIMEOUT,
+        CancellationToken::new(),
+    )
+    .await
+    .ok_or(NO_ADB)?;
     let phone = connected.map_err(|err| wireless_failure(&err))?;
     let probe = DeviceProbe {
         phones: Probe::Found(vec![phone]),
@@ -287,6 +272,8 @@ fn bool_state_label(value: Option<bool>) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     #[tokio::test]
@@ -301,8 +288,17 @@ mod tests {
     #[tokio::test]
     async fn an_empty_bus_offers_no_remote_computers() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let probe = probe_uu_remote_from_dir(Some(dir.path())).await;
-        assert_eq!((probe.bus_connected, probe.provider_name), (false, None));
+        let probe = cua_targets::probe_v1_bus(
+            dir.path(),
+            PROBE_TIMEOUT,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(
+            (!probe.providers.is_empty(), probe.primary_provider_name),
+            (false, None)
+        );
+        assert!(probe.sessions.is_empty());
     }
 
     #[test]
@@ -366,7 +362,10 @@ mod tests {
             args: &'a [String],
             _timeout: Duration,
             _cancel: CancellationToken,
-        ) -> futures::future::BoxFuture<'a, Result<cua_targets::UuycCommandOutput, TargetError>>
+        ) -> futures::future::BoxFuture<
+            'a,
+            Result<cua_targets::UuycCommandOutput, cua_targets::RemoteDriverError>,
+        >
         {
             let (status_code, stdout, stderr) = match args.get(1).map(String::as_str) {
                 Some("disconnect") => (

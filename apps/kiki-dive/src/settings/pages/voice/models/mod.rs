@@ -13,7 +13,7 @@ use std::{
     sync::Arc,
 };
 
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     CatalogEntryKind, InstalledPackageReceipt, ModelCatalogEntry, PackageRef, VoiceBinding, VoiceInventory, VoiceSlot,
 };
 use nsh_core::prelude::*;
@@ -147,7 +147,9 @@ pub fn installed_choices(voice: Voice, slot: VoiceSlot) -> Vec<Choice> {
                 .filter(|r| r.kind == kind_of(slot) && !r.pending_cleanup && !r.needs_relocate)
                 .map(|r| {
                     let choice = Choice::new(r.package.canonical_key(), labels::package_title(inventory, &r.package));
-                    match voice.cannot_run(&r.engine) {
+                    match voice.cannot_run(&r.engine).or_else(|| {
+                        kiki_desktop_core::voice_commands::package_usability_error(r).map(Into::into)
+                    }) {
                         Some(why) => choice.note(why).disabled(true),
                         None => choice.note(labels::engine(&r.engine).to_owned()),
                     }

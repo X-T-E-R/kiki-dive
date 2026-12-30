@@ -3,7 +3,7 @@
 
 use std::{collections::HashMap, ops::Deref};
 
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     CancelVoiceDownloadRequest, CancelVoiceOperationRequest, CleanupVoiceModelsRequest, CleanupVoiceModelsResult,
     DeleteVoiceModelRequest, DeleteVoiceModelResult, DownloadJob, DownloadPlanResult, DownloadVoiceModelRequest,
     GetVoiceDefinitionRequest, GetVoiceOperationRequest, ImportLocalReceipt, ImportLocalVoiceModelRequest,
@@ -13,7 +13,7 @@ use cua_contract::voice_hub::{
     TestVoiceModelRequest, VoiceBinding, VoiceDefinitionRecord, VoiceError, VoiceInventory, VoiceOperation, VoiceScope,
     VoiceSlot,
 };
-use deskdive::config::{AppConfig, InvalidField};
+use kiki_dive_runtime::config::{AppConfig, InvalidField};
 use kiki_desktop_core::{
     DesktopApp, commands,
     voice_commands::{self as voice, SpeechInputSource, SpeechOutputSource},

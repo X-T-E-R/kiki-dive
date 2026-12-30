@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use cua_contract::{FeedbackAnchor, KeystrokeAnimation};
+use divekit_contract::{FeedbackAnchor, KeystrokeAnimation};
 use kiki_desktop_core::plugins::{KeyHint, KeyHints, PluginOverlay, follow_events, is_modifier_key, key_hint};
 use nsh_core::prelude::*;
 

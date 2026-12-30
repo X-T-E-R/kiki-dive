@@ -2,14 +2,14 @@
 
 use std::collections::BTreeMap;
 
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     CancelVoiceOperationRequest, DaemonVoiceSelfTestPayload, GetVoiceOperationRequest,
     TestCustomVoiceProviderRequest, TestVoiceModelRequest, VoiceError, VoiceOperation,
     VoiceOperationKind, VoiceOperationPhase,
 };
-use deskdive::daemon::{DaemonIpc, IpcRequest, IpcResponse, LocalIpcClient};
+use kiki_dive_runtime::daemon::{DaemonIpc, IpcRequest, IpcResponse, LocalIpcClient};
 #[cfg(feature = "voice-hub")]
-use deskdive::models::voice::self_test::{
+use kiki_dive_runtime::models::voice::self_test::{
     execute_daemon_self_test, execute_draft_self_test_with_sample,
 };
 
@@ -26,7 +26,7 @@ fn spawn_local_draft_self_test(
     state: &DesktopAppState,
     app: Option<&DesktopApp>,
     request: TestCustomVoiceProviderRequest,
-    draft: cua_contract::voice_hub::VoiceProviderDefinition,
+    draft: kiki_dive_contract::voice_hub::VoiceProviderDefinition,
 ) -> VoiceOperation {
     // Draft secrets never cross external IPC; register, cancel, and complete the operation
     // on the single in-process `VoiceRuntime` owner (`embedded_voice_runtime` if running,

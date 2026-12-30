@@ -168,7 +168,7 @@ pub struct HudOptions {
     /// feedback canvas (`HudOverlayEngine`) without legacy pill/panel chrome.
     pub feedback_only: bool,
     /// Initial `[ui.feedback]` settings applied to `HudOverlayEngine`.
-    pub initial_feedback: Option<cua_contract::InputFeedbackConfig>,
+    pub initial_feedback: Option<divekit_contract::InputFeedbackConfig>,
 }
 
 impl HudOptions {
@@ -689,13 +689,13 @@ pub trait Overlay: Send + Sync {
     fn uses_unified_feedback(&self) -> bool {
         false
     }
-    /// Push a sanitized structured runtime feedback event (`cua-contract::RuntimeEvent`)
+    /// Push a sanitized structured runtime feedback event (`divekit-contract::RuntimeEvent`)
     /// directly to the unified native HUD engine (cursor, click ripples, drag curve,
     /// scroll pulse, keystroke/text capsules, edge glow).
-    fn runtime_event(&self, _event: cua_contract::RuntimeEvent) {}
+    fn runtime_event(&self, _event: kiki_dive_contract::RuntimeEvent) {}
     /// Apply an already-parsed `[ui.feedback]` configuration immediately without
     /// restarting or re-reading disk.
-    fn set_feedback_config(&self, _config: cua_contract::InputFeedbackConfig) {}
+    fn set_feedback_config(&self, _config: divekit_contract::InputFeedbackConfig) {}
     /// Select the `[ui.feedback.scene_overrides]` entry that applies right now.
     fn set_feedback_scene(&self, _scene: Option<&str>) {}
     /// Apply the UI pack `pack_id` found under `config_dir`, or the built-in look.
@@ -715,8 +715,8 @@ pub trait Overlay: Send + Sync {
     /// events of [`FEEDBACK_PREVIEW_SESSION`] are visible.
     fn begin_feedback_preview(
         &self,
-        _config: Option<cua_contract::InputFeedbackConfig>,
-    ) -> BoxFuture<'_, Result<cua_contract::InputFeedbackConfig, OverlayError>> {
+        _config: Option<divekit_contract::InputFeedbackConfig>,
+    ) -> BoxFuture<'_, Result<divekit_contract::InputFeedbackConfig, OverlayError>> {
         Box::pin(async {
             Err(OverlayError::Unavailable("No HUD to preview on".into()))
         })

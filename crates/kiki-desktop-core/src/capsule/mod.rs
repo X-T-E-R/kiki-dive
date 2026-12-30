@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use deskdive::config::CapsulePosition;
+use kiki_dive_runtime::config::CapsulePosition;
 
 use self::layout::{
     CapsuleLayoutMetrics, CapsuleState, EXPANDED_VISIBLE_MIN_H, HorizontalAnchor, MonitorWorkArea,
@@ -51,7 +51,7 @@ pub struct CapsuleStateEvent {
 /// instead of expanding over the active pen path.
 #[derive(Clone, Debug)]
 struct ActiveDodgePaths {
-    screen_bounds: cua_contract::Rect,
+    screen_bounds: divekit_contract::Rect,
     points: Vec<(i32, i32)>,
     segments: Vec<((i32, i32), (i32, i32))>,
 }
@@ -350,14 +350,14 @@ pub fn resize_expanded(
         current.position,
     )?;
     if let Some(active) = app.capsule.with(|m| m.active_dodge_paths.clone()) {
-        let card_rect = cua_contract::Rect {
+        let card_rect = divekit_contract::Rect {
             x: rect.x,
             y: rect.y,
             width: rect.w,
             height: rect.h,
         };
-        let mut dodged_candidate: Option<cua_contract::Rect> = None;
-        let _ = deskdive::overlay::dodge::dodge_status_card_paths(
+        let mut dodged_candidate: Option<divekit_contract::Rect> = None;
+        let _ = kiki_dive_runtime::overlay::dodge::dodge_status_card_paths(
             active.screen_bounds,
             card_rect,
             &active.points,
@@ -531,7 +531,7 @@ pub fn live_rect(app: &DesktopApp) -> Option<(PhysicalRect, Option<bool>)> {
 /// clear without overwriting saved position or stealing focus.
 pub fn set_active_dodge_paths(
     app: &DesktopApp,
-    screen_bounds: cua_contract::Rect,
+    screen_bounds: divekit_contract::Rect,
     points: Vec<(i32, i32)>,
     segments: Vec<((i32, i32), (i32, i32))>,
 ) {
@@ -772,7 +772,7 @@ mod tests {
         .expect("show expanded");
         let before_growth = live_rect(&app).expect("before growth").0;
         let active_y = before_growth.y + before_growth.h as i32 + 40;
-        let screen = cua_contract::Rect {
+        let screen = divekit_contract::Rect {
             x: 0,
             y: 0,
             width: 1920,
@@ -787,8 +787,8 @@ mod tests {
         resize_expanded(&app, EXPANDED_VISIBLE_MIN_H + 160.0, None)
             .expect("mid-run resize_expanded");
         let after_growth = live_rect(&app).expect("after growth").0;
-        let still_intersects = deskdive::overlay::dodge::rect_intersects_segment(
-            cua_contract::Rect {
+        let still_intersects = kiki_dive_runtime::overlay::dodge::rect_intersects_segment(
+            divekit_contract::Rect {
                 x: after_growth.x,
                 y: after_growth.y,
                 width: after_growth.w,

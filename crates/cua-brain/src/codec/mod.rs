@@ -1,10 +1,10 @@
 //! CUA wire-dialect codecs: declare provider tools and decode completed replies
-//! directly into [`cua_contract::CoreAction`] / [`cua_contract::BrowserRequest`].
+//! directly into [`divekit_contract::CoreAction`] / [`divekit_contract::BrowserRequest`].
 //!
 //! Dialects are explicit per route (`CuaDialect`); model-name guessing is never
-//! used. Every coordinate passes through [`cua_contract::CoordMapper`] so 4K,
+//! used. Every coordinate passes through [`divekit_contract::CoordMapper`] so 4K,
 //! negative-origin multi-monitor and zoomed views resolve to the same
-//! source-relative [`cua_contract::NormPoint`].
+//! source-relative [`divekit_contract::NormPoint`].
 
 pub mod anthropic;
 pub mod gemini;
@@ -12,7 +12,7 @@ pub mod keys;
 pub mod openai;
 pub mod vlm;
 
-use cua_contract::{
+use divekit_contract::{
     BatchCleanup, BrowserRequest, CoreAction, CoordMapper, DesktopDirect, DesktopDirectCapabilities,
     DesktopDirectOutcome, DirectActionError, DirectWindowInfo, HeldInputs, MAX_BATCH_STEPS, MouseButton, NormPoint,
     ObservationMeta, Rect, ServiceCapabilities, SettleOutcome, Target, WindowStateAction,

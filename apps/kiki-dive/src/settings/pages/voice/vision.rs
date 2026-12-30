@@ -1,6 +1,6 @@
 //! 视觉识别: the services that look at pictures and read text off them.
 
-use deskdive::{
+use kiki_dive_runtime::{
     config::{AppConfig, RoleRoute},
     models::CapabilityRole,
 };

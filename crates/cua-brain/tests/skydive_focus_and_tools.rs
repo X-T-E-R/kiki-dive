@@ -36,7 +36,7 @@ use cua_brain::skydive::transport::{
     RtcTrackSelection, SkydiveRtcTransport, TransportError, TransportEvent, TransportStats,
     VideoPixelFormat,
 };
-use cua_contract::{CoreAction, ExecutionEpoch, MonitorInfo, Rect, StopReport};
+use divekit_contract::{CoreAction, ExecutionEpoch, MonitorInfo, Rect, StopReport};
 use image::{Rgba, RgbaImage};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
@@ -1413,12 +1413,12 @@ fn b3_f1_window_focus_coordinate_mapping_uses_e1_source_bounds_and_action_guard(
             .iter()
             .find_map(|a| match a {
                 CoreAction::Click { target, .. } => match target {
-                    cua_contract::Target::Point(p) => Some(*p),
+                    divekit_contract::Target::Point(p) => Some(*p),
                     _ => None,
                 },
                 CoreAction::Batch { steps } => steps.iter().find_map(|s| match s {
                     CoreAction::Click { target, .. } => match target {
-                        cua_contract::Target::Point(p) => Some(*p),
+                        divekit_contract::Target::Point(p) => Some(*p),
                         _ => None,
                     },
                     _ => None,
@@ -1473,12 +1473,12 @@ fn b3_f1_window_focus_coordinate_mapping_uses_e1_source_bounds_and_action_guard(
         .iter()
         .find_map(|a| match a {
             CoreAction::Click { target, .. } => match target {
-                cua_contract::Target::Point(p) => Some(*p),
+                divekit_contract::Target::Point(p) => Some(*p),
                 _ => None,
             },
             CoreAction::Batch { steps } => steps.iter().find_map(|s| match s {
                 CoreAction::Click { target, .. } => match target {
-                    cua_contract::Target::Point(p) => Some(*p),
+                    divekit_contract::Target::Point(p) => Some(*p),
                     _ => None,
                 },
                 _ => None,
@@ -2692,7 +2692,7 @@ fn b3_f9_multi_display_composer_respects_640x360_bounds_and_920_patch_budget() {
 
 #[test]
 fn b3_f1_parameterless_drag_passes_guard_verified_target_point_to_e1() {
-    use cua_contract::{MouseButton, Target};
+    use divekit_contract::{MouseButton, Target};
 
     // Reproduces R2 B3-F1B (`P/drag.rs`): window `(100, 200, 764, 748)` inside
     // desktop `source_bounds (0, 0, 1920, 1080)` letterboxed into 640x360.

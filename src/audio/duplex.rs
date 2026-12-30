@@ -23,7 +23,7 @@ use std::{
     time::Duration,
 };
 
-use cua_contract::{DuplexMode, EffectiveAudioInput, MicMode};
+use kiki_dive_contract::{DuplexMode, EffectiveAudioInput, MicMode};
 use tokio::sync::{mpsc, oneshot, watch};
 
 /// Real-time audio telemetry published directly from live microphone capture
@@ -199,7 +199,7 @@ impl Default for DuplexState {
             confirmed_speech_leases: 0,
             pending_ack_leases: 0,
             echo_tail_ms: 0,
-            mic_priority_hold_ms: cua_contract::EffectiveDuplex::default().mic_priority_hold_ms,
+            mic_priority_hold_ms: kiki_dive_contract::EffectiveDuplex::default().mic_priority_hold_ms,
             earliest_reopen_ms: 0,
             near_end_voice_until_ms: None,
             mic_priority_until_ms: None,
@@ -1572,7 +1572,7 @@ mod tests {
         let gate = AudioDuplexGate::new();
         assert_eq!(
             gate.mic_priority_hold_ms(),
-            cua_contract::EffectiveDuplex::default().mic_priority_hold_ms
+            kiki_dive_contract::EffectiveDuplex::default().mic_priority_hold_ms
         );
         let mut cfg = EffectiveAudioInput::default();
         cfg.mic_mode = MicMode::Ptt;

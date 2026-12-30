@@ -2,10 +2,8 @@
 //! neither move real input nor leave a trace in the event hub or the ledger.
 use std::time::Duration;
 
-use cua_contract::{
-    CursorSemantic, DragPhase, InputFeedbackConfig, MouseButton, NormPoint, ObserveKind, OverlaySessionState,
-    PointerButtonPhase, RuntimeEvent, RuntimeEventPayload,
-};
+use divekit_contract::{CursorSemantic, DragPhase, InputFeedbackConfig, MouseButton, NormPoint, ObserveKind, OverlaySessionState, PointerButtonPhase};
+use kiki_dive_contract::{RuntimeEvent, RuntimeEventPayload};
 use tokio::{
     sync::oneshot,
     task::JoinHandle,
@@ -266,7 +264,7 @@ async fn play(
     }
     let bubble = if look.keystrokes || look.text_input {
         Duration::from_millis(
-            u64::from(look.hold_ms.min(cua_contract::MAX_FEEDBACK_HOLD_MS)) + u64::from(look.fade_ms.min(1_000)),
+            u64::from(look.hold_ms.min(divekit_contract::MAX_FEEDBACK_HOLD_MS)) + u64::from(look.fade_ms.min(1_000)),
         )
     } else {
         Duration::ZERO

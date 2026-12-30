@@ -1,6 +1,6 @@
 //! 标注与动作, 连接详情: what few need to change.
 
-use deskdive::config::{AppConfig, SkydiveCursorSpeed, SkydiveDrawingProfile};
+use kiki_dive_runtime::config::{AppConfig, SkydiveCursorSpeed, SkydiveDrawingProfile};
 use nsh_core::prelude::*;
 
 use crate::{

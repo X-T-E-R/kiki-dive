@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use cua_contract::UserMessageItem;
+use kiki_dive_contract::UserMessageItem;
 use kiki_desktop_core::{
     DesktopApp,
     assistant_power::{AssistantControlState, AssistantEngineKind, AssistantPowerState},

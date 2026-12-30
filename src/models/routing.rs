@@ -837,7 +837,7 @@ mod tests {
             let obs = crate::models::Observation {
                 observation_id: 1,
                 captured_at: tokio::time::Instant::now(),
-                bounds: cua_contract::Rect {
+                bounds: divekit_contract::Rect {
                     x: 0,
                     y: 0,
                     width: 640,

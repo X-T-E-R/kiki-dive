@@ -4,7 +4,6 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   assertCoordinateMode,
-  resolveTargetPoint,
   resolveZoomCropBounds,
   targetPixelsToNormalized1000,
 } from './coordinates.mjs';
@@ -830,71 +829,6 @@ export function createDiveService({
     return records[0] || null;
   }
 
-  function mapRustActionsWithCoordinates(actions, {
-    coordinateMode = 'normalized_1000',
-    zoomRelative = false,
-    sourceSize,
-    cropBounds = null,
-    imageSize = null,
-  }) {
-    const srcW = Math.max(1, Number(sourceSize?.width) || 1);
-    const srcH = Math.max(1, Number(sourceSize?.height) || 1);
-    const geomCtx = {
-      coordinateMode,
-      zoomRelative,
-      logicalSize: { width: srcW, height: srcH },
-      lastObservation: (cropBounds || imageSize) ? { cropBounds, imageSize } : null,
-    };
-    const toNorm1000 = (rawX, rawY) => {
-      const pt = resolveTargetPoint(rawX, rawY, geomCtx);
-      return {
-        x: Math.min(1000, Math.max(0, (pt.targetX / srcW) * 1000)),
-        y: Math.min(1000, Math.max(0, (pt.targetY / srcH) * 1000)),
-      };
-    };
-    const defaultScrollPoint = () => {
-      if (coordinateMode === 'normalized_1000') return [500, 500];
-      if (coordinateMode === 'normalized_01') return [0.5, 0.5];
-      if (coordinateMode === 'image_pixels') {
-        const imgW = Number(imageSize?.width) || (zoomRelative && cropBounds ? Number(cropBounds.width) : srcW);
-        const imgH = Number(imageSize?.height) || (zoomRelative && cropBounds ? Number(cropBounds.height) : srcH);
-        return [Math.max(0, (imgW - 1) / 2), Math.max(0, (imgH - 1) / 2)];
-      }
-      const refW = zoomRelative && cropBounds ? Number(cropBounds.width) : srcW;
-      const refH = zoomRelative && cropBounds ? Number(cropBounds.height) : srcH;
-      return [Math.max(0, (refW - 1) / 2), Math.max(0, (refH - 1) / 2)];
-    };
-
-    return actions.map((a) => {
-      if (!a || typeof a !== 'object') return a;
-      const kind = String(a.kind || '').trim().toLowerCase();
-      if (['click', 'double_click', 'triple_click', 'right_click', 'middle_click', 'move', 'long_press'].includes(kind)) {
-        const pt = toNorm1000(a.x, a.y);
-        return { ...a, x: pt.x, y: pt.y };
-      }
-      if (kind === 'mouse_down' || kind === 'mouse_up') {
-        if (a.x !== undefined && a.x !== null && a.y !== undefined && a.y !== null) {
-          const pt = toNorm1000(a.x, a.y);
-          return { ...a, x: pt.x, y: pt.y };
-        }
-        return a;
-      }
-      if (kind === 'scroll') {
-        const [defX, defY] = defaultScrollPoint();
-        const rx = a.x !== undefined && a.x !== null ? a.x : defX;
-        const ry = a.y !== undefined && a.y !== null ? a.y : defY;
-        const pt = toNorm1000(rx, ry);
-        return { ...a, x: pt.x, y: pt.y };
-      }
-      if (kind === 'drag' || kind === 'swipe') {
-        const p1 = toNorm1000(a.start_x ?? a.startX ?? a.fromX ?? a.x, a.start_y ?? a.startY ?? a.fromY ?? a.y);
-        const p2 = toNorm1000(a.end_x ?? a.endX ?? a.toX, a.end_y ?? a.endY ?? a.toY);
-        return { ...a, start_x: p1.x, start_y: p1.y, end_x: p2.x, end_y: p2.y };
-      }
-      return a;
-    });
-  }
-
   async function observeViaDeviceRuntime({
     targetId = null,
     maxWidth = undefined,
@@ -941,7 +875,16 @@ export function createDiveService({
 
     let roi = null;
     let resolvedZoom = null;
-    if (zoom && srcW > 0 && srcH > 0) {
+    if (zoom) {
+      const previous = prevRefEntry?.frameRef?.binding;
+      if (!(srcW > 0 && srcH > 0) || (coordinateMode === 'image_pixels' && (
+        !previous || previous.runtime_instance !== snap.runtime_instance || previous.key !== record.key
+        || previous.connection_generation !== record.connection.generation || previous.geometry_rev !== record.geometry.rev
+      ))) {
+        const err = new Error('Zoom requires current target geometry and image_pixels requires a matching prior frame.');
+        err.code = 'stale_observation';
+        throw err;
+      }
       resolvedZoom = resolveZoomCropBounds(zoom, {
         coordinateMode,
         logicalSize: { width: srcW, height: srcH },
@@ -1033,7 +976,7 @@ export function createDiveService({
     const rustObservationId = Number(frame.frame_ref?.observation_id) || 0;
     const observationId = allocateObservationId();
     const screenshotId = `${snap.runtime_instance || 'local'}:${record.key}:${rustObservationId || observationId}`;
-    const effectiveCropBounds = frame.frame_ref?.transform?.crop_bounds || roi || null;
+    const effectiveCropBounds = frame.frame_ref?.transform?.crop_bounds ?? null;
 
     if (recordObservation && frame.frame_ref) {
       rustLastFrameRefs.set(frameRefKey, {
@@ -1086,6 +1029,7 @@ export function createDiveService({
       observationId,
       screenshotId,
       frameRef: frame.frame_ref,
+      accessibility: frame.accessibility ?? { status: includeAccessibility ? 'unavailable' : 'not_requested', nodes: [] },
     };
   }
 
@@ -1163,49 +1107,20 @@ export function createDiveService({
     const cropBounds = cachedRefEntry?.cropBounds || cachedRefEntry?.frameRef?.transform?.crop_bounds || null;
     const srcW = Number(record.geometry?.source_px?.[0] || cachedRefEntry?.sourceSize?.width || 1);
     const srcH = Number(record.geometry?.source_px?.[1] || cachedRefEntry?.sourceSize?.height || 1);
-    let effectiveActions = actions;
-    let effectiveCoordinateMode = coordinateMode;
-    if (zoomRelative) {
-      if (!cropBounds) {
-        return {
-          ok: false,
-          code: 'invalid_actions',
-          targetId: record.key,
-          executed: 0,
-          results: [],
-          message: 'zoomRelative=true requires a prior zoomed dive_observe on this target.',
-        };
-      }
-      try {
-        effectiveActions = mapRustActionsWithCoordinates(actions, {
-          coordinateMode,
-          zoomRelative: true,
-          sourceSize: { width: srcW, height: srcH },
-          cropBounds,
-          imageSize: cachedRefEntry?.imageSize || null,
-        });
-        effectiveCoordinateMode = 'normalized_1000';
-      } catch (coordErr) {
-        return {
-          ok: false,
-          code: 'invalid_actions',
-          targetId: record.key,
-          executed: 0,
-          results: [],
-          message: coordErr?.message || String(coordErr),
-        };
-      }
+    if (zoomRelative && (fromHumanPanel || !cachedRefEntry?.frameRef?.transform?.crop_bounds
+      || cachedRefEntry.runtimeInstance !== snap.runtime_instance)) {
+      return {
+        ok: false, code: 'invalid_actions', targetId: record.key, executed: 0, results: [],
+        message: 'zoomRelative=true requires a prior zoomed dive_observe on this target.',
+      };
     }
-
-    const coordContext = {
-      coordinateMode: effectiveCoordinateMode,
-      logicalSize: {
-        width: Number(record.geometry?.logical_px?.[0] || record.geometry?.source_px?.[0] || 0),
-        height: Number(record.geometry?.logical_px?.[1] || record.geometry?.source_px?.[1] || 0),
-      },
+    const translated = encodeActionStepsToRust(actions, {
+      coordinateMode,
+      zoomRelative: Boolean(zoomRelative),
+      cropped: Boolean(cachedRefEntry?.frameRef?.transform?.crop_bounds),
+      logicalSize: zoomRelative ? cropBounds : { width: srcW, height: srcH },
       imageSize: cachedRefEntry?.imageSize || null,
-    };
-    const translated = encodeActionStepsToRust(effectiveActions, coordContext);
+    });
     if (translated.error) {
       return {
         ok: false,
@@ -1301,7 +1216,7 @@ export function createDiveService({
       owner_id: ownerId,
       ...(frameRef ? { frame_ref: frameRef } : {}),
       call_id: callId,
-      coordinate_mode: toRustCoordinateMode(effectiveCoordinateMode),
+      coordinate_mode: toRustCoordinateMode(coordinateMode, { zoomRelative, cropped: Boolean(frameRef?.transform?.crop_bounds) }),
       steps: translated.steps,
       // When JS follows up with observeViaDeviceRuntime (after settleMs), keep observe_after: false
       // so Rust does not perform an unrequested duplicate capture before settleMs elapses.
@@ -1427,7 +1342,7 @@ export function createDiveService({
           targetId: record.key,
           maxWidth: observeMaxWidth,
           maxHeight: observeMaxHeight,
-          coordinateMode: effectiveCoordinateMode,
+          coordinateMode,
           overlay: observeOverlay || 'none',
           context,
           signal,
@@ -1522,7 +1437,7 @@ export function createDiveService({
     if (operatorMcpMode === 'cli') return null;
     syncOperatorMcpPoolConfig(settings);
     if (operatorMcpMode === 'mcp') return operatorMcpPool;
-    // Default 'auto': use persistent rust-cua mcp for real binaries; keep CLI-only custom spawnProcess test stubs intact.
+    // Default 'auto': use persistent kikidive mcp for real binaries; keep CLI-only custom spawnProcess test stubs intact.
     return resolveCliSpawnProcess() ? null : operatorMcpPool;
   }
 
@@ -2594,7 +2509,7 @@ export function createDiveService({
   }
 
   function buildMissingBridgeError(probe = null) {
-    const err = new Error('cua-kiki-bridge binary not found. The kiki-dive plugin ships built-in with Kiki, while the optional Rust cua-kiki-bridge binary must be downloaded separately. Install cua-kiki-bridge into PATH or ~/.kikidive/bin, set bridgeBinaryPath / KIKI_DIVE_BRIDGE_BIN / RUSTCUA_KIKI_BRIDGE_BIN, or switch driverBackend to "auto" or "legacy".');
+    const err = new Error('divekit-bridge (or legacy cua-kiki-bridge) binary not found. The kiki-dive plugin ships built-in with Kiki, while the optional Rust divekit-bridge binary must be downloaded separately. Install divekit-bridge into PATH or ~/.kikidive/bin, set bridgeBinaryPath / DIVEKIT_BRIDGE_BIN / KIKI_DIVE_BRIDGE_BIN / RUSTCUA_KIKI_BRIDGE_BIN, or switch driverBackend to "auto" or "legacy".');
     err.code = 'bridge_binary_not_found';
     if (Array.isArray(probe?.searched) && probe.searched.length > 0) {
       err.searchedCandidates = [...probe.searched];

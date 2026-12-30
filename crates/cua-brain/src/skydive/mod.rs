@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 
-use cua_contract::ExecutionEpoch;
+use divekit_contract::ExecutionEpoch;
 
 pub use cpr_http::{
     CprClientConfig, CprError, CprHttpClient, FeedbackCause, FeedbackReceipt, FeedbackRequest,
@@ -61,7 +61,7 @@ pub use protocol::{
     TaskStateMutation, TaskStateSnapshot, TaskStateTask, TelemetryRecord, ToolCallEvent,
     ToolResultStatus, canonical_event_type,
 };
-pub use recorder::{REDACTED, SessionMeta, SessionRecorder, redact_string, redact_value};
+pub use recorder::{SessionMeta, SessionRecorder};
 pub use replay::{
     ReplayCommandRecord, ReplayEvent, TraceReplayAudit, TraceReplaySummary,
     inspect_trace_for_replay, load_inbound_events_from_trace, replay_events_with_audit,
@@ -1024,18 +1024,35 @@ pub fn execute_ready_batch(
     safety_blocked: bool,
     freshness: Option<(&MediaFreshness, Option<u64>)>,
 ) -> ExecutedBatch {
-    let results = if safety_blocked {
+    execute_ready_batch_scoped(dispatcher, ready, safety_blocked, freshness, false)
+}
+
+fn execute_ready_batch_scoped(
+    dispatcher: &mut SkydiveDispatcher,
+    ready: &[ReadyCommand],
+    safety_blocked: bool,
+    freshness: Option<(&MediaFreshness, Option<u64>)>,
+    observe_only: bool,
+) -> ExecutedBatch {
+    let results = if safety_blocked || observe_only {
         let _ = dispatcher.release_held_inputs_in_place();
         let mut out = Vec::with_capacity(ready.len());
         for item in ready {
-            let allow_cleanup = parse_command(&item.command)
-                .ok()
-                .is_some_and(|parsed| parsed.kind.is_always_allowed_cleanup());
-            if allow_cleanup {
+            let allowed = parse_command(&item.command).is_ok_and(|parsed| {
+                if observe_only {
+                    !safety_blocked && parsed.kind == CommandKind::Inspect
+                } else {
+                    parsed.kind.is_always_allowed_cleanup()
+                }
+            });
+            if allowed {
                 let mut single = dispatcher.dispatch_slice(std::slice::from_ref(item));
                 if let Some(res) = single.pop() {
                     out.push(res);
                 }
+            } else if observe_only && !safety_blocked {
+                out.push(CommandResult::failed(&item.command_id, "observe_mode_read_only")
+                    .with_message("Operator observe mode forbids desktop input."));
             } else {
                 out.push(
                     CommandResult::failed(item.command_id.clone(), "safety_blocked")

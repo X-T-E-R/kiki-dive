@@ -3,13 +3,13 @@
 use std::sync::{Arc, Mutex};
 
 use cua_brain::catalog::SendUserMessageArgs;
-use cua_contract::DeliverySeverity;
-use deskdive::{
+use kiki_dive_contract::DeliverySeverity;
+use kiki_dive_runtime::{
     config::{AppConfig, RoleRoute, lenient::human_rule},
     delivery::{DeliverySubmitPayload, DeliverySubmitRequest},
     models::{CapabilityRole, Catalog},
 };
-use rust_cua::brain_run::BrainConfig;
+use kiki_dive_cli::brain_run::BrainConfig;
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -55,7 +55,7 @@ pub(super) async fn submit_chat_task(
     prompt: &str,
     parent_cancel: CancellationToken,
     mut submission: Submission<'_>,
-    input_source: rust_cua::brain_run::InputSource,
+    input_source: kiki_dive_cli::brain_run::InputSource,
 ) -> CapsuleTaskReceipt {
     let epoch = submission.epoch;
     let brain = match brain_config(config) {
@@ -63,7 +63,7 @@ pub(super) async fn submit_chat_task(
         Err(why) => return submission.failed("brain_config_invalid", why),
     };
     let run_dir = absolute_config_dir(state).join("run");
-    let Ok(ledger) = deskdive::telemetry::JsonlLedger::new(run_dir.clone()) else {
+    let Ok(ledger) = kiki_dive_runtime::telemetry::JsonlLedger::new(run_dir.clone()) else {
         return submission.failed(
             "ledger_init_failed",
             "无法初始化任务记录目录，请检查本机配置目录权限。",
@@ -112,7 +112,7 @@ pub(super) async fn submit_chat_task(
     let bound_persist_warning: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let warning_for_bound = Arc::clone(&bound_persist_warning);
     let pending_ready_for_cb = Arc::clone(&state.voice_chat_first_turn_pending);
-    let hooks = rust_cua::brain_run::ChatSessionHooks {
+    let hooks = kiki_dive_cli::brain_run::ChatSessionHooks {
         session_id: work_session_uuid,
         input_source,
         resume_session_path,
@@ -180,7 +180,7 @@ pub(super) async fn submit_chat_task(
             }
         })),
         on_turn_event: app.cloned().map(|app| {
-            let tell: rust_cua::brain_run::ChatTurnListener =
+            let tell: kiki_dive_cli::brain_run::ChatTurnListener =
                 Arc::new(move |event| app.chat_event(Some(&app), epoch, event));
             tell
         }),
@@ -189,11 +189,11 @@ pub(super) async fn submit_chat_task(
         auto_compact_threshold_live: Some(Arc::clone(&state.chat_auto_compact_threshold_live)),
         assistant_card: app.cloned().map(|app| {
             Arc::new(DesktopAppCardBridge(app))
-                as Arc<dyn rust_cua::tool_wiring::AssistantCardDodgeBridge>
+                as Arc<dyn kiki_dive_cli::tool_wiring::AssistantCardDodgeBridge>
         }),
-        ..rust_cua::brain_run::ChatSessionHooks::default()
+        ..kiki_dive_cli::brain_run::ChatSessionHooks::default()
     };
-    let result = rust_cua::brain_run::execute_prompt_with_hooks(
+    let result = kiki_dive_cli::brain_run::execute_prompt_with_hooks(
         prompt,
         &brain,
         &state.ipc_endpoint,
@@ -242,7 +242,7 @@ pub(super) async fn submit_chat_task(
                 return submission.failed("chat_journal_unavailable", diag);
             }
             let message = raw_err;
-            if input_source == rust_cua::brain_run::InputSource::VoiceAsr {
+            if input_source == kiki_dive_cli::brain_run::InputSource::VoiceAsr {
                 // Whoever speaks may not be looking.
                 tell_user(state, &submission, "voice-turn-failed", &format!("没能完成：{message}")).await;
             }
@@ -273,15 +273,15 @@ async fn tell_user(state: &DesktopAppState, submission: &Submission<'_>, about: 
 }
 
 /// Connects the live NSH floating assistant card (`crate::capsule`) to
-/// `rust_cua::tool_wiring::DesktopE1Runtime` for tail-packet occupancy
+/// `kiki_dive_cli::tool_wiring::DesktopE1Runtime` for tail-packet occupancy
 /// reporting and temporary pre-action dodging without touching user config.
 pub(crate) struct DesktopAppCardBridge(pub(crate) DesktopApp);
 
-impl rust_cua::tool_wiring::AssistantCardDodgeBridge for DesktopAppCardBridge {
-    fn current_card(&self) -> Option<rust_cua::tool_wiring::AssistantCardSnapshot> {
+impl kiki_dive_cli::tool_wiring::AssistantCardDodgeBridge for DesktopAppCardBridge {
+    fn current_card(&self) -> Option<kiki_dive_cli::tool_wiring::AssistantCardSnapshot> {
         let (rect, in_screenshots) = crate::capsule::live_rect(&self.0)?;
-        Some(rust_cua::tool_wiring::AssistantCardSnapshot {
-            rect: cua_contract::Rect {
+        Some(kiki_dive_cli::tool_wiring::AssistantCardSnapshot {
+            rect: divekit_contract::Rect {
                 x: rect.x,
                 y: rect.y,
                 width: rect.w,
@@ -291,7 +291,7 @@ impl rust_cua::tool_wiring::AssistantCardDodgeBridge for DesktopAppCardBridge {
         })
     }
 
-    fn place_temporarily(&self, target: cua_contract::Rect) -> Option<cua_contract::Rect> {
+    fn place_temporarily(&self, target: divekit_contract::Rect) -> Option<divekit_contract::Rect> {
         let desired = crate::capsule::layout::PhysicalRect::new(
             target.x,
             target.y,
@@ -299,7 +299,7 @@ impl rust_cua::tool_wiring::AssistantCardDodgeBridge for DesktopAppCardBridge {
             target.height,
         );
         match crate::capsule::dodge_temporarily(&self.0, desired) {
-            Ok(Some(actual)) => Some(cua_contract::Rect {
+            Ok(Some(actual)) => Some(divekit_contract::Rect {
                 x: actual.x,
                 y: actual.y,
                 width: actual.w,
@@ -315,7 +315,7 @@ impl rust_cua::tool_wiring::AssistantCardDodgeBridge for DesktopAppCardBridge {
 
     fn set_active_paths(
         &self,
-        screen_bounds: cua_contract::Rect,
+        screen_bounds: divekit_contract::Rect,
         points: Vec<(i32, i32)>,
         segments: Vec<((i32, i32), (i32, i32))>,
     ) {
@@ -329,7 +329,7 @@ impl rust_cua::tool_wiring::AssistantCardDodgeBridge for DesktopAppCardBridge {
 
 #[cfg(test)]
 mod tests {
-    use deskdive::config::ProviderConfig;
+    use kiki_dive_runtime::config::ProviderConfig;
 
     use super::*;
 

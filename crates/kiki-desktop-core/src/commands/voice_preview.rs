@@ -6,15 +6,15 @@ use std::{
 };
 
 use cua_brain::catalog::SendUserMessageArgs;
-use cua_contract::{
+use kiki_dive_contract::{
     DeliveryMode, DeliveryPatch, DeliverySeverity, EffectiveDelivery, RuntimeEvent, RuntimeEventPayload,
     RuntimeEventTopic, TtsBackendKind, TtsPatch,
 };
 #[cfg(not(feature = "voice-hub"))]
-use deskdive::models::tts::build_tts_backend;
+use kiki_dive_runtime::models::tts::build_tts_backend;
 #[cfg(feature = "voice-hub")]
-use deskdive::models::tts::build_tts_backend_with_voice_runtime;
-use deskdive::{
+use kiki_dive_runtime::models::tts::build_tts_backend_with_voice_runtime;
+use kiki_dive_runtime::{
     audio::{AudioBackend, AudioDuplexGate, AudioError, platform_audio},
     config::EnvFileStore,
     daemon::{
@@ -138,7 +138,7 @@ async fn play_sample(
         &env_store,
         &effective,
         state.embedded_voice_runtime().as_ref(),
-        cua_contract::voice_hub::VoiceScope::All,
+        kiki_dive_contract::voice_hub::VoiceScope::All,
     );
     #[cfg(not(feature = "voice-hub"))]
     let (synthesizer, request) = build_tts_backend(&config, &env_store, &effective);
@@ -404,7 +404,7 @@ fn voice_terminal_message(reason: &AudioTerminalReason) -> &'static str {
 mod tests {
     use std::fs;
 
-    use deskdive::config::AppConfig;
+    use kiki_dive_runtime::config::AppConfig;
 
     use super::*;
     use crate::{
@@ -417,7 +417,7 @@ mod tests {
         let mut config = AppConfig::default();
         config.tts_profiles.insert(
             "sample".to_owned(),
-            cua_contract::TtsProfileConfig {
+            kiki_dive_contract::TtsProfileConfig {
                 backend: TtsBackendKind::OpenAiCompatible,
                 endpoint: Some(url.to_owned()),
                 ..Default::default()
@@ -521,14 +521,14 @@ mod tests {
 
     #[tokio::test]
     async fn r2_preview_voice_online_external_and_embedded_wake_without_latching_stopped() {
-        use cua_contract::EffectiveDelivery;
-        use deskdive::control::{ControlConfig, ControlHandle, ControlRuntime};
-        use deskdive::daemon::{DaemonServer, spawn_ipc_server};
-        use deskdive::delivery::{DeliverySubmitPayload, DeliverySubmitRequest};
-        use deskdive::desktop::{DesktopBackend, FakeDesktop};
-        use deskdive::models::tts::{DisabledSynthesizer, TtsSynthesisRequest};
-        use deskdive::overlay::NoopOverlay;
-        use deskdive::telemetry::JsonlLedger;
+        use kiki_dive_contract::EffectiveDelivery;
+        use kiki_dive_runtime::control::{ControlConfig, ControlHandle, ControlRuntime};
+        use kiki_dive_runtime::daemon::{DaemonServer, spawn_ipc_server};
+        use kiki_dive_runtime::delivery::{DeliverySubmitPayload, DeliverySubmitRequest};
+        use divekit_desktop::desktop::{DesktopBackend, FakeDesktop};
+        use kiki_dive_runtime::models::tts::{DisabledSynthesizer, TtsSynthesisRequest};
+        use kiki_dive_runtime::overlay::NoopOverlay;
+        use kiki_dive_runtime::telemetry::JsonlLedger;
 
         // 1. External daemon path: failing playback MUST return ok=false (never fake Completed
         //    from DeliveryAccepted), MUST wake promptly via DeliveryAudio event (<5s), and MUST
@@ -540,9 +540,9 @@ mod tests {
 
         let app = AppConfig::default();
         let env_store = EnvFileStore::new(tmp.path());
-        let models = deskdive::models::routing::build_models_for_app(&app, &env_store).unwrap();
+        let models = kiki_dive_runtime::models::routing::build_models_for_app(&app, &env_store).unwrap();
         let desktop: Arc<dyn DesktopBackend> = Arc::new(FakeDesktop::new());
-        let overlay: Arc<dyn deskdive::overlay::Overlay> = Arc::new(NoopOverlay::new());
+        let overlay: Arc<dyn kiki_dive_runtime::overlay::Overlay> = Arc::new(NoopOverlay::new());
         let control = ControlHandle::start_with_runtime(
             ControlConfig::from(&app),
             Arc::clone(&desktop),
@@ -553,7 +553,7 @@ mod tests {
         )
         .await
         .expect("control");
-        let config_path = tmp.path().join(deskdive::config::PRIMARY_CONFIG_FILE_NAME);
+        let config_path = tmp.path().join(kiki_dive_runtime::config::PRIMARY_CONFIG_FILE_NAME);
         fs::write(&config_path, "").unwrap();
         let ledger = Arc::new(JsonlLedger::new(tmp.path().join("ledger")).unwrap());
 
@@ -665,7 +665,7 @@ mod tests {
                 tokio::time::timeout(Duration::from_millis(200), ev_rx.recv()).await
                 && matches!(
                     ev.payload,
-                    cua_contract::RuntimeEventPayload::DeliveryAudio { .. }
+                    kiki_dive_contract::RuntimeEventPayload::DeliveryAudio { .. }
                 )
             {
                 saw_audio_terminal = true;

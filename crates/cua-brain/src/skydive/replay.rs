@@ -653,7 +653,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use cua_contract::{CoordMapper, CoreAction, ExecutionEpoch, Rect, Target};
+    use divekit_contract::{CoordMapper, CoreAction, ExecutionEpoch, Rect, Target};
     use serde_json::json;
     use tempfile::tempdir;
 

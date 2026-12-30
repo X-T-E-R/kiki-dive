@@ -3,7 +3,7 @@ pub mod fixture;
 
 use std::{sync::Arc, time::Duration};
 
-use deskdive::{
+use kiki_dive_runtime::{
     config::{AppConfig, EnvFileStore},
     control::{Action, Update},
     models::{
@@ -555,8 +555,8 @@ fn generic_decisions_require_a_model_and_visual_routes_reject_text_only_jev() {
     ));
 }
 
-fn condition() -> deskdive::models::ConditionInput {
-    deskdive::models::ConditionInput {
+fn condition() -> kiki_dive_runtime::models::ConditionInput {
+    kiki_dive_runtime::models::ConditionInput {
         frame: observation(1).frame,
         condition: "Is the download complete?".into(),
     }
@@ -564,7 +564,7 @@ fn condition() -> deskdive::models::ConditionInput {
 
 #[tokio::test]
 async fn semantic_conditions_use_visual_predicates_or_report_uncertainty() {
-    use deskdive::models::{ConditionVerdict as V, Decider, LocalDecider};
+    use kiki_dive_runtime::models::{ConditionVerdict as V, Decider, LocalDecider};
     assert!(matches!(
         LocalDecider::default()
             .assess_condition(ctx(), condition())
@@ -634,7 +634,7 @@ async fn semantic_conditions_use_visual_predicates_or_report_uncertainty() {
 
 #[tokio::test]
 async fn generative_conditions_send_one_frame_in_each_native_format() {
-    use deskdive::models::ConditionVerdict;
+    use kiki_dive_runtime::models::ConditionVerdict;
     let text = r#"{"verdict":"no_match","reason":"Still downloading"}"#;
     for (kind, reply) in [
         (
@@ -674,7 +674,7 @@ async fn generative_conditions_send_one_frame_in_each_native_format() {
 
 #[tokio::test]
 async fn desktop_input_never_waits_for_the_decider() {
-    use deskdive::{
+    use kiki_dive_runtime::{
         control::{Envelope, ResultMsg, start_control},
         desktop::{FakeDesktop, Primitive, WindowInfo},
         overlay::FakeOverlay,
@@ -744,6 +744,6 @@ async fn stalled_condition_check_is_uncertain() {
     .unwrap();
     assert!(matches!(
         verdict,
-        Ok(deskdive::models::ConditionVerdict::Uncertain { .. })
+        Ok(kiki_dive_runtime::models::ConditionVerdict::Uncertain { .. })
     ));
 }

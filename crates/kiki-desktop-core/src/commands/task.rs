@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 
 use cua_brain::skydive::UserTextFollowUp;
-use deskdive::config::AppConfig;
-use rust_cua::brain_run::{BrainRunResult, ChatFollowUpRequest, InputSource};
+use kiki_dive_runtime::config::AppConfig;
+use kiki_dive_cli::brain_run::{BrainRunResult, ChatFollowUpRequest, InputSource};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -301,7 +301,7 @@ async fn deliver(
     input_source: InputSource,
 ) -> CapsuleTaskReceipt {
     match query_daemon_status_detail(&state.ipc_endpoint).await {
-        Ok((_, cua_contract::SessionState::Terminated)) => {
+        Ok((_, divekit_contract::SessionState::Terminated)) => {
             state.notice_outside_estop(app).await;
             return submission.failed("daemon_terminated", ESTOP_NOTICE);
         }
@@ -431,7 +431,7 @@ fn summary_text(summary: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use deskdive::config::DefaultEngine;
+    use kiki_dive_runtime::config::DefaultEngine;
 
     use super::*;
     use crate::{

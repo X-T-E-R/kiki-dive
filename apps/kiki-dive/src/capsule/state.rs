@@ -1,7 +1,7 @@
 //! The capsule's own state, and what its controls ask of the backend. What
 //! fails shows on the capsule: the settings window may not be open.
 
-use deskdive::{
+use kiki_dive_runtime::{
     config::{CapsuleStyle, DefaultEngine},
     control::{HotkeyMonitorFault, HotkeyMonitorState},
 };

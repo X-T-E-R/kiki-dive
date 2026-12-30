@@ -9,11 +9,11 @@ use std::{
     time::Duration,
 };
 
-use cua_contract::{
+use kiki_dive_contract::{
     DeliveryMode, DuplexMode, MicMode, TtsBackendKind,
     voice_hub::{VoiceBinding, VoiceScope, VoiceSlot},
 };
-use deskdive::config::{AppConfig, RoleRoute};
+use kiki_dive_runtime::config::{AppConfig, RoleRoute};
 use kiki_desktop_core::commands;
 use kiki_dive::nav::Page;
 use nsh_core::{platform::Os, prelude::*};

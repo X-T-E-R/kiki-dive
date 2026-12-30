@@ -12,7 +12,17 @@ const DEFAULT_IDLE_TIMEOUT_MS = 180_000;
 const DEFAULT_BOOT_TIMEOUT_MS = 20_000;
 const SHUTDOWN_GRACE_MS = 600;
 
-export const RUST_BRIDGE_BINARY_NAME = 'cua-kiki-bridge';
+export const RUST_BRIDGE_BINARY_NAME = 'divekit-bridge';
+export const LEGACY_RUST_BRIDGE_BINARY_NAME = 'cua-kiki-bridge';
+export const RUST_BRIDGE_BINARY_NAMES = Object.freeze([
+  RUST_BRIDGE_BINARY_NAME,
+  LEGACY_RUST_BRIDGE_BINARY_NAME,
+]);
+const BRIDGE_ENV_KEYS = Object.freeze([
+  'DIVEKIT_BRIDGE_BIN',
+  'KIKI_DIVE_BRIDGE_BIN',
+  'RUSTCUA_KIKI_BRIDGE_BIN',
+]);
 
 function isRegularFile(candidate, { exists = existsSync, stat = statSync } = {}) {
   if (typeof candidate !== 'string' || !candidate.trim()) return false;
@@ -44,11 +54,11 @@ function binaryNamesForPlatform(baseName, hostPlatform) {
 }
 
 /**
- * Probe for the cua-kiki-bridge executable in priority order:
+ * Probe for the divekit-bridge (with legacy cua-kiki-bridge fallback) executable in priority order:
  * 1) explicit binaryPath setting
- * 2) env.KIKI_DIVE_BRIDGE_BIN / env.RUSTCUA_KIKI_BRIDGE_BIN
- * 3) PATH directories
- * 4) ~/.kikidive/bin and ~/.cargo/bin
+ * 2) env.DIVEKIT_BRIDGE_BIN / env.KIKI_DIVE_BRIDGE_BIN / env.RUSTCUA_KIKI_BRIDGE_BIN
+ * 3) PATH directories (divekit-bridge before legacy cua-kiki-bridge)
+ * 4) ~/.kikidive/bin and ~/.cargo/bin (divekit-bridge before legacy cua-kiki-bridge)
  * 5) repo-relative target/{release,debug} artifacts
  */
 export function probeRustBridgeBinary({
@@ -78,17 +88,20 @@ export function probeRustBridgeBinary({
   const explicitHit = checkCandidate(binaryPath, 'setting');
   if (explicitHit) return explicitHit;
 
-  for (const envKey of ['KIKI_DIVE_BRIDGE_BIN', 'RUSTCUA_KIKI_BRIDGE_BIN']) {
+  for (const envKey of BRIDGE_ENV_KEYS) {
     const hit = checkCandidate(env?.[envKey], 'env');
     if (hit) return hit;
   }
 
-  const names = binaryNamesForPlatform(RUST_BRIDGE_BINARY_NAME, hostPlatform);
+  const nameGroups = RUST_BRIDGE_BINARY_NAMES.map((base) => binaryNamesForPlatform(base, hostPlatform));
 
-  for (const dir of splitPathEnv(env, hostPlatform)) {
-    for (const name of names) {
-      const hit = checkCandidate(path.join(dir, name), 'path');
-      if (hit) return hit;
+  const pathDirs = splitPathEnv(env, hostPlatform);
+  for (const names of nameGroups) {
+    for (const dir of pathDirs) {
+      for (const name of names) {
+        const hit = checkCandidate(path.join(dir, name), 'path');
+        if (hit) return hit;
+      }
     }
   }
 
@@ -97,10 +110,12 @@ export function probeRustBridgeBinary({
       path.join(homeDir, '.kikidive', 'bin'),
       path.join(homeDir, '.cargo', 'bin'),
     ];
-    for (const dir of userBinDirs) {
-      for (const name of names) {
-        const hit = checkCandidate(path.join(dir, name), 'home');
-        if (hit) return hit;
+    for (const names of nameGroups) {
+      for (const dir of userBinDirs) {
+        for (const name of names) {
+          const hit = checkCandidate(path.join(dir, name), 'home');
+          if (hit) return hit;
+        }
       }
     }
   }
@@ -109,12 +124,15 @@ export function probeRustBridgeBinary({
     const targetRoots = [
       path.join(repoRoot, 'target'),
       path.join(repoRoot, 'crates', RUST_BRIDGE_BINARY_NAME, 'target'),
+      path.join(repoRoot, 'crates', LEGACY_RUST_BRIDGE_BINARY_NAME, 'target'),
     ];
-    for (const root of targetRoots) {
-      for (const profile of ['release', 'debug']) {
-        for (const name of names) {
-          const hit = checkCandidate(path.join(root, profile, name), 'repo');
-          if (hit) return hit;
+    for (const names of nameGroups) {
+      for (const root of targetRoots) {
+        for (const profile of ['release', 'debug']) {
+          for (const name of names) {
+            const hit = checkCandidate(path.join(root, profile, name), 'repo');
+            if (hit) return hit;
+          }
         }
       }
     }
@@ -124,14 +142,14 @@ export function probeRustBridgeBinary({
 }
 
 /**
- * Resolve the cua-kiki-bridge executable path (returns empty string if not found).
+ * Resolve the divekit-bridge (or legacy cua-kiki-bridge) executable path (returns empty string if not found).
  */
 export function resolveRustBridgeBinaryPath(options = {}) {
   return probeRustBridgeBinary(options).path;
 }
 
 /**
- * Alias kept for callers that probe for an installed cua-kiki-bridge binary in auto mode.
+ * Alias kept for callers that probe for an installed divekit-bridge binary in auto mode.
  */
 export function resolveConfiguredRustBridgeBinary(options = {}) {
   return probeRustBridgeBinary(options).path;
@@ -240,7 +258,7 @@ export function createRustBridge({
   }
 
   async function ensureStarted() {
-    if (disposed) throw new Error('cua-kiki-bridge has been disposed');
+    if (disposed) throw new Error('divekit-bridge has been disposed');
     if (proc && proc.exitCode === null && !proc.killed) {
       touchIdle();
       return proc;
@@ -259,7 +277,7 @@ export function createRustBridge({
         stat,
       });
       if (!probe.found) {
-        const err = new Error('cua-kiki-bridge binary not found. Download/install cua-kiki-bridge into PATH or ~/.kikidive/bin, or set bridgeBinaryPath / KIKI_DIVE_BRIDGE_BIN / RUSTCUA_KIKI_BRIDGE_BIN.');
+        const err = new Error('divekit-bridge (or legacy cua-kiki-bridge) binary not found. Download/install divekit-bridge into PATH or ~/.kikidive/bin, or set bridgeBinaryPath / DIVEKIT_BRIDGE_BIN / KIKI_DIVE_BRIDGE_BIN / RUSTCUA_KIKI_BRIDGE_BIN.');
         err.code = 'bridge_binary_not_found';
         err.searchedCandidates = [...probe.searched];
         reject(err);

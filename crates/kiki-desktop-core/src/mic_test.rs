@@ -1,6 +1,6 @@
 //! Standalone microphone level tester decoupled from assistant power state.
 //!
-//! Reuses `deskdive::audio::AudioBackend::capture_16k` directly so OS capture
+//! Reuses `kiki_dive_runtime::audio::AudioBackend::capture_16k` directly so OS capture
 //! handles are opened on demand for Settings voice diagnostics and dropped
 //! immediately on stop, tab exit, or app shutdown.
 
@@ -10,7 +10,7 @@ use std::{
 };
 
 use crate::host::{DesktopApp, DesktopEvent};
-use deskdive::audio::{AudioBackend, AudioDeviceDirection, list_audio_devices, platform_audio};
+use kiki_dive_runtime::audio::{AudioBackend, AudioDeviceDirection, list_audio_devices, platform_audio};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;

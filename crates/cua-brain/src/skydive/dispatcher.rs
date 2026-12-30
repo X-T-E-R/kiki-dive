@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cua_contract::{
+use divekit_contract::{
     BatchReceipt, CoexistencePolicy, ContentRect, ContractError, CoordMapper, CoreAction,
     ExecutionEpoch, HeldInputs, MAX_BATCH_STEPS, MouseButton, NormPoint, OperationMode, Rect,
     StepOutcome, StepReceipt, Target,
@@ -183,7 +183,7 @@ pub trait E1ControlSink: Send {
         Ok(BatchReceipt {
             source_observation_id: source_frame_id.unwrap_or(0),
             items,
-            cleanup: cua_contract::BatchCleanup::default(),
+            cleanup: divekit_contract::BatchCleanup::default(),
             held: HeldInputs {
                 keys: receipt.held_modifiers,
                 buttons: Vec::new(),
@@ -197,7 +197,7 @@ pub trait E1ControlSink: Send {
     /// The default is a no-op so existing sinks stay source-compatible. The
     /// production E1 IPC sink overrides this to forward the profile to the
     /// desktop driver, which owns the single timed pointer travel.
-    fn set_move_motion(&mut self, _motion: cua_contract::CursorMotionPolicy) -> Result<(), String> {
+    fn set_move_motion(&mut self, _motion: divekit_contract::CursorMotionPolicy) -> Result<(), String> {
         Ok(())
     }
 }
@@ -388,29 +388,29 @@ impl CursorSpeedPolicy {
     /// instant motion, `Balanced`/`Careful` to logarithmic motion, and
     /// positive `Custom` rates to linear motion.
     #[must_use]
-    pub fn resolve_motion(&self, command_speed: Option<f64>) -> cua_contract::CursorMotionPolicy {
+    pub fn resolve_motion(&self, command_speed: Option<f64>) -> divekit_contract::CursorMotionPolicy {
         if let Some(speed) = command_speed.filter(|speed| speed.is_finite()) {
             return if speed > 0.0 {
-                cua_contract::CursorMotionPolicy::Linear {
+                divekit_contract::CursorMotionPolicy::Linear {
                     points_per_sec: speed,
                 }
             } else {
-                cua_contract::CursorMotionPolicy::Instant
+                divekit_contract::CursorMotionPolicy::Instant
             };
         }
         match self {
-            Self::Instant => cua_contract::CursorMotionPolicy::Instant,
-            Self::Balanced => cua_contract::CursorMotionPolicy::Logarithmic {
+            Self::Instant => divekit_contract::CursorMotionPolicy::Instant,
+            Self::Balanced => divekit_contract::CursorMotionPolicy::Logarithmic {
                 points_per_sec: Self::BALANCED_POINTS_PER_SEC,
             },
-            Self::Careful => cua_contract::CursorMotionPolicy::Logarithmic {
+            Self::Careful => divekit_contract::CursorMotionPolicy::Logarithmic {
                 points_per_sec: Self::CAREFUL_POINTS_PER_SEC,
             },
             Self::Custom { points_per_sec } => {
                 if *points_per_sec == 0 {
-                    cua_contract::CursorMotionPolicy::Instant
+                    divekit_contract::CursorMotionPolicy::Instant
                 } else {
-                    cua_contract::CursorMotionPolicy::Linear {
+                    divekit_contract::CursorMotionPolicy::Linear {
                         points_per_sec: f64::from(*points_per_sec),
                     }
                 }
@@ -882,7 +882,7 @@ pub struct SkydiveDispatcher {
     last_command_finished: Option<Instant>,
     clock: MonotonicClock,
     sink: Box<dyn E1ControlSink>,
-    last_synced_move_motion: Option<cua_contract::CursorMotionPolicy>,
+    last_synced_move_motion: Option<divekit_contract::CursorMotionPolicy>,
     confirmation: Box<dyn ConfirmationSink>,
     overlay_sink: Option<Box<dyn OverlayRenderSink>>,
     action_guard: Option<Box<dyn ActionGuardSink>>,
@@ -2341,7 +2341,7 @@ impl SkydiveDispatcher {
         }
         // B3-F1: Project frame pixel -> physical pixel on `desktop_bounds` (window/viewport ROI),
         // then project that physical pixel into E1's authoritative `source_bounds` coordinate space
-        // using `cua_contract::{CoordMapper, NormPoint}` so offset, negative-origin, cross-screen,
+        // using `divekit_contract::{CoordMapper, NormPoint}` so offset, negative-origin, cross-screen,
         // and partially off-screen windows always land on the exact physical pixel in E1!
         let (desktop, norm) = if self.local_surface_rotation != SurfaceRotation::Deg0 {
             let (wr, hr) = self
@@ -2447,7 +2447,7 @@ impl SkydiveDispatcher {
     /// redundant updates only after the sink confirmed applying the same profile.
     /// On failure, preserves the prior synced state (so subsequent batches retry)
     /// and returns the error instead of silently executing under a stale profile.
-    fn sync_move_motion(&mut self, motion: cua_contract::CursorMotionPolicy) -> Result<(), String> {
+    fn sync_move_motion(&mut self, motion: divekit_contract::CursorMotionPolicy) -> Result<(), String> {
         if self.last_synced_move_motion == Some(motion) {
             return Ok(());
         }
@@ -3136,10 +3136,10 @@ impl SkydiveDispatcher {
         let motion_sync = if has_move {
             self.sync_move_motion(self.cursor_speed.resolve_motion(None))
         } else if self.last_synced_move_motion.is_some()
-            && self.last_synced_move_motion != Some(cua_contract::CursorMotionPolicy::Pacing)
+            && self.last_synced_move_motion != Some(divekit_contract::CursorMotionPolicy::Pacing)
         {
             // Never let a prior Move's cursor speed bleed into a subsequent Click/Drag batch (H04).
-            self.sync_move_motion(cua_contract::CursorMotionPolicy::Pacing)
+            self.sync_move_motion(divekit_contract::CursorMotionPolicy::Pacing)
         } else {
             Ok(())
         };
@@ -3287,8 +3287,8 @@ impl SkydiveDispatcher {
                     .with_message(err);
             }
         } else if self.last_synced_move_motion.is_some()
-            && self.last_synced_move_motion != Some(cua_contract::CursorMotionPolicy::Pacing)
-            && let Err(err) = self.sync_move_motion(cua_contract::CursorMotionPolicy::Pacing)
+            && self.last_synced_move_motion != Some(divekit_contract::CursorMotionPolicy::Pacing)
+            && let Err(err) = self.sync_move_motion(divekit_contract::CursorMotionPolicy::Pacing)
         {
             return CommandResult::failed(command_id, "cursor_motion_sync_failed")
                 .with_message(err);
@@ -3400,7 +3400,7 @@ impl SkydiveDispatcher {
         });
         let reset_err = if cmd_speed.is_some() {
             // Scope one-off explicit command `speed` strictly to this move (H04).
-            self.sync_move_motion(cua_contract::CursorMotionPolicy::Pacing)
+            self.sync_move_motion(divekit_contract::CursorMotionPolicy::Pacing)
                 .err()
         } else {
             None
@@ -3450,8 +3450,8 @@ impl SkydiveDispatcher {
                 return blocked;
             }
             if self.last_synced_move_motion.is_some()
-                && self.last_synced_move_motion != Some(cua_contract::CursorMotionPolicy::Pacing)
-                && let Err(err) = self.sync_move_motion(cua_contract::CursorMotionPolicy::Pacing)
+                && self.last_synced_move_motion != Some(divekit_contract::CursorMotionPolicy::Pacing)
+                && let Err(err) = self.sync_move_motion(divekit_contract::CursorMotionPolicy::Pacing)
             {
                 return CommandResult::failed(command_id, "cursor_motion_sync_failed")
                     .with_message(err);
@@ -4324,7 +4324,7 @@ mod tests {
             Ok(BatchReceipt {
                 source_observation_id: 0,
                 items,
-                cleanup: cua_contract::BatchCleanup::default(),
+                cleanup: divekit_contract::BatchCleanup::default(),
                 held: HeldInputs::default(),
             })
         }
@@ -4468,7 +4468,7 @@ mod tests {
                 Ok(BatchReceipt {
                     source_observation_id: source_frame_id.unwrap_or(0),
                     items,
-                    cleanup: cua_contract::BatchCleanup::default(),
+                    cleanup: divekit_contract::BatchCleanup::default(),
                     held: HeldInputs {
                         keys: self.held_keys.clone(),
                         buttons: Vec::new(),
@@ -4671,7 +4671,7 @@ mod tests {
     /// Sink recording plain `execute` actions and forwarded move motion.
     struct PointerSink {
         actions: Arc<Mutex<Vec<CoreAction>>>,
-        motions: Arc<Mutex<Vec<cua_contract::CursorMotionPolicy>>>,
+        motions: Arc<Mutex<Vec<divekit_contract::CursorMotionPolicy>>>,
     }
 
     impl E1ControlSink for PointerSink {
@@ -4689,7 +4689,7 @@ mod tests {
 
         fn set_move_motion(
             &mut self,
-            motion: cua_contract::CursorMotionPolicy,
+            motion: divekit_contract::CursorMotionPolicy,
         ) -> Result<(), String> {
             self.motions.lock().expect("motions lock").push(motion);
             Ok(())
@@ -4701,7 +4701,7 @@ mod tests {
     ) -> (
         SkydiveDispatcher,
         Arc<Mutex<Vec<CoreAction>>>,
-        Arc<Mutex<Vec<cua_contract::CursorMotionPolicy>>>,
+        Arc<Mutex<Vec<divekit_contract::CursorMotionPolicy>>>,
     ) {
         let actions = Arc::new(Mutex::new(Vec::new()));
         let motions = Arc::new(Mutex::new(Vec::new()));
@@ -4785,36 +4785,36 @@ mod tests {
         );
         assert_eq!(CursorSpeedPolicy::default(), CursorSpeedPolicy::Instant);
         assert_eq!(
-            cua_contract::CursorMotionPolicy::default(),
-            cua_contract::CursorMotionPolicy::Pacing
+            divekit_contract::CursorMotionPolicy::default(),
+            divekit_contract::CursorMotionPolicy::Pacing
         );
 
         assert_eq!(
             CursorSpeedPolicy::Instant.resolve_motion(None),
-            cua_contract::CursorMotionPolicy::Instant
+            divekit_contract::CursorMotionPolicy::Instant
         );
         assert_eq!(
             CursorSpeedPolicy::Balanced.resolve_motion(None),
-            cua_contract::CursorMotionPolicy::Logarithmic {
+            divekit_contract::CursorMotionPolicy::Logarithmic {
                 points_per_sec: 5200.0
             }
         );
         assert_eq!(
             CursorSpeedPolicy::Careful.resolve_motion(None),
-            cua_contract::CursorMotionPolicy::Logarithmic {
+            divekit_contract::CursorMotionPolicy::Logarithmic {
                 points_per_sec: 2600.0
             }
         );
         assert_eq!(
             CursorSpeedPolicy::Custom { points_per_sec: 0 }.resolve_motion(None),
-            cua_contract::CursorMotionPolicy::Instant
+            divekit_contract::CursorMotionPolicy::Instant
         );
         assert_eq!(
             CursorSpeedPolicy::Custom {
                 points_per_sec: 750
             }
             .resolve_motion(None),
-            cua_contract::CursorMotionPolicy::Linear {
+            divekit_contract::CursorMotionPolicy::Linear {
                 points_per_sec: 750.0
             }
         );
@@ -4823,27 +4823,27 @@ mod tests {
         // even under the Instant preset; non-positive speeds select instant.
         assert_eq!(
             CursorSpeedPolicy::Instant.resolve_motion(Some(600.0)),
-            cua_contract::CursorMotionPolicy::Linear {
+            divekit_contract::CursorMotionPolicy::Linear {
                 points_per_sec: 600.0
             }
         );
         assert_eq!(
             CursorSpeedPolicy::Balanced.resolve_motion(Some(600.0)),
-            cua_contract::CursorMotionPolicy::Linear {
+            divekit_contract::CursorMotionPolicy::Linear {
                 points_per_sec: 600.0
             }
         );
         assert_eq!(
             CursorSpeedPolicy::Balanced.resolve_motion(Some(0.0)),
-            cua_contract::CursorMotionPolicy::Instant
+            divekit_contract::CursorMotionPolicy::Instant
         );
         assert_eq!(
             CursorSpeedPolicy::Balanced.resolve_motion(Some(-5.0)),
-            cua_contract::CursorMotionPolicy::Instant
+            divekit_contract::CursorMotionPolicy::Instant
         );
         assert_eq!(
             CursorSpeedPolicy::Balanced.resolve_motion(Some(f64::NAN)),
-            cua_contract::CursorMotionPolicy::Logarithmic {
+            divekit_contract::CursorMotionPolicy::Logarithmic {
                 points_per_sec: 5200.0
             }
         );
@@ -4868,7 +4868,7 @@ mod tests {
         assert!(careful_secs > balanced_secs);
         assert_eq!(balanced.duration_secs(0.0), 0.0);
         assert_eq!(balanced.duration_secs(-5.0), 0.0);
-        assert_eq!(cua_contract::CursorMotionPolicy::Instant.duration_secs(600.0), 0.0);
+        assert_eq!(divekit_contract::CursorMotionPolicy::Instant.duration_secs(600.0), 0.0);
     }
 
     #[test]
@@ -4916,7 +4916,7 @@ mod tests {
             let forwarded = motions.lock().expect("motions lock");
             assert_eq!(
                 forwarded.as_slice(),
-                &[cua_contract::CursorMotionPolicy::Logarithmic {
+                &[divekit_contract::CursorMotionPolicy::Logarithmic {
                     points_per_sec: expected_rate,
                 }],
                 "sink must receive the exact logarithmic policy for {policy:?}"
@@ -4932,7 +4932,7 @@ mod tests {
         .resolve_motion(None);
         assert_eq!(
             custom,
-            cua_contract::CursorMotionPolicy::Linear {
+            divekit_contract::CursorMotionPolicy::Linear {
                 points_per_sec: 200.0
             }
         );
@@ -4973,11 +4973,11 @@ mod tests {
         assert_eq!(
             forwarded.as_slice(),
             &[
-                cua_contract::CursorMotionPolicy::Linear {
+                divekit_contract::CursorMotionPolicy::Linear {
                     points_per_sec: 600.0
                 },
-                cua_contract::CursorMotionPolicy::Pacing,
-                cua_contract::CursorMotionPolicy::Instant,
+                divekit_contract::CursorMotionPolicy::Pacing,
+                divekit_contract::CursorMotionPolicy::Instant,
             ],
             "explicit speed must be forwarded before its move, reset to Pacing right after, then plain moves use the preset"
         );
@@ -5017,7 +5017,7 @@ mod tests {
         let forwarded = motions.lock().expect("motions lock");
         assert_eq!(
             forwarded.as_slice(),
-            &[cua_contract::CursorMotionPolicy::Logarithmic {
+            &[divekit_contract::CursorMotionPolicy::Logarithmic {
                 points_per_sec: 5200.0
             }]
         );
@@ -5043,9 +5043,9 @@ mod tests {
     fn r2_h04_move_speed_does_not_bleed_into_next_click_batch_and_failed_sync_not_cached() {
         struct FlakyMotionSink {
             fail_first: bool,
-            active_motion: cua_contract::CursorMotionPolicy,
-            motions: Arc<Mutex<Vec<cua_contract::CursorMotionPolicy>>>,
-            executed: Arc<Mutex<Vec<(CoreAction, cua_contract::CursorMotionPolicy)>>>,
+            active_motion: divekit_contract::CursorMotionPolicy,
+            motions: Arc<Mutex<Vec<divekit_contract::CursorMotionPolicy>>>,
+            executed: Arc<Mutex<Vec<(CoreAction, divekit_contract::CursorMotionPolicy)>>>,
         }
         impl E1ControlSink for FlakyMotionSink {
             fn execute(&mut self, epoch: ExecutionEpoch, action: CoreAction) -> E1ActionReceipt {
@@ -5064,7 +5064,7 @@ mod tests {
             }
             fn set_move_motion(
                 &mut self,
-                motion: cua_contract::CursorMotionPolicy,
+                motion: divekit_contract::CursorMotionPolicy,
             ) -> Result<(), String> {
                 self.motions.lock().unwrap().push(motion);
                 if self.fail_first {
@@ -5093,7 +5093,7 @@ mod tests {
             .with_cursor_speed_policy(CursorSpeedPolicy::Balanced),
             Box::new(FlakyMotionSink {
                 fail_first: true,
-                active_motion: cua_contract::CursorMotionPolicy::Pacing,
+                active_motion: divekit_contract::CursorMotionPolicy::Pacing,
                 motions: Arc::clone(&motions),
                 executed: Arc::clone(&executed),
             }),
@@ -5122,13 +5122,13 @@ mod tests {
         assert_eq!(
             recorded.as_slice(),
             &[
-                cua_contract::CursorMotionPolicy::Logarithmic {
+                divekit_contract::CursorMotionPolicy::Logarithmic {
                     points_per_sec: 5200.0
                 },
-                cua_contract::CursorMotionPolicy::Logarithmic {
+                divekit_contract::CursorMotionPolicy::Logarithmic {
                     points_per_sec: 5200.0
                 },
-                cua_contract::CursorMotionPolicy::Pacing,
+                divekit_contract::CursorMotionPolicy::Pacing,
             ],
             "failed sync must retry on next move, and click-only batch must reset to Pacing"
         );
@@ -5136,11 +5136,11 @@ mod tests {
         assert_eq!(exec.len(), 2);
         assert_eq!(
             exec[0].1,
-            cua_contract::CursorMotionPolicy::Logarithmic {
+            divekit_contract::CursorMotionPolicy::Logarithmic {
                 points_per_sec: 5200.0
             }
         );
-        assert_eq!(exec[1].1, cua_contract::CursorMotionPolicy::Pacing);
+        assert_eq!(exec[1].1, divekit_contract::CursorMotionPolicy::Pacing);
     }
 
     #[test]
@@ -5148,8 +5148,8 @@ mod tests {
         struct ScriptedMotionSink {
             fail_on_call: Vec<usize>,
             call_idx: usize,
-            active_motion: cua_contract::CursorMotionPolicy,
-            executed: Arc<Mutex<Vec<(CoreAction, cua_contract::CursorMotionPolicy)>>>,
+            active_motion: divekit_contract::CursorMotionPolicy,
+            executed: Arc<Mutex<Vec<(CoreAction, divekit_contract::CursorMotionPolicy)>>>,
         }
         impl E1ControlSink for ScriptedMotionSink {
             fn execute(&mut self, epoch: ExecutionEpoch, action: CoreAction) -> E1ActionReceipt {
@@ -5168,7 +5168,7 @@ mod tests {
             }
             fn set_move_motion(
                 &mut self,
-                motion: cua_contract::CursorMotionPolicy,
+                motion: divekit_contract::CursorMotionPolicy,
             ) -> Result<(), String> {
                 self.call_idx += 1;
                 if self.fail_on_call.contains(&self.call_idx) {
@@ -5198,7 +5198,7 @@ mod tests {
             Box::new(ScriptedMotionSink {
                 fail_on_call: vec![1],
                 call_idx: 0,
-                active_motion: cua_contract::CursorMotionPolicy::Pacing,
+                active_motion: divekit_contract::CursorMotionPolicy::Pacing,
                 executed: Arc::clone(&executed1),
             }),
             Box::new(AutoElapsedConfirmation),
@@ -5260,7 +5260,7 @@ mod tests {
             Box::new(ScriptedMotionSink {
                 fail_on_call: vec![2],
                 call_idx: 0,
-                active_motion: cua_contract::CursorMotionPolicy::Pacing,
+                active_motion: divekit_contract::CursorMotionPolicy::Pacing,
                 executed: Arc::clone(&executed2),
             }),
             Box::new(AutoElapsedConfirmation),
@@ -5279,7 +5279,7 @@ mod tests {
             assert!(matches!(exec2[0].0, CoreAction::Move { .. }));
             assert_eq!(
                 exec2[0].1,
-                cua_contract::CursorMotionPolicy::Linear {
+                divekit_contract::CursorMotionPolicy::Linear {
                     points_per_sec: 600.0
                 }
             );
@@ -5298,7 +5298,7 @@ mod tests {
             .expect("expected MouseDown on retry");
         assert_eq!(
             hold_down.1,
-            cua_contract::CursorMotionPolicy::Pacing,
+            divekit_contract::CursorMotionPolicy::Pacing,
             "independent Hold after failed Pacing reset must retry Pacing and never inherit Linear(600)"
         );
     }

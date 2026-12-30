@@ -7,7 +7,7 @@ use std::{
     path::Path,
 };
 
-use cua_brain::zenpi_bridge::zenpi::session::SessionStore;
+use cua_brain::session_history::SessionJournalReader;
 use serde_json::{Value, json};
 
 use super::{
@@ -104,7 +104,7 @@ struct ToolCallBinding {
 /// The id a journal's first line gives, also in a format this build cannot
 /// read. `None` for a file that is not a session.
 pub(super) fn persisted_chat_session_id(path: &Path) -> Option<String> {
-    if let Ok(Some(header)) = SessionStore::read_persisted_header(path) {
+    if let Ok(Some(header)) = SessionJournalReader::read_persisted_header(path) {
         return Some(header.session_id);
     }
     let mut first = String::new();
@@ -132,11 +132,11 @@ fn count_records(path: &Path) -> usize {
 
 /// Only a file with a persisted session header is one of ours. Without it the
 /// file is somebody else's, whatever its name.
-fn open_journal(path: &Path) -> Result<SessionStore, ReadFailure> {
+fn open_journal(path: &Path) -> Result<SessionJournalReader, ReadFailure> {
     if let Err(err) = fs::File::open(path) {
         return Err(unreadable_session(path, None, None, describe_io_error(&err), false));
     }
-    let header = match SessionStore::read_persisted_header(path) {
+    let header = match SessionJournalReader::read_persisted_header(path) {
         Ok(Some(header)) => header,
         Ok(None) | Err(_) => {
             return Err(match persisted_chat_session_id(path) {
@@ -151,7 +151,7 @@ fn open_journal(path: &Path) -> Result<SessionStore, ReadFailure> {
             });
         }
     };
-    match SessionStore::open_existing(path) {
+    match SessionJournalReader::open_existing(path) {
         Ok(store) if store.has_valid_header() => Ok(store),
         Ok(_) => Err(ReadFailure::NotASession),
         Err(err) => {

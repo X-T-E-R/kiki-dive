@@ -158,7 +158,7 @@ impl Owner {
     }
 
     pub(super) fn cleanup_pending_error(&self) -> ControlError {
-        ControlError::CleanupPending(Box::new(cua_contract::StopReport {
+        ControlError::CleanupPending(Box::new(divekit_contract::StopReport {
             latched_epoch: self.authority.epoch(),
             applied_prefix: 0,
             in_flight_unknown: false,
@@ -486,7 +486,7 @@ impl Owner {
     pub(super) async fn interrupt_with_report(
         &mut self,
         state: SessionState,
-    ) -> cua_contract::StopReport {
+    ) -> divekit_contract::StopReport {
         let pre_cancel_applied = self.active_job_applied.load(Ordering::Acquire);
         let pre_cancel_in_flight = self.active_job_in_flight.load(Ordering::Acquire);
         let latches_stop = state == Terminated;
@@ -576,7 +576,7 @@ impl Owner {
                 .inspect_err(|error| self.report_error(error));
         }
 
-        cua_contract::StopReport {
+        divekit_contract::StopReport {
             latched_epoch,
             applied_prefix,
             in_flight_unknown,
@@ -1024,19 +1024,19 @@ fn step_disposition(
             if receipt
                 .items
                 .iter()
-                .all(|i| i.outcome == cua_contract::StepOutcome::Planned)
+                .all(|i| i.outcome == divekit_contract::StepOutcome::Planned)
             {
                 D::Planned
             } else if receipt
                 .items
                 .iter()
-                .all(|i| i.outcome == cua_contract::StepOutcome::Executed)
+                .all(|i| i.outcome == divekit_contract::StepOutcome::Executed)
             {
                 D::Executed
             } else if receipt
                 .items
                 .iter()
-                .any(|i| i.outcome == cua_contract::StepOutcome::Interrupted)
+                .any(|i| i.outcome == divekit_contract::StepOutcome::Interrupted)
             {
                 D::Cancelled
             } else {

@@ -1,7 +1,7 @@
 //! What goes with every conversation: when it is shortened, the user's own
 //! instructions, its limits and the local notes.
 
-use deskdive::config::{AppConfig, DEFAULT_AUTO_COMPACT_TOKENS};
+use kiki_dive_runtime::config::{AppConfig, DEFAULT_AUTO_COMPACT_TOKENS};
 use kiki_desktop_core::commands;
 use nsh_core::prelude::*;
 

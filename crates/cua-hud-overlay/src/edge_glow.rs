@@ -5,7 +5,7 @@
 //! rim is capped to a delicate 2–6 px frost mist (`max_alpha <= 48`), never
 //! dyeing the screen border bright blue.
 
-use cua_contract::OverlaySessionState;
+use divekit_contract::OverlaySessionState;
 use tiny_skia::{ColorU8, Pixmap};
 
 const BREATH_PERIOD_SECS: f32 = 3.6;

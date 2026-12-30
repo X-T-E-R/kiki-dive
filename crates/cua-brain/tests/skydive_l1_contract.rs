@@ -43,7 +43,7 @@ use cua_brain::skydive::transport::{
     TransportStats, VideoPixelFormat,
 };
 use cua_brain::skydive::{BootstrapRequest, SkydiveClient, SkydiveError};
-use cua_contract::{
+use divekit_contract::{
     BatchCleanup, BatchReceipt, CoordMapper, CoreAction, ExecutionEpoch, HeldInputs, MouseButton,
     NormPoint, Rect, StepOutcome, StepReceipt, Target,
 };

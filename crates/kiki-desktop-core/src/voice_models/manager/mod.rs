@@ -4,7 +4,7 @@
 //! Design mirrors Marvis' `sherpa_models/manager.rs` (shared download job +
 //! commit gate + subscriber callbacks) and Handy's `managers/model/` download
 //! flow (resumable transfer, registry receipts), adapted to the Wave 3
-//! `cua_contract::voice_hub` shapes and `deskdive` receipt/lock primitives.
+//! `kiki_dive_contract::voice_hub` shapes and `kiki-dive-runtime` receipt/lock primitives.
 
 mod endpoint;
 mod files;
@@ -22,13 +22,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     CatalogEntryKind, DownloadJob, ImportLocalReceipt, ImportLocalVoiceModelRequest,
     ModelCatalogEntry, VoiceError, VoiceHostKind, VoiceInventory, VoiceState,
 };
-use deskdive::models::voice::probe_host_capabilities;
-use deskdive::models::voice::definitions::VoiceDefinitionStore;
-use deskdive::models::voice::receipts::{VoiceStoragePaths, list_installed_receipts};
+use kiki_dive_runtime::models::voice::probe_host_capabilities;
+use kiki_dive_runtime::models::voice::definitions::VoiceDefinitionStore;
+use kiki_dive_runtime::models::voice::receipts::{VoiceStoragePaths, list_installed_receipts};
 use jobs::JobRuntime;
 
 use super::catalog::{CATALOG_REVISION, ENGINE_AUDIO_CPP, HOST_TARGET, catalog_for};

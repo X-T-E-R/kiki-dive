@@ -1,6 +1,6 @@
 //! Which screens a task follows, and whether it sees all of the desktop.
 
-use deskdive::config::{AppConfig, SkydiveDisplayScope};
+use kiki_dive_runtime::config::{AppConfig, SkydiveDisplayScope};
 use nsh_core::prelude::*;
 
 use super::found::{Found, Window};

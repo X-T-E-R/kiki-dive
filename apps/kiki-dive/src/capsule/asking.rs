@@ -5,7 +5,7 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use deskdive::config::CapsuleStyle;
+use kiki_dive_runtime::config::CapsuleStyle;
 use kiki_desktop_core::{
     DesktopApp,
     capsule::{self, CapsuleStateEvent, layout::CapsuleState},

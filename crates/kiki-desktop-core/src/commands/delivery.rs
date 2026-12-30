@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use deskdive::{
+use kiki_dive_runtime::{
     daemon::{
         DaemonIpc,
         ipc::{IpcRequest, IpcResponse, LocalIpcClient},
@@ -134,10 +134,10 @@ pub async fn read_delivery_window(
     }
     for item in window_items {
         let (id, kind, text, title) = match item {
-            cua_contract::UserMessageItem::Progress { id, text } => (id, "progress", text, None),
-            cua_contract::UserMessageItem::Final { id, text } => (id, "final", text, None),
-            cua_contract::UserMessageItem::Alert { id, text } => (id, "alert", text, None),
-            cua_contract::UserMessageItem::Artifact { id, title } => {
+            kiki_dive_contract::UserMessageItem::Progress { id, text } => (id, "progress", text, None),
+            kiki_dive_contract::UserMessageItem::Final { id, text } => (id, "final", text, None),
+            kiki_dive_contract::UserMessageItem::Alert { id, text } => (id, "alert", text, None),
+            kiki_dive_contract::UserMessageItem::Artifact { id, title } => {
                 (id, "artifact", String::new(), Some(title))
             }
         };
@@ -207,8 +207,8 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     use cua_brain::catalog::SendUserMessageArgs;
-    use cua_contract::{DeliveryMode, TtsBackendKind};
-    use deskdive::config::AppConfig;
+    use kiki_dive_contract::{DeliveryMode, TtsBackendKind};
+    use kiki_dive_runtime::config::AppConfig;
 
     use super::*;
     use crate::commands::{DaemonLifecycleState, start_local_daemon_impl};
@@ -245,7 +245,7 @@ mod tests {
                 call_key: "k1".into(),
                 text: "处理完成".into(),
                 continue_work: false,
-                severity: cua_contract::DeliverySeverity::Normal,
+                severity: kiki_dive_contract::DeliverySeverity::Normal,
             })
             .await
             .expect("submit delivery");
@@ -294,12 +294,12 @@ mod tests {
         let content = "第一段\n\n".repeat(2000);
         let service = daemon.server.delivery_service().expect("delivery").clone();
         service
-            .submit(deskdive::delivery::DeliverySubmitRequest {
+            .submit(kiki_dive_runtime::delivery::DeliverySubmitRequest {
                 session_id: "long".to_owned(),
                 task_id: "t".to_owned(),
                 input_segment_id: "s".to_owned(),
                 call_key: "k".to_owned(),
-                payload: deskdive::delivery::DeliverySubmitPayload::Artifact(
+                payload: kiki_dive_runtime::delivery::DeliverySubmitPayload::Artifact(
                     serde_json::from_value(serde_json::json!({
                         "title": "全文", "kind": "markdown", "content": content,
                     }))
@@ -336,9 +336,9 @@ mod tests {
 
     #[tokio::test]
     async fn r1_f2_cold_text_only_daemon_hot_switches_to_winrt_without_restart() {
-        use cua_contract::{DeliverySeverity, MicMode};
-        use deskdive::audio::{AUDIBLE_SAMPLE_THRESHOLD, AudioBackend, MockAudio};
-        use deskdive::delivery::{
+        use kiki_dive_contract::{DeliverySeverity, MicMode};
+        use kiki_dive_runtime::audio::{AUDIBLE_SAMPLE_THRESHOLD, AudioBackend, MockAudio};
+        use kiki_dive_runtime::delivery::{
             AudioStage, AudioTerminalReason, DeliverySubmitPayload, DeliverySubmitRequest,
         };
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -351,7 +351,7 @@ mod tests {
         //    so resident_daemon starts with audio_device = None (no mic opened).
         let mut cold_cfg = AppConfig::default();
         cold_cfg.delivery.mode = Some(DeliveryMode::TextOnly);
-        cold_cfg.delivery.tts = Some(cua_contract::TtsPatch {
+        cold_cfg.delivery.tts = Some(kiki_dive_contract::TtsPatch {
             backend: Some(TtsBackendKind::Disabled),
             ..Default::default()
         });
@@ -389,7 +389,7 @@ mod tests {
 
             let mut hot_cfg = state.load_config();
             hot_cfg.delivery.mode = Some(DeliveryMode::AsyncTextFirst);
-            hot_cfg.delivery.tts = Some(cua_contract::TtsPatch {
+            hot_cfg.delivery.tts = Some(kiki_dive_contract::TtsPatch {
                 backend: Some(TtsBackendKind::Winrt),
                 ..Default::default()
             });
@@ -493,25 +493,25 @@ mod tests {
         //    reports output_device_unavailable / DeviceUnavailable.
         {
             let neg_store =
-                deskdive::delivery::DeliveryStore::open(&tmp.path().join("neg-delivery.sqlite3"))
+                kiki_dive_runtime::delivery::DeliveryStore::open(&tmp.path().join("neg-delivery.sqlite3"))
                     .expect("neg store");
-            let neg_service = deskdive::delivery::UserMessageDeliveryService::new(
+            let neg_service = kiki_dive_runtime::delivery::UserMessageDeliveryService::new(
                 neg_store,
-                deskdive::delivery::RuntimeEventHub::default(),
+                kiki_dive_runtime::delivery::RuntimeEventHub::default(),
                 None,
-                deskdive::audio::AudioDuplexGate::new(),
+                kiki_dive_runtime::audio::AudioDuplexGate::new(),
                 None,
                 None,
-                cua_contract::EffectiveDelivery::default(),
-                deskdive::models::tts::TtsSynthesisRequest::default(),
+                kiki_dive_contract::EffectiveDelivery::default(),
+                kiki_dive_runtime::models::tts::TtsSynthesisRequest::default(),
             );
             neg_service.set_audio_factory(Arc::new(|| Err("simulated missing audio hardware".into())));
-            let mut wanted = cua_contract::EffectiveDelivery::default();
+            let mut wanted = kiki_dive_contract::EffectiveDelivery::default();
             wanted.mode = DeliveryMode::AsyncTextFirst;
             wanted.tts.backend = TtsBackendKind::Winrt;
             neg_service.update_config(
                 wanted,
-                deskdive::models::tts::TtsSynthesisRequest::default(),
+                kiki_dive_runtime::models::tts::TtsSynthesisRequest::default(),
                 None,
             );
             assert_eq!(
@@ -528,8 +528,8 @@ mod tests {
     #[ignore = "audible hardware playback"]
     #[tokio::test]
     async fn r1_f2_audible_hardware_playback_hot_switch_winrt() {
-        use cua_contract::{DeliverySeverity, MicMode};
-        use deskdive::delivery::{
+        use kiki_dive_contract::{DeliverySeverity, MicMode};
+        use kiki_dive_runtime::delivery::{
             AudioStage, AudioTerminalReason, DeliverySubmitPayload, DeliverySubmitRequest,
         };
 
@@ -539,7 +539,7 @@ mod tests {
 
         let mut cold_cfg = AppConfig::default();
         cold_cfg.delivery.mode = Some(DeliveryMode::TextOnly);
-        cold_cfg.delivery.tts = Some(cua_contract::TtsPatch {
+        cold_cfg.delivery.tts = Some(kiki_dive_contract::TtsPatch {
             backend: Some(TtsBackendKind::Disabled),
             ..Default::default()
         });
@@ -553,7 +553,7 @@ mod tests {
 
         let mut hot_cfg = state.load_config();
         hot_cfg.delivery.mode = Some(DeliveryMode::AsyncTextFirst);
-        hot_cfg.delivery.tts = Some(cua_contract::TtsPatch {
+        hot_cfg.delivery.tts = Some(kiki_dive_contract::TtsPatch {
             backend: Some(TtsBackendKind::Winrt),
             ..Default::default()
         });

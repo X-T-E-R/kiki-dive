@@ -6,7 +6,7 @@
 //! Architectural invariants (`SKYDIVE_UNIVERSAL_SURFACE_MAPPING_63A.md` §2–§6):
 //! - `cua-brain` owns only immutable geometry, routing metadata, hit-test math,
 //!   and narrow ports; device adapters (`AndroidPhoneAdapter`, `UuRemoteBusClient`,
-//!   local E1, cameras) live in `apps/rust-cua/src/surfaces/` so `cua-brain`
+//!   local E1, cameras) live in `apps/kiki-dive-cli/src/surfaces/` so `cua-brain`
 //!   never depends on `cua-targets`.
 //! - Every composed frame is paired with an immutable [`SceneMap`] carrying
 //!   exact z-ordered [`TileMap`] rectangles, active [`ContentRect`] regions,
@@ -15,14 +15,14 @@
 //!   and NEVER falls back to the local desktop on header/letterbox/gap/read-only/
 //!   stale/offline/human-takeover/cross-tile-drag rejection.
 //! - Unprojection delegates pixel-center sampling to
-//!   [`cua_contract::CoordMapper::frame_pixel_to_physical`] and closed `[0, 1000]`
-//!   tool coordinates to [`cua_contract::CoordMapper::norm1000_to_physical`],
+//!   [`divekit_contract::CoordMapper::frame_pixel_to_physical`] and closed `[0, 1000]`
+//!   tool coordinates to [`divekit_contract::CoordMapper::norm1000_to_physical`],
 //!   followed by exact inverse clockwise rotation and ROI origin offset.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use cua_contract::{ContentRect, CoordMapper, Rect};
+use divekit_contract::{ContentRect, CoordMapper, Rect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 

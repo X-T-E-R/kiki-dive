@@ -2,8 +2,8 @@
 
 use std::time::Duration;
 
-use cua_contract::{RuntimeEvent, RuntimeEventTopic};
-use deskdive::daemon::ipc::LocalIpcClient;
+use kiki_dive_contract::{RuntimeEvent, RuntimeEventTopic};
+use kiki_dive_runtime::daemon::ipc::LocalIpcClient;
 use tokio::sync::mpsc;
 
 use crate::host::DesktopApp;

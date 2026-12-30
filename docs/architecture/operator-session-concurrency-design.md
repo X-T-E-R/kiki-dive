@@ -1,5 +1,7 @@
 # Operator 增量设计：续同一段会话，让不同设备同时工作
 
+> **历史设计记录（拆仓前路径对照）**：本文记录 `f738744` 时的增量设计。现役两仓布局中，原 `apps/rust-cua/` 已迁名为 `apps/kiki-dive-cli/`（唯一独立 CLI 二进制 `kikidive`），根包 `deskdive` 已改名为 `kiki-dive-runtime`，底层操作与设备驱动已拆入独立仓 `X-T-E-R/divekit`。
+
 **决定：`session_id` 续对话，`task_id` 管这一轮，资源按实际输入目标分配。** 不保活空闲模型或 WebRTC。BYOK 重开同一份 zenpi 账本；SkyDive 每轮重新连接，明确标为摘要接续。两个会话可以同时操作两部手机，同一会话没有两个在写的轮次。
 
 本文替换 `operator-mode-design.md` §2.7、§4 单活动槽和 §7 中把账本恢复推到 P1 的安排；其余权限、回执和证据口径沿用。取证基线：Rust `f738744` 加在飞改动，插件 `b056388`；行号随在飞改动移动时以符号为准。下文 `D/` = `src/daemon/`，`A/` = `apps/rust-cua/src/`，`Z/` = `crates/zenpi-embedded/src/`，`P/` = `integrations/kiki-dive/`。新接口均为待实现设计。

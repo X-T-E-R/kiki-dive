@@ -20,10 +20,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use cua_brain::pkce_oauth::{
+use cua_brain::oauth::{
     LoopbackCallbackListener, LoopbackSubmissionHandle, PkceCallbackWait, random_oauth_secret,
 };
-use deskdive::{
+use kiki_dive_runtime::{
     config::{AppConfig, CredentialsStore, EnvFileStore, SecretValue, SkydiveAccessMethod},
     models::ModelError,
 };
@@ -491,7 +491,7 @@ pub fn oauth_token_present(config_dir: &Path) -> bool {
 }
 
 pub fn oauth_token_from_snapshot(
-    snapshot: Option<&deskdive::config::credentials::EnvFileSnapshot>,
+    snapshot: Option<&kiki_dive_runtime::config::credentials::EnvFileSnapshot>,
 ) -> Option<String> {
     if let Ok(value) = std::env::var(OAUTH_TOKEN_REF) {
         let trimmed = value.trim();
@@ -522,7 +522,7 @@ pub fn oauth_token(config_dir: &Path) -> Option<String> {
 /// Returns `true` only when a structurally valid OAuth JWT is stored that has not
 /// expired or can be renewed (distinguishing an arbitrary saved placeholder string from an actual signed-in account).
 pub fn oauth_signed_in_from_snapshot(
-    snapshot: Option<&deskdive::config::credentials::EnvFileSnapshot>,
+    snapshot: Option<&kiki_dive_runtime::config::credentials::EnvFileSnapshot>,
 ) -> bool {
     let Some(token) = oauth_token_from_snapshot(snapshot) else {
         return false;
@@ -547,7 +547,7 @@ pub fn oauth_signed_in(config_dir: &Path) -> bool {
 
 /// Returns stored non-secret display metadata `(account_display, plan_type)` if available.
 pub fn oauth_display_metadata_from_snapshot(
-    snapshot: Option<&deskdive::config::credentials::EnvFileSnapshot>,
+    snapshot: Option<&kiki_dive_runtime::config::credentials::EnvFileSnapshot>,
 ) -> (Option<String>, Option<String>) {
     let email = snapshot
         .and_then(|snap| snap.lookup(OAUTH_ACCOUNT_EMAIL_REF).ok().flatten())
@@ -713,7 +713,7 @@ fn access_record(state: &DesktopAppState) -> MutexGuard<'_, AccessRecord> {
 
 /// What an earlier run found about the account of `snapshot`.
 pub(crate) fn stored_service_access(
-    snapshot: Option<&deskdive::config::credentials::EnvFileSnapshot>,
+    snapshot: Option<&kiki_dive_runtime::config::credentials::EnvFileSnapshot>,
 ) -> Option<ServiceAccess> {
     if !oauth_signed_in_from_snapshot(snapshot) {
         return None;
@@ -1280,11 +1280,6 @@ fn store_tokens(
         (OAUTH_PLAN_TYPE_REF, meta.chatgpt_plan_type.as_deref()),
         (OAUTH_ACCOUNT_ID_REF, meta.chatgpt_account_id.as_deref()),
     ];
-    for (_, secret) in &secrets {
-        if let Some(secret) = secret.map(str::trim).filter(|s| !s.is_empty()) {
-            rust_cua::redact::register_redacted_secret(secret);
-        }
-    }
     for (key, value) in secrets.into_iter().chain(account) {
         if let Some(value) = value.map(str::trim).filter(|s| !s.is_empty()) {
             store.store(key, &SecretValue::new(value))?;
@@ -1295,7 +1290,7 @@ fn store_tokens(
 
 /// The stored token that renews the stored sign-in. A sign-in given in the
 /// environment is not ours to renew.
-fn renewal_token(snapshot: &deskdive::config::credentials::EnvFileSnapshot) -> Option<String> {
+fn renewal_token(snapshot: &kiki_dive_runtime::config::credentials::EnvFileSnapshot) -> Option<String> {
     if env_nonempty(OAUTH_TOKEN_REF).is_some() {
         return None;
     }
@@ -1900,6 +1895,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "engine-zenpi")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn loopback_listener_reuses_zenpi_callback_server_handles_favicon_and_split_chunks() {
         let tmp = tempfile::tempdir().expect("tempdir");

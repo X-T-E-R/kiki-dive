@@ -13,7 +13,7 @@ use std::process::{ExitStatus, Stdio};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     PcmSampleFormat, ScriptAudioFormat, ScriptAudioVia, ScriptInputMode, ScriptLaunch,
     ScriptOutputSpec, ScriptSpec,
 };

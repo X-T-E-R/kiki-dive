@@ -3,11 +3,11 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     Artifact, Origin, VoiceDefinitionKind, VoiceError, VoiceSourceDefinition,
 };
-use deskdive::config::EnvFileStore;
-use deskdive::models::voice::definitions::VoiceDefinitionStore;
+use kiki_dive_runtime::config::EnvFileStore;
+use kiki_dive_runtime::models::voice::definitions::VoiceDefinitionStore;
 
 use super::VoiceModelManager;
 use super::super::downloader::DownloadTimeouts;

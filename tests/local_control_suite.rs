@@ -8,13 +8,13 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use cua_contract::{
+use divekit_contract::{
     ClientIdentity, CoreAction, CoreIpcRequest, CoreIpcResponse, DesktopDirect,
     DesktopDirectResponse, Envelope, ExecutionMode, GrantOwner, InputFeedbackConfig, LeaseToken,
     MouseButton,
     NormPoint, SessionState, StepOutcome, Target, WindowInfo,
 };
-use deskdive::{
+use kiki_dive_runtime::{
     audio::{AudioBackend, AudioError},
     config::AppConfig,
     control::{
@@ -157,7 +157,7 @@ impl Desk {
             .server
             .core_request(CoreIpcRequest::AcquireLease {
                 holder: ClientIdentity::new("remote", GrantOwner::Cli, Some(1)),
-                domain: cua_contract::InputDomain::local_desktop(),
+                domain: divekit_contract::InputDomain::local_desktop(),
                 ttl_ms: None,
             })
             .await
@@ -413,7 +413,7 @@ async fn cancelling_the_task_withdraws_the_approval() {
 
 #[tokio::test]
 async fn local_ipc_shows_and_answers_approvals_but_core_callers_cannot() {
-    use deskdive::daemon::{IpcRequest, LocalIpcClient, spawn_ipc_server};
+    use kiki_dive_runtime::daemon::{IpcRequest, LocalIpcClient, spawn_ipc_server};
 
     let desk = desk(Duration::from_secs(30)).await;
     #[cfg(windows)]
@@ -485,8 +485,8 @@ async fn local_ipc_shows_and_answers_approvals_but_core_callers_cannot() {
 struct LookOverlay {
     inner: NoopOverlay,
     looks: Mutex<Vec<String>>,
-    shown: Mutex<Vec<cua_contract::RuntimeEventPayload>>,
-    demonstrated: Mutex<Vec<cua_contract::RuntimeEventPayload>>,
+    shown: Mutex<Vec<kiki_dive_contract::RuntimeEventPayload>>,
+    demonstrated: Mutex<Vec<kiki_dive_contract::RuntimeEventPayload>>,
 }
 
 impl LookOverlay {
@@ -513,7 +513,7 @@ impl Overlay for LookOverlay {
         }
     }
 
-    fn runtime_event(&self, event: cua_contract::RuntimeEvent) {
+    fn runtime_event(&self, event: kiki_dive_contract::RuntimeEvent) {
         let events = if event.session_id == FEEDBACK_PREVIEW_SESSION {
             &self.demonstrated
         } else {
@@ -587,9 +587,9 @@ async fn scene_and_ui_pack_settings_reach_the_overlay() {
         "version = 1\n[control]\nwake_words = [\"kiki\"]\n[ui.plugins]\nactive_ui_pack = \"paper\"\n",
     )
     .unwrap();
-    let applied = server.request(deskdive::daemon::IpcRequest::ControlApplyConfig).await;
+    let applied = server.request(kiki_dive_runtime::daemon::IpcRequest::ControlApplyConfig).await;
     assert!(
-        matches!(applied, deskdive::daemon::IpcResponse::Accepted),
+        matches!(applied, kiki_dive_runtime::daemon::IpcResponse::Accepted),
         "both are in force without a restart: {applied:?}"
     );
     assert_eq!(overlay.last("pack").as_deref(), Some(r#"pack Some("paper")"#));
@@ -598,8 +598,8 @@ async fn scene_and_ui_pack_settings_reach_the_overlay() {
         "version = 1\n[control]\nwake_words = [\"kiki\"]\n[ui.plugins]\nactive_ui_pack = \"gone\"\n",
     )
     .unwrap();
-    let applied = server.request(deskdive::daemon::IpcRequest::ControlApplyConfig).await;
-    let deskdive::daemon::IpcResponse::ConfigApplied(report) = applied else {
+    let applied = server.request(kiki_dive_runtime::daemon::IpcRequest::ControlApplyConfig).await;
+    let kiki_dive_runtime::daemon::IpcResponse::ConfigApplied(report) = applied else {
         panic!("a pack that is not in use is told: {applied:?}");
     };
     assert_eq!(report.failed.len(), 1, "{report:?}");
@@ -616,7 +616,7 @@ async fn scene_and_ui_pack_settings_reach_the_overlay() {
 
 #[tokio::test]
 async fn a_browser_script_run_elsewhere_is_shown_until_its_connection_closes() {
-    use deskdive::daemon::{LocalIpcClient, spawn_ipc_server};
+    use kiki_dive_runtime::daemon::{LocalIpcClient, spawn_ipc_server};
 
     let overlay = Arc::new(LookOverlay::default());
     let dir = tempfile::tempdir().unwrap();
@@ -650,7 +650,7 @@ async fn a_browser_script_run_elsewhere_is_shown_until_its_connection_closes() {
     let steps = || {
         let shown = overlay.shown.lock().unwrap();
         let steps = shown.iter().filter(|event| {
-            matches!(event, cua_contract::RuntimeEventPayload::BrowserStep { summary, .. } if summary.is_empty())
+            matches!(event, kiki_dive_contract::RuntimeEventPayload::BrowserStep { summary, .. } if summary.is_empty())
         });
         steps.count()
     };
@@ -672,7 +672,7 @@ async fn a_browser_script_run_elsewhere_is_shown_until_its_connection_closes() {
 
 #[tokio::test]
 async fn looking_and_waiting_are_shown() {
-    use cua_contract::RuntimeEventPayload::{Observe, Wait};
+    use kiki_dive_contract::RuntimeEventPayload::{Observe, Wait};
     let overlay = Arc::new(LookOverlay::default());
     let control = start_control(
         ControlConfig {
@@ -705,7 +705,7 @@ async fn looking_and_waiting_are_shown() {
     control
         .submit(
             envelope,
-            deskdive::control::Update::Ready(deskdive::control::Action::Wait(
+            kiki_dive_runtime::control::Update::Ready(kiki_dive_runtime::control::Action::Wait(
                 Duration::from_millis(30),
             )),
         )
@@ -726,7 +726,7 @@ async fn looking_and_waiting_are_shown() {
 }
 
 /// The kinds of demonstration events, with runs of one kind counted once.
-fn kinds(events: &[cua_contract::RuntimeEventPayload]) -> Vec<String> {
+fn kinds(events: &[kiki_dive_contract::RuntimeEventPayload]) -> Vec<String> {
     let mut kinds: Vec<_> = events
         .iter()
         .map(|event| serde_json::to_value(event).unwrap()["topic"].as_str().unwrap().to_owned())
@@ -735,10 +735,10 @@ fn kinds(events: &[cua_contract::RuntimeEventPayload]) -> Vec<String> {
     kinds
 }
 
-async fn preview_desk() -> (Arc<LookOverlay>, FakeDesktop, ControlHandle, deskdive::delivery::RuntimeEventHub) {
-    let monitor = |id: &str, x, width, primary| cua_contract::MonitorInfo {
+async fn preview_desk() -> (Arc<LookOverlay>, FakeDesktop, ControlHandle, kiki_dive_runtime::delivery::RuntimeEventHub) {
+    let monitor = |id: &str, x, width, primary| divekit_contract::MonitorInfo {
         id: id.into(),
-        bounds: cua_contract::Rect {
+        bounds: divekit_contract::Rect {
             x,
             y: 0,
             width,
@@ -754,7 +754,7 @@ async fn preview_desk() -> (Arc<LookOverlay>, FakeDesktop, ControlHandle, deskdi
     ])
     .unwrap();
     let overlay = Arc::new(LookOverlay::default());
-    let hub = deskdive::delivery::RuntimeEventHub::new(64);
+    let hub = kiki_dive_runtime::delivery::RuntimeEventHub::new(64);
     let control = ControlHandle::start_with_runtime_and_direct_mode(
         ControlConfig {
             start_powered_on: false,
@@ -777,7 +777,7 @@ async fn preview_desk() -> (Arc<LookOverlay>, FakeDesktop, ControlHandle, deskdi
 
 #[tokio::test(start_paused = true)]
 async fn hud_preview_plays_each_enabled_piece_and_nothing_real() {
-    use cua_contract::RuntimeEventPayload::{Hotkey, PointerButton};
+    use kiki_dive_contract::RuntimeEventPayload::{Hotkey, PointerButton};
     let (overlay, fake, control, hub) = preview_desk().await;
     let mut recorded = hub.subscribe();
 
@@ -894,7 +894,7 @@ async fn hud_preview_yields_to_a_task_and_is_refused_during_one() {
 
 #[tokio::test]
 async fn hud_preview_without_a_hud_says_so_over_ipc() {
-    use deskdive::daemon::{IpcRequest, IpcResponse};
+    use kiki_dive_runtime::daemon::{IpcRequest, IpcResponse};
     let desk = desk(Duration::from_secs(30)).await;
     // The request of a caller that names no settings.
     let request: IpcRequest =
@@ -1184,7 +1184,7 @@ async fn ending_a_callers_work_leaves_the_microphone_open() {
         let holder = ClientIdentity::new("remote", GrantOwner::Cli, None);
         let ttl = (end == "expire").then_some(Duration::from_millis(300));
         let lease = control
-            .acquire_lease(holder.clone(), cua_contract::InputDomain::local_desktop(), ttl)
+            .acquire_lease(holder.clone(), divekit_contract::InputDomain::local_desktop(), ttl)
             .await
             .unwrap()
             .unwrap();
@@ -1220,7 +1220,7 @@ async fn ending_a_callers_work_leaves_the_microphone_open() {
         }
         let answer = timeout(SOON, call).await.unwrap().unwrap();
         assert!(
-            !matches!(answer, Ok(deskdive::control::ResultMsg::Executed { .. })),
+            !matches!(answer, Ok(kiki_dive_runtime::control::ResultMsg::Executed { .. })),
             "{end}: {answer:?}"
         );
         assert_eq!(
@@ -1349,8 +1349,8 @@ async fn speaking_interrupts_a_running_task_only_while_barge_in_is_on() {
 #[cfg(feature = "voice-hub")]
 #[tokio::test]
 async fn speech_goes_to_the_attached_conversation_and_nowhere_else() {
-    use cua_contract::voice_hub::VoiceHostKind;
-    use deskdive::models::voice::VoiceRuntime;
+    use kiki_dive_contract::voice_hub::VoiceHostKind;
+    use kiki_dive_runtime::models::voice::VoiceRuntime;
     let dir = tempfile::tempdir().unwrap();
     let voice = VoiceRuntime::new_with_power(
         dir.path().to_path_buf(),
@@ -1399,8 +1399,8 @@ async fn speech_goes_to_the_attached_conversation_and_nowhere_else() {
 
 #[tokio::test]
 async fn playback_only_closes_the_microphone_in_gate_mode() {
-    use cua_contract::DuplexMode;
-    use deskdive::audio::AudioDuplexGate;
+    use kiki_dive_contract::DuplexMode;
+    use kiki_dive_runtime::audio::AudioDuplexGate;
     for (mode, heard) in [(DuplexMode::AecDuplex, true), (DuplexMode::Gate, false)] {
         let ears = Arc::new(Ears::default());
         let gate = AudioDuplexGate::new();
@@ -1508,7 +1508,7 @@ impl DesktopBackend for FlakyInput {
         DesktopBackend::release_all_inputs(&self.inner)
     }
 
-    fn capabilities(&self) -> deskdive::desktop::Capabilities {
+    fn capabilities(&self) -> divekit_desktop::desktop::Capabilities {
         DesktopBackend::capabilities(&self.inner)
     }
 }
@@ -1619,7 +1619,7 @@ async fn the_listener_keeps_exactly_the_hotkeys_in_force_to_itself() {
 /// The model-free host has its own owner loop and must heal the same way.
 #[tokio::test]
 async fn model_free_host_regains_its_emergency_stop_too() {
-    use deskdive::control::core_runtime::{CoreControlConfig, CoreControlHandle};
+    use kiki_dive_runtime::control::core_runtime::{CoreControlConfig, CoreControlHandle};
     let desktop = FlakyInput::new();
     let control = CoreControlHandle::start_deferred_claim(CoreControlConfig::default(), desktop.clone())
         .await

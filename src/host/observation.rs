@@ -4,7 +4,7 @@ use xxhash_rust::xxh3::xxh3_128;
 
 use super::{HostError, HostObservation, ObserveToken};
 use crate::desktop::{CaptureRequest, Observation, Rect, WindowInfo};
-use crate::frame::{SourceFrameError, SourceFramePool, ZoomCrop, crop_observation_hd, topology_hash};
+use divekit_frame::{SourceFrameError, SourceFramePool, ZoomCrop, crop_observation_hd, topology_hash};
 
 fn active_window_key(window: Option<&WindowInfo>) -> Option<String> {
     let bytes = rmp_serde::to_vec_named(window?).ok()?;
@@ -117,7 +117,7 @@ pub fn derive_zoom_view(
 
 // Delegate ROI cropping & scaling to the single shared view renderer in `crate::frame`.
 pub(super) fn crop(frame: &RgbaImage, bounds: Rect, roi: Rect, max_size: Option<(u32, u32)>) -> RgbaImage {
-    crate::frame::render_view_raster(frame, bounds, Some(roi), max_size)
+    divekit_frame::render_view_raster(frame, bounds, Some(roi), max_size)
         .map(|(image, _)| image)
         .unwrap_or_else(|_| frame.clone())
 }
@@ -132,7 +132,7 @@ mod tests {
 
     use super::*;
     use crate::desktop::{MonitorInfo, NormPoint, PointerState, WindowInfo};
-    use crate::frame::{SOURCE_POOL_MAX_SLOTS, SourceFrameError, SourceFramePool};
+    use divekit_frame::{SOURCE_POOL_MAX_SLOTS, SourceFrameError, SourceFramePool};
 
     fn monitor(id: &str, bounds: Rect, primary: bool) -> MonitorInfo {
         MonitorInfo {

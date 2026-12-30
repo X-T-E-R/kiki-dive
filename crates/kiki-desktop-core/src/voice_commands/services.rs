@@ -1,7 +1,7 @@
 //! Speech services the user added, and how listening works.
 
-use cua_contract::{TtsBackendKind, TtsProfileConfig};
-use deskdive::config::AppConfig;
+use kiki_dive_contract::{TtsBackendKind, TtsProfileConfig};
+use kiki_dive_runtime::config::AppConfig;
 
 use super::source::{SpeechOutputSource, service_backend};
 use crate::{

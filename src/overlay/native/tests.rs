@@ -2807,7 +2807,7 @@ async fn native_overlay_skydive_canvas_renders_clears_and_reports_failure() {
 
 #[tokio::test]
 async fn native_overlay_draws_for_skydive_only_while_annotations_are_on() {
-    let look = |annotations| cua_contract::InputFeedbackConfig {
+    let look = |annotations| divekit_contract::InputFeedbackConfig {
         annotations,
         ..Default::default()
     };
@@ -2964,7 +2964,7 @@ async fn h03_h09_h10_unified_native_overlay_renders_feedback_publishes_hub_and_h
     let handle = surface.clone();
     let mut opts = HudOptions::default();
     opts.feedback_only = true;
-    opts.initial_feedback = Some(cua_contract::InputFeedbackConfig::default());
+    opts.initial_feedback = Some(divekit_contract::InputFeedbackConfig::default());
 
     let overlay = NativeOverlay::start_with_hub(move || Ok(surface), opts, None).unwrap();
     assert!(
@@ -2973,25 +2973,25 @@ async fn h03_h09_h10_unified_native_overlay_renders_feedback_publishes_hub_and_h
     );
 
     // Push real RuntimeEvents and verify real non-transparent canvas pixels on the single SharedSurface canvas.
-    overlay.runtime_event(cua_contract::RuntimeEvent {
+    overlay.runtime_event(kiki_dive_contract::RuntimeEvent {
         seq: 1,
         ts_ms: 100,
         session_id: "sess-unified".into(),
         monitor_id: Some("mon-right".into()),
-        payload: cua_contract::RuntimeEventPayload::SessionState {
-            state: cua_contract::OverlaySessionState::Working,
+        payload: kiki_dive_contract::RuntimeEventPayload::SessionState {
+            state: divekit_contract::OverlaySessionState::Working,
             reason: None,
         },
     });
-    overlay.runtime_event(cua_contract::RuntimeEvent {
+    overlay.runtime_event(kiki_dive_contract::RuntimeEvent {
         seq: 2,
         ts_ms: 110,
         session_id: "sess-unified".into(),
         monitor_id: Some("mon-right".into()),
-        payload: cua_contract::RuntimeEventPayload::PointerButton {
+        payload: kiki_dive_contract::RuntimeEventPayload::PointerButton {
             point: NormPoint { x: 0.5, y: 0.5 },
             button: crate::desktop::MouseButton::Left,
-            phase: cua_contract::PointerButtonPhase::Click,
+            phase: divekit_contract::PointerButtonPhase::Click,
             count: 1,
         },
     });
@@ -3014,7 +3014,7 @@ async fn h03_h09_h10_unified_native_overlay_renders_feedback_publishes_hub_and_h
     );
 
     // Hot-reload disabled feedback config directly (H09, no disk read) -> canvas clears cleanly.
-    let mut disabled = cua_contract::InputFeedbackConfig::default();
+    let mut disabled = divekit_contract::InputFeedbackConfig::default();
     disabled.pointer_cursor = false;
     disabled.pointer_trail = false;
     disabled.pointer_clicks = false;
@@ -3078,12 +3078,12 @@ async fn r2_h03_unified_standalone_hud_never_busy_waits_zero_ns_after_shortcut_i
         at: Instant::now(),
         kind: HudCueKind::Shortcut("Ctrl+A".into()),
     });
-    overlay.runtime_event(cua_contract::RuntimeEvent {
+    overlay.runtime_event(kiki_dive_contract::RuntimeEvent {
         seq: 1,
         ts_ms: 100,
         session_id: "s-r2-h03".into(),
         monitor_id: None,
-        payload: cua_contract::RuntimeEventPayload::Hotkey {
+        payload: kiki_dive_contract::RuntimeEventPayload::Hotkey {
             chord: vec!["Ctrl".into(), "A".into()],
             repeat: 1,
             anchor_norm: None,
@@ -3120,13 +3120,13 @@ async fn r2_h03_unified_standalone_hud_never_busy_waits_zero_ns_after_shortcut_i
         Some(PillState::Ready)
     );
 
-    overlay.runtime_event(cua_contract::RuntimeEvent {
+    overlay.runtime_event(kiki_dive_contract::RuntimeEvent {
         seq: 2,
         ts_ms: 120,
         session_id: "s-r2-h03".into(),
         monitor_id: None,
-        payload: cua_contract::RuntimeEventPayload::SessionState {
-            state: cua_contract::OverlaySessionState::Idle,
+        payload: kiki_dive_contract::RuntimeEventPayload::SessionState {
+            state: divekit_contract::OverlaySessionState::Idle,
             reason: None,
         },
     });
@@ -3165,15 +3165,15 @@ async fn r2_h06_retire_generation_clears_feedback_only_canvas_to_zero_pixels() {
     let handle = surface.clone();
     let mut opts = HudOptions::default();
     opts.feedback_only = true;
-    opts.initial_feedback = Some(cua_contract::InputFeedbackConfig::default());
+    opts.initial_feedback = Some(divekit_contract::InputFeedbackConfig::default());
     let overlay = NativeOverlay::start_with_hub(move || Ok(surface), opts, None).unwrap();
 
-    overlay.runtime_event(cua_contract::RuntimeEvent {
+    overlay.runtime_event(kiki_dive_contract::RuntimeEvent {
         seq: 1,
         ts_ms: 100,
         session_id: "s-retire".into(),
         monitor_id: None,
-        payload: cua_contract::RuntimeEventPayload::Hotkey {
+        payload: kiki_dive_contract::RuntimeEventPayload::Hotkey {
             chord: vec!["Ctrl".into(), "N".into()],
             repeat: 1,
             anchor_norm: None,
@@ -3213,18 +3213,18 @@ async fn r2_h06_retire_generation_clears_feedback_only_canvas_to_zero_pixels() {
 #[cfg(feature = "byok")]
 #[tokio::test]
 async fn preview_borrows_the_canvas_and_gives_it_back() {
-    let event = |session: &str, payload| cua_contract::RuntimeEvent {
+    let event = |session: &str, payload| kiki_dive_contract::RuntimeEvent {
         seq: 1,
         ts_ms: 1,
         session_id: session.into(),
         monitor_id: None,
         payload,
     };
-    let click = |x, y| cua_contract::RuntimeEventPayload::PointerMove {
+    let click = |x, y| kiki_dive_contract::RuntimeEventPayload::PointerMove {
         point: NormPoint { x, y },
         vx: 0.0,
         vy: 0.0,
-        semantic: cua_contract::CursorSemantic::Arrow,
+        semantic: divekit_contract::CursorSemantic::Arrow,
     };
     let surface = SharedSurface::new(true);
     let handle = surface.clone();
@@ -3261,7 +3261,7 @@ async fn preview_borrows_the_canvas_and_gives_it_back() {
     settles_at("the session's pointer", (true, false)).await;
 
     let look = overlay
-        .begin_feedback_preview(Some(cua_contract::InputFeedbackConfig {
+        .begin_feedback_preview(Some(divekit_contract::InputFeedbackConfig {
             reduced_motion: true,
             ..Default::default()
         }))
@@ -3290,19 +3290,19 @@ async fn control_plane_never_blocks_on_150ms_slow_renderer_in_full_hud_and_feedb
         let handle = surface.clone();
         let mut opts = HudOptions::default();
         opts.feedback_only = feedback_only;
-        opts.initial_feedback = Some(cua_contract::InputFeedbackConfig::default());
+        opts.initial_feedback = Some(divekit_contract::InputFeedbackConfig::default());
         let overlay = NativeOverlay::start_with_hub(move || Ok(surface), opts, None).unwrap();
 
         // Trigger a slow render in flight so the render thread is actively busy.
-        overlay.runtime_event(cua_contract::RuntimeEvent {
+        overlay.runtime_event(kiki_dive_contract::RuntimeEvent {
             seq: 1,
             ts_ms: 10,
             session_id: "s-slow".into(),
             monitor_id: None,
-            payload: cua_contract::RuntimeEventPayload::PointerButton {
+            payload: kiki_dive_contract::RuntimeEventPayload::PointerButton {
                 point: NormPoint { x: 0.5, y: 0.5 },
                 button: crate::desktop::MouseButton::Left,
-                phase: cua_contract::PointerButtonPhase::Click,
+                phase: divekit_contract::PointerButtonPhase::Click,
                 count: 1,
             },
         });
@@ -3412,10 +3412,10 @@ fn feedback_only_4k_burst_coalesces_by_frame_pacing_and_uploads_partial_dirty_re
     let handle = surface.clone();
     let mut opts = HudOptions::default();
     opts.feedback_only = true;
-    opts.initial_feedback = Some(cua_contract::InputFeedbackConfig {
-        refresh_mode: cua_contract::RefreshMode::Fixed { hz: 60 },
+    opts.initial_feedback = Some(divekit_contract::InputFeedbackConfig {
+        refresh_mode: divekit_contract::RefreshMode::Fixed { hz: 60 },
         edge_glow: false,
-        ..cua_contract::InputFeedbackConfig::default()
+        ..divekit_contract::InputFeedbackConfig::default()
     });
     let shared = Shared::default();
     let mut hud = Hud::with_options(surface, Events::default(), opts, shared.clone());
@@ -3425,16 +3425,16 @@ fn feedback_only_4k_burst_coalesces_by_frame_pacing_and_uploads_partial_dirty_re
             .runtime_events
             .lock()
             .unwrap()
-            .push_back(cua_contract::RuntimeEvent {
+            .push_back(kiki_dive_contract::RuntimeEvent {
                 seq,
                 ts_ms: seq,
                 session_id: "s-4k".into(),
                 monitor_id: None,
-                payload: cua_contract::RuntimeEventPayload::PointerMove {
+                payload: kiki_dive_contract::RuntimeEventPayload::PointerMove {
                     point: NormPoint { x, y },
                     vx: 0.0,
                     vy: 0.0,
-                    semantic: cua_contract::CursorSemantic::Arrow,
+                    semantic: divekit_contract::CursorSemantic::Arrow,
                 },
             });
     };
@@ -3668,10 +3668,10 @@ fn r1_04_4k_shaped_text_damage_clears_to_zero_pixels_and_hidden_dib_has_no_resid
         p.pixels().iter().filter(|px| px.alpha() > 0).count()
     };
 
-    let cases: Vec<(&str, cua_contract::RuntimeEventPayload)> = vec![
+    let cases: Vec<(&str, kiki_dive_contract::RuntimeEventPayload)> = vec![
         (
             "short",
-            cua_contract::RuntimeEventPayload::Text {
+            kiki_dive_contract::RuntimeEventPayload::Text {
                 preview: Some("Hello".into()),
                 char_count: 5,
                 masked: false,
@@ -3681,7 +3681,7 @@ fn r1_04_4k_shaped_text_damage_clears_to_zero_pixels_and_hidden_dib_has_no_resid
         ),
         (
             "wide_27",
-            cua_contract::RuntimeEventPayload::Text {
+            kiki_dive_contract::RuntimeEventPayload::Text {
                 preview: Some("WWW MMM WWW MMM WWW MMM WWW".into()),
                 char_count: 27,
                 masked: false,
@@ -3691,7 +3691,7 @@ fn r1_04_4k_shaped_text_damage_clears_to_zero_pixels_and_hidden_dib_has_no_resid
         ),
         (
             "annotation_label",
-            cua_contract::RuntimeEventPayload::AnnotationDraw {
+            kiki_dive_contract::RuntimeEventPayload::AnnotationDraw {
                 command: serde_json::json!({
                     "kind": "label",
                     "at": { "x": 0.3, "y": 0.3 },
@@ -3701,7 +3701,7 @@ fn r1_04_4k_shaped_text_damage_clears_to_zero_pixels_and_hidden_dib_has_no_resid
         ),
         (
             "browser_cn",
-            cua_contract::RuntimeEventPayload::BrowserStep {
+            kiki_dive_contract::RuntimeEventPayload::BrowserStep {
                 op: "navigate".into(),
                 summary: "打开目标页面并核验列表状态与按钮位置".into(),
             },
@@ -3710,13 +3710,13 @@ fn r1_04_4k_shaped_text_damage_clears_to_zero_pixels_and_hidden_dib_has_no_resid
 
     for (name, payload) in cases {
         pm.data_mut().fill(0);
-        let mut engine = cua_hud_overlay::HudOverlayEngine::new(cua_contract::InputFeedbackConfig {
+        let mut engine = cua_hud_overlay::HudOverlayEngine::new(divekit_contract::InputFeedbackConfig {
             edge_glow: false,
             reduced_motion: true,
-            ..cua_contract::InputFeedbackConfig::default()
+            ..divekit_contract::InputFeedbackConfig::default()
         });
         engine.ingest_event(
-            &cua_contract::RuntimeEvent {
+            &kiki_dive_contract::RuntimeEvent {
                 seq: 1,
                 ts_ms: 1,
                 session_id: "s-r1-04".into(),
@@ -3823,10 +3823,10 @@ fn r1_04_4k_shaped_text_damage_clears_to_zero_pixels_and_hidden_dib_has_no_resid
     };
     let mut opts = HudOptions::default();
     opts.feedback_only = true;
-    opts.initial_feedback = Some(cua_contract::InputFeedbackConfig {
-        refresh_mode: cua_contract::RefreshMode::Fixed { hz: 60 },
+    opts.initial_feedback = Some(divekit_contract::InputFeedbackConfig {
+        refresh_mode: divekit_contract::RefreshMode::Fixed { hz: 60 },
         edge_glow: false,
-        ..cua_contract::InputFeedbackConfig::default()
+        ..divekit_contract::InputFeedbackConfig::default()
     });
     let shared = Shared::default();
     let mut hud = Hud::with_options(dib_surface, Events::default(), opts, shared.clone());
@@ -3836,15 +3836,15 @@ fn r1_04_4k_shaped_text_damage_clears_to_zero_pixels_and_hidden_dib_has_no_resid
             .runtime_events
             .lock()
             .unwrap()
-            .push_back(cua_contract::RuntimeEvent {
+            .push_back(kiki_dive_contract::RuntimeEvent {
                 seq,
                 ts_ms: seq,
                 session_id: "s-dib".into(),
                 monitor_id: None,
-                payload: cua_contract::RuntimeEventPayload::PointerButton {
+                payload: kiki_dive_contract::RuntimeEventPayload::PointerButton {
                     point: NormPoint { x, y },
                     button: crate::desktop::MouseButton::Left,
-                    phase: cua_contract::PointerButtonPhase::Click,
+                    phase: divekit_contract::PointerButtonPhase::Click,
                     count: 1,
                 },
             });
@@ -3942,7 +3942,7 @@ async fn r1_non_colliding_dodge_fast_path_and_colliding_sync_barrier() {
 #[cfg(feature = "byok")]
 #[tokio::test]
 async fn r2_r1_03_cancel_review_during_slow_trusted_draw_allows_immediate_next_confirmation() {
-    use cua_contract::{
+    use divekit_contract::{
         ClientIdentity, CoexistencePolicy, CoreAction, Envelope, ExecutionMode, GrantOwner,
         InputDomain, MouseButton, NormPoint, OperationMode, Target,
     };

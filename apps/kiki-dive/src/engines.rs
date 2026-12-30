@@ -1,6 +1,6 @@
 //! Whether an engine is set up, for every place that offers one.
 
-use deskdive::config::SkydiveAccessMethod;
+use kiki_dive_runtime::config::SkydiveAccessMethod;
 use kiki_desktop_core::{assistant_power::AssistantEngineKind, commands::ProviderKey};
 
 use crate::store::Store;

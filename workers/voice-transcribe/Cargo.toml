@@ -1,7 +1,5 @@
 # Standalone workspace for Kiki Dive's resident transcribe.cpp ASR worker.
-# Intentionally excluded from the root RustCUA workspace `members` so Form A
-# (`cua-kiki-bridge`, `deskdive --no-default-features`) and the GUI process carry
-# zero transcribe-cpp / ggml native dependencies.
+# Kept separate so the desktop and daemon never link transcribe.cpp or ggml.
 #
 # Attribution:
 # - Native ASR worker architecture, framed stdin/stdout protocol, and runtime
@@ -42,6 +40,7 @@ rocm = ["dynamic-backends", "transcribe-cpp/rocm"]
 openmp = ["transcribe-cpp/openmp"]
 
 [dependencies]
+kiki-dive-contract = { path = "../../crates/kiki-dive-contract", default-features = false }
 libc = "0.2"
 log = "0.4.25"
 serde = { version = "1", features = ["derive"] }

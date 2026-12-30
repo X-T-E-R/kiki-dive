@@ -17,9 +17,9 @@
 //! worker exits the moment the parent goes away, even if hung.
 
 use crate::protocol::{
-    read_message, write_message, DeviceInfo, DeviceSelector, LoadedInfo, Request, Response, PROTOCOL_VERSION,
+    read_message, write_message, device_info, DeviceSelector, LoadedInfo, Request, Response, PROTOCOL_VERSION,
 };
-use crate::{HANDY_LOG_LEVEL_ENV, LOG_LEVEL_ENV};
+use crate::{HANDY_LOG_LEVEL_ENV, LOG_LEVEL_ENV, LOG_LINE_PREFIX};
 use log::{debug, error, warn, LevelFilter, Log, Metadata, Record};
 use std::fs::File;
 use std::io::{self, BufReader, Write};
@@ -28,9 +28,6 @@ use std::sync::mpsc;
 use std::thread;
 use transcribe_cpp::{Backend, BackendMask, DeviceType, ErrorKind, Feature, Model, ModelOptions, Session, Stream};
 
-/// Prefix on worker log lines so the parent can tell them apart from raw
-/// native output (e.g. a `GGML_ASSERT` message right before an abort).
-pub const LOG_LINE_PREFIX: &str = "\u{1}";
 
 /// A request as handed from the stdin reader to the main loop.
 struct Incoming {
@@ -102,10 +99,10 @@ pub fn run(cpu_only: bool) -> i32 {
             Request::Hello { list_devices } => match &init_error {
                 Some(message) => Response::Error(message.clone()),
                 None => Response::Hello {
-                    protocol_version: PROTOCOL_VERSION,
+                    protocol_version: Some(PROTOCOL_VERSION),
                     devices: list_devices.then(|| {
                         inject_fault("list", !cpu_only);
-                        transcribe_cpp::devices().iter().map(DeviceInfo::from_device).collect()
+                        transcribe_cpp::devices().iter().map(device_info).collect()
                     }),
                 },
             },
@@ -329,7 +326,7 @@ fn load(path: &Path, backend: Backend, selector: DeviceSelector) -> Result<(Sess
         DeviceSelector::Auto => None,
         DeviceSelector::Key(key) => {
             let found = transcribe_cpp::devices().into_iter().find(|d| {
-                let info = DeviceInfo::from_device(d);
+                let info = device_info(d);
                 info.is_gpu() && info.key == key
             });
             if found.is_none() {
@@ -363,7 +360,7 @@ fn load(path: &Path, backend: Backend, selector: DeviceSelector) -> Result<(Sess
     )
     .map_err(|e| format!("Failed to load model: {e}"))?;
     let session = model.session().map_err(|e| format!("Failed to create session: {e}"))?;
-    let bound = model.device().ok().map(|d| DeviceInfo::from_device(&d));
+    let bound = model.device().ok().map(|d| device_info(&d));
     let backend_name = model.backend();
     let info = LoadedInfo {
         arch: model.arch(),

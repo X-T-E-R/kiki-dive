@@ -4,7 +4,7 @@ pub mod support;
 use std::sync::Arc;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use deskdive::{
+use kiki_dive_runtime::{
     control::{ControlHandle, ExecutionMode, GrantOwner, SessionState},
     desktop::{FakeDesktop, InputKind, MonitorInfo, Primitive, Rect},
     mcp::{serve_rw, serve_rw_attached},
@@ -137,9 +137,9 @@ async fn attached_resume_cannot_end_editing_or_reverse_physical_takeover_during_
     let io = Arc::new(Harness::default());
     let control = io.start_confirming().await;
     control
-        .set_coexistence_policy(cua_contract::CoexistencePolicy {
+        .set_coexistence_policy(divekit_contract::CoexistencePolicy {
             auto_yield: true,
-            ..cua_contract::CoexistencePolicy::default()
+            ..divekit_contract::CoexistencePolicy::default()
         })
         .await
         .unwrap();
@@ -408,9 +408,9 @@ async fn remote_resume_cannot_clear_physical_pause_or_stop() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;
     control
-        .set_coexistence_policy(cua_contract::CoexistencePolicy {
+        .set_coexistence_policy(divekit_contract::CoexistencePolicy {
             auto_yield: true,
-            ..cua_contract::CoexistencePolicy::default()
+            ..divekit_contract::CoexistencePolicy::default()
         })
         .await
         .unwrap();
@@ -539,9 +539,9 @@ async fn no_tool_can_confirm_or_bypass_a_local_review() {
         SessionState::Reviewing
     );
     for key in ["Ctrl", "Enter"] {
-        io.input.push(deskdive::desktop::InputEvent {
+        io.input.push(divekit_desktop::desktop::InputEvent {
             server_time_ms: None,
-            source: deskdive::desktop::InputSource::Synthetic,
+            source: divekit_desktop::desktop::InputSource::Synthetic,
             at: tokio::time::Instant::now(),
             kind: InputKind::Key {
                 key: key.into(),
@@ -802,7 +802,7 @@ async fn invalid_roi_on_another_monitor_keeps_the_last_visible_action_frame() {
 #[cfg(unix)]
 #[tokio::test]
 async fn ipc_observation_preserves_monitor_window_and_pointer_geometry() {
-    use deskdive::{
+    use kiki_dive_runtime::{
         config::AppConfig,
         daemon::{DaemonServer, LocalIpcClient, spawn_ipc_server},
         desktop::WindowInfo,
@@ -837,7 +837,7 @@ async fn ipc_observation_preserves_monitor_window_and_pointer_geometry() {
     let dir = tempfile::tempdir().unwrap();
     let server = DaemonServer::new(
         control,
-        Arc::new(deskdive::overlay::FakeOverlay::new()),
+        Arc::new(kiki_dive_runtime::overlay::FakeOverlay::new()),
         dir.path().join("app.toml"),
         &AppConfig::default(),
         JsonlLedger::new(dir.path().join("logs")).unwrap(),
@@ -894,7 +894,7 @@ async fn ipc_observation_preserves_monitor_window_and_pointer_geometry() {
 #[cfg(unix)]
 #[tokio::test]
 async fn guide_can_draw_but_review_rejects_canvas_changes_on_both_transports() {
-    use deskdive::{
+    use kiki_dive_runtime::{
         config::AppConfig,
         daemon::{DaemonServer, LocalIpcClient, spawn_ipc_server},
         mcp::serve_rw_over_ipc,
@@ -972,7 +972,7 @@ async fn guide_can_draw_but_review_rejects_canvas_changes_on_both_transports() {
 
 #[tokio::test]
 async fn headless_overlay_refuses_only_what_the_user_wants_to_confirm() {
-    use deskdive::{
+    use kiki_dive_runtime::{
         config::AppConfig,
         daemon::{DaemonServer, LocalIpcClient, spawn_ipc_server},
         mcp::serve_rw_over_ipc,
@@ -1056,7 +1056,7 @@ async fn headless_overlay_refuses_only_what_the_user_wants_to_confirm() {
 
 #[tokio::test]
 async fn pointer_actions_map_a_point_in_the_observed_monitor_frame() {
-    use deskdive::desktop::{CaptureRequest, DesktopBackend};
+    use divekit_desktop::desktop::{CaptureRequest, DesktopBackend};
     // Issue #106: a primary monitor narrower than the virtual desktop.
     let display = |id: &str, x, width| MonitorInfo {
         id: id.into(),

@@ -2,11 +2,11 @@
 
 use std::time::Duration;
 
-use cua_contract::{
+use kiki_dive_contract::{
     DeliveryMode, DeliveryPatch, EffectiveDelivery,
     voice_hub::{VoiceBinding, VoiceSlot},
 };
-use deskdive::config::AppConfig;
+use kiki_dive_runtime::config::AppConfig;
 use kiki_desktop_core::{
     DesktopApp,
     voice_commands::{self, SpeechOutputSource},

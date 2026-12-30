@@ -26,7 +26,7 @@ jobs:
             const { owner, repo } = context.repo;
             const sizeLabels = ['size/XS', 'size/S', 'size/M', 'size/L'];
             const ALIGNMENT_LABEL = 'needs-design-alignment';
-            const MARKER = '<!-- deskdive-pr-gate -->';
+            const MARKER = '<!-- kiki-dive-pr-gate -->';
             const MIN_PR_NUMBER = 156;
             const MAINTAINER_ASSOCS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 
@@ -94,20 +94,20 @@ jobs:
                       files.some(
                         (f) =>
                           f.status === 'added' &&
-                          /^src\/(desktop|overlay|audio)\/[^/]+(\/mod)?\.rs$/.test(f.filename)
+                          /^src\/(overlay|audio|models|daemon)\/[^/]+(\/mod)?\.rs$/.test(f.filename)
                       )
                     ) {
-                      reasons.push('adds a new desktop, overlay, or audio backend module');
+                      reasons.push('adds a new overlay, audio, model, or daemon backend module');
                     }
                     if (
                       files.some((f) =>
-                        /^(src\/(desktop\/(mod|driver)\.rs$|overlay\/mod\.rs$|audio\/mod\.rs$|models\/mod\.rs$|mcp\/mod\.rs$|session\.rs$|control\/(gate\.rs$|owner\.rs$|owner\/))|\.github\/workflows\/)/.test(
+                        /^(src\/(overlay\/mod\.rs$|audio\/mod\.rs$|models\/mod\.rs$|mcp\/mod\.rs$|control\/(gate\.rs$|owner\.rs$|owner\/))|crates\/(kiki-dive-contract|cua-brain|cua-targets|kiki-desktop-core)\/Cargo\.toml$|apps\/(kiki-dive|kiki-dive-cli)\/Cargo\.toml$|\.github\/workflows\/)/.test(
                           f.filename
                         )
                       )
                     ) {
                       reasons.push(
-                        'touches core trait, safety-gate, session, or CI workflow files'
+                        'touches core product trait, safety-gate, crate manifest, or CI workflow files'
                       );
                     }
                   }
@@ -193,7 +193,7 @@ jobs:
                         MARKER,
                         `This PR was labeled \`${ALIGNMENT_LABEL}\` because it ${reasons.join('; ')}.`,
                         '',
-                        'For new backends, core trait or safety-gate changes, dependency updates, or large diffs (`size/L`), DeskDive asks for design alignment in an Issue or [Discussion](https://github.com/lymvista/DeskDive/discussions) before full review so scope stays lean and avoids rework.',
+                        'For new backends, core trait or safety-gate changes, dependency updates, or large diffs (`size/L`), Kiki Dive asks for design alignment in an Issue or [Discussion](https://github.com/X-T-E-R/kiki-dive/discussions) before full review so scope stays lean and avoids rework.',
                         '',
                         '- If this implements an `accepted` Issue, link it in the PR description (for example `Fixes #123`) and this label clears automatically on the next run.',
                         '- If this is a focused fix that happened to touch a shared file, leave a brief note on scope and a maintainer can add `accepted` to proceed.',

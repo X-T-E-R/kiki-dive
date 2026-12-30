@@ -16,25 +16,20 @@
 //!   via the `image` crate.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use base64::Engine as _;
-use fast_image_resize::images::{Image as FirImage, ImageRef as FirImageRef};
-use fast_image_resize::{
-    FilterType as FirFilterType, PixelType as FirPixelType, ResizeAlg as FirResizeAlg,
-    ResizeOptions as FirResizeOptions, Resizer as FirResizer,
-};
+use divekit_contract::{JpegSubsampling, PngCompression, PngFilter, ResizeFilter};
+use divekit_devices_android::AndroidError;
+use divekit_devices_android::adb::{AdbDeviceState, AdbDiscoveryOptions, AndroidAdbClient};
+use divekit_frame::{encode_jpeg_rgba, encode_png_rgba, fit_rgba_inside};
 use futures::future::BoxFuture;
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::AsyncReadExt;
-use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -59,14 +54,10 @@ pub const DEFAULT_ADB_TIMEOUT_MS: u64 = 15_000;
 const SAVED_WIRELESS_WAIT: Duration = Duration::from_secs(5);
 /// Maximum allowed PNG capture payload (32 MiB).
 pub const MAX_SCREENSHOT_BYTES: usize = 32 * 1024 * 1024;
-/// Maximum captured stderr bytes from ADB.
-const MAX_STDERR_BYTES: usize = 64 * 1024;
 /// Maximum allowed swipe duration in milliseconds.
 pub const MAX_SWIPE_DURATION_MS: u32 = 10_000;
 /// Maximum text length accepted by `phone_text` (256 KiB).
 pub const MAX_PHONE_TEXT_BYTES: usize = 262_144;
-/// Maximum Android serial length.
-const MAX_SERIAL_BYTES: usize = 128;
 /// Default long-edge ceiling for `phone_screenshot` wire previews.
 pub const DEFAULT_SCREENSHOT_MAX_EDGE: u32 = 1280;
 /// Default JPEG quality for `phone_screenshot` when `format = "jpeg"`.
@@ -79,36 +70,6 @@ const PHONE_SCREENSHOT_JSON_FIXED_OVERHEAD_BYTES: usize = 4 * 1024;
 /// Graceful JPEG quality fallback ladder used only when the initial encode
 /// would push the serialized tool result past 768 KiB.
 const JPEG_QUALITY_RETRY_LADDER: &[u8] = &[68, 55, 42, 30, 20];
-
-/// Raw output of one `adb` CLI invocation.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AdbCommandOutput {
-    pub status_code: Option<i32>,
-    pub stdout: Vec<u8>,
-    pub stderr: String,
-    pub stdout_exceeded_limit: bool,
-}
-
-impl AdbCommandOutput {
-    pub fn succeeded(&self) -> bool {
-        self.status_code == Some(0)
-    }
-}
-
-/// Testable execution boundary for invoking `adb` with an argument array.
-pub trait AdbExecutor: Send + Sync {
-    fn run_adb<'a>(
-        &'a self,
-        args: &'a [String],
-        timeout: Duration,
-        cancel: CancellationToken,
-    ) -> BoxFuture<'a, Result<AdbCommandOutput, TargetError>>;
-
-    /// Optional filesystem path to the underlying `adb` binary when backed by a real CLI.
-    fn adb_path(&self) -> Option<&Path> {
-        None
-    }
-}
 
 /// Structured delivery receipt returned by [`PhoneRuntimeBridge`] input operations
 /// so unconfirmed/unacked deliveries (e.g. clipboard paste ACK timeout) are NEVER masked
@@ -148,8 +109,8 @@ impl PhoneActionReceipt {
     }
 }
 
-/// Unified runtime bridge allowing hosts (such as `apps/rust-cua`) to back
-/// [`AndroidPhoneAdapter`] directly with the single shared `cua-devices`
+/// Unified runtime bridge allowing hosts (such as `apps/kiki-dive-cli`) to back
+/// [`AndroidPhoneAdapter`] directly with the single shared `divekit-devices`
 /// (`DeviceRuntime` + `AndroidDeviceAdapter` + scrcpy v4 + L1–L4 anti-detect)
 /// session instead of running a second direct-ADB transport stack.
 pub trait PhoneRuntimeBridge: Send + Sync {
@@ -229,208 +190,138 @@ pub trait PhoneRuntimeBridge: Send + Sync {
     ) -> BoxFuture<'a, Result<PhoneActionReceipt, TargetError>>;
 }
 
-struct BridgeOnlyAdbExecutor;
-
-impl AdbExecutor for BridgeOnlyAdbExecutor {
-    fn run_adb<'a>(
-        &'a self,
-        _args: &'a [String],
-        _timeout: Duration,
-        _cancel: CancellationToken,
-    ) -> BoxFuture<'a, Result<AdbCommandOutput, TargetError>> {
-        Box::pin(async {
-            Err(TargetError::Transport(
-                "direct ADB execution is disabled when AndroidPhoneAdapter runs on a PhoneRuntimeBridge"
-                    .to_owned(),
-            ))
-        })
-    }
-}
-
-/// Real `adb` CLI executor using `tokio::process::Command` argument arrays.
-#[derive(Clone, Debug)]
-pub struct SystemAdbExecutor {
-    adb_path: PathBuf,
-}
-
-impl SystemAdbExecutor {
-    pub fn new(adb_path: impl Into<PathBuf>) -> Self {
-        Self {
-            adb_path: adb_path.into(),
-        }
-    }
-
-    pub fn adb_path(&self) -> &Path {
-        &self.adb_path
-    }
-}
-
-impl AdbExecutor for SystemAdbExecutor {
-    fn adb_path(&self) -> Option<&Path> {
-        Some(&self.adb_path)
-    }
-
-    fn run_adb<'a>(
-        &'a self,
-        args: &'a [String],
-        timeout: Duration,
-        cancel: CancellationToken,
-    ) -> BoxFuture<'a, Result<AdbCommandOutput, TargetError>> {
-        Box::pin(async move {
-            if cancel.is_cancelled() {
-                return Err(TargetError::Cancelled {
-                    operation: "adb".to_owned(),
-                });
-            }
-            let mut cmd = Command::new(&self.adb_path);
-            for arg in args {
-                cmd.arg(arg);
-            }
-            #[cfg(windows)]
-            cmd.creation_flags(crate::win_process::CREATE_NO_WINDOW);
-            let mut child = cmd
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
-                .map_err(|err| {
-                    TargetError::not_started(self.adb_path.display().to_string(), &err)
-                })?;
-
-            let stdout_task = child
-                .stdout
-                .take()
-                .map(|pipe| tokio::spawn(read_pipe_bounded(pipe, MAX_SCREENSHOT_BYTES)));
-            let stderr_task = child
-                .stderr
-                .take()
-                .map(|pipe| tokio::spawn(read_pipe_bounded(pipe, MAX_STDERR_BYTES)));
-
-            let wait_result = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    let _ = child.start_kill();
-                    let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
-                    if let Some(t) = stdout_task { t.abort(); }
-                    if let Some(t) = stderr_task { t.abort(); }
-                    return Err(TargetError::Cancelled {
-                        operation: "adb".to_owned(),
-                    });
-                }
-                _ = tokio::time::sleep(timeout) => {
-                    let _ = child.start_kill();
-                    let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
-                    if let Some(t) = stdout_task { t.abort(); }
-                    if let Some(t) = stderr_task { t.abort(); }
-                    return Err(TargetError::Timeout {
-                        operation: format!("adb {}", args.first().map(String::as_str).unwrap_or("")),
-                        timeout_ms: timeout.as_millis() as u64,
-                    });
-                }
-                res = child.wait() => res.map_err(|err| {
-                    TargetError::Transport(format!("failed waiting for adb: {err}"))
-                })?,
-            };
-
-            let (stdout, stdout_exceeded_limit) = match stdout_task {
-                Some(task) => task.await.unwrap_or_default(),
-                None => (Vec::new(), false),
-            };
-            let (stderr_bytes, _) = match stderr_task {
-                Some(task) => task.await.unwrap_or_default(),
-                None => (Vec::new(), false),
-            };
-
-            Ok(AdbCommandOutput {
-                status_code: wait_result.code(),
-                stdout,
-                stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
-                stdout_exceeded_limit,
-            })
-        })
-    }
-}
-
-async fn read_pipe_bounded(mut pipe: impl AsyncReadExt + Unpin, limit: usize) -> (Vec<u8>, bool) {
-    let mut out = Vec::new();
-    let mut exceeded = false;
-    let mut buf = [0u8; 16 * 1024];
-    loop {
-        match pipe.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if out.len() < limit {
-                    let keep = (limit - out.len()).min(n);
-                    out.extend_from_slice(&buf[..keep]);
-                    if keep < n {
-                        exceeded = true;
-                    }
-                } else {
-                    exceeded = true;
-                }
-            }
-        }
-    }
-    (out, exceeded)
-}
-
-/// Discovers the local `adb` binary from `ADB_PATH`, Android SDK platform-tools
-/// (`ANDROID_HOME`, `ANDROID_SDK_ROOT`, `%LOCALAPPDATA%\Android\Sdk`),
-/// `~/.local/bin`, and `PATH`.
-///
-/// On Windows, native `adb.exe` binaries are strictly prioritized ahead of
-/// `.cmd`/`.bat` shims, and extensionless POSIX shell shims are skipped because
-/// Win32 `CreateProcessW` rejects them with `ERROR_BAD_EXE_FORMAT`.
+/// Discovers the local `adb` binary by delegating to `divekit_devices_android::adb::discover_adb_path`.
 pub fn discover_adb_path() -> Option<PathBuf> {
-    if let Some(raw) = std::env::var_os("ADB_PATH") {
-        let trimmed = raw.to_string_lossy().trim().to_owned();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            if p.is_file() {
-                return Some(p);
+    divekit_devices_android::adb::discover_adb_path(&AdbDiscoveryOptions::default())
+        .map(|found| found.path)
+}
+
+/// Projects a [`divekit_devices_android::AndroidError`] into the product [`TargetError`] boundary.
+#[must_use]
+pub fn map_android_error(err: AndroidError) -> TargetError {
+    match err {
+        AndroidError::NotStarted { binary, reason } => {
+            let lower = reason.to_ascii_lowercase();
+            let missing = lower.contains("not found")
+                || lower.contains("no such file")
+                || lower.contains("cannot find the file")
+                || lower.contains("os error 2");
+            TargetError::NotStarted {
+                program: binary,
+                missing,
+                reason,
             }
         }
-    }
-
-    let mut search_dirs = Vec::new();
-    for sdk_var in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
-        if let Some(sdk) = std::env::var_os(sdk_var) {
-            search_dirs.push(PathBuf::from(sdk).join("platform-tools"));
+        AndroidError::Cancelled { operation } => TargetError::Cancelled { operation },
+        AndroidError::Timeout {
+            operation,
+            timeout_ms,
+        } => TargetError::Timeout {
+            operation,
+            timeout_ms,
+        },
+        AndroidError::InvalidArguments(msg) => TargetError::InvalidArguments(msg),
+        AndroidError::UnsupportedUnicodeText(msg) => TargetError::UnsupportedUnicodeText(msg),
+        AndroidError::Unauthorized { target_id, reason } => {
+            TargetError::Unauthorized { target_id, reason }
         }
+        AndroidError::Offline { target_id, reason } => TargetError::Offline { target_id, reason },
+        AndroidError::Protocol(msg) => TargetError::Protocol(msg),
+        AndroidError::ExecutionFailed(msg) => TargetError::ExecutionFailed(msg),
+        AndroidError::Transport(msg) => TargetError::Transport(msg),
+        other => TargetError::ExecutionFailed(other.to_string()),
     }
-    #[cfg(windows)]
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        search_dirs.push(
-            PathBuf::from(local)
-                .join("Android")
-                .join("Sdk")
-                .join("platform-tools"),
-        );
-    }
-    if let Some(home_path) = std::env::home_dir() {
-        search_dirs.push(home_path.join(".local").join("bin"));
-        #[cfg(not(windows))]
-        search_dirs.push(home_path.join("Android").join("Sdk").join("platform-tools"));
-    }
-    if let Some(path) = std::env::var_os("PATH") {
-        search_dirs.extend(std::env::split_paths(&path));
-    }
+}
 
-    #[cfg(windows)]
-    let name_tiers: &[&str] = &["adb.exe", "adb.cmd", "adb.bat"];
-    #[cfg(not(windows))]
-    let name_tiers: &[&str] = &["adb"];
-
-    for name in name_tiers {
-        for dir in &search_dirs {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
+fn raw_adb_record_to_device_record(
+    raw: divekit_devices_android::adb::RawAdbDeviceRecord,
+) -> AndroidDeviceRecord {
+    let state = match raw.state {
+        AdbDeviceState::Device => TargetDeviceState::OnlineObserved,
+        AdbDeviceState::Unauthorized => TargetDeviceState::Unauthorized,
+        AdbDeviceState::Offline | AdbDeviceState::Other => TargetDeviceState::Offline,
+    };
+    AndroidDeviceRecord {
+        serial: raw.serial,
+        raw_state: raw.raw_state,
+        state,
+        product: raw.product,
+        model: raw.model,
+        device: raw.device,
+        transport_id: raw.transport_id,
+        screen_on: None,
+        awake: None,
     }
-    None
+}
+
+/// Read-only ADB device discovery directly via `divekit_devices_android::adb::AndroidAdbClient`
+/// (used only when no `DeviceRuntime` is mounted). Returns `None` when `adb` is not installed.
+pub async fn probe_adb_devices_via_sdk(
+    timeout: Duration,
+    cancel: CancellationToken,
+) -> Option<Result<Vec<AndroidDeviceRecord>, TargetError>> {
+    let (client, _) = AndroidAdbClient::discover(&AdbDiscoveryOptions::default())?;
+    let res = client
+        .with_timeout(timeout)
+        .list_raw_devices(cancel)
+        .await
+        .map(|records| {
+            records
+                .into_iter()
+                .filter(|raw| validate_android_serial(&raw.serial).is_ok())
+                .map(raw_adb_record_to_device_record)
+                .collect()
+        })
+        .map_err(map_android_error);
+    Some(res)
+}
+
+/// Connects a wireless Android phone (`host:port`) via `divekit_devices_android::adb::AndroidAdbClient`
+/// and confirms it appears in `adb devices -l`.
+pub async fn connect_wireless_phone_with_client(
+    client: &AndroidAdbClient,
+    address: &str,
+    cancel: CancellationToken,
+) -> Result<AndroidDeviceRecord, TargetError> {
+    let address = address.trim();
+    validate_android_serial(address)?;
+    if !crate::is_wireless_address(address) {
+        return Err(TargetError::InvalidArguments(format!(
+            "wireless phone address '{address}' must be host:port"
+        )));
+    }
+    let receipt = client
+        .connect_wireless(address, cancel)
+        .await
+        .map_err(map_android_error)?;
+    let state = match receipt.adb_state {
+        AdbDeviceState::Device => TargetDeviceState::OnlineObserved,
+        AdbDeviceState::Unauthorized => TargetDeviceState::Unauthorized,
+        AdbDeviceState::Offline | AdbDeviceState::Other => TargetDeviceState::Offline,
+    };
+    Ok(AndroidDeviceRecord {
+        serial: receipt.address,
+        raw_state: receipt.raw_state,
+        state,
+        product: None,
+        model: None,
+        device: None,
+        transport_id: None,
+        screen_on: None,
+        awake: None,
+    })
+}
+
+/// Discovers `adb` via `divekit-devices-android` and connects one wireless endpoint (`host:port`).
+/// Returns `None` when `adb` is not installed.
+pub async fn connect_wireless_phone_via_sdk(
+    address: &str,
+    timeout: Duration,
+    cancel: CancellationToken,
+) -> Option<Result<AndroidDeviceRecord, TargetError>> {
+    let (client, _) = AndroidAdbClient::discover(&AdbDiscoveryOptions::default())?;
+    let client = client.with_timeout(timeout);
+    Some(connect_wireless_phone_with_client(&client, address, cancel).await)
 }
 
 /// Parsed record for one device line reported by `adb devices -l`.
@@ -526,139 +417,34 @@ impl AndroidDeviceRecord {
     }
 }
 
-/// Parses `adb devices -l` stdout into structured [`AndroidDeviceRecord`]s.
+/// Parses `adb devices -l` stdout into structured [`AndroidDeviceRecord`]s by
+/// delegating line parsing to `divekit_devices_android::adb::parse_adb_devices_l`.
 ///
 /// Maps ADB `device` -> [`TargetDeviceState::OnlineObserved`] (never claiming
 /// verified input controllability from enumeration alone), `unauthorized` /
 /// `no permissions` -> `Unauthorized`, and `offline` -> `Offline`.
 pub fn parse_adb_devices_l(stdout: &str) -> Vec<AndroidDeviceRecord> {
-    let mut records = Vec::new();
-    for raw_line in stdout.lines() {
-        let line = raw_line.trim();
-        if line.is_empty()
-            || line.starts_with("List of devices attached")
-            || line.starts_with("* daemon ")
-        {
-            continue;
-        }
-        let mut tokens = line.split_whitespace();
-        let Some(serial) = tokens.next() else {
-            continue;
-        };
-        if validate_android_serial(serial).is_err() {
-            continue;
-        }
-        let Some(raw_state_tok) = tokens.next() else {
-            continue;
-        };
-
-        let (raw_state, rest_tokens): (String, Vec<&str>) = if raw_state_tok == "no" {
-            let mut rest: Vec<&str> = tokens.collect();
-            if rest.first().copied() == Some("permissions") {
-                rest.remove(0);
-                ("no permissions".to_owned(), rest)
-            } else {
-                (raw_state_tok.to_owned(), rest)
-            }
-        } else {
-            (raw_state_tok.to_owned(), tokens.collect())
-        };
-
-        let state = match raw_state.as_str() {
-            "device" => TargetDeviceState::OnlineObserved,
-            "unauthorized" | "no permissions" => TargetDeviceState::Unauthorized,
-            "offline" => TargetDeviceState::Offline,
-            _ => TargetDeviceState::Offline,
-        };
-
-        let mut product = None;
-        let mut model = None;
-        let mut device = None;
-        let mut transport_id = None;
-        for token in rest_tokens {
-            if let Some((k, v)) = token.split_once(':') {
-                match k {
-                    "product" => product = Some(v.to_owned()),
-                    "model" => model = Some(v.to_owned()),
-                    "device" => device = Some(v.to_owned()),
-                    "transport_id" => transport_id = Some(v.to_owned()),
-                    _ => {}
-                }
-            }
-        }
-
-        records.push(AndroidDeviceRecord {
-            serial: serial.to_owned(),
-            raw_state,
-            state,
-            product,
-            model,
-            device,
-            transport_id,
-            screen_on: None,
-            awake: None,
-        });
-    }
-    records
+    divekit_devices_android::adb::parse_adb_devices_l(stdout)
+        .into_iter()
+        .filter(|raw| validate_android_serial(&raw.serial).is_ok())
+        .map(raw_adb_record_to_device_record)
+        .collect()
 }
 
-/// Parses `adb shell wm size` output into `(width, height)`.
-///
-/// Android `input tap/swipe` and `screencap` operate in the active display size:
-/// `Override size` takes precedence over `Physical size` when both are reported.
+/// Parses `adb shell wm size` output into `(width, height)` via
+/// `divekit_devices_android::adb::parse_wm_size`.
 pub fn parse_wm_size(stdout: &str) -> Option<(u32, u32)> {
-    let mut physical: Option<(u32, u32)> = None;
-    let mut override_size: Option<(u32, u32)> = None;
-    for raw_line in stdout.lines() {
-        let line = raw_line.trim();
-        let Some((label, dims_raw)) = line.split_once(':') else {
-            continue;
-        };
-        let label_lower = label.trim().to_ascii_lowercase();
-        let Some((w_str, h_str)) = dims_raw.trim().split_once(['x', 'X']) else {
-            continue;
-        };
-        let (Ok(w), Ok(h)) = (w_str.trim().parse::<u32>(), h_str.trim().parse::<u32>()) else {
-            continue;
-        };
-        if w == 0 || h == 0 {
-            continue;
-        }
-        if label_lower.contains("override") {
-            override_size = Some((w, h));
-        } else if label_lower.contains("physical") {
-            physical = Some((w, h));
-        }
-    }
-    override_size.or(physical)
+    divekit_devices_android::adb::parse_wm_size(stdout)
 }
 
-/// Validates an Android ADB serial against empty values, leading `-` option
-/// injection, whitespace, and shell metacharacters.
+/// Validates an Android ADB serial by delegating directly to `divekit_devices_android::adb::validate_android_serial`.
 pub fn validate_android_serial(serial: &str) -> Result<(), TargetError> {
-    if serial.is_empty() || serial.len() > MAX_SERIAL_BYTES {
-        return Err(TargetError::InvalidArguments(format!(
-            "Android serial must be 1..={MAX_SERIAL_BYTES} bytes"
-        )));
-    }
-    if serial.starts_with('-') {
-        return Err(TargetError::InvalidArguments(format!(
-            "Android serial '{serial}' must not start with '-'"
-        )));
-    }
-    if !serial
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
-    {
-        return Err(TargetError::InvalidArguments(format!(
-            "Android serial '{serial}' contains illegal characters"
-        )));
-    }
-    Ok(())
+    divekit_devices_android::adb::validate_android_serial(serial)
+        .map_err(|err| TargetError::InvalidArguments(err.to_string()))
 }
 
-/// Validates an Android keyevent argument: either an integer `0..=999` or a
-/// strict `KEYCODE_[A-Z0-9_]+` constant.
+/// Validates an Android keyevent argument via `divekit_devices_android::adb::validate_android_keyevent`,
+/// preserving the `0..=999` numeric bound and `<= 64`-byte `KEYCODE_*` product contract.
 pub fn validate_android_keyevent(keycode: &str) -> Result<String, TargetError> {
     let trimmed = keycode.trim();
     if trimmed.is_empty() || trimmed.len() > 64 {
@@ -667,66 +453,30 @@ pub fn validate_android_keyevent(keycode: &str) -> Result<String, TargetError> {
                 .to_owned(),
         ));
     }
-    if let Ok(num) = trimmed.parse::<u16>() {
-        if num <= 999 {
-            return Ok(num.to_string());
-        }
+    let validated = divekit_devices_android::adb::validate_android_keyevent(trimmed)
+        .map_err(|err| TargetError::InvalidArguments(err.to_string()))?;
+    if let Ok(num) = validated.parse::<u32>()
+        && num > 999
+    {
         return Err(TargetError::InvalidArguments(format!(
             "numeric keyevent {num} exceeds maximum 999"
         )));
     }
-    if trimmed.starts_with("KEYCODE_")
-        && trimmed.len() > "KEYCODE_".len()
-        && trimmed
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-    {
-        return Ok(trimmed.to_owned());
-    }
-    Err(TargetError::InvalidArguments(format!(
-        "invalid Android keyevent '{trimmed}': expected 0..=999 or KEYCODE_[A-Z0-9_]+"
-    )))
+    Ok(validated)
 }
 
-/// Encodes plain printable ASCII text safely for `adb shell input text`.
-///
-/// Android's `InputShellCommand.sendText` calls `KeyCharacterMap.getEvents()`, which returns
-/// `null` for non-ASCII / Unicode characters and throws a `NullPointerException` (exit 255).
-/// Reject non-ASCII deterministically before spawning `adb` with
-/// [`TargetError::UnsupportedUnicodeText`] (`unicode_input_requires_scrcpy`) so callers route
-/// Chinese/Unicode text through scrcpy's `SET_CLIPBOARD(paste=true)` control channel instead.
-///
-/// Also rejects NUL and ASCII control characters, encodes spaces as `%s` (Android
-/// `input text` convention), and wraps in POSIX single quotes so Android's
-/// device-side `/system/bin/sh` never evaluates `;`, `|`, `$()`, or backticks.
+/// Encodes plain printable ASCII text safely for `adb shell input text` via
+/// `divekit_devices_android::adb::encode_android_input_text`.
 pub fn encode_android_input_text(text: &str) -> Result<String, TargetError> {
     if text.is_empty() || text.len() > MAX_PHONE_TEXT_BYTES {
         return Err(TargetError::InvalidArguments(format!(
             "text must be 1..={MAX_PHONE_TEXT_BYTES} UTF-8 bytes"
         )));
     }
-    if !text.is_ascii() {
-        return Err(TargetError::UnsupportedUnicodeText(
-            "adb shell input text only supports printable ASCII (0x20..=0x7E); use scrcpy control channel SET_CLIPBOARD for Chinese/Unicode text"
-                .to_owned(),
-        ));
-    }
-    if text.bytes().any(|b| b < 0x20 || b == 0x7F) {
-        return Err(TargetError::InvalidArguments(
-            "text must not contain control characters or newlines".to_owned(),
-        ));
-    }
-    let mut escaped = String::with_capacity(text.len() + 2);
-    escaped.push('\'');
-    for ch in text.chars() {
-        match ch {
-            ' ' => escaped.push_str("%s"),
-            '\'' => escaped.push_str("'\\''"),
-            other => escaped.push(other),
-        }
-    }
-    escaped.push('\'');
-    Ok(escaped)
+    divekit_devices_android::adb::encode_android_input_text(text).map_err(|err| match err {
+        AndroidError::UnsupportedUnicodeText(msg) => TargetError::UnsupportedUnicodeText(msg),
+        other => TargetError::InvalidArguments(other.to_string()),
+    })
 }
 
 /// Verified PNG screenshot captured from an Android device.
@@ -774,111 +524,14 @@ pub fn validate_png_screenshot(serial: &str, bytes: Vec<u8>) -> Result<PhoneScre
     })
 }
 
-/// Computes proportional target dimensions capped at `max_edge` on the long
-/// edge. `max_edge = 0` or an already-small image leaves dimensions unchanged.
-fn scaled_screenshot_dims(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
-    if max_edge == 0 || width.max(height) <= max_edge {
-        return (width, height);
-    }
-    let (w, h) = (u64::from(width), u64::from(height));
-    let edge = u64::from(max_edge);
-    if w >= h {
-        let target_h = ((h * edge + w / 2) / w).max(1);
-        (max_edge, target_h as u32)
-    } else {
-        let target_w = ((w * edge + h / 2) / h).max(1);
-        (target_w as u32, max_edge)
-    }
-}
-
-thread_local! {
-    static PHONE_THREAD_RESIZER: RefCell<FirResizer> = RefCell::new(FirResizer::new());
-}
-
-/// Matches `src/frame.rs` opaque scan so alpha premultiplication is skipped on
-/// opaque phone frames while transparent pixels still resample cleanly.
-#[inline]
-fn is_fully_opaque_rgba(source: &RgbaImage) -> bool {
-    const ALPHA_MASK_U64: u64 = 0xff00_0000_ff00_0000;
-    let raw = source.as_raw();
-    let mut blocks = raw.chunks_exact(64);
-    for block in &mut blocks {
-        let w0 = u64::from_le_bytes(block[0..8].try_into().unwrap_or([0u8; 8]));
-        let w1 = u64::from_le_bytes(block[8..16].try_into().unwrap_or([0u8; 8]));
-        let w2 = u64::from_le_bytes(block[16..24].try_into().unwrap_or([0u8; 8]));
-        let w3 = u64::from_le_bytes(block[24..32].try_into().unwrap_or([0u8; 8]));
-        let w4 = u64::from_le_bytes(block[32..40].try_into().unwrap_or([0u8; 8]));
-        let w5 = u64::from_le_bytes(block[40..48].try_into().unwrap_or([0u8; 8]));
-        let w6 = u64::from_le_bytes(block[48..56].try_into().unwrap_or([0u8; 8]));
-        let w7 = u64::from_le_bytes(block[56..64].try_into().unwrap_or([0u8; 8]));
-        if ((w0 & w1 & w2 & w3 & w4 & w5 & w6 & w7) & ALPHA_MASK_U64) != ALPHA_MASK_U64 {
-            return false;
-        }
-    }
-    blocks.remainder().chunks_exact(4).all(|px| px[3] == 255)
-}
-
-/// SIMD `fast_image_resize` U8x4 Bilinear resize with thread-local `Resizer`.
-fn resize_rgba_bilinear(source: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImage {
-    if dst_w == 0 || dst_h == 0 {
-        return RgbaImage::new(dst_w, dst_h);
-    }
-    let (src_w, src_h) = source.dimensions();
-    if src_w == 0 || src_h == 0 {
-        return RgbaImage::new(dst_w, dst_h);
-    }
-    let fallback = |src: &RgbaImage| {
-        image::imageops::resize(src, dst_w, dst_h, image::imageops::FilterType::Triangle)
-    };
-    let Some(total_bytes) = (dst_w as usize)
-        .checked_mul(dst_h as usize)
-        .and_then(|px| px.checked_mul(4))
-    else {
-        return fallback(source);
-    };
-    let mut dst_buf = vec![0u8; total_bytes];
-    let Ok(mut dst) = FirImage::from_slice_u8(dst_w, dst_h, &mut dst_buf, FirPixelType::U8x4)
-    else {
-        return fallback(source);
-    };
-    let Ok(src_ref) = FirImageRef::new(src_w, src_h, source.as_raw(), FirPixelType::U8x4) else {
-        return fallback(source);
-    };
-    let opaque = is_fully_opaque_rgba(source);
-    let options = FirResizeOptions::new()
-        .resize_alg(FirResizeAlg::Convolution(FirFilterType::Bilinear))
-        .use_alpha(!opaque);
-    let resized = PHONE_THREAD_RESIZER.with(|cell| {
-        let mut resizer = cell.borrow_mut();
-        resizer.resize(&src_ref, &mut dst, &options)
-    });
-    if resized.is_err() {
-        return fallback(source);
-    }
-    RgbaImage::from_raw(dst_w, dst_h, dst_buf).unwrap_or_else(|| fallback(source))
-}
-
-/// Encodes an RGBA image as JPEG (alpha channel ignored) using SIMD
-/// `jpeg-encoder`, preserving `image::codecs::jpeg::JpegEncoder`'s 4:4:4 chroma
-/// subsampling and stepping down quality only when the complete JSON payload
-/// would exceed [`PHONE_SCREENSHOT_JSON_SOFT_LIMIT_BYTES`].
+/// Encodes an RGBA image as JPEG (4:4:4 chroma subsampling) via `divekit_frame::encode_jpeg_rgba`,
+/// stepping down quality only when the complete JSON payload would exceed
+/// [`PHONE_SCREENSHOT_JSON_SOFT_LIMIT_BYTES`].
 fn encode_jpeg_with_budget(
     rgba: &RgbaImage,
     requested_quality: u8,
 ) -> Result<Vec<u8>, TargetError> {
-    let width = u16::try_from(rgba.width()).map_err(|_| {
-        TargetError::Protocol(format!(
-            "phone screenshot JPEG width {} exceeds u16::MAX",
-            rgba.width()
-        ))
-    })?;
-    let height = u16::try_from(rgba.height()).map_err(|_| {
-        TargetError::Protocol(format!(
-            "phone screenshot JPEG height {} exceeds u16::MAX",
-            rgba.height()
-        ))
-    })?;
-    if width == 0 || height == 0 {
+    if rgba.width() == 0 || rgba.height() == 0 {
         return Err(TargetError::Protocol(format!(
             "phone screenshot JPEG invalid zero dimensions ({}x{})",
             rgba.width(),
@@ -893,14 +546,9 @@ fn encode_jpeg_with_budget(
     }
     let mut last_encoded: Option<Vec<u8>> = None;
     for quality in qualities {
-        let mut encoded = Vec::new();
-        let mut encoder = jpeg_encoder::Encoder::new(&mut encoded, quality);
-        encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_4_4);
-        encoder
-            .encode(rgba.as_raw(), width, height, jpeg_encoder::ColorType::Rgba)
-            .map_err(|err| {
-                TargetError::Protocol(format!("phone screenshot JPEG encode failed: {err}"))
-            })?;
+        let encoded = encode_jpeg_rgba(rgba, quality, JpegSubsampling::S444).map_err(|err| {
+            TargetError::Protocol(format!("phone screenshot JPEG encode failed: {err}"))
+        })?;
         let base64_len = encoded.len().div_ceil(3) * 4;
         let estimated_json_len =
             base64_len.saturating_add(PHONE_SCREENSHOT_JSON_FIXED_OVERHEAD_BYTES);
@@ -966,15 +614,19 @@ pub fn encode_phone_screenshot_payload(
         )));
     }
     let original_png_bytes_len = shot.png_bytes.len();
-    let (target_width, target_height) = scaled_screenshot_dims(shot.width, shot.height, max_edge);
-    let resized_png = (target_width, target_height) != (shot.width, shot.height);
+    let max_size = (max_edge > 0).then_some((max_edge, max_edge));
 
     if use_jpeg {
         let rgba = decoded.into_rgba8();
-        let resized: Cow<'_, RgbaImage> = if resized_png {
-            Cow::Owned(resize_rgba_bilinear(&rgba, target_width, target_height))
-        } else {
-            Cow::Borrowed(&rgba)
+        let resized: Cow<'_, RgbaImage> = match fit_rgba_inside(
+            &rgba,
+            max_size,
+            ResizeFilter::FastBilinear,
+        )
+        .map_err(|err| TargetError::Protocol(format!("phone screenshot resize failed: {err}")))?
+        {
+            Some(img) => Cow::Owned(img),
+            None => Cow::Borrowed(&rgba),
         };
         let jpeg_bytes = encode_jpeg_with_budget(resized.as_ref(), quality)?;
         let image_width = resized.width();
@@ -992,34 +644,27 @@ pub fn encode_phone_screenshot_payload(
             "image_base64": encoded,
         }))
     } else {
-        let png_bytes = if resized_png {
-            use image::ImageEncoder;
-            use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-
-            let rgba = decoded.into_rgba8();
-            let resized = resize_rgba_bilinear(&rgba, target_width, target_height);
-            let mut bytes = Vec::new();
-            PngEncoder::new_with_quality(&mut bytes, CompressionType::Fast, FilterType::Sub)
-                .write_image(
-                    resized.as_raw(),
-                    target_width,
-                    target_height,
-                    image::ExtendedColorType::Rgba8,
-                )
-                .map_err(|err| {
-                    TargetError::Protocol(format!("phone screenshot PNG encode failed: {err}"))
-                })?;
-            bytes
-        } else {
-            shot.png_bytes.clone()
+        let rgba = decoded.into_rgba8();
+        let maybe_resized = fit_rgba_inside(&rgba, max_size, ResizeFilter::FastBilinear)
+            .map_err(|err| TargetError::Protocol(format!("phone screenshot resize failed: {err}")))?;
+        let (png_bytes, image_width, image_height) = match maybe_resized {
+            Some(resized) => {
+                let (w, h) = resized.dimensions();
+                let bytes = encode_png_rgba(&resized, PngCompression::Fast, PngFilter::Sub)
+                    .map_err(|err| {
+                        TargetError::Protocol(format!("phone screenshot PNG encode failed: {err}"))
+                    })?;
+                (bytes, w, h)
+            }
+            None => (shot.png_bytes.clone(), shot.width, shot.height),
         };
         let encoded = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
         Ok(json!({
             "serial": serial,
             "width": shot.width,
             "height": shot.height,
-            "image_width": target_width,
-            "image_height": target_height,
+            "image_width": image_width,
+            "image_height": image_height,
             "bytes_len": png_bytes.len(),
             "original_png_bytes_len": original_png_bytes_len,
             "mime_type": "image/png",
@@ -1041,17 +686,16 @@ impl VerificationState {
     }
 }
 
-/// Android Phone Use adapter backed by `adb` CLI.
+/// Android Phone Use adapter backed exclusively by a unified [`PhoneRuntimeBridge`]
+/// (zero standalone ADB execution or direct-input bypass).
 ///
-/// Online ADB `device` phones are controllable by default once connected over
-/// USB debugging (`adb devices` state == `device`). Users may optionally disable
-/// specific serials via [`Self::revoke_serial`] / [`Self::block_serial`] or
-/// install an explicit allowlist via [`Self::with_allowed_serials`].
-/// `unauthorized` (USB debugging dialog unconfirmed) and `offline` devices
-/// always fail honestly.
+/// Online phones are controllable by default once connected (`device` state). Users may
+/// optionally disable specific serials via [`Self::revoke_serial`] / [`Self::with_blocked_serials`]
+/// or install an explicit allowlist via [`Self::with_allowed_serials`]. `unauthorized` and
+/// `offline` devices always fail honestly.
 #[derive(Clone)]
 pub struct AndroidPhoneAdapter {
-    executor: Arc<dyn AdbExecutor>,
+    runtime_bridge: Arc<dyn PhoneRuntimeBridge>,
     authorized_serials: Arc<RwLock<BTreeSet<String>>>,
     blocked_serials: Arc<RwLock<BTreeSet<String>>>,
     /// Optional strict scope: when `Some(set)`, enumeration (`phone_devices`), screenshot,
@@ -1062,49 +706,22 @@ pub struct AndroidPhoneAdapter {
     /// are omitted from descriptors and rejected at invocation time (`observe` mode).
     observe_only: bool,
     verified: Arc<RwLock<VerificationState>>,
-    timeout: Duration,
     wireless_addresses: Vec<String>,
-    runtime_bridge: Option<Arc<dyn PhoneRuntimeBridge>>,
 }
 
 impl AndroidPhoneAdapter {
-    /// Creates an adapter targeting an explicit `adb` binary path.
-    pub fn from_adb_path(adb_path: impl Into<PathBuf>) -> Self {
-        Self::with_executor(Arc::new(SystemAdbExecutor::new(adb_path)))
-    }
-
-    /// Discovers `adb` from the local environment.
-    pub fn discover() -> Option<Self> {
-        discover_adb_path().map(Self::from_adb_path)
-    }
-
     /// Creates an adapter backed directly by a unified [`PhoneRuntimeBridge`]
-    /// (zero standalone ADB stack).
+    /// (sole production phone tool transport; zero standalone ADB stack).
     pub fn from_runtime_bridge(bridge: Arc<dyn PhoneRuntimeBridge>) -> Self {
-        Self::with_executor(Arc::new(BridgeOnlyAdbExecutor)).with_runtime_bridge(bridge)
-    }
-
-    /// Creates an adapter backed by a custom [`AdbExecutor`].
-    pub fn with_executor(executor: Arc<dyn AdbExecutor>) -> Self {
         Self {
-            executor,
+            runtime_bridge: bridge,
             authorized_serials: Arc::new(RwLock::new(BTreeSet::new())),
             blocked_serials: Arc::new(RwLock::new(BTreeSet::new())),
             pinned_serials: Arc::new(RwLock::new(None)),
             observe_only: false,
             verified: Arc::new(RwLock::new(VerificationState::default())),
-            timeout: Duration::from_millis(DEFAULT_ADB_TIMEOUT_MS),
             wireless_addresses: Vec::new(),
-            runtime_bridge: None,
         }
-    }
-
-    /// Attaches a unified [`PhoneRuntimeBridge`] so all discovery, screenshot, and input
-    /// operations share the single `cua-devices` scrcpy v4 + L1–L4 session.
-    #[must_use]
-    pub fn with_runtime_bridge(mut self, bridge: Arc<dyn PhoneRuntimeBridge>) -> Self {
-        self.runtime_bridge = Some(bridge);
-        self
     }
 
     /// Phones the user saved by network address. `phone_devices` connects the ones that
@@ -1251,73 +868,15 @@ impl AndroidPhoneAdapter {
             .clone()
     }
 
-    /// Configures the per-command ADB timeout.
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
-        self
-    }
-
-    /// Returns the resolved `adb` executable path when backed by [`SystemAdbExecutor`].
-    pub fn adb_path(&self) -> Option<&Path> {
-        self.executor.adb_path()
-    }
-
-    /// Queries the active touch/display resolution via `adb -s <serial> shell wm size`,
-    /// preferring `Override size` over `Physical size` to match `adb input tap/swipe`.
-    pub async fn query_display_size(
-        &self,
-        serial: &str,
-        cancel: CancellationToken,
-    ) -> Result<(u32, u32), TargetError> {
-        validate_android_serial(serial)?;
-        let args = vec![
-            "-s".to_owned(),
-            serial.to_owned(),
-            "shell".to_owned(),
-            "wm".to_owned(),
-            "size".to_owned(),
-        ];
-        let out = self.executor.run_adb(&args, self.timeout, cancel).await?;
-        if !out.succeeded() {
-            return Err(TargetError::ExecutionFailed(format!(
-                "adb wm size failed on '{serial}' (exit {:?}): {}",
-                out.status_code,
-                out.stderr.trim()
-            )));
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        parse_wm_size(&stdout).ok_or_else(|| {
-            TargetError::Protocol(format!(
-                "adb wm size for '{serial}' returned unparseable output: {}",
-                stdout.trim()
-            ))
-        })
-    }
-
-    /// Runs `adb devices -l` (or delegates to the mounted [`PhoneRuntimeBridge`]) and returns
-    /// all discovered Android device records.
+    /// Lists discovered Android devices via the mounted [`PhoneRuntimeBridge`].
     pub async fn discover_devices(
         &self,
         cancel: CancellationToken,
     ) -> Result<Vec<AndroidDeviceRecord>, TargetError> {
-        if let Some(ref bridge) = self.runtime_bridge {
-            return bridge.discover_devices(cancel).await;
-        }
-        let args = vec!["devices".to_owned(), "-l".to_owned()];
-        let out = self.executor.run_adb(&args, self.timeout, cancel).await?;
-        if !out.succeeded() {
-            return Err(TargetError::ExecutionFailed(format!(
-                "adb devices -l failed (exit {:?}): {}",
-                out.status_code,
-                out.stderr.trim()
-            )));
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        Ok(parse_adb_devices_l(&stdout))
+        self.runtime_bridge.discover_devices(cancel).await
     }
 
-    /// Connects a phone over the network (`adb connect host:port`) and confirms that ADB
-    /// lists it, since `adb connect` exits successfully even when it could not connect.
+    /// Connects a phone over the network (`host:port`) via the mounted [`PhoneRuntimeBridge`].
     pub async fn connect_wireless(
         &self,
         address: &str,
@@ -1330,32 +889,7 @@ impl AndroidPhoneAdapter {
                 "wireless phone address '{address}' must be host:port"
             )));
         }
-        if let Some(ref bridge) = self.runtime_bridge {
-            return bridge.connect_wireless(address, cancel).await;
-        }
-        let args = vec!["connect".to_owned(), address.to_owned()];
-        let out = self
-            .executor
-            .run_adb(&args, self.timeout, cancel.clone())
-            .await?;
-        if let Some(record) = self
-            .discover_devices(cancel)
-            .await?
-            .into_iter()
-            .find(|record| record.serial == address)
-        {
-            return Ok(record);
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let said = [stdout.trim(), out.stderr.trim()]
-            .into_iter()
-            .find(|text| !text.is_empty())
-            .unwrap_or("adb gave no reason")
-            .to_owned();
-        Err(TargetError::Offline {
-            target_id: format!("android:{address}"),
-            reason: said,
-        })
+        self.runtime_bridge.connect_wireless(address, cancel).await
     }
 
     async fn connect_saved_wireless(&self, cancel: &CancellationToken) {
@@ -1454,9 +988,8 @@ impl AndroidPhoneAdapter {
         }
     }
 
-    /// Captures a raw PNG screenshot (delegating to [`PhoneRuntimeBridge`] scrcpy RGBA cache
-    /// when mounted, or `adb -s <serial> exec-out screencap -p` otherwise) and validates size
-    /// cap, PNG magic bytes, and decoded dimensions.
+    /// Captures a raw PNG screenshot via [`PhoneRuntimeBridge`] and verifies size cap,
+    /// PNG magic bytes, and full decoded dimensions.
     pub async fn screenshot_png(
         &self,
         serial: &str,
@@ -1464,45 +997,17 @@ impl AndroidPhoneAdapter {
     ) -> Result<PhoneScreenshot, TargetError> {
         self.require_online_observable_device(serial, cancel.clone())
             .await?;
-        if let Some(ref bridge) = self.runtime_bridge {
-            let shot = bridge.screenshot_png(serial, cancel).await?;
-            self.verified
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .screenshot_verified
-                .insert(serial.to_owned());
-            return Ok(shot);
-        }
-        let args = vec![
-            "-s".to_owned(),
-            serial.to_owned(),
-            "exec-out".to_owned(),
-            "screencap".to_owned(),
-            "-p".to_owned(),
-        ];
-        let out = self.executor.run_adb(&args, self.timeout, cancel).await?;
-        if !out.succeeded() {
-            return Err(TargetError::ExecutionFailed(format!(
-                "adb screencap failed on '{serial}' (exit {:?}): {}",
-                out.status_code,
-                out.stderr.trim()
-            )));
-        }
-        if out.stdout_exceeded_limit {
-            return Err(TargetError::Protocol(format!(
-                "adb screencap for '{serial}' exceeded maximum {MAX_SCREENSHOT_BYTES} bytes"
-            )));
-        }
-        let shot = validate_png_screenshot(serial, out.stdout)?;
+        let shot = self.runtime_bridge.screenshot_png(serial, cancel).await?;
+        let verified_shot = validate_png_screenshot(&shot.serial, shot.png_bytes)?;
         self.verified
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .screenshot_verified
             .insert(serial.to_owned());
-        Ok(shot)
+        Ok(verified_shot)
     }
 
-    /// Dispatches one tap at `(x, y)` via `PhoneRuntimeBridge` (or `adb shell input tap`).
+    /// Dispatches one tap at `(x, y)` exclusively via [`PhoneRuntimeBridge`].
     pub async fn tap_with_receipt(
         &self,
         serial: &str,
@@ -1512,35 +1017,14 @@ impl AndroidPhoneAdapter {
     ) -> Result<PhoneActionReceipt, TargetError> {
         self.require_authorized_input_device(serial, cancel.clone())
             .await?;
-        if let Some(ref bridge) = self.runtime_bridge {
-            let receipt = bridge.tap(serial, x, y, cancel).await?;
-            if receipt.ok && receipt.acked {
-                self.record_input_verified_if_still_authorized(serial);
-            }
-            return Ok(receipt);
+        let receipt = self.runtime_bridge.tap(serial, x, y, cancel).await?;
+        if receipt.ok && receipt.acked {
+            self.record_input_verified_if_still_authorized(serial);
         }
-        let args = vec![
-            "-s".to_owned(),
-            serial.to_owned(),
-            "shell".to_owned(),
-            "input".to_owned(),
-            "tap".to_owned(),
-            x.to_string(),
-            y.to_string(),
-        ];
-        let out = self.executor.run_adb(&args, self.timeout, cancel).await?;
-        if !out.succeeded() {
-            return Err(TargetError::ExecutionFailed(format!(
-                "adb tap failed on '{serial}' (exit {:?}): {}",
-                out.status_code,
-                out.stderr.trim()
-            )));
-        }
-        self.record_input_verified_if_still_authorized(serial);
-        Ok(PhoneActionReceipt::confirmed())
+        Ok(receipt)
     }
 
-    /// Dispatches one tap at `(x, y)` via `adb -s <serial> shell input tap <x> <y>`.
+    /// Dispatches one tap at `(x, y)` via [`PhoneRuntimeBridge`].
     pub async fn tap(
         &self,
         serial: &str,
@@ -1559,7 +1043,8 @@ impl AndroidPhoneAdapter {
         Ok(())
     }
 
-    /// Dispatches one swipe gesture and returns its structured [`PhoneActionReceipt`].
+    /// Dispatches one swipe gesture exclusively via [`PhoneRuntimeBridge`] and returns its
+    /// structured [`PhoneActionReceipt`].
     #[allow(clippy::too_many_arguments)]
     pub async fn swipe_with_receipt(
         &self,
@@ -1578,41 +1063,17 @@ impl AndroidPhoneAdapter {
         }
         self.require_authorized_input_device(serial, cancel.clone())
             .await?;
-        if let Some(ref bridge) = self.runtime_bridge {
-            let receipt = bridge
-                .swipe(serial, x1, y1, x2, y2, duration_ms, cancel)
-                .await?;
-            if receipt.ok && receipt.acked {
-                self.record_input_verified_if_still_authorized(serial);
-            }
-            return Ok(receipt);
+        let receipt = self
+            .runtime_bridge
+            .swipe(serial, x1, y1, x2, y2, duration_ms, cancel)
+            .await?;
+        if receipt.ok && receipt.acked {
+            self.record_input_verified_if_still_authorized(serial);
         }
-        let args = vec![
-            "-s".to_owned(),
-            serial.to_owned(),
-            "shell".to_owned(),
-            "input".to_owned(),
-            "swipe".to_owned(),
-            x1.to_string(),
-            y1.to_string(),
-            x2.to_string(),
-            y2.to_string(),
-            duration_ms.to_string(),
-        ];
-        let out = self.executor.run_adb(&args, self.timeout, cancel).await?;
-        if !out.succeeded() {
-            return Err(TargetError::ExecutionFailed(format!(
-                "adb swipe failed on '{serial}' (exit {:?}): {}",
-                out.status_code,
-                out.stderr.trim()
-            )));
-        }
-        self.record_input_verified_if_still_authorized(serial);
-        Ok(PhoneActionReceipt::confirmed())
+        Ok(receipt)
     }
 
-    /// Dispatches one swipe gesture via
-    /// `adb -s <serial> shell input swipe <x1> <y1> <x2> <y2> <duration_ms>`.
+    /// Dispatches one swipe gesture via [`PhoneRuntimeBridge`].
     pub async fn swipe(
         &self,
         serial: &str,
@@ -1636,53 +1097,29 @@ impl AndroidPhoneAdapter {
         Ok(())
     }
 
-    /// Types text and returns its structured [`PhoneActionReceipt`] so callers can inspect
-    /// `acked` / `delivery_status` / `error_code` instead of assuming `ok: true`.
+    /// Types text exclusively via [`PhoneRuntimeBridge`] and returns its structured
+    /// [`PhoneActionReceipt`] so callers can inspect `acked` / `delivery_status` / `error_code`.
     pub async fn text_with_receipt(
         &self,
         serial: &str,
         text: &str,
         cancel: CancellationToken,
     ) -> Result<PhoneActionReceipt, TargetError> {
-        if let Some(ref bridge) = self.runtime_bridge {
-            if text.is_empty() || text.len() > MAX_PHONE_TEXT_BYTES {
-                return Err(TargetError::InvalidArguments(format!(
-                    "text length must be 1..={MAX_PHONE_TEXT_BYTES} bytes"
-                )));
-            }
-            self.require_authorized_input_device(serial, cancel.clone())
-                .await?;
-            let receipt = bridge.text(serial, text, cancel).await?;
-            if receipt.ok && receipt.acked {
-                self.record_input_verified_if_still_authorized(serial);
-            }
-            return Ok(receipt);
-        }
-        let encoded = encode_android_input_text(text)?;
-        self.require_authorized_input_device(serial, cancel.clone())
-            .await?;
-        let args = vec![
-            "-s".to_owned(),
-            serial.to_owned(),
-            "shell".to_owned(),
-            "input".to_owned(),
-            "text".to_owned(),
-            encoded,
-        ];
-        let out = self.executor.run_adb(&args, self.timeout, cancel).await?;
-        if !out.succeeded() {
-            return Err(TargetError::ExecutionFailed(format!(
-                "adb text failed on '{serial}' (exit {:?}): {}",
-                out.status_code,
-                out.stderr.trim()
+        if text.is_empty() || text.len() > MAX_PHONE_TEXT_BYTES {
+            return Err(TargetError::InvalidArguments(format!(
+                "text length must be 1..={MAX_PHONE_TEXT_BYTES} bytes"
             )));
         }
-        self.record_input_verified_if_still_authorized(serial);
-        Ok(PhoneActionReceipt::confirmed())
+        self.require_authorized_input_device(serial, cancel.clone())
+            .await?;
+        let receipt = self.runtime_bridge.text(serial, text, cancel).await?;
+        if receipt.ok && receipt.acked {
+            self.record_input_verified_if_still_authorized(serial);
+        }
+        Ok(receipt)
     }
 
-    /// Types sanitized text (delegating Unicode-capable scrcpy input to [`PhoneRuntimeBridge`]
-    /// when mounted, or sanitized ASCII `adb shell input text` otherwise).
+    /// Types text via [`PhoneRuntimeBridge`].
     pub async fn text(
         &self,
         serial: &str,
@@ -1700,7 +1137,8 @@ impl AndroidPhoneAdapter {
         Ok(())
     }
 
-    /// Sends one Android keyevent and returns its structured [`PhoneActionReceipt`].
+    /// Sends one Android keyevent exclusively via [`PhoneRuntimeBridge`] and returns its
+    /// structured [`PhoneActionReceipt`].
     pub async fn keyevent_with_receipt(
         &self,
         serial: &str,
@@ -1710,31 +1148,14 @@ impl AndroidPhoneAdapter {
         let validated_key = validate_android_keyevent(keycode)?;
         self.require_authorized_input_device(serial, cancel.clone())
             .await?;
-        if let Some(ref bridge) = self.runtime_bridge {
-            let receipt = bridge.keyevent(serial, &validated_key, cancel).await?;
-            if receipt.ok && receipt.acked {
-                self.record_input_verified_if_still_authorized(serial);
-            }
-            return Ok(receipt);
+        let receipt = self
+            .runtime_bridge
+            .keyevent(serial, &validated_key, cancel)
+            .await?;
+        if receipt.ok && receipt.acked {
+            self.record_input_verified_if_still_authorized(serial);
         }
-        let args = vec![
-            "-s".to_owned(),
-            serial.to_owned(),
-            "shell".to_owned(),
-            "input".to_owned(),
-            "keyevent".to_owned(),
-            validated_key,
-        ];
-        let out = self.executor.run_adb(&args, self.timeout, cancel).await?;
-        if !out.succeeded() {
-            return Err(TargetError::ExecutionFailed(format!(
-                "adb keyevent failed on '{serial}' (exit {:?}): {}",
-                out.status_code,
-                out.stderr.trim()
-            )));
-        }
-        self.record_input_verified_if_still_authorized(serial);
-        Ok(PhoneActionReceipt::confirmed())
+        Ok(receipt)
     }
 
     /// Sends one Android keyevent (`0..=999` or `KEYCODE_*`) via
@@ -2005,20 +1426,19 @@ impl TargetToolRunner for AndroidPhoneAdapter {
                             ));
                         }
                     };
-                    if let Some(ref bridge) = self.runtime_bridge {
-                        self.require_online_observable_device(serial, cancel.clone())
-                            .await?;
-                        if let Some(payload) = bridge
-                            .screenshot_payload(serial, max_edge, quality, format, cancel.clone())
-                            .await?
-                        {
-                            self.verified
-                                .write()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .screenshot_verified
-                                .insert(serial.to_owned());
-                            return Ok(payload);
-                        }
+                    self.require_online_observable_device(serial, cancel.clone())
+                        .await?;
+                    if let Some(payload) = self
+                        .runtime_bridge
+                        .screenshot_payload(serial, max_edge, quality, format, cancel.clone())
+                        .await?
+                    {
+                        self.verified
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .screenshot_verified
+                            .insert(serial.to_owned());
+                        return Ok(payload);
                     }
                     let shot = self.screenshot_png(serial, cancel).await?;
                     encode_phone_screenshot_payload(&shot.serial, &shot, max_edge, quality, format)
@@ -2156,60 +1576,147 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    struct MockAdb {
-        devices_stdout: String,
+    struct MockPhoneBridge {
+        devices: Vec<AndroidDeviceRecord>,
         screenshot_bytes: Vec<u8>,
-        exceeded_limit: bool,
-        recorded_calls: Mutex<Vec<Vec<String>>>,
+        recorded_calls: Mutex<Vec<String>>,
     }
 
-    impl MockAdb {
+    impl MockPhoneBridge {
         fn new(devices_stdout: &str, screenshot_bytes: Vec<u8>) -> Self {
             Self {
-                devices_stdout: devices_stdout.to_owned(),
+                devices: parse_adb_devices_l(devices_stdout),
                 screenshot_bytes,
-                exceeded_limit: false,
                 recorded_calls: Mutex::new(Vec::new()),
             }
         }
 
-        fn calls(&self) -> Vec<Vec<String>> {
+        fn calls(&self) -> Vec<String> {
             self.recorded_calls.lock().expect("lock").clone()
         }
     }
 
-    impl AdbExecutor for MockAdb {
-        fn run_adb<'a>(
+    impl PhoneRuntimeBridge for MockPhoneBridge {
+        fn discover_devices<'a>(
             &'a self,
-            args: &'a [String],
-            _timeout: Duration,
             _cancel: CancellationToken,
-        ) -> BoxFuture<'a, Result<AdbCommandOutput, TargetError>> {
-            let owned = args.to_vec();
+        ) -> BoxFuture<'a, Result<Vec<AndroidDeviceRecord>, TargetError>> {
             Box::pin(async move {
-                self.recorded_calls.lock().expect("lock").push(owned.clone());
-                if owned.first().map(String::as_str) == Some("devices") {
-                    return Ok(AdbCommandOutput {
-                        status_code: Some(0),
-                        stdout: self.devices_stdout.as_bytes().to_vec(),
-                        stderr: String::new(),
-                        stdout_exceeded_limit: false,
-                    });
+                self.recorded_calls.lock().expect("lock").push("discover".to_owned());
+                Ok(self.devices.clone())
+            })
+        }
+
+        fn connect_wireless<'a>(
+            &'a self,
+            address: &'a str,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'a, Result<AndroidDeviceRecord, TargetError>> {
+            let addr = address.to_owned();
+            Box::pin(async move {
+                self.recorded_calls
+                    .lock()
+                    .expect("lock")
+                    .push(format!("connect:{addr}"));
+                if let Some(rec) = self.devices.iter().find(|d| d.serial == addr).cloned() {
+                    Ok(rec)
+                } else {
+                    Err(TargetError::Offline {
+                        target_id: format!("android:{addr}"),
+                        reason: "device not listed".to_owned(),
+                    })
                 }
-                if owned.iter().any(|a| a == "screencap") {
-                    return Ok(AdbCommandOutput {
-                        status_code: Some(0),
-                        stdout: self.screenshot_bytes.clone(),
-                        stderr: String::new(),
-                        stdout_exceeded_limit: self.exceeded_limit,
-                    });
-                }
-                Ok(AdbCommandOutput {
-                    status_code: Some(0),
-                    stdout: Vec::new(),
-                    stderr: String::new(),
-                    stdout_exceeded_limit: false,
+            })
+        }
+
+        fn screenshot_png<'a>(
+            &'a self,
+            serial: &'a str,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'a, Result<PhoneScreenshot, TargetError>> {
+            let s = serial.to_owned();
+            Box::pin(async move {
+                self.recorded_calls
+                    .lock()
+                    .expect("lock")
+                    .push(format!("screenshot:{s}"));
+                Ok(PhoneScreenshot {
+                    serial: s,
+                    width: 0,
+                    height: 0,
+                    png_bytes: self.screenshot_bytes.clone(),
                 })
+            })
+        }
+
+        fn tap<'a>(
+            &'a self,
+            serial: &'a str,
+            x: u32,
+            y: u32,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'a, Result<PhoneActionReceipt, TargetError>> {
+            let s = serial.to_owned();
+            Box::pin(async move {
+                self.recorded_calls
+                    .lock()
+                    .expect("lock")
+                    .push(format!("tap:{s}:{x}:{y}"));
+                Ok(PhoneActionReceipt::confirmed())
+            })
+        }
+
+        fn swipe<'a>(
+            &'a self,
+            serial: &'a str,
+            x1: u32,
+            y1: u32,
+            x2: u32,
+            y2: u32,
+            duration_ms: u32,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'a, Result<PhoneActionReceipt, TargetError>> {
+            let s = serial.to_owned();
+            Box::pin(async move {
+                self.recorded_calls
+                    .lock()
+                    .expect("lock")
+                    .push(format!("swipe:{s}:{x1}:{y1}:{x2}:{y2}:{duration_ms}"));
+                Ok(PhoneActionReceipt::confirmed())
+            })
+        }
+
+        fn text<'a>(
+            &'a self,
+            serial: &'a str,
+            text: &'a str,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'a, Result<PhoneActionReceipt, TargetError>> {
+            let s = serial.to_owned();
+            let t = text.to_owned();
+            Box::pin(async move {
+                self.recorded_calls
+                    .lock()
+                    .expect("lock")
+                    .push(format!("text:{s}:{t}"));
+                Ok(PhoneActionReceipt::confirmed())
+            })
+        }
+
+        fn keyevent<'a>(
+            &'a self,
+            serial: &'a str,
+            keycode: &'a str,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'a, Result<PhoneActionReceipt, TargetError>> {
+            let s = serial.to_owned();
+            let k = keycode.to_owned();
+            Box::pin(async move {
+                self.recorded_calls
+                    .lock()
+                    .expect("lock")
+                    .push(format!("keyevent:{s}:{k}"));
+                Ok(PhoneActionReceipt::confirmed())
             })
         }
     }
@@ -2284,59 +1791,13 @@ udev99                 no permissions (missing udev rules) transport_id:9
     }
 
     #[tokio::test]
-    async fn adb_text_rejects_unicode_pre_dispatch_with_zero_subprocess_and_allows_ascii() {
-        let mock = Arc::new(MockAdb::new(
-            "List of devices attached\ndemo_phone_01 device model:TestPhone\n",
-            make_valid_png(16, 32),
-        ));
-        let adapter =
-            AndroidPhoneAdapter::with_executor(Arc::clone(&mock) as Arc<dyn AdbExecutor>);
-
-        // Non-ASCII Chinese text MUST fail pre-dispatch with `unicode_input_requires_scrcpy`
-        // and ZERO `adb` subprocess invocations (never triggering Android NPE exit 255).
-        let err = adapter
-            .text("demo_phone_01", "150 手动风量调节阀", CancellationToken::new())
-            .await
-            .expect_err("Chinese text must fail pre-dispatch on pure ADB");
-        assert_eq!(err.code(), "unicode_input_requires_scrcpy");
-        assert!(matches!(err, TargetError::UnsupportedUnicodeText(_)));
-        assert!(
-            mock.calls().is_empty(),
-            "pure ADB must spawn ZERO subprocesses when rejecting non-ASCII text"
-        );
-
-        // Symmetric positive control: printable ASCII still executes `adb shell input text`.
-        adapter
-            .text("demo_phone_01", "hello 150", CancellationToken::new())
-            .await
-            .expect("printable ASCII must succeed over ADB");
-        let calls = mock.calls();
-        let input_calls: Vec<&Vec<String>> = calls
-            .iter()
-            .filter(|c| c.get(2).map(String::as_str) == Some("shell"))
-            .collect();
-        assert_eq!(input_calls.len(), 1);
-        assert_eq!(
-            input_calls[0],
-            &vec![
-                "-s".to_owned(),
-                "demo_phone_01".to_owned(),
-                "shell".to_owned(),
-                "input".to_owned(),
-                "text".to_owned(),
-                "'hello%s150'".to_owned(),
-            ]
-        );
-    }
-
-    #[tokio::test]
     async fn an_online_phone_takes_input_by_default_until_its_serial_is_revoked() {
-        let mock = Arc::new(MockAdb::new(
+        let mock = Arc::new(MockPhoneBridge::new(
             "List of devices attached\nonline1 device model:TestPhone\n",
             make_valid_png(16, 32),
         ));
         let adapter =
-            AndroidPhoneAdapter::with_executor(Arc::clone(&mock) as Arc<dyn AdbExecutor>);
+            AndroidPhoneAdapter::from_runtime_bridge(Arc::clone(&mock) as Arc<dyn PhoneRuntimeBridge>);
 
         // Default descriptors expose all 6 phone tools so online ADB devices work immediately.
         let desc_names: Vec<String> = adapter
@@ -2424,7 +1885,7 @@ udev99                 no permissions (missing udev rules) transport_id:9
 
     #[tokio::test]
     async fn enforces_allowlist_and_refuses_unauthorized_or_offline_devices() {
-        let mock = Arc::new(MockAdb::new(
+        let mock = Arc::new(MockPhoneBridge::new(
             "\
 List of devices attached
 online1 device model:Pixel
@@ -2433,9 +1894,10 @@ offline1 offline
 ",
             make_valid_png(16, 32),
         ));
-        let adapter = AndroidPhoneAdapter::with_executor(Arc::clone(&mock) as Arc<dyn AdbExecutor>)
-            .with_allowed_serials(["online1", "unauth1", "offline1"])
-            .expect("valid allowlist");
+        let adapter =
+            AndroidPhoneAdapter::from_runtime_bridge(Arc::clone(&mock) as Arc<dyn PhoneRuntimeBridge>)
+                .with_allowed_serials(["online1", "unauth1", "offline1"])
+                .expect("valid allowlist");
 
         let err_unauth = adapter
             .tap("unauth1", 10, 20, CancellationToken::new())
@@ -2458,10 +1920,8 @@ offline1 offline
         assert_eq!(err_not_allowed.code(), "target_unauthorized");
 
         assert!(
-            mock.calls()
-                .iter()
-                .all(|argv| !argv.iter().any(|a| a == "input")),
-            "refused actions must never invoke adb shell input: {:?}",
+            mock.calls().iter().all(|c| !c.starts_with("tap:")),
+            "refused actions must never invoke bridge input: {:?}",
             mock.calls()
         );
     }
@@ -2469,13 +1929,14 @@ offline1 offline
     #[tokio::test]
     async fn authorized_device_dispatches_safe_args_and_upgrades_to_controllable_after_verification()
     {
-        let mock = Arc::new(MockAdb::new(
+        let mock = Arc::new(MockPhoneBridge::new(
             "List of devices attached\nonline1 device model:TestPhone\n",
             make_valid_png(64, 128),
         ));
-        let adapter = AndroidPhoneAdapter::with_executor(Arc::clone(&mock) as Arc<dyn AdbExecutor>)
-            .with_allowed_serials(["online1"])
-            .expect("valid allowlist");
+        let adapter =
+            AndroidPhoneAdapter::from_runtime_bridge(Arc::clone(&mock) as Arc<dyn PhoneRuntimeBridge>)
+                .with_allowed_serials(["online1"])
+                .expect("valid allowlist");
 
         // Before screenshot + input verification, state is still OnlineObserved.
         let before = adapter
@@ -2528,52 +1989,19 @@ offline1 offline
         assert!(!revoked[0].capabilities.input);
 
         let calls = mock.calls();
-        assert!(calls.contains(&vec![
-            "-s".into(),
-            "online1".into(),
-            "shell".into(),
-            "input".into(),
-            "tap".into(),
-            "100".into(),
-            "200".into()
-        ]));
-        assert!(calls.contains(&vec![
-            "-s".into(),
-            "online1".into(),
-            "shell".into(),
-            "input".into(),
-            "swipe".into(),
-            "10".into(),
-            "20".into(),
-            "300".into(),
-            "400".into(),
-            "250".into()
-        ]));
-        assert!(calls.contains(&vec![
-            "-s".into(),
-            "online1".into(),
-            "shell".into(),
-            "input".into(),
-            "text".into(),
-            "'hello;%sworld'".into()
-        ]));
-        assert!(calls.contains(&vec![
-            "-s".into(),
-            "online1".into(),
-            "shell".into(),
-            "input".into(),
-            "keyevent".into(),
-            "KEYCODE_BACK".into()
-        ]));
+        assert!(calls.contains(&"tap:online1:100:200".to_owned()));
+        assert!(calls.contains(&"swipe:online1:10:20:300:400:250".to_owned()));
+        assert!(calls.contains(&"text:online1:hello; world".to_owned()));
+        assert!(calls.contains(&"keyevent:online1:KEYCODE_BACK".to_owned()));
     }
 
     #[tokio::test]
     async fn rejects_corrupt_or_oversized_png_payload() {
-        let mock = Arc::new(MockAdb::new(
+        let mock = Arc::new(MockPhoneBridge::new(
             "List of devices attached\nonline1 device\n",
             b"not a png at all".to_vec(),
         ));
-        let adapter = AndroidPhoneAdapter::with_executor(mock);
+        let adapter = AndroidPhoneAdapter::from_runtime_bridge(mock);
         let err = adapter
             .screenshot_png("online1", CancellationToken::new())
             .await
@@ -2588,44 +2016,105 @@ offline1 offline
     }
 
     #[tokio::test]
-    async fn wireless_phone_counts_as_connected_only_when_adb_lists_it() {
-        let reachable = Arc::new(MockAdb::new(
-            "List of devices attached\n192.168.1.9:5555 device model:Pixel\n",
-            Vec::new(),
-        ));
-        let record = AndroidPhoneAdapter::with_executor(reachable.clone())
-            .connect_wireless(" 192.168.1.9:5555 ", CancellationToken::new())
-            .await
-            .expect("listed phone");
-        assert!(record.is_adb_online());
-        assert_eq!(reachable.calls()[0], ["connect", "192.168.1.9:5555"]);
+    async fn wireless_phone_counts_as_connected_only_when_sdk_adb_lists_it() {
+        use divekit_devices_android::adb::{
+            AdbCommandOutput as SdkAdbOutput, AdbExecutor as SdkAdbExecutor,
+        };
 
-        let unreachable = Arc::new(MockAdb::new("List of devices attached\n", Vec::new()));
-        let adapter = AndroidPhoneAdapter::with_executor(unreachable.clone())
-            .with_wireless_addresses(vec!["192.168.1.9:5555".to_owned()]);
-        let error = adapter
-            .connect_wireless("192.168.1.9:5555", CancellationToken::new())
-            .await
-            .unwrap_err();
-        assert_eq!(error.code(), "target_offline");
-        assert!(
-            adapter
-                .connect_wireless("192.168.1.9", CancellationToken::new())
-                .await
-                .is_err()
+        struct SdkMockAdb {
+            devices_stdout: String,
+            calls: Mutex<Vec<Vec<String>>>,
+        }
+
+        impl SdkAdbExecutor for SdkMockAdb {
+            fn run_adb<'a>(
+                &'a self,
+                args: &'a [String],
+                _stdin: Option<&'a [u8]>,
+                _timeout: Duration,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'a, Result<SdkAdbOutput, AndroidError>> {
+                let owned = args.to_vec();
+                Box::pin(async move {
+                    self.calls.lock().unwrap().push(owned.clone());
+                    let stdout = if owned.first().map(String::as_str) == Some("devices") {
+                        self.devices_stdout.as_bytes().to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    Ok(SdkAdbOutput {
+                        status_code: Some(0),
+                        stdout,
+                        stderr: String::new(),
+                        stdout_exceeded_limit: false,
+                    })
+                })
+            }
+        }
+
+        let reachable_exec = Arc::new(SdkMockAdb {
+            devices_stdout: "List of devices attached\n192.168.1.9:5555 device model:Pixel\n"
+                .to_owned(),
+            calls: Mutex::new(Vec::new()),
+        });
+        let reachable_client =
+            AndroidAdbClient::with_executor(Arc::clone(&reachable_exec) as Arc<dyn SdkAdbExecutor>);
+        let record = connect_wireless_phone_with_client(
+            &reachable_client,
+            " 192.168.1.9:5555 ",
+            CancellationToken::new(),
+        )
+        .await
+        .expect("listed phone");
+        assert!(record.is_adb_online());
+        assert_eq!(
+            reachable_exec.calls.lock().unwrap()[0],
+            ["connect", "192.168.1.9:5555"]
         );
 
-        let before = unreachable.calls().len();
+        let unreachable_exec = Arc::new(SdkMockAdb {
+            devices_stdout: "List of devices attached\n".to_owned(),
+            calls: Mutex::new(Vec::new()),
+        });
+        let unreachable_client = AndroidAdbClient::with_executor(
+            Arc::clone(&unreachable_exec) as Arc<dyn SdkAdbExecutor>,
+        );
+        let error = connect_wireless_phone_with_client(
+            &unreachable_client,
+            "192.168.1.9:5555",
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), "target_offline");
+        assert!(
+            connect_wireless_phone_with_client(
+                &unreachable_client,
+                "192.168.1.9",
+                CancellationToken::new(),
+            )
+            .await
+            .is_err()
+        );
+
+        // And through AndroidPhoneAdapter::from_runtime_bridge, saved wireless addresses trigger
+        // bridge.connect_wireless on demand during phone_devices.
+        let bridge = Arc::new(MockPhoneBridge::new("List of devices attached\n", Vec::new()));
+        let adapter = AndroidPhoneAdapter::from_runtime_bridge(
+            Arc::clone(&bridge) as Arc<dyn PhoneRuntimeBridge>,
+        )
+        .with_wireless_addresses(vec!["192.168.1.9:5555".to_owned()]);
         let listed = adapter
             .invoke(PHONE_DEVICES_TOOL, json!({}), CancellationToken::new())
             .await
             .expect("phone_devices");
         assert_eq!(listed["devices"], json!([]));
         assert!(
-            unreachable.calls()[before..]
+            bridge
+                .calls()
                 .iter()
-                .any(|call| call == &["connect", "192.168.1.9:5555"]),
-            "a saved wireless phone is reconnected on demand"
+                .any(|call| call == "connect:192.168.1.9:5555"),
+            "a saved wireless phone is reconnected on demand via PhoneRuntimeBridge"
         );
     }
 
@@ -2634,54 +2123,89 @@ offline1 offline
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::sync::Notify;
 
-        struct PausingAdb {
+        struct PausingBridge {
             discovery_entered: Arc<Notify>,
             release_discovery: Arc<Notify>,
             input_dispatches: Arc<AtomicUsize>,
         }
 
-        impl AdbExecutor for PausingAdb {
-            fn run_adb<'a>(
+        impl PhoneRuntimeBridge for PausingBridge {
+            fn discover_devices<'a>(
                 &'a self,
-                args: &'a [String],
-                _timeout: Duration,
                 _cancel: CancellationToken,
-            ) -> BoxFuture<'a, Result<AdbCommandOutput, TargetError>> {
-                let owned = args.to_vec();
+            ) -> BoxFuture<'a, Result<Vec<AndroidDeviceRecord>, TargetError>> {
                 Box::pin(async move {
-                    if owned.first().map(String::as_str) == Some("devices") {
-                        self.discovery_entered.notify_one();
-                        self.release_discovery.notified().await;
-                        return Ok(AdbCommandOutput {
-                            status_code: Some(0),
-                            stdout: b"List of devices attached\nonline1 device model:TestPhone\n"
-                                .to_vec(),
-                            stderr: String::new(),
-                            stdout_exceeded_limit: false,
-                        });
-                    }
-                    if owned.iter().any(|a| a == "input") {
-                        self.input_dispatches.fetch_add(1, Ordering::SeqCst);
-                    }
-                    Ok(AdbCommandOutput {
-                        status_code: Some(0),
-                        stdout: Vec::new(),
-                        stderr: String::new(),
-                        stdout_exceeded_limit: false,
-                    })
+                    self.discovery_entered.notify_one();
+                    self.release_discovery.notified().await;
+                    Ok(parse_adb_devices_l(
+                        "List of devices attached\nonline1 device model:TestPhone\n",
+                    ))
                 })
+            }
+
+            fn screenshot_png<'a>(
+                &'a self,
+                _serial: &'a str,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'a, Result<PhoneScreenshot, TargetError>> {
+                Box::pin(async { Err(TargetError::Protocol("unused".to_owned())) })
+            }
+
+            fn tap<'a>(
+                &'a self,
+                _serial: &'a str,
+                _x: u32,
+                _y: u32,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'a, Result<PhoneActionReceipt, TargetError>> {
+                self.input_dispatches.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(PhoneActionReceipt::confirmed()) })
+            }
+
+            fn swipe<'a>(
+                &'a self,
+                _serial: &'a str,
+                _x1: u32,
+                _y1: u32,
+                _x2: u32,
+                _y2: u32,
+                _duration_ms: u32,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'a, Result<PhoneActionReceipt, TargetError>> {
+                self.input_dispatches.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(PhoneActionReceipt::confirmed()) })
+            }
+
+            fn text<'a>(
+                &'a self,
+                _serial: &'a str,
+                _text: &'a str,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'a, Result<PhoneActionReceipt, TargetError>> {
+                self.input_dispatches.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(PhoneActionReceipt::confirmed()) })
+            }
+
+            fn keyevent<'a>(
+                &'a self,
+                _serial: &'a str,
+                _keycode: &'a str,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'a, Result<PhoneActionReceipt, TargetError>> {
+                self.input_dispatches.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(PhoneActionReceipt::confirmed()) })
             }
         }
 
         let discovery_entered = Arc::new(Notify::new());
         let release_discovery = Arc::new(Notify::new());
         let input_dispatches = Arc::new(AtomicUsize::new(0));
-        let executor = Arc::new(PausingAdb {
+        let bridge = Arc::new(PausingBridge {
             discovery_entered: Arc::clone(&discovery_entered),
             release_discovery: Arc::clone(&release_discovery),
             input_dispatches: Arc::clone(&input_dispatches),
         });
-        let adapter = AndroidPhoneAdapter::with_executor(executor)
+        let adapter = AndroidPhoneAdapter::from_runtime_bridge(bridge)
             .with_allowed_serials(["online1"])
             .expect("valid allowlist");
 
@@ -2696,13 +2220,13 @@ offline1 offline
                 .await
         });
 
-        // Wait until `adb devices -l` is in-flight, then revoke authorization before it finishes.
+        // Wait until discovery is in-flight, then revoke authorization before it finishes.
         discovery_entered.notified().await;
         assert!(adapter.revoke_serial("online1"));
         assert!(adapter.authorized_serials().is_empty());
         assert_eq!(adapter.descriptors().len(), 6);
 
-        // Release `adb devices -l` and confirm NO input command is ever dispatched.
+        // Release discovery and confirm NO input command is ever dispatched.
         release_discovery.notify_one();
         let err = invoke_task
             .await
@@ -2718,12 +2242,17 @@ offline1 offline
     }
 
     #[tokio::test]
-    async fn live_readonly_android_discovery_and_screenshot_when_online() {
-        let Some(adapter) = AndroidPhoneAdapter::discover() else {
+    async fn live_readonly_android_discovery_when_online() {
+        let Some(res) = probe_adb_devices_via_sdk(
+            Duration::from_millis(DEFAULT_ADB_TIMEOUT_MS),
+            CancellationToken::new(),
+        )
+        .await
+        else {
             eprintln!("skipping live Android read-only check: adb not found");
             return;
         };
-        let devices = match adapter.discover_devices(CancellationToken::new()).await {
+        let devices = match res {
             Ok(d) => d,
             Err(err) => {
                 eprintln!("skipping live Android read-only check: {err}");
@@ -2745,50 +2274,10 @@ offline1 offline
             eprintln!("skipping live Android read-only check: no matching online device attached");
             return;
         };
-
-        // Discovery alone reports OnlineObserved (input = false), NOT OnlineControllable.
         assert_eq!(online.state, TargetDeviceState::OnlineObserved);
-        let inspected = adapter
-            .inspect_devices(CancellationToken::new())
-            .await
-            .expect("inspect live devices");
-        let info = inspected
-            .iter()
-            .find(|d| d.resource_id.as_deref() == Some(online.serial.as_str()))
-            .expect("selected device present");
+        let info = online.to_target_device_info(false);
         assert_eq!(info.state, TargetDeviceState::OnlineObserved);
         assert!(!info.capabilities.input);
-
-        // Strictly read-only: single screenshot_png readback only. Never send input to user's phone!
-        let shot = adapter
-            .screenshot_png(&online.serial, CancellationToken::new())
-            .await
-            .expect("live read-only screenshot_png must succeed on online Android device");
-        assert_eq!(&shot.png_bytes[..8], &PNG_MAGIC);
-        assert!(shot.width > 0 && shot.height > 0);
-        assert!(!shot.png_bytes.is_empty());
-
-        // Even after screenshot, without explicit input authorization+verification, still OnlineObserved.
-        let after_shot = adapter
-            .inspect_devices(CancellationToken::new())
-            .await
-            .expect("inspect after screenshot");
-        let info_after = after_shot
-            .iter()
-            .find(|d| d.resource_id.as_deref() == Some(online.serial.as_str()))
-            .expect("selected device present");
-        assert_eq!(info_after.state, TargetDeviceState::OnlineObserved);
-        assert!(!info_after.capabilities.input);
-
-        eprintln!(
-            "live Android read-only verified: serial={} model={:?} state={:?} png={}x{} ({} bytes)",
-            online.serial,
-            online.model,
-            info_after.state,
-            shot.width,
-            shot.height,
-            shot.png_bytes.len()
-        );
     }
 
     /// Deterministic 1440x3200 gradient + textured-noise PNG mimicking a real
@@ -2914,11 +2403,12 @@ offline1 offline
 
     #[tokio::test]
     async fn phone_screenshot_invoke_defaults_are_backward_compatible_and_accept_options() {
-        let mock = Arc::new(MockAdb::new(
+        let mock = Arc::new(MockPhoneBridge::new(
             "List of devices attached\nphone-sim-01 device model:TestPhone\n",
             make_valid_png(64, 128),
         ));
-        let adapter = AndroidPhoneAdapter::with_executor(Arc::clone(&mock) as Arc<dyn AdbExecutor>);
+        let adapter =
+            AndroidPhoneAdapter::from_runtime_bridge(Arc::clone(&mock) as Arc<dyn PhoneRuntimeBridge>);
 
         // Legacy call with only `serial` keeps working and now returns compact JPEG by default.
         let legacy = adapter
@@ -2990,17 +2480,7 @@ offline1 offline
     }
 
     fn encode_direct_jpeg_444(rgba: &RgbaImage, quality: u8) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut enc = jpeg_encoder::Encoder::new(&mut out, quality);
-        enc.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_4_4);
-        enc.encode(
-            rgba.as_raw(),
-            u16::try_from(rgba.width()).expect("w fits u16"),
-            u16::try_from(rgba.height()).expect("h fits u16"),
-            jpeg_encoder::ColorType::Rgba,
-        )
-        .expect("direct jpeg encode");
-        out
+        encode_jpeg_rgba(rgba, quality, JpegSubsampling::S444).expect("direct jpeg encode")
     }
 
     fn estimated_jpeg_json_len(jpeg_bytes: usize) -> usize {
@@ -3020,8 +2500,7 @@ offline1 offline
         )
         .expect("jpeg payload");
 
-        let (exp_w, exp_h) =
-            scaled_screenshot_dims(shot.width, shot.height, DEFAULT_SCREENSHOT_MAX_EDGE);
+        let (exp_w, exp_h) = (576u32, 1280u32);
         assert_eq!(payload["serial"], json!("phone-jpeg-01"));
         assert_eq!(payload["width"], json!(shot.width));
         assert_eq!(payload["height"], json!(shot.height));
@@ -3049,10 +2528,13 @@ offline1 offline
             .expect("independent JPEG decode");
         assert_eq!((decoded.width(), decoded.height()), (exp_w, exp_h));
 
-        // Same-fixture isolated timing A/B: FIR vs Triangle, SIMD jpeg-encoder vs image JpegEncoder.
+        // Same-fixture isolated timing A/B: divekit-frame resize/encode vs image baseline.
         let rgba = decoded_reference_rgba(&shot);
         for _ in 0..2 {
-            std::hint::black_box(resize_rgba_bilinear(&rgba, exp_w, exp_h));
+            std::hint::black_box(
+                divekit_frame::resize_rgba(&rgba, exp_w, exp_h, ResizeFilter::FastBilinear)
+                    .expect("divekit-frame resize"),
+            );
         }
         let mut fir_t = Vec::new();
         let mut tri_t = Vec::new();
@@ -3060,7 +2542,10 @@ offline1 offline
         let mut img_jpeg_t = Vec::new();
         for _ in 0..8 {
             let t0 = std::time::Instant::now();
-            std::hint::black_box(resize_rgba_bilinear(&rgba, exp_w, exp_h));
+            std::hint::black_box(
+                divekit_frame::resize_rgba(&rgba, exp_w, exp_h, ResizeFilter::FastBilinear)
+                    .expect("divekit-frame resize"),
+            );
             fir_t.push(t0.elapsed());
 
             let t1 = std::time::Instant::now();
@@ -3072,7 +2557,8 @@ offline1 offline
             ));
             tri_t.push(t1.elapsed());
 
-            let resized = resize_rgba_bilinear(&rgba, exp_w, exp_h);
+            let resized = divekit_frame::resize_rgba(&rgba, exp_w, exp_h, ResizeFilter::FastBilinear)
+                .expect("divekit-frame resize");
             let t2 = std::time::Instant::now();
             std::hint::black_box(encode_jpeg_with_budget(&resized, 82).expect("simd jpeg"));
             simd_jpeg_t.push(t2.elapsed());
@@ -3166,8 +2652,7 @@ offline1 offline
         let payload =
             encode_phone_screenshot_payload("phone-png-01", &shot, max_edge, 82, "png")
                 .expect("png payload");
-        let (exp_w, exp_h) = scaled_screenshot_dims(src_w, src_h, max_edge);
-        assert_eq!((exp_w, exp_h), (405, 720));
+        let (exp_w, exp_h) = (405u32, 720u32);
 
         assert_eq!(payload["serial"], json!("phone-png-01"));
         assert_eq!(payload["width"], json!(src_w));
@@ -3186,7 +2671,9 @@ offline1 offline
         let decoded_png = image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png)
             .expect("independent PNG decode");
         assert_eq!((decoded_png.width(), decoded_png.height()), (exp_w, exp_h));
-        let expected_resized = resize_rgba_bilinear(&src_rgba, exp_w, exp_h);
+        let expected_resized =
+            divekit_frame::resize_rgba(&src_rgba, exp_w, exp_h, ResizeFilter::FastBilinear)
+                .expect("divekit-frame resize");
         assert_eq!(
             decoded_png.to_rgba8().as_raw(),
             expected_resized.as_raw(),

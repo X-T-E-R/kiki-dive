@@ -1217,13 +1217,13 @@ impl Owner {
                     if receipt
                         .items
                         .iter()
-                        .any(|i| i.outcome == cua_contract::StepOutcome::Executed)
+                        .any(|i| i.outcome == divekit_contract::StepOutcome::Executed)
                     {
                         self.command_acted = true;
                     } else if receipt
                         .items
                         .iter()
-                        .all(|i| i.outcome == cua_contract::StepOutcome::Planned)
+                        .all(|i| i.outcome == divekit_contract::StepOutcome::Planned)
                     {
                         self.record_outcome(CommandOutcome::Planned);
                     } else {
@@ -2568,7 +2568,7 @@ mod speech_onset {
 mod native_duplex_uplink_tests {
     use super::*;
     use crate::audio::{AudioDuplexGate, UplinkAudioSource, UplinkFrameDecision};
-    use cua_contract::{EffectiveAudioInput, MicMode};
+    use kiki_dive_contract::{EffectiveAudioInput, MicMode};
 
     fn dummy_dialogue(
         gate: Arc<AudioDuplexGate>,

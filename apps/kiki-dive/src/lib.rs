@@ -15,7 +15,7 @@ mod tray;
 pub mod ui;
 pub mod windows;
 
-use deskdive::config::UiTheme;
+use kiki_dive_runtime::config::UiTheme;
 use kiki_desktop_core::{DesktopApp, SettingsTarget, commands};
 use nsh_core::{
     access::{Capabilities, WindowsGrant},

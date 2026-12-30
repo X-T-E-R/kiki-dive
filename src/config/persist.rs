@@ -1607,7 +1607,7 @@ retired = true
                 "{channel:?}"
             );
         }
-        assert_eq!(report.config.channels["byok"].a11y.max_depth, Some(3));
+        assert_eq!(report.config.channels["byok"].device.a11y.max_depth, Some(3));
         // A later unrelated save must not freeze display defaults into overrides.
         let again = save_app_config_lenient(&path, &report.config, &[]).unwrap();
         assert_eq!(

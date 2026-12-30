@@ -13,30 +13,30 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use cua_contract::transcribe_wire::{
+use kiki_dive_contract::transcribe_wire::{
     DeviceSelector, TranscribeBackend, TranscribeRunOptions, TranscribeStreamOptions,
 };
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     CatalogEntryKind, InstalledPackageReceipt, LayoutEntry, ModelCapabilities, PackageOwnership,
     PackageRef, PcmSampleFormat, SetVoiceResidencyRequest, VerificationLevel, VoiceBinding,
     VoiceHostKind, VoiceResidencyAction, VoiceScope, VoiceSlot,
 };
-use deskdive::config::{MemoryConfig, VoiceConfig};
-use deskdive::control::ExecutionMode;
-use deskdive::models::tts::TtsSynthesisRequest;
-use deskdive::models::voice::audiocpp_server::{
+use kiki_dive_runtime::config::{MemoryConfig, VoiceConfig};
+use kiki_dive_runtime::control::ExecutionMode;
+use kiki_dive_runtime::models::tts::TtsSynthesisRequest;
+use kiki_dive_runtime::models::voice::audiocpp_server::{
     AudioCppLaunchSpec, AudioCppServerConfig, AudioCppServerManager,
 };
-use deskdive::models::voice::audiocpp_tts::{
+use kiki_dive_runtime::models::voice::audiocpp_tts::{
     AudiocppVariant, open_audiocpp_tts, plan_audiocpp_request, synthesize_audiocpp_http_stream,
 };
-use deskdive::models::voice::receipts::{PackageLeaseLock, write_receipt_atomic};
-use deskdive::models::voice::runtime::VoiceRuntime;
-use deskdive::models::voice::transcribe_asr::{open_transcribe_asr, refine_utterance};
-use deskdive::models::voice::transcribe_supervisor::{
+use kiki_dive_runtime::models::voice::receipts::{PackageLeaseLock, write_receipt_atomic};
+use kiki_dive_runtime::models::voice::runtime::VoiceRuntime;
+use kiki_dive_runtime::models::voice::transcribe_asr::{open_transcribe_asr, refine_utterance};
+use kiki_dive_runtime::models::voice::transcribe_supervisor::{
     LoadSpec, TranscribeSupervisor,
 };
-use deskdive::models::{Ctx, ModelError, Output, Pcm, SpeechEvent};
+use kiki_dive_runtime::models::{Ctx, ModelError, Output, Pcm, SpeechEvent};
 use futures::{StreamExt, stream};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -708,9 +708,10 @@ fn install_mock_server(dir: &Path, cfg: &str) -> PathBuf {
 
 #[test]
 fn real_worker_probe_load_failure_and_shutdown() {
-    let real = PathBuf::from(
-        r"C:\Programs\AI\RustCUA\worktrees\wave3-voice-worker\workers\voice-transcribe\target\release\voice-transcribe.exe",
-    );
+    let Some(real) = std::env::var_os("KIKI_TEST_VOICE_TRANSCRIBE_EXE").map(PathBuf::from) else {
+        eprintln!("KIKI_TEST_VOICE_TRANSCRIBE_EXE not set; skipping");
+        return;
+    };
     if !real.is_file() {
         eprintln!("real voice-transcribe.exe not present at {}; skipping", real.display());
         return;
@@ -1773,7 +1774,7 @@ async fn offline_wav_48k_stereo_decodes_to_24k_mono() {
     let right: Vec<i16> = left.clone();
     let wav = make_wav_48k_stereo(&left, &right);
     let (expected, rate) =
-        deskdive::models::voice::audio_norm::decode_wav_any_to_24k(&wav).unwrap();
+        kiki_dive_runtime::models::voice::audio_norm::decode_wav_any_to_24k(&wav).unwrap();
     assert_eq!(rate, 48_000);
     assert_eq!(expected.len(), 480);
     assert!(expected.iter().any(|&s| s != 0));
@@ -1813,7 +1814,7 @@ async fn audiocpp_manager_config_reuse_rebuild_unload_shutdown() {
     let model = dir.path().join("qwen3-tts.gguf");
     std::fs::write(&model, b"GGUFmock").unwrap();
     let manager = AudioCppServerManager::new(dir.path().to_path_buf());
-    let spec = deskdive::models::voice::audiocpp_server::AudioCppLaunchSpec {
+    let spec = kiki_dive_runtime::models::voice::audiocpp_server::AudioCppLaunchSpec {
         exe: Some(exe),
         family: "qwen3_tts".into(),
         mode: "streaming".into(),
@@ -2034,7 +2035,7 @@ fn slot_state(
     runtime: &VoiceRuntime,
     scope: VoiceScope,
     slot: VoiceSlot,
-) -> cua_contract::voice_hub::VoiceSlotState {
+) -> kiki_dive_contract::voice_hub::VoiceSlotState {
     runtime
         .snapshot()
         .bindings
@@ -2560,7 +2561,7 @@ async fn b0_3_on_state_forged_gguf_trial_load_reverts_and_selection_revision_zer
         true,
     );
     let baseline = runtime
-        .apply_selection(cua_contract::voice_hub::DaemonVoiceApplyPayload {
+        .apply_selection(kiki_dive_contract::voice_hub::DaemonVoiceApplyPayload {
             config_dir_id: dir.path().to_string_lossy().into_owned(),
             session_epoch: 1,
             selection_revision: 14,
@@ -2571,11 +2572,11 @@ async fn b0_3_on_state_forged_gguf_trial_load_reverts_and_selection_revision_zer
             mic_route: None,
         })
         .expect("baseline active");
-    assert_eq!(baseline.status, cua_contract::voice_hub::SelectVoiceStatus::Active);
+    assert_eq!(baseline.status, kiki_dive_contract::voice_hub::SelectVoiceStatus::Active);
 
     // 1. Corrupt GGUF with valid 4-byte magic MUST fail real trial-load and revert, preserving baseline.
     let res = runtime
-        .apply_selection(cua_contract::voice_hub::DaemonVoiceApplyPayload {
+        .apply_selection(kiki_dive_contract::voice_hub::DaemonVoiceApplyPayload {
             config_dir_id: dir.path().to_string_lossy().into_owned(),
             session_epoch: 1,
             selection_revision: 15,
@@ -2592,7 +2593,7 @@ async fn b0_3_on_state_forged_gguf_trial_load_reverts_and_selection_revision_zer
         .expect("corrupt GGUF returns Reverted receipt");
     assert_eq!(
         res.status,
-        cua_contract::voice_hub::SelectVoiceStatus::Reverted,
+        kiki_dive_contract::voice_hub::SelectVoiceStatus::Reverted,
         "B0-3: corrupt GGUF with valid magic must fail real trial-load and revert: {res:?}"
     );
     assert!(res.error.is_some());
@@ -2604,7 +2605,7 @@ async fn b0_3_on_state_forged_gguf_trial_load_reverts_and_selection_revision_zer
 
     // 2. selection_revision = 0 when current = 14 MUST be rejected with selection_conflict (no 0 exemption).
     let err_zero = runtime
-        .apply_selection(cua_contract::voice_hub::DaemonVoiceApplyPayload {
+        .apply_selection(kiki_dive_contract::voice_hub::DaemonVoiceApplyPayload {
             config_dir_id: dir.path().to_string_lossy().into_owned(),
             session_epoch: 1,
             selection_revision: 0,
@@ -2758,9 +2759,9 @@ async fn b4_1_b2_1_audiocpp_self_test_reports_actual_backend_and_off_mode_releas
         "health_backend=cpu\nhealth_device=CPU\n",
     );
     assert!(!fx.runtime.is_powered_on());
-    let receipt = deskdive::models::voice::self_test::execute_daemon_self_test(
+    let receipt = kiki_dive_runtime::models::voice::self_test::execute_daemon_self_test(
         Arc::clone(&fx.runtime),
-        cua_contract::voice_hub::DaemonVoiceSelfTestPayload {
+        kiki_dive_contract::voice_hub::DaemonVoiceSelfTestPayload {
             config_dir_id: fx._dir.path().to_string_lossy().into_owned(),
             operation_id: "op-ac-st-reported".to_owned(),
             slot: VoiceSlot::Tts,
@@ -2805,9 +2806,9 @@ async fn b4_1_b2_1_audiocpp_self_test_reports_actual_backend_and_off_mode_releas
         "cpu",
         "health_backend=none\nhealth_device=none\n",
     );
-    let receipt_none = deskdive::models::voice::self_test::execute_daemon_self_test(
+    let receipt_none = kiki_dive_runtime::models::voice::self_test::execute_daemon_self_test(
         Arc::clone(&fx_none.runtime),
-        cua_contract::voice_hub::DaemonVoiceSelfTestPayload {
+        kiki_dive_contract::voice_hub::DaemonVoiceSelfTestPayload {
             config_dir_id: fx_none._dir.path().to_string_lossy().into_owned(),
             operation_id: "op-ac-st-none".to_owned(),
             slot: VoiceSlot::Tts,
@@ -2880,7 +2881,7 @@ async fn b4_2_ttl_sweep_preserves_residency_and_records_error_when_audiocpp_unlo
     );
     assert_ne!(
         after.phase,
-        cua_contract::voice_hub::VoiceSlotPhase::Unloaded,
+        kiki_dive_contract::voice_hub::VoiceSlotPhase::Unloaded,
         "B4-2: failed TTL unload must not mark slot Unloaded"
     );
     let err = after
@@ -3021,9 +3022,9 @@ fn select(
     revision: u64,
     slot: VoiceSlot,
     binding: VoiceBinding,
-) -> cua_contract::voice_hub::SelectVoiceResult {
+) -> kiki_dive_contract::voice_hub::SelectVoiceResult {
     runtime
-        .apply_selection(cua_contract::voice_hub::DaemonVoiceApplyPayload {
+        .apply_selection(kiki_dive_contract::voice_hub::DaemonVoiceApplyPayload {
             config_dir_id: runtime.config_dir().to_string_lossy().into_owned(),
             session_epoch: 1,
             selection_revision: revision,
@@ -3084,7 +3085,7 @@ impl TwoSlots {
 
     /// One spoken file through the recognizer the daemon would use.
     async fn listen(&self) -> Vec<Result<SpeechEvent, ModelError>> {
-        use deskdive::models::Speech;
+        use kiki_dive_runtime::models::Speech;
         let adapter = Arc::clone(&self.runtime).speech_adapter(VoiceScope::All);
         collect_speech(adapter.open(
             test_ctx(),
@@ -3134,7 +3135,7 @@ async fn switching_the_last_slot_away_stops_the_shared_worker() {
     assert!(pid_alive(pid));
 
     let result = select(&fx.runtime, 2, VoiceSlot::Asr, VoiceBinding::NativeEngine);
-    assert_eq!(result.status, cua_contract::voice_hub::SelectVoiceStatus::Active);
+    assert_eq!(result.status, kiki_dive_contract::voice_hub::SelectVoiceStatus::Active);
     assert!(
         wait_until(|| !pid_alive(pid), Duration::from_secs(3)).await,
         "worker {pid} must not outlive the only slot that used it"
@@ -3199,14 +3200,14 @@ async fn a_manual_unload_lasts_until_the_slot_is_used_again() {
     unload(&fx.runtime, VoiceSlot::Asr);
     assert!(wait_until(|| !pid_alive(pid), Duration::from_secs(3)).await);
     let state = slot_state(&fx.runtime, VoiceScope::All, VoiceSlot::Asr);
-    assert_eq!(state.phase, cua_contract::voice_hub::VoiceSlotPhase::Paused);
+    assert_eq!(state.phase, kiki_dive_contract::voice_hub::VoiceSlotPhase::Paused);
     assert_eq!(state.desired, package_binding(&fx.asr), "the selection is kept");
 
     fx.hear().await;
     assert!(fx.resident(VoiceSlot::Asr));
     assert_eq!(
         slot_state(&fx.runtime, VoiceScope::All, VoiceSlot::Asr).phase,
-        cua_contract::voice_hub::VoiceSlotPhase::Active
+        kiki_dive_contract::voice_hub::VoiceSlotPhase::Active
     );
 }
 
@@ -3240,7 +3241,7 @@ async fn selecting_a_model_without_its_worker_fails_with_the_power_off_too() {
         let result = select(&fx.runtime, 2, VoiceSlot::Asr, package_binding(&fx.asr));
         assert_eq!(
             result.status,
-            cua_contract::voice_hub::SelectVoiceStatus::Reverted,
+            kiki_dive_contract::voice_hub::SelectVoiceStatus::Reverted,
             "power_on={power_on}: {result:?}"
         );
         assert_eq!(result.error.expect("reason").code, "worker_missing");
@@ -3270,11 +3271,11 @@ async fn a_failed_transcription_drops_only_its_utterance_on_a_live_microphone() 
     let adapter = Arc::clone(&fx.runtime).speech_adapter(VoiceScope::All);
     let voice: Pcm = vec![2_000i16; 8_000];
     let silence: Pcm = vec![0i16; 16_000];
-    let events = deskdive::models::speech::open_controlled(
+    let events = kiki_dive_runtime::models::speech::open_controlled(
         adapter.as_ref(),
         test_ctx(),
         Box::pin(stream::iter([voice.clone(), silence.clone(), voice, silence])),
-        &deskdive::control::ControlConfig::default(),
+        &kiki_dive_runtime::control::ControlConfig::default(),
     );
     let events: Vec<_> = tokio::time::timeout(Duration::from_secs(20), events.collect::<Vec<_>>())
         .await

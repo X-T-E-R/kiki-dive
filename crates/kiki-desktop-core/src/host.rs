@@ -11,7 +11,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use cua_contract::{
+use kiki_dive_contract::{
     PluginPlacement, RuntimeEvent, UserMessageWindow,
     voice_hub::{DownloadJob, VoiceInventoryChangedEvent, VoiceOperationEvent, VoiceState},
 };

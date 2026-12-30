@@ -13,13 +13,20 @@ name = "kiki_dive"
 name = "kiki-dive"
 path = "src/main.rs"
 
+[features]
+default = ["voice-hub", "engine-zenpi"]
+voice-hub = ["kiki-desktop-core/voice-hub", "kiki-dive-cli/voice-hub"]
+engine-zenpi = ["kiki-desktop-core/engine-zenpi", "kiki-dive-cli/engine-zenpi"]
+
 [dependencies]
-cua-contract = { path = "../../crates/cua-contract" }
-deskdive = { path = "../.." }
-kiki-desktop-core = { path = "../../crates/kiki-desktop-core" }
+divekit-contract.workspace = true
+divekit-desktop.workspace = true
+kiki-dive-contract = { workspace = true, features = ["delivery"] }
+kiki-dive-runtime = { path = "../.." }
+kiki-desktop-core = { path = "../../crates/kiki-desktop-core", default-features = false }
 nsh-base = { path = "../../vendor/nsh/crates/nsh-base", default-features = false }
 nsh-core = { path = "../../vendor/nsh/crates/nsh-core" }
-rust-cua = { path = "../rust-cua" }
+kiki-dive-cli = { path = "../kiki-dive-cli", default-features = false }
 serde = "1"
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
@@ -36,6 +43,7 @@ windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphi
 winresource = "0.1"
 
 [dev-dependencies]
+divekit-desktop = { workspace = true, features = ["e1-server"] }
 nsh-engine = { path = "../../vendor/nsh/crates/nsh-engine", default-features = false }
 nsh-testing = { path = "../../vendor/nsh/crates/nsh-testing", default-features = false, features = ["live"] }
 

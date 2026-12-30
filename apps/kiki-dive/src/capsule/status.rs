@@ -1,6 +1,6 @@
 //! What the assistant is doing, in words, and what its power button does.
 
-use cua_contract::MicMode;
+use kiki_dive_contract::MicMode;
 use kiki_desktop_core::{
     assistant_power::{
         AssistantControlState, AssistantEngineKind, AssistantPhase, AssistantPowerState,

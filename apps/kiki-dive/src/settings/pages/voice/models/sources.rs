@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     GetVoiceDefinitionRequest, HttpHeader, ModelCatalogEntry, PackageRef, RemoveVoiceDefinitionRequest,
     ResolveVoiceSourceRequest, ResolveVoiceSourceResult, ResolvedSourceFile, SaveVoiceDefinitionRequest,
     VoiceDefinitionKind, VoiceSourceDefinition, VoiceSourceKind,

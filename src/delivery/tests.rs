@@ -5,7 +5,7 @@ use cua_brain::catalog::{
     DiveToolCatalog, InvocationScope, SendArtifactArgs, SendUserMessageArgs, TOOL_SEND_USER_MESSAGE,
     ToolCapability, ToolChannel, ViewFilter,
 };
-use cua_contract::{
+use kiki_dive_contract::{
     ArtifactKind, BacklogPolicy, DeliveryMode, DeliverySeverity, EffectiveDelivery,
     TtsBackendKind, UserMessageItem, UserMessageWindow,
 };
@@ -1297,7 +1297,8 @@ async fn r1_l7_audio_only_unplayed_protected_promotes_once_on_restart_and_cursor
 
 #[tokio::test]
 async fn r1_l8_event_bus_isolates_local_public_seq_from_remote_user_message_watermark() {
-    use cua_contract::{OverlaySessionState, RuntimeEventPayload};
+    use divekit_contract::OverlaySessionState;
+    use kiki_dive_contract::RuntimeEventPayload;
 
     let daemon_hub = RuntimeEventHub::default();
     let console_hub = RuntimeEventHub::default();
@@ -1355,7 +1356,7 @@ async fn r2_l1_inflight_revocation_and_mute_during_store_wait_zero_http_post() {
         DiveToolCatalog, InvocationScope, TOOL_SEND_USER_MESSAGE, ToolCapability, ToolChannel,
         ViewFilter,
     };
-    use cua_contract::ExecutionEpoch;
+    use divekit_contract::ExecutionEpoch;
     use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -1519,7 +1520,7 @@ async fn r2_l1_inflight_revocation_and_mute_during_store_wait_zero_http_post() {
 
 #[tokio::test]
 async fn r2_l1_resume_unlocks_duplex_gate_and_normal_rotation_does_not_latch_estop() {
-    use cua_contract::ExecutionEpoch;
+    use divekit_contract::ExecutionEpoch;
 
     let clock = ManualDeliveryClock::new(0);
     let store = DeliveryStore::open_in_memory().unwrap();
@@ -1969,7 +1970,7 @@ async fn r2_l7_completed_audio_only_stays_history_only_after_mute() {
 #[tokio::test]
 async fn zero_throttle_dedupe_ttl_delivers_all_messages_and_allows_non_root_sessions() {
     use cua_brain::tool_catalog::{DeliveryPort, InvocationScope, ToolCapability, ToolChannel};
-    use cua_contract::ArtifactKind;
+    use kiki_dive_contract::ArtifactKind;
     use std::collections::BTreeSet;
     use tokio_util::sync::CancellationToken;
 
@@ -2075,7 +2076,7 @@ async fn zero_throttle_dedupe_ttl_delivers_all_messages_and_allows_non_root_sess
 
 #[tokio::test]
 async fn r2_barge_in_all_does_not_latch_stopped_and_emits_delivery_audio_terminal() {
-    use cua_contract::{RuntimeEventPayload, RuntimeEventTopic};
+    use kiki_dive_contract::{RuntimeEventPayload, RuntimeEventTopic};
     use std::time::Duration;
 
     let clock = ManualDeliveryClock::new(0);
@@ -2169,7 +2170,7 @@ async fn r2_barge_in_all_does_not_latch_stopped_and_emits_delivery_audio_termina
 
 #[tokio::test]
 async fn b5_2_voice_hub_default_timeouts_allow_first_pcm_past_15s_while_explicit_timeout_cancels() {
-    use cua_contract::{DeliveryPatch, RuntimeEventPayload, RuntimeEventTopic, TtsBackendKind, TtsPatch};
+    use kiki_dive_contract::{DeliveryPatch, RuntimeEventPayload, RuntimeEventTopic, TtsBackendKind, TtsPatch};
     use std::time::Duration;
 
     // 1. Default VoiceHub resolution must set first_pcm/stream_idle/start_deadline to 0 (unlimited).

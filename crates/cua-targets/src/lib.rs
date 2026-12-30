@@ -1,7 +1,7 @@
 //! Form B cross-target and external tool adapters (`cua-targets`).
 //!
-//! Strictly excluded from Form A (`cua-kiki-bridge --no-default-features` and
-//! `deskdive --no-default-features`). Provides:
+//! Strictly excluded from Form A (`divekit-bridge --no-default-features` and
+//! `kiki-dive-runtime --no-default-features`). Provides:
 //! - Thin canonical tool descriptor & runner boundary ([`catalog_export`]) ready
 //!   for Wave D to register into the single B1 `DiveToolCatalog`.
 //! - Ego Browser Use adapter ([`ego`]) reusing `cua_brain::browser_tools` and
@@ -33,8 +33,10 @@ use serde::{Deserialize, Serialize};
 pub use catalog_export::{TargetToolDescriptor, TargetToolRunner, validate_tool_name};
 pub use cua_brain::key_ref::{KeyRef, SecretValue};
 pub use device_report::{
-    DeviceProbe, DeviceReadiness, DeviceReport, Probe, SavedDevice, device_reports,
-    is_wireless_address, probe_devices,
+    DeviceProbe, DeviceReadiness, DeviceReport, Probe, SavedDevice, V1BusProbe,
+    device_report_from_target_record, device_reports, device_reports_from_snapshot,
+    is_wireless_address, phone_record_matches_identity, probe_devices, probe_v1_bus,
+    snapshot_adapter_error, strip_phone_prefix,
 };
 pub use ego::{EGO_RUN_TOOL, EGO_STATUS_TOOL, EgoTargetAdapter};
 pub use mcp_client::{
@@ -45,21 +47,23 @@ pub use mcp_pool::{
     McpConnectionPool, McpConnectionReport, McpConnectionState, McpPoolRequest, McpTransportKind,
 };
 pub use phone::{
-    AdbCommandOutput, AdbExecutor, AndroidDeviceRecord, AndroidPhoneAdapter, PHONE_DEVICES_TOOL,
-    PHONE_KEYEVENT_TOOL, PHONE_SCREENSHOT_TOOL, PHONE_SWIPE_TOOL, PHONE_TAP_TOOL, PHONE_TEXT_TOOL,
-    PhoneActionReceipt, PhoneRuntimeBridge, PhoneScreenshot, SystemAdbExecutor, discover_adb_path,
-    parse_adb_devices_l,
-    validate_android_serial,
+    AndroidDeviceRecord, AndroidPhoneAdapter, PHONE_DEVICES_TOOL, PHONE_KEYEVENT_TOOL,
+    PHONE_SCREENSHOT_TOOL, PHONE_SWIPE_TOOL, PHONE_TAP_TOOL, PHONE_TEXT_TOOL, PhoneActionReceipt,
+    PhoneRuntimeBridge, PhoneScreenshot, connect_wireless_phone_via_sdk,
+    connect_wireless_phone_with_client, discover_adb_path, map_android_error, parse_adb_devices_l,
+    probe_adb_devices_via_sdk, validate_android_serial,
 };
 pub use remote::{
     GuardedRemoteTarget, IsolatedDesktopInfo, IsolatedDesktopSeat, REMOTE_ACTION_TOOL,
     REMOTE_INSPECT_TOOL, REMOTE_OBSERVE_TOOL, RemoteTargetAction, RemoteTargetAdapter,
+    parse_remote_action, parse_remote_action_with_target, remote_action_properties,
+    remote_tool_descriptors,
 };
 pub use uu_remote::{
     CUA_PROVIDER_PROTOCOL, CuaProviderHealth, CuaProviderLease, CuaProviderLeaseSummary,
     DEFAULT_BUS_HEALTH_TIMEOUT_MS, DEFAULT_BUS_REQUEST_TIMEOUT_MS, DEFAULT_LEASE_TTL_MS,
     DEFAULT_UUYC_ACTION_TIMEOUT_MS, DEFAULT_UUYC_QUERY_TIMEOUT_MS, REMOTE_TAKEOVER_TOOL,
-    REMOTE_TARGETS_TOOL, SystemUuycCliExecutor, UU_PROVIDER_ID, UuActRequest,
+    REMOTE_TARGETS_TOOL, RemoteDriverError, SystemUuycCliExecutor, UU_PROVIDER_ID, UuActRequest,
     UuBusTargetDimensions, UuBusTargetRecord, UuObserveRequest, UuRemoteBusClient,
     UuRemoteBusTarget, UuRemoteFleetRunner, UuTakeoverRequest, UuTakeoverResponse,
     UuycCliDiscovery, UuycCliExecutor, UuycCommandOutput, UuycDeviceRecord, connect_uuyc_device,
@@ -175,20 +179,28 @@ impl TargetDeviceState {
     }
 
     /// Derive the legacy Form B [`TargetDeviceState`] view directly from a
-    /// canonical [`cua_devices::TargetRecord`] without maintaining a parallel state machine.
+    /// canonical [`divekit_devices::TargetRecord`] without maintaining a parallel state machine.
     #[must_use]
     pub fn from_device_record(
-        record: &cua_devices::TargetRecord,
+        record: &divekit_devices::TargetRecord,
         emergency_latched: bool,
     ) -> Self {
-        if emergency_latched || record.control.holder == cua_devices::ControlHolder::Human {
+        if emergency_latched || record.control.holder == divekit_devices::ControlHolder::Human {
             return Self::HumanTakeover;
         }
         match record.connection.phase {
-            cua_devices::ConnectionPhase::NeedsAuth => Self::ConnectedPendingAuth,
-            cua_devices::ConnectionPhase::Ready => {
-                let can_input = record.caps.usable.iter().any(|c| c == "input");
-                let can_observe = record.caps.usable.iter().any(|c| c == "observe");
+            divekit_devices::ConnectionPhase::NeedsAuth => Self::ConnectedPendingAuth,
+            divekit_devices::ConnectionPhase::Ready => {
+                let can_input = record
+                    .caps
+                    .usable
+                    .iter()
+                    .any(|c| matches!(c.as_str(), "input" | "act" | "click"));
+                let can_observe = record
+                    .caps
+                    .usable
+                    .iter()
+                    .any(|c| matches!(c.as_str(), "observe" | "screenshot"));
                 if can_input {
                     Self::OnlineControllable
                 } else if can_observe {
@@ -197,15 +209,15 @@ impl TargetDeviceState {
                     Self::OnlineObserved
                 }
             }
-            cua_devices::ConnectionPhase::Connecting
-            | cua_devices::ConnectionPhase::Verifying
-            | cua_devices::ConnectionPhase::Degraded
-            | cua_devices::ConnectionPhase::Ambiguous => Self::OnlineObserved,
-            cua_devices::ConnectionPhase::Detached
-            | cua_devices::ConnectionPhase::Stopped
-            | cua_devices::ConnectionPhase::Lost
-            | cua_devices::ConnectionPhase::Disconnecting => match record.presence {
-                cua_devices::TargetPresence::Online | cua_devices::TargetPresence::Discovered => {
+            divekit_devices::ConnectionPhase::Connecting
+            | divekit_devices::ConnectionPhase::Verifying
+            | divekit_devices::ConnectionPhase::Degraded
+            | divekit_devices::ConnectionPhase::Ambiguous => Self::OnlineObserved,
+            divekit_devices::ConnectionPhase::Detached
+            | divekit_devices::ConnectionPhase::Stopped
+            | divekit_devices::ConnectionPhase::Lost
+            | divekit_devices::ConnectionPhase::Disconnecting => match record.presence {
+                divekit_devices::TargetPresence::Online | divekit_devices::TargetPresence::Discovered => {
                     Self::OnlineObserved
                 }
                 _ => Self::Offline,

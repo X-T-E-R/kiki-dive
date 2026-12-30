@@ -7,7 +7,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use cua_contract::voice_hub::{InstalledPackageReceipt, LayoutEntry, PackageRef, VoiceError};
+use kiki_dive_contract::voice_hub::{InstalledPackageReceipt, LayoutEntry, PackageRef, VoiceError};
 use sha2::{Digest, Sha256};
 
 /// Layout of `<configDir>/voice/{staging,packages,receipts,locks}`.
@@ -259,7 +259,7 @@ pub fn write_receipt_atomic(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cua_contract::voice_hub::{CatalogEntryKind, PackageOwnership, VerificationLevel};
+    use kiki_dive_contract::voice_hub::{CatalogEntryKind, PackageOwnership, VerificationLevel};
     use std::collections::BTreeMap;
 
     #[test]

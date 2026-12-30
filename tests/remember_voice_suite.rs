@@ -2,7 +2,7 @@
 #[path = "control_support.rs"]
 pub mod support;
 
-use deskdive::{
+use kiki_dive_runtime::{
     config::MemoryStore,
     control::{CommandOrigin, CommandOutcome, ExecutionMode, GrantOwner, SessionState},
     models::{
@@ -41,7 +41,7 @@ async fn only_committed_local_memory_rotates_an_existing_epoch() {
     let store = MemoryStore::new(
         std::env::home_dir()
             .unwrap()
-            .join(deskdive::config::HOME_DIR_NAME),
+            .join(kiki_dive_runtime::config::HOME_DIR_NAME),
         &cfg.memory.profile,
     )
     .unwrap();
@@ -131,10 +131,10 @@ async fn only_committed_local_memory_rotates_an_existing_epoch() {
     assert_eq!(store.load().unwrap().text.trim(), "Keep  THIS.\nnext");
     control.stop().await.unwrap();
 
-    use deskdive::models::{ModelBundle, NoopDecider, SpeechEvent};
+    use kiki_dive_runtime::models::{ModelBundle, NoopDecider, SpeechEvent};
     let recorder = support::Recorder::listening(false);
     let io = &recorder.io;
-    let control = deskdive::control::start_control(
+    let control = kiki_dive_runtime::control::start_control(
         cfg,
         io.clone(),
         recorder.clone(),
@@ -214,7 +214,7 @@ async fn only_committed_local_memory_rotates_an_existing_epoch() {
     assert_eq!(control.status().await.unwrap().grant_owner, None);
     assert_eq!(
         io.applied.lock().unwrap().last().unwrap().1,
-        deskdive::desktop::Primitive::Text("Hello".into())
+        divekit_desktop::desktop::Primitive::Text("Hello".into())
     );
     control.stop().await.unwrap();
 }

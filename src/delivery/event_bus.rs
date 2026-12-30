@@ -1,5 +1,5 @@
 //! Single-writer read-only [`RuntimeEventHub`] shared between Form B daemon
-//! (`deskdive`) and the opt-in loopback console WebSocket (`apps/rust-cua`).
+//! (`kiki-dive-runtime`) and the opt-in loopback console WebSocket (`apps/kiki-dive-cli`).
 //!
 //! Guarantees (`USER_MESSAGE_AND_TOOL_MAPPING_63A.md` §3):
 //! - Sequence numbering, per-session `user.message` window caching, and
@@ -21,7 +21,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use cua_contract::{RuntimeEvent, RuntimeEventPayload, UserMessageWindow};
+use kiki_dive_contract::{RuntimeEvent, RuntimeEventPayload, UserMessageWindow};
 use tokio::sync::{broadcast, watch};
 
 /// Default broadcast ring buffer size for read-only runtime event subscribers.
@@ -242,7 +242,7 @@ fn current_ts_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cua_contract::UserMessageItem;
+    use kiki_dive_contract::UserMessageItem;
 
     #[test]
     fn single_writer_guarantees_monotonic_seq_and_atomic_subscribe_snapshot() {

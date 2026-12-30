@@ -13,13 +13,13 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     CatalogEntryKind, ImportLocalReceipt, ImportLocalVoiceModelRequest, InputCapability,
     InstalledFileRecord, InstalledPackageReceipt, LayoutEntry, LocalImportHandling,
     MappingSlotPrompt, ModelCapabilities, OutputCapability, PackageOwnership, PackageRef,
     VerificationLevel, VoiceError,
 };
-use deskdive::models::voice::receipts::{
+use kiki_dive_runtime::models::voice::receipts::{
     list_installed_receipts, write_receipt_atomic, VoiceStoragePaths,
 };
 use sha2::{Digest, Sha256};
@@ -707,18 +707,114 @@ fn detect_engine(rel_files: &[(String, PathBuf, u64)], kind_hint: Option<Catalog
     (None, None)
 }
 
-fn first_containing(rels: &[String], needles: &[&str], suffixes: &[&str]) -> Option<String> {
+fn is_onnx_weight(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    lower.ends_with(".onnx") || lower.ends_with(".ort")
+}
+
+fn file_basename(rel: &str) -> &str {
+    rel.rsplit('/').next().unwrap_or(rel)
+}
+
+fn is_aux_onnx(rel: &str) -> bool {
+    let base = file_basename(rel).to_ascii_lowercase();
+    base.contains("silero") || base.contains("vocos") || base.contains("vocoder")
+}
+
+fn pick_primary_onnx_model(rels: &[String]) -> Option<String> {
+    let weights: Vec<&String> = rels
+        .iter()
+        .filter(|rel| is_onnx_weight(rel) && !is_aux_onnx(rel))
+        .collect();
+    if weights.is_empty() {
+        return None;
+    }
+    weights
+        .iter()
+        .find(|rel| !rel.contains('/') && file_basename(rel).to_ascii_lowercase().contains("model"))
+        .or_else(|| weights.iter().find(|rel| !rel.contains('/')))
+        .or_else(|| {
+            weights
+                .iter()
+                .find(|rel| file_basename(rel).to_ascii_lowercase().contains("model"))
+        })
+        .or_else(|| weights.first())
+        .map(|rel| (*rel).clone())
+}
+
+fn first_onnx_containing(rels: &[String], needle: &str) -> Option<String> {
+    rels.iter()
+        .find(|rel| is_onnx_weight(rel) && file_basename(rel).to_ascii_lowercase().contains(needle))
+        .cloned()
+}
+
+fn is_plausible_lexicon_file(rel: &str, tokens: Option<&str>) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    if !lower.ends_with(".txt") && !lower.ends_with(".lex") {
+        return false;
+    }
+    if tokens.is_some_and(|t| t.eq_ignore_ascii_case(rel)) {
+        return false;
+    }
+    if lower.starts_with("espeak-ng-data/") || lower.starts_with("dict/") {
+        return false;
+    }
+    let base = file_basename(&lower);
+    !matches!(
+        base,
+        "tokens.txt" | "readme.txt" | "license.txt" | "model_card.txt"
+    )
+}
+
+fn discover_lexicons(rels: &[String], tokens: Option<&str>) -> Vec<String> {
+    rels.iter()
+        .filter(|rel| {
+            is_plausible_lexicon_file(rel, tokens)
+                && file_basename(rel).to_ascii_lowercase().contains("lexicon")
+        })
+        .cloned()
+        .collect()
+}
+
+fn plausible_lexicon_candidates(rels: &[String], tokens: Option<&str>) -> Vec<String> {
+    let named = discover_lexicons(rels, tokens);
+    if !named.is_empty() {
+        return named;
+    }
+    rels.iter()
+        .filter(|rel| is_plausible_lexicon_file(rel, tokens))
+        .cloned()
+        .collect()
+}
+
+fn find_onnx_json_sidecar(rels: &[String], model: &str) -> Option<String> {
+    let exact = format!("{model}.json");
+    if let Some(matched) = rels.iter().find(|rel| rel.eq_ignore_ascii_case(&exact)) {
+        return Some(matched.clone());
+    }
+    // Only fall back to an `.onnx.json` that does not belong to a different sibling `.onnx`
+    // weight present in the same directory.
     rels.iter()
         .find(|rel| {
             let lower = rel.to_ascii_lowercase();
-            needles.iter().any(|n| lower.contains(n)) && !suffixes.iter().any(|s| lower.ends_with(s))
+            if !lower.ends_with(".onnx.json") {
+                return false;
+            }
+            let sibling_stem = &rel[..rel.len() - ".json".len()];
+            !rels
+                .iter()
+                .any(|other| !other.eq_ignore_ascii_case(model) && other.eq_ignore_ascii_case(sibling_stem))
         })
         .cloned()
 }
 
 fn first_with_suffix(rels: &[String], suffix: &str) -> Option<String> {
     rels.iter()
-        .find(|rel| rel.to_ascii_lowercase().ends_with(suffix))
+        .find(|rel| !rel.contains('/') && rel.to_ascii_lowercase().ends_with(suffix))
+        .or_else(|| {
+            rels.iter()
+                .find(|rel| rel.to_ascii_lowercase().ends_with(suffix))
+        })
         .cloned()
 }
 
@@ -812,17 +908,38 @@ fn infer_gguf(rels: &[String], arch: Option<&str>, engine: &str, role: Option<Ca
     }
 }
 
-fn infer_sherpa(rels: &[String], role: Option<CatalogEntryKind>) -> Inference {
-    let has = |needle: &str| rels.iter().any(|r| r.to_ascii_lowercase().contains(needle));
+fn infer_sherpa(
+    root_abs: &Path,
+    rels: &[String],
+    role: Option<CatalogEntryKind>,
+    preferred_model: Option<&str>,
+) -> Result<Inference, VoiceError> {
+    let root_name = root_abs
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or_default();
+    let root_lower = root_name.to_ascii_lowercase();
+    let has = |needle: &str| {
+        rels.iter()
+            .any(|r| r.to_ascii_lowercase().contains(needle))
+            || root_lower.contains(needle)
+    };
     let mut layout = BTreeMap::new();
     let mut missing = Vec::new();
     let mut family: Option<String> = None;
     let mut kind = role.unwrap_or(CatalogEntryKind::Asr);
 
-    let tokens = first_with_suffix(rels, "tokens.txt").or_else(|| first_containing(rels, &["tokens"], &[]));
-    let encoder = first_containing(rels, &["encoder"], &[".yaml", ".json"]);
-    let decoder = first_containing(rels, &["decoder"], &[".yaml", ".json"]);
-    let joiner = first_containing(rels, &["joiner"], &[".yaml", ".json"]);
+    let tokens = first_with_suffix(rels, "tokens.txt").or_else(|| {
+        rels.iter()
+            .find(|rel| {
+                let lower = rel.to_ascii_lowercase();
+                lower.ends_with(".txt") && file_basename(&lower).contains("tokens")
+            })
+            .cloned()
+    });
+    let encoder = first_onnx_containing(rels, "encoder");
+    let decoder = first_onnx_containing(rels, "decoder");
+    let joiner = first_onnx_containing(rels, "joiner");
 
     if has("whisper") && encoder.is_some() && decoder.is_some() {
         family = Some("whisper".to_owned());
@@ -855,54 +972,147 @@ fn infer_sherpa(rels: &[String], role: Option<CatalogEntryKind>) -> Inference {
         } else {
             missing.push(missing_prompt("tokens", "词表 tokens.txt", true, rels.to_vec()));
         }
-    } else if let Some(model) = first_containing(rels, &["model"], &[".onnx.json", "tts.json", "config.yaml"]) {
+    } else if first_with_suffix(rels, "voice.bin").is_some()
+        && first_with_suffix(rels, "unicode_indexer.bin").is_some()
+        || has("supertonic")
+    {
+        family = Some("supertonic".to_owned());
+        kind = role.unwrap_or(CatalogEntryKind::Tts);
+        for (slot, suffix) in [
+            ("text_encoder", "text_encoder.int8.onnx"),
+            ("duration_predictor", "duration_predictor.int8.onnx"),
+            ("vector_estimator", "vector_estimator.int8.onnx"),
+            ("vocoder", "vocoder.int8.onnx"),
+            ("voice", "voice.bin"),
+            ("unicode_indexer", "unicode_indexer.bin"),
+            ("config", "tts.json"),
+        ] {
+            if let Some(f) = first_with_suffix(rels, suffix) {
+                layout.insert(slot.to_owned(), LayoutEntry::Single(f));
+            }
+        }
+    } else if has("pocket")
+        || (first_onnx_containing(rels, "text_conditioner").is_some()
+            && first_onnx_containing(rels, "lm_flow").is_some())
+    {
+        family = Some("pocket_tts".to_owned());
+        kind = role.unwrap_or(CatalogEntryKind::Tts);
+        for (slot, suffix) in [
+            ("text_conditioner", "text_conditioner.onnx"),
+            ("encoder", "encoder.onnx"),
+            ("lm_flow", "lm_flow.int8.onnx"),
+            ("decoder", "decoder.int8.onnx"),
+            ("lm_main", "lm_main.int8.onnx"),
+            ("vocab", "vocab.json"),
+            ("token_scores", "token_scores.json"),
+        ] {
+            if let Some(f) = first_with_suffix(rels, suffix) {
+                layout.insert(slot.to_owned(), LayoutEntry::Single(f));
+            }
+        }
+    } else if let Some(model) = preferred_model
+        .filter(|rel| is_onnx_weight(rel) && rels.iter().any(|r| r == rel))
+        .map(str::to_owned)
+        .or_else(|| pick_primary_onnx_model(rels))
+    {
         let lower_rels: Vec<String> = rels.iter().map(|r| r.to_ascii_lowercase()).collect();
         let any_l = |needle: &str| lower_rels.iter().any(|r| r.contains(needle));
-        if any_l("kokoro") {
-            family = Some("kokoro".to_owned());
+        let lexicons = discover_lexicons(rels, tokens.as_deref());
+        let voices_bin = first_with_suffix(rels, "voices.bin");
+        let sidecar = find_onnx_json_sidecar(rels, &model);
+
+        if has("kitten") {
+            family = Some("kitten".to_owned());
             kind = role.unwrap_or(CatalogEntryKind::Tts);
             layout.insert("model".to_owned(), LayoutEntry::Single(model));
-            if let Some(v) = first_with_suffix(rels, "voices.bin") {
+            if let Some(v) = voices_bin {
                 layout.insert("voices".to_owned(), LayoutEntry::Single(v));
             }
             if let Some(t) = tokens.clone() {
                 layout.insert("tokens".to_owned(), LayoutEntry::Single(t));
             }
-            for (slot, prefix) in [
-                ("lexicon_zh", "lexicon-zh"),
-                ("lexicon_en_us", "lexicon-us-en"),
-                ("lexicon_en_gb", "lexicon-gb-en"),
+            if let Some(l) = lexicons.first() {
+                layout.insert("lexicon".to_owned(), LayoutEntry::Single(l.clone()));
+            } else {
+                return Err(VoiceError::new(
+                    "unsupported_package",
+                    "import",
+                    "该 Kitten TTS 模型包缺少词典文件，且旧版 espeak-ng 依赖已移除；请改用 Kokoro v1.1-zh、MeloTTS 或带词典的 Piper 模型。",
+                    false,
+                ));
+            }
+        } else if voices_bin.is_some() || has("kokoro") {
+            // Structural Kokoro detection (`voices.bin` + ONNX weights + lexicons):
+            // never let historical `espeak-ng-data/` or `dict/hmm_model.utf8` override Kokoro.
+            family = Some("kokoro".to_owned());
+            kind = role.unwrap_or(CatalogEntryKind::Tts);
+            layout.insert("model".to_owned(), LayoutEntry::Single(model));
+            if let Some(v) = voices_bin {
+                layout.insert("voices".to_owned(), LayoutEntry::Single(v));
+            } else {
+                missing.push(missing_prompt("voices", "音色表 voices.bin", true, rels.to_vec()));
+            }
+            if let Some(t) = tokens.clone() {
+                layout.insert("tokens".to_owned(), LayoutEntry::Single(t));
+            } else {
+                missing.push(missing_prompt("tokens", "词表 tokens.txt", true, rels.to_vec()));
+            }
+            let mut has_lexicon = false;
+            for (slot, suffix) in [
+                ("lexicon_zh", "lexicon-zh.txt"),
+                ("lexicon_en_us", "lexicon-us-en.txt"),
+                ("lexicon_en_gb", "lexicon-gb-en.txt"),
                 ("phone_zh", "phone-zh.fst"),
                 ("date_zh", "date-zh.fst"),
                 ("number_zh", "number-zh.fst"),
+                ("phone", "phone.fst"),
+                ("date", "date.fst"),
+                ("number", "number.fst"),
             ] {
-                if let Some(f) = first_containing(rels, &[prefix], &[]) {
+                if let Some(f) = first_with_suffix(rels, suffix) {
+                    if slot.starts_with("lexicon") {
+                        has_lexicon = true;
+                    }
                     layout.insert(slot.to_owned(), LayoutEntry::Single(f));
                 }
             }
-            if any_l("espeak-ng-data/") {
-                layout.insert("espeak".to_owned(), LayoutEntry::Single("espeak-ng-data".to_owned()));
+            if !has_lexicon {
+                if let Some(l) = lexicons.first() {
+                    layout.insert("lexicon".to_owned(), LayoutEntry::Single(l.clone()));
+                } else {
+                    let candidates = plausible_lexicon_candidates(rels, tokens.as_deref());
+                    missing.push(missing_prompt("lexicon", "词典文件 lexicon*.txt", true, candidates));
+                }
             }
             if any_l("dict/") {
                 layout.insert("dict".to_owned(), LayoutEntry::Single("dict".to_owned()));
             }
-        } else if any_l("matcha") {
+        } else if has("matcha") {
             family = Some("matcha_icefall".to_owned());
             kind = role.unwrap_or(CatalogEntryKind::Tts);
             layout.insert("model".to_owned(), LayoutEntry::Single(model));
             if let Some(t) = tokens.clone() {
                 layout.insert("tokens".to_owned(), LayoutEntry::Single(t));
+            } else {
+                missing.push(missing_prompt("tokens", "词表 tokens.txt", true, rels.to_vec()));
             }
-            if let Some(l) = first_with_suffix(rels, "lexicon.txt") {
-                layout.insert("lexicon".to_owned(), LayoutEntry::Single(l));
+            if let Some(l) = lexicons.first() {
+                layout.insert("lexicon".to_owned(), LayoutEntry::Single(l.clone()));
+            } else {
+                let candidates = plausible_lexicon_candidates(rels, tokens.as_deref());
+                missing.push(missing_prompt("lexicon", "词典文件 lexicon.txt", true, candidates));
             }
-            for (slot, suffix) in [("date", "date.fst"), ("date_zh", "date-zh.fst"), ("number", "number.fst"), ("number_zh", "number-zh.fst"), ("phone", "phone.fst"), ("phone_zh", "phone-zh.fst")] {
+            for (slot, suffix) in [
+                ("date", "date.fst"),
+                ("date_zh", "date-zh.fst"),
+                ("number", "number.fst"),
+                ("number_zh", "number-zh.fst"),
+                ("phone", "phone.fst"),
+                ("phone_zh", "phone-zh.fst"),
+            ] {
                 if let Some(f) = first_with_suffix(rels, suffix) {
                     layout.insert(slot.to_owned(), LayoutEntry::Single(f));
                 }
-            }
-            if any_l("espeak-ng-data/") {
-                layout.insert("espeak".to_owned(), LayoutEntry::Single("espeak-ng-data".to_owned()));
             }
             if any_l("dict/") {
                 layout.insert("dict".to_owned(), LayoutEntry::Single("dict".to_owned()));
@@ -913,15 +1123,98 @@ fn infer_sherpa(rels: &[String], role: Option<CatalogEntryKind>) -> Inference {
                 true,
                 vec![],
             ));
-        } else if any_l("melo") || any_l("lexicon.txt") {
+        } else if sidecar.is_some() || has("piper") || any_l("espeak-ng-data/") {
+            // Check Piper `.onnx.json` sidecar metadata FIRST: legacy Chinese espeak Piper models
+            // (`phoneme_type: "espeak"`, `voice: cmn/zh/yue`) cannot work with pinyin lexicons or
+            // manual file mapping — fail fast with clear migration guidance instead of offering
+            // fake lexicon candidates.
+            #[cfg(feature = "voice-hub")]
+            if let Some(cfg_rel) = sidecar.as_deref() {
+                let cfg_abs = root_abs.join(rel_to_path(cfg_rel));
+                if let Err(err) = kiki_dive_runtime::models::voice::sherpa_tts::check_legacy_chinese_espeak_sidecar(
+                    &cfg_abs,
+                    &format!("local import '{root_name}'"),
+                ) {
+                    return Err(VoiceError::new("unsupported_package", "import", err.to_string(), false));
+                }
+            }
+            family = Some("vits_piper".to_owned());
+            kind = role.unwrap_or(CatalogEntryKind::Tts);
+            layout.insert("model".to_owned(), LayoutEntry::Single(model));
+            if let Some(cfg) = sidecar {
+                layout.insert("config".to_owned(), LayoutEntry::Single(cfg));
+            }
+            if let Some(t) = tokens.clone() {
+                layout.insert("tokens".to_owned(), LayoutEntry::Single(t));
+            } else {
+                missing.push(missing_prompt("tokens", "词表 tokens.txt", true, rels.to_vec()));
+            }
+            match lexicons.len() {
+                1 => {
+                    layout.insert("lexicon".to_owned(), LayoutEntry::Single(lexicons[0].clone()));
+                }
+                len if len > 1 => {
+                    missing.push(missing_prompt(
+                        "lexicon",
+                        "选择词典文件 lexicon*.txt",
+                        true,
+                        lexicons,
+                    ));
+                }
+                _ => {
+                    let candidates = plausible_lexicon_candidates(rels, tokens.as_deref());
+                    if candidates.is_empty() {
+                        return Err(VoiceError::new(
+                            "unsupported_package",
+                            "import",
+                            "旧版仅含 espeak-ng-data 的 Piper 模型包缺少词典文件且已不再支持（GPLv3 espeak-ng / piper-phonemize 已移除）；现有文件与设置保持不变，请改用带词典的 Piper（如 zh_CN-chaowen-medium）、Kokoro v1.1-zh 或 MeloTTS 模型。",
+                            false,
+                        ));
+                    }
+                    missing.push(missing_prompt(
+                        "lexicon",
+                        "词典文件 lexicon.txt",
+                        true,
+                        candidates,
+                    ));
+                }
+            }
+            for (slot, suffix) in [
+                ("phone", "phone.fst"),
+                ("date", "date.fst"),
+                ("number", "number.fst"),
+                ("heteronym", "new_heteronym.fst"),
+                ("english_tn", "english_tn.fst"),
+            ] {
+                if let Some(f) = first_with_suffix(rels, suffix) {
+                    layout.insert(slot.to_owned(), LayoutEntry::Single(f));
+                }
+            }
+        } else if has("melo") || !lexicons.is_empty() {
             family = Some("vits_melo".to_owned());
             kind = role.unwrap_or(CatalogEntryKind::Tts);
             layout.insert("model".to_owned(), LayoutEntry::Single(model));
             if let Some(t) = tokens.clone() {
                 layout.insert("tokens".to_owned(), LayoutEntry::Single(t));
+            } else {
+                missing.push(missing_prompt("tokens", "词表 tokens.txt", true, rels.to_vec()));
             }
-            if let Some(l) = first_with_suffix(rels, "lexicon.txt") {
-                layout.insert("lexicon".to_owned(), LayoutEntry::Single(l));
+            match lexicons.len() {
+                1 => {
+                    layout.insert("lexicon".to_owned(), LayoutEntry::Single(lexicons[0].clone()));
+                }
+                len if len > 1 => {
+                    missing.push(missing_prompt(
+                        "lexicon",
+                        "选择词典文件 lexicon*.txt",
+                        true,
+                        lexicons,
+                    ));
+                }
+                _ => {
+                    let candidates = plausible_lexicon_candidates(rels, tokens.as_deref());
+                    missing.push(missing_prompt("lexicon", "词典文件 lexicon.txt", true, candidates));
+                }
             }
             for (slot, suffix) in [
                 ("date", "date.fst"),
@@ -936,70 +1229,6 @@ fn infer_sherpa(rels: &[String], role: Option<CatalogEntryKind>) -> Inference {
             if any_l("dict/") {
                 layout.insert("dict".to_owned(), LayoutEntry::Single("dict".to_owned()));
             }
-        } else if any_l("piper") || any_l(".onnx.json") {
-            family = Some("vits_piper".to_owned());
-            kind = role.unwrap_or(CatalogEntryKind::Tts);
-            layout.insert("model".to_owned(), LayoutEntry::Single(model));
-            if let Some(cfg) = first_with_suffix(rels, ".onnx.json") {
-                layout.insert("config".to_owned(), LayoutEntry::Single(cfg));
-            }
-            if let Some(t) = tokens.clone() {
-                layout.insert("tokens".to_owned(), LayoutEntry::Single(t));
-            }
-            if any_l("espeak-ng-data/") {
-                layout.insert("espeak".to_owned(), LayoutEntry::Single("espeak-ng-data".to_owned()));
-            }
-        } else if any_l("supertonic") 
-            || (first_with_suffix(rels, "voice.bin").is_some() && first_with_suffix(rels, "unicode_indexer.bin").is_some())
-        {
-            family = Some("supertonic".to_owned());
-            kind = role.unwrap_or(CatalogEntryKind::Tts);
-            for (slot, suffix) in [
-                ("text_encoder", "text_encoder.int8.onnx"),
-                ("duration_predictor", "duration_predictor.int8.onnx"),
-                ("vector_estimator", "vector_estimator.int8.onnx"),
-                ("vocoder", "vocoder.int8.onnx"),
-                ("voice", "voice.bin"),
-                ("unicode_indexer", "unicode_indexer.bin"),
-                ("config", "tts.json"),
-            ] {
-                if let Some(f) = first_with_suffix(rels, suffix) {
-                    layout.insert(slot.to_owned(), LayoutEntry::Single(f));
-                }
-            }
-        } else if any_l("pocket") {
-            family = Some("pocket_tts".to_owned());
-            kind = role.unwrap_or(CatalogEntryKind::Tts);
-            for (slot, suffix) in [
-                ("text_conditioner", "text_conditioner.onnx"),
-                ("encoder", "encoder.onnx"),
-                ("lm_flow", "lm_flow.int8.onnx"),
-                ("decoder", "decoder.int8.onnx"),
-                ("lm_main", "lm_main.int8.onnx"),
-                ("vocab", "vocab.json"),
-                ("token_scores", "token_scores.json"),
-            ] {
-                if let Some(f) = first_with_suffix(rels, suffix) {
-                    layout.insert(slot.to_owned(), LayoutEntry::Single(f));
-                }
-            }
-        } else if any_l("kitten") {
-            family = Some("kitten".to_owned());
-            kind = role.unwrap_or(CatalogEntryKind::Tts);
-            layout.insert("model".to_owned(), LayoutEntry::Single(model));
-            if let Some(v) = first_with_suffix(rels, "voices.bin") {
-                layout.insert("voices".to_owned(), LayoutEntry::Single(v));
-            }
-            if let Some(t) = tokens.clone() {
-                layout.insert("tokens".to_owned(), LayoutEntry::Single(t));
-            }
-            if any_l("espeak-ng-data/") {
-                layout.insert("espeak".to_owned(), LayoutEntry::Single("espeak-ng-data".to_owned()));
-            }
-        } else if any_l("vocos") || any_l("vocoder") {
-            family = Some("vocos".to_owned());
-            kind = role.unwrap_or(CatalogEntryKind::Asset);
-            layout.insert("vocoder".to_owned(), LayoutEntry::Single(model));
         } else {
             family = Some("sense_voice".to_owned());
             if role == Some(CatalogEntryKind::Tts) {
@@ -1009,11 +1238,14 @@ fn infer_sherpa(rels: &[String], role: Option<CatalogEntryKind>) -> Inference {
             if let Some(t) = tokens.clone() {
                 layout.insert("tokens".to_owned(), LayoutEntry::Single(t));
             }
-            if any_l("espeak-ng-data/") {
-                layout.insert("espeak".to_owned(), LayoutEntry::Single("espeak-ng-data".to_owned()));
-            }
         }
-    } else if let Some(vad) = first_containing(rels, &["silero"], &[]) {
+    } else if let Some(vocoder) = first_onnx_containing(rels, "vocos")
+        .or_else(|| first_onnx_containing(rels, "vocoder"))
+    {
+        family = Some("vocos".to_owned());
+        kind = role.unwrap_or(CatalogEntryKind::Asset);
+        layout.insert("vocoder".to_owned(), LayoutEntry::Single(vocoder));
+    } else if let Some(vad) = first_onnx_containing(rels, "silero") {
         family = Some("silero_vad".to_owned());
         kind = role.unwrap_or(CatalogEntryKind::Asset);
         layout.insert("vad".to_owned(), LayoutEntry::Single(vad));
@@ -1021,7 +1253,12 @@ fn infer_sherpa(rels: &[String], role: Option<CatalogEntryKind>) -> Inference {
         missing.push(missing_prompt("model", "主模型文件 (.onnx / .ort)", true, rels.to_vec()));
     }
 
-    Inference { family, kind, layout, missing }
+    Ok(Inference {
+        family,
+        kind,
+        layout,
+        missing,
+    })
 }
 
 fn local_capabilities(
@@ -1345,32 +1582,75 @@ pub fn import_local_model(
     let mut chosen_layout: BTreeMap<String, LayoutEntry> = BTreeMap::new();
     let mut kind = req.role.unwrap_or(CatalogEntryKind::Asr);
 
-    if let Some(explicit) = req.layout.as_ref().filter(|m| !m.is_empty()) {
-        let (clean, layout_missing) = validate_explicit_layout(explicit, &rels);
-        missing.extend(layout_missing);
-        chosen_layout = clean;
-        if detected_family.is_none() {
-            detected_family = infer_family_from_paths(&rels);
-        }
-    } else if let Some(engine_name) = engine.as_deref() {
-        let inferred = if engine_name == ENGINE_SHERPA {
-            infer_sherpa(&rels, req.role)
+    let preferred_model = req
+        .layout
+        .as_ref()
+        .and_then(|m| m.get("model"))
+        .and_then(|e| entry_paths(e).first().copied())
+        .and_then(normalize_rel)
+        .filter(|rel| rels.iter().any(|r| r == rel));
+
+    // Always run structural inference first so legacy incompatible packages (e.g. Chinese
+    // espeak-only Piper) fail fast and partial UI retries merge onto the inferred baseline
+    // instead of writing a truncated layout containing only the retried slot.
+    let inferred = if let Some(engine_name) = engine.as_deref() {
+        let inf = if engine_name == ENGINE_SHERPA {
+            infer_sherpa(&root_abs, &rels, req.role, preferred_model.as_deref())?
         } else if engine_name == ENGINE_AUDIO_CPP || engine_name == ENGINE_TRANSCRIBE_CPP {
             infer_gguf(&rels, detected_family.as_deref(), engine_name, req.role)
+        } else if rels.iter().any(|r| r.to_ascii_lowercase().ends_with(".gguf")) {
+            infer_gguf(&rels, detected_family.as_deref(), engine_name, req.role)
         } else {
-            // Unknown explicit engine: treat as generic GGUF/ONNX detection.
-            if rels.iter().any(|r| r.to_ascii_lowercase().ends_with(".gguf")) {
-                infer_gguf(&rels, detected_family.as_deref(), engine_name, req.role)
-            } else {
-                infer_sherpa(&rels, req.role)
-            }
+            infer_sherpa(&root_abs, &rels, req.role, preferred_model.as_deref())?
         };
         if detected_family.is_none() {
-            detected_family = inferred.family.clone();
+            detected_family = inf.family.clone();
         }
-        kind = inferred.kind;
-        missing.extend(inferred.missing);
-        chosen_layout = inferred.layout;
+        kind = inf.kind;
+        Some(inf)
+    } else {
+        None
+    };
+
+    if let Some(explicit) = req.layout.as_ref().filter(|m| !m.is_empty()) {
+        let (clean, layout_missing) = validate_explicit_layout(explicit, &rels);
+        if let Some(inf) = inferred {
+            chosen_layout = inf.layout;
+            let model_overridden = clean.contains_key("model")
+                && chosen_layout.get("model") != clean.get("model");
+            chosen_layout.extend(clean.clone());
+            if model_overridden && !clean.contains_key("config") {
+                let rebind_sidecar = chosen_layout
+                    .get("model")
+                    .and_then(|e| entry_paths(e).first().copied())
+                    .and_then(|model_rel| find_onnx_json_sidecar(&rels, model_rel));
+                match rebind_sidecar {
+                    Some(sidecar) => {
+                        chosen_layout.insert("config".to_owned(), LayoutEntry::Single(sidecar));
+                    }
+                    None => {
+                        if chosen_layout
+                            .get("config")
+                            .and_then(|e| entry_paths(e).first().copied())
+                            .is_some_and(|cfg| cfg.to_ascii_lowercase().ends_with(".onnx.json"))
+                        {
+                            chosen_layout.remove("config");
+                        }
+                    }
+                }
+            }
+            for slot_prompt in inf.missing {
+                if !chosen_layout.contains_key(&slot_prompt.slot_key) {
+                    missing.push(slot_prompt);
+                }
+            }
+        } else {
+            chosen_layout = clean;
+        }
+        missing.extend(layout_missing);
+    } else if let Some(inf) = inferred {
+        missing.extend(inf.missing);
+        chosen_layout = inf.layout;
     }
 
     if !missing.is_empty() || engine.is_none() {
@@ -1385,8 +1665,9 @@ pub fn import_local_model(
     }
     let engine_name = engine.unwrap_or_default();
 
-    // When an explicit layout was supplied, derive the kind from the engine/family.
-    if req.role.is_none() {
+    // When an explicit layout was supplied without an explicit role, keep structural TTS/Asset
+    // signals aligned with the merged layout.
+    if req.role.is_none() && req.layout.as_ref().is_some_and(|m| !m.is_empty()) {
         kind = match engine_name.as_str() {
             ENGINE_TRANSCRIBE_CPP => CatalogEntryKind::Asr,
             ENGINE_AUDIO_CPP => CatalogEntryKind::Tts,
@@ -1396,10 +1677,13 @@ pub fn import_local_model(
                 } else if chosen_layout.contains_key("vocoder") && !chosen_layout.contains_key("model") {
                     CatalogEntryKind::Asset
                 } else if chosen_layout.contains_key("voices")
-                    || chosen_layout.contains_key("lexicon")
-                    || chosen_layout.contains_key("espeak")
+                    || chosen_layout.keys().any(|key| key.starts_with("lexicon"))
                     || chosen_layout.contains_key("date")
                     || chosen_layout.contains_key("date_zh")
+                    || matches!(
+                        detected_family.as_deref(),
+                        Some("kokoro" | "vits_piper" | "vits_melo" | "matcha_icefall" | "supertonic" | "pocket_tts")
+                    )
                 {
                     CatalogEntryKind::Tts
                 } else {
@@ -1407,6 +1691,74 @@ pub fn import_local_model(
                 }
             }
         };
+    }
+
+    // Validate Sherpa TTS layouts against the exact runtime recipe contract BEFORE writing any
+    // receipt so invalid lexicon mappings (e.g. pointing `lexicon` at `tokens.txt` or omitting
+    // lexicon on an explicit Piper layout) can never produce a fake-ready receipt.
+    if engine_name == ENGINE_SHERPA && kind == CatalogEntryKind::Tts {
+        let tokens_path = chosen_layout
+            .get("tokens")
+            .and_then(|e| entry_paths(e).first().copied());
+        for (slot, entry) in &chosen_layout {
+            if slot.to_ascii_lowercase().starts_with("lexicon") {
+                for rel in entry_paths(entry) {
+                    if !is_plausible_lexicon_file(rel, tokens_path) {
+                        return Err(import_err(
+                            "invalid_input",
+                            "layout",
+                            format!("槽位 {slot} 不能指向非词典文件：{rel}"),
+                        ));
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "voice-hub")]
+        if !matches!(
+            detected_family.as_deref(),
+            Some("matcha_icefall" | "supertonic" | "pocket_tts" | "kitten")
+        ) {
+            let root_name = root_abs
+                .file_name()
+                .and_then(OsStr::to_str)
+                .unwrap_or("model");
+            let candidate = InstalledPackageReceipt {
+                package: PackageRef {
+                    id: format!("local:{}", sanitize_slug(root_name)),
+                    revision: "validate".to_owned(),
+                    package_key: "local".to_owned(),
+                    target: HOST_TARGET.to_owned(),
+                },
+                engine: engine_name.clone(),
+                kind,
+                name: req
+                    .name
+                    .clone()
+                    .filter(|n| !n.trim().is_empty())
+                    .unwrap_or_else(|| root_name.to_owned()),
+                ownership: PackageOwnership::External,
+                verification_level: VerificationLevel::LocalFingerprint,
+                installed_at_ms: 0,
+                root_path: root_abs.to_string_lossy().into_owned(),
+                total_bytes: 0,
+                expanded_bytes: 0,
+                files: Vec::new(),
+                layout: chosen_layout.clone(),
+                dependencies: Vec::new(),
+                runtime_ref: None,
+                missing_runtime: false,
+                source_summary: None,
+                needs_relocate: false,
+                pending_cleanup: false,
+                probed_capabilities: None,
+            };
+            if let Err(err) = kiki_dive_runtime::models::voice::sherpa_tts::validate_tts_recipe_for_selection(
+                &candidate,
+                &BTreeMap::new(),
+            ) {
+                return Err(VoiceError::new(err.code, "import", err.message, false));
+            }
+        }
     }
 
     let receipt = build_receipt_and_commit(
@@ -1426,14 +1778,6 @@ pub fn import_local_model(
         missing_slots: Vec::new(),
         receipt: Some(receipt),
     })
-}
-
-fn infer_family_from_paths(rels: &[String]) -> Option<String> {
-    if rels.iter().any(|r| r.to_ascii_lowercase().ends_with(".gguf")) {
-        return None;
-    }
-    let inferred = infer_sherpa(rels, None);
-    inferred.family
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-use deskdive::{
+use kiki_dive_runtime::{
     config::{MemoryProfileId, MemoryStore},
     models::brain::history::ProviderCacheConfigExt,
 };
@@ -277,7 +277,7 @@ fn refuses_links_at_each_memory_boundary() {
 
 #[test]
 fn compacted_outcomes_preserve_completion_before_evicting_objectives() {
-    use deskdive::models::brain::history::{EpochRotationReason, SessionMemory};
+    use kiki_dive_runtime::models::brain::history::{EpochRotationReason, SessionMemory};
     let mut session = SessionMemory::default();
     session.append("objective".into());
     session.append(format!("you: done {}", "x".repeat(1900)));
@@ -323,7 +323,7 @@ fn external_memory_must_still_be_private_and_safe_to_load() {
 
 #[test]
 fn cache_hints_are_opt_in_and_keep_provider_settings_separate() {
-    use deskdive::{config::ProviderCacheConfig, models::brain::history::CacheHint};
+    use kiki_dive_runtime::{config::ProviderCacheConfig, models::brain::history::CacheHint};
     assert!(ProviderCacheConfig::default().hints().is_empty());
     let cache = ProviderCacheConfig {
         prompt_cache_key: Some("project".into()),

@@ -1,6 +1,6 @@
 //! SkyDive 实时视频: what is sent of the main view while a task runs.
 
-use deskdive::config::SkydiveVideoSettings;
+use kiki_dive_runtime::config::SkydiveVideoSettings;
 use kiki_desktop_core::commands::SettingsEngine;
 use nsh_core::prelude::*;
 

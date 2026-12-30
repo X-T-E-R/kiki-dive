@@ -24,13 +24,8 @@ pub use cua_brain::key_ref::KeyRef;
 pub use cua_brain::routing::{
     CuaDialect, ProviderCacheConfig, ProviderConfig, QwenRegion, RoleRoute, RoleRoutes,
 };
-pub use cua_contract::{
-    AudioInputPatch, ChannelDeliveryOverride, CoexistencePolicy, DeliveryPatch,
-    EffectiveAudioInput, EffectiveDelivery, InputFeedbackConfig, InputFeedbackOverrides,
-    LayeredConfigResolver, MediaTransformConfig, MediaTransformOverrides, OperationMode,
-    PluginSettings, RefreshMode, ResolvedConfig, TtsProfileConfig, VisionA11ySettings,
-    resolve_audio_input_with_sources, resolve_delivery_with_sources,
-};
+pub use divekit_contract::{CoexistencePolicy, InputFeedbackConfig, InputFeedbackOverrides, LayeredConfigResolver, MediaTransformConfig, MediaTransformOverrides, OperationMode, RefreshMode, ResolvedConfig};
+pub use kiki_dive_contract::{AudioInputPatch, ChannelDeliveryOverride, DeliveryPatch, EffectiveAudioInput, EffectiveDelivery, PluginSettings, TtsProfileConfig, VisionA11ySettings, resolve_audio_input_with_sources, resolve_delivery_with_sources};
 pub use lenient::{
     InvalidField, LoadedConfig, load_app_config_announced, load_app_config_lenient,
     load_app_config_lenient_str,
@@ -40,12 +35,8 @@ pub use memory::{
     EpochSnapshot, MemoryConfig, MemoryProfileId, MemoryRevision, MemorySnapshot, MemoryStore,
 };
 
-pub use cua_contract::atomic_file::{
-    HOME_DIR_NAME, KIKIDIVE_HOME_ENV, LEGACY_CONFIG_FILE_NAME, PRIMARY_CONFIG_FILE_NAME,
-    RUSTCUA_CONFIG_DIR_ENV, default_config_dir, default_config_dir_with, legacy_config_dir,
-    legacy_fallback_path_for, normalize_config_identity_path, resolve_readable_config_path,
-    resolve_readable_config_toml, resolve_readable_config_toml_in, run_dir_for_config_path,
-};
+pub use divekit_contract::atomic_file::{normalize_config_identity_path, run_dir_for_config_path};
+pub use kiki_dive_contract::atomic_file::{HOME_DIR_NAME, KIKIDIVE_HOME_ENV, LEGACY_CONFIG_FILE_NAME, PRIMARY_CONFIG_FILE_NAME, RUSTCUA_CONFIG_DIR_ENV, default_config_dir, default_config_dir_with, legacy_config_dir, legacy_fallback_path_for, resolve_readable_config_path, resolve_readable_config_toml, resolve_readable_config_toml_in};
 
 /// Read-only fallback from `~/.kikidive/<filename>` to legacy `~/.config/deskdive/<filename>`.
 /// Only activates when `config_dir` is the default `~/.kikidive` directory (never leaks into
@@ -202,9 +193,9 @@ pub struct VoiceConfig {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub by_engine: BTreeMap<String, VoiceEngineOverride>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub mic_routes: BTreeMap<String, cua_contract::voice_hub::MicRoute>,
+    pub mic_routes: BTreeMap<String, kiki_dive_contract::voice_hub::MicRoute>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub desired_bindings: BTreeMap<String, cua_contract::voice_hub::VoiceBinding>,
+    pub desired_bindings: BTreeMap<String, kiki_dive_contract::voice_hub::VoiceBinding>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub slot_idle_unload_secs: BTreeMap<String, u64>,
 }
@@ -232,36 +223,36 @@ impl Default for VoiceConfig {
 
 impl VoiceConfig {
     pub fn slot_key(
-        scope: cua_contract::voice_hub::VoiceScope,
-        slot: cua_contract::voice_hub::VoiceSlot,
+        scope: kiki_dive_contract::voice_hub::VoiceScope,
+        slot: kiki_dive_contract::voice_hub::VoiceSlot,
     ) -> String {
         let s = match scope {
-            cua_contract::voice_hub::VoiceScope::All => "all",
-            cua_contract::voice_hub::VoiceScope::Chat => "chat",
-            cua_contract::voice_hub::VoiceScope::Skydive => "skydive",
+            kiki_dive_contract::voice_hub::VoiceScope::All => "all",
+            kiki_dive_contract::voice_hub::VoiceScope::Chat => "chat",
+            kiki_dive_contract::voice_hub::VoiceScope::Skydive => "skydive",
         };
         let sl = match slot {
-            cua_contract::voice_hub::VoiceSlot::Asr => "asr",
-            cua_contract::voice_hub::VoiceSlot::Refiner => "refiner",
-            cua_contract::voice_hub::VoiceSlot::Tts => "tts",
+            kiki_dive_contract::voice_hub::VoiceSlot::Asr => "asr",
+            kiki_dive_contract::voice_hub::VoiceSlot::Refiner => "refiner",
+            kiki_dive_contract::voice_hub::VoiceSlot::Tts => "tts",
         };
         format!("{s}:{sl}")
     }
 
     pub fn desired_binding(
         &self,
-        scope: cua_contract::voice_hub::VoiceScope,
-        slot: cua_contract::voice_hub::VoiceSlot,
-    ) -> cua_contract::voice_hub::VoiceBinding {
+        scope: kiki_dive_contract::voice_hub::VoiceScope,
+        slot: kiki_dive_contract::voice_hub::VoiceSlot,
+    ) -> kiki_dive_contract::voice_hub::VoiceBinding {
         let key = Self::slot_key(scope, slot);
         if let Some(b) = self.desired_bindings.get(&key) {
             return b.clone();
         }
-        if scope == cua_contract::voice_hub::VoiceScope::All {
+        if scope == kiki_dive_contract::voice_hub::VoiceScope::All {
             let profile_name = match slot {
-                cua_contract::voice_hub::VoiceSlot::Asr => self.asr.as_deref(),
-                cua_contract::voice_hub::VoiceSlot::Refiner => self.refiner.as_deref(),
-                cua_contract::voice_hub::VoiceSlot::Tts => self.tts.as_deref(),
+                kiki_dive_contract::voice_hub::VoiceSlot::Asr => self.asr.as_deref(),
+                kiki_dive_contract::voice_hub::VoiceSlot::Refiner => self.refiner.as_deref(),
+                kiki_dive_contract::voice_hub::VoiceSlot::Tts => self.tts.as_deref(),
             };
             if let Some(name) = profile_name
                 && let Some(p) = self.profiles.get(name)
@@ -269,14 +260,14 @@ impl VoiceConfig {
                 return p.to_binding(name);
             }
         }
-        cua_contract::voice_hub::VoiceBinding::Disabled
+        kiki_dive_contract::voice_hub::VoiceBinding::Disabled
     }
 
     pub fn set_desired_binding(
         &mut self,
-        scope: cua_contract::voice_hub::VoiceScope,
-        slot: cua_contract::voice_hub::VoiceSlot,
-        binding: cua_contract::voice_hub::VoiceBinding,
+        scope: kiki_dive_contract::voice_hub::VoiceScope,
+        slot: kiki_dive_contract::voice_hub::VoiceSlot,
+        binding: kiki_dive_contract::voice_hub::VoiceBinding,
     ) {
         self.desired_bindings
             .insert(Self::slot_key(scope, slot), binding);
@@ -284,8 +275,8 @@ impl VoiceConfig {
 
     pub fn idle_unload_secs_for(
         &self,
-        scope: cua_contract::voice_hub::VoiceScope,
-        slot: cua_contract::voice_hub::VoiceSlot,
+        scope: kiki_dive_contract::voice_hub::VoiceScope,
+        slot: kiki_dive_contract::voice_hub::VoiceSlot,
     ) -> u64 {
         self.slot_idle_unload_secs
             .get(&Self::slot_key(scope, slot))
@@ -295,8 +286,8 @@ impl VoiceConfig {
 
     pub fn set_idle_unload_secs(
         &mut self,
-        scope: cua_contract::voice_hub::VoiceScope,
-        slot: cua_contract::voice_hub::VoiceSlot,
+        scope: kiki_dive_contract::voice_hub::VoiceScope,
+        slot: kiki_dive_contract::voice_hub::VoiceSlot,
         secs: u64,
     ) {
         self.slot_idle_unload_secs
@@ -305,22 +296,22 @@ impl VoiceConfig {
 
     pub fn mic_route_for(
         &self,
-        scope: cua_contract::voice_hub::VoiceScope,
-    ) -> cua_contract::voice_hub::MicRoute {
+        scope: kiki_dive_contract::voice_hub::VoiceScope,
+    ) -> kiki_dive_contract::voice_hub::MicRoute {
         let key = match scope {
-            cua_contract::voice_hub::VoiceScope::All => "all",
-            cua_contract::voice_hub::VoiceScope::Chat => "chat",
-            cua_contract::voice_hub::VoiceScope::Skydive => "skydive",
+            kiki_dive_contract::voice_hub::VoiceScope::All => "all",
+            kiki_dive_contract::voice_hub::VoiceScope::Chat => "chat",
+            kiki_dive_contract::voice_hub::VoiceScope::Skydive => "skydive",
         };
         if let Some(r) = self.mic_routes.get(key) {
             return *r;
         }
-        match self.desired_binding(scope, cua_contract::voice_hub::VoiceSlot::Asr) {
-            cua_contract::voice_hub::VoiceBinding::Package { .. }
-            | cua_contract::voice_hub::VoiceBinding::Profile { .. } => {
-                cua_contract::voice_hub::MicRoute::SpeechText
+        match self.desired_binding(scope, kiki_dive_contract::voice_hub::VoiceSlot::Asr) {
+            kiki_dive_contract::voice_hub::VoiceBinding::Package { .. }
+            | kiki_dive_contract::voice_hub::VoiceBinding::Profile { .. } => {
+                kiki_dive_contract::voice_hub::MicRoute::SpeechText
             }
-            _ => cua_contract::voice_hub::MicRoute::EngineAudio,
+            _ => kiki_dive_contract::voice_hub::MicRoute::EngineAudio,
         }
     }
 }
@@ -340,35 +331,35 @@ pub struct VoiceProfileConfig {
 }
 
 impl VoiceProfileConfig {
-    pub fn to_binding(&self, fallback_id: &str) -> cua_contract::voice_hub::VoiceBinding {
+    pub fn to_binding(&self, fallback_id: &str) -> kiki_dive_contract::voice_hub::VoiceBinding {
         match self.kind.as_str() {
             "sherpa" | "transcribe_cpp" | "audio_cpp" => {
                 if let Some(raw) = self.package.as_deref()
-                    && let Some(pkg) = cua_contract::voice_hub::PackageRef::parse_canonical_key(raw)
+                    && let Some(pkg) = kiki_dive_contract::voice_hub::PackageRef::parse_canonical_key(raw)
                 {
                     let rt = self
                         .runtime
                         .as_deref()
-                        .and_then(cua_contract::voice_hub::PackageRef::parse_canonical_key);
-                    return cua_contract::voice_hub::VoiceBinding::Package {
+                        .and_then(kiki_dive_contract::voice_hub::PackageRef::parse_canonical_key);
+                    return kiki_dive_contract::voice_hub::VoiceBinding::Package {
                         package: pkg,
                         runtime: rt,
                         options: BTreeMap::new(),
                     };
                 }
-                cua_contract::voice_hub::VoiceBinding::Disabled
+                kiki_dive_contract::voice_hub::VoiceBinding::Disabled
             }
-            "script" | "http" => cua_contract::voice_hub::VoiceBinding::Profile {
+            "script" | "http" => kiki_dive_contract::voice_hub::VoiceBinding::Profile {
                 profile_id: self
                     .spec_ref
                     .clone()
                     .unwrap_or_else(|| fallback_id.to_owned()),
             },
-            "winrt" | "system_voice" => cua_contract::voice_hub::VoiceBinding::SystemVoice {
+            "winrt" | "system_voice" => kiki_dive_contract::voice_hub::VoiceBinding::SystemVoice {
                 voice: None,
             },
-            "native" | "native_engine" => cua_contract::voice_hub::VoiceBinding::NativeEngine,
-            _ => cua_contract::voice_hub::VoiceBinding::Disabled,
+            "native" | "native_engine" => kiki_dive_contract::voice_hub::VoiceBinding::NativeEngine,
+            _ => kiki_dive_contract::voice_hub::VoiceBinding::Disabled,
         }
     }
 }
@@ -381,7 +372,7 @@ pub struct VoiceEngineOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refiner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mic_route: Option<cua_contract::voice_hub::MicRoute>,
+    pub mic_route: Option<kiki_dive_contract::voice_hub::MicRoute>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -407,9 +398,9 @@ pub struct AppConfig {
     #[serde(default)]
     pub uplinks: BTreeMap<String, UplinkConfig>,
     #[serde(default)]
-    pub media: cua_contract::MediaPatch,
+    pub media: divekit_contract::MediaPatch,
     #[serde(default)]
-    pub a11y: cua_contract::A11yPatch,
+    pub a11y: divekit_contract::A11yPatch,
     #[serde(default)]
     pub delivery: DeliveryPatch,
     #[serde(default)]
@@ -417,7 +408,7 @@ pub struct AppConfig {
     #[serde(default)]
     pub tts_profiles: BTreeMap<String, TtsProfileConfig>,
     #[serde(default)]
-    pub channels: BTreeMap<String, cua_contract::ChannelOverride>,
+    pub channels: BTreeMap<String, kiki_dive_contract::ChannelOverride>,
     #[serde(default)]
     pub skydive: SkydiveSettings,
     #[serde(default)]
@@ -447,8 +438,8 @@ impl Default for AppConfig {
             recording: RecordingSettings::default(),
             watch: WatchConfig::default(),
             uplinks: BTreeMap::new(),
-            media: cua_contract::MediaPatch::default(),
-            a11y: cua_contract::A11yPatch::default(),
+            media: divekit_contract::MediaPatch::default(),
+            a11y: divekit_contract::A11yPatch::default(),
             delivery: DeliveryPatch::default(),
             audio_input: AudioInputPatch::default(),
             tts_profiles: BTreeMap::new(),
@@ -465,19 +456,17 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    /// Build the unified four-layer [`cua_contract::ConfigResolver`] from this config,
+    /// Build the unified four-layer [`divekit_contract::ConfigResolver`] from this config,
     /// folding `[ui.media_transform]` as the base layer beneath `[media]` and `[channels]`.
-    pub fn config_resolver(&self) -> cua_contract::ConfigResolver {
-        use cua_contract::MergePatch;
+    pub fn config_resolver(&self) -> divekit_contract::ConfigResolver {
+        use divekit_contract::MergePatch;
         let mut resolver = self.ui.media_transform.to_config_resolver();
         resolver.global_media = resolver.global_media.merge_over(self.media.clone());
         resolver.global_a11y = resolver.global_a11y.merge_over(self.a11y.clone());
         for (name, override_cfg) in &self.channels {
             let entry = resolver.channels.entry(name.clone()).or_default();
-            entry.media = entry.media.clone().merge_over(override_cfg.media.clone());
-            entry.a11y = entry.a11y.clone().merge_over(override_cfg.a11y.clone());
-            entry.delivery = override_cfg.delivery.clone();
-            entry.audio_input = override_cfg.audio_input.clone();
+            entry.media = entry.media.clone().merge_over(override_cfg.device.media.clone());
+            entry.a11y = entry.a11y.clone().merge_over(override_cfg.device.a11y.clone());
         }
         resolver
     }
@@ -491,10 +480,10 @@ impl AppConfig {
     /// through [`persist::save_app_config_lenient`].
     pub fn reset_media_defaults(&mut self) -> Vec<String> {
         self.ui.media_transform = MediaTransformConfig::default();
-        self.media = cua_contract::MediaPatch::default();
+        self.media = divekit_contract::MediaPatch::default();
         let mut edited = vec!["ui.media_transform".to_owned(), "media".to_owned()];
         for (name, channel) in &mut self.channels {
-            channel.media = cua_contract::MediaPatch::default();
+            channel.device.media = divekit_contract::MediaPatch::default();
             edited.push(lenient::dotted(&["channels", name, "media"]));
         }
         edited
@@ -506,8 +495,8 @@ impl AppConfig {
         &self,
         channel: Option<&str>,
         provider_name: Option<&str>,
-        call_patch: Option<&cua_contract::MediaPatch>,
-    ) -> Result<cua_contract::EffectiveMediaConfig, cua_contract::ConfigResolveError> {
+        call_patch: Option<&divekit_contract::MediaPatch>,
+    ) -> Result<divekit_contract::EffectiveMediaConfig, divekit_contract::ConfigResolveError> {
         Ok(self.resolve_media_with_sources(channel, provider_name, call_patch)?.effective)
     }
 
@@ -515,12 +504,12 @@ impl AppConfig {
         &self,
         channel: Option<&str>,
         provider_name: Option<&str>,
-        call_patch: Option<&cua_contract::MediaPatch>,
-    ) -> Result<cua_contract::ResolvedConfig<cua_contract::EffectiveMediaConfig>, cua_contract::ConfigResolveError> {
+        call_patch: Option<&divekit_contract::MediaPatch>,
+    ) -> Result<divekit_contract::ResolvedConfig<divekit_contract::EffectiveMediaConfig>, divekit_contract::ConfigResolveError> {
         let provider_patch = provider_name
             .and_then(|name| self.providers.get(name))
             .and_then(|p| p.vision_max_edge)
-            .map(|edge| cua_contract::MediaPatch {
+            .map(|edge| divekit_contract::MediaPatch {
                 max_edge: Some(edge),
                 ..Default::default()
             });
@@ -976,10 +965,10 @@ pub enum InitialScreenMode {
     Never,
 }
 
-/// Re-export single-source adaptive thinking mode from `cua-contract`.
-pub use cua_contract::ThinkingPolicyMode;
-/// Re-export single-source vision history hysteresis config from `cua-contract`.
-pub use cua_contract::VisionHistoryHysteresisConfig;
+/// Re-export single-source adaptive thinking mode from `divekit-contract`.
+pub use kiki_dive_contract::ThinkingPolicyMode;
+/// Re-export single-source vision history hysteresis config from `divekit-contract`.
+pub use kiki_dive_contract::VisionHistoryHysteresisConfig;
 
 const fn default_chat_thinking_mode() -> ThinkingPolicyMode {
     ThinkingPolicyMode::Adaptive
@@ -1049,11 +1038,11 @@ pub struct ChatSettings {
     /// Proactive auto-compaction trigger threshold in input tokens; `0` disables proactive compaction.
     pub auto_compact_tokens: u64,
     /// Cursor compositing mode on model-bound screenshots (`native` | `high_contrast` | `off`).
-    pub cursor_mode: cua_contract::CursorCompositionMode,
+    pub cursor_mode: divekit_contract::CursorCompositionMode,
     /// Whether to pre-capture the initial desktop screenshot before the first Chat turn (`auto` | `always` | `never`).
     pub initial_screen_mode: InitialScreenMode,
     /// Compact UIA interactive control budget attached alongside screenshots in vision mode.
-    pub vision_a11y: cua_contract::VisionA11ySettings,
+    pub vision_a11y: kiki_dive_contract::VisionA11ySettings,
     /// Bounded non-zero adaptive thinking policy for BYOK routes.
     pub adaptive_thinking: AdaptiveThinkingSettings,
     /// Hysteresis retention window for historical full-screen vision frames.
@@ -1073,9 +1062,9 @@ impl Default for ChatSettings {
         Self {
             system_prompt: String::new(),
             auto_compact_tokens: DEFAULT_AUTO_COMPACT_TOKENS,
-            cursor_mode: cua_contract::CursorCompositionMode::Native,
+            cursor_mode: divekit_contract::CursorCompositionMode::Native,
             initial_screen_mode: InitialScreenMode::Auto,
-            vision_a11y: cua_contract::VisionA11ySettings::default(),
+            vision_a11y: kiki_dive_contract::VisionA11ySettings::default(),
             adaptive_thinking: AdaptiveThinkingSettings::default(),
             vision_history_hysteresis: default_chat_vision_history_hysteresis(),
             streaming_readonly_tool_prefetch: true,
@@ -1379,7 +1368,7 @@ pub struct UiSettings {
 /// explicit overrides on the next load.
 fn media_transform_is_unset(media: &MediaTransformConfig) -> bool {
     *media == MediaTransformConfig::default()
-        && media.to_media_patch() == cua_contract::MediaPatch::default()
+        && media.to_media_patch() == divekit_contract::MediaPatch::default()
 }
 
 impl Default for UiSettings {
@@ -1513,7 +1502,7 @@ impl FieldIssue {
         ModelError::Config(format!("{}: {}", self.segments.join("."), self.detail))
     }
 
-    fn delivery(channel: Option<&str>, error: &cua_contract::DeliveryValidationError) -> Self {
+    fn delivery(channel: Option<&str>, error: &kiki_dive_contract::DeliveryValidationError) -> Self {
         let mut segments = Vec::new();
         if let Some(name) = channel {
             segments.extend(["channels".to_owned(), name.to_owned()]);
@@ -2262,7 +2251,7 @@ impl AppConfig {
         let global_delivery =
             resolve_delivery_with_sources(Some(&self.delivery), &self.channels, None, None, false)
                 .map_err(|e| FieldIssue::delivery(None, &e))?;
-        if global_delivery.effective.mode != cua_contract::DeliveryMode::TextOnly {
+        if global_delivery.effective.mode != kiki_dive_contract::DeliveryMode::TextOnly {
             self.tts_binding_issue(None, &global_delivery.effective)?;
         }
         resolve_audio_input_with_sources(
@@ -2285,7 +2274,7 @@ impl AppConfig {
                 false,
             )
             .map_err(|e| FieldIssue::delivery(Some(channel_name), &e))?;
-            if ch_delivery.effective.mode != cua_contract::DeliveryMode::TextOnly {
+            if ch_delivery.effective.mode != kiki_dive_contract::DeliveryMode::TextOnly {
                 self.tts_binding_issue(Some(channel_name), &ch_delivery.effective)?;
             }
             resolve_audio_input_with_sources(
@@ -2332,7 +2321,7 @@ impl AppConfig {
         channel: Option<&str>,
         effective: &EffectiveDelivery,
     ) -> Result<(), FieldIssue> {
-        use cua_contract::TtsBackendKind;
+        use kiki_dive_contract::TtsBackendKind;
         let issue = |key: &str, detail: String, human: &str| {
             let mut segments = Vec::new();
             if let Some(name) = channel {
@@ -2520,7 +2509,7 @@ impl AppConfig {
         channel: Option<&str>,
         call_patch: Option<&DeliveryPatch>,
         muted: bool,
-    ) -> Result<ResolvedConfig<EffectiveDelivery>, cua_contract::DeliveryValidationError> {
+    ) -> Result<ResolvedConfig<EffectiveDelivery>, kiki_dive_contract::DeliveryValidationError> {
         resolve_delivery_with_sources(
             Some(&self.delivery),
             &self.channels,
@@ -2536,7 +2525,7 @@ impl AppConfig {
         channel: Option<&str>,
         call_patch: Option<&AudioInputPatch>,
         aec_hardware_verified: bool,
-    ) -> Result<ResolvedConfig<EffectiveAudioInput>, cua_contract::DeliveryValidationError> {
+    ) -> Result<ResolvedConfig<EffectiveAudioInput>, kiki_dive_contract::DeliveryValidationError> {
         resolve_audio_input_with_sources(
             Some(&self.audio_input),
             &self.channels,
@@ -2583,10 +2572,10 @@ impl Serialize for UncheckedAppConfig<'_> {
         state.serialize_field("recording", &config.recording)?;
         state.serialize_field("watch", &config.watch)?;
         state.serialize_field("uplinks", &config.uplinks)?;
-        if !sparse || config.media != cua_contract::MediaPatch::default() {
+        if !sparse || config.media != divekit_contract::MediaPatch::default() {
             state.serialize_field("media", &config.media)?;
         }
-        if !sparse || config.a11y != cua_contract::A11yPatch::default() {
+        if !sparse || config.a11y != divekit_contract::A11yPatch::default() {
             state.serialize_field("a11y", &config.a11y)?;
         }
         if !sparse || config.delivery != DeliveryPatch::default() {
@@ -3225,7 +3214,7 @@ reasoning_effort = "medium"
         assert_eq!(default_cfg.chat.auto_compact_tokens, 250_000);
         assert_eq!(
             default_cfg.chat.cursor_mode,
-            cua_contract::CursorCompositionMode::Native
+            divekit_contract::CursorCompositionMode::Native
         );
         assert_eq!(default_cfg.chat.post_action.mode, PostActionMode::Adaptive);
         assert_eq!(default_cfg.chat.post_action.stable_ms, 70);
@@ -3241,7 +3230,7 @@ reasoning_effort = "medium"
         assert_eq!(legacy.chat.auto_compact_tokens, 250_000);
         assert_eq!(
             legacy.chat.cursor_mode,
-            cua_contract::CursorCompositionMode::Native
+            divekit_contract::CursorCompositionMode::Native
         );
         assert_eq!(legacy.chat.post_action.mode, PostActionMode::Adaptive);
 
@@ -3266,7 +3255,7 @@ reasoning_effort = "medium"
         assert_eq!(disabled.chat.auto_compact_tokens, 0);
         assert_eq!(
             disabled.chat.cursor_mode,
-            cua_contract::CursorCompositionMode::HighContrast
+            divekit_contract::CursorCompositionMode::HighContrast
         );
         assert_eq!(disabled.chat.post_action.mode, PostActionMode::Fixed);
         assert_eq!(disabled.chat.post_action.max_wait_ms, 0);
@@ -3412,13 +3401,13 @@ reasoning_effort = "medium"
         // `tts_binding_issue` / `validate_effective_tts_binding` must not reject any uncompiled backend.
         let cfg = AppConfig::default();
         for backend in [
-            cua_contract::TtsBackendKind::Winrt,
-            cua_contract::TtsBackendKind::VoiceHub,
-            cua_contract::TtsBackendKind::Elevenlabs,
-            cua_contract::TtsBackendKind::Bridge,
+            kiki_dive_contract::TtsBackendKind::Winrt,
+            kiki_dive_contract::TtsBackendKind::VoiceHub,
+            kiki_dive_contract::TtsBackendKind::Elevenlabs,
+            kiki_dive_contract::TtsBackendKind::Bridge,
         ] {
             let mut effective = EffectiveDelivery::default();
-            effective.mode = cua_contract::DeliveryMode::SyncWithAudio;
+            effective.mode = kiki_dive_contract::DeliveryMode::SyncWithAudio;
             effective.tts.backend = backend;
             cfg.validate_effective_tts_binding(&effective)
                 .unwrap_or_else(|e| panic!("tts_binding_issue must accept {backend:?}: {e}"));

@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use deskdive::{
+use kiki_dive_runtime::{
     config::MemoryStore,
     control::*,
     desktop::*,
@@ -517,7 +517,7 @@ async fn paused_reload_retains_the_snapshot_until_the_next_dialogue() {
     let mut cfg = config();
     cfg.memory.enabled = true;
     let store = MemoryStore::new(
-        deskdive::config::default_config_dir().unwrap(),
+        kiki_dive_runtime::config::default_config_dir().unwrap(),
         &cfg.memory.profile,
     )
     .unwrap();

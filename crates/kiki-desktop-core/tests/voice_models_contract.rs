@@ -13,10 +13,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use cua_contract::voice_hub::*;
-use deskdive::config::{CredentialsStore, EnvFileStore, SecretValue};
-use deskdive::models::voice::definitions::VoiceDefinitionStore;
-use deskdive::models::voice::receipts::{
+use kiki_dive_contract::voice_hub::*;
+use kiki_dive_runtime::config::{CredentialsStore, EnvFileStore, SecretValue};
+use kiki_dive_runtime::models::voice::definitions::VoiceDefinitionStore;
+use kiki_dive_runtime::models::voice::receipts::{
     list_installed_receipts, write_receipt_atomic, PackageLeaseLock, VoiceStoragePaths,
 };
 use kiki_desktop_core::voice_models::catalog::{
@@ -988,34 +988,60 @@ fn catalog_sherpa_anchors() {
         Some("826530766943389dad1512371db97997f51676922039268178105d79b5db8217")
     );
 
-    // Kokoro multi-lang + Piper zh anchors.
+    // Kokoro multi-lang (FP32 default, zero espeak) + lexicon-backed Piper zh anchors.
     let kokoro = find_catalog_entry("sherpa:kokoro-multi-lang-v1_1").expect("kokoro entry");
+    assert_eq!(kokoro.default_package, "fp32");
+    assert!(kokoro.recommended);
+    assert_eq!(kokoro.recommended_rank, Some(1));
+    assert!(!kokoro.capabilities.features.iter().any(|f| f == "espeak"));
+    let kfp32 = kokoro.packages.iter().find(|p| p.key == "fp32").unwrap();
+    let kfp32_art = &kfp32.sources[0];
+    assert_eq!(kfp32_art.bytes, Some(364_828_737));
+    assert_eq!(kfp32_art.expanded_bytes, Some(426_586_748));
+    assert_eq!(
+        kfp32_art.sha256.as_deref(),
+        Some("6875844c082121da6e448dcb1e7f22f579042589e48611907a7d4913e88bed62")
+    );
+    assert_eq!(kfp32.layout.get("model"), Some(&LayoutEntry::Single("model.onnx".into())));
+    assert_eq!(kfp32.layout.get("voices"), Some(&LayoutEntry::Single("voices.bin".into())));
+    assert!(!kfp32.layout.contains_key("espeak"));
+
     let kpkg = kokoro.packages.iter().find(|p| p.key == "int8").unwrap();
     let kart = &kpkg.sources[0];
-    assert_eq!(kart.bytes, Some(147_052_523));
-    assert_eq!(kart.expanded_bytes, Some(215_227_172));
+    assert_eq!(kart.bytes, Some(147_082_503));
     assert_eq!(
         kart.sha256.as_deref(),
-        Some("259c9c8bc906d6078e4e0570421885dabb68b539c2f970fcbb890a58eeaf3e9c")
+        Some("6ea79a9e7384721688b715d0fd4075a057559ca98e82b17760ead993918c777c")
     );
     assert_eq!(kpkg.layout.get("model"), Some(&LayoutEntry::Single("model.int8.onnx".into())));
     assert_eq!(kpkg.layout.get("voices"), Some(&LayoutEntry::Single("voices.bin".into())));
-    assert_eq!(kpkg.layout.get("espeak"), Some(&LayoutEntry::Single("espeak-ng-data".into())));
+    assert!(!kpkg.layout.contains_key("espeak"));
 
-    let piper_zh = find_catalog_entry("sherpa:piper-zh_CN-huayan-medium").expect("piper zh");
+    assert!(find_catalog_entry("sherpa:piper-zh_CN-huayan-medium").is_none());
+    assert!(find_catalog_entry("sherpa:piper-en_US-amy-low").is_none());
+    let piper_zh = find_catalog_entry("sherpa:piper-zh_CN-chaowen-medium").expect("piper chaowen");
+    assert_ne!(piper_zh.license.as_deref(), Some("MIT"));
     let ppkg = piper_zh.packages.iter().find(|p| p.key == "default").unwrap();
     let part = &ppkg.sources[0];
-    assert_eq!(part.bytes, Some(67_255_926));
-    assert_eq!(part.expanded_bytes, Some(81_203_080));
+    assert_eq!(part.bytes, Some(60_443_846));
+    assert_eq!(part.expanded_bytes, Some(65_502_597));
     assert_eq!(
         part.sha256.as_deref(),
-        Some("dbdfec42b91d9cee31cce9ff4b3e9c305eb6fbf60546d071f7e46273554cce6b")
+        Some("1b69bdcf10bb6331c7f8a7591940febeb175c6bb86caa3802d96531f8e4ad211")
     );
     assert_eq!(
         ppkg.layout.get("model"),
-        Some(&LayoutEntry::Single("zh_CN-huayan-medium.onnx".into()))
+        Some(&LayoutEntry::Single("zh_CN-chaowen-medium.onnx".into()))
     );
-    assert_eq!(ppkg.layout.get("espeak"), Some(&LayoutEntry::Single("espeak-ng-data".into())));
+    assert_eq!(ppkg.layout.get("lexicon"), Some(&LayoutEntry::Single("lexicon.txt".into())));
+    assert!(!ppkg.layout.contains_key("espeak"));
+
+    let piper_xy = find_catalog_entry("sherpa:piper-zh_CN-xiao_ya-medium").expect("piper xiao_ya");
+    assert_ne!(piper_xy.license.as_deref(), Some("MIT"));
+    assert_eq!(
+        piper_xy.packages[0].sources[0].expanded_bytes,
+        Some(65_502_758)
+    );
 
     // Matcha models require the shared Vocos vocoder package.
     let matcha = find_catalog_entry("sherpa:matcha-icefall-zh-en").expect("matcha zh-en");
@@ -1147,14 +1173,14 @@ fn catalog_ac_runtime_and_qwen3_tts_anchors() {
         Some("c041b152d35ea5f6c107fae4319d04e04bada3b3d1b23ea8c3fc7cf90089196e")
     );
 
-    // Entry census: 78 transcribe.cpp ASR + 1 runtime + 49 audio.cpp TTS + 22 sherpa.
+    // Entry census: 78 transcribe.cpp ASR + 1 runtime + 49 audio.cpp TTS + 20 sherpa (zero espeak-only entries).
     let ac_tts = catalog_entries()
         .iter()
         .filter(|e| e.engine == "audio_cpp" && e.kind == CatalogEntryKind::Tts)
         .count();
     assert_eq!(ac_tts, 49);
     let sherpa = catalog_entries().iter().filter(|e| e.engine == "sherpa").count();
-    assert_eq!(sherpa, 22);
+    assert_eq!(sherpa, 20);
     let ids: std::collections::HashSet<&str> = catalog_entries().iter().map(|e| e.id.as_str()).collect();
     assert_eq!(ids.len(), catalog_entries().len(), "catalog ids must be unique");
 }
@@ -4229,4 +4255,608 @@ async fn unknown_gguf_architecture_imports_with_default_and_explicit_engine() {
     assert!(list_installed_receipts(&config)
         .iter()
         .any(|r| r.package == receipt2.package));
+}
+
+#[test]
+fn split_lexicon_catalog_defaults_are_zero_gpl_and_exclude_espeak_only_packages() {
+    let sherpa_entries: Vec<&ModelCatalogEntry> = catalog_entries()
+        .iter()
+        .filter(|e| e.engine == "sherpa")
+        .collect();
+    assert!(!sherpa_entries.is_empty());
+
+    // No Sherpa catalog entry may advertise espeak-ng as a feature or required layout role.
+    for entry in &sherpa_entries {
+        assert!(
+            !entry
+                .capabilities
+                .features
+                .iter()
+                .any(|f| f.to_ascii_lowercase().contains("espeak")),
+            "entry {} still advertises espeak feature: {:?}",
+            entry.id,
+            entry.capabilities.features
+        );
+        for pkg in &entry.packages {
+            assert!(
+                !pkg.layout.keys().any(|k| k.to_ascii_lowercase().contains("espeak")),
+                "entry {} package {} still declares espeak layout role: {:?}",
+                entry.id,
+                pkg.key,
+                pkg.layout
+            );
+        }
+    }
+
+    // Legacy espeak-only Piper packages are not offered as downloadable fake-available entries.
+    for retired in [
+        "sherpa:piper-zh_CN-huayan-medium",
+        "sherpa:piper-en_US-amy-low",
+        "sherpa:matcha-icefall-en_US-ljspeech",
+        "sherpa:kitten-nano-en-v0_2",
+    ] {
+        assert!(
+            find_catalog_entry(retired).is_none(),
+            "espeak-only entry {retired} must not be advertised in the catalog"
+        );
+    }
+
+    // Recommended CPU TTS presets point to zero-GPL Kokoro v1.1-zh FP32 (#1) and MeloTTS (#2).
+    let mut recommended_tts: Vec<&ModelCatalogEntry> = sherpa_entries
+        .iter()
+        .copied()
+        .filter(|e| e.kind == CatalogEntryKind::Tts && e.recommended)
+        .collect();
+    recommended_tts.sort_by_key(|e| e.recommended_rank.unwrap_or(u32::MAX));
+    let recommended_ids: Vec<&str> = recommended_tts.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(
+        recommended_ids,
+        vec!["sherpa:kokoro-multi-lang-v1_1", "sherpa:melo-tts-zh-en"]
+    );
+    let kokoro = recommended_tts[0];
+    assert_eq!(kokoro.default_package, "fp32");
+    assert_eq!(kokoro.license.as_deref(), Some("Apache-2.0"));
+
+    // Lexicon-backed Piper entries provide lexicon.txt + rule FSTs.
+    for id in [
+        "sherpa:piper-zh_CN-chaowen-medium",
+        "sherpa:piper-zh_CN-xiao_ya-medium",
+    ] {
+        let entry = find_catalog_entry(id).unwrap_or_else(|| panic!("missing {id}"));
+        let default_pkg = entry
+            .packages
+            .iter()
+            .find(|p| p.key == entry.default_package)
+            .expect("default package");
+        assert_eq!(
+            default_pkg.layout.get("lexicon"),
+            Some(&LayoutEntry::Single("lexicon.txt".into()))
+        );
+        assert!(default_pkg.layout.contains_key("phone"));
+        assert!(default_pkg.layout.contains_key("date"));
+        assert!(default_pkg.layout.contains_key("number"));
+    }
+}
+
+#[tokio::test]
+async fn split_lexicon_local_import_accepts_lexicon_piper_and_flags_legacy_espeak_piper() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("config");
+    let manager = VoiceModelManager::new(config.clone());
+
+    // 1. Positive (real official archive file list for chaowen & xiao_ya, including `MODEL_CARD`
+    //    and `.onnx.json` with `phoneme_type: "pinyin"`): must pick the `.onnx` weight file,
+    //    NEVER `MODEL_CARD`, and the verbatim imported receipt must pass `resolve_tts_recipe`.
+    for (dir_name, model_name) in [
+        ("vits-piper-zh_CN-chaowen-medium", "zh_CN-chaowen-medium.onnx"),
+        ("vits-piper-zh_CN-xiao_ya-medium", "zh_CN-xiao_ya-medium.onnx"),
+    ] {
+        let dir = tmp.path().join(dir_name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("MODEL_CARD"), b"# Model card\n").unwrap();
+        fs::write(dir.join(model_name), b"stub-onnx").unwrap();
+        fs::write(
+            dir.join(format!("{model_name}.json")),
+            br#"{"phoneme_type":"pinyin","espeak":{"voice":"zh"}}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("tokens.txt"), b"a 1\n").unwrap();
+        fs::write(dir.join("lexicon.txt"), b"ni3 n i3\n").unwrap();
+        fs::write(dir.join("phone.fst"), b"fst").unwrap();
+        fs::write(dir.join("date.fst"), b"fst").unwrap();
+        fs::write(dir.join("number.fst"), b"fst").unwrap();
+
+        let imported = manager
+            .import_local(link_request(&format!("imp-{dir_name}"), &dir))
+            .await
+            .unwrap();
+        assert!(
+            !imported.needs_mapping,
+            "{dir_name} must import cleanly, missing: {:?}",
+            imported.missing_slots
+        );
+        assert_eq!(imported.detected_family.as_deref(), Some("vits_piper"));
+        let receipt = imported.receipt.expect("imported lexicon piper receipt");
+        assert_eq!(receipt.engine, "sherpa");
+        assert_eq!(receipt.kind, CatalogEntryKind::Tts);
+        assert_eq!(
+            receipt.layout.get("model"),
+            Some(&LayoutEntry::Single(model_name.into())),
+            "must select the .onnx weight file, never MODEL_CARD"
+        );
+        assert_eq!(
+            receipt.layout.get("lexicon"),
+            Some(&LayoutEntry::Single("lexicon.txt".into()))
+        );
+        assert!(!receipt.layout.contains_key("espeak"));
+        let recipe =
+            kiki_dive_runtime::models::voice::sherpa_tts::resolve_tts_recipe(&receipt, &BTreeMap::new())
+                .expect("verbatim imported piper receipt resolves cleanly");
+        assert_eq!(recipe.kind, kiki_dive_runtime::models::voice::sherpa_tts::TtsRecipeKind::Piper);
+        assert!(recipe.config.model.vits.model.as_deref().unwrap().ends_with(model_name));
+        assert!(recipe.config.model.vits.lexicon.as_deref().unwrap().ends_with("lexicon.txt"));
+    }
+
+    // 2. Positive (real official Kokoro FP32 file list — keeping `model.onnx`, `dict/hmm_model.utf8`,
+    //    `espeak-ng-data/phontab`, `LICENSE`, `README.md`, `voices.bin`, 3 lexicons, 3 FSTs — AND
+    //    a flat Kokoro directory without `espeak-ng-data/` or `dict/`): BOTH must detect `kokoro`
+    //    with `model == model.onnx` (never `dict/hmm_model.utf8`, never misclassified as Piper or
+    //    SenseVoice ASR), omit `espeak`, and pass `resolve_tts_recipe` verbatim!
+    for (label, with_historical_dirs) in [("kokoro-full", true), ("kokoro-flat", false)] {
+        let kokoro_dir = tmp.path().join(label);
+        fs::create_dir_all(&kokoro_dir).unwrap();
+        fs::write(kokoro_dir.join("LICENSE"), b"Apache-2.0").unwrap();
+        fs::write(kokoro_dir.join("README.md"), b"readme").unwrap();
+        fs::write(kokoro_dir.join("model.onnx"), b"stub-onnx").unwrap();
+        fs::write(kokoro_dir.join("voices.bin"), b"stub-voices").unwrap();
+        fs::write(kokoro_dir.join("tokens.txt"), b"a 1\n").unwrap();
+        fs::write(kokoro_dir.join("lexicon-zh.txt"), b"ni3 n i3\n").unwrap();
+        fs::write(kokoro_dir.join("lexicon-us-en.txt"), b"hello h e l o\n").unwrap();
+        fs::write(kokoro_dir.join("lexicon-gb-en.txt"), b"hello h e l o\n").unwrap();
+        fs::write(kokoro_dir.join("phone-zh.fst"), b"fst").unwrap();
+        fs::write(kokoro_dir.join("date-zh.fst"), b"fst").unwrap();
+        fs::write(kokoro_dir.join("number-zh.fst"), b"fst").unwrap();
+        if with_historical_dirs {
+            fs::create_dir_all(kokoro_dir.join("dict")).unwrap();
+            fs::write(kokoro_dir.join("dict/hmm_model.utf8"), b"hmm").unwrap();
+            fs::create_dir_all(kokoro_dir.join("espeak-ng-data")).unwrap();
+            fs::write(kokoro_dir.join("espeak-ng-data/phontab"), b"historical").unwrap();
+        }
+
+        let kokoro_imp = manager
+            .import_local(link_request(&format!("imp-{label}"), &kokoro_dir))
+            .await
+            .unwrap();
+        assert!(!kokoro_imp.needs_mapping, "{label} missing: {:?}", kokoro_imp.missing_slots);
+        assert_eq!(kokoro_imp.detected_family.as_deref(), Some("kokoro"), "{label}");
+        let kokoro_receipt = kokoro_imp.receipt.expect("kokoro receipt");
+        assert_eq!(kokoro_receipt.kind, CatalogEntryKind::Tts);
+        assert_eq!(
+            kokoro_receipt.layout.get("model"),
+            Some(&LayoutEntry::Single("model.onnx".into())),
+            "{label}: must pick model.onnx, never dict/hmm_model.utf8"
+        );
+        assert_eq!(
+            kokoro_receipt.layout.get("voices"),
+            Some(&LayoutEntry::Single("voices.bin".into()))
+        );
+        assert!(kokoro_receipt.layout.contains_key("lexicon_zh"));
+        assert!(kokoro_receipt.layout.contains_key("lexicon_en_us"));
+        assert!(kokoro_receipt.layout.contains_key("lexicon_en_gb"));
+        assert!(kokoro_receipt.layout.contains_key("phone_zh"));
+        assert!(kokoro_receipt.layout.contains_key("date_zh"));
+        assert!(kokoro_receipt.layout.contains_key("number_zh"));
+        assert!(!kokoro_receipt.layout.contains_key("espeak"));
+        let kokoro_recipe =
+            kiki_dive_runtime::models::voice::sherpa_tts::resolve_tts_recipe(&kokoro_receipt, &BTreeMap::new())
+                .expect("verbatim imported kokoro resolves cleanly");
+        assert_eq!(
+            kokoro_recipe.kind,
+            kiki_dive_runtime::models::voice::sherpa_tts::TtsRecipeKind::Kokoro
+        );
+    }
+
+    // 3. Negative (T3): legacy Chinese espeak Piper (`huayan`) MUST fail directly with
+    //    `unsupported_package` on auto-import, retry with `tokens.txt`, explicit layout without
+    //    lexicon, AND even if a pinyin `lexicon.txt` is dropped beside it — never offering fake
+    //    lexicon candidates and never writing a receipt!
+    let huayan_dir = tmp.path().join("vits-piper-zh_CN-huayan-medium");
+    fs::create_dir_all(huayan_dir.join("espeak-ng-data")).unwrap();
+    fs::write(huayan_dir.join("zh_CN-huayan-medium.onnx"), b"legacy-weights").unwrap();
+    fs::write(
+        huayan_dir.join("zh_CN-huayan-medium.onnx.json"),
+        br#"{"phoneme_type":"espeak","espeak":{"voice":"cmn"}}"#,
+    )
+    .unwrap();
+    fs::write(huayan_dir.join("tokens.txt"), b"a 1\n").unwrap();
+    fs::write(huayan_dir.join("espeak-ng-data/phontab"), b"legacy-espeak").unwrap();
+
+    let count_before = list_installed_receipts(&config).len();
+    let err1 = manager
+        .import_local(link_request("imp-huayan-1", &huayan_dir))
+        .await
+        .expect_err("legacy Chinese espeak Piper must fail directly, not offer fake candidates");
+    assert_eq!(err1.code, "unsupported_package");
+
+    let mut retry_tokens = link_request("imp-huayan-2", &huayan_dir);
+    retry_tokens.layout = Some(BTreeMap::from([(
+        "lexicon".to_owned(),
+        LayoutEntry::Single("tokens.txt".to_owned()),
+    )]));
+    let err2 = manager
+        .import_local(retry_tokens)
+        .await
+        .expect_err("mapping tokens.txt as lexicon on huayan must fail");
+    assert_eq!(err2.code, "unsupported_package");
+
+    let mut explicit_no_lex = link_request("imp-huayan-3", &huayan_dir);
+    explicit_no_lex.role = Some(CatalogEntryKind::Tts);
+    explicit_no_lex.layout = Some(BTreeMap::from([
+        ("model".to_owned(), LayoutEntry::Single("zh_CN-huayan-medium.onnx".to_owned())),
+        ("tokens".to_owned(), LayoutEntry::Single("tokens.txt".to_owned())),
+        ("config".to_owned(), LayoutEntry::Single("zh_CN-huayan-medium.onnx.json".to_owned())),
+    ]));
+    let err3 = manager
+        .import_local(explicit_no_lex)
+        .await
+        .expect_err("explicit layout without lexicon on huayan must fail");
+    assert_eq!(err3.code, "unsupported_package");
+
+    fs::write(huayan_dir.join("lexicon.txt"), b"ni3 n i3\n").unwrap();
+    let err4 = manager
+        .import_local(link_request("imp-huayan-4", &huayan_dir))
+        .await
+        .expect_err("dropping pinyin lexicon beside legacy Chinese espeak huayan must still fail");
+    assert_eq!(err4.code, "unsupported_package");
+    assert_eq!(
+        list_installed_receipts(&config).len(),
+        count_before,
+        "failed huayan imports must not write any new receipt"
+    );
+    assert!(huayan_dir.join("zh_CN-huayan-medium.onnx").is_file());
+
+    // 4. Positive multi-lexicon English Piper mapping flow: first import asks ONLY for the two
+    //    real lexicon `.txt` files (never `tokens.txt` or `.onnx`), rejecting `tokens.txt` spoof,
+    //    and retrying with `lexicon-en-us.txt` merges with inferred `{model, config, tokens}` into
+    //    a complete valid receipt.
+    let en_dir = tmp.path().join("vits-piper-en_US-lessac-medium");
+    fs::create_dir_all(&en_dir).unwrap();
+    fs::write(en_dir.join("en_US-lessac-medium.onnx"), b"stub-en-onnx").unwrap();
+    fs::write(
+        en_dir.join("en_US-lessac-medium.onnx.json"),
+        br#"{"phoneme_type":"espeak","espeak":{"voice":"en-us"}}"#,
+    )
+    .unwrap();
+    fs::write(en_dir.join("tokens.txt"), b"a 1\n").unwrap();
+    fs::write(en_dir.join("lexicon-en-us.txt"), b"hello h e l o\n").unwrap();
+    fs::write(en_dir.join("lexicon-en-gb.txt"), b"hello h e l o\n").unwrap();
+    fs::write(en_dir.join("english_tn.fst"), b"fst").unwrap();
+
+    let first_en = manager
+        .import_local(link_request("imp-en-1", &en_dir))
+        .await
+        .unwrap();
+    assert!(first_en.needs_mapping);
+    assert!(first_en.receipt.is_none());
+    let lex_slot = first_en
+        .missing_slots
+        .iter()
+        .find(|s| s.slot_key == "lexicon")
+        .expect("multi-lexicon English Piper asks to choose lexicon");
+    assert_eq!(
+        lex_slot.candidates,
+        vec!["lexicon-en-gb.txt".to_owned(), "lexicon-en-us.txt".to_owned()],
+        "candidates must include only real lexicon files, never tokens.txt or .onnx"
+    );
+
+    let mut spoof_en = link_request("imp-en-spoof", &en_dir);
+    spoof_en.layout = Some(BTreeMap::from([(
+        "lexicon".to_owned(),
+        LayoutEntry::Single("tokens.txt".to_owned()),
+    )]));
+    manager
+        .import_local(spoof_en)
+        .await
+        .expect_err("pointing lexicon at tokens.txt must be rejected");
+
+    let mut complete_en = link_request("imp-en-2", &en_dir);
+    complete_en.layout = Some(BTreeMap::from([(
+        "lexicon".to_owned(),
+        LayoutEntry::Single("lexicon-en-us.txt".to_owned()),
+    )]));
+    let done_en = manager.import_local(complete_en).await.unwrap();
+    assert!(!done_en.needs_mapping, "missing: {:?}", done_en.missing_slots);
+    let en_receipt = done_en.receipt.expect("merged English Piper receipt");
+    assert_eq!(
+        en_receipt.layout.get("model"),
+        Some(&LayoutEntry::Single("en_US-lessac-medium.onnx".into()))
+    );
+    assert_eq!(
+        en_receipt.layout.get("tokens"),
+        Some(&LayoutEntry::Single("tokens.txt".into()))
+    );
+    assert_eq!(
+        en_receipt.layout.get("lexicon"),
+        Some(&LayoutEntry::Single("lexicon-en-us.txt".into()))
+    );
+    kiki_dive_runtime::models::voice::sherpa_tts::resolve_tts_recipe(&en_receipt, &BTreeMap::new())
+        .expect("merged English Piper receipt resolves cleanly");
+
+    // 5. Pre-existing legacy `huayan` receipt on disk remains visible in inventory (never deleted)
+    //    without blocking other installed packages.
+    let legacy_pkg = pkg("sherpa:piper-zh_CN-huayan-medium", "vits-piper-zh_CN-huayan-medium", "default");
+    let mut legacy_receipt = fake_receipt(&huayan_dir, &legacy_pkg);
+    legacy_receipt.engine = "sherpa".to_owned();
+    legacy_receipt.kind = CatalogEntryKind::Tts;
+    legacy_receipt.layout = BTreeMap::from([
+        ("model".to_owned(), LayoutEntry::Single("zh_CN-huayan-medium.onnx".into())),
+        ("config".to_owned(), LayoutEntry::Single("zh_CN-huayan-medium.onnx.json".into())),
+        ("tokens".to_owned(), LayoutEntry::Single("tokens.txt".into())),
+        ("espeak".to_owned(), LayoutEntry::Single("espeak-ng-data".into())),
+    ]);
+    write_receipt_atomic(&config, &legacy_receipt).expect("persist pre-existing legacy receipt");
+
+    let inv = manager.list_inventory(sample_state());
+    assert!(inv.installed.iter().any(|r| r.package == legacy_pkg));
+    assert!(inv.installed.iter().any(|r| r.package == en_receipt.package));
+
+    // 6. R2 T3 closure: in a multi-weight directory containing both pinyin `chaowen` and legacy
+    //    espeak `huayan`, explicitly choosing `model = zh_CN-huayan-medium.onnx` without setting
+    //    `config` must pair with `huayan`'s own `.onnx.json` and fail with `unsupported_package`
+    //    (writing NO receipt), while explicitly choosing `chaowen` succeeds with `chaowen`'s
+    //    sidecar. Even a manually forged receipt pairing `huayan.onnx` + `chaowen.onnx.json` must
+    //    be rejected by `sherpa_tts::resolve_tts_recipe` under both default and `recipe=vits`.
+    let dual_dir = tmp.path().join("dual-piper-weights");
+    fs::create_dir_all(&dual_dir).unwrap();
+    fs::write(dual_dir.join("zh_CN-chaowen-medium.onnx"), b"stub-chaowen").unwrap();
+    fs::write(
+        dual_dir.join("zh_CN-chaowen-medium.onnx.json"),
+        r#"{"audio":{"sample_rate":22050},"phoneme_type":"pinyin"}"#,
+    )
+    .unwrap();
+    fs::write(dual_dir.join("zh_CN-huayan-medium.onnx"), b"stub-huayan").unwrap();
+    fs::write(
+        dual_dir.join("zh_CN-huayan-medium.onnx.json"),
+        r#"{"audio":{"sample_rate":22050},"espeak":{"voice":"cmn"},"phoneme_type":"espeak"}"#,
+    )
+    .unwrap();
+    fs::write(dual_dir.join("tokens.txt"), "a 1\n").unwrap();
+    fs::write(dual_dir.join("lexicon.txt"), "你好 ni3 hao3\n").unwrap();
+
+    let count_before = manager.list_inventory(sample_state()).installed.len();
+    let mut pick_huayan = link_request("imp-dual-huayan", &dual_dir);
+    pick_huayan.layout = Some(BTreeMap::from([(
+        "model".to_owned(),
+        LayoutEntry::Single("zh_CN-huayan-medium.onnx".to_owned()),
+    )]));
+    let dual_err = manager
+        .import_local(pick_huayan)
+        .await
+        .expect_err("explicitly selecting huayan in multi-weight dir must be rejected");
+    assert_eq!(dual_err.code, "unsupported_package");
+    assert_eq!(
+        manager.list_inventory(sample_state()).installed.len(),
+        count_before,
+        "rejected multi-weight huayan import must not write any receipt"
+    );
+
+    let forged_pkg = pkg("local:forged-huayan-chaowen", "v1", "local");
+    let mut forged = fake_receipt(&dual_dir, &forged_pkg);
+    forged.engine = "sherpa".to_owned();
+    forged.kind = CatalogEntryKind::Tts;
+    forged.layout = BTreeMap::from([
+        ("model".to_owned(), LayoutEntry::Single("zh_CN-huayan-medium.onnx".into())),
+        ("config".to_owned(), LayoutEntry::Single("zh_CN-chaowen-medium.onnx.json".into())),
+        ("tokens".to_owned(), LayoutEntry::Single("tokens.txt".into())),
+        ("lexicon".to_owned(), LayoutEntry::Single("lexicon.txt".into())),
+    ]);
+    assert!(
+        kiki_dive_runtime::models::voice::sherpa_tts::resolve_tts_recipe(&forged, &BTreeMap::new()).is_err(),
+        "forged receipt pairing huayan.onnx with chaowen.onnx.json must still inspect huayan.onnx.json"
+    );
+    assert!(
+        kiki_dive_runtime::models::voice::sherpa_tts::resolve_tts_recipe(
+            &forged,
+            &BTreeMap::from([("recipe".to_owned(), serde_json::json!("vits"))]),
+        )
+        .is_err(),
+        "recipe=vits alias must not bypass huayan.onnx.json check on forged receipt"
+    );
+
+    let mut pick_chaowen = link_request("imp-dual-chaowen", &dual_dir);
+    pick_chaowen.layout = Some(BTreeMap::from([(
+        "model".to_owned(),
+        LayoutEntry::Single("zh_CN-chaowen-medium.onnx".to_owned()),
+    )]));
+    let dual_ok = manager
+        .import_local(pick_chaowen)
+        .await
+        .expect("explicitly selecting chaowen in multi-weight dir must succeed");
+    assert!(!dual_ok.needs_mapping);
+    let dual_receipt = dual_ok.receipt.expect("chaowen receipt");
+    assert_eq!(
+        dual_receipt.layout.get("model"),
+        Some(&LayoutEntry::Single("zh_CN-chaowen-medium.onnx".into()))
+    );
+    assert_eq!(
+        dual_receipt.layout.get("config"),
+        Some(&LayoutEntry::Single("zh_CN-chaowen-medium.onnx.json".into()))
+    );
+    kiki_dive_runtime::models::voice::sherpa_tts::resolve_tts_recipe(&dual_receipt, &BTreeMap::new())
+        .expect("chaowen receipt from multi-weight dir resolves cleanly");
+}
+
+/// Real official archive E2E test (silent, zero GUI). Ignored by default because it requires the
+/// three downloaded `k2-fsa/sherpa-onnx` `.tar.bz2` archives (`W1_REAL_ARCHIVES_DIR`).
+#[tokio::test]
+#[ignore = "requires W1_REAL_ARCHIVES_DIR with official sherpa-onnx tts-models archives"]
+async fn split_lexicon_real_official_archives_end_to_end() {
+    use kiki_dive_contract::{TtsBackendKind, TtsResponseFormat};
+    use kiki_dive_contract::voice_hub::{
+        ArchiveKind, VoiceBinding, VoiceHostKind, VoiceScope, VoiceSlot, VoiceSlotPhase,
+    };
+    use kiki_dive_runtime::models::{
+        Ctx,
+        tts::TtsSynthesisRequest,
+        voice::runtime::VoiceRuntime,
+    };
+    use futures::StreamExt;
+    use kiki_desktop_core::{
+        commands::DesktopAppState,
+        voice_commands::{
+            SpeechOutputSource, import_local_voice_model_impl, set_speech_output_source_impl,
+        },
+        voice_models::extract_archive_safe,
+    };
+
+    let archives_dir = std::path::PathBuf::from(
+        std::env::var_os("W1_REAL_ARCHIVES_DIR")
+            .expect("set W1_REAL_ARCHIVES_DIR to directory containing official .tar.bz2 archives"),
+    );
+    let out_dir = std::env::var_os("W1_REAL_OUT_DIR").map(std::path::PathBuf::from);
+    if let Some(dir) = &out_dir {
+        fs::create_dir_all(dir).unwrap();
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let config_dir = tmp.path().join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    let mut app = DesktopAppState::with_config_dir(config_dir.clone());
+    app.auto_spawn_embedded_daemon = false;
+
+    for (archive_stem, expected_family, expected_model) in [
+        (
+            "vits-piper-zh_CN-chaowen-medium",
+            "vits_piper",
+            "zh_CN-chaowen-medium.onnx",
+        ),
+        (
+            "vits-piper-zh_CN-xiao_ya-medium",
+            "vits_piper",
+            "zh_CN-xiao_ya-medium.onnx",
+        ),
+        ("kokoro-multi-lang-v1_1", "kokoro", "model.onnx"),
+    ] {
+        let archive = archives_dir.join(format!("{archive_stem}.tar.bz2"));
+        let extracted = tmp.path().join("extracted").join(archive_stem);
+        let stats = extract_archive_safe(&archive, ArchiveKind::TarBz2, &extracted)
+            .expect("extract official archive");
+        assert!(stats.top_level_stripped);
+
+        // Local import MUST succeed cleanly on the unmodified extracted official archive and
+        // produce a receipt usable VERBATIM by VoiceRuntime::tts_adapter (no catalog override!).
+        let imported = import_local_voice_model_impl(
+            &app,
+            None,
+            link_request(&format!("real-{archive_stem}"), &extracted),
+        )
+        .await
+        .expect("import official archive");
+        assert!(
+            !imported.needs_mapping,
+            "{archive_stem} needs_mapping=true: {:?}",
+            imported.missing_slots
+        );
+        assert_eq!(imported.detected_family.as_deref(), Some(expected_family));
+        let receipt = imported.receipt.expect("verbatim imported receipt");
+        assert_eq!(receipt.kind, CatalogEntryKind::Tts);
+        assert_eq!(
+            receipt.layout.get("model"),
+            Some(&LayoutEntry::Single(expected_model.into()))
+        );
+        assert!(!receipt.layout.contains_key("espeak"));
+
+        // Select the verbatim imported receipt through the real desktop no-daemon path.
+        let binding = VoiceBinding::Package {
+            package: receipt.package.clone(),
+            runtime: None,
+            options: BTreeMap::new(),
+        };
+        let not_applied = set_speech_output_source_impl(
+            &app,
+            None,
+            SpeechOutputSource::VoiceHub {
+                binding: binding.clone(),
+            },
+        )
+        .await
+        .expect("select verbatim imported receipt");
+        assert!(not_applied.is_empty());
+
+        let (cfg, _, err) = app.load_config_checked();
+        assert_eq!(err, None);
+        let rt = VoiceRuntime::new_with_power(
+            config_dir.clone(),
+            &cfg.voice,
+            VoiceHostKind::Embedded,
+            true,
+        );
+        let tts_slot = rt
+            .snapshot()
+            .bindings
+            .into_iter()
+            .find(|s| s.scope == VoiceScope::All && s.slot == VoiceSlot::Tts)
+            .unwrap();
+        assert_eq!(tts_slot.phase, VoiceSlotPhase::Active);
+        assert_eq!(tts_slot.error, None);
+
+        let prompts: &[(&str, &str)] = if archive_stem.contains("kokoro") {
+            &[
+                ("zh", "你好世界，今天天气很好。"),
+                ("en", "The quick brown fox jumps over the lazy dog."),
+                ("tech", "Please open RustCUA and Kiki Dive on Windows."),
+            ]
+        } else {
+            &[("zh", "你好世界，今天天气很好。")]
+        };
+
+        for (tag, text) in prompts {
+            let ctx = Ctx {
+                budget: None,
+                memory: Default::default(),
+                execution_mode: Default::default(),
+                command_origin: None,
+                session_id: format!("real-{archive_stem}-{tag}"),
+                generation_id: 1,
+                deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+                cancellation_token: Default::default(),
+            };
+            let profile = TtsSynthesisRequest {
+                backend: TtsBackendKind::VoiceHub,
+                endpoint: None,
+                model: "sherpa".to_owned(),
+                voice: String::new(),
+                format: TtsResponseFormat::Pcm,
+                verified_pcm_24k_stream: true,
+                max_audio_ms: 30_000,
+                max_response_bytes: 2_097_152,
+                local_only: true,
+            };
+            let mut stream = rt
+                .tts_adapter(VoiceScope::All)
+                .open(ctx, (*text).to_owned(), profile);
+            let mut samples = Vec::<i16>::new();
+            while let Some(chunk) = stream.next().await {
+                let pcm = chunk.expect("native sherpa-onnx synthesis chunk");
+                samples.extend(pcm);
+            }
+            assert!(
+                samples.len() > 12_000 && samples.iter().any(|&s| s != 0),
+                "{archive_stem} {tag}: unexpectedly short/silent PCM ({} samples)",
+                samples.len()
+            );
+            println!(
+                "REAL_E2E_OK archive={archive_stem} tag={tag} samples={} duration_s={:.2}",
+                samples.len(),
+                samples.len() as f64 / 24_000.0
+            );
+            if let Some(dir) = &out_dir {
+                let wav_path = dir.join(format!("r2-{archive_stem}-{tag}.wav"));
+                let wav = kiki_dive_runtime::models::voice::audio_norm::encode_pcm16_wav(&samples, 24_000)
+                    .expect("encode 24k PCM WAV");
+                fs::write(&wav_path, wav).unwrap();
+            }
+        }
+        rt.set_power_state(false, 2);
+    }
 }

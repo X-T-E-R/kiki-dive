@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use cua_contract::{ContentRect, Rect, StopReport};
+use divekit_contract::{ContentRect, Rect, StopReport};
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
@@ -42,7 +42,7 @@ use super::tools::{
     SkydiveToolExecutor, ToolCallAdmission, ToolCallTracker,
 };
 use super::transport::{SkydiveRtcTransport, TransportEvent, VideoPixelFormat};
-use super::{InboundAction, InboundProtocolEngine, SkydiveError, execute_ready_batch};
+use super::{InboundAction, InboundProtocolEngine, SkydiveError, execute_ready_batch_scoped};
 
 /// Default target video FPS for Skydive streaming (single source of truth).
 pub const DEFAULT_VIDEO_FPS: u32 = 15;
@@ -959,7 +959,7 @@ pub struct FrameBaseline {
 pub type SessionFuture<'a, T> =
     std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
-/// Desktop frame capture port injected by the host (`rust-cua`).
+/// Desktop frame capture port injected by the host (`kikidive`).
 pub trait FrameSource: Send + Sync {
     /// Captures an authoritative execution baseline (`CoreIpcRequest::Observe`),
     /// advancing E1's `local_observation_id`.
@@ -1707,8 +1707,10 @@ pub async fn run_decoupled_session(
                     ingress_media_epoch,
                     received_at,
                 } => {
+                    // Observe batches still need per-command ACKs, including mixed Inspect/write batches.
+                    let observe_only = exec_operator_guard.as_ref().is_some_and(|g| g.observe_only);
                     if let Some(ref guard) = exec_operator_guard
-                        && guard.blocks_input()
+                        && !observe_only && guard.blocks_input()
                     {
                         let _ = dispatcher.release_held_inputs_in_place();
                         if let Some(ref rec) = exec_recorder {
@@ -1780,11 +1782,12 @@ pub async fn run_decoupled_session(
                     let freshness_arg = exec_freshness
                         .as_deref()
                         .map(|f| (f, ingress_media_epoch));
-                    let mut batch = execute_ready_batch(
+                    let mut batch = execute_ready_batch_scoped(
                         &mut dispatcher,
                         &ready,
                         safety_blocked,
                         freshness_arg,
+                        observe_only,
                     );
                     let dispatch_ms =
                         u64::try_from(dispatch_started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -3428,7 +3431,7 @@ mod tests {
     #[tokio::test]
     async fn p0_slow_passive_capture_never_blocks_ordered_command_acks() {
         use std::sync::atomic::AtomicU64;
-        use cua_contract::{
+        use divekit_contract::{
             BatchCleanup, BatchReceipt, CoreAction, ExecutionEpoch, ExecutionReceipt, HeldInputs,
             StepOutcome, StepReceipt,
         };
@@ -3470,7 +3473,7 @@ mod tests {
                 }
                 let mut held = HeldInputs::default();
                 if !steps.iter().any(|s| matches!(s, CoreAction::MouseUp { .. })) {
-                    held.buttons.push(cua_contract::MouseButton::Left);
+                    held.buttons.push(divekit_contract::MouseButton::Left);
                     held.keys = vec!["Win".into(), "RWin".into(), "Alt".into()];
                 }
                 let step_count = steps.len();
@@ -3704,7 +3707,7 @@ mod tests {
         assert!(batches[2].iter().any(|s| matches!(s, CoreAction::MouseUp { .. })));
         assert_eq!(batches[1].len(), 8);
         let points: Vec<_> = batches[1].chunks_exact(2).map(|pair| match pair {
-            [CoreAction::Move { target: cua_contract::Target::Point(p) }, CoreAction::WaitMs(16)] => {
+            [CoreAction::Move { target: divekit_contract::Target::Point(p) }, CoreAction::WaitMs(16)] => {
                 p.to_pixel(Rect { x: 0, y: 0, width: 1280, height: 720 }).unwrap()
             }
             other => panic!("expected sampled point and configured settle: {other:?}"),
@@ -3731,7 +3734,7 @@ mod tests {
     #[tokio::test]
     async fn decoupled_session_handles_history_attachments_and_media_freshness_gating() {
         use std::sync::atomic::AtomicU64;
-        use cua_contract::{CoreAction, ExecutionEpoch};
+        use divekit_contract::{CoreAction, ExecutionEpoch};
         use crate::contracts::{E1ActionReceipt, E1ActionStatus};
         use crate::skydive::dispatcher::{DispatcherConfig, E1ControlSink, FailClosedConfirmation};
         use crate::skydive::state_store::SkydiveStateStore;
@@ -4070,7 +4073,7 @@ mod tests {
 
     #[tokio::test]
     async fn media_freshness_rejects_none_ingress_retroactive_frame_and_mid_batch_sleep_stall() {
-        use cua_contract::{CoreAction, ExecutionEpoch};
+        use divekit_contract::{CoreAction, ExecutionEpoch};
         use crate::contracts::{E1ActionReceipt, E1ActionStatus};
         use crate::skydive::dispatcher::{
             DispatcherConfig, E1ControlSink, FailClosedConfirmation, SleepModel,
@@ -4452,7 +4455,7 @@ mod tests {
         use crate::contracts::{E1ActionReceipt, E1ActionStatus};
         use crate::skydive::dispatcher::{DispatcherConfig, E1ControlSink, FailClosedConfirmation};
         use crate::skydive::transport::{RtcTrackSelection, TransportFuture, TransportStats};
-        use cua_contract::{CoreAction, ExecutionEpoch};
+        use divekit_contract::{CoreAction, ExecutionEpoch};
 
         struct NoopSink;
         impl E1ControlSink for NoopSink {
@@ -4692,7 +4695,7 @@ mod tests {
 
     mod p2_2_close {
         use super::*;
-        use cua_contract::{CoreAction, ExecutionEpoch};
+        use divekit_contract::{CoreAction, ExecutionEpoch};
         use crate::contracts::{E1ActionReceipt, E1ActionStatus};
         use crate::skydive::SkydiveStateStore;
         use crate::skydive::dispatcher::{DispatcherConfig, E1ControlSink, FailClosedConfirmation};

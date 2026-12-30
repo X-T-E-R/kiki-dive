@@ -15,6 +15,8 @@
  *   - Fails honestly with `device_runtime_not_mounted` when no live Rust transport is attached
  */
 
+import { defaultScrollCenter } from './coordinates.mjs';
+
 export const DEVICE_IPC_PROTOCOL_VERSION = 1;
 
 export const LIFECYCLE_OPS = Object.freeze([
@@ -451,6 +453,7 @@ export function decodeObservedFrame(raw) {
     pointer,
     active_window_title: typeof body.active_window_title === 'string' ? body.active_window_title : null,
     applied_overlay: typeof body.applied_overlay === 'string' ? body.applied_overlay : null,
+    accessibility: body.accessibility ?? null,
   };
 }
 
@@ -532,9 +535,13 @@ const TOOL_COORD_MODE_TO_RUST = Object.freeze({
  * Convert tool/panel coordinateMode string to Rust `CoordinateMode` serde variant
  * (`crates/cua-devices/src/model.rs:450-457` uses `snake_case`: `normalized1000`, `normalized01`).
  */
-export function toRustCoordinateMode(mode) {
+export function toRustCoordinateMode(mode, { zoomRelative, cropped } = {}) {
   const raw = typeof mode === 'string' ? mode.trim().toLowerCase() : '';
-  return TOOL_COORD_MODE_TO_RUST[raw] || 'normalized1000';
+  const wire = TOOL_COORD_MODE_TO_RUST[raw || 'normalized_1000'];
+  if (!wire) throw new DeviceIpcError('invalid_actions', `Unsupported coordinate mode: ${raw}`);
+  if (zoomRelative && wire === 'target_pixels') return 'crop_pixels';
+  if (cropped && !zoomRelative && wire.startsWith('normalized')) return `target_${wire}`;
+  return wire;
 }
 
 export function toRustMediaKind(codec) {
@@ -598,14 +605,12 @@ export function encodeObserveOptionsToRust({
   if (roi && typeof roi === 'object') {
     const rw = Math.round(Number(roi.width));
     const rh = Math.round(Number(roi.height));
-    if (Number.isFinite(rw) && rw > 0 && Number.isFinite(rh) && rh > 0) {
-      opts.roi = {
-        x: Math.round(Number(roi.x) || 0),
-        y: Math.round(Number(roi.y) || 0),
-        width: rw,
-        height: rh,
-      };
+    const x = Math.round(Number(roi.x ?? 0));
+    const y = Math.round(Number(roi.y ?? 0));
+    if (![x, y, rw, rh].every(Number.isFinite) || rw <= 0 || rh <= 0) {
+      throw new DeviceIpcError('invalid_zoom_bounds', 'ROI requires finite coordinates and positive dimensions.');
     }
+    opts.roi = { x, y, width: rw, height: rh };
   }
   return opts;
 }
@@ -666,24 +671,6 @@ function normalizeKeyArray(raw) {
     return raw.split('+').map(normalizeKeyName).filter(Boolean);
   }
   return [];
-}
-
-function defaultScrollCenter({ coordinateMode = 'normalized_1000', logicalSize = null, imageSize = null } = {}) {
-  const mode = toRustCoordinateMode(coordinateMode);
-  if (mode === 'normalized01') return [0.5, 0.5];
-  if (mode === 'target_pixels') {
-    const w = Number(logicalSize?.width);
-    const h = Number(logicalSize?.height);
-    if (Number.isFinite(w) && w > 0 && Number.isFinite(h) && h > 0) return [w / 2, h / 2];
-    return [0, 0];
-  }
-  if (mode === 'image_pixels') {
-    const w = Number(imageSize?.width ?? logicalSize?.width);
-    const h = Number(imageSize?.height ?? logicalSize?.height);
-    if (Number.isFinite(w) && w > 0 && Number.isFinite(h) && h > 0) return [w / 2, h / 2];
-    return [0, 0];
-  }
-  return [500, 500];
 }
 
 /**
@@ -768,7 +755,11 @@ export function encodeActionStepsToRust(actions, coordContext = {}) {
         break;
       }
       case 'scroll': {
-        const [defX, defY] = defaultScrollCenter(coordContext);
+        const rustMode = toRustCoordinateMode(coordContext.coordinateMode, {
+          zoomRelative: Boolean(coordContext.zoomRelative),
+          cropped: Boolean(coordContext.cropped),
+        });
+        const [defX, defY] = defaultScrollCenter(rustMode, coordContext);
         const x = a.x !== undefined && a.x !== null ? Number(a.x) : defX;
         const y = a.y !== undefined && a.y !== null ? Number(a.y) : defY;
         const dx = Number(a.delta_x ?? a.deltaX ?? 0);

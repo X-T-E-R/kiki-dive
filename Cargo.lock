@@ -1412,23 +1412,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cua-a11y"
-version = "0.1.0"
-dependencies = [
- "cua-contract",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tracing",
- "windows 0.101.0",
- "windows-core 0.101.0",
- "xa11y-core",
- "xa11y-linux",
- "xa11y-macos",
- "xa11y-windows",
-]
-
-[[package]]
 name = "cua-brain"
 version = "0.1.0"
 dependencies = [
@@ -1436,10 +1419,11 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "cosmic-text",
- "cua-contract",
+ "divekit-contract",
  "fast_image_resize",
  "futures",
  "image",
+ "kiki-dive-contract",
  "libloading",
  "openh264",
  "opus",
@@ -1473,7 +1457,7 @@ dependencies = [
 name = "cua-browser"
 version = "0.1.0"
 dependencies = [
- "cua-contract",
+ "divekit-contract",
  "serde",
  "serde_json",
  "tempfile",
@@ -1486,99 +1470,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "cua-contract"
-version = "0.1.0"
-dependencies = [
- "rmp-serde",
- "schemars",
- "serde",
- "serde_bytes",
- "serde_json",
- "thiserror 2.0.21",
- "uuid",
-]
-
-[[package]]
-name = "cua-devices"
-version = "0.1.0"
-dependencies = [
- "base64 0.23.1",
- "cua-contract",
- "cua-devices-android",
- "cua-devices-remote",
- "cua-screen-wire",
- "deskdive",
- "fast_image_resize",
- "futures",
- "image",
- "jpeg-encoder",
- "parking_lot",
- "rmp-serde",
- "serde",
- "serde_bytes",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "toml_edit 0.25.22+spec-1.1.0",
- "tracing",
- "uuid",
- "xxhash-rust",
- "zeroize",
-]
-
-[[package]]
-name = "cua-devices-android"
-version = "0.1.0"
-dependencies = [
- "fastrand",
- "image",
- "openh264",
- "roxmltree",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "tracing",
- "uuid",
- "windows-sys 0.101.0",
- "yuv",
-]
-
-[[package]]
-name = "cua-devices-remote"
-version = "0.1.0"
-dependencies = [
- "base64 0.23.1",
- "cipher 0.5.3",
- "cua-contract",
- "des",
- "deskdive",
- "flate2",
- "futures",
- "image",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "tracing",
- "windows-sys 0.101.0",
- "zeroize",
-]
-
-[[package]]
 name = "cua-hud-overlay"
 version = "0.1.0"
 dependencies = [
  "cosmic-text",
- "cua-contract",
+ "divekit-contract",
  "image",
+ "kiki-dive-contract",
  "serde",
  "serde_json",
  "tempfile",
@@ -1589,37 +1487,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cua-kiki-bridge"
-version = "0.1.0"
-dependencies = [
- "base64 0.23.1",
- "cua-contract",
- "deskdive",
- "futures",
- "image",
- "rmp-serde",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "cua-screen-wire"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_bytes",
- "serde_json",
- "thiserror 2.0.21",
- "uuid",
-]
-
-[[package]]
 name = "cua-targets"
 version = "0.1.0"
 dependencies = [
@@ -1627,14 +1494,14 @@ dependencies = [
  "base64 0.23.1",
  "cua-brain",
  "cua-browser",
- "cua-contract",
- "cua-devices",
- "cua-devices-remote",
- "fast_image_resize",
+ "divekit-contract",
+ "divekit-devices",
+ "divekit-devices-android",
+ "divekit-devices-remote",
+ "divekit-frame",
  "futures",
  "http",
  "image",
- "jpeg-encoder",
  "reqwest 0.12.28",
  "rmcp",
  "serde",
@@ -1647,25 +1514,6 @@ dependencies = [
  "url",
  "uuid",
  "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "cua-testkit"
-version = "0.1.0"
-dependencies = [
- "clap",
- "cua-a11y",
- "cua-contract",
- "deskdive",
- "image",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "windows 0.101.0",
- "windows-core 0.101.0",
 ]
 
 [[package]]
@@ -1840,72 +1688,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "deskdive"
-version = "0.4.1"
-dependencies = [
- "base64 0.23.1",
- "bitflags 2.13.2",
- "cc",
- "clap",
- "core-graphics",
- "cosmic-text",
- "cpal",
- "crossterm",
- "csv",
- "cua-a11y",
- "cua-brain",
- "cua-browser",
- "cua-contract",
- "cua-hud-overlay",
- "fast_image_resize",
- "foreign-types",
- "futures",
- "hound",
- "image",
- "jpeg-encoder",
- "libc",
- "piper-phonemize-sys",
- "ratatui",
- "reis",
- "reqwest 0.12.28",
- "rmcp",
- "rmp-serde",
- "rusqlite",
- "rustls",
- "schemars",
- "serde",
- "serde_bytes",
- "serde_json",
- "sha2 0.10.9",
- "sherpa-onnx",
- "sys-locale",
- "tempfile",
- "thiserror 2.0.21",
- "tiny-skia",
- "tokio",
- "tokio-rustls",
- "tokio-tungstenite 0.30.0",
- "tokio-util",
- "toml 1.2.3+spec-1.1.0",
- "toml_edit 0.25.22+spec-1.1.0",
- "tracing",
- "tracing-subscriber",
- "unicode-segmentation",
- "unicode-width",
- "url",
- "uuid",
- "wayland-backend",
- "wayland-client",
- "wayland-protocols",
- "wayland-scanner",
- "windows 0.101.0",
- "windows-sys 0.101.0",
- "x11rb",
- "xxhash-rust",
- "zbus 6.7.0",
-]
-
-[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1971,6 +1753,219 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "divekit-a11y"
+version = "0.1.0"
+source = "git+https://github.com/X-T-E-R/divekit?rev=c6c83bfb6c9e8960477cb541b677f6527726f4f1#c6c83bfb6c9e8960477cb541b677f6527726f4f1"
+dependencies = [
+ "divekit-contract",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
+ "xa11y-core",
+ "xa11y-linux",
+ "xa11y-macos",
+ "xa11y-windows",
+]
+
+[[package]]
+name = "divekit-contract"
+version = "0.1.0"
+source = "git+https://github.com/X-T-E-R/divekit?rev=c6c83bfb6c9e8960477cb541b677f6527726f4f1#c6c83bfb6c9e8960477cb541b677f6527726f4f1"
+dependencies = [
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
+name = "divekit-core"
+version = "0.1.0"
+source = "git+https://github.com/X-T-E-R/divekit?rev=c6c83bfb6c9e8960477cb541b677f6527726f4f1#c6c83bfb6c9e8960477cb541b677f6527726f4f1"
+dependencies = [
+ "divekit-contract",
+ "divekit-frame",
+ "divekit-screen-wire",
+ "futures",
+ "parking_lot",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "uuid",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "divekit-desktop"
+version = "0.1.0"
+source = "git+https://github.com/X-T-E-R/divekit?rev=c6c83bfb6c9e8960477cb541b677f6527726f4f1#c6c83bfb6c9e8960477cb541b677f6527726f4f1"
+dependencies = [
+ "cc",
+ "core-graphics",
+ "divekit-a11y",
+ "divekit-contract",
+ "divekit-frame",
+ "divekit-local-ipc",
+ "foreign-types",
+ "futures",
+ "image",
+ "libc",
+ "rmp-serde",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tiny-skia",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
+ "wayland-client",
+ "wayland-protocols",
+ "windows-sys 0.101.0",
+ "x11rb",
+ "xxhash-rust",
+ "zbus 6.7.0",
+]
+
+[[package]]
+name = "divekit-devices"
+version = "0.1.0"
+source = "git+https://github.com/X-T-E-R/divekit?rev=c6c83bfb6c9e8960477cb541b677f6527726f4f1#c6c83bfb6c9e8960477cb541b677f6527726f4f1"
+dependencies = [
+ "base64 0.23.1",
+ "divekit-contract",
+ "divekit-core",
+ "divekit-desktop",
+ "divekit-devices-android",
+ "divekit-devices-remote",
+ "divekit-frame",
+ "divekit-local-ipc",
+ "divekit-screen-wire",
+ "divekit-tools",
+ "futures",
+ "image",
+ "parking_lot",
+ "rmp-serde",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "toml_edit 0.25.22+spec-1.1.0",
+ "tracing",
+ "uuid",
+ "xxhash-rust",
+ "zeroize",
+]
+
+[[package]]
+name = "divekit-devices-android"
+version = "0.1.0"
+source = "git+https://github.com/X-T-E-R/divekit?rev=c6c83bfb6c9e8960477cb541b677f6527726f4f1#c6c83bfb6c9e8960477cb541b677f6527726f4f1"
+dependencies = [
+ "fastrand",
+ "image",
+ "openh264",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "windows-sys 0.101.0",
+ "yuv",
+]
+
+[[package]]
+name = "divekit-devices-remote"
+version = "0.1.0"
+source = "git+https://github.com/X-T-E-R/divekit?rev=c6c83bfb6c9e8960477cb541b677f6527726f4f1#c6c83bfb6c9e8960477cb541b677f6527726f4f1"
+dependencies = [
+ "base64 0.23.1",
+ "cipher 0.5.3",
+ "des",
+ "divekit-contract",
+ "divekit-desktop",
+ "flate2",
+ "futures",
+ "image",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "windows-sys 0.101.0",
+ "zeroize",
+]
+
+[[package]]
+name = "divekit-frame"
+version = "0.1.0"
+source = "git+https://github.com/X-T-E-R/divekit?rev=c6c83bfb6c9e8960477cb541b677f6527726f4f1#c6c83bfb6c9e8960477cb541b677f6527726f4f1"
+dependencies = [
+ "divekit-contract",
+ "fast_image_resize",
+ "image",
+ "jpeg-encoder",
+ "rmp-serde",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "windows 0.101.0",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "divekit-local-ipc"
+version = "0.1.0"
+source = "git+https://github.com/X-T-E-R/divekit?rev=c6c83bfb6c9e8960477cb541b677f6527726f4f1#c6c83bfb6c9e8960477cb541b677f6527726f4f1"
+dependencies = [
+ "divekit-contract",
+ "rmp-serde",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "windows-sys 0.101.0",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "divekit-screen-wire"
+version = "0.1.0"
+source = "git+https://github.com/X-T-E-R/divekit?rev=c6c83bfb6c9e8960477cb541b677f6527726f4f1#c6c83bfb6c9e8960477cb541b677f6527726f4f1"
+dependencies = [
+ "serde",
+ "serde_bytes",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
+name = "divekit-tools"
+version = "0.1.0"
+source = "git+https://github.com/X-T-E-R/divekit?rev=c6c83bfb6c9e8960477cb541b677f6527726f4f1#c6c83bfb6c9e8960477cb541b677f6527726f4f1"
+dependencies = [
+ "divekit-contract",
+ "divekit-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3414,17 +3409,20 @@ dependencies = [
  "base64 0.23.1",
  "bzip2 0.5.2",
  "cua-brain",
- "cua-contract",
  "cua-hud-overlay",
  "cua-targets",
- "deskdive",
  "dirs",
+ "divekit-contract",
+ "divekit-desktop",
+ "divekit-devices",
  "flate2",
  "futures",
  "hf-hub",
  "image",
+ "kiki-dive-cli",
+ "kiki-dive-contract",
+ "kiki-dive-runtime",
  "reqwest 0.12.28",
- "rust-cua",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3447,9 +3445,12 @@ dependencies = [
 name = "kiki-dive"
 version = "0.6.0"
 dependencies = [
- "cua-contract",
- "deskdive",
+ "divekit-contract",
+ "divekit-desktop",
  "kiki-desktop-core",
+ "kiki-dive-cli",
+ "kiki-dive-contract",
+ "kiki-dive-runtime",
  "log",
  "nsh-base",
  "nsh-core",
@@ -3457,7 +3458,6 @@ dependencies = [
  "nsh-platform-macos",
  "nsh-platform-windows",
  "nsh-testing",
- "rust-cua",
  "serde",
  "serde_json",
  "tempfile",
@@ -3465,6 +3465,127 @@ dependencies = [
  "tracing",
  "windows-sys 0.101.0",
  "winresource",
+]
+
+[[package]]
+name = "kiki-dive-cli"
+version = "0.6.0"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "clap",
+ "cua-brain",
+ "cua-browser",
+ "cua-targets",
+ "divekit-contract",
+ "divekit-desktop",
+ "divekit-devices",
+ "divekit-devices-android",
+ "divekit-devices-remote",
+ "divekit-frame",
+ "divekit-local-ipc",
+ "fast_image_resize",
+ "futures",
+ "image",
+ "kiki-dive-contract",
+ "kiki-dive-runtime",
+ "kikidive-shim",
+ "openh264",
+ "reqwest 0.12.28",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "windows-capture",
+ "windows-sys 0.101.0",
+ "xxhash-rust",
+ "yuv",
+]
+
+[[package]]
+name = "kiki-dive-contract"
+version = "0.1.0"
+dependencies = [
+ "divekit-contract",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "kiki-dive-runtime"
+version = "0.4.1"
+dependencies = [
+ "base64 0.23.1",
+ "bitflags 2.13.2",
+ "cc",
+ "clap",
+ "core-graphics",
+ "cosmic-text",
+ "cpal",
+ "csv",
+ "cua-brain",
+ "cua-browser",
+ "cua-hud-overlay",
+ "divekit-contract",
+ "divekit-desktop",
+ "divekit-frame",
+ "divekit-local-ipc",
+ "divekit-tools",
+ "fast_image_resize",
+ "foreign-types",
+ "futures",
+ "hound",
+ "image",
+ "kiki-dive-contract",
+ "libc",
+ "reqwest 0.12.28",
+ "rmcp",
+ "rmp-serde",
+ "rusqlite",
+ "rustls",
+ "schemars",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "sha2 0.10.9",
+ "sherpa-onnx",
+ "sys-locale",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tiny-skia",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
+ "toml 1.2.3+spec-1.1.0",
+ "toml_edit 0.25.22+spec-1.1.0",
+ "tracing",
+ "tracing-subscriber",
+ "unicode-segmentation",
+ "unicode-width",
+ "url",
+ "uuid",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-scanner",
+ "windows 0.101.0",
+ "windows-sys 0.101.0",
+ "x11rb",
+ "xxhash-rust",
+ "zbus 6.7.0",
 ]
 
 [[package]]
@@ -4675,17 +4796,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "piper-phonemize-sys"
-version = "1.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "23ca67f5f232f3d02a71bafae6d04b2e521bae63ec24d3151a961fb9705830c9"
-dependencies = [
- "bzip2 0.4.4",
- "tar",
- "ureq 2.12.1",
-]
-
-[[package]]
 name = "pkcs8"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5343,19 +5453,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
-name = "reis"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b967ec6489a42067a20724f11987bb96178ea796873cbe1afd25fb93ee6f85f"
-dependencies = [
- "enumflags2",
- "futures-util",
- "log",
- "rustix",
- "tokio",
-]
-
-[[package]]
 name = "rend"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5645,47 +5742,6 @@ dependencies = [
  "hashlink",
  "libsqlite3-sys",
  "smallvec",
-]
-
-[[package]]
-name = "rust-cua"
-version = "0.6.0"
-dependencies = [
- "axum",
- "base64 0.23.1",
- "clap",
- "cua-brain",
- "cua-browser",
- "cua-contract",
- "cua-devices",
- "cua-devices-android",
- "cua-devices-remote",
- "cua-targets",
- "deskdive",
- "fast_image_resize",
- "futures",
- "image",
- "kikidive-shim",
- "openh264",
- "reqwest 0.12.28",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "subtle",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-tungstenite 0.30.0",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
- "url",
- "uuid",
- "windows-capture",
- "windows-sys 0.101.0",
- "xxhash-rust",
- "yuv",
 ]
 
 [[package]]
@@ -7669,7 +7725,6 @@ dependencies = [
  "wayland-backend",
  "wayland-client",
  "wayland-scanner",
- "wayland-server",
 ]
 
 [[package]]
@@ -7681,19 +7736,6 @@ dependencies = [
  "proc-macro2",
  "quick-xml",
  "quote",
-]
-
-[[package]]
-name = "wayland-server"
-version = "0.31.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0dde9c29be0f723a573977de51ee455bf3dfa03652730a74f9dd3b337e374d75"
-dependencies = [
- "bitflags 2.13.2",
- "downcast-rs",
- "rustix",
- "wayland-backend",
- "wayland-scanner",
 ]
 
 [[package]]
@@ -8477,6 +8519,7 @@ dependencies = [
 [[package]]
 name = "xa11y-core"
 version = "0.16.4"
+source = "git+https://github.com/X-T-E-R/divekit?rev=c6c83bfb6c9e8960477cb541b677f6527726f4f1#c6c83bfb6c9e8960477cb541b677f6527726f4f1"
 dependencies = [
  "png",
  "serde",
@@ -8488,6 +8531,7 @@ dependencies = [
 [[package]]
 name = "xa11y-linux"
 version = "0.16.4"
+source = "git+https://github.com/X-T-E-R/divekit?rev=c6c83bfb6c9e8960477cb541b677f6527726f4f1#c6c83bfb6c9e8960477cb541b677f6527726f4f1"
 dependencies = [
  "async-io",
  "evdev",
@@ -8501,7 +8545,6 @@ dependencies = [
  "serde_json",
  "wayland-client",
  "wayland-protocols",
- "wayland-server",
  "x11rb",
  "xa11y-core",
  "xkbcommon",
@@ -8511,6 +8554,7 @@ dependencies = [
 [[package]]
 name = "xa11y-macos"
 version = "0.16.4"
+source = "git+https://github.com/X-T-E-R/divekit?rev=c6c83bfb6c9e8960477cb541b677f6527726f4f1#c6c83bfb6c9e8960477cb541b677f6527726f4f1"
 dependencies = [
  "cc",
  "core-foundation",
@@ -8523,6 +8567,7 @@ dependencies = [
 [[package]]
 name = "xa11y-windows"
 version = "0.16.4"
+source = "git+https://github.com/X-T-E-R/divekit?rev=c6c83bfb6c9e8960477cb541b677f6527726f4f1#c6c83bfb6c9e8960477cb541b677f6527726f4f1"
 dependencies = [
  "rayon",
  "serde_json",

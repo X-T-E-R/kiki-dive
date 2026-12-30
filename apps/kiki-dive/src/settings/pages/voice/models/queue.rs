@@ -1,6 +1,6 @@
 //! The downloads at work, stopped or failed.
 
-use cua_contract::voice_hub::{DownloadJob, DownloadJobPhase};
+use kiki_dive_contract::voice_hub::{DownloadJob, DownloadJobPhase};
 use nsh_core::prelude::*;
 
 use super::{

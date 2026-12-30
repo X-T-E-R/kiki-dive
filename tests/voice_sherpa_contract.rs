@@ -11,29 +11,29 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     CatalogEntryKind, InputCapability, InstalledPackageReceipt, LayoutEntry, ModelCapabilities,
     OutputCapability, PackageOwnership, PackageRef, SetVoiceResidencyRequest, VerificationLevel,
     VoiceBinding, VoiceHostKind, VoiceResidencyAction, VoiceScope, VoiceSlot, VoiceSlotState,
 };
-use cua_contract::{TtsBackendKind, TtsResponseFormat};
-use deskdive::config::{MemoryConfig, VoiceConfig};
-use deskdive::control::ExecutionMode;
-use deskdive::models::tts::TtsSynthesisRequest;
-use deskdive::models::voice::receipts::{PackageLeaseLock, write_receipt_atomic};
-use deskdive::models::voice::runtime::VoiceRuntime;
-use deskdive::models::voice::sherpa_asr::{
+use kiki_dive_contract::{TtsBackendKind, TtsResponseFormat};
+use kiki_dive_runtime::config::{MemoryConfig, VoiceConfig};
+use kiki_dive_runtime::control::ExecutionMode;
+use kiki_dive_runtime::models::tts::TtsSynthesisRequest;
+use kiki_dive_runtime::models::voice::receipts::{PackageLeaseLock, write_receipt_atomic};
+use kiki_dive_runtime::models::voice::runtime::VoiceRuntime;
+use kiki_dive_runtime::models::voice::sherpa_asr::{
     AsrBackend, AsrModelFamily, CAPTURE_SAMPLE_RATE, EndpointMode, SILERO_WINDOW_SAMPLES,
     UtteranceTracker, VadTuning, build_offline_recognizer_config, build_online_recognizer_config,
     build_vad_config, engine_probe as asr_probe, infer_asr_family, open_sherpa_asr,
     parse_endpoint_mode, resolve_silero_vad_path,
 };
-use deskdive::models::voice::sherpa_tts::{
-    PiperPhonemizer, TtsBackend, TtsRecipeKind, build_offline_tts_config,
-    engine_probe as tts_probe, normalize_piper_lang, open_sherpa_tts, output_sample_limit,
-    resolve_tts_recipe, split_short_sentences,
+use kiki_dive_runtime::models::voice::sherpa_tts::{
+    TtsBackend, TtsRecipeKind, build_offline_tts_config, engine_probe as tts_probe,
+    load_ascii_lexicon_words, open_sherpa_tts, output_sample_limit, resolve_tts_recipe,
+    rewrite_oov_english_words, split_short_sentences,
 };
-use deskdive::models::{Ctx, ModelError, Output, Pcm, SpeechEvent, SpeechRevision, UtteranceId};
+use kiki_dive_runtime::models::{Ctx, ModelError, Output, Pcm, SpeechEvent, SpeechRevision, UtteranceId};
 use futures::{StreamExt, stream};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -1043,7 +1043,6 @@ fn tts_recipe_builders_map_melo_kokoro_piper() {
     );
     let recipe = resolve_tts_recipe(&melo, &BTreeMap::new()).unwrap();
     assert_eq!(recipe.kind, TtsRecipeKind::MeloVits);
-    assert!(recipe.espeak_ng_data_dir.is_none());
     let config = build_offline_tts_config(&melo, &BTreeMap::new()).unwrap();
     let vits = &config.model.vits;
     assert!(vits.model.as_deref().unwrap().ends_with("vits-icefall-zh.onnx"));
@@ -1195,56 +1194,89 @@ fn tts_recipe_builders_map_melo_kokoro_piper() {
         TtsRecipeKind::Kokoro
     );
 
-    // ── Piper: VITS model + tokens + espeak-ng-data directory (layout role). ──
-    let piper_root = tmp.mkdir("piper");
-    let espeak_dir = tmp.mkdir("piper/espeak-ng-data");
+    // ── Piper: zero-GPL lexicon-backed VITS (model + tokens + single lexicon + rule FSTs). ──
+    let piper_root = tmp.mkdir("piper-chaowen");
     let piper = make_receipt(
         &piper_root,
-        "sherpa:piper-zh-huayan",
-        "Piper Zh Huayan",
+        "sherpa:piper-zh_CN-chaowen-medium",
+        "Piper Zh Chaowen",
         CatalogEntryKind::Tts,
         layout(&[
-            ("model", "zh_CN-huayan-medium.onnx"),
+            ("model", "zh_CN-chaowen-medium.onnx"),
             ("tokens", "tokens.txt"),
-            ("espeak_ng_data", "espeak-ng-data"),
+            ("lexicon", "lexicon.txt"),
+            ("phone", "phone.fst"),
+            ("date", "date.fst"),
+            ("number", "number.fst"),
         ]),
         None,
     );
     let recipe = resolve_tts_recipe(&piper, &opts(&[("lang", json!("zh"))])).unwrap();
     assert_eq!(recipe.kind, TtsRecipeKind::Piper);
-    assert_eq!(recipe.espeak_ng_data_dir.as_deref(), Some(espeak_dir.as_path()));
     assert_eq!(recipe.lang_hint.as_deref(), Some("zh"));
     let config = recipe.config;
     let vits = &config.model.vits;
-    assert!(vits.model.as_deref().unwrap().ends_with("zh_CN-huayan-medium.onnx"));
+    assert!(vits.model.as_deref().unwrap().ends_with("zh_CN-chaowen-medium.onnx"));
     assert!(vits.tokens.as_deref().unwrap().ends_with("tokens.txt"));
-    assert!(vits.lexicon.is_none());
+    let piper_lex = vits.lexicon.as_deref().unwrap();
+    assert!(!piper_lex.contains(','), "Piper VITS takes one lexicon path: {piper_lex}");
+    assert!(piper_lex.ends_with("lexicon.txt"), "{piper_lex}");
     assert!(vits.data_dir.is_none());
+    assert!(vits.dict_dir.is_none());
+    assert_eq!(vits.noise_scale, 0.667);
+    assert_eq!(vits.noise_scale_w, 0.8);
     assert_eq!(vits.length_scale, 1.0);
     assert!(config.model.kokoro.model.is_none());
+    assert_eq!(fst_basenames(&config), vec!["phone.fst", "date.fst", "number.fst"]);
+    let labels: Vec<&str> = recipe.required_files.iter().map(|(label, _)| label.as_str()).collect();
+    assert!(labels.contains(&"model"));
+    assert!(labels.contains(&"tokens"));
+    assert!(labels.contains(&"lexicon"));
+    assert!(labels.contains(&"rule_fsts[0]"));
 
-    // Piper also accepts the conventional `<root>/espeak-ng-data` directory without a role.
-    let piper_conv_root = tmp.mkdir("piper-conv");
-    tmp.mkdir("piper-conv/espeak-ng-data");
-    let piper_conv = make_receipt(
-        &piper_conv_root,
+    // Lexicon-backed English Piper accepts a single lexicon selected via option when multiple exist.
+    let piper_en_root = tmp.mkdir("piper-en-lex");
+    let piper_en = make_receipt(
+        &piper_en_root,
         "sherpa:piper-en-lessac",
         "Piper En Lessac",
         CatalogEntryKind::Tts,
-        layout(&[("model", "en.onnx"), ("tokens", "tokens.txt")]),
+        layout(&[
+            ("model", "en_US-lessac-medium.onnx"),
+            ("tokens", "tokens.txt"),
+            ("lexicon_en_us", "lexicon-en-us.txt"),
+            ("lexicon_en_gb", "lexicon-en-gb.txt"),
+            ("rule_fsts", "english_tn.fst"),
+        ]),
         None,
     );
-    let recipe = resolve_tts_recipe(&piper_conv, &BTreeMap::new()).unwrap();
-    assert_eq!(recipe.kind, TtsRecipeKind::Piper);
-    assert_eq!(
-        recipe.espeak_ng_data_dir.as_deref(),
-        Some(tmp.path().join("piper-conv").join("espeak-ng-data").as_path())
+    let multi_err = resolve_tts_recipe(&piper_en, &BTreeMap::new()).unwrap_err();
+    assert!(
+        matches!(&multi_err, ModelError::Config(msg) if msg.contains("single lexicon")),
+        "unexpected error: {multi_err:?}"
     );
+    let recipe = resolve_tts_recipe(
+        &piper_en,
+        &opts(&[("lexicon", json!("lexicon-en-us.txt"))]),
+    )
+    .unwrap();
+    assert_eq!(recipe.kind, TtsRecipeKind::Piper);
+    assert!(
+        recipe
+            .config
+            .model
+            .vits
+            .lexicon
+            .as_deref()
+            .unwrap()
+            .ends_with("lexicon-en-us.txt")
+    );
+    assert_eq!(fst_basenames(&recipe.config), vec!["english_tn.fst"]);
 
-    // Explicit recipe option overrides identity inference.
+    // Explicit recipe option overrides identity inference while still binding the lexicon.
     let explicit = resolve_tts_recipe(
         &make_receipt(
-            &piper_conv_root,
+            &piper_en_root,
             "sherpa:neutral-voice",
             "Neutral Voice",
             CatalogEntryKind::Tts,
@@ -1255,11 +1287,20 @@ fn tts_recipe_builders_map_melo_kokoro_piper() {
     )
     .unwrap();
     assert_eq!(explicit.kind, TtsRecipeKind::Piper);
-    assert!(explicit.config.model.vits.lexicon.is_none());
+    assert!(
+        explicit
+            .config
+            .model
+            .vits
+            .lexicon
+            .as_deref()
+            .unwrap()
+            .ends_with("lex.txt")
+    );
 }
 
 #[tokio::test]
-async fn open_sherpa_tts_rejects_missing_files_bad_recipes_and_piper_without_espeak() {
+async fn open_sherpa_tts_rejects_missing_files_bad_recipes_and_legacy_espeak_piper() {
     let tmp = TempDir::new("tts-open");
     let runtime = test_runtime(&tmp);
     let profile = base_tts_profile();
@@ -1294,37 +1335,38 @@ async fn open_sherpa_tts_rejects_missing_files_bad_recipes_and_piper_without_esp
         other => panic!("expected Unavailable for missing model, got {other:?}"),
     }
 
-    // Piper without espeak-ng-data (no role, no directory, no option) -> Unavailable.
-    let piper_root = tmp.mkdir("piper");
-    let piper_no_espeak = make_receipt(
+    // Legacy espeak-only Piper without lexicon -> Unavailable with clear migration guidance.
+    let piper_root = tmp.mkdir("piper-legacy");
+    tmp.mkdir("piper-legacy/espeak-ng-data");
+    let piper_no_lexicon = make_receipt(
         &piper_root,
+        "sherpa:piper-zh_CN-huayan-medium",
+        "Piper Zh Huayan",
+        CatalogEntryKind::Tts,
+        layout(&[
+            ("model", "zh_CN-huayan-medium.onnx"),
+            ("tokens", "tokens.txt"),
+            ("espeak", "espeak-ng-data"),
+        ]),
+        None,
+    );
+    let error = resolve_tts_recipe(&piper_no_lexicon, &BTreeMap::new()).unwrap_err();
+    assert!(
+        matches!(&error, ModelError::Unavailable(message) if message.contains("lexicon") && message.contains("Kokoro")),
+        "unexpected error: {error:?}"
+    );
+    // Piper without lexicon or espeak-ng-data also surfaces as Unavailable mentioning lexicon.
+    let piper_bare = make_receipt(
+        &missing_root,
         "sherpa:piper-en-lessac",
         "Piper En Lessac",
         CatalogEntryKind::Tts,
         layout(&[("model", "en.onnx"), ("tokens", "tokens.txt")]),
         None,
     );
-    let error = resolve_tts_recipe(&piper_no_espeak, &BTreeMap::new()).unwrap_err();
+    let error = resolve_tts_recipe(&piper_bare, &BTreeMap::new()).unwrap_err();
     assert!(
-        matches!(&error, ModelError::Unavailable(message) if message.contains("espeak-ng-data")),
-        "unexpected error: {error:?}"
-    );
-    // Nonexistent espeak-ng-data directory also surfaces as Unavailable.
-    let error = resolve_tts_recipe(
-        &piper_no_espeak,
-        &opts(&[("espeakNgData", json!("espeak-ng-data"))]),
-    )
-    .unwrap_err();
-    assert!(
-        matches!(&error, ModelError::Unavailable(message) if message.contains("espeak-ng-data")),
-        "unexpected error: {error:?}"
-    );
-
-    // PiperPhonemizer::initialize on a missing directory -> Unavailable.
-    let missing_dir = tmp.path().join("does-not-exist");
-    let error = PiperPhonemizer::initialize(&missing_dir).unwrap_err();
-    assert!(
-        matches!(&error, ModelError::Unavailable(message) if message.contains("espeak-ng-data")),
+        matches!(&error, ModelError::Unavailable(message) if message.contains("lexicon")),
         "unexpected error: {error:?}"
     );
 
@@ -1443,57 +1485,515 @@ fn split_short_sentences_and_output_limit_contract() {
     assert_eq!(output_sample_limit(&profile), Some(24));
     profile.max_audio_ms = 30_000;
     assert_eq!(output_sample_limit(&profile), Some(720_000));
-
-    // Piper espeak voices: Chinese tags map to cmn/yue, underscore regions normalize;
-    // probed against the shipped piper_phonemize DLL + espeak-ng-data.
-    assert_eq!(normalize_piper_lang("zh"), "cmn");
-    assert_eq!(normalize_piper_lang("zh_CN"), "cmn");
-    assert_eq!(normalize_piper_lang("zh-CN"), "cmn");
-    assert_eq!(normalize_piper_lang("cmn"), "cmn");
-    assert_eq!(normalize_piper_lang("zh_TW"), "yue");
-    assert_eq!(normalize_piper_lang("yue"), "yue");
-    assert_eq!(normalize_piper_lang("en_US"), "en-us");
-    assert_eq!(normalize_piper_lang("en-us"), "en-us");
-    assert_eq!(normalize_piper_lang(" de "), "de");
-    assert_eq!(normalize_piper_lang("  "), "");
-    assert_eq!(PiperPhonemizer::new("zh").lang(), "cmn");
 }
 
-/// Real native smoke test for the Piper phonemizer wrapper. Ignored by default because it
-/// needs an extracted `espeak-ng-data` directory (not shipped inside the repo); run with:
-/// `DESKDIVE_PIPER_ESPEAK_DATA_DIR=<dir> cargo test --features voice-hub --test voice_sherpa_contract -- --ignored`
-#[test]
-#[ignore = "requires DESKDIVE_PIPER_ESPEAK_DATA_DIR pointing at an extracted espeak-ng-data directory"]
-fn piper_phonemizer_real_espeak_smoke() {
-    let data_dir = std::env::var_os("DESKDIVE_PIPER_ESPEAK_DATA_DIR")
-        .map(PathBuf::from)
-        .expect("set DESKDIVE_PIPER_ESPEAK_DATA_DIR to an extracted espeak-ng-data directory");
-    let rate = PiperPhonemizer::initialize(&data_dir).expect("initialize real espeak-ng");
-    assert!(rate > 0, "unexpected espeak sample rate {rate}");
-    assert!(PiperPhonemizer::is_initialized());
+// ───────────────────────────── W1-TTS zero-GPL lexicon regressions ─────────────────────────────
 
-    let english = PiperPhonemizer::new("en-us");
-    let sentences = english.phonemize("Hello world.").expect("phonemize English");
-    assert!(!sentences.is_empty());
-    assert!(sentences
-        .iter()
-        .all(|codepoints| !codepoints.is_empty() && codepoints.iter().all(|cp| *cp > 0)));
+#[tokio::test]
+async fn split_lexicon_piper_melo_kokoro_recipes_and_text_synthesis() {
+    let _seam = seam_guard();
+    let _reset = SeamReset;
+    let tmp = TempDir::new("split-lexicon-pos");
+    let config_dir = tmp.path().join("config");
+    std::fs::create_dir_all(&config_dir).unwrap();
 
-    // `zh` normalizes to the espeak voice `cmn`, which the native library accepts.
-    let chinese = PiperPhonemizer::new("zh");
-    assert_eq!(chinese.lang(), "cmn");
-    let sentences = chinese.phonemize("你好。").expect("phonemize Chinese");
-    assert!(sentences.iter().any(|codepoints| !codepoints.is_empty()));
-
-    assert!(english.phonemize("   ").unwrap().is_empty());
-
-    // Unknown espeak voice -> native NULL handle surfaces as Protocol, never a panic.
-    let unknown = PiperPhonemizer::new("not-a-real-voice");
-    let error = unknown.phonemize("hello").unwrap_err();
-    assert!(
-        matches!(&error, ModelError::Protocol(message) if message.contains("not-a-real-voice")),
-        "unexpected error: {error:?}"
+    // 1. Lexicon-backed Chinese Piper (`zh_CN-chaowen-medium`) maps to VITS lexicon + FSTs.
+    let chaowen_root = tmp.mkdir("chaowen");
+    tmp.write("chaowen/zh_CN-chaowen-medium.onnx", b"stub-onnx");
+    tmp.write("chaowen/tokens.txt", b"a 1\n");
+    tmp.write("chaowen/lexicon.txt", b"ni3 n i3\n");
+    tmp.write("chaowen/phone.fst", b"fst");
+    tmp.write("chaowen/date.fst", b"fst");
+    tmp.write("chaowen/number.fst", b"fst");
+    let chaowen = make_receipt(
+        &chaowen_root,
+        "sherpa:piper-zh_CN-chaowen-medium",
+        "Piper 中文 chaowen-medium",
+        CatalogEntryKind::Tts,
+        layout(&[
+            ("model", "zh_CN-chaowen-medium.onnx"),
+            ("tokens", "tokens.txt"),
+            ("lexicon", "lexicon.txt"),
+            ("phone", "phone.fst"),
+            ("date", "date.fst"),
+            ("number", "number.fst"),
+        ]),
+        None,
     );
+    let recipe = resolve_tts_recipe(&chaowen, &BTreeMap::new()).expect("lexicon piper recipe");
+    assert_eq!(recipe.kind, TtsRecipeKind::Piper);
+    assert!(
+        recipe
+            .config
+            .model
+            .vits
+            .lexicon
+            .as_deref()
+            .unwrap()
+            .ends_with("lexicon.txt")
+    );
+    assert_eq!(fst_basenames(&recipe.config), vec!["phone.fst", "date.fst", "number.fst"]);
+
+    // 2. Lexicon-backed English Piper with `phoneme_type: "espeak", voice: "en-us"` metadata
+    //    remains allowed when paired with an explicit English lexicon file.
+    let en_root = tmp.mkdir("piper-en");
+    tmp.write("piper-en/en_US-lessac-medium.onnx", b"stub-onnx");
+    tmp.write(
+        "piper-en/en_US-lessac-medium.onnx.json",
+        br#"{"phoneme_type":"espeak","espeak":{"voice":"en-us"}}"#,
+    );
+    tmp.write("piper-en/tokens.txt", b"a 1\n");
+    tmp.write("piper-en/lexicon-en-us.txt", b"hello h @ l oU\n");
+    tmp.write("piper-en/english_tn.fst", b"fst");
+    let piper_en = make_receipt(
+        &en_root,
+        "sherpa:piper-en_US-lessac-medium",
+        "Piper English Lessac",
+        CatalogEntryKind::Tts,
+        layout(&[
+            ("model", "en_US-lessac-medium.onnx"),
+            ("config", "en_US-lessac-medium.onnx.json"),
+            ("tokens", "tokens.txt"),
+            ("lexicon", "lexicon-en-us.txt"),
+            ("rule_fsts", "english_tn.fst"),
+        ]),
+        None,
+    );
+    let en_recipe = resolve_tts_recipe(&piper_en, &BTreeMap::new()).expect("en lexicon piper");
+    assert_eq!(en_recipe.kind, TtsRecipeKind::Piper);
+    assert!(
+        en_recipe
+            .config
+            .model
+            .vits
+            .lexicon
+            .as_deref()
+            .unwrap()
+            .ends_with("lexicon-en-us.txt")
+    );
+    assert_eq!(fst_basenames(&en_recipe.config), vec!["english_tn.fst"]);
+
+    // 3. Kokoro v1.1-zh FP32 (even with a pre-existing historical `espeak` layout entry whose
+    //    directory was never needed) and MeloTTS still build cleanly with zero regression.
+    let kokoro_root = tmp.mkdir("kokoro-fp32");
+    tmp.write("kokoro-fp32/model.onnx", b"stub-onnx");
+    tmp.write("kokoro-fp32/voices.bin", b"stub-voices");
+    tmp.write("kokoro-fp32/tokens.txt", b"a 1\n");
+    tmp.write("kokoro-fp32/lexicon-zh.txt", b"ni3 n i3\n");
+    tmp.write("kokoro-fp32/lexicon-us-en.txt", b"hello h @ l oU\n");
+    tmp.write("kokoro-fp32/phone-zh.fst", b"fst");
+    let kokoro = make_receipt(
+        &kokoro_root,
+        "sherpa:kokoro-multi-lang-v1_1",
+        "Kokoro 多语种 v1.1",
+        CatalogEntryKind::Tts,
+        layout(&[
+            ("model", "model.onnx"),
+            ("voices", "voices.bin"),
+            ("tokens", "tokens.txt"),
+            ("lexicon_zh", "lexicon-zh.txt"),
+            ("lexicon_en_us", "lexicon-us-en.txt"),
+            ("phone_zh", "phone-zh.fst"),
+            ("espeak", "espeak-ng-data"),
+        ]),
+        None,
+    );
+    let kokoro_recipe = resolve_tts_recipe(&kokoro, &BTreeMap::new()).expect("kokoro fp32 recipe");
+    assert_eq!(kokoro_recipe.kind, TtsRecipeKind::Kokoro);
+    assert!(
+        kokoro_recipe
+            .config
+            .model
+            .kokoro
+            .model
+            .as_deref()
+            .unwrap()
+            .ends_with("model.onnx")
+    );
+    assert!(
+        kokoro_recipe
+            .config
+            .model
+            .kokoro
+            .lexicon
+            .as_deref()
+            .unwrap()
+            .contains(',')
+    );
+
+    let melo_root = write_melo_files(&tmp, "melo");
+    let melo = melo_tts_receipt(&melo_root);
+    let melo_recipe = resolve_tts_recipe(&melo, &BTreeMap::new()).expect("melo recipe");
+    assert_eq!(melo_recipe.kind, TtsRecipeKind::MeloVits);
+
+    // 4. Parameter-seam check: lexicon-backed Piper passes raw sentence text (never espeak
+    //    `phoneme_codepoints`) directly to `TtsBackend::generate`, and Kokoro English OOV
+    //    preprocessing rewrites OOV technical terms (`RustCUA`, `Kiki`) into in-lexicon tokens
+    //    while keeping ordinary English and Chinese sentences untouched.
+    let seen_calls = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
+    let seen_cb = Arc::clone(&seen_calls);
+    struct RecordingArgBackend {
+        seen: Arc<Mutex<Vec<(String, bool)>>>,
+    }
+    impl TtsBackend for RecordingArgBackend {
+        fn sample_rate(&mut self) -> i32 {
+            22_050
+        }
+        fn num_speakers(&mut self) -> i32 {
+            1
+        }
+        fn lang(&mut self) -> String {
+            "zh".to_owned()
+        }
+        fn generate(
+            &mut self,
+            text: &str,
+            generation: &sherpa_onnx::GenerationConfig,
+            mut callback: Box<dyn FnMut(&[f32], f32) -> bool>,
+        ) -> Option<Vec<f32>> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((text.to_owned(), generation.phoneme_codepoints.is_some()));
+            let samples = vec![0.1f32; 64];
+            let _ = callback(&samples, 1.0);
+            Some(samples)
+        }
+    }
+    tts_probe::install_backend_factory(Some(Box::new(move |_pkg_id, _r| {
+        Ok(Box::new(RecordingArgBackend {
+            seen: Arc::clone(&seen_cb),
+        }))
+    })));
+    let runtime = VoiceRuntime::new_with_power(
+        config_dir,
+        &VoiceConfig::default(),
+        VoiceHostKind::Embedded,
+        true,
+    );
+    let items = collect_within(
+        open_sherpa_tts(
+            Arc::clone(&runtime),
+            VoiceScope::All,
+            chaowen,
+            BTreeMap::new(),
+            test_ctx(),
+            "你好世界。".to_owned(),
+            base_tts_profile(),
+        ),
+        10,
+    )
+    .await;
+    assert_all_ok(&items);
+    assert_eq!(
+        seen_calls.lock().unwrap().as_slice(),
+        &[("你好世界。".to_owned(), false)]
+    );
+
+    // OOV fallback test: load a realistic English lexicon subset and verify both direct helper
+    // and live worker text delivery for ordinary sentences vs technical terms (`RustCUA`, `Kiki`).
+    let en_lex_path = tmp.write(
+        "kokoro-fp32/lexicon-us-en.txt",
+        concat!(
+            "please p l i z\n",
+            "open o p e n\n",
+            "and a n d\n",
+            "dive d a i v\n",
+            "on o n\n",
+            "windows w i n d o z\n",
+            "rust r a s t\n",
+            "key k i\n",
+            "eh A\n",
+            "the d a\n",
+            "quick k w i k\n",
+            "brown b r a u n\n",
+            "fox f a k s\n",
+            "jumps j a m p s\n",
+            "over o v e r\n",
+            "lazy l e i z i\n",
+            "dog d o g\n",
+            "a e i\nb b i\nc s i\nd d i\ne i\nf e f\ng j i\nh e i t sh\ni a i\nj j e i\n",
+            "k k e i\nl e l\nm e m\nn e n\no o\np p i\nq k j u\nr a r\ns e s\nt t i\n",
+            "u j u\nv v i\nw d a b l j u\nx e k s\ny w a i\nz z i\n",
+        )
+        .as_bytes(),
+    );
+    let vocab = load_ascii_lexicon_words(&[en_lex_path]);
+    assert_eq!(
+        rewrite_oov_english_words("The quick brown fox jumps over the lazy dog.", &vocab),
+        "The quick brown fox jumps over the lazy dog."
+    );
+    assert_eq!(
+        rewrite_oov_english_words("你好世界，今天天气很好。", &vocab),
+        "你好世界，今天天气很好。"
+    );
+    let rewritten = rewrite_oov_english_words("Please open RustCUA and Kiki Dive on Windows.", &vocab);
+    assert_eq!(rewritten, "Please open Rust C U eh and key key Dive on Windows.");
+    for tok in rewritten.split(|c: char| !c.is_ascii_alphabetic()).filter(|s| !s.is_empty()) {
+        assert!(
+            vocab.contains(&tok.to_ascii_lowercase()),
+            "rewritten token '{tok}' must exist in active lexicon"
+        );
+    }
+
+    seen_calls.lock().unwrap().clear();
+    let kokoro_items = collect_within(
+        open_sherpa_tts(
+            Arc::clone(&runtime),
+            VoiceScope::All,
+            kokoro.clone(),
+            BTreeMap::new(),
+            test_ctx(),
+            "Please open RustCUA and Kiki Dive on Windows.".to_owned(),
+            base_tts_profile(),
+        ),
+        10,
+    )
+    .await;
+    assert_all_ok(&kokoro_items);
+    assert_eq!(
+        seen_calls.lock().unwrap().as_slice(),
+        &[("Please open Rust C U eh and key key Dive on Windows.".to_owned(), false)]
+    );
+
+    // Explicit `oovFallback: false` keeps raw passthrough when requested by the user.
+    seen_calls.lock().unwrap().clear();
+    let raw_items = collect_within(
+        open_sherpa_tts(
+            Arc::clone(&runtime),
+            VoiceScope::All,
+            kokoro,
+            opts(&[("oovFallback", json!(false))]),
+            test_ctx(),
+            "Please open RustCUA and Kiki Dive on Windows.".to_owned(),
+            base_tts_profile(),
+        ),
+        10,
+    )
+    .await;
+    assert_all_ok(&raw_items);
+    assert_eq!(
+        seen_calls.lock().unwrap().as_slice(),
+        &[("Please open RustCUA and Kiki Dive on Windows.".to_owned(), false)]
+    );
+    runtime.set_power_state(false, 2);
+}
+
+#[tokio::test]
+async fn split_lexicon_legacy_espeak_piper_rejected_cleanly_without_breaking_settings_or_asr() {
+    let _seam = seam_guard();
+    let _reset = SeamReset;
+    let tmp = TempDir::new("split-lexicon-neg");
+    let config_dir = tmp.path().join("config");
+    std::fs::create_dir_all(&config_dir).unwrap();
+
+    // Legacy 2023 Chinese espeak-only Piper (`huayan`) installed on disk.
+    let huayan_root = tmp.mkdir("huayan");
+    let onnx_file = tmp.write("huayan/zh_CN-huayan-medium.onnx", b"legacy-huayan-weights");
+    tmp.write(
+        "huayan/zh_CN-huayan-medium.onnx.json",
+        br#"{"phoneme_type":"espeak","espeak":{"voice":"cmn"}}"#,
+    );
+    tmp.write("huayan/tokens.txt", b"a 1\n");
+    let espeak_marker = tmp.write("huayan/espeak-ng-data/phontab", b"legacy-espeak");
+    let huayan = make_receipt(
+        &huayan_root,
+        "sherpa:piper-zh_CN-huayan-medium",
+        "Piper 中文 huayan-medium",
+        CatalogEntryKind::Tts,
+        layout(&[
+            ("model", "zh_CN-huayan-medium.onnx"),
+            ("config", "zh_CN-huayan-medium.onnx.json"),
+            ("tokens", "tokens.txt"),
+            ("espeak", "espeak-ng-data"),
+        ]),
+        None,
+    );
+    write_receipt_atomic(&config_dir, &huayan).expect("write legacy huayan receipt");
+
+    // 1. Cold-On and Off->On transitions on a pre-existing legacy `huayan` binding MUST NOT mark
+    //    it Active: `desired` and disk files stay preserved while `active == Disabled` and
+    //    `phase == Error` with `unsupported_package`.
+    let huayan_binding = VoiceBinding::Package {
+        package: huayan.package.clone(),
+        runtime: None,
+        options: BTreeMap::new(),
+    };
+    let mut legacy_cfg = VoiceConfig::default();
+    legacy_cfg.set_desired_binding(VoiceScope::All, VoiceSlot::Tts, huayan_binding.clone());
+    let runtime_cold_on = VoiceRuntime::new_with_power(
+        config_dir.clone(),
+        &legacy_cfg,
+        VoiceHostKind::Embedded,
+        true,
+    );
+    let cold_tts = slot_snapshot(&runtime_cold_on, VoiceScope::All, VoiceSlot::Tts);
+    assert_eq!(cold_tts.desired, huayan_binding);
+    assert_eq!(cold_tts.active, VoiceBinding::Disabled, "cold-On must never mark huayan Active");
+    assert_eq!(cold_tts.phase, kiki_dive_contract::voice_hub::VoiceSlotPhase::Error);
+    assert_eq!(
+        cold_tts.error.as_ref().map(|e| e.code.as_str()),
+        Some("unsupported_package")
+    );
+    runtime_cold_on.set_power_state(false, 2);
+    runtime_cold_on.set_power_state(true, 3);
+    let reopened_tts = slot_snapshot(&runtime_cold_on, VoiceScope::All, VoiceSlot::Tts);
+    assert_eq!(reopened_tts.active, VoiceBinding::Disabled, "Off->On must never mark huayan Active");
+    assert_eq!(reopened_tts.phase, kiki_dive_contract::voice_hub::VoiceSlotPhase::Error);
+    assert_eq!(
+        reopened_tts.error.as_ref().map(|e| e.code.as_str()),
+        Some("unsupported_package")
+    );
+    runtime_cold_on.set_power_state(false, 4);
+
+    let runtime_off = VoiceRuntime::new_with_power(
+        config_dir.clone(),
+        &legacy_cfg,
+        VoiceHostKind::Embedded,
+        false,
+    );
+    assert_eq!(
+        slot_snapshot(&runtime_off, VoiceScope::All, VoiceSlot::Tts).desired,
+        huayan_binding,
+        "pre-existing legacy Piper binding in config must be preserved on restart"
+    );
+
+    let mut stream = open_sherpa_tts(
+        Arc::clone(&runtime_off),
+        VoiceScope::All,
+        huayan.clone(),
+        BTreeMap::new(),
+        test_ctx(),
+        "你好。".to_owned(),
+        base_tts_profile(),
+    );
+    match stream.next().await {
+        Some(Err(ModelError::Unavailable(msg))) => {
+            assert!(
+                msg.contains("lexicon") && msg.contains("Kokoro") && msg.contains("MeloTTS"),
+                "expected clear migration guidance, got: {msg}"
+            );
+        }
+        other => panic!("expected Unavailable for legacy espeak-only Piper, got {other:?}"),
+    }
+    assert!(onnx_file.is_file(), "user model weights must remain on disk");
+    assert!(espeak_marker.is_file(), "user espeak-ng-data must remain on disk");
+
+    // 2. Force-feeding a pinyin lexicon to legacy Chinese espeak `huayan` must be rejected across
+    //    default inference AND explicit recipe aliases (`piper`, `vits`, `melo`) — no bypass!
+    tmp.write("huayan/fake-pinyin-lexicon.txt", b"ni3 n i3\n");
+    for recipe_opt in [None, Some("piper"), Some("vits"), Some("melo")] {
+        let mut o = opts(&[("lexicon", json!("fake-pinyin-lexicon.txt"))]);
+        if let Some(r) = recipe_opt {
+            o.insert("recipe".to_owned(), json!(r));
+        }
+        let forced_err = resolve_tts_recipe(&huayan, &o).expect_err(&format!(
+            "legacy Chinese espeak Piper must reject forced pinyin lexicon (recipe={recipe_opt:?})"
+        ));
+        assert!(
+            matches!(&forced_err, ModelError::Unavailable(msg) if msg.contains("cmn") && msg.contains("lexicon")),
+            "unexpected error for recipe={recipe_opt:?}: {forced_err:?}"
+        );
+    }
+
+    // 3. Actively selecting legacy espeak-only Piper is rejected even when power is Off.
+    let select_off = runtime_off
+        .apply_selection(kiki_dive_contract::voice_hub::DaemonVoiceApplyPayload {
+            config_dir_id: config_dir.to_string_lossy().into_owned(),
+            session_epoch: 1,
+            selection_revision: 1,
+            operation_id: "op-select-legacy-off".to_owned(),
+            scope: VoiceScope::All,
+            slot: VoiceSlot::Tts,
+            binding: huayan_binding.clone(),
+            mic_route: None,
+        })
+        .expect("selection returns Reverted");
+    assert_eq!(select_off.status, kiki_dive_contract::voice_hub::SelectVoiceStatus::Reverted);
+    assert_eq!(
+        select_off.error.as_ref().map(|e| e.code.as_str()),
+        Some("unsupported_package")
+    );
+
+    // 4. While TTS is STILL bound to legacy `huayan`, Sherpa ASR on the same runtime remains
+    //    unaffected, and switching TTS to valid Kokoro FP32 (even with missing historical espeak
+    //    dir) succeeds cleanly.
+    let asr_root = tmp.mkdir("asr");
+    tmp.write("asr/model.int8.onnx", b"stub-asr");
+    tmp.write("asr/tokens.txt", b"a 1\n");
+    tmp.write("asr/silero_vad.onnx", b"stub-vad");
+    let asr_receipt = make_receipt(
+        &asr_root,
+        "sherpa:sense-voice-small",
+        "SenseVoice Small",
+        CatalogEntryKind::Asr,
+        layout(&[
+            ("model", "model.int8.onnx"),
+            ("tokens", "tokens.txt"),
+            ("silero_vad", "silero_vad.onnx"),
+        ]),
+        None,
+    );
+    asr_probe::install_backend_factory(Some(Box::new(|_pkg, _online, _refiner| {
+        Ok(Box::new(FakeOfflineBackend::new(false)) as Box<dyn AsrBackend>)
+    })));
+    let events = collect_within(
+        open_sherpa_asr(
+            Arc::clone(&runtime_off),
+            VoiceScope::All,
+            asr_receipt,
+            VoiceBinding::Disabled,
+            BTreeMap::new(),
+            test_ctx(),
+            Box::pin(stream::iter(vec![speech_chunk(), silence_chunk()])),
+        ),
+        10,
+    )
+    .await;
+    assert_all_ok(&events);
+    assert_eq!(finals_of(&events), vec!["first pass".to_owned()]);
+
+    let kokoro_root = tmp.mkdir("kokoro-valid");
+    tmp.write("kokoro-valid/model.onnx", b"stub-kokoro");
+    tmp.write("kokoro-valid/voices.bin", b"stub-voices");
+    tmp.write("kokoro-valid/tokens.txt", b"a 1\n");
+    tmp.write("kokoro-valid/lexicon-zh.txt", b"ni3 n i3\n");
+    let kokoro_receipt = make_receipt(
+        &kokoro_root,
+        "sherpa:kokoro-multi-lang-v1_1",
+        "Kokoro 多语种 v1.1",
+        CatalogEntryKind::Tts,
+        layout(&[
+            ("model", "model.onnx"),
+            ("voices", "voices.bin"),
+            ("tokens", "tokens.txt"),
+            ("lexicon_zh", "lexicon-zh.txt"),
+            ("espeak", "espeak-ng-data"),
+        ]),
+        None,
+    );
+    write_receipt_atomic(&config_dir, &kokoro_receipt).expect("write kokoro receipt");
+    let select_kokoro = runtime_off
+        .apply_selection(kiki_dive_contract::voice_hub::DaemonVoiceApplyPayload {
+            config_dir_id: config_dir.to_string_lossy().into_owned(),
+            session_epoch: 1,
+            selection_revision: 2,
+            operation_id: "op-select-kokoro".to_owned(),
+            scope: VoiceScope::All,
+            slot: VoiceSlot::Tts,
+            binding: VoiceBinding::Package {
+                package: kokoro_receipt.package.clone(),
+                runtime: None,
+                options: BTreeMap::new(),
+            },
+            mic_route: None,
+        })
+        .expect("select kokoro succeeds");
+    assert_eq!(
+        select_kokoro.status,
+        kiki_dive_contract::voice_hub::SelectVoiceStatus::SavedForNextUse
+    );
+    runtime_off.set_power_state(false, 2);
 }
 
 // ═══════════════ Persistent Sherpa workers, residency & second-pass contract ═══════════════
@@ -3299,9 +3799,9 @@ async fn b2_1_off_mode_sherpa_self_test_releases_worker_thread_residency_and_pac
     install_fake_asr(false, crash);
     let before_threads = asr_probe::active_worker_threads();
 
-    let test_receipt = deskdive::models::voice::self_test::execute_daemon_self_test(
+    let test_receipt = kiki_dive_runtime::models::voice::self_test::execute_daemon_self_test(
         Arc::clone(&runtime),
-        cua_contract::voice_hub::DaemonVoiceSelfTestPayload {
+        kiki_dive_contract::voice_hub::DaemonVoiceSelfTestPayload {
             config_dir_id: dir.path().to_string_lossy().into_owned(),
             operation_id: "op-off-sherpa-asr".to_owned(),
             slot: VoiceSlot::Asr,
@@ -3507,9 +4007,9 @@ async fn b2_1_off_mode_sherpa_self_test_with_saved_tc_refiner_releases_refiner_w
     let before_threads = asr_probe::active_worker_threads();
 
     // ── Phase 1: normal completion through ephemeral TC second pass ──
-    let test_receipt = deskdive::models::voice::self_test::execute_daemon_self_test(
+    let test_receipt = kiki_dive_runtime::models::voice::self_test::execute_daemon_self_test(
         Arc::clone(&runtime),
-        cua_contract::voice_hub::DaemonVoiceSelfTestPayload {
+        kiki_dive_contract::voice_hub::DaemonVoiceSelfTestPayload {
             config_dir_id: dir.path().to_string_lossy().into_owned(),
             operation_id: "op-off-sherpa-with-tc-refiner".to_owned(),
             slot: VoiceSlot::Asr,
@@ -3596,9 +4096,9 @@ async fn b2_1_off_mode_sherpa_self_test_with_saved_tc_refiner_releases_refiner_w
         false,
     );
     let slow_started = Instant::now();
-    let slow_receipt = deskdive::models::voice::self_test::execute_daemon_self_test(
+    let slow_receipt = kiki_dive_runtime::models::voice::self_test::execute_daemon_self_test(
         Arc::clone(&slow_runtime),
-        cua_contract::voice_hub::DaemonVoiceSelfTestPayload {
+        kiki_dive_contract::voice_hub::DaemonVoiceSelfTestPayload {
             config_dir_id: dir.path().to_string_lossy().into_owned(),
             operation_id: "op-off-sherpa-slow-tc-load".to_owned(),
             slot: VoiceSlot::Asr,
@@ -3736,10 +4236,10 @@ async fn b0_1_b0_3_unload_unrelated_scope_preserves_active_cached_sherpa_asr_str
     // or cancel Chat's active listening stream!
     let rt_unload_skydive = Arc::clone(&runtime);
     let unload_skydive = tokio::task::spawn_blocking(move || {
-        rt_unload_skydive.set_residency(cua_contract::voice_hub::SetVoiceResidencyRequest {
+        rt_unload_skydive.set_residency(kiki_dive_contract::voice_hub::SetVoiceResidencyRequest {
             scope: VoiceScope::Skydive,
             slot: VoiceSlot::Asr,
-            action: cua_contract::voice_hub::VoiceResidencyAction::Unload,
+            action: kiki_dive_contract::voice_hub::VoiceResidencyAction::Unload,
             idle_unload_secs: None,
         })
     })
@@ -3775,10 +4275,10 @@ async fn b0_1_b0_3_unload_unrelated_scope_preserves_active_cached_sherpa_asr_str
     drop(events);
     let rt_unload_chat = Arc::clone(&runtime);
     let unload_chat = tokio::task::spawn_blocking(move || {
-        rt_unload_chat.set_residency(cua_contract::voice_hub::SetVoiceResidencyRequest {
+        rt_unload_chat.set_residency(kiki_dive_contract::voice_hub::SetVoiceResidencyRequest {
             scope: VoiceScope::Chat,
             slot: VoiceSlot::Asr,
-            action: cua_contract::voice_hub::VoiceResidencyAction::Unload,
+            action: kiki_dive_contract::voice_hub::VoiceResidencyAction::Unload,
             idle_unload_secs: None,
         })
     })
@@ -3828,7 +4328,7 @@ async fn b0_3_on_state_corrupt_onnx_with_valid_protobuf_header_reverts_and_keeps
         true,
     );
     let ok = runtime
-        .apply_selection(cua_contract::voice_hub::DaemonVoiceApplyPayload {
+        .apply_selection(kiki_dive_contract::voice_hub::DaemonVoiceApplyPayload {
             config_dir_id: dir.path().to_string_lossy().into_owned(),
             session_epoch: 1,
             selection_revision: 11,
@@ -3839,12 +4339,12 @@ async fn b0_3_on_state_corrupt_onnx_with_valid_protobuf_header_reverts_and_keeps
             mic_route: None,
         })
         .expect("activate baseline");
-    assert_eq!(ok.status, cua_contract::voice_hub::SelectVoiceStatus::Active);
+    assert_eq!(ok.status, kiki_dive_contract::voice_hub::SelectVoiceStatus::Active);
 
     let mut opts = BTreeMap::new();
     opts.insert("recipe".to_owned(), json!("melo"));
     let reverted = runtime
-        .apply_selection(cua_contract::voice_hub::DaemonVoiceApplyPayload {
+        .apply_selection(kiki_dive_contract::voice_hub::DaemonVoiceApplyPayload {
             config_dir_id: dir.path().to_string_lossy().into_owned(),
             session_epoch: 1,
             selection_revision: 12,
@@ -3861,7 +4361,7 @@ async fn b0_3_on_state_corrupt_onnx_with_valid_protobuf_header_reverts_and_keeps
         .expect("corrupt ONNX returns Reverted receipt");
     assert_eq!(
         reverted.status,
-        cua_contract::voice_hub::SelectVoiceStatus::Reverted,
+        kiki_dive_contract::voice_hub::SelectVoiceStatus::Reverted,
         "B0-3: forged-header corrupt ONNX must fail real trial-load and revert: {reverted:?}"
     );
     let err = reverted.error.as_ref().expect("trial-load error present");

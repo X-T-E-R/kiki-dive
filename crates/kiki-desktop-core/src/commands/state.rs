@@ -6,8 +6,8 @@ use std::{
     sync::{Arc, Mutex, atomic::AtomicU64},
 };
 
-use cua_contract::OverlaySessionState;
-use deskdive::{
+use divekit_contract::OverlaySessionState;
+use kiki_dive_runtime::{
     audio::AudioDuplexGate,
     config::{
         AppConfig, InvalidField, default_config_dir,
@@ -66,7 +66,7 @@ pub struct DesktopAppState {
     pub oauth_login: Arc<Mutex<Option<OAuthLoginHandle>>>,
     pub embedded_daemon: Arc<tokio::sync::Mutex<Option<EmbeddedDaemonHandle>>>,
     pub(super) service_links: Mutex<Option<ServiceLinks>>,
-    pub(super) device_authority: Mutex<Option<(uuid::Uuid, rust_cua::cua_devices::DeviceIpcClient)>>,
+    pub(super) device_authority: Mutex<Option<(uuid::Uuid, divekit_devices::DeviceIpcClient)>>,
     pub daemon_lifecycle: Mutex<DaemonLifecycleState>,
     pub daemon_last_error: Mutex<Option<String>>,
     pub active_engine_session: Arc<Mutex<Option<ActiveEngineSession>>>,
@@ -85,7 +85,7 @@ pub struct DesktopAppState {
     #[cfg(feature = "voice-hub")]
     pub voice_models: Arc<crate::voice_models::VoiceModelManager>,
     #[cfg(feature = "voice-hub")]
-    fallback_voice_runtime: Mutex<Option<Arc<deskdive::models::voice::VoiceRuntime>>>,
+    fallback_voice_runtime: Mutex<Option<Arc<kiki_dive_runtime::models::voice::VoiceRuntime>>>,
     pub(super) turn: Mutex<Option<TurnProgress>>,
     /// The service's own controls; `None` while none is connected.
     pub(super) control_surface: Mutex<Option<ControlSurfaceState>>,
@@ -216,7 +216,7 @@ impl DesktopAppState {
     /// when no file exists yet.
     #[must_use]
     pub fn config_source_path(&self) -> Option<(PathBuf, bool)> {
-        deskdive::config::resolve_readable_config_toml(&self.config_dir)
+        kiki_dive_runtime::config::resolve_readable_config_toml(&self.config_dir)
     }
 
     pub fn active_session(&self) -> Option<ActiveEngineSession> {
@@ -241,7 +241,7 @@ impl DesktopAppState {
     }
 
     #[cfg(feature = "voice-hub")]
-    pub fn embedded_voice_runtime(&self) -> Option<Arc<deskdive::models::voice::VoiceRuntime>> {
+    pub fn embedded_voice_runtime(&self) -> Option<Arc<kiki_dive_runtime::models::voice::VoiceRuntime>> {
         self.embedded_daemon
             .try_lock()
             .ok()
@@ -252,7 +252,7 @@ impl DesktopAppState {
     /// running headless without an embedded/external daemon (or for in-process unsaved draft
     /// operations that must not send unsaved draft secrets across external IPC).
     #[cfg(feature = "voice-hub")]
-    pub fn fallback_voice_runtime(&self) -> Arc<deskdive::models::voice::VoiceRuntime> {
+    pub fn fallback_voice_runtime(&self) -> Arc<kiki_dive_runtime::models::voice::VoiceRuntime> {
         let mut guard = self
             .fallback_voice_runtime
             .lock()
@@ -261,10 +261,10 @@ impl DesktopAppState {
             return Arc::clone(existing);
         }
         let (cfg, _, _) = self.load_config_checked();
-        let rt = deskdive::models::voice::VoiceRuntime::new(
+        let rt = kiki_dive_runtime::models::voice::VoiceRuntime::new(
             self.config_dir.clone(),
             &cfg.voice,
-            cua_contract::voice_hub::VoiceHostKind::Embedded,
+            kiki_dive_contract::voice_hub::VoiceHostKind::Embedded,
         );
         rt.set_wake_required(cfg.control.wake_enabled);
         *guard = Some(Arc::clone(&rt));
@@ -274,7 +274,7 @@ impl DesktopAppState {
     #[cfg(feature = "voice-hub")]
     pub fn existing_fallback_voice_runtime(
         &self,
-    ) -> Option<Arc<deskdive::models::voice::VoiceRuntime>> {
+    ) -> Option<Arc<kiki_dive_runtime::models::voice::VoiceRuntime>> {
         self.fallback_voice_runtime
             .lock()
             .unwrap_or_else(|e| e.into_inner())

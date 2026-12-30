@@ -4,7 +4,7 @@ use std::{sync::Arc, time::Duration};
 pub mod support;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use deskdive::{
+use kiki_dive_runtime::{
     control::{Action, ResultMsg, Update},
     desktop::{NormPoint, Observation, Rect},
     models::{
@@ -189,7 +189,7 @@ async fn run(brain: &dyn Brain, inputs: Vec<BrainInput>) -> Vec<BrainEvent> {
 #[tokio::test]
 async fn deepseek_fast_uses_profile_detail_and_replays_only_fast_messages() {
     let listener = bind().await;
-    let provider = deskdive::config::ProviderConfig {
+    let provider = kiki_dive_runtime::config::ProviderConfig {
         vision_max_edge: Some(800),
         vision_detail: Some("high".into()),
         ..Default::default()
@@ -560,7 +560,7 @@ async fn openai_resizes_and_replaces_screens_including_post_tool_images() {
 async fn anthropic_reassembles_json_deltas_and_returns_tool_results_as_user_content() {
     let listener = bind().await;
     let mut p = profile(&listener, "anthropic");
-    p.cache = Some(deskdive::config::ProviderCacheConfig {
+    p.cache = Some(kiki_dive_runtime::config::ProviderCacheConfig {
         anthropic_breakpoint: Some(true),
         ..Default::default()
     });
@@ -668,7 +668,7 @@ data: {"type":"message_stop"}
 async fn ollama_streams_ndjson_and_round_trips_named_tool_results_without_cloud_auth() {
     let listener = bind().await;
     let mut p = profile(&listener, "ollama");
-    p.cache = Some(deskdive::config::ProviderCacheConfig {
+    p.cache = Some(kiki_dive_runtime::config::ProviderCacheConfig {
         keep_alive: Some("5m".into()),
         ..Default::default()
     });
@@ -790,8 +790,8 @@ async fn ollama_rejects_unsupported_reasoning_effort_values() {
 
 #[tokio::test]
 async fn ollama_routed_v1_config_maps_thinking_levels_and_rejects_unknown_efforts() {
-    use deskdive::config::{AppConfig, EnvFileStore};
-    use deskdive::models::routing::build_models_for_app;
+    use kiki_dive_runtime::config::{AppConfig, EnvFileStore};
+    use kiki_dive_runtime::models::routing::build_models_for_app;
 
     for (thinking, effort, expected) in [
         (
@@ -1149,7 +1149,7 @@ async fn aggregate_websocket_does_not_retry_a_pre_open_reset() {
     let listener = bind().await;
     let mut profile = live_profile(&listener);
     profile.adapter = "aggregate".into();
-    let model = deskdive::models::aggregate::build(&profile, Some("fixture"))
+    let model = kiki_dive_runtime::models::aggregate::build(&profile, Some("fixture"))
         .unwrap()
         .brain;
     let mut events = model.open(
@@ -2263,12 +2263,12 @@ async fn tool_actions_require_a_completion_marker_not_just_a_broken_stream() {
 fn executed() -> ResultMsg {
     let now = Instant::now();
     ResultMsg::Executed {
-        receipt: deskdive::desktop::Receipt {
+        receipt: divekit_desktop::desktop::Receipt {
             observation_id: 42,
             started_at: now,
             completed_at: now,
         },
-        timings: deskdive::control::Timings {
+        timings: kiki_dive_runtime::control::Timings {
             queued: Duration::ZERO,
             grounding: None,
             execution: Duration::ZERO,
@@ -2440,7 +2440,7 @@ async fn chat_finishes_one_executed_action_and_replays_the_real_result() {
 
 #[tokio::test]
 async fn only_the_requested_success_kind_can_finish_a_single_action() {
-    use deskdive::{control::Evidence, models::Verdict};
+    use kiki_dive_runtime::{control::Evidence, models::Verdict};
     let verified = |verdict| {
         ResultMsg::Verified(Evidence {
             observation_id: 43,
@@ -2497,7 +2497,7 @@ async fn only_the_requested_success_kind_can_finish_a_single_action() {
         (
             "click",
             click.clone(),
-            ResultMsg::Block(deskdive::control::BlockOutcome::Planned { planned_steps: 2 }),
+            ResultMsg::Block(kiki_dive_runtime::control::BlockOutcome::Planned { planned_steps: 2 }),
             false,
         ),
         (
@@ -2513,7 +2513,7 @@ async fn only_the_requested_success_kind_can_finish_a_single_action() {
             "click",
             click.clone(),
             ResultMsg::AppliedUnverified {
-                receipt: deskdive::desktop::Receipt {
+                receipt: divekit_desktop::desktop::Receipt {
                     observation_id: 42,
                     started_at: Instant::now(),
                     completed_at: Instant::now(),
@@ -2953,7 +2953,7 @@ async fn continuous_observations_allow_a_prompt_and_cancellation() {
     assert!(matches!(
         events.try_next().await.unwrap(),
         Some(BrainEvent::FrameDelivery {
-            delivery: deskdive::frame::FrameDelivery::Sent(64),
+            delivery: kiki_dive_runtime::frame::FrameDelivery::Sent(64),
             ..
         })
     ));
@@ -2975,7 +2975,7 @@ async fn continuous_observations_allow_a_prompt_and_cancellation() {
 async fn live_with_first_frame() -> (
     TestSocket,
     futures::channel::mpsc::UnboundedSender<BrainInput>,
-    deskdive::models::Output<BrainEvent>,
+    kiki_dive_runtime::models::Output<BrainEvent>,
 ) {
     let listener = bind().await;
     let live = brain::build(&live_profile(&listener), Some("live-test")).unwrap();
@@ -3394,8 +3394,8 @@ async fn chat_tools_distinguish_stop_from_completion_and_normalize_string_query_
     assert!(matches!(
         &events[0],
         BrainEvent::Update {
-            update: deskdive::control::Update::Ready(deskdive::control::Action::Click {
-                target: deskdive::models::Target::Query(q),
+            update: kiki_dive_runtime::control::Update::Ready(kiki_dive_runtime::control::Action::Click {
+                target: kiki_dive_runtime::models::Target::Query(q),
                 ..
             }),
             ..
@@ -3404,8 +3404,8 @@ async fn chat_tools_distinguish_stop_from_completion_and_normalize_string_query_
     assert!(matches!(
         &events[1],
         BrainEvent::Update {
-            update: deskdive::control::Update::Ready(deskdive::control::Action::Click {
-                target: deskdive::models::Target::Query(q),
+            update: kiki_dive_runtime::control::Update::Ready(kiki_dive_runtime::control::Action::Click {
+                target: kiki_dive_runtime::models::Target::Query(q),
                 ..
             }),
             ..
@@ -3414,8 +3414,8 @@ async fn chat_tools_distinguish_stop_from_completion_and_normalize_string_query_
     assert!(matches!(
         &events[2],
         BrainEvent::Update {
-            update: deskdive::control::Update::Ready(deskdive::control::Action::Click {
-                target: deskdive::models::Target::Query(q),
+            update: kiki_dive_runtime::control::Update::Ready(kiki_dive_runtime::control::Action::Click {
+                target: kiki_dive_runtime::models::Target::Query(q),
                 ..
             }),
             ..
@@ -3446,14 +3446,14 @@ async fn openai_unindexed_continuation_matches_known_call_id_across_multiple_cal
     assert!(matches!(
         &events[0],
         BrainEvent::Update {
-            update: deskdive::control::Update::Ready(deskdive::control::Action::Text(s)),
+            update: kiki_dive_runtime::control::Update::Ready(kiki_dive_runtime::control::Action::Text(s)),
             ..
         } if s == "hi"
     ));
     assert!(matches!(
         &events[1],
         BrainEvent::Update {
-            update: deskdive::control::Update::Ready(deskdive::control::Action::Key { chord }),
+            update: kiki_dive_runtime::control::Update::Ready(kiki_dive_runtime::control::Action::Key { chord }),
             ..
         } if chord == &["Enter"]
     ));
@@ -3674,7 +3674,7 @@ async fn chat_accounts_for_partial_usage_before_retrying_a_rate_limited_stream()
     let model = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
     let mut ctx = context();
     let meter = model.clone();
-    ctx.budget = Some(deskdive::models::BudgetGuard::new(move || {
+    ctx.budget = Some(kiki_dive_runtime::models::BudgetGuard::new(move || {
         meter.usage().output_tokens >= 5
     }));
     let server = async move {
@@ -3867,7 +3867,7 @@ async fn chat_retries_rate_limit_and_unknown_field_then_reads_usage_after_stop()
 
 #[tokio::test]
 async fn grounded_semantic_actions_reject_serialized_coordinates_in_gateway_and_live_calls() {
-    use deskdive::models::routing::{RoutingConfig, build_models};
+    use kiki_dive_runtime::models::routing::{RoutingConfig, build_models};
     for gateway in [true, false] {
         let listener = bind().await;
         let model = if gateway {
@@ -3969,7 +3969,7 @@ async fn grounded_live_rejects_coordinate_drag_endpoints_on_same_socket() {
 
 #[tokio::test]
 async fn chat_flush_replaces_prefix_and_acknowledges_only_the_live_frame() {
-    use deskdive::{
+    use kiki_dive_runtime::{
         config::{EpochSnapshot, MemoryRevision, MemorySnapshot, ProviderCacheConfig},
         control::ExecutionMode,
         frame::FrameDelivery,
@@ -4092,12 +4092,12 @@ fn isolated_memory_root(test: &str) -> Option<std::path::PathBuf> {
         assert!(status.success());
         return None;
     };
-    Some(std::path::PathBuf::from(home).join(deskdive::config::HOME_DIR_NAME))
+    Some(std::path::PathBuf::from(home).join(kiki_dive_runtime::config::HOME_DIR_NAME))
 }
 
 #[tokio::test]
 async fn paused_reload_replaces_retained_memory_before_the_first_http_and_realtime_request() {
-    use deskdive::{
+    use kiki_dive_runtime::{
         config::{AppConfig, EnvFileStore, MemoryStore},
         control::start_control,
         models::routing::build_models_for_app,
@@ -4169,7 +4169,7 @@ async fn paused_reload_replaces_retained_memory_before_the_first_http_and_realti
 
 #[tokio::test]
 async fn http_memory_profile_switch_and_disable_replace_the_prefix_without_flush() {
-    use deskdive::config::MemoryStore;
+    use kiki_dive_runtime::config::MemoryStore;
     let Some(root) = isolated_memory_root(
         "http_memory_profile_switch_and_disable_replace_the_prefix_without_flush",
     ) else {
@@ -4225,7 +4225,7 @@ async fn http_memory_profile_switch_and_disable_replace_the_prefix_without_flush
 
 #[tokio::test]
 async fn http_memory_enabled_after_a_disabled_flush_loads_the_profile_on_next_turn() {
-    use deskdive::{
+    use kiki_dive_runtime::{
         config::{EpochSnapshot, MemoryStore},
         models::{
             ConnectionId,
@@ -4291,7 +4291,7 @@ async fn http_memory_enabled_after_a_disabled_flush_loads_the_profile_on_next_tu
 
 #[tokio::test]
 async fn http_memory_disabled_between_flush_and_rotate_stays_out_of_the_next_request() {
-    use deskdive::{
+    use kiki_dive_runtime::{
         config::{EpochSnapshot, MemoryRevision, MemorySnapshot},
         models::{
             ConnectionId,
@@ -4348,7 +4348,7 @@ async fn http_memory_disabled_between_flush_and_rotate_stays_out_of_the_next_req
 
 #[tokio::test]
 async fn http_memory_change_waits_for_idle_without_partially_switching_modes() {
-    use deskdive::control::ExecutionMode;
+    use kiki_dive_runtime::control::ExecutionMode;
     for adapter in ["openai-compat", "openai-responses"] {
         let listener = bind().await;
         let model = brain::build(&profile(&listener, adapter), None).unwrap();
@@ -4466,7 +4466,7 @@ fn folded_memory_keeps_multiline_text_in_one_record_and_evicts_by_kind() {
 
 #[tokio::test]
 async fn a_spent_shared_meter_does_not_hold_back_prompts() {
-    use deskdive::{
+    use kiki_dive_runtime::{
         config::{AppConfig, EnvFileStore},
         control::{ControlConfig, ControlHandle, ControlRuntime, SessionEvent},
         models::{Catalog, RoutePlan, SessionMeter},
@@ -4519,7 +4519,7 @@ async fn a_spent_shared_meter_does_not_hold_back_prompts() {
 
 #[tokio::test]
 async fn http_paid_invalid_tool_exhausts_session_budget_before_correction() {
-    use deskdive::{
+    use kiki_dive_runtime::{
         control::{ControlConfig, ControlHandle, SessionEvent},
         models::{ModelBundle, NoopDecider},
     };
@@ -4586,7 +4586,7 @@ async fn http_paid_invalid_tool_exhausts_session_budget_before_correction() {
 
 #[tokio::test]
 async fn http_identical_frames_keep_one_live_image_and_the_latest_id_in_one_generation() {
-    use deskdive::frame::FrameDelivery;
+    use kiki_dive_runtime::frame::FrameDelivery;
     for adapter in ["openai-compat", "openai-responses"] {
         let listener = bind().await;
         let model = brain::build(&profile(&listener, adapter), None).unwrap();
@@ -4652,7 +4652,7 @@ async fn http_identical_frames_keep_one_live_image_and_the_latest_id_in_one_gene
 
 #[tokio::test]
 async fn http_identical_revision_zero_frames_rebind_to_the_new_generation() {
-    use deskdive::frame::FrameDelivery;
+    use kiki_dive_runtime::frame::FrameDelivery;
     for adapter in ["openai-compat", "openai-responses"] {
         let listener = bind().await;
         let model = brain::build(&profile(&listener, adapter), None).unwrap();
@@ -4747,7 +4747,7 @@ async fn http_fold_excludes_abandoned_instruction_and_partial_tool_batch() {
         .await;
         let ctx = Ctx {
             generation_id: 8,
-            execution_mode: deskdive::control::ExecutionMode::Guide,
+            execution_mode: kiki_dive_runtime::control::ExecutionMode::Guide,
             ..context()
         };
         model
@@ -4790,7 +4790,7 @@ async fn http_fold_keeps_each_tool_result_and_visible_answer_in_order() {
         run(&*model, vec![feedback("a", executed())]).await;
         run(&*model, vec![tool_result("b")]).await;
         let ctx = Ctx {
-            execution_mode: deskdive::control::ExecutionMode::Guide,
+            execution_mode: kiki_dive_runtime::control::ExecutionMode::Guide,
             ..context()
         };
         model
@@ -4813,7 +4813,7 @@ async fn http_fold_keeps_each_tool_result_and_visible_answer_in_order() {
 
 #[tokio::test]
 async fn http_rotation_keeps_only_records_committed_after_flush_even_during_compaction() {
-    use deskdive::{
+    use kiki_dive_runtime::{
         config::EpochSnapshot,
         models::{
             ConnectionId,
@@ -4852,7 +4852,7 @@ async fn http_rotation_keeps_only_records_committed_after_flush_even_during_comp
             reason: EpochRotationReason::ModeChanged,
         };
         let replacement = Arc::new(EpochSnapshot {
-            execution_mode: deskdive::control::ExecutionMode::Guide,
+            execution_mode: kiki_dive_runtime::control::ExecutionMode::Guide,
             anchors: Default::default(),
             summary: "replacement".into(),
             memory: None,
@@ -4885,7 +4885,7 @@ async fn http_rotation_keeps_only_records_committed_after_flush_even_during_comp
 
 #[tokio::test]
 async fn flush_waits_for_the_planned_result_before_offering_rotation() {
-    use deskdive::{
+    use kiki_dive_runtime::{
         config::EpochSnapshot,
         models::{
             ConnectionId,
@@ -4915,7 +4915,7 @@ async fn flush_waits_for_the_planned_result_before_offering_rotation() {
         reason: EpochRotationReason::ModeChanged,
     };
     let replacement = Arc::new(EpochSnapshot {
-        execution_mode: deskdive::control::ExecutionMode::Guide,
+        execution_mode: kiki_dive_runtime::control::ExecutionMode::Guide,
         anchors: Default::default(),
         summary: String::new(),
         memory: None,
@@ -4947,8 +4947,8 @@ async fn flush_waits_for_the_planned_result_before_offering_rotation() {
 
 #[tokio::test]
 async fn gemini_http_preserves_signed_calls_and_sends_only_the_current_frame() {
-    use deskdive::config::{AppConfig, EnvFileStore};
-    use deskdive::models::routing::build_models_for_app;
+    use kiki_dive_runtime::config::{AppConfig, EnvFileStore};
+    use kiki_dive_runtime::models::routing::build_models_for_app;
 
     let listener = bind().await;
     let app = AppConfig::from_toml_str(&format!(
@@ -5043,7 +5043,7 @@ async fn chat_respects_thinking_slot_and_block_settings_on_the_wire() {
         let listener = bind().await;
         let mut p = profile(&listener, "openai-compat");
         p.thinking = thinking;
-        p.cache = Some(deskdive::config::ProviderCacheConfig {
+        p.cache = Some(kiki_dive_runtime::config::ProviderCacheConfig {
             id_slot: Some(3),
             cache_prompt,
             ..Default::default()
@@ -5099,7 +5099,7 @@ async fn ollama_normalizes_root_api_and_final_paths_and_counts_totals() {
 
 #[test]
 fn gemini_http_requires_explicit_model() {
-    let err = deskdive::config::AppConfig::from_toml_str(
+    let err = kiki_dive_runtime::config::AppConfig::from_toml_str(
         "version=1\n[routing]\nbrain='vision'\n[providers.vision]\nkind='gemini-http'\n",
     )
     .unwrap_err()
@@ -5393,8 +5393,8 @@ data: {"type":"message_stop"}
 
 #[tokio::test]
 async fn anthropic_thinking_routed_v1_config_builds_extended_thinking_requests() {
-    use deskdive::config::{AppConfig, EnvFileStore};
-    use deskdive::models::routing::build_models_for_app;
+    use kiki_dive_runtime::config::{AppConfig, EnvFileStore};
+    use kiki_dive_runtime::models::routing::build_models_for_app;
 
     let listener = bind().await;
     let app = AppConfig::from_toml_str(&format!(

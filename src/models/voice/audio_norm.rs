@@ -7,7 +7,7 @@
 
 use std::io::Cursor;
 
-use cua_contract::voice_hub::{PcmSampleFormat, ScriptAudioFormat};
+use kiki_dive_contract::voice_hub::{PcmSampleFormat, ScriptAudioFormat};
 
 use crate::audio::rate::Converter;
 use crate::models::tts::{TTS_SAMPLE_RATE_HZ, decode_s16le_streaming_chunk, decode_wav_pcm16_to_24k};

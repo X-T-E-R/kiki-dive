@@ -18,8 +18,9 @@
 use std::sync::Mutex;
 
 use cua_brain::skydive::SkydiveVideoConfig;
-use cua_contract::{MicMode, OverlaySessionState};
-use deskdive::config::AppConfig;
+use divekit_contract::OverlaySessionState;
+use kiki_dive_contract::MicMode;
+use kiki_dive_runtime::config::AppConfig;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -1404,8 +1405,8 @@ fn recompute_phase_locked(inner: &mut PowerInner) {
 #[must_use]
 pub fn default_engine_from_config(cfg: &AppConfig) -> AssistantEngineKind {
     match cfg.control.default_engine {
-        Some(deskdive::config::DefaultEngine::Skydive) => AssistantEngineKind::Skydive,
-        Some(deskdive::config::DefaultEngine::Chat) => AssistantEngineKind::Chat,
+        Some(kiki_dive_runtime::config::DefaultEngine::Skydive) => AssistantEngineKind::Skydive,
+        Some(kiki_dive_runtime::config::DefaultEngine::Chat) => AssistantEngineKind::Chat,
         None => {
             if cfg.ui.skydive_gateway.enabled {
                 AssistantEngineKind::Skydive
@@ -1419,7 +1420,7 @@ pub fn default_engine_from_config(cfg: &AppConfig) -> AssistantEngineKind {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deskdive::config::DefaultEngine;
+    use kiki_dive_runtime::config::DefaultEngine;
 
     #[test]
     fn switching_default_engine_while_off_clears_stale_error() {

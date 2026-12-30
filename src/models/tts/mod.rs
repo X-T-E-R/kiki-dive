@@ -8,7 +8,7 @@ pub mod mock;
 pub mod openai;
 pub mod winrt;
 
-use cua_contract::{TtsBackendKind, TtsResponseFormat};
+use kiki_dive_contract::{TtsBackendKind, TtsResponseFormat};
 use futures::stream;
 
 use super::{Ctx, ModelError, Output, Pcm};
@@ -194,9 +194,9 @@ pub fn decode_wav_pcm16_to_24k(bytes: &[u8]) -> Result<Pcm, ModelError> {
 pub fn build_tts_backend_with_voice_runtime(
     app: &crate::config::AppConfig,
     store: &crate::config::EnvFileStore,
-    effective: &cua_contract::EffectiveDelivery,
+    effective: &kiki_dive_contract::EffectiveDelivery,
     voice_runtime: Option<&std::sync::Arc<crate::models::voice::VoiceRuntime>>,
-    scope: cua_contract::voice_hub::VoiceScope,
+    scope: kiki_dive_contract::voice_hub::VoiceScope,
 ) -> (std::sync::Arc<dyn Synthesize>, TtsSynthesisRequest) {
     let (mut synth, req) = build_tts_backend(app, store, effective);
     if effective.tts.backend == TtsBackendKind::VoiceHub
@@ -212,7 +212,7 @@ pub fn build_tts_backend_with_voice_runtime(
 pub fn build_tts_backend(
     app: &crate::config::AppConfig,
     store: &crate::config::EnvFileStore,
-    effective: &cua_contract::EffectiveDelivery,
+    effective: &kiki_dive_contract::EffectiveDelivery,
 ) -> (std::sync::Arc<dyn Synthesize>, TtsSynthesisRequest) {
     let profile_cfg = effective
         .tts

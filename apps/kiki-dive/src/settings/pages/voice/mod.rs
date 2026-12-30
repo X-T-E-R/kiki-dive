@@ -14,11 +14,11 @@ mod vision;
 
 use std::{collections::HashMap, sync::Arc};
 
-use cua_contract::voice_hub::{
+use kiki_dive_contract::voice_hub::{
     CustomProviderKind, DownloadJob, MicRoute, PackageRef, SetVoiceResidencyRequest, VoiceBinding, VoiceInventory,
     VoiceResidencyAction, VoiceScope, VoiceSlot, VoiceSlotPhase, VoiceSlotState, VoiceState,
 };
-use deskdive::config::AppConfig;
+use kiki_dive_runtime::config::AppConfig;
 use kiki_desktop_core::{
     DesktopApp,
     voice_commands::{SpeechInputSource, SpeechOutputSource},

@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
-use deskdive::models::{Ctx, ProfileConfig, Speech, SpeechEvent, speech};
+use kiki_dive_runtime::models::{Ctx, ProfileConfig, Speech, SpeechEvent, speech};
 use futures::{StreamExt, TryStreamExt, channel::mpsc::unbounded, stream};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -511,7 +511,7 @@ async fn stalled_upload_neither_stalls_capture_nor_survives_resumption() {
 async fn turncheck_can_extend_configured_silence_without_another_upload() {
     let (stt, listener) = local_base().await;
     let (mic, pcm) = unbounded();
-    let cfg = deskdive::control::ControlConfig {
+    let cfg = kiki_dive_runtime::control::ControlConfig {
         min_silence_ms: 350,
         ..Default::default()
     };
@@ -569,7 +569,7 @@ async fn controlled_short_noise_stays_silent_and_wake_never_feeds_a_cloud_recogn
         None,
     )
     .unwrap();
-    let config = deskdive::control::ControlConfig {
+    let config = kiki_dive_runtime::control::ControlConfig {
         wake_enabled: true,
         wake_words: vec!["Dive".into()],
         ..Default::default()
@@ -579,7 +579,7 @@ async fn controlled_short_noise_stays_silent_and_wake_never_feeds_a_cloud_recogn
         speech::open_controlled(remote.as_ref(), context(), pcm, &config)
             .next()
             .await,
-        Some(Err(deskdive::models::ModelError::Config(_)))
+        Some(Err(kiki_dive_runtime::models::ModelError::Config(_)))
     ));
 }
 
@@ -589,11 +589,11 @@ pub mod support;
 async fn reviewing(
     early_asr_ms: u64,
 ) -> (
-    deskdive::control::ControlHandle,
+    kiki_dive_runtime::control::ControlHandle,
     Arc<support::Harness>,
     TcpListener,
 ) {
-    use deskdive::{
+    use kiki_dive_runtime::{
         control::*,
         models::{ModelBundle, ModelCapabilities, NoopDecider},
     };
@@ -645,7 +645,7 @@ async fn reviewing(
 
 #[tokio::test]
 async fn review_cancel_is_local_at_250ms_even_when_wake_is_required() {
-    use deskdive::control::SessionState;
+    use kiki_dive_runtime::control::SessionState;
     let (control, io, listener) = reviewing(250).await;
     let mic = io.microphones.lock().unwrap()[0].clone();
     mic.unbounded_send([vec![2200; 3200], vec![0; 4000]].concat())
@@ -708,7 +708,7 @@ async fn live_rollover_preserves_the_tail_and_commits_only_at_a_pause() {
         let mut ctx = context();
         ctx.deadline = Instant::now() + Duration::from_millis(10);
         let (mic, pcm) = unbounded();
-        let config = deskdive::control::ControlConfig {
+        let config = kiki_dive_runtime::control::ControlConfig {
             early_asr_ms: 600,
             ..Default::default()
         };
@@ -800,7 +800,7 @@ async fn claps_are_not_an_emergency_stop() {
 
 #[tokio::test]
 async fn local_stop_preempts_a_stalled_committed_upload() {
-    use deskdive::control::SessionState;
+    use kiki_dive_runtime::control::SessionState;
     let (control, io, listener) = reviewing(600).await;
     let mic = io.microphones.lock().unwrap()[0].clone();
     mic.unbounded_send([vec![2400; 3200], vec![0; 9600]].concat())
@@ -817,7 +817,7 @@ async fn local_stop_preempts_a_stalled_committed_upload() {
         SessionState::Reviewing
     );
     for _ in 0..2 {
-        io.physical(deskdive::desktop::InputKind::Key {
+        io.physical(divekit_desktop::desktop::InputKind::Key {
             key: "Escape".into(),
             pressed: true,
         });
@@ -853,7 +853,7 @@ async fn smart_turn_extends_only_below_threshold_and_falls_back_on_failure() {
     for response in [Some("0.7"), Some("0.69"), Some("2"), None] {
         let (stt, listener) = local_base().await;
         let sidecar = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let settings = deskdive::config::SpeechEotConfig {
+        let settings = kiki_dive_runtime::config::SpeechEotConfig {
             enabled: true,
             endpoint: Some(format!("http://{}/turn", sidecar.local_addr().unwrap())),
             threshold: Some(0.7),
@@ -861,7 +861,7 @@ async fn smart_turn_extends_only_below_threshold_and_falls_back_on_failure() {
         };
         let stt = speech::with_eot(stt, Some(&settings)).unwrap();
         let (mic, pcm) = unbounded();
-        let cfg = deskdive::control::ControlConfig {
+        let cfg = kiki_dive_runtime::control::ControlConfig {
             wake_enabled: true,
             wake_words: vec!["Dive".into()],
             early_asr_ms: 600,

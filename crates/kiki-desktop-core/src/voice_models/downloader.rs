@@ -13,7 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cua_contract::voice_hub::{ArchiveKind, VerificationLevel, VoiceError};
+use kiki_dive_contract::voice_hub::{ArchiveKind, VerificationLevel, VoiceError};
 use futures::StreamExt;
 use hf_hub::api::tokio::{ApiBuilder, ApiError, CancellationToken, Progress};
 use hf_hub::{Cache, Repo, RepoType};

@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use deskdive::config::{CredentialsStore, EnvFileStore, McpTransportKind, SecretValue, TargetDeviceKind};
+use kiki_dive_runtime::config::{CredentialsStore, EnvFileStore, McpTransportKind, SecretValue, TargetDeviceKind};
 use kiki_desktop_core::commands::{self, ToolCapabilityReport};
 use kiki_dive::nav::Page;
 use nsh_core::Checked;

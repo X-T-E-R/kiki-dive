@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use deskdive::{
+use kiki_dive_runtime::{
     audio::{AudioBackend, AudioError, Pcm},
     control::*,
     desktop::{
@@ -110,7 +110,7 @@ fn duplex_harness() -> Arc<Harness> {
 }
 
 async fn dormant_control() -> (Arc<Harness>, ControlHandle) {
-    use deskdive::models::{ConnectionId, brain::history::EpochId};
+    use kiki_dive_runtime::models::{ConnectionId, brain::history::EpochId};
     let io = duplex_harness();
     let control = io.start().await;
     control
@@ -196,10 +196,10 @@ async fn dormant_wake_drains_hidden_capture_before_presenting_the_next_turn() {
 
 #[tokio::test]
 async fn direct_speech_waits_for_running_work_when_barge_in_is_off() {
-    use deskdive::control::SpeechInputConfig;
+    use kiki_dive_runtime::control::SpeechInputConfig;
     for barge_in in [true, false] {
         let (io, control) = dormant_control().await;
-        let mut hearing = SpeechInputConfig::from(&deskdive::config::AppConfig::default());
+        let mut hearing = SpeechInputConfig::from(&kiki_dive_runtime::config::AppConfig::default());
         assert!(hearing.barge_in, "speaking interrupts by default");
         hearing.barge_in = barge_in;
         control.set_speech_input(hearing).await.unwrap();
@@ -2553,8 +2553,8 @@ async fn idle_speech_wins_over_simultaneous_brain_completion() {
     assert_eq!(io.brains.lock().unwrap().len(), 2);
 }
 
-fn passthrough_speech() -> Arc<dyn deskdive::models::Speech> {
-    deskdive::models::speech::build(
+fn passthrough_speech() -> Arc<dyn kiki_dive_runtime::models::Speech> {
+    kiki_dive_runtime::models::speech::build(
         &ProfileConfig {
             adapter: "passthrough".into(),
             model: None,
@@ -2590,7 +2590,7 @@ async fn duplex_speech_keeps_bounded_deadline_and_passthrough_ignores_idle_deadl
     tx.unbounded_send(vec![7, 8]).unwrap();
     assert_eq!(
         futures::TryStreamExt::try_next(&mut stream).await.unwrap(),
-        Some(deskdive::models::SpeechEvent::Audio(vec![7, 8]))
+        Some(kiki_dive_runtime::models::SpeechEvent::Audio(vec![7, 8]))
     );
     cancel.cancel();
     assert!(matches!(
@@ -2602,12 +2602,12 @@ async fn duplex_speech_keeps_bounded_deadline_and_passthrough_ignores_idle_deadl
         io: Arc<Harness>,
         deadlines: Arc<std::sync::Mutex<Vec<Instant>>>,
     }
-    impl deskdive::models::Speech for SpeechDeadlineRecorder {
+    impl kiki_dive_runtime::models::Speech for SpeechDeadlineRecorder {
         fn open(
             &self,
             ctx: Ctx,
-            input: deskdive::models::Input<Pcm>,
-        ) -> deskdive::models::Output<deskdive::models::SpeechEvent> {
+            input: kiki_dive_runtime::models::Input<Pcm>,
+        ) -> kiki_dive_runtime::models::Output<kiki_dive_runtime::models::SpeechEvent> {
             self.deadlines.lock().unwrap().push(ctx.deadline);
             self.io.open(ctx, input)
         }
@@ -2648,12 +2648,12 @@ async fn brain_error_during_local_review_reports_error_without_cancelling_review
     struct FailBrain {
         tx: Arc<std::sync::Mutex<Option<BrainFeed>>>,
     }
-    impl deskdive::models::Brain for FailBrain {
+    impl kiki_dive_runtime::models::Brain for FailBrain {
         fn open(
             &self,
             _ctx: Ctx,
-            _input: deskdive::models::Input<BrainInput>,
-        ) -> deskdive::models::Output<BrainEvent> {
+            _input: kiki_dive_runtime::models::Input<BrainInput>,
+        ) -> kiki_dive_runtime::models::Output<BrainEvent> {
             let (tx, rx) = futures::channel::mpsc::unbounded();
             *self.tx.lock().unwrap() = Some(tx);
             Box::pin(rx)
@@ -2851,12 +2851,12 @@ async fn brain_eof_during_playback_preserves_active_microphone_recognizer() {
         calls: Arc<std::sync::atomic::AtomicUsize>,
         drop_first: Arc<tokio::sync::Notify>,
     }
-    impl deskdive::models::Brain for ClosingBrain {
+    impl kiki_dive_runtime::models::Brain for ClosingBrain {
         fn open(
             &self,
             _ctx: Ctx,
-            mut input: deskdive::models::Input<BrainInput>,
-        ) -> deskdive::models::Output<BrainEvent> {
+            mut input: kiki_dive_runtime::models::Input<BrainInput>,
+        ) -> kiki_dive_runtime::models::Output<BrainEvent> {
             let call = self.calls.fetch_add(1, Ordering::Relaxed);
             let drop_first = self.drop_first.clone();
             if call == 0 {
@@ -3080,7 +3080,7 @@ impl GatedDuplex {
         config: ControlConfig,
         io: Arc<Harness>,
         desktop: Arc<dyn DesktopBackend>,
-        speech: Arc<dyn deskdive::models::Speech>,
+        speech: Arc<dyn kiki_dive_runtime::models::Speech>,
     ) -> (Arc<Self>, ControlHandle) {
         let duplex = Arc::new(Self {
             io: io.clone(),
@@ -3113,7 +3113,7 @@ impl GatedDuplex {
     }
 }
 
-impl deskdive::models::Brain for GatedDuplex {
+impl kiki_dive_runtime::models::Brain for GatedDuplex {
     fn open(&self, _: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
         *self.input.lock().unwrap() = Some(input);
         let mut events = self.events.0.lock().unwrap();
@@ -4824,7 +4824,7 @@ struct WakingBrain {
     cancel: Arc<std::sync::Mutex<Option<BrainEvent>>>,
 }
 
-impl deskdive::models::Brain for WakingBrain {
+impl kiki_dive_runtime::models::Brain for WakingBrain {
     fn open(&self, _: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
         *self.input.lock().unwrap() = Some(input);
         let mut rx = self.events.stream();
@@ -4968,7 +4968,7 @@ struct CoopBrain {
     budget_exhausted: Arc<std::sync::atomic::AtomicBool>,
 }
 
-impl deskdive::models::Brain for CoopBrain {
+impl kiki_dive_runtime::models::Brain for CoopBrain {
     fn open(&self, _: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
         use futures::{FutureExt as _, stream};
         use std::task::Poll;
@@ -5470,10 +5470,10 @@ async fn a_browser_shortcut_runs_even_if_another_window_comes_to_the_front() {
 async fn voice_tab_switch_from_listening_retires_generation() {
     struct NextTabSpeech;
 
-    impl deskdive::models::Speech for NextTabSpeech {
-        fn open(&self, _ctx: Ctx, input: Input<Pcm>) -> Output<deskdive::models::SpeechEvent> {
+    impl kiki_dive_runtime::models::Speech for NextTabSpeech {
+        fn open(&self, _ctx: Ctx, input: Input<Pcm>) -> Output<kiki_dive_runtime::models::SpeechEvent> {
             input
-                .map(|_| Ok(deskdive::models::SpeechEvent::Final("next tab".into())))
+                .map(|_| Ok(kiki_dive_runtime::models::SpeechEvent::Final("next tab".into())))
                 .boxed()
         }
     }
@@ -5660,7 +5660,7 @@ async fn click_confirm(
     io: &support::Harness,
     control: &ControlHandle,
     id: u64,
-) -> Result<ResultMsg, Arc<deskdive::control::ControlError>> {
+) -> Result<ResultMsg, Arc<kiki_dive_runtime::control::ControlError>> {
     let mut outcomes = control.review_outcomes();
     io.confirm(id);
     let (attempt, result) = tokio::time::timeout(Duration::from_secs(3), outcomes.recv())
@@ -5673,7 +5673,7 @@ async fn click_confirm(
 
 #[tokio::test]
 async fn dry_run_locates_and_returns_the_numbered_hud_preview_without_actuating() {
-    use deskdive::overlay::HudPresentation;
+    use kiki_dive_runtime::overlay::HudPresentation;
     let io = Arc::new(Harness::default());
     io.capture_only.store(true, Ordering::Relaxed);
     let control = io
@@ -5762,7 +5762,7 @@ async fn an_approved_query_is_not_located_again_and_invalid_locations_are_never_
 
 #[tokio::test]
 async fn review_listens_for_early_stop_but_spoken_confirmation_has_no_authority() {
-    use deskdive::models::SpeechEvent::*;
+    use kiki_dive_runtime::models::SpeechEvent::*;
     let recorder = Recorder::listening(false);
     let control = recorder.start_confirming().await;
     review(&control, delete()).await;
@@ -5777,7 +5777,7 @@ async fn review_listens_for_early_stop_but_spoken_confirmation_has_no_authority(
 
 #[tokio::test]
 async fn russian_speech_can_withdraw_a_review_but_never_approve_it() {
-    use deskdive::models::SpeechEvent::{Final, Partial};
+    use kiki_dive_runtime::models::SpeechEvent::{Final, Partial};
 
     for event in [
         Partial("СТОП!".into()),
@@ -5806,7 +5806,7 @@ async fn russian_speech_can_withdraw_a_review_but_never_approve_it() {
 
 #[tokio::test]
 async fn wake_filters_pcm_and_background_before_provisional_and_committed_commands() {
-    use deskdive::models::SpeechEvent::*;
+    use kiki_dive_runtime::models::SpeechEvent::*;
     let recorder = Recorder::listening(true);
     let io = &recorder.io;
     let control = start_control(
@@ -5853,7 +5853,7 @@ async fn wake_filters_pcm_and_background_before_provisional_and_committed_comman
 
 #[tokio::test]
 async fn dictated_text_is_sliced_only_from_committed_asr() {
-    use deskdive::models::SpeechEvent::*;
+    use kiki_dive_runtime::models::SpeechEvent::*;
     let recorder = Recorder::listening(false);
     let control = recorder.start().await;
     recorder
@@ -5878,7 +5878,7 @@ async fn dictated_text_is_sliced_only_from_committed_asr() {
 
 #[test]
 fn heard_prefix_requires_matching_playback_evidence() {
-    use deskdive::{
+    use kiki_dive_runtime::{
         audio::{MockAudio, PlaybackPosition, heard_prefix},
         models::{OutputId, PlaybackKey, PlaybackPrecision::*, brain::history::EpochId},
     };
@@ -5912,7 +5912,7 @@ fn heard_prefix_requires_matching_playback_evidence() {
 
 #[tokio::test]
 async fn barge_in_samples_the_active_output_before_flushing() {
-    use deskdive::{
+    use kiki_dive_runtime::{
         audio::{MockAudio, PlaybackPosition},
         models::PlaybackPrecision::*,
     };
@@ -5978,7 +5978,7 @@ async fn barge_in_samples_the_active_output_before_flushing() {
 
 #[tokio::test]
 async fn streaming_previews_skip_addressability_and_only_finals_reach_the_decider() {
-    use deskdive::models::{decider::*, speech};
+    use kiki_dive_runtime::models::{decider::*, speech};
     use tokio::{io::AsyncWriteExt, net::TcpListener};
     type Request = (Ctx, String, Vec<String>);
     struct Decisions(tokio::sync::mpsc::UnboundedSender<Request>);
@@ -6110,7 +6110,7 @@ async fn streaming_previews_skip_addressability_and_only_finals_reach_the_decide
 
 #[tokio::test]
 async fn replaced_utterance_cannot_commit_after_a_local_command() {
-    use deskdive::models::SpeechEvent::*;
+    use kiki_dive_runtime::models::SpeechEvent::*;
     let recorder = Recorder::listening(false);
     let control = recorder.start().await;
     recorder.recognition.push(Ok(SpeechStarted));
@@ -6138,7 +6138,7 @@ async fn replaced_utterance_cannot_commit_after_a_local_command() {
 
 #[tokio::test]
 async fn wake_words_with_local_decider_do_not_drop_stripped_command() {
-    use deskdive::models::{LocalDecider, SpeechEvent::*};
+    use kiki_dive_runtime::models::{LocalDecider, SpeechEvent::*};
     let recorder = Recorder::listening(true);
     let io = &recorder.io;
     let control = start_control(
@@ -6197,7 +6197,7 @@ async fn hud_editing_remember_returns_to_active_state() {
 
 #[tokio::test]
 async fn noop_overlay_refuses_confirmation_gated_actions_outside_mcp() {
-    use deskdive::{overlay::NoopOverlay, ui_copy::ERR_REVIEW_UNAVAILABLE};
+    use kiki_dive_runtime::{overlay::NoopOverlay, ui_copy::ERR_REVIEW_UNAVAILABLE};
 
     let io = Arc::new(Harness::default());
     let control = io
@@ -6270,7 +6270,7 @@ async fn noop_overlay_refuses_confirmation_gated_actions_outside_mcp() {
 
 #[tokio::test]
 async fn noop_overlay_step_confirm_refuses_safe_action_without_entering_reviewing() {
-    use deskdive::{overlay::NoopOverlay, ui_copy::ERR_REVIEW_UNAVAILABLE};
+    use kiki_dive_runtime::{overlay::NoopOverlay, ui_copy::ERR_REVIEW_UNAVAILABLE};
 
     let io = Arc::new(Harness::default());
     let control = io
@@ -6303,7 +6303,7 @@ async fn noop_overlay_step_confirm_refuses_safe_action_without_entering_reviewin
 
 #[tokio::test]
 async fn noop_overlay_aborts_a_whole_block_without_reviewing() {
-    use deskdive::{overlay::NoopOverlay, ui_copy::ERR_REVIEW_UNAVAILABLE};
+    use kiki_dive_runtime::{overlay::NoopOverlay, ui_copy::ERR_REVIEW_UNAVAILABLE};
 
     let io = Arc::new(Harness::default());
     let control = io
@@ -6354,7 +6354,7 @@ async fn noop_overlay_aborts_a_whole_block_without_reviewing() {
 
 #[tokio::test]
 async fn noop_overlay_refusal_does_not_leave_stale_review_observation() {
-    use deskdive::{desktop::FakeDesktop, overlay::NoopOverlay, ui_copy::ERR_REVIEW_UNAVAILABLE};
+    use kiki_dive_runtime::{desktop::FakeDesktop, overlay::NoopOverlay, ui_copy::ERR_REVIEW_UNAVAILABLE};
 
     let io = Arc::new(Harness::default());
     let desktop = Arc::new(FakeDesktop::new());
@@ -6922,7 +6922,7 @@ async fn focus_window_recaptures_when_focus_shifts_during_window_enumeration() {
 
 #[tokio::test(start_paused = true)]
 async fn slow_capture_and_card_presentation_leave_the_full_physical_review_window() {
-    use deskdive::overlay::{Overlay, OverlayError, PresentationSlot, Scene};
+    use kiki_dive_runtime::overlay::{Overlay, OverlayError, PresentationSlot, Scene};
     struct SlowHud(Arc<Harness>);
     impl Overlay for SlowHud {
         fn presentation_slot(&self) -> &PresentationSlot {

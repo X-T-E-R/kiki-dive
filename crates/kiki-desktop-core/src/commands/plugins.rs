@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use cua_contract::PluginSettings;
+use kiki_dive_contract::PluginSettings;
 
 use super::{ConfigChangeReceipt, DesktopAppState, change_config, change_config_impl, load_config_from_dir};
 use crate::{

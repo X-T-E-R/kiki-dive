@@ -5,7 +5,7 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
-use deskdive::{
+use kiki_dive_runtime::{
     audio::{AudioTap, TapSource},
     config::RecordingSettings,
     recording::{
@@ -20,7 +20,7 @@ static HUD_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
 fn hud_snapshot_tracks_exclusion_until_cleared() {
-    use deskdive::{desktop::Rect, overlay::hud_snapshot};
+    use kiki_dive_runtime::{desktop::Rect, overlay::hud_snapshot};
 
     let _lock = HUD_LOCK.lock().unwrap();
     let area = Rect {
@@ -37,7 +37,7 @@ fn hud_snapshot_tracks_exclusion_until_cleared() {
 
     #[cfg(target_os = "windows")]
     {
-        use deskdive::recording::windows::WinRecorder;
+        use kiki_dive_runtime::recording::windows::WinRecorder;
 
         let settings = RecordingSettings {
             include_hud: false,
@@ -61,7 +61,7 @@ fn hud_snapshot_tracks_exclusion_until_cleared() {
 
 #[test]
 fn hud_pixels_are_retained_only_while_recording() {
-    use deskdive::{desktop::Rect, overlay::hud_snapshot};
+    use kiki_dive_runtime::{desktop::Rect, overlay::hud_snapshot};
 
     let _lock = HUD_LOCK.lock().unwrap();
     let area = Rect {
@@ -572,7 +572,7 @@ fn predicted_playback_does_not_skip_earlier_mic_audio() {
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_recording_probe_and_isolated_x11_mux() {
-    use deskdive::recording::{audio::timestamp_ns, linux::LinuxRecorder};
+    use kiki_dive_runtime::recording::{audio::timestamp_ns, linux::LinuxRecorder};
     use std::process::Command;
     const MODE: &str = "DESKDIVE_TEST_FFMPEG";
     let mut config = RecordingSettings::default();

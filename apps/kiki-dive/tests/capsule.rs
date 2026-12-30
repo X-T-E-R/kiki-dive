@@ -13,12 +13,9 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use cua_contract::{
-    ArtifactKind, ClientIdentity, CoreAction, CoreIpcRequest, CoreIpcResponse, DeliveryMode,
-    DeliverySeverity, EffectiveDelivery, Envelope, ExecutionMode, GrantOwner, InputDomain, MicMode,
-    MouseButton, NormPoint, Target,
-};
-use deskdive::{
+use divekit_contract::{ClientIdentity, CoreAction, CoreIpcRequest, CoreIpcResponse, Envelope, ExecutionMode, GrantOwner, InputDomain, MouseButton, NormPoint, Target};
+use kiki_dive_contract::{ArtifactKind, DeliveryMode, DeliverySeverity, EffectiveDelivery, MicMode};
+use kiki_dive_runtime::{
     audio::AudioDuplexGate,
     config::{AppConfig, CapsulePosition, CapsuleStyle, DefaultEngine},
     control::{

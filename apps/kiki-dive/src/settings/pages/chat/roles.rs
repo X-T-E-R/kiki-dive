@@ -1,6 +1,6 @@
 //! 任务分工: who listens, and the roles something else gave to a service.
 
-use deskdive::config::AppConfig;
+use kiki_dive_runtime::config::AppConfig;
 use kiki_desktop_core::commands::ProviderRole;
 use nsh_core::prelude::*;
 

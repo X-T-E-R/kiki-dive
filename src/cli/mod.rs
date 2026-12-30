@@ -1,5 +1,5 @@
 //! Shared CLI exit codes, IPC output helpers, and localized result rendering
-//! used by `apps/rust-cua`.
+//! used by `apps/kiki-dive-cli`.
 
 use crate::{
     daemon::{IpcResponse, SteerDelivery},

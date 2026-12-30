@@ -1,7 +1,7 @@
 //! 执行与快捷键: who has the mouse, how actions are carried out, the global
 //! shortcuts and whether they work, and what the assistant may use.
 
-use deskdive::{
+use kiki_dive_runtime::{
     config::AppConfig,
     control::{
         ExecutionMode, HotkeyMonitorFault, HotkeyMonitorHealth, HotkeyMonitorState,

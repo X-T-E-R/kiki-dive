@@ -70,7 +70,7 @@ pub const RAW_FRAME_HEADER_LEN: usize = 16;
 pub const MAX_MEDIA_PACKET_SIZE: usize = 24 * 1024 * 1024;
 /// Worker binary name resolved next to the current executable.
 pub const WORKER_BINARY_NAME: &str = "cua-skydive-rtc";
-/// Subcommand argument used by single-binary installs (`rust-cua`).
+/// Subcommand argument used by single-binary installs (`kikidive`).
 pub const WORKER_BOOTSTRAP_ARG: &str = "__skydive-rtc-worker";
 
 /// Minimal OS environment variables passed through to the isolated worker.
@@ -2187,7 +2187,7 @@ pub fn run_worker_process() -> Result<(), String> {
 }
 
 /// Shared async entry point for the standalone `cua-skydive-rtc` binary and
-/// single-binary `rust-cua __skydive-rtc-worker` bootstrap. Reads framed media
+/// single-binary `kikidive __skydive-rtc-worker` bootstrap. Reads framed media
 /// and control packets from stdin and emits JSON events on stdout.
 pub async fn run_stdio_worker_main(args: &[String]) -> Result<(), TransportError> {
     for arg in args {

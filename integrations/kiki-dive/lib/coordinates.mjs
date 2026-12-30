@@ -12,6 +12,18 @@ export function assertCoordinateMode(mode = 'normalized_1000') {
   return normalized;
 }
 
+// Fill only omitted scroll coordinates; the native device mapper owns all transforms.
+export function defaultScrollCenter(mode, { logicalSize, imageSize } = {}) {
+  if (mode === 'normalized01' || mode === 'normalized_01' || mode === 'target_normalized01') {
+    return [0.5, 0.5];
+  }
+  if (mode === 'normalized1000' || mode === 'normalized_1000' || mode === 'target_normalized1000') {
+    return [500, 500];
+  }
+  const size = mode === 'image_pixels' ? imageSize : logicalSize;
+  return ['width', 'height'].map((axis) => Math.max(0, (Number(size?.[axis]) - 1) / 2));
+}
+
 export function computeScaledDimensions(sourceWidth, sourceHeight, maxWidth = 1280, maxHeight = 900) {
   const sw = Math.max(1, Math.round(Number(sourceWidth) || 1));
   const sh = Math.max(1, Math.round(Number(sourceHeight) || 1));

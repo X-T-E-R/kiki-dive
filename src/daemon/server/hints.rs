@@ -2,7 +2,8 @@
 //! overlays draw instead.
 
 use super::*;
-use cua_contract::{InputFeedbackConfig, REPLACEABLE_NATIVE_FEEDBACK_KEYS, effective_native_feedback};
+use divekit_contract::InputFeedbackConfig;
+use kiki_dive_contract::{REPLACEABLE_NATIVE_FEEDBACK_KEYS, effective_native_feedback};
 
 pub(super) struct Hints {
     wanted: InputFeedbackConfig,

@@ -1,10 +1,9 @@
 //! What the assistant is doing for the user's latest request, from the moment
 //! it is sent until it is answered, fails or is stopped.
 
-use cua_contract::{
-    DragPhase, MouseButton, OverlaySessionState, PointerButtonPhase, RuntimeEvent, RuntimeEventPayload,
-};
-use rust_cua::brain_run::{ChatToolOutcome, ChatTurnEvent};
+use divekit_contract::{DragPhase, MouseButton, OverlaySessionState, PointerButtonPhase};
+use kiki_dive_contract::{RuntimeEvent, RuntimeEventPayload};
+use kiki_dive_cli::brain_run::{ChatToolOutcome, ChatTurnEvent};
 use serde::{Deserialize, Serialize};
 
 use super::{CapsuleTaskOutcome, CapsuleTaskReceipt, DesktopAppState, now_ms};

@@ -6,7 +6,7 @@ pub mod support;
 #[path = "fixtures/xvfb.rs"]
 mod xvfb;
 
-use deskdive::{control::*, desktop::*, models::*, overlay::*};
+use kiki_dive_runtime::{control::*, desktop::*, models::*, overlay::*};
 use futures::{FutureExt, StreamExt, TryStreamExt, future::pending, poll, stream};
 use serde_json::json;
 use std::{
@@ -1649,7 +1649,7 @@ async fn continuous_release_accepts_120_ms_drift_and_rejects_121_even_in_calm() 
 #[tokio::test]
 async fn native_trail_and_canvas_replay_without_raw_input() -> Result<(), Box<dyn std::error::Error>>
 {
-    use deskdive::telemetry::history::*;
+    use kiki_dive_runtime::telemetry::history::*;
     use x11rb::{
         connection::Connection,
         protocol::{

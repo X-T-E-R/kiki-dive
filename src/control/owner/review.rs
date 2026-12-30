@@ -14,7 +14,7 @@ pub enum ReviewOrigin {
 /// checking physical HUD activation or an exclusively consumed shortcut.
 ///
 /// ```compile_fail
-/// use deskdive::control::{ReviewApproval, ReviewOrigin};
+/// use kiki_dive_runtime::control::{ReviewApproval, ReviewOrigin};
 /// let _ = ReviewApproval {
 ///     review_id: 1,
 ///     presentation_id: 2,
@@ -48,8 +48,8 @@ impl ReviewApproval {
 }
 
 pub(super) struct PendingDirect {
-    pub(super) request: cua_contract::DesktopDirect,
-    pub(super) reply: Reply<cua_contract::DesktopDirectResponse>,
+    pub(super) request: divekit_contract::DesktopDirect,
+    pub(super) reply: Reply<divekit_contract::DesktopDirectResponse>,
     pub(super) idempotency: Option<PendingIdempotency>,
     pub(super) valid_observation_id: Option<u64>,
 }
@@ -623,7 +623,7 @@ impl Owner {
             let outcome = desktop_ops::direct_review_refused_outcome(&direct.request, code, hint);
             let _ = direct
                 .reply
-                .send(Ok(cua_contract::DesktopDirectResponse::Outcome(outcome)));
+                .send(Ok(divekit_contract::DesktopDirectResponse::Outcome(outcome)));
         }
         if let Some(batch) = batch {
             let receipt = desktop_ops::refused_batch_receipt(

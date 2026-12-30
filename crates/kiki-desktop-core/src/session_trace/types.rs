@@ -432,12 +432,12 @@ pub struct SessionRetentionPolicyDto {
 
 impl Default for SessionRetentionPolicyDto {
     fn default() -> Self {
-        Self::from(&deskdive::config::SessionRetentionPolicy::default())
+        Self::from(&kiki_dive_runtime::config::SessionRetentionPolicy::default())
     }
 }
 
-impl From<&deskdive::config::SessionRetentionPolicy> for SessionRetentionPolicyDto {
-    fn from(policy: &deskdive::config::SessionRetentionPolicy) -> Self {
+impl From<&kiki_dive_runtime::config::SessionRetentionPolicy> for SessionRetentionPolicyDto {
+    fn from(policy: &kiki_dive_runtime::config::SessionRetentionPolicy) -> Self {
         Self {
             enabled: policy.enabled,
             max_age_days: policy.max_age_days,
@@ -449,8 +449,8 @@ impl From<&deskdive::config::SessionRetentionPolicy> for SessionRetentionPolicyD
 
 impl SessionRetentionPolicyDto {
     #[must_use]
-    pub fn to_config(&self) -> deskdive::config::SessionRetentionPolicy {
-        deskdive::config::SessionRetentionPolicy {
+    pub fn to_config(&self) -> kiki_dive_runtime::config::SessionRetentionPolicy {
+        kiki_dive_runtime::config::SessionRetentionPolicy {
             enabled: self.enabled,
             max_age_days: self.max_age_days,
             max_sessions: self.max_sessions,

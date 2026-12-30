@@ -26,8 +26,9 @@ use std::{
 use base64::Engine as _;
 use common::{launch_daemon, run_alone, save_app_config_and_notify, save_app_config_core};
 use cua_brain::key_ref::KeyRef;
-use cua_contract::{AudioInputPatch, CoexistencePolicy, MicMode, OverlaySessionState, SessionState};
-use deskdive::{
+use divekit_contract::{CoexistencePolicy, OverlaySessionState, SessionState};
+use kiki_dive_contract::{AudioInputPatch, MicMode};
+use kiki_dive_runtime::{
     audio::{AudioBackend, AudioError, MockAudio, Pcm},
     config::{
         AppConfig, CredentialsStore, EnvFileStore, ProviderConfig, RoleRoute, SecretValue,
@@ -61,7 +62,7 @@ use kiki_desktop_core::{
     skydive_oauth::OAUTH_TOKEN_REF,
     tray::tray_power_label_for_snapshot,
 };
-use rust_cua::resident_daemon::{Backends, launch_resident_daemon_with_backends};
+use kiki_dive_cli::resident_daemon::{Backends, launch_resident_daemon_with_backends};
 use tokio::time::Instant;
 
 // ---------------------------------------------------------------------------
@@ -978,7 +979,7 @@ async fn r1_a01_a02_strict_0_1_0_power_gate_against_independent_loopback_model_s
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r1_a03_a04_skydive_engine_isolation_ptt_rebind_reset_and_independent_mic_mute() {
-    use deskdive::audio::{UplinkAudioSource, UplinkFrameDecision};
+    use kiki_dive_runtime::audio::{UplinkAudioSource, UplinkFrameDecision};
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let cfg_path = tmp.path().join("deskdive.toml");
@@ -1276,12 +1277,12 @@ impl Drop for DelayedModelServer {
 fn configure_local_mock_chat(state: &DesktopAppState, endpoint_url: &str) {
     let mut cfg = AppConfig::default();
     cfg.local_only = true;
-    cfg.control.default_engine = Some(deskdive::config::DefaultEngine::Chat);
+    cfg.control.default_engine = Some(kiki_dive_runtime::config::DefaultEngine::Chat);
     cfg.ui.skydive_gateway.enabled = false;
     cfg.routing.speech = RoleRoute::Named("disabled".to_owned());
     cfg.routing.decide = RoleRoute::Named("disabled".to_owned());
     cfg.routing.verify = RoleRoute::Named("disabled".to_owned());
-    cfg.delivery.mode = Some(cua_contract::DeliveryMode::TextOnly);
+    cfg.delivery.mode = Some(kiki_dive_contract::DeliveryMode::TextOnly);
     let chat_perms = cfg
         .tools
         .permissions
@@ -1474,9 +1475,8 @@ async fn r2_a01_cross_generation_stale_session_id_is_rejected() {
 
     // Create two newer unrelated sessions so Gen3 is older than `max_sessions = 1`
     // and an unprotected older session is also over quota.
-    use cua_brain::zenpi_bridge::zenpi::{
-        core::{Turn, TurnRole},
-        session::SessionStore,
+    use cua_brain::session_history::{
+        JournalTurn as Turn, JournalTurnRole as TurnRole, SessionJournalWriter as SessionStore,
     };
     std::thread::sleep(Duration::from_millis(25));
     let expired_log = run_dir.join("brain-session-unrelated-expired.jsonl");
@@ -1492,7 +1492,7 @@ async fn r2_a01_cross_generation_stale_session_id_is_rejected() {
         s.append_turn(Turn::new("u-new", TurnRole::User, "newest"))
             .expect("append newest");
     }
-    let retention_policy = deskdive::config::SessionRetentionPolicy {
+    let retention_policy = kiki_dive_runtime::config::SessionRetentionPolicy {
         enabled: true,
         max_age_days: 0,
         max_sessions: 1,
@@ -2261,7 +2261,7 @@ async fn r2_closure_final_passthrough_alias_removal_and_realtime_credential_rota
     let tmp = tempfile::tempdir().expect("tempdir");
     let state = DesktopAppState::with_config_dir(tmp.path().to_path_buf());
     let mut cfg = AppConfig::default();
-    cfg.control.default_engine = Some(deskdive::config::DefaultEngine::Chat);
+    cfg.control.default_engine = Some(kiki_dive_runtime::config::DefaultEngine::Chat);
     cfg.ui.skydive_gateway.enabled = false;
     cfg.control.wake_enabled = false;
     cfg.audio_input.mic_mode = Some(MicMode::Continuous);
@@ -2418,24 +2418,24 @@ async fn r2_closure_final_passthrough_alias_removal_and_realtime_credential_rota
 }
 
 struct FaultInjectOverlay {
-    inner: deskdive::overlay::NoopOverlay,
+    inner: kiki_dive_runtime::overlay::NoopOverlay,
     fail_listening_present: Arc<AtomicBool>,
 }
 
-impl deskdive::overlay::Overlay for FaultInjectOverlay {
-    fn presentation_slot(&self) -> &deskdive::overlay::PresentationSlot {
+impl kiki_dive_runtime::overlay::Overlay for FaultInjectOverlay {
+    fn presentation_slot(&self) -> &kiki_dive_runtime::overlay::PresentationSlot {
         self.inner.presentation_slot()
     }
 
     fn present(
         &self,
-        scene: deskdive::overlay::Scene,
-    ) -> BoxFuture<'_, Result<(), deskdive::overlay::OverlayError>> {
+        scene: kiki_dive_runtime::overlay::Scene,
+    ) -> BoxFuture<'_, Result<(), kiki_dive_runtime::overlay::OverlayError>> {
         let should_fail = self.fail_listening_present.load(Ordering::Acquire)
-            && matches!(scene.pill, deskdive::overlay::PillState::Listening);
+            && matches!(scene.pill, kiki_dive_runtime::overlay::PillState::Listening);
         if should_fail {
             return Box::pin(async {
-                Err(deskdive::overlay::OverlayError::Unavailable(
+                Err(kiki_dive_runtime::overlay::OverlayError::Unavailable(
                     "injected native HUD unavailable during resume".to_owned(),
                 ))
             });
@@ -2445,16 +2445,16 @@ impl deskdive::overlay::Overlay for FaultInjectOverlay {
 
     fn events(
         &self,
-    ) -> BoxStream<'static, Result<deskdive::overlay::OverlayEvent, deskdive::overlay::OverlayError>>
+    ) -> BoxStream<'static, Result<kiki_dive_runtime::overlay::OverlayEvent, kiki_dive_runtime::overlay::OverlayError>>
     {
         self.inner.events()
     }
 
-    fn hide_for_capture(&self) -> BoxFuture<'_, Result<(), deskdive::overlay::OverlayError>> {
+    fn hide_for_capture(&self) -> BoxFuture<'_, Result<(), kiki_dive_runtime::overlay::OverlayError>> {
         self.inner.hide_for_capture()
     }
 
-    fn restore_after_capture(&self) -> BoxFuture<'_, Result<(), deskdive::overlay::OverlayError>> {
+    fn restore_after_capture(&self) -> BoxFuture<'_, Result<(), kiki_dive_runtime::overlay::OverlayError>> {
         self.inner.restore_after_capture()
     }
 }
@@ -2476,8 +2476,8 @@ async fn r2_closure_final_explicit_power_transition_failed_rolls_back_daemon_and
 
     let mock_audio = Arc::new(MockAudio::new());
     let fail_listening = Arc::new(AtomicBool::new(false));
-    let overlay: Arc<dyn deskdive::overlay::Overlay> = Arc::new(FaultInjectOverlay {
-        inner: deskdive::overlay::NoopOverlay::new(),
+    let overlay: Arc<dyn kiki_dive_runtime::overlay::Overlay> = Arc::new(FaultInjectOverlay {
+        inner: kiki_dive_runtime::overlay::NoopOverlay::new(),
         fail_listening_present: Arc::clone(&fail_listening),
     });
     let daemon = launch_resident_daemon_with_backends(
@@ -2617,7 +2617,7 @@ async fn r2_a03_a04_a05_external_attach_hotkeys_rebind_and_takeover_restart() {
 
     // Build an external-style CLI daemon (`embedded = false` -> initial_power_on = true, idle).
     let mut cli_cfg = state.load_config();
-    cli_cfg.control.default_engine = Some(deskdive::config::DefaultEngine::Skydive);
+    cli_cfg.control.default_engine = Some(kiki_dive_runtime::config::DefaultEngine::Skydive);
     cli_cfg.ui.skydive_gateway.enabled = true;
     save_app_config_core(&state, &cli_cfg).expect("save skydive default");
 
@@ -2668,7 +2668,7 @@ async fn r2_a03_a04_a05_external_attach_hotkeys_rebind_and_takeover_restart() {
 
     // 4. A04: Rebinding PTT shortcut resets desktop `ptt_pressed = false` AND emits PttReleased over external IPC!
     let mut chat_cfg = state.load_config();
-    chat_cfg.control.default_engine = Some(deskdive::config::DefaultEngine::Chat);
+    chat_cfg.control.default_engine = Some(kiki_dive_runtime::config::DefaultEngine::Chat);
     chat_cfg.ui.skydive_gateway.enabled = false;
     chat_cfg.audio_input.mic_mode = Some(MicMode::Ptt);
     chat_cfg.audio_input.ptt_shortcut = Some("Ctrl+/".to_owned());
@@ -2937,11 +2937,11 @@ async fn r2_f03_skydive_local_only_startup_failure_logs_warn_not_cancelled() {
 
     let mut cfg = AppConfig::default();
     cfg.local_only = true;
-    cfg.control.default_engine = Some(deskdive::config::DefaultEngine::Skydive);
+    cfg.control.default_engine = Some(kiki_dive_runtime::config::DefaultEngine::Skydive);
     cfg.control.wake_enabled = false;
     cfg.audio_input.mic_mode = Some(MicMode::Off);
     cfg.routing.speech = RoleRoute::Named("disabled".to_owned());
-    cfg.skydive.access_method = deskdive::config::SkydiveAccessMethod::Relay;
+    cfg.skydive.access_method = kiki_dive_runtime::config::SkydiveAccessMethod::Relay;
     cfg.ui.skydive_gateway.enabled = true;
     cfg.ui.skydive_gateway.base_url = "https://skydive.example.test".to_owned();
     cfg.ui.skydive_gateway.key_env = Some(key_env.to_owned());

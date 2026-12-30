@@ -2,7 +2,7 @@
 //! each display's points times its scale.
 
 #[cfg(target_os = "macos")]
-use deskdive::desktop::KeptOut;
+use divekit_desktop::desktop::KeptOut;
 use kiki_desktop_core::capsule::layout::{MonitorWorkArea, PhysicalRect};
 use nsh_core::{
     desktop::{Display, WindowFrame},

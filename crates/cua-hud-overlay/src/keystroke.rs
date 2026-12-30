@@ -7,7 +7,7 @@
 //! - Configurable `hold_ms` (`1.0..=6.0 s`) + `fade_ms`,
 //! - Sensitive app mute list and mandatory password/secret masking.
 
-use cua_contract::{InputFeedbackConfig, KeystrokeAnimation, KeystrokeMode};
+use divekit_contract::{InputFeedbackConfig, KeystrokeAnimation, KeystrokeMode};
 
 /// A held key whose release never arrives, for example after a crash of the
 /// caller, must not stay on screen.
