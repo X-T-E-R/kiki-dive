@@ -695,8 +695,14 @@ export function createDiveService({
     binding.active = false;
     binding.controller.abort(new Error('Binding retired'));
     const { targetKey: target, sessionKey: sessionId } = binding;
-    panelActiveGestures.delete(JSON.stringify([sessionId, target]));
+    forgetPanelGesture(JSON.stringify([sessionId, target]));
     deviceRuntimeAdapter.closeGestureControl?.({ target, sessionId });
+  }
+
+  function forgetPanelGesture(key) {
+    const gesture = panelActiveGestures.get(key);
+    panelActiveGestures.delete(key);
+    gesture?.pinnedScreen?.close();
   }
 
   function checkBinding(binding, snapshot, { release = false } = {}) {
@@ -851,7 +857,7 @@ export function createDiveService({
     }
     for (const [k, gesture] of Array.from(panelActiveGestures.entries())) {
       if (!runtimeInstance || !gesture.runtimeInstance || gesture.runtimeInstance !== runtimeInstance) {
-        panelActiveGestures.delete(k);
+        forgetPanelGesture(k);
       }
     }
     for (const [k, refEntry] of Array.from(rustLastFrameRefs.entries())) {
@@ -901,7 +907,7 @@ export function createDiveService({
     selectedTargetByScope.delete(scope);
     for (const [k, gesture] of Array.from(panelActiveGestures.entries())) {
       if (gesture.scope === scope) {
-        panelActiveGestures.delete(k);
+        forgetPanelGesture(k);
         if (gesture.usedNativePreempt) {
           deviceRuntimeAdapter?.closeGestureControl?.({ target: gesture.targetKey, sessionId: gesture.sessionKey });
         }
@@ -5320,7 +5326,7 @@ export function createDiveService({
       let existingGesture = panelActiveGestures.get(panelTargetKey);
       if (existingGesture?.usedNativePreempt && deviceRuntimeAdapter.isNativeTransport?.()
         && !deviceRuntimeAdapter.hasGestureControl({ target: targetModKey, sessionId: panelSessionKey })) {
-        panelActiveGestures.delete(panelTargetKey);
+        forgetPanelGesture(panelTargetKey);
         if (parsedAction.gesturePhase !== 'begin') {
           return { ok: false, code: 'gesture_closed', message: 'Input connection closed.', executed: 0 };
         }
@@ -5473,7 +5479,7 @@ export function createDiveService({
           deviceRuntimeAdapter.closeGestureControl?.({ target: targetModKey, sessionId: panelSessionKey });
         }
       }
-      if (finish) panelActiveGestures.delete(panelTargetKey);
+      if (finish) forgetPanelGesture(panelTargetKey);
 
       if (collectedCleanupUnconfirmed.length > 0) {
         res.cleanupConfirmed = false;
@@ -6234,14 +6240,11 @@ export function createDiveService({
       let paused = false;
       let subGeneration = 0;
       let activeSubAbort = null;
-      let activeSubSessionAbortHandler = null;
       let activeRustStream = null;
-      let currentTargetKey = currentRecord.key;
+      const currentTargetKey = currentRecord.key;
       let currentEpoch = 0;
-      let currentSubscriptionId = null;
       let currentBindingRef = null;
-      let currentRuntimeInstance = snap.runtime_instance || null;
-      let streamSessionId;
+      const currentRuntimeInstance = snap.runtime_instance;
       let offer = baseOffer;
 
       // clientReady gate: only delays binary media frames when caller sets awaitClientReady=true,
@@ -6262,24 +6265,23 @@ export function createDiveService({
       };
 
 
-      const teardownActiveSub = () => {
+      const teardownActiveSub = (retainedBinding = null) => {
         subGeneration += 1;
-        if (currentBindingRef) {
+        if (!retainedBinding) {
           retirePanelBinding(currentBindingRef);
           currentBindingRef = null;
         }
-        if (activeSubSessionAbortHandler && session.signal) {
-          try { session.signal.removeEventListener('abort', activeSubSessionAbortHandler); } catch {}
-          activeSubSessionAbortHandler = null;
+        const gesture = retainedBinding && panelActiveGestures.get(JSON.stringify([retainedBinding.sessionKey, currentTargetKey]));
+        // Rust ties a DOWN to its original SubscribeScreen socket. Its EOF releases the
+        // gesture, so drain no further frames from it but defer that one close until UP.
+        if (gesture?.usedNativePreempt && !gesture.pinnedScreen) {
+          gesture.pinnedScreen = activeRustStream;
+        } else {
+          activeSubAbort?.abort();
+          activeRustStream?.close();
         }
-        if (activeSubAbort) {
-          try { activeSubAbort.abort(new Error('Subscription replaced or closed')); } catch {}
-          activeSubAbort = null;
-        }
-        if (activeRustStream) {
-          try { activeRustStream.close?.(); } catch {}
-          activeRustStream = null;
-        }
+        activeSubAbort = null;
+        activeRustStream = null;
       };
 
       const waitForDownstreamReady = async (expectedGen) => {
@@ -6386,73 +6388,49 @@ export function createDiveService({
             });
           }
         } finally {
-          if (activeRustStream === rustStream) {
-            retirePanelBinding(currentBindingRef);
-            currentBindingRef = null;
-            rustStream.close?.();
-            activeRustStream = null;
-          }
+          if (myGen === subGeneration && activeRustStream === rustStream) teardownActiveSub();
         }
       };
 
-      const registerBindingForReady = (readyMsg, targetRecord, runtimeInstance) => {
-        if (currentBindingRef) {
-          retirePanelBinding(currentBindingRef);
-        }
-        const ref = `bind_${randomUUID()}`;
-        const connGen = readyMsg.generation ?? readyMsg.connectionGeneration ?? targetRecord?.connection?.generation ?? 0;
-        const geomRev = readyMsg.geometryRev ?? readyMsg.geometry?.rev ?? targetRecord?.geometry?.rev ?? 0;
-        currentRuntimeInstance = readyMsg.runtimeInstance || runtimeInstance || currentRuntimeInstance;
-        currentBindingRef = ref;
+      const registerBindingForReady = (readyMsg, targetRecord, sessionKey, retained) => {
         session.signal.throwIfAborted();
-        if (readyMsg.targetKey && readyMsg.targetKey !== targetRecord.key) throw new Error('Ready target changed');
-        if (runtimeInstance !== currentRuntimeInstance) throw new Error('Ready instance changed');
+        if (readyMsg.targetKey && readyMsg.targetKey !== currentTargetKey) throw new Error('Ready target changed');
+        if (readyMsg.runtimeInstance && readyMsg.runtimeInstance !== currentRuntimeInstance) throw new Error('Ready instance changed');
         const selection = getSelectedTargetForScope(context);
-        if (selection && canonicalizeTargetKey(selection) !== targetRecord.key) throw new Error('Selection changed during open');
-        panelBindings.set(ref, {
+        if (selection && canonicalizeTargetKey(selection) !== currentTargetKey) throw new Error('Selection changed during open');
+        const connGen = readyMsg.generation ?? readyMsg.connectionGeneration ?? targetRecord.connection?.generation ?? 0;
+        if (retained) {
+          checkBinding(retained);
+          if (compareProtocolU64(retained.connectionGeneration, connGen) !== 0) throw new Error('Ready connection changed');
+        }
+        const binding = retained || {
           controller: new AbortController(), queue: Promise.resolve(), generation: context.generation,
-          bindingRef: ref,
-          scope,
-          panelInstance,
-          subscriptionId: readyMsg.subscriptionId || currentSubscriptionId || null,
-          runtimeInstance: currentRuntimeInstance,
-          targetKey: readyMsg.targetKey || currentTargetKey,
-          connectionGeneration: encodeJsonSafeInt(connGen),
-          geometryRev: Number(geomRev) >>> 0,
-          streamEpoch: currentEpoch,
-          sessionKey: streamSessionId,
-          ownerId: `dive-preview:${streamSessionId}`,
-          createdAtMs: Date.now(),
-          active: true,
-        });
+          bindingRef: `bind_${randomUUID()}`, scope, panelInstance, sessionKey,
+          ownerId: `dive-preview:${sessionKey}`, runtimeInstance: currentRuntimeInstance,
+          targetKey: currentTargetKey, connectionGeneration: encodeJsonSafeInt(connGen),
+          createdAtMs: Date.now(), active: true,
+        };
+        binding.subscriptionId = readyMsg.subscriptionId;
+        binding.geometryRev = Number(readyMsg.geometryRev ?? readyMsg.geometry?.rev ?? targetRecord.geometry?.rev ?? 0) >>> 0;
+        binding.streamEpoch = currentEpoch;
+        currentBindingRef = binding.bindingRef;
+        if (!retained) panelBindings.set(currentBindingRef, binding);
         return {
-          bindingRef: ref,
+          bindingRef: currentBindingRef,
           runtimeInstance: currentRuntimeInstance,
-          connectionGeneration: encodeJsonSafeInt(connGen),
+          connectionGeneration: binding.connectionGeneration,
           connectionGenerationStr: encodeDecimalIntString(connGen),
         };
       };
 
-      const openRustSubscription = async (targetRecord, runtimeInstance) => {
-        teardownActiveSub();
-        streamSessionId = `${panelInstance}:${randomUUID()}`;
-        if (closed || session.signal?.aborted) return null;
-        const myGen = ++subGeneration;
+      const openRustSubscription = async (targetRecord, retained = null) => {
+        teardownActiveSub(retained);
+        const streamSessionId = retained?.sessionKey ?? `${panelInstance}:${randomUUID()}`;
+        if (closed || session.signal.aborted) return null;
+        const myGen = subGeneration;
         const subAbort = new AbortController();
         activeSubAbort = subAbort;
-        if (session.signal) {
-          const onSessionAbort = () => {
-            try { subAbort.abort(session.signal.reason || new Error('Session aborted')); } catch {}
-          };
-          activeSubSessionAbortHandler = onSessionAbort;
-          if (session.signal.aborted) {
-            onSessionAbort();
-          } else {
-            session.signal.addEventListener('abort', onSessionAbort, { once: true });
-          }
-        }
-
-        const binding = buildBindingFromTargetRecord(targetRecord, runtimeInstance);
+        const binding = buildBindingFromTargetRecord(targetRecord, currentRuntimeInstance);
         const rustStream = deviceRuntimeAdapter.subscribeScreen({
           binding,
           offer,
@@ -6464,7 +6442,9 @@ export function createDiveService({
 
         let readyMsg = null;
         while (!readyMsg) {
-          const next = await rustStream.next();
+          const next = await rustStream.next().catch(error => {
+            if (myGen === subGeneration) throw error;
+          });
           if (closed || myGen !== subGeneration) {
             try { rustStream.close?.(); } catch {}
             return null;
@@ -6479,7 +6459,6 @@ export function createDiveService({
             if (msgType === 'ready') {
               readyMsg = next.value.message;
               currentEpoch = Number(readyMsg.epoch || 0) >>> 0;
-              currentSubscriptionId = readyMsg.subscriptionId;
               break;
             }
             if (msgType === 'lost' || msgType === 'closed') {
@@ -6490,7 +6469,7 @@ export function createDiveService({
           }
           throw Object.assign(new Error('Expected Ready as the first screen frame.'), { code: 'stream_missing_ready' });
         }
-        const boundMeta = registerBindingForReady(readyMsg, targetRecord, runtimeInstance);
+        const boundMeta = registerBindingForReady(readyMsg, targetRecord, streamSessionId, retained);
         readyMsg = { ...readyMsg, ...boundMeta };
         void pumpStreamLoop(rustStream, myGen, { readySeen: true });
         return readyMsg;
@@ -6526,7 +6505,7 @@ export function createDiveService({
 
       let initialReadyMsg;
       try {
-        initialReadyMsg = await openRustSubscription(currentRecord, snap.runtime_instance);
+        initialReadyMsg = await openRustSubscription(currentRecord);
       } catch (err) {
         cleanup();
         throw err;
@@ -6556,17 +6535,36 @@ export function createDiveService({
         if (closed || paused) return;
         const gen = subGeneration;
         try {
-          const fresh = await deviceRuntimeAdapter.snapshot({ scope, signal: session.signal });
+          const fresh = await deviceRuntimeAdapter.snapshot({ scope, signal: session.signal }).catch(error => {
+            if (gen === subGeneration) throw error;
+          });
           if (closed || paused || gen !== subGeneration) return;
           if (fresh.runtime_instance !== currentRuntimeInstance || (fresh.selected && fresh.selected !== currentTargetKey)) {
             throw new Error('Screen binding changed.');
           }
-          const ready = await openRustSubscription(findSnapshotTargetRecord(fresh, currentTargetKey), fresh.runtime_instance);
-          if (ready && !closed && !paused) session.sendText(ready);
+          const record = findSnapshotTargetRecord(fresh, currentTargetKey);
+          if (!record) throw new Error('Screen target disappeared.');
+          const previous = panelBindings.get(currentBindingRef);
+          if (currentBindingRef && !previous) throw new Error('Screen binding retired.');
+          const retained = previous && compareProtocolU64(previous.connectionGeneration, record.connection?.generation) === 0
+            ? previous : null;
+          const refresh = async () => {
+            if (closed || paused || gen !== subGeneration) return;
+            if (retained) checkBinding(retained);
+            const ready = await openRustSubscription(record, retained);
+            if (ready && !closed && !paused) session.sendText(ready);
+          };
+          // Serialize the socket handoff with DOWN/UP so Rust never releases an in-flight gesture.
+          if (retained) retained.queue = retained.queue.then(refresh).catch(loseScreen);
+          else await refresh();
         } catch (error) {
-          if (!closed) session.sendText({ type: 'lost', reason: redactRuntimeMessage(error.message) });
-          cleanup();
+          if (!closed && !paused) loseScreen(error);
         }
+      }
+
+      function loseScreen(error) {
+        if (!closed) session.sendText({ type: 'lost', reason: redactRuntimeMessage(error.message) });
+        cleanup();
       }
 
       return {
@@ -6617,7 +6615,7 @@ export function createDiveService({
               void resubscribe();
             } else if (msg?.type === 'clientStats' && currentBindingRef && msg.bindingRef === currentBindingRef) {
               const fps = offer.fps || msg.fps;
-              if (!(fps > 0) || panelActiveGestures.has(JSON.stringify([streamSessionId, currentTargetKey]))) return;
+              if (!(fps > 0)) return;
               const slow = msg.dropped > 0 || msg.queueDepth > 1 || msg.presentMs > 1000 / fps;
               const next = { ...offer };
               if (slow && offer.fps === baseOffer.fps) next.fps = Math.max(1, Math.floor(fps / 2));
@@ -7044,7 +7042,7 @@ export function createDiveService({
     serviceDisposePromise = null;
     activationSignal?.removeEventListener('abort', onActivationAbort);
     if (activeGeneration !== deviceRuntimeAdapter?.bindingGeneration) {
-      panelActiveGestures.clear();
+      for (const key of panelActiveGestures.keys()) forgetPanelGesture(key);
       rustLastFrameRefs.clear();
       rustSnapshotCacheByScope.clear();
       activeGeneration = deviceRuntimeAdapter?.bindingGeneration;
@@ -7089,11 +7087,7 @@ export function createDiveService({
         unsubscribeRuntimeInstanceChange = null;
       }
       const cleanupErrors = [];
-      for (const lease of activeManagedDaemonLeases.values()) {
-        // Close stdin on `--managed --lease` handles so managed daemons exit gracefully
-        // on last-client EOF while independent daemons only detach (W-2 contract).
-        try { lease.detach?.(); } catch {}
-      }
+      await Promise.all(Array.from(activeManagedDaemonLeases.values(), lease => lease.detachAndWait()));
       activeManagedDaemonLeases.clear();
       daemonManagedBrowserOwnerState = 'unknown';
       daemonAuthoritativeDeviceInstance = null;
@@ -7130,7 +7124,7 @@ export function createDiveService({
       selectedTargetByScope.clear();
       scopedLastObservations.clear();
       rustSnapshotCacheByScope.clear();
-      panelActiveGestures.clear();
+      for (const key of panelActiveGestures.keys()) forgetPanelGesture(key);
       if (typeof deviceRuntimeAdapter?.dispose === 'function') {
         try {
           await deviceRuntimeAdapter.dispose();

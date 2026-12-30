@@ -16,6 +16,8 @@
 
 import { isEpochCurrent } from './wire-v2.mjs';
 
+const DIRTY_FRAME_MAGIC = 0x02;
+const DIRTY_FRAME_HEADER_BYTES = 12;
 export const RECT_RAW_RGBA = 0;
 export const RECT_DEFLATE_RGBA = 1;
 export const RECT_COPYRECT = 2;
@@ -83,15 +85,17 @@ export function extractAvcCodecFromAnnexB(bytes) {
  * Unpack RFB-style `rect-v1` payload.
  */
 export function parseRectV1Payload(bytes) {
-  if (!(bytes instanceof Uint8Array) || bytes.byteLength < 6) {
-    return { ok: false, error: 'Truncated rect-v1 payload' };
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength < DIRTY_FRAME_HEADER_BYTES || bytes[0] !== DIRTY_FRAME_MAGIC) {
+    return { ok: false, error: 'Invalid rect-v1 frame header' };
   }
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const fbWidth = dv.getUint16(0, false);
-  const fbHeight = dv.getUint16(2, false);
-  const rectCount = dv.getUint16(4, false);
+  const flags = bytes[1];
+  const frameSeq = dv.getUint32(2, false);
+  const fbWidth = dv.getUint16(6, false);
+  const fbHeight = dv.getUint16(8, false);
+  const rectCount = dv.getUint16(10, false);
   const rects = [];
-  let off = 6;
+  let off = DIRTY_FRAME_HEADER_BYTES;
   for (let i = 0; i < rectCount; i += 1) {
     if (off + 13 > bytes.byteLength) {
       return { ok: false, error: `Truncated rect header at index ${i}` };
@@ -125,20 +129,23 @@ export function parseRectV1Payload(bytes) {
       return { ok: false, error: `Unknown rect-v1 encoding: ${encoding}` };
     }
   }
-  return { ok: true, fbWidth, fbHeight, rects };
+  return { ok: true, flags, frameSeq, fbWidth, fbHeight, rectCount, rects };
 }
 
-export function packRectV1Payload({ fbWidth, fbHeight, rects = [] }) {
-  let bodyLen = 6;
+export function packRectV1Payload({ flags = 0, frameSeq = 0, fbWidth, fbHeight, rects = [] }) {
+  let bodyLen = DIRTY_FRAME_HEADER_BYTES;
   for (const r of rects) {
     bodyLen += 13 + (r.encoding === RECT_COPYRECT ? 0 : (r.data?.byteLength || 0));
   }
   const out = new Uint8Array(bodyLen);
   const dv = new DataView(out.buffer);
-  dv.setUint16(0, fbWidth & 0xffff, false);
-  dv.setUint16(2, fbHeight & 0xffff, false);
-  dv.setUint16(4, rects.length & 0xffff, false);
-  let off = 6;
+  out[0] = DIRTY_FRAME_MAGIC;
+  out[1] = flags;
+  dv.setUint32(2, frameSeq, false);
+  dv.setUint16(6, Math.max(1, fbWidth), false);
+  dv.setUint16(8, Math.max(1, fbHeight), false);
+  dv.setUint16(10, rects.length, false);
+  let off = DIRTY_FRAME_HEADER_BYTES;
   for (const r of rects) {
     dv.setUint8(off, r.encoding & 0xff);
     dv.setUint16(off + 1, r.x & 0xffff, false);
@@ -949,9 +956,11 @@ export function createFrameSink({
       sourceWidth = 0;
       sourceHeight = 0;
       rotation = 0;
-      hasPresentedFrame = false;
       degradedReason = null;
-      if (clearDisplay) clearCanvas();
+      if (clearDisplay) {
+        hasPresentedFrame = false;
+        clearCanvas();
+      }
       emitStats();
     },
 

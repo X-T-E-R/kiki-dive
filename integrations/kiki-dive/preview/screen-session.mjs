@@ -147,8 +147,10 @@ export function createScreenSession({
         return;
       }
       const nextEpoch = (Number(msg.epoch) || 0) >>> 0;
-      if (bindingRef && bindingRef !== msg.bindingRef) inputRouter?.beginTargetSwitch();
-      setPhase('connecting');
+      const sameBinding = bindingRef && bindingRef === msg.bindingRef;
+      const continuing = sameBinding && (phase === 'streaming' || phase === 'degraded');
+      if (bindingRef && !sameBinding) inputRouter?.beginTargetSwitch();
+      if (!continuing) setPhase('connecting');
       statsAt = now();
       prevDrops = frameSink?.getStats?.().droppedFrames || 0;
       if (msg.subscriptionId) subscriptionId = String(msg.subscriptionId);
@@ -169,10 +171,10 @@ export function createScreenSession({
       degradedReason = msg.reason || null;
       lostReason = null;
       lostSinceMs = null;
-      awaitingFirstFrame = true;
+      awaitingFirstFrame = !continuing;
 
       reassembler.reset(epoch);
-      frameSink?.resetForTargetSwitch(epoch, { clearDisplay: msg.type === 'bound' });
+      frameSink?.resetForTargetSwitch(epoch, { clearDisplay: !sameBinding && msg.type === 'bound' });
       frameSink?.setCodecMetadata({
         codec: actualCodec,
         reason: degradedReason,
@@ -182,7 +184,7 @@ export function createScreenSession({
       });
       // Derive soft-takeover policy strictly from authoritative control policy, never target prefix
       const supportsSoft = Boolean(msg.control?.policy?.last_actor_wins);
-      syncRouterBinding({
+      syncRouterBinding(sameBinding && !msg.control ? {} : {
         leaseEpoch: msg.control?.epoch ?? 0,
         supportsSoftTakeover: supportsSoft,
       });

@@ -73,14 +73,10 @@ export function makeDom() {
   return { rootEl, byId, makeFakeEl };
 }
 
-export async function mountPanelStreams(t) {
+export function mountPanelBridge(t, openStream) {
   const { rootEl, makeFakeEl } = makeDom();
   const prevDoc = globalThis.document;
   const prevWin = globalThis.window;
-  const records = ['local:primary', 'local:monitor-1'].map(key => ({ key, kind: 'local_display', connection: { phase: 'ready' } }));
-  const snapshot = { selected: records[0].key, records, rev: 1 };
-  const screens = [];
-  let catalog;
   const win = new EventTarget();
   const post = (data, ports = []) => win.dispatchEvent(Object.assign(new Event('message'), {
     source: win.parent, data: { channel: 'kiki.panel.v1', ...data }, ports,
@@ -88,16 +84,10 @@ export async function mountPanelStreams(t) {
   win.parent = { postMessage({ stream, args, id }) {
     const { port1, port2 } = new MessageChannel();
     t.after(() => { port1.close(); port2.close(); });
-    let result;
-    if (stream === 'catalog') {
-      catalog = port2;
-      result = { snapshot: structuredClone(snapshot), capabilities: { watch: true } };
-    } else {
-      assert.equal(stream, 'screen');
-      screens.push({ port: port2, key: args.targetId });
-      result = { protocol: 'dive.screen.v2', epoch: 1, actualCodec: 'rect-v1' };
-    }
-    post({ kind: 'response', id, ok: true, result }, [port1]);
+    Promise.resolve(openStream(stream, args, port2)).then(
+      result => post({ kind: 'response', id, ok: true, result }, [port1]),
+      error => post({ kind: 'response', id, ok: false, error: error.message }),
+    );
   } };
   globalThis.window = win;
   globalThis.document = { documentElement: makeFakeEl('html'), createElement: tag => makeFakeEl(tag),
@@ -105,12 +95,28 @@ export async function mountPanelStreams(t) {
   const shell = mountDivePreviewShell(rootEl);
   t.after(() => { shell.dispose(); globalThis.document = prevDoc; globalThis.window = prevWin; });
   post({ kind: 'init', visible: true });
-  const state = shell.session.getState;
+  return { shell, post, state: shell.session.getState };
+}
+
+export async function mountPanelStreams(t) {
+  const records = ['local:primary', 'local:monitor-1'].map(key => ({ key, kind: 'local_display', connection: { phase: 'ready' } }));
+  const snapshot = { selected: records[0].key, records, rev: 1 };
+  const screens = [];
+  let catalog;
+  const { shell, post, state } = mountPanelBridge(t, (stream, args, port) => {
+    if (stream === 'catalog') {
+      catalog = port;
+      return { snapshot: structuredClone(snapshot), capabilities: { watch: true } };
+    }
+    assert.equal(stream, 'screen');
+    screens.push({ port, key: args.targetId });
+    return { protocol: 'dive.screen.v2', epoch: 1, actualCodec: 'rect-v1' };
+  });
   await t.waitFor(() => assert.ok(state().hasActiveStream));
   assert.equal(screens[0].key, snapshot.selected);
   async function present(screen, rgba) {
     screen.port.postMessage(encodeMediaFrameV2({ kind: 'rect-v1', epoch: 1, seq: 1, flags: MEDIA_FLAGS.FULL_FRAME },
-      packRectV1Payload({ fbWidth: 1, fbHeight: 1, rects: [{ encoding: RECT_RAW_RGBA, x: 0, y: 0, width: 1, height: 1, data: rgba }] })));
+      packRectV1Payload({ flags: 5, frameSeq: 1, fbWidth: 1, fbHeight: 1, rects: [{ encoding: RECT_RAW_RGBA, x: 0, y: 0, width: 1, height: 1, data: rgba }] })));
     await t.waitFor(() => assert.equal(state().phase, 'streaming'));
     assert.deepEqual([...shell.frameSink.getRectFramebuffer().rgba], [...rgba]);
   }

@@ -1548,6 +1548,8 @@ function createInputEnvelope({
  */
 
 
+const DIRTY_FRAME_MAGIC = 0x02;
+const DIRTY_FRAME_HEADER_BYTES = 12;
 const RECT_RAW_RGBA = 0;
 const RECT_DEFLATE_RGBA = 1;
 const RECT_COPYRECT = 2;
@@ -1615,15 +1617,17 @@ function extractAvcCodecFromAnnexB(bytes) {
  * Unpack RFB-style `rect-v1` payload.
  */
 function parseRectV1Payload(bytes) {
-  if (!(bytes instanceof Uint8Array) || bytes.byteLength < 6) {
-    return { ok: false, error: 'Truncated rect-v1 payload' };
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength < DIRTY_FRAME_HEADER_BYTES || bytes[0] !== DIRTY_FRAME_MAGIC) {
+    return { ok: false, error: 'Invalid rect-v1 frame header' };
   }
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const fbWidth = dv.getUint16(0, false);
-  const fbHeight = dv.getUint16(2, false);
-  const rectCount = dv.getUint16(4, false);
+  const flags = bytes[1];
+  const frameSeq = dv.getUint32(2, false);
+  const fbWidth = dv.getUint16(6, false);
+  const fbHeight = dv.getUint16(8, false);
+  const rectCount = dv.getUint16(10, false);
   const rects = [];
-  let off = 6;
+  let off = DIRTY_FRAME_HEADER_BYTES;
   for (let i = 0; i < rectCount; i += 1) {
     if (off + 13 > bytes.byteLength) {
       return { ok: false, error: `Truncated rect header at index ${i}` };
@@ -1657,20 +1661,23 @@ function parseRectV1Payload(bytes) {
       return { ok: false, error: `Unknown rect-v1 encoding: ${encoding}` };
     }
   }
-  return { ok: true, fbWidth, fbHeight, rects };
+  return { ok: true, flags, frameSeq, fbWidth, fbHeight, rectCount, rects };
 }
 
-function packRectV1Payload({ fbWidth, fbHeight, rects = [] }) {
-  let bodyLen = 6;
+function packRectV1Payload({ flags = 0, frameSeq = 0, fbWidth, fbHeight, rects = [] }) {
+  let bodyLen = DIRTY_FRAME_HEADER_BYTES;
   for (const r of rects) {
     bodyLen += 13 + (r.encoding === RECT_COPYRECT ? 0 : (r.data?.byteLength || 0));
   }
   const out = new Uint8Array(bodyLen);
   const dv = new DataView(out.buffer);
-  dv.setUint16(0, fbWidth & 0xffff, false);
-  dv.setUint16(2, fbHeight & 0xffff, false);
-  dv.setUint16(4, rects.length & 0xffff, false);
-  let off = 6;
+  out[0] = DIRTY_FRAME_MAGIC;
+  out[1] = flags;
+  dv.setUint32(2, frameSeq, false);
+  dv.setUint16(6, Math.max(1, fbWidth), false);
+  dv.setUint16(8, Math.max(1, fbHeight), false);
+  dv.setUint16(10, rects.length, false);
+  let off = DIRTY_FRAME_HEADER_BYTES;
   for (const r of rects) {
     dv.setUint8(off, r.encoding & 0xff);
     dv.setUint16(off + 1, r.x & 0xffff, false);
@@ -2481,9 +2488,11 @@ function createFrameSink({
       sourceWidth = 0;
       sourceHeight = 0;
       rotation = 0;
-      hasPresentedFrame = false;
       degradedReason = null;
-      if (clearDisplay) clearCanvas();
+      if (clearDisplay) {
+        hasPresentedFrame = false;
+        clearCanvas();
+      }
       emitStats();
     },
 
@@ -2860,10 +2869,11 @@ function createInputRouter({
       const nextSubId = nextBinding.subscriptionId ?? binding.subscriptionId;
       const nextEpoch = (nextBinding.epoch ?? binding.epoch) >>> 0;
       const nextGeomRev = (nextBinding.geometryRev ?? binding.geometryRev) >>> 0;
-      const sameStream = (nextBinding.bindingRef ?? binding.bindingRef) === binding.bindingRef
-        && nextTargetKey === binding.targetKey
-        && nextSubId === binding.subscriptionId
-        && nextEpoch === binding.epoch;
+      const previous = binding;
+      const sameInput = (nextBinding.bindingRef ?? previous.bindingRef) === previous.bindingRef
+        && (nextBinding.runtimeInstance ?? previous.runtimeInstance) === previous.runtimeInstance
+        && nextTargetKey === previous.targetKey
+        && (previous.bindingRef || (nextSubId === previous.subscriptionId && nextEpoch === previous.epoch));
       binding = {
         ...binding,
         ...nextBinding,
@@ -2871,18 +2881,15 @@ function createInputRouter({
         geometryRev: nextGeomRev,
         leaseEpoch: nextLease,
       };
-      // Propagate confirmed leaseEpoch advances (e.g. from human_preempt_begin on DOWN)
-      // to active pointers/keys on the same stream so MOVE and UP carry the fresh epoch.
-      if (sameStream && nextBinding.leaseEpoch !== undefined) {
-        for (const ptr of activePointers.values()) {
-          if (ptr.targetKey === nextTargetKey && ptr.subscriptionId === nextSubId && ptr.epoch === nextEpoch) {
-            ptr.leaseEpoch = nextLease;
-          }
-        }
-        for (const keyRec of activeKeys.values()) {
-          if (keyRec.targetKey === nextTargetKey && keyRec.subscriptionId === nextSubId && keyRec.epoch === nextEpoch) {
-            keyRec.leaseEpoch = nextLease;
-          }
+      // A video refresh can rotate subscription metadata mid-drag without changing input ownership.
+      if (sameInput) {
+        for (const held of [...activePointers.values(), ...activeKeys.values()]) {
+          if (held.bindingRef !== previous.bindingRef || held.targetKey !== previous.targetKey
+              || held.subscriptionId !== previous.subscriptionId || held.epoch !== previous.epoch) continue;
+          held.subscriptionId = nextSubId;
+          held.epoch = nextEpoch;
+          held.geometryRev = nextGeomRev;
+          held.leaseEpoch = nextLease;
         }
       }
     },
@@ -3438,8 +3445,10 @@ function createScreenSession({
         return;
       }
       const nextEpoch = (Number(msg.epoch) || 0) >>> 0;
-      if (bindingRef && bindingRef !== msg.bindingRef) inputRouter?.beginTargetSwitch();
-      setPhase('connecting');
+      const sameBinding = bindingRef && bindingRef === msg.bindingRef;
+      const continuing = sameBinding && (phase === 'streaming' || phase === 'degraded');
+      if (bindingRef && !sameBinding) inputRouter?.beginTargetSwitch();
+      if (!continuing) setPhase('connecting');
       statsAt = now();
       prevDrops = frameSink?.getStats?.().droppedFrames || 0;
       if (msg.subscriptionId) subscriptionId = String(msg.subscriptionId);
@@ -3460,10 +3469,10 @@ function createScreenSession({
       degradedReason = msg.reason || null;
       lostReason = null;
       lostSinceMs = null;
-      awaitingFirstFrame = true;
+      awaitingFirstFrame = !continuing;
 
       reassembler.reset(epoch);
-      frameSink?.resetForTargetSwitch(epoch, { clearDisplay: msg.type === 'bound' });
+      frameSink?.resetForTargetSwitch(epoch, { clearDisplay: !sameBinding && msg.type === 'bound' });
       frameSink?.setCodecMetadata({
         codec: actualCodec,
         reason: degradedReason,
@@ -3473,7 +3482,7 @@ function createScreenSession({
       });
       // Derive soft-takeover policy strictly from authoritative control policy, never target prefix
       const supportsSoft = Boolean(msg.control?.policy?.last_actor_wins);
-      syncRouterBinding({
+      syncRouterBinding(sameBinding && !msg.control ? {} : {
         leaseEpoch: msg.control?.epoch ?? 0,
         supportsSoftTakeover: supportsSoft,
       });

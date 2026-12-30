@@ -636,6 +636,30 @@ export async function ensureDiveDaemonStarted({
   return awaitWithOptionalSignal(shared, signal);
 }
 
+function managedLeaseHandle(child) {
+  let detached = false;
+  const running = () => child.exitCode == null && child.signalCode == null;
+  function detach() {
+    if (detached) return;
+    detached = true;
+    child.stdin?.end();
+  }
+  async function detachAndWait(timeoutMs = 1500) {
+    detach();
+    if (!running()) return;
+    await new Promise(resolve => {
+      const done = () => {
+        clearTimeout(timer);
+        child.off('exit', done);
+        resolve();
+      };
+      const timer = setTimeout(done, timeoutMs);
+      child.once('exit', done);
+    });
+  }
+  return { child, detach, detachAndWait, isAlive: () => !detached && running() };
+}
+
 /**
  * Managed lazy starter with `attach lease` (§6.3 / W-2 contract):
  * Spawns `kikidive --json daemon start --managed --lease`, reads the first JSON receipt line,
@@ -755,23 +779,10 @@ export async function startManagedDiveDaemonWithLease({
       }
 
       let settled = false;
-      let detached = false;
       let stdoutBuf = '';
       const stderrStream = createStderrCollector();
-
-      const detach = () => {
-        if (detached) return;
-        detached = true;
-        try {
-          child.stdin?.end?.();
-        } catch {}
-      };
-
-      const leaseHandle = {
-        detach,
-        isAlive: () => !detached && child.exitCode === null && !child.killed,
-        child,
-      };
+      const leaseHandle = managedLeaseHandle(child);
+      const { detach } = leaseHandle;
       flightState.leaseHandle = leaseHandle;
 
       const finish = (payload) => {
@@ -789,7 +800,6 @@ export async function startManagedDiveDaemonWithLease({
       const timer = effectiveTimeoutMs > 0
         ? setTimeout(() => {
             detach();
-            killProcessTree(child, hostPlatform, spawnProcess);
             finish({
               ok: false,
               code: 'service_unavailable',
@@ -1034,21 +1044,10 @@ export async function attachManagedDiveDaemonLease({
     }
 
     let settled = false;
-    let detached = false;
     let stdoutBuf = '';
     const stderrStream = createStderrCollector();
-
-    const detach = () => {
-      if (detached) return;
-      detached = true;
-      try { child.stdin?.end?.(); } catch {}
-    };
-    const leaseHandle = {
-      detach,
-      runtimeInstance: trimmedInst,
-      isAlive: () => !detached && child.exitCode === null && !child.killed,
-      child,
-    };
+    const leaseHandle = { ...managedLeaseHandle(child), runtimeInstance: trimmedInst };
+    const { detach } = leaseHandle;
 
     const finish = (payload) => {
       if (settled) return;
@@ -1073,7 +1072,6 @@ export async function attachManagedDiveDaemonLease({
     const timer = effectiveTimeoutMs > 0
       ? setTimeout(() => {
           detach();
-          killProcessTree(child, hostPlatform, spawnProcess);
           finish({ ok: false, code: 'timeout', message: `Timed out attaching daemon lease after ${effectiveTimeoutMs}ms.` });
         }, effectiveTimeoutMs)
       : null;

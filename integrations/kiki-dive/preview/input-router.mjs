@@ -336,10 +336,11 @@ export function createInputRouter({
       const nextSubId = nextBinding.subscriptionId ?? binding.subscriptionId;
       const nextEpoch = (nextBinding.epoch ?? binding.epoch) >>> 0;
       const nextGeomRev = (nextBinding.geometryRev ?? binding.geometryRev) >>> 0;
-      const sameStream = (nextBinding.bindingRef ?? binding.bindingRef) === binding.bindingRef
-        && nextTargetKey === binding.targetKey
-        && nextSubId === binding.subscriptionId
-        && nextEpoch === binding.epoch;
+      const previous = binding;
+      const sameInput = (nextBinding.bindingRef ?? previous.bindingRef) === previous.bindingRef
+        && (nextBinding.runtimeInstance ?? previous.runtimeInstance) === previous.runtimeInstance
+        && nextTargetKey === previous.targetKey
+        && (previous.bindingRef || (nextSubId === previous.subscriptionId && nextEpoch === previous.epoch));
       binding = {
         ...binding,
         ...nextBinding,
@@ -347,18 +348,15 @@ export function createInputRouter({
         geometryRev: nextGeomRev,
         leaseEpoch: nextLease,
       };
-      // Propagate confirmed leaseEpoch advances (e.g. from human_preempt_begin on DOWN)
-      // to active pointers/keys on the same stream so MOVE and UP carry the fresh epoch.
-      if (sameStream && nextBinding.leaseEpoch !== undefined) {
-        for (const ptr of activePointers.values()) {
-          if (ptr.targetKey === nextTargetKey && ptr.subscriptionId === nextSubId && ptr.epoch === nextEpoch) {
-            ptr.leaseEpoch = nextLease;
-          }
-        }
-        for (const keyRec of activeKeys.values()) {
-          if (keyRec.targetKey === nextTargetKey && keyRec.subscriptionId === nextSubId && keyRec.epoch === nextEpoch) {
-            keyRec.leaseEpoch = nextLease;
-          }
+      // A video refresh can rotate subscription metadata mid-drag without changing input ownership.
+      if (sameInput) {
+        for (const held of [...activePointers.values(), ...activeKeys.values()]) {
+          if (held.bindingRef !== previous.bindingRef || held.targetKey !== previous.targetKey
+              || held.subscriptionId !== previous.subscriptionId || held.epoch !== previous.epoch) continue;
+          held.subscriptionId = nextSubId;
+          held.epoch = nextEpoch;
+          held.geometryRev = nextGeomRev;
+          held.leaseEpoch = nextLease;
         }
       }
     },

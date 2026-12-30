@@ -311,6 +311,30 @@ async function direct(t) {
   } };
 }
 
+test('W1: pause during refresh, selection change and runtime replacement retire old input bindings', async t => {
+  const { rust, service, adapter } = await direct(t);
+  const paused = await inputClient(service, ctx);
+  const before = (await rust.state()).n;
+  paused.view.onText({ type: 'requestKeyframe' });
+  paused.view.onText({ type: 'pause', paused: true });
+  assert.equal((await paused.send(down)).code, 'stale_binding_ref');
+  paused.close();
+  const switched = await inputClient(service, ctx);
+  assert.equal((await service.handlePanelRequest('select', { targetId: B }, ctx)).ok, true);
+  assert.equal((await switched.send(down)).code, 'stale_binding_ref');
+  switched.close();
+  assert.equal((await service.handlePanelRequest('select', { targetId: A }, ctx)).ok, true);
+  const old = await inputClient(service, ctx);
+  const next = await rustFixture(t);
+  await adapter.configure({ transport: next.tr });
+  const live = await adapter.ensureOnline({ forceProbe: true });
+  assert.equal(live.handshake.runtime_instance, next.rust.runtimeInstance);
+  assert.notEqual(live.handshake.runtime_instance, old.view.result.runtimeInstance);
+  await assert.rejects(service.openPanelStream('input', { bindingRef: old.view.result.bindingRef }, {}, ctx), { code: 'stale_binding_ref' });
+  assert.equal((await rust.state()).n, before);
+  old.close();
+});
+
 test('W1 B1: revoked snapshot, old unlatched command and queued selects never dispatch', { timeout: 15000 }, async t => {
   const { rust, service, events, catalog, hold } = await direct(t);
   const client = await inputClient(service, ctx);
@@ -445,7 +469,13 @@ test('W1 B6: MessagePack Reset → full JSON → input envelope → exact wire b
 });
 
 function processPipe() {
-  return Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null });
+  const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null });
+  child.stdin.once('finish', () => setImmediate(() => {
+    child.exitCode = 0;
+    child.emit('exit', 0);
+    child.emit('close', 0);
+  }));
+  return child;
 }
 
 test('W1 R2: cold single flight, one or all waiters cancel; dispose before/after lease receipt', async t => {
@@ -593,6 +623,7 @@ test('W1 R1/R2: managed attach pins main nonce and compares the separate Device 
     assert.equal(dispatched.length, 1);
   } finally { await service.dispose(); }
   assert.equal(leases[0].stdin.writableEnded, true);
+  assert.equal(leases[0].exitCode, 0);
 });
 
 test('W1 B4: two panels share one upstream; unexpected EOF freezes old references, then Reset and new physical events arrive', async t => {
@@ -678,12 +709,16 @@ test('W1 B3: consumer stats reduce actual Rust subscription fps then max_edge an
   const screen = await service.openPanelStream('screen', { ...screenArgs, maxEdge: 1280 }, {
     sendText: msg => events.push(msg), sendBinary() {},
   }, ctx);
-  let bindingRef = screen.result.bindingRef;
+  const bindingRef = screen.result.bindingRef;
+  let subscriptionId = screen.result.subscriptionId;
   screen.onText({ type: 'clientReady' });
   for (const [dropped, fps, edge] of [[1, 6, 1280], [2, 6, 640], [0, 6, 1280], [0, 12, 1280]]) {
     screen.onText({ type: 'clientStats', bindingRef, dropped, visibleEdge: 640, queueDepth: 0, presentMs: 5 });
-    await t.waitFor(() => assert.ok(events.some(e => e.type === 'ready' && e.bindingRef !== bindingRef)));
-    bindingRef = events.splice(0).find(e => e.type === 'ready').bindingRef;
+    await t.waitFor(() => assert.ok(events.some(e => e.type === 'ready')));
+    const ready = events.splice(0).find(e => e.type === 'ready');
+    assert.equal(ready.bindingRef, bindingRef);
+    assert.notEqual(ready.subscriptionId, subscriptionId);
+    subscriptionId = ready.subscriptionId;
     assert.equal(offers.at(-1).fps, fps);
     assert.equal(offers.at(-1).max_edge, edge);
   }

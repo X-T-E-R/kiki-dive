@@ -49,6 +49,7 @@ import {
   extractAvcCodecFromAnnexB,
   inspectAnnexBNals,
   packRectV1Payload,
+  parseRectV1Payload,
 } from '../preview/frame-sink.mjs';
 import {
   computeProportionalStageLayout,
@@ -86,6 +87,21 @@ const PLUGIN_ROOT = fileURLToPath(new URL('../', import.meta.url));
 
 // Exact Wave 0 Rust compiled golden 32B Big-Endian header (screen_v2_header_32b.json)
 const RUST_GOLDEN_HEADER_HEX = '4b44020300030020000000070000000300000400000000000000000000bc614e';
+
+test('rect-v1: decode DiveKit dirty frame header and reject legacy or truncated headers', async () => {
+  // DiveKit rfb/client.rs: magic, flags, sequence, dimensions, count, one Raw rect.
+  const bytes = Uint8Array.from(Buffer.from('02050000000201e0010e0001' + '00000000000001000100000004' + '123947ff', 'hex'));
+  const parsed = parseRectV1Payload(bytes);
+  assert.deepEqual([parsed.flags, parsed.frameSeq, parsed.fbWidth, parsed.fbHeight, parsed.rectCount], [5, 2, 480, 270, 1]);
+  assert.deepEqual(packRectV1Payload(parsed), bytes);
+  const frame = decodeMediaFrameV2(encodeMediaFrameV2({ kind: 'rect-v1', flags: MEDIA_FLAGS.FULL_FRAME, epoch: 1, seq: 2 }, bytes));
+  const result = await new RectFramebuffer().applyFrame(frame);
+  assert.equal(result.ok, true);
+  assert.deepEqual([...result.rgba.subarray(0, 4)], [18, 57, 71, 255]);
+  assert.equal(parseRectV1Payload(bytes.subarray(0, 11)).ok, false);
+  assert.equal(parseRectV1Payload(bytes.subarray(6)).ok, false);
+  assert.equal(parseRectV1Payload(bytes.with(0, 3)).ok, false);
+});
 
 // Valid 1x1 PNG bytes for real frame capture / stream delivery
 const PNG_1X1_BYTES = Buffer.from(
@@ -1010,6 +1026,7 @@ test('W0B-06 & W0B-07: real Annex-B NAL [7,8]/[7,8,6,5]/[1] FSM, cooldown reset 
     epoch: 30,
     seq: 1,
   }, packRectV1Payload({
+    flags: 1, frameSeq: 1,
     fbWidth: 1,
     fbHeight: 1,
     rects: [{ encoding: RECT_DEFLATE_RGBA, x: 0, y: 0, width: 1, height: 1, data: new Uint8Array([1, 2]) }],
@@ -1031,6 +1048,7 @@ test('W0B-06 & W0B-07: real Annex-B NAL [7,8]/[7,8,6,5]/[1] FSM, cooldown reset 
     epoch: 40,
     seq: 5,
   }, packRectV1Payload({
+    flags: 1, frameSeq: 5,
     fbWidth: 2,
     fbHeight: 2,
     rects: [{ encoding: RECT_RAW_RGBA, x: 0, y: 0, width: 1, height: 1, data: red1x1 }],
@@ -1042,7 +1060,7 @@ test('W0B-06 & W0B-07: real Annex-B NAL [7,8]/[7,8,6,5]/[1] FSM, cooldown reset 
     epoch: 40,
     seq: 7,
     baseSeq: 6,
-  }, packRectV1Payload({ fbWidth: 2, fbHeight: 2, rects: [] }))));
+  }, packRectV1Payload({ frameSeq: 7, fbWidth: 2, fbHeight: 2, rects: [] }))));
   assert.equal(broken.ok, false);
   // Another delta trying to attach to old seq 5 MUST STILL FAIL because chain is broken!
   const afterBroken = await fb.applyFrame(decodeMediaFrameV2(encodeMediaFrameV2({
@@ -1052,6 +1070,7 @@ test('W0B-06 & W0B-07: real Annex-B NAL [7,8]/[7,8,6,5]/[1] FSM, cooldown reset 
     seq: 8,
     baseSeq: 5,
   }, packRectV1Payload({
+    frameSeq: 8,
     fbWidth: 2,
     fbHeight: 2,
     rects: [{ encoding: RECT_COPYRECT, x: 1, y: 1, width: 1, height: 1, srcX: 0, srcY: 0 }],
